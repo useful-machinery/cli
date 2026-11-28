@@ -3,11 +3,16 @@ import { once } from 'node:events';
 import { closeSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+export function isGroupGone(error, platform = process.platform) {
+  // macOS can report EPERM when a group contains only zombie processes.
+  return error.code === 'ESRCH' || (platform === 'darwin' && error.code === 'EPERM');
+}
+
 export function signalGroup(group, signal) {
   try {
     return process.kill(-group, signal);
   } catch (error) {
-    if (error.code !== 'ESRCH') throw error;
+    if (!isGroupGone(error)) throw error;
     return false;
   }
 }

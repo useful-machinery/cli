@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { isGroupGone, signalGroup } from './step-guard.mjs';
 
 const ownerProgram = fileURLToPath(new URL('./step-owner.mjs', import.meta.url));
 const ownerIdentity = `
@@ -113,7 +114,7 @@ async function startStep(t, { terminal = false, mode = 'interrupt', grace = 400 
     if (!groupGone) {
       const leader = readRecord('step.json')?.pid;
       const group = readRecord('group') ?? leader;
-      if (group !== undefined) signalIfPresent(-group, 'SIGKILL');
+      if (group !== undefined) signalGroup(group, 'SIGKILL');
       signalIfPresent(leader, 'SIGKILL');
       signalIfPresent(readRecord('background.json')?.pid, 'SIGKILL');
     }
@@ -151,7 +152,7 @@ async function startStep(t, { terminal = false, mode = 'interrupt', grace = 400 
   assert.ok(process.kill(background.pid, 0));
 
   async function expectGroupGone() {
-    groupGone = await poll(() => !signalIfPresent(-group, 0));
+    groupGone = await poll(() => !signalGroup(group, 0));
     assert.ok(groupGone, `process group ${group} still present after 10 s`);
   }
 
@@ -173,6 +174,16 @@ async function startStep(t, { terminal = false, mode = 'interrupt', grace = 400 
     expectGuardExit,
   };
 }
+
+test('a group signal macOS refuses with EPERM reads as no member left alive', () => {
+  const permissionDenied = { code: 'EPERM' };
+  const noSuchProcess = { code: 'ESRCH' };
+
+  assert.equal(isGroupGone(permissionDenied, 'darwin'), true);
+  assert.equal(isGroupGone(permissionDenied, 'linux'), false);
+  assert.equal(isGroupGone(noSuchProcess, 'darwin'), true);
+  assert.equal(isGroupGone(noSuchProcess, 'linux'), true);
+});
 
 for (const terminal of [false, true]) {
   test(`a step with ${terminal ? 'terminal' : 'piped'} output ends on SIGINT`, async (t) => {
