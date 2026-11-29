@@ -367,9 +367,9 @@ impl Progress<'_> {
     /// record is not yet written reports nothing, and an exited one reports only steps. A
     /// report for steps alone that the sink refuses is not a failure: its observations and
     /// those after it stay unreported, under the same sequence, for the next read to offer
-    /// again. Once a report that carries the root as news is queued, the run's activity
-    /// reads waiting exactly when it carries a wait. Every read, reported or not, is first
-    /// kept as the run activity's last read, which changes no report.
+    /// again. This updates whether the run is waiting only when the loop queues a report
+    /// that carries the root as news. The last read is kept for the overview on every
+    /// observation.
     fn observe(
         &mut self,
         run: &TreeRun,
@@ -463,8 +463,6 @@ impl Progress<'_> {
                 };
             }
             if !steps_only {
-                // The run's activity follows the report that carries its root as news: a
-                // run is waiting exactly when it was last reported waiting.
                 run.activity().reported(root.2.is_some());
             }
             self.sequence = sequence;
@@ -869,6 +867,7 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                     return Err(DriveFailure::Cause("tree_run_wait_unavailable"));
                 };
                 driver.progress.observe(run, &record, Some(&wait), steps)?;
+                run.activity().set_waiting(true);
                 resumed_running = None;
                 let identity = wait.identity();
                 let entered = entered_wait.as_deref() != Some(identity.as_str());
@@ -1214,6 +1213,7 @@ impl Driver<'_> {
         if !recorded(command::lift(&run.useful, directory, first, cancellation).await)? {
             return Ok(None);
         }
+        run.activity().set_waiting(false);
         self.command(command::resume_arguments(directory))
             .await
             .map(Some)
@@ -1308,6 +1308,9 @@ impl Driver<'_> {
             RunWaitEventOutcome::Skipped
         };
         let applied = outcome == RunWaitEventOutcome::Applied;
+        if applied {
+            self.run.activity().set_waiting(false);
+        }
         self.report(vec![ExecutionReport::RunWaitEventApplied {
             application: RunWaitEventApplication {
                 delivery: event.delivery,
@@ -1341,6 +1344,7 @@ impl Driver<'_> {
             return Ok(None);
         }
         if let (RunControlAction::Retry { .. }, Some(wait)) = (&control.action, wait) {
+            self.run.activity().set_waiting(false);
             let exit = self
                 .command(command::retry_arguments(directory, self.handover_root()))
                 .await?;
@@ -1351,8 +1355,16 @@ impl Driver<'_> {
             self.report_control(control.control_id, outcome)?;
             let handover_refused = self.progress.restored_attempt.is_some()
                 && refusal(exit.document.as_ref()).is_some();
-            return Ok((applied || handover_refused || exit.cancellation.is_some())
-                .then_some(Woken::Ran(exit)));
+            if applied || handover_refused || exit.cancellation.is_some() {
+                return Ok(Some(Woken::Ran(exit)));
+            }
+            let waiting = self
+                .progress
+                .last
+                .as_ref()
+                .is_some_and(|root| root.2.is_some());
+            self.run.activity().set_waiting(waiting);
+            return Ok(None);
         }
         let Some(outcome) = command::apply_control(
             &self.run.useful,
@@ -1366,11 +1378,15 @@ impl Driver<'_> {
         };
         let applied = matches!(outcome, RunControlOutcome::Applied { .. });
         self.withdrawal_recorded |= recorded_withdrawal(&control.action, &outcome);
-        self.report_control(control.control_id, outcome)?;
-        Ok(applied.then_some(match control.action {
+        let woken = applied.then(|| match control.action {
             RunControlAction::Withdraw => Woken::Changed,
-            _ => Woken::Due,
-        }))
+            _ => {
+                self.run.activity().set_waiting(false);
+                Woken::Due
+            }
+        });
+        self.report_control(control.control_id, outcome)?;
+        Ok(woken)
     }
 
     /// Queues the applications made beside a running process, noting a withdrawal applied

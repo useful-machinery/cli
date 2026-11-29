@@ -1,13 +1,14 @@
 //! Whether a held tree run is working, as agent-login setup reads it.
 //!
-//! A run is working unless its loop last reported a wait: its `RunActivity` starts working,
-//! reads waiting once the loop's report of a wait is queued, and working again at the next
-//! report without one and when the loop ends. It also counts the run's `useful` commands in
-//! flight, and a setup that installs or removes a login holds it, so no command starts
-//! until the login is written. The assignment manager reads it too, to take an offer only
-//! while every run it holds waits and to fence the reports of an ended run only when it
-//! never reported a wait, and an admission's own setup reads the activities of the other
-//! runs held when its preparation began.
+//! A run starts working. Its `RunActivity` follows reports of a changed run, and reads
+//! working when the loop continues on an answer or ends. If the command leaves the run
+//! waiting, the loop restores waiting when it returns to the wait. An evaluation of a
+//! polled wait leaves the activity waiting unless it reports a change. The activity also
+//! counts the run's `useful` commands in flight, and a setup that installs or removes a
+//! login holds it, so no command starts until the login is written. The assignment manager
+//! reads it too, to take an offer only while every run it holds waits and to fence the
+//! reports of an ended run only when it never reported a wait, and an admission's own
+//! setup reads the activities of the other runs held when its preparation began.
 //!
 //! Beside that it keeps the loop's last read of the run directory, which the assignment
 //! manager's overview copies, and where the run's directory and its log are, which the
@@ -28,7 +29,7 @@ pub(in crate::service) struct RunActivity {
 
 #[derive(Default)]
 struct ActivityState {
-    /// Whether the loop's last report carried a wait.
+    /// Whether the loop reads the run as waiting.
     waiting: bool,
     /// Whether any report of the loop carried a wait; never cleared.
     reported_wait: bool,
@@ -84,6 +85,11 @@ impl RunActivity {
         state.reported_wait |= waiting;
     }
 
+    /// Updates the activity while leaving the history of queued reports intact.
+    pub(super) fn set_waiting(&self, waiting: bool) {
+        self.state().waiting = waiting;
+    }
+
     /// Keeps `read` as the loop's last read of the run directory, which decides nothing; the
     /// lock is held for the exchange alone and the earlier read dropped after it.
     pub(in crate::service) fn record_read(&self, read: RunRead) {
@@ -119,7 +125,7 @@ impl RunActivity {
         WorkingAtEnd(self)
     }
 
-    /// Whether the loop last reported a wait.
+    /// Whether the loop reads the run as waiting.
     pub(in crate::service) fn is_waiting(&self) -> bool {
         self.state().waiting
     }
@@ -162,7 +168,7 @@ pub(in crate::service) struct WorkingAtEnd<'a>(&'a RunActivity);
 
 impl Drop for WorkingAtEnd<'_> {
     fn drop(&mut self) {
-        self.0.reported(false);
+        self.0.set_waiting(false);
         if let Some(read) = &mut self.0.state().read {
             read.wait = None;
             read.running_steps.clear();
@@ -199,7 +205,7 @@ impl Drop for ActivityHold {
 pub(in crate::service) enum HeldRuns {
     /// No assignment in any state.
     Nothing,
-    /// Only runs whose loops reported a wait when they were read, with their activities,
+    /// Only tree runs whose activities read waiting when they were collected,
     /// each of which must still read waiting for the pass to act.
     Waiting(Vec<Arc<RunActivity>>),
     /// An assignment that is not a waiting tree run.

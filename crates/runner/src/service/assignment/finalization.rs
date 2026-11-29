@@ -370,7 +370,7 @@ impl AssignmentManager {
     }
 
     /// The assignment counts and the held runs of `useful runner show`, taken in one read. A
-    /// tree run whose loop last reported a wait, by the read the offer rule makes, is
+    /// tree run whose activity reads waiting, by the read the offer rule makes, is
     /// counted `waiting` and listed `waiting`; an assignment that has ended is counted
     /// `finishing` or `reporting` and not listed. The working runs come first, and each
     /// group follows the assignment IDs, which Cloud mints in time order as it offers, so
@@ -418,10 +418,10 @@ impl AssignmentManager {
         (counts, working)
     }
 
-    /// What the runner holds, as agent-login setup reads it: nothing, only tree runs whose
-    /// loops last reported a wait, or an assignment that is working. An assignment being
-    /// prepared, accepted, finished or released, one still reporting and a run on the
-    /// embedded engine are working.
+    /// What the runner holds for agent-login setup: nothing, only tree runs whose activity
+    /// reads waiting, or a working assignment. An assignment being prepared, accepted,
+    /// finished or released, one still reporting and a run on the embedded engine are
+    /// working.
     pub(in crate::service) fn held_runs(&mut self) -> HeldRuns {
         self.drain_events();
         if self.held.is_empty() && self.reporting.is_empty() {

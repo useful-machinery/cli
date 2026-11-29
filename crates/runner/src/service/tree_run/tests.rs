@@ -1541,7 +1541,14 @@ async fn sync_sets_up_agent_logins_while_the_held_run_waits_and_not_once_it_cont
         fake_codex_authorized,
     };
 
-    let mut fixture = control_wait_fixture("answer", &[]);
+    let mut fixture = control_wait_fixture_tuned("answer", &[], |dependencies| {
+        tuned(super::command::SHORT_COMMAND_BOUND)(dependencies).with_resume_intervals(
+            ResumeIntervals {
+                record: Duration::from_secs(3600),
+                ..TEST_INTERVALS
+            },
+        )
+    });
     // The run continued by the answer stays running until the test lets it land.
     fs::remove_file(fixture.log.join("proceed")).unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -1597,12 +1604,11 @@ async fn sync_sets_up_agent_logins_while_the_held_run_waits_and_not_once_it_cont
     assert_eq!(fs::read(&installed).unwrap(), fake_agent_login_material(1));
 
     manager.lock().unwrap().handle_run_control(answer).unwrap();
-    poll_reports(&manager, |reports| {
-        progress(reports)
-            .iter()
-            .any(|(_, attempt, state, _)| *attempt == 2 && *state == "running")
-    })
-    .await;
+    crate::service::test_support::with_watchdog(poll_resumes_while(&fixture.log, |resumed| {
+        resumed == 0
+    }))
+    .await
+    .expect("the answer did not resume the run");
     let asked = (cloud.status_requests(), cloud.deliveries());
     assert_eq!(
         setup.set_up(SetupCaller::Sync).await.outcome,
@@ -1612,6 +1618,95 @@ async fn sync_sets_up_agent_logins_while_the_held_run_waits_and_not_once_it_cont
 
     fs::write(fixture.log.join("proceed"), b"").unwrap();
     poll_reports(&manager, |reports| terminal_count(reports) == 1).await;
+}
+
+#[tokio::test]
+async fn a_run_resumed_by_an_answer_reads_working_until_it_returns_to_the_wait() {
+    let mut fixture = control_wait_fixture("answer", &[]);
+    reads_working_until_the_resume_returns_to_the_wait(&mut fixture, |fixture| {
+        send_control(
+            fixture,
+            CONTROL_ID,
+            json!({
+                "kind": "answer",
+                "wait": {"kind": "answer", "since": WAIT_SINCE},
+                "answers": [{"question": "scope", "text": "Only the API."}],
+            }),
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_resumed_by_a_cloud_event_reads_working_until_it_returns_to_the_wait() {
+    let mut fixture = cloud_wait_fixture();
+    reads_working_until_the_resume_returns_to_the_wait(&mut fixture, |fixture| {
+        let event = wait_event(&fixture.offer, &format!("external@{WAIT_SINCE}"));
+        fixture.manager.handle_run_wait_event(event).unwrap();
+    })
+    .await;
+}
+
+/// Resumes the fixture's waiting run with `resume` while the command that follows is held
+/// at the gate and then leaves the wait in place: the run reads working beside the
+/// command, and waiting again once the command has exited.
+async fn reads_working_until_the_resume_returns_to_the_wait(
+    fixture: &mut Fixture,
+    resume: impl FnOnce(&mut Fixture),
+) {
+    use crate::service::test_support::with_watchdog;
+
+    let gate = fixture.log.join("gate");
+    fs::write(&gate, b"").unwrap();
+    fs::write(fixture.log.join("answer"), b"gated").unwrap();
+    start(fixture).await;
+    wait_for_waiting(fixture).await;
+    resume(fixture);
+    with_watchdog(poll_resumes_while(&fixture.log, |resumed| resumed != 1))
+        .await
+        .expect("the run was not resumed");
+
+    // The command leaves the old wait in the record read beside it.
+    crate::service::Sleeper::sleep(&crate::service::TokioSleeper, Duration::from_millis(100)).await;
+    assert!(!fixture.manager.held_runs().none_working());
+
+    fs::remove_file(gate).unwrap();
+    wait_for_record_condition(|| fixture.manager.held_runs().none_working()).await;
+    cancel_assignment(fixture);
+    finished_reports(&mut fixture.manager).await;
+}
+
+#[tokio::test]
+async fn a_retry_reads_working_until_its_refusal_returns_the_run_to_the_wait() {
+    use crate::service::test_support::with_watchdog;
+
+    let mut fixture = control_wait_fixture("repair", &[]);
+    fs::write(fixture.log.join("answer"), b"stall").unwrap();
+    start(&mut fixture).await;
+    wait_for_waiting(&mut fixture).await;
+    send_control(&mut fixture, CONTROL_ID, resolving("retry", "repair"));
+    with_watchdog(poll_resumes_while(&fixture.log, |resumed| resumed != 1))
+        .await
+        .expect("the retry did not resume the run");
+    assert!(!fixture.manager.held_runs().none_working());
+
+    fs::write(fixture.log.join("cancelled"), b"").unwrap();
+    wait_for_reports(&mut fixture.manager, |reports| {
+        !control_applications(reports).is_empty()
+    })
+    .await;
+    wait_for_record_condition(|| fixture.manager.held_runs().none_working()).await;
+    cancel_assignment(&mut fixture);
+    let reports = finished_reports(&mut fixture.manager).await;
+    assert_eq!(
+        control_applications(&reports),
+        [RunControlApplication {
+            control_id: CONTROL_ID.to_owned(),
+            outcome: RunControlOutcome::Refused {
+                code: "control_command_failed".to_owned(),
+            },
+        }]
+    );
 }
 
 /// What a setup's gate reads of one run that its loop last reported waiting.

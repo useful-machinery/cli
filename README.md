@@ -1894,8 +1894,8 @@ timeout. Configure it to restart only on failure if the runner should stay stopp
 
 `runner show` with no `RUNNER` prints the live runner's state, one field per line. Its
 `assignments:` line gives the total and the count of each nonzero state, `preparing`,
-`accepted`, `running`, `waiting`, `finishing` and `reporting`, a run the runner last reported
-waiting counted `waiting` and not `running`; a line follows for each run the runner holds
+`accepted`, `running`, `waiting`, `finishing` and `reporting`, with a run at a wait counted
+`waiting` until the runner resumes it; a line follows for each run the runner holds
 that has not ended, with its run ID and whether it is working or waiting, the working ones
 first:
 

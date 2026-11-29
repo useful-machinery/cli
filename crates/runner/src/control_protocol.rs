@@ -87,8 +87,10 @@ pub struct AssignmentCounts {
     pub preparing: u64,
     pub accepted: u64,
     pub running: u64,
-    /// The held tree runs whose loops last reported a wait, which are not counted
-    /// `running`. Omitted when zero, so a `useful runner status` that predates it
+    /// The held tree runs whose activity reads waiting (their loops reported a
+    /// wait and no answer, retry or Cloud event has resumed them since), which
+    /// are not counted `running`.
+    /// Omitted when zero, so a `useful runner status` that predates it
     /// reads a serving process that holds no waiting run, and absent from the answer
     /// of a serving process that predates it.
     #[serde(default, skip_serializing_if = "is_zero")]

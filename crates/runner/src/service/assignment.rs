@@ -604,8 +604,8 @@ struct RunningAssignment {
     /// removed when the manager lets go of the running assignment, whatever
     /// ends it.
     _grant_tokens: Option<AssignmentGrantTokens>,
-    /// Whether a tree run is working, as its loop last reported it, which agent-login setup
-    /// and the offer rule read; none for a run on the embedded engine, which always works.
+    /// Whether a tree run is working, as its loop tracks reports and continuations. Agent-login
+    /// setup and the offer rule read it. A run on the embedded engine always works.
     activity: Option<Arc<RunActivity>>,
     /// The view of a run on the embedded engine, which the manager's reads take its steps
     /// in flight from and hand to the control socket; none for a tree run.
@@ -787,8 +787,7 @@ impl HeldAssignment {
 
     /// Whether the assignment is working, which keeps the runner from taking another offer:
     /// it is being prepared or is accepted, or it runs on the embedded engine or as a tree
-    /// run whose loop did not last report a wait. One that is finishing or releasing has
-    /// ended and works no longer.
+    /// run whose activity reads working. One that is finishing or releasing has ended.
     fn is_working(&self) -> bool {
         match self {
             Self::Preparing(_) | Self::Accepted(_) => true,
