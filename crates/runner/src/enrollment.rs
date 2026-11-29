@@ -291,10 +291,13 @@ struct KeptRunsDocument {
 struct BuildCacheDocument {
     path: PathBuf,
     maximum_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evict_first: Vec<PathBuf>,
 }
 
 const MAXIMUM_KEPT_RUN_AGE_DAYS: u64 = 3650;
 const MAXIMUM_BUILD_CACHES: usize = 16;
+const MAXIMUM_EVICT_FIRST: usize = 16;
 const SECONDS_PER_DAY: u64 = 86_400;
 
 // Decodes a member that is present, null included, as `Some`; serde's
@@ -358,9 +361,18 @@ impl OperatorConfig {
             return true;
         };
         caches.len() <= MAXIMUM_BUILD_CACHES
-            && caches
-                .iter()
-                .all(|cache| cache.maximum_bytes >= 1 && self.build_cache_path_valid(&cache.path))
+            && caches.iter().all(|cache| {
+                cache.maximum_bytes >= 1
+                    && self.build_cache_path_valid(&cache.path)
+                    && cache.evict_first.len() <= MAXIMUM_EVICT_FIRST
+                    && cache.evict_first.iter().all(|directory| {
+                        !directory.as_os_str().is_empty()
+                            && directory.is_relative()
+                            && !directory
+                                .components()
+                                .any(|component| component == Component::ParentDir)
+                    })
+            })
             && caches.iter().enumerate().all(|(index, cache)| {
                 caches[index + 1..].iter().all(|other| {
                     !cache.path.starts_with(&other.path) && !other.path.starts_with(&cache.path)
@@ -394,6 +406,7 @@ impl OperatorConfig {
             .map(|cache| BuildCache {
                 path: cache.path.clone(),
                 maximum_bytes: cache.maximum_bytes,
+                evict_first: cache.evict_first.clone(),
             })
             .collect()
     }

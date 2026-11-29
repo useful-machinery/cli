@@ -190,7 +190,11 @@
         "totalBytes": { "type": "integer", "minimum": 0 },
         "minimumFreeBytes": { "type": "integer", "minimum": 0 },
         "low": { "description": "Whether availableBytes is below minimumFreeBytes.", "type": "boolean" },
-        "readAt": { "description": "When the read ended.", "type": "string", "format": "date-time" }
+        "readAt": { "description": "When the read ended.", "type": "string", "format": "date-time" },
+        "reclaimShort": {
+          "description": "Why the latest reclaim fell short, while the disk is low.",
+          "enum": ["steps_running", "no_build_caches", "caches_exhausted", "reclaim_failed"]
+        }
       }
     },
     "credentialReadiness": {
@@ -630,7 +634,7 @@
       "properties": {
         "at": { "type": "string", "format": "date-time" },
         "kind": {
-          "description": "One of connected, connection_failed, credential_reloaded, credential_reload_failed, agent_logins_set_up, lease_lost, run_continued, workspaces_found, observation_refused, telemetry_dropped, disk_space_low, disk_space_recovered, disk_low_offer_declined or stopping.",
+          "description": "One of connected, connection_failed, credential_reloaded, credential_reload_failed, agent_logins_set_up, lease_lost, run_continued, workspaces_found, observation_refused, telemetry_dropped, disk_space_low, disk_space_recovered, disk_low_offer_declined, disk_reclaimed, disk_reclaim_short or stopping.",
           "type": "string"
         },
         "count": {
@@ -658,14 +662,23 @@
         "assignmentId": { "type": "string", "pattern": "^asn_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
         "workspaces": { "type": "integer", "minimum": 0 },
         "availableBytes": {
-          "description": "The space available on the work root's disk, of disk_space_low and disk_space_recovered.",
+          "description": "The space available on the work root's disk, of disk_space_low, disk_space_recovered and disk_reclaim_short.",
           "type": "integer",
           "minimum": 0
         },
         "minimumFreeBytes": {
-          "description": "The minimum the disk fell below, of disk_space_low.",
+          "description": "The minimum the disk fell below, of disk_space_low and disk_reclaim_short.",
           "type": "integer",
           "minimum": 0
+        },
+        "removedBytes": {
+          "description": "The bytes removed from build caches, of disk_reclaimed.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "reclaimCause": {
+          "description": "Why disk_reclaim_short fell short: steps_running, no_build_caches, caches_exhausted or reclaim_failed.",
+          "type": "string"
         }
       }
     },

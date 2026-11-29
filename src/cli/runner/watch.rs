@@ -799,13 +799,21 @@ fn event_text(entry: &OverviewEvent) -> (String, RunnerWatchMark) {
             "telemetry record dropped".to_owned(),
             RunnerWatchMark::Failure,
         ),
-        RunnerEventKind::DiskSpaceLow => {
-            let mut text = "disk low".to_owned();
+        RunnerEventKind::DiskSpaceLow | RunnerEventKind::DiskReclaimShort => {
+            let (label, cause) = if kind == RunnerEventKind::DiskReclaimShort {
+                ("disk reclaim fell short", entry.reclaim_cause.as_ref())
+            } else {
+                ("disk low", None)
+            };
+            let mut text = label.to_owned();
             if let Some(available) = entry.available_bytes {
                 text.push_str(&format!(", {} free", format_bytes(available)));
             }
             if let Some(minimum) = entry.minimum_free_bytes {
                 text.push_str(&format!(", minimum {}", format_bytes(minimum)));
+            }
+            if let Some(cause) = cause {
+                text.push_str(&format!(", cause {}", word(cause)));
             }
             (text, RunnerWatchMark::Failure)
         }
@@ -813,6 +821,13 @@ fn event_text(entry: &OverviewEvent) -> (String, RunnerWatchMark) {
             entry.available_bytes.map_or_else(
                 || "disk recovered".to_owned(),
                 |available| format!("disk recovered, {} free", format_bytes(available)),
+            ),
+            RunnerWatchMark::Success,
+        ),
+        RunnerEventKind::DiskReclaimed => (
+            entry.removed_bytes.map_or_else(
+                || "disk reclaimed".to_owned(),
+                |removed| format!("disk reclaimed, {} removed", format_bytes(removed)),
             ),
             RunnerWatchMark::Success,
         ),
@@ -1248,13 +1263,13 @@ mod tests {
         assert_eq!(view.events_omitted, 2);
     }
 
-    // The disk's three events are drawn in words naming their sizes or their run, the turn
-    // to low and the declined offer as failures and the recovery as a success.
+    // Disk events show the sizes, cause or run that the runner reports.
     #[test]
     fn the_disk_events_map_to_words_naming_their_sizes() {
-        let view = mapped(&fixture_named("overview-disk-events-response.json"));
-        let [recovered, declined, low] = view.events.as_slice() else {
-            panic!("expected three events: {:?}", view.events);
+        let mut document = fixture_named("overview-disk-events-response.json");
+        let view = mapped(&document);
+        let [recovered, reclaimed, short, declined, low] = view.events.as_slice() else {
+            panic!("expected five events: {:?}", view.events);
         };
         assert_eq!(declined.mark, RunnerWatchMark::Failure);
         assert!(
@@ -1272,6 +1287,17 @@ mod tests {
         for size in ["1.0 GiB", "5.0 GiB"] {
             assert!(low.text.contains(size), "{size}: {low:?}");
         }
+        assert_eq!(reclaimed.mark, RunnerWatchMark::Success);
+        assert!(reclaimed.text.contains("10 GiB"), "{reclaimed:?}");
+        assert_eq!(short.mark, RunnerWatchMark::Failure);
+        for fact in ["2.0 GiB", "5.0 GiB", "steps_running"] {
+            assert!(short.text.contains(fact), "{fact}: {short:?}");
+        }
+
+        document["overview"]["events"][2]["reclaimCause"] = "future_cause".into();
+        let view = mapped(&document);
+        let short = &view.events[2];
+        assert!(short.text.contains("future_cause"), "{short:?}");
     }
 
     // The overview's disk reading maps with its sizes, minimum and low state, the member

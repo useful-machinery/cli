@@ -19,7 +19,7 @@ use nix::sys::stat::Mode;
 #[cfg(target_os = "linux")]
 use nix::unistd::Pid as NixPid;
 use nix::unistd::mkfifo;
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::fs::{FlockOperation, OFlags, fcntl_getfl, fcntl_setfl, flock};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use rustix::termios::Winsize;
 use tempfile::TempDir;
@@ -9423,6 +9423,82 @@ fn the_runner_disk_gate_at_zero_holds_nothing_and_a_malformed_one_starts_nothing
             .any(|line| line.starts_with("USEFUL_RUNNER_DISK_GATE=")),
         "{environment}"
     );
+}
+
+#[test]
+fn the_runner_disk_gate_at_zero_still_holds_a_step_pass() {
+    const STEP_FENCE: &str = "USEFUL_RUNNER_STEP_FENCE";
+    let bundle = RunBundle::new(
+        "schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -c
+        - |
+          touch started
+          until [ -e release ]; do sleep 0.1; done
+          env > environment.txt
+",
+    );
+    let root = bundle.execution_root();
+    let fence = bundle.initial_cwd().join("step-fence");
+    fs::write(&fence, []).unwrap();
+    let contender = File::open(&fence).unwrap();
+    let command = |name: &str| {
+        let mut args = bundle.args(&bundle.result(name));
+        args.insert(args.len() - 1, "--json".to_owned());
+        let mut command = isolated_command(&args);
+        command.env(
+            "USEFUL_RUNNER_DISK_GATE",
+            format!("0:{}", bundle.initial_cwd().display()),
+        );
+        command
+    };
+    let child = command("fenced")
+        .env(STEP_FENCE, &fence)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = root.join("started");
+    let release = root.join("release");
+    poll_until(
+        "the fenced command marker",
+        || started.exists(),
+        |exists| *exists,
+    );
+    let locked = flock(&contender, FlockOperation::NonBlockingLockExclusive);
+    fs::write(&release, []).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let terminal = succeeded(&output);
+    assert_eq!(terminal["result"]["steps"][0]["state"], "succeeded");
+    assert_eq!(locked, Err(rustix::io::Errno::WOULDBLOCK));
+    flock(&contender, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let environment = fs::read_to_string(root.join("environment.txt")).unwrap();
+    assert!(
+        !environment
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .any(|(name, _)| name == STEP_FENCE),
+        "{environment}"
+    );
+
+    fs::remove_file(&started).unwrap();
+    for (name, path) in [
+        ("missing-fence", bundle.initial_cwd().join("missing-fence")),
+        ("relative-fence", PathBuf::from("step-fence")),
+    ] {
+        let refused = command(name).env(STEP_FENCE, path).output().unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(STEP_FENCE),
+            "{refused:?}"
+        );
+        assert!(!started.exists());
+    }
 }
 
 // SC-STEPWS-1, SC-STEPWS-3: declared inputs cross the workspace boundary, while files follow

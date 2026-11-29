@@ -27,7 +27,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use useful_execution::{
     CancellationPolicy, CancellationSource, CaptureCancellation, ResolvedInput, ResolvedInputs,
-    RunnerDiskGate,
+    RunnerDiskGate, StepFence,
 };
 use useful_runner_protocol::{
     AssignmentDecline, ExecutionSpecInvalidReason, ExecutionSpecV1RunnerProjection, RunControl,
@@ -77,6 +77,14 @@ const RESOLVED_LINEAR_KINDS: [&str; 2] = ["team", "state"];
 /// runner's own `useful` release.
 pub(super) type UsefulExecutable = Arc<dyn Fn() -> std::io::Result<PathBuf> + Send + Sync>;
 
+/// The disk a tree command reads and the work root's fence shared by both engines.
+#[derive(Clone)]
+pub(in crate::service) struct DiskStepGate {
+    disk: RunnerDiskGate,
+    step_fence_path: PathBuf,
+    step_fence: Arc<StepFence>,
+}
+
 /// What the runner needs to execute published trees.
 #[derive(Clone)]
 pub(super) struct TreeRunDependencies {
@@ -93,9 +101,9 @@ pub(super) struct TreeRunDependencies {
     /// The fence each `useful` command of a run enters, which the clones
     /// share.
     fence: Arc<CommandFence>,
-    /// The disk and minimum each `useful` command holds its run's steps by; none when the
-    /// service runs no disk monitor or its minimum is 0.
-    disk_gate: Option<RunnerDiskGate>,
+    /// The disk gate and step fence each `useful` command receives; none when the service
+    /// runs no disk monitor or its minimum is 0.
+    disk_gate: Option<DiskStepGate>,
 }
 
 impl TreeRunDependencies {
@@ -133,11 +141,24 @@ impl TreeRunDependencies {
         &self.fence
     }
 
-    /// Gives each `useful` command `gate` in `RUNNER_DISK_GATE_ENVIRONMENT`, so the run holds
-    /// its next step while the disk `gate` names is low.
-    pub(super) fn with_disk_gate(mut self, gate: RunnerDiskGate) -> Self {
-        self.disk_gate = Some(gate);
-        self
+    /// Gives each `useful` command the disk gate and the work root's step fence.
+    pub(super) fn with_disk_gate(
+        mut self,
+        disk: RunnerDiskGate,
+        step_fence_path: &Path,
+    ) -> std::io::Result<Self> {
+        self.disk_gate = Some(DiskStepGate {
+            disk,
+            step_fence_path: step_fence_path.to_owned(),
+            step_fence: Arc::new(StepFence::open(step_fence_path)?),
+        });
+        Ok(self)
+    }
+
+    pub(super) fn step_fence(&self) -> Option<Arc<StepFence>> {
+        self.disk_gate
+            .as_ref()
+            .map(|gate| Arc::clone(&gate.step_fence))
     }
 
     /// Queues `delivery` for the tree run of `assignment_id`, which applies it
@@ -584,10 +605,7 @@ pub(super) fn prepare(
         sleeper: Arc::clone(&preparation.sleeper),
         bound: dependencies.command_bound,
         fence: Arc::clone(&dependencies.fence),
-        disk_gate: dependencies
-            .disk_gate
-            .as_ref()
-            .map(RunnerDiskGate::environment_value),
+        disk_gate: dependencies.disk_gate.clone(),
     };
     let (start, runs) = match start {
         PreparationStart::Create(inputs) => {
@@ -768,10 +786,7 @@ pub(super) fn adopt(
         sleeper: Arc::clone(&adoption.sleeper),
         bound: dependencies.command_bound,
         fence: Arc::clone(&dependencies.fence),
-        disk_gate: dependencies
-            .disk_gate
-            .as_ref()
-            .map(RunnerDiskGate::environment_value),
+        disk_gate: dependencies.disk_gate.clone(),
     };
     Ok(TreeRun::new(
         dependencies,

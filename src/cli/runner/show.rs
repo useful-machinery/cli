@@ -7,7 +7,7 @@ use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_execution::format_bytes;
 use useful_human_auth::Deployment;
 use useful_runner::RequestFailure;
-use useful_runner::{AssignmentCounts, Operation, Response, StatusSnapshot};
+use useful_runner::{AssignmentCounts, DiskReclaimCause, Operation, Response, StatusSnapshot};
 
 use super::super::context::OrgArgs;
 use super::super::{CommandFailure, CommandResult};
@@ -133,11 +133,24 @@ fn write_status(output: &mut impl Write, status: &StatusSnapshot) -> io::Result<
             disk.path
         )?;
         if disk.low {
-            writeln!(
-                output,
-                "disk warning:   below the minimum of {}",
-                format_bytes(disk.minimum_free_bytes)
-            )?;
+            let minimum = format_bytes(disk.minimum_free_bytes);
+            writeln!(output, "disk warning:   below the minimum of {minimum}")?;
+            if let Some(cause) = disk.reclaim_short {
+                let reason = match cause {
+                    DiskReclaimCause::StepsRunning => {
+                        "A step, finalizer, or recovery handler is still running."
+                    }
+                    DiskReclaimCause::NoBuildCaches => "No build caches are configured.",
+                    DiskReclaimCause::CachesExhausted => {
+                        "Build caches have no more files to remove."
+                    }
+                    DiskReclaimCause::ReclaimFailed => "The cache reclaim failed.",
+                };
+                writeln!(
+                    output,
+                    "disk reclaim:   held runs wait for {minimum} free before starting a command or agent step. {reason}"
+                )?;
+            }
         }
     }
     writeln!(
@@ -412,8 +425,39 @@ mod tests {
             low[log(&low) + 2],
             "disk warning:   below the minimum of 5.0 GiB"
         );
+        assert!(!low.iter().any(|line| line.starts_with("disk reclaim:")));
 
         let none = status_lines_with_disk(serde_json::Value::Null);
         assert!(!none.iter().any(|line| line.starts_with("disk")));
+    }
+
+    #[test]
+    fn renders_the_disk_reading_with_each_reclaim_shortfall_only_while_low() {
+        let mut reclaim_lines = std::collections::BTreeSet::new();
+        for cause in [
+            "steps_running",
+            "no_build_caches",
+            "caches_exhausted",
+            "reclaim_failed",
+        ] {
+            let mut reading = disk_reading(6_186_599, true);
+            reading["reclaimShort"] = cause.into();
+            let lines = status_lines_with_disk(reading);
+            let warning = lines
+                .iter()
+                .position(|line| line.starts_with("disk warning:"))
+                .unwrap();
+            let reclaim = &lines[warning + 1];
+            assert!(reclaim.starts_with("disk reclaim:"), "{cause}: {lines:?}");
+            assert!(reclaim.contains("5.0 GiB"), "{cause}: {reclaim}");
+            assert!(reclaim_lines.insert(reclaim.clone()), "{cause}: {reclaim}");
+        }
+
+        let mut reading = disk_reading(120 << 30, false);
+        reading["reclaimShort"] = "steps_running".into();
+        let healthy = status_lines_with_disk(reading);
+        assert!(!healthy.iter().any(|line| {
+            line.starts_with("disk warning:") || line.starts_with("disk reclaim:")
+        }));
     }
 }

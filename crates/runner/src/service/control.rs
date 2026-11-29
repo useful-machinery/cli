@@ -373,7 +373,8 @@ impl LiveStatus {
     /// as RFC 3339; none before the first, without a monitor, or when its time cannot be
     /// written.
     fn disk_reading(&self) -> Option<StatusDisk> {
-        let reading = self.disk.as_ref()?.published()?;
+        let (reading, reclaim_short) = self.disk.as_ref()?.published_with_reclaim();
+        let reading = reading?;
         Some(StatusDisk {
             path: reading.path.to_string_lossy().into_owned(),
             available_bytes: reading.available_bytes,
@@ -384,6 +385,7 @@ impl LiveStatus {
                 .read_at
                 .format(&time::format_description::well_known::Rfc3339)
                 .ok()?,
+            reclaim_short: reclaim_short.filter(|_| reading.low),
         })
     }
 
@@ -3864,6 +3866,7 @@ mod tests {
                 minimum_free_bytes: 5_368_709_120,
                 low: true,
                 read_at: "2026-11-19T14:00:30Z".to_owned(),
+                reclaim_short: None,
             })
         );
         assert_eq!(

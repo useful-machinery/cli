@@ -1,13 +1,14 @@
 //! Least-recently-used eviction from a directory tree.
 //!
-//! A measuring walk counts the tree and keeps a histogram of the removable bytes by the
-//! minute of each file's last use; the cutoff is the minute by which the oldest bytes reach
-//! what must be freed; a removing walk then unlinks the files up to it and the directories
-//! that leaves empty. Both walks are `super::walk_tree`'s, so neither follows a link nor
-//! leaves the directory's device. A file that cannot be removed is remembered, and a further
-//! pair of walks then frees what it would have.
+//! A measuring walk counts the tree and keeps histograms of removable bytes by minute of
+//! last use. A removal walk takes files below preferred directories up to their cutoff,
+//! then another takes other files if more space is needed. The walks also unlink directories
+//! that the removals leave empty. All walks use `super::walk_tree`, which follows no link
+//! and stays on the directory's device. If a removal fails, the next measure excludes that
+//! file from the histograms.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use rustix::ffi::CStr;
@@ -18,17 +19,62 @@ use super::{Next, TreeVisitor, walk_tree, widened};
 
 /// What `evict_least_recently_used` is asked to do.
 pub struct Eviction<'a> {
-    /// The size past which anything is removed.
-    pub above: u64,
-    /// The size an eviction reaches.
-    pub down_to: u64,
+    goal: Goal,
     /// Names kept directly in the directory.
-    pub keep: &'a [&'a str],
+    keep: &'a [&'a str],
     /// The `(st_dev, st_ino)` of directories never entered nor counted.
-    pub protected: &'a [(u64, u64)],
+    protected: &'a [(u64, u64)],
+    /// The `(st_dev, st_ino)` of directories whose files, at any depth, are taken first.
+    first: &'a [(u64, u64)],
     /// Asked before each directory a walk opens and before each removal; once it answers
     /// false the eviction returns at once.
-    pub may_continue: &'a dyn Fn() -> bool,
+    may_continue: &'a dyn Fn() -> bool,
+}
+
+enum Goal {
+    Bounded { above: u64, down_to: u64 },
+    Free(u64),
+}
+
+impl<'a> Eviction<'a> {
+    /// Reduce a tree's size to at most `down_to` when it exceeds `above`.
+    pub fn bounded(
+        above: u64,
+        down_to: u64,
+        keep: &'a [&'a str],
+        protected: &'a [(u64, u64)],
+        may_continue: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            goal: Goal::Bounded { above, down_to },
+            keep,
+            protected,
+            first: &[],
+            may_continue,
+        }
+    }
+
+    /// Free at least `bytes`, if the tree has enough removable data.
+    pub fn free(
+        bytes: u64,
+        keep: &'a [&'a str],
+        protected: &'a [(u64, u64)],
+        may_continue: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            goal: Goal::Free(bytes),
+            keep,
+            protected,
+            first: &[],
+            may_continue,
+        }
+    }
+
+    /// Take files below these directory identities before taking other files.
+    pub fn first(mut self, first: &'a [(u64, u64)]) -> Self {
+        self.first = first;
+        self
+    }
 }
 
 /// What `evict_least_recently_used` did.
@@ -48,9 +94,9 @@ pub struct Evicted {
     pub stopped: bool,
 }
 
-/// Removes the least recently used files below the opened `directory` when the tree there
-/// occupies more than `request.above`, until it occupies at most `request.down_to`, and then
-/// the directories below it that the removals left empty.
+/// Removes the least recently used files below the opened `directory` until the request is
+/// satisfied, starting with files under `request.first` and removing directories the
+/// removals leave empty.
 ///
 /// The tree occupies `st_blocks * 512` of every directory and other file below `directory`,
 /// a file with several names counted once, leaving out what lies on another device and each
@@ -64,43 +110,58 @@ pub fn evict_least_recently_used(directory: &OwnedFd, request: &Eviction<'_>) ->
         return evicted;
     };
     let mut failed = HashSet::new();
-    let mut first = true;
+    let mut target = None;
     loop {
         let mut measure = Measure {
             request,
             failed: &failed,
-            linked: HashSet::new(),
+            linked: HashMap::new(),
             total: 0,
             minutes: BTreeMap::new(),
+            first_minutes: BTreeMap::new(),
             stopped: false,
         };
-        walk_tree(directory, &root, (), &mut measure);
+        walk_tree(directory, &root, false, &mut measure);
         if measure.stopped {
             evicted.stopped = true;
             return evicted;
         }
         let total = measure.total;
-        if first {
-            evicted.bytes_before = total;
-            evicted.bytes_after = total;
-            if total <= request.above {
-                return evicted;
+        let down_to = match target {
+            Some(target) => target,
+            None => {
+                evicted.bytes_before = total;
+                evicted.bytes_after = total;
+                let down_to = match request.goal {
+                    Goal::Bounded { above, .. } if total <= above => return evicted,
+                    Goal::Bounded { down_to, .. } => down_to,
+                    Goal::Free(bytes) => total.saturating_sub(bytes),
+                };
+                target = Some(down_to);
+                down_to
             }
-            first = false;
-        }
-        if total <= request.down_to {
-            return evicted;
-        }
-        let need = total - request.down_to;
-        let Some((cutoff, cutoff_bytes)) = cutoff(&measure.minutes, need) else {
-            return evicted;
         };
+        if total <= down_to {
+            return evicted;
+        }
+        let need = total - down_to;
+        let Measure {
+            linked,
+            minutes,
+            first_minutes,
+            ..
+        } = measure;
+        if first_minutes.is_empty() && minutes.is_empty() {
+            return evicted;
+        }
+        let first_bytes = first_minutes.values().copied().fold(0, u64::saturating_add);
         let failed_before = failed.len();
         let mut removal = Removal {
             request,
             failed: &mut failed,
-            cutoff,
-            cutoff_bytes,
+            linked: &linked,
+            cutoff: cutoff(&first_minutes, need),
+            walking_first: true,
             need,
             freed: 0,
             freed_directories: 0,
@@ -108,7 +169,18 @@ pub fn evict_least_recently_used(directory: &OwnedFd, request: &Eviction<'_>) ->
             removed_files: 0,
             stopped: false,
         };
-        walk_tree(directory, &root, Changed::default(), &mut removal);
+        if removal.cutoff.is_some() {
+            walk_tree(directory, &root, Changed::default(), &mut removal);
+        }
+        if first_bytes < need && !removal.stopped && !removal.enough() {
+            // Count any space freed by emptied directories before setting the outside cutoff.
+            let outside_need = need - first_bytes.max(removal.freed_toward_goal());
+            removal.cutoff = cutoff(&minutes, outside_need);
+            removal.walking_first = false;
+            if removal.cutoff.is_some() {
+                walk_tree(directory, &root, Changed::default(), &mut removal);
+            }
+        }
         let freed = removal.freed.saturating_add(removal.freed_directories);
         evicted.removed_files = evicted.removed_files.saturating_add(removal.removed_files);
         evicted.removed_bytes = evicted.removed_bytes.saturating_add(freed);
@@ -116,7 +188,7 @@ pub fn evict_least_recently_used(directory: &OwnedFd, request: &Eviction<'_>) ->
         if removal.stopped {
             evicted.stopped = true;
         }
-        let enough = removal.freed >= need;
+        let enough = removal.enough();
         evicted.failed_files = widened(failed.len()).unwrap_or(u64::MAX);
         if evicted.stopped || enough || failed.len() == failed_before {
             return evicted;
@@ -169,6 +241,10 @@ fn is_protected(request: &Eviction<'_>, metadata: &Stat) -> bool {
     identity(metadata).is_some_and(|identity| request.protected.contains(&identity))
 }
 
+fn below_first(request: &Eviction<'_>, metadata: &Stat, parent_first: bool) -> bool {
+    parent_first || identity(metadata).is_some_and(|identity| request.first.contains(&identity))
+}
+
 fn is_kept(request: &Eviction<'_>, name: &CStr, top: bool) -> bool {
     top && request
         .keep
@@ -180,24 +256,25 @@ fn is_kept(request: &Eviction<'_>, name: &CStr, top: bool) -> bool {
 struct Measure<'a, 'r> {
     request: &'a Eviction<'r>,
     failed: &'a HashSet<(u64, u64)>,
-    /// Files with several names already counted.
-    linked: HashSet<(u64, u64)>,
+    /// Files with several names already counted, and the tier of their first name.
+    linked: HashMap<(u64, u64), bool>,
     total: u64,
     minutes: BTreeMap<i64, u64>,
+    first_minutes: BTreeMap<i64, u64>,
     stopped: bool,
 }
 
 impl TreeVisitor for Measure<'_, '_> {
-    type Frame = ();
+    type Frame = bool;
 
     fn entry(
         &mut self,
-        _: &mut (),
+        first: &mut bool,
         _: BorrowedFd<'_>,
         name: &CStr,
         top: bool,
         metadata: &Stat,
-    ) -> Next<()> {
+    ) -> Next<bool> {
         if is_directory(metadata) {
             if is_protected(self.request, metadata) {
                 return Next::Skip;
@@ -207,11 +284,17 @@ impl TreeVisitor for Measure<'_, '_> {
                 self.stopped = true;
                 return Next::Abandon;
             }
-            return Next::Enter(());
+            return Next::Enter(below_first(self.request, metadata, *first));
         }
         let identity = identity(metadata);
-        if metadata.st_nlink > 1 && !identity.is_some_and(|identity| self.linked.insert(identity)) {
-            return Next::Skip;
+        if metadata.st_nlink > 1 {
+            let Some(identity) = identity else {
+                return Next::Skip;
+            };
+            let Entry::Vacant(entry) = self.linked.entry(identity) else {
+                return Next::Skip;
+            };
+            entry.insert(*first);
         }
         let bytes = allocated(metadata);
         self.total = self.total.saturating_add(bytes);
@@ -220,27 +303,33 @@ impl TreeVisitor for Measure<'_, '_> {
         {
             return Next::Skip;
         }
-        let minute = self.minutes.entry(last_used_minute(metadata)).or_default();
+        let minutes = if *first {
+            &mut self.first_minutes
+        } else {
+            &mut self.minutes
+        };
+        let minute = minutes.entry(last_used_minute(metadata)).or_default();
         *minute = minute.saturating_add(bytes);
         Next::Skip
     }
 }
 
-/// Whether the removing walk removed anything from an open directory, and the bytes the
-/// directory itself holds.
+/// An open directory's tier and size, and whether the walk removed anything from it.
 #[derive(Default)]
 struct Changed {
     removed: bool,
     bytes: u64,
+    first: bool,
 }
 
 /// The removing walk: the files up to the cutoff, then the directories that leaves empty.
 struct Removal<'a, 'r> {
     request: &'a Eviction<'r>,
     failed: &'a mut HashSet<(u64, u64)>,
-    cutoff: i64,
-    /// What is still to free from files last used in the cutoff minute.
-    cutoff_bytes: u64,
+    linked: &'a HashMap<(u64, u64), bool>,
+    /// The current tier's cutoff minute and the bytes still to free within it.
+    cutoff: Option<(i64, u64)>,
+    walking_first: bool,
     need: u64,
     freed: u64,
     freed_directories: u64,
@@ -258,9 +347,22 @@ impl Removal<'_, '_> {
         !self.stopped
     }
 
-    fn chosen(&self, metadata: &Stat) -> bool {
-        let minute = last_used_minute(metadata);
-        minute < self.cutoff || (minute == self.cutoff && self.cutoff_bytes > 0)
+    fn chosen(&self, minute: i64, first: bool) -> bool {
+        first == self.walking_first
+            && self
+                .cutoff
+                .is_some_and(|(cutoff, bytes)| minute < cutoff || (minute == cutoff && bytes > 0))
+    }
+
+    fn freed_toward_goal(&self) -> u64 {
+        match self.request.goal {
+            Goal::Bounded { .. } => self.freed,
+            Goal::Free(_) => self.freed.saturating_add(self.freed_directories),
+        }
+    }
+
+    fn enough(&self) -> bool {
+        self.freed_toward_goal() >= self.need
     }
 }
 
@@ -275,7 +377,7 @@ impl TreeVisitor for Removal<'_, '_> {
         top: bool,
         metadata: &Stat,
     ) -> Next<Changed> {
-        if self.freed >= self.need {
+        if self.enough() {
             return Next::Finish;
         }
         if is_directory(metadata) {
@@ -288,6 +390,7 @@ impl TreeVisitor for Removal<'_, '_> {
             return Next::Enter(Changed {
                 removed: false,
                 bytes: allocated(metadata),
+                first: below_first(self.request, metadata, frame.first),
             });
         }
         if is_kept(self.request, name, top) {
@@ -298,7 +401,11 @@ impl TreeVisitor for Removal<'_, '_> {
             return Next::Skip;
         }
         let other_name = identity.is_some_and(|identity| self.removed_linked.contains(&identity));
-        if !other_name && !self.chosen(metadata) {
+        let first = identity
+            .and_then(|identity| self.linked.get(&identity).copied())
+            .unwrap_or(frame.first);
+        let minute = last_used_minute(metadata);
+        if !other_name && !self.chosen(minute, first) {
             return Next::Skip;
         }
         if !self.may_continue() {
@@ -320,8 +427,11 @@ impl TreeVisitor for Removal<'_, '_> {
                 }
                 let bytes = allocated(metadata);
                 self.freed = self.freed.saturating_add(bytes);
-                if last_used_minute(metadata) == self.cutoff {
-                    self.cutoff_bytes = self.cutoff_bytes.saturating_sub(bytes);
+                if first == self.walking_first
+                    && let Some((cutoff, cutoff_bytes)) = &mut self.cutoff
+                    && minute == *cutoff
+                {
+                    *cutoff_bytes = cutoff_bytes.saturating_sub(bytes);
                 }
             }
             Err(Errno::NOENT) => {}
@@ -415,13 +525,7 @@ mod tests {
     fn evict(path: &Path, above: u64, down_to: u64) -> Evicted {
         evict_least_recently_used(
             &opened(path),
-            &Eviction {
-                above,
-                down_to,
-                keep: &["CACHEDIR.TAG"],
-                protected: &[],
-                may_continue: &|| true,
-            },
+            &Eviction::bounded(above, down_to, &["CACHEDIR.TAG"], &[], &|| true),
         )
     }
 
@@ -429,6 +533,84 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let cache = directory(&temporary.path().join("cache"));
         (temporary, cache)
+    }
+
+    #[test]
+    fn eviction_frees_the_requested_bytes_and_leaves_newer_files() {
+        let (_temporary, cache) = cache();
+        let newest = file(&cache.join("newest"), HOUR);
+        let older = file(&cache.join("older"), 3 * HOUR);
+        let oldest = file(&cache.join("oldest"), 4 * HOUR);
+        let newer = file(&cache.join("newer"), 2 * HOUR);
+        let requested = allocated(&oldest) + 1;
+        let expected = allocated_sum(&[&oldest, &older]);
+
+        let evicted = evict_least_recently_used(
+            &opened(&cache),
+            &Eviction::free(requested, &[], &[], &|| true),
+        );
+
+        assert!(evicted.removed_bytes >= requested);
+        assert_eq!(evicted.removed_bytes, expected);
+        assert_eq!(evicted.removed_files, 2);
+        assert!(!oldest.exists() && !older.exists());
+        assert!(newer.exists() && newest.exists());
+    }
+
+    #[test]
+    fn eviction_takes_files_below_preferred_directories_first() {
+        #[derive(Debug)]
+        enum Case {
+            FreeWithinPreferred,
+            FreeBeyondPreferred,
+            BoundedBeyondPreferred,
+            PreferredOutsideCache,
+        }
+
+        for (case, stays) in [
+            (Case::FreeWithinPreferred, [false, true, true, true]),
+            (Case::FreeBeyondPreferred, [false, false, false, true]),
+            (Case::BoundedBeyondPreferred, [false, false, false, true]),
+            (Case::PreferredOutsideCache, [true, true, false, true]),
+        ] {
+            let (temporary, cache) = cache();
+            let first = directory(&cache.join("first"));
+            let nested = directory(&first.join("nested"));
+            let outside = directory(&temporary.path().join("outside"));
+            let first_older = file(&nested.join("older"), 2 * HOUR);
+            let first_newer = file(&first.join("newer"), HOUR);
+            let oldest = file(&cache.join("oldest"), 4 * HOUR);
+            let older = file(&cache.join("older"), 3 * HOUR);
+            let first_file_bytes = allocated_sum(&[&first_older, &first_newer]);
+            let first_size = first_file_bytes + allocated_sum(&[&first, &nested]);
+            let total = first_size + allocated_sum(&[&oldest, &older]);
+            let preferred = match case {
+                Case::PreferredOutsideCache => &outside,
+                _ => &first,
+            };
+            let metadata = fs::symlink_metadata(preferred).unwrap();
+            let identities = [(metadata.dev(), metadata.ino())];
+            let request = match case {
+                Case::FreeWithinPreferred => {
+                    Eviction::free(allocated(&first_older), &[], &[], &|| true)
+                }
+                Case::FreeBeyondPreferred => Eviction::free(first_size + 1, &[], &[], &|| true),
+                Case::BoundedBeyondPreferred => {
+                    Eviction::bounded(total - 1, total - first_file_bytes - 1, &[], &[], &|| true)
+                }
+                Case::PreferredOutsideCache => {
+                    Eviction::free(allocated(&oldest), &[], &[], &|| true)
+                }
+            };
+
+            evict_least_recently_used(&opened(&cache), &request.first(&identities));
+
+            for (path, stays) in [first_older, first_newer, oldest, older].iter().zip(stays) {
+                assert_eq!(path.exists(), stays, "{case:?}: {}", path.display());
+            }
+            assert_eq!(first.is_dir(), stays[0] || stays[1], "{case:?}");
+            assert!(cache.is_dir(), "{case:?}");
+        }
     }
 
     #[test]
@@ -625,13 +807,7 @@ mod tests {
 
         let evicted = evict_least_recently_used(
             &opened(&cache),
-            &Eviction {
-                above: 0,
-                down_to: 0,
-                keep: &[],
-                protected: &[(metadata.dev(), metadata.ino())],
-                may_continue: &|| true,
-            },
+            &Eviction::bounded(0, 0, &[], &[(metadata.dev(), metadata.ino())], &|| true),
         );
 
         assert_eq!(evicted.bytes_before, total);
@@ -653,13 +829,7 @@ mod tests {
 
         let evicted = evict_least_recently_used(
             &opened(&cache),
-            &Eviction {
-                above: 0,
-                down_to: 0,
-                keep: &[],
-                protected: &[],
-                may_continue: &|| files.iter().all(|path| path.exists()),
-            },
+            &Eviction::bounded(0, 0, &[], &[], &|| files.iter().all(|path| path.exists())),
         );
 
         assert!(evicted.stopped);

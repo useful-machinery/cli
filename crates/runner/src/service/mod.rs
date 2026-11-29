@@ -651,6 +651,67 @@ impl KeptRunPass {
         .await
         .ok()
     }
+
+    /// Reclaims only from build caches, on the blocking pool and between guarded steps.
+    async fn reclaim(&self, disk: &DiskReclaim) {
+        let Some(reading) = disk.reading.published().filter(|reading| reading.low) else {
+            return;
+        };
+        let bytes = reading
+            .minimum_free_bytes
+            .saturating_mul(2)
+            .saturating_sub(reading.available_bytes);
+        let work_root = Arc::clone(&self.work_root);
+        let stopping = Arc::clone(&self.stopping);
+        let eviction = Arc::clone(&self.build_caches);
+        let recorder = Arc::clone(&self.recorder);
+        let result = tokio::task::spawn_blocking(move || {
+            let fence = useful_execution::StepFence::open(work_root.step_fence_path())?;
+            build_caches::reclaim_build_caches(
+                &eviction.caches,
+                &eviction.protected,
+                &fence,
+                bytes,
+                &|| !stopping.load(Ordering::Acquire),
+                &recorder,
+            )
+        })
+        .await;
+        let stopping = self.stopping.load(Ordering::Acquire);
+        let (outcome, removed_bytes) = match result {
+            Ok(Ok(reclaim)) => (reclaim.outcome(stopping), reclaim.removed_bytes()),
+            Ok(Err(error)) if !stopping => (Some(disk::ReclaimOutcome::failed(error.kind())), 0),
+            Err(error) if !stopping => {
+                let kind = std::io::Error::from(error).kind();
+                (Some(disk::ReclaimOutcome::failed(kind)), 0)
+            }
+            _ => (None, 0),
+        };
+        if let Some(outcome) = outcome {
+            disk.reading
+                .record_reclaim(&reading, outcome, &disk.events, &disk.recorder);
+        }
+        if removed_bytes > 0 {
+            disk.signals.read_now.notify_one();
+        }
+    }
+}
+
+struct DiskReclaim {
+    reading: disk::DiskReadingHandle,
+    signals: Arc<disk::ReclaimSignals>,
+    events: Arc<history::EventLog>,
+    recorder: Arc<Recorder>,
+}
+
+impl DiskReclaim {
+    async fn next(reclaim: Option<&Self>) -> &Self {
+        let Some(reclaim) = reclaim else {
+            return std::future::pending().await;
+        };
+        reclaim.signals.low_reading.notified().await;
+        reclaim
+    }
 }
 
 /// What a kept-run pass evicts from its build caches with.
@@ -681,6 +742,7 @@ impl KeptRunSchedule {
         sleeper: Arc<dyn Sleeper>,
         recorder: Arc<Recorder>,
         requests: tokio::sync::mpsc::Receiver<KeptRunRequest>,
+        reclaim: Option<DiskReclaim>,
     ) {
         let (work_root, run_ended, fence) = {
             let manager = assignment_manager
@@ -728,6 +790,7 @@ impl KeptRunSchedule {
                                 break;
                             }
                         }
+                        disk = DiskReclaim::next(reclaim.as_ref()) => pass.reclaim(disk).await,
                         () = &mut hour => {
                             pass.run().await;
                             break;
@@ -1247,17 +1310,24 @@ async fn connection_loop_with_work_root(
         live_status = live_status.with_disk(reading.clone());
     }
     let live_status = Arc::new(live_status);
+    let disk_reclaim = disk_reading.clone().map(|reading| DiskReclaim {
+        reading,
+        signals: Arc::default(),
+        events: Arc::clone(live_status.events()),
+        recorder: Arc::clone(&recorder),
+    });
     // The monitor reads the work root's disk from here until the loop returns.
     let _disk_monitor = disk
-        .zip(disk_reading.clone())
-        .map(|(dependencies, reading)| {
+        .zip(disk_reclaim.as_ref())
+        .map(|(dependencies, reclaim)| {
             disk::DiskMonitor::start(
                 dependencies,
-                reading,
+                reclaim.reading.clone(),
                 config.assignment().work_root().to_owned(),
                 config.minimum_free_disk_bytes(),
                 Arc::clone(live_status.events()),
                 Arc::clone(&recorder),
+                Arc::clone(&reclaim.signals),
             )
         });
     recorder.set_dropped_record_observer(Arc::<history::EventLog>::clone(live_status.events()));
@@ -1274,7 +1344,8 @@ async fn connection_loop_with_work_root(
     // The offer rule declines new runs while the monitor's reading is low, and a running
     // run holds its next step while it is: a single-workflow run on the monitor's reading,
     // a tree run's `useful` commands on the same disk and minimum, which they read
-    // themselves and are given only above 0.
+    // themselves and are given only above 0. When the gate is enabled, both execution
+    // paths also take the work root's step fence.
     let assignment_dependencies = match disk_reading {
         Some(reading) => {
             // The configuration already refuses what `RunnerDiskGate::new` refuses: its work
@@ -1287,7 +1358,9 @@ async fn connection_loop_with_work_root(
                 )
                 .ok(),
             };
-            assignment_dependencies.with_disk(reading, tree_gate)
+            assignment_dependencies
+                .with_disk(reading, tree_gate)
+                .map_err(work_root_service_error)?
         }
         None => assignment_dependencies,
     };
@@ -1414,6 +1487,7 @@ async fn connection_loop_with_work_root(
         Arc::clone(&sleeper),
         Arc::clone(&recorder),
         kept_run_requests,
+        disk_reclaim,
     );
     let mut opening_sequence = 1;
     let sequence = Sequence::new(2);
@@ -2671,6 +2745,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::DrainExit;
+    use super::disk;
     use super::drain_stop::DRAIN_RETRY_INTERVAL;
     use super::sequence_overflow;
     use super::source::{
@@ -2686,7 +2761,8 @@ mod tests {
         fixture_sleeper, guarded_processes, holding_step_workflow, observation_acknowledgement,
         offer_assignment_after_handshake, process_exists, require_internal_worker_executable,
         run_fixture_git, scripted_connector, sleep_request, terminal_observation_acknowledgement,
-        welcome, welcome_with_pong_timeout, welcome_with_registration_mode, with_watchdog,
+        welcome, welcome_with_pong_timeout, welcome_with_registration_mode, with_bound,
+        with_watchdog,
     };
     use super::workspace::{
         CleanupCancellation, CleanupSleeper, OwnedTree, TreeRemover, WorkRootHook, WorkRootLease,
@@ -4075,6 +4151,12 @@ mod tests {
         _shutdown: ControlledShutdownTrigger,
     }
 
+    struct KeptRunWorkflow<'a> {
+        yaml: &'a str,
+        minimum: u64,
+        disk: disk::DiskMonitorDependencies,
+    }
+
     impl KeptRunService {
         /// `age` is how old the kept directory is by the service's clock when it starts.
         async fn start(age: time::Duration, offer_assignment: bool) -> Self {
@@ -4087,8 +4169,27 @@ mod tests {
             offer_assignment: bool,
             cache: Option<FilledCache>,
         ) -> Self {
+            Self::start_with_workflow(age, offer_assignment, cache, None).await
+        }
+
+        async fn start_with_workflow(
+            age: time::Duration,
+            offer_assignment: bool,
+            cache: Option<FilledCache>,
+            workflow: Option<KeptRunWorkflow<'_>>,
+        ) -> Self {
             let (listener, endpoint) = fixture_listener().await;
-            let fixture = RotationFixture::without_pending(&endpoint);
+            let mut fixture = RotationFixture::without_pending(&endpoint);
+            let disk = workflow.map(|workflow| {
+                let source = fixture._root.path().join("source");
+                fs::write(source.join("workflow.yaml"), workflow.yaml).unwrap();
+                let mut raw: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&fixture.config_path).unwrap()).unwrap();
+                raw["minimumFreeDiskBytes"] = workflow.minimum.into();
+                fs::write(&fixture.config_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+                fixture.config = Config::load(&fixture.config_path).unwrap();
+                workflow.disk
+            });
             let config = match &cache {
                 Some(cache) => fixture
                     .config
@@ -4102,6 +4203,7 @@ mod tests {
                 sleeper.utc_now() - age,
             );
             let (source_broker, offer) = fixture.accepted_source();
+            let start = disk.is_some().then(|| assignment_start_frames(&offer));
             let offer = offer_assignment.then_some(offer);
             let (cloud, mut sent) = tokio::sync::mpsc::unbounded_channel::<Message>();
             let (connected_sent, connected) = tokio::sync::oneshot::channel();
@@ -4127,6 +4229,12 @@ mod tests {
                         socket
                     }
                 };
+                let mut authorization = if let Some((start, authorization)) = start {
+                    socket.send(start).await.unwrap();
+                    Some(authorization)
+                } else {
+                    None
+                };
                 connected_sent.send(()).unwrap();
                 loop {
                     tokio::select! {
@@ -4139,6 +4247,14 @@ mod tests {
                                     acknowledge_runner_frame(&mut socket, &frame, "acknowledge")
                                         .await;
                                 }
+                                if frame["type"] == "execution_started"
+                                    && let Some(authorization) = authorization.take()
+                                {
+                                    socket.send(authorization).await.unwrap();
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                socket.send(Message::Pong(payload)).await.unwrap();
                             }
                             Some(Ok(_)) => {}
                             _ => break,
@@ -4146,13 +4262,28 @@ mod tests {
                     }
                 }
             });
-            let (task, capture, shutdown) = spawn_service_with_join_key(
+            let (recorder, capture) = test_recorder("rbt_00000000000000000000000001");
+            let (mut runner_shutdown, shutdown) = controlled_shutdown();
+            let mut dependencies = super::fixture_loop_dependencies(
                 config,
+                deterministic_frame_source(),
                 sleeper,
+                recorder,
                 Some(source_broker),
-                None,
-                JoinKeyMode::None,
-            );
+            )
+            .unwrap();
+            dependencies.disk = disk;
+            let task = tokio::spawn(async move {
+                super::run_connection_loop_with_filesystem(
+                    dependencies,
+                    &super::WebSocketConnector,
+                    super::Backoff::new(),
+                    runner_shutdown.as_mut(),
+                    WorkspaceFilesystem::testing(),
+                    JoinKeyMode::None,
+                )
+                .await
+            });
             Self {
                 socket: fixture.config.control_socket_path().unwrap().to_owned(),
                 _fixture: fixture,
@@ -4375,6 +4506,7 @@ mod tests {
             super::BuildCache {
                 path: self.path.clone(),
                 maximum_bytes: self.maximum_bytes,
+                evict_first: Vec::new(),
             }
         }
 
@@ -4384,11 +4516,16 @@ mod tests {
 
         /// What the files below the cache's `path` occupy.
         fn occupied(&self) -> u64 {
+            Self::occupied_at(&self.path).unwrap()
+        }
+
+        fn occupied_at(path: &Path) -> std::io::Result<u64> {
             use std::os::unix::fs::MetadataExt as _;
-            fs::read_dir(&self.path)
-                .unwrap()
-                .map(|entry| entry.unwrap().metadata().unwrap().blocks() * 512)
-                .sum()
+            fs::read_dir(path)?.try_fold(0_u64, |sum, entry| match entry?.metadata() {
+                Ok(metadata) => Ok(sum + metadata.blocks() * 512),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(sum),
+                Err(error) => Err(error),
+            })
         }
     }
 
@@ -4531,6 +4668,311 @@ mod tests {
         let _after_the_run = service.pass_ended().await;
 
         service.assert_evicted();
+        service.end().await;
+    }
+
+    struct CacheDiskReader {
+        cache: PathBuf,
+        capacity: u64,
+    }
+
+    impl disk::DiskReader for CacheDiskReader {
+        fn read(&self, _: &Path) -> std::io::Result<useful_execution::DiskSpace> {
+            Ok(useful_execution::DiskSpace {
+                available_bytes: self
+                    .capacity
+                    .saturating_sub(FilledCache::occupied_at(&self.cache)?),
+                total_bytes: self.capacity,
+            })
+        }
+    }
+
+    struct LowDiskReclaim {
+        service: KeptRunService,
+        root: tempfile::TempDir,
+        reads: tokio::sync::mpsc::UnboundedReceiver<(Duration, SleepRelease)>,
+    }
+
+    impl LowDiskReclaim {
+        const MINIMUM: u64 = 64 * 1024;
+
+        async fn start() -> Self {
+            require_internal_worker_executable();
+            let root = tempfile::tempdir().unwrap();
+            let cache = FilledCache::new(false);
+            let first_result = root.path().join("first-result");
+            let release = root.path().join("finish-first");
+            let second_result = root.path().join("second-result");
+            let artifact = cache.path.join("new-artifact");
+            let first = format!(
+                "dd if=/dev/zero of='{}' bs=65536 count=2 2>/dev/null && \
+                 printf 'first result' >'{}' && \
+                 while [ ! -f '{}' ]; do sleep 0.01; done",
+                artifact.display(),
+                first_result.display(),
+                release.display(),
+            );
+            let second = format!(
+                "cat '{}' >'{}'",
+                first_result.display(),
+                second_result.display(),
+            );
+            let first = serde_json::json!(["sh", "-c", first]);
+            let second = serde_json::json!(["sh", "-c", second]);
+            let workflow = format!(
+                "schemaVersion: 1\nsteps:\n  first:\n    kind: cmd\n    command:\n      argv: {first}\n  second:\n    kind: cmd\n    dependsOn: [first]\n    command:\n      argv: {second}\n"
+            );
+            let reader = Arc::new(CacheDiskReader {
+                cache: cache.path.clone(),
+                capacity: cache.occupied() + 5 * Self::MINIMUM / 2,
+            });
+            let (sleeper, reads) = controlled_sleeper();
+            let monitor = disk::DiskMonitorDependencies { reader, sleeper };
+            let mut fixture = Self {
+                service: KeptRunService::start_with_workflow(
+                    3 * time::Duration::DAY,
+                    true,
+                    Some(cache),
+                    Some(KeptRunWorkflow {
+                        yaml: &workflow,
+                        minimum: Self::MINIMUM,
+                        disk: monitor,
+                    }),
+                )
+                .await,
+                root,
+                reads,
+            };
+            fixture.service.connected().await;
+            fixture.wait_for_file(&first_result).await;
+            fixture
+        }
+
+        async fn wait_for_file(&self, path: &Path) {
+            with_watchdog(async {
+                let sleeper = fixture_sleeper();
+                while !path.exists() {
+                    sleeper.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|expiry| panic!("command did not write {}: {expiry}", path.display()));
+        }
+
+        async fn read_ended(&mut self) -> SleepRelease {
+            with_watchdog(sleep_request(&mut self.reads, Duration::from_secs(30)))
+                .await
+                .expect("disk monitor did not issue its next sleep")
+        }
+
+        async fn finish(mut self, mut read: SleepRelease) -> KeptRunService {
+            // The schedule handles pending low readings before its hour elapses. Let
+            // that happen while the first step still holds the fence, then leave the
+            // monitor asleep until the second step has been held by the low reading.
+            self.service.pass_ended().await.release();
+            let _hour = self.service.pass_ended().await;
+            fs::write(self.root.path().join("finish-first"), b"").unwrap();
+            let captured = &self.service.capture;
+            with_watchdog(captured.wait_for_event("runner.step_execution"))
+                .await
+                .expect("first step did not settle");
+            let first = captured.event("runner.step_execution");
+            assert_eq!(first["um.step.id"], "first");
+            assert_eq!(first["um.outcome"], "success");
+            self.second_step_held().await;
+            let recovered = |capture: &TestCapture| {
+                capture.records().into_iter().any(|record| {
+                    record["event.name"] == "runner.disk_space" && record["um.disk.state"] == "ok"
+                })
+            };
+            // Give the guarded step time to leave its fence and release several subsequent
+            // monitor reads, so failure cannot mean that we only read while it was active.
+            for _ in 0..3 {
+                fixture_sleeper().sleep(Duration::from_millis(100)).await;
+                if !self.service.evicted().is_empty() {
+                    break;
+                }
+                read.release();
+                read = with_watchdog(sleep_request(&mut self.reads, Duration::from_secs(30)))
+                    .await
+                    .expect("disk monitor did not continue reading");
+            }
+            assert!(
+                !self.service.evicted().is_empty(),
+                "cache did not free space between steps"
+            );
+            // The next read after progress is immediate, regardless of the cadence.
+            with_watchdog(async {
+                let sleeper = fixture_sleeper();
+                while !recovered(captured) {
+                    sleeper.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("monitor did not reread the disk after reclaim");
+            assert!(self.service.cache().files() <= CACHE_FILES);
+            // Even at the largest watchdog scale, this expires before the step gate's
+            // normal 30-second retry.
+            let second = with_bound(Duration::from_secs(5), async {
+                let sleeper = fixture_sleeper();
+                loop {
+                    if let Some(second) = captured.events().into_iter().find(|record| {
+                        record["event.name"] == "runner.step_execution"
+                            && record["um.step.id"] == "second"
+                    }) {
+                        return second;
+                    }
+                    sleeper.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("second step did not finish on the recovered disk");
+            assert_eq!(second["um.attempt.id"], first["um.attempt.id"]);
+            assert_eq!(second["um.outcome"], "success");
+            for file in ["first-result", "second-result"] {
+                assert_eq!(
+                    fs::read(self.root.path().join(file)).unwrap(),
+                    b"first result"
+                );
+            }
+            self.service.assert_kept();
+            assert_eq!(self.service.evicted().len(), 1);
+            self.service
+        }
+
+        async fn disk_events(
+            service: &KeptRunService,
+        ) -> Vec<crate::control_protocol::OverviewEvent> {
+            use crate::control_protocol::OverviewAnswer;
+
+            let socket = service.socket.clone();
+            let answer = tokio::task::spawn_blocking(move || {
+                crate::control_client::request_overview(&socket)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let OverviewAnswer::Overview(overview) = answer else {
+                panic!("the serving process refused the overview: {answer:?}");
+            };
+            overview.events
+        }
+
+        async fn status_disk(service: &KeptRunService) -> Box<crate::control_protocol::StatusDisk> {
+            let Response::Status(status) =
+                request_control(service.socket.clone(), Operation::Status).await
+            else {
+                panic!("the serving process refused status");
+            };
+            status.disk.expect("the disk monitor published a reading")
+        }
+
+        async fn second_step_held(&self) {
+            use crate::control_protocol::{AssignmentAnswer, AssignmentQuery};
+            let socket = self.service.socket.clone();
+            let query = AssignmentQuery {
+                assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abh".to_owned(),
+                run: Vec::new(),
+                step: None,
+            };
+            with_watchdog(async {
+                let sleeper = fixture_sleeper();
+                loop {
+                    let (socket, query) = (socket.clone(), query.clone());
+                    let answer = tokio::task::spawn_blocking(move || {
+                        crate::control_client::request_assignment(&socket, &query)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    if let AssignmentAnswer::Assignment(detail) = answer
+                        && let Some(run) = detail.run
+                        && run
+                            .steps
+                            .iter()
+                            .any(|step| step.id == "second" && step.state == "starting")
+                    {
+                        return;
+                    }
+                    sleeper.sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the low disk did not hold the second step at its start");
+        }
+    }
+
+    // SC-RUNNERDISK-3: reclaim space from a cache under its bound between command steps.
+    #[tokio::test]
+    async fn low_disk_reclaim_starts_the_next_step_on_the_same_attempt() {
+        let mut fixture = LowDiskReclaim::start().await;
+        fixture.read_ended().await.release();
+        let low_read_ended = fixture.read_ended().await;
+        fixture.finish(low_read_ended).await.end().await;
+    }
+
+    // SC-RUNNERDISK-3: the first command holds its cache files until it leaves its fence.
+    #[tokio::test]
+    async fn low_disk_reclaim_leaves_cache_files_alone_while_a_step_executes() {
+        use crate::control_protocol::{DiskReclaimCause, OpenWord, RunnerEventKind};
+
+        let mut fixture = LowDiskReclaim::start().await;
+        let mut read = fixture.read_ended().await;
+        let short_kind = OpenWord::Known(RunnerEventKind::DiskReclaimShort);
+        for count in 1..=3 {
+            read.release();
+            read = fixture.read_ended().await;
+            // Wait for this reclaim before releasing another read, which can otherwise
+            // coalesce with the pending notification.
+            with_watchdog(async {
+                while !LowDiskReclaim::disk_events(&fixture.service)
+                    .await
+                    .iter()
+                    .any(|event| event.kind == short_kind && event.count >= count)
+                {
+                    fixture_sleeper().sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reclaim did not report the held step fence");
+            assert_eq!(fixture.service.cache().files(), CACHE_FILES + 1);
+            assert!(fixture.service.evicted().is_empty());
+            assert!(!fixture.root.path().join("second-result").exists());
+        }
+        let events = LowDiskReclaim::disk_events(&fixture.service).await;
+        let short: Vec<_> = events
+            .into_iter()
+            .filter(|event| event.kind == short_kind)
+            .collect();
+        let [short] = short.as_slice() else {
+            panic!("expected one disk reclaim shortfall: {short:?}");
+        };
+        assert_eq!(
+            short.reclaim_cause,
+            Some(OpenWord::Known(DiskReclaimCause::StepsRunning))
+        );
+        assert_eq!(short.count, 3);
+        assert_eq!(short.minimum_free_bytes, Some(LowDiskReclaim::MINIMUM));
+        assert!(
+            short
+                .available_bytes
+                .is_some_and(|bytes| bytes < LowDiskReclaim::MINIMUM)
+        );
+        let disk = LowDiskReclaim::status_disk(&fixture.service).await;
+        assert_eq!(disk.reclaim_short, Some(DiskReclaimCause::StepsRunning));
+
+        let service = fixture.finish(read).await;
+        assert!(
+            LowDiskReclaim::disk_events(&service)
+                .await
+                .into_iter()
+                .any(|event| {
+                    event.kind == OpenWord::Known(RunnerEventKind::DiskReclaimed)
+                        && event.removed_bytes.is_some_and(|bytes| bytes > 0)
+                })
+        );
+        let disk = LowDiskReclaim::status_disk(&service).await;
+        assert_eq!(disk.reclaim_short, None);
         service.end().await;
     }
 
@@ -7136,15 +7578,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn abrupt_serving_owner_death_terminates_guarded_processes() {
-        let temporary = tempfile::tempdir().expect("create owner-death fixture root");
-        // The step's shell leads its guarded process group and holds a descendant in it.
-        let record = temporary.path().join("guarded-processes");
-        let (source, work) =
-            materialize_accepted_source(temporary.path(), &holding_step_workflow(&record));
-        let offer = accepted_assignment_offer(&source);
-        let Message::Text(encoded) = &offer else {
+    fn assignment_start_frames(offer: &Message) -> (Message, Message) {
+        let Message::Text(encoded) = offer else {
             panic!("assignment offer fixture should be text");
         };
         let offered: serde_json::Value =
@@ -7166,6 +7601,21 @@ mod tests {
             "cmsg_01k0z6r1w8f4jy2m7q9v3x5abr",
             identity("eff_01k0z6r1w8f4jy2m7q9v3x5abk"),
         );
+        (
+            cloud_frame("assignment_start", "cmsg_01k0z6r1w8f4jy2m7q9v3x5abn", start),
+            authorization,
+        )
+    }
+
+    #[tokio::test]
+    async fn abrupt_serving_owner_death_terminates_guarded_processes() {
+        let temporary = tempfile::tempdir().expect("create owner-death fixture root");
+        // The step's shell leads its guarded process group and holds a descendant in it.
+        let record = temporary.path().join("guarded-processes");
+        let (source, work) =
+            materialize_accepted_source(temporary.path(), &holding_step_workflow(&record));
+        let offer = accepted_assignment_offer(&source);
+        let (start, authorization) = assignment_start_frames(&offer);
 
         let (listener, endpoint) = fixture_listener().await;
         let mut owner = ServingOwner::spawn(temporary.path(), &endpoint, &source, &work);
@@ -7185,11 +7635,7 @@ mod tests {
             .await
             .expect("acknowledge assignment acceptance");
         socket
-            .send(cloud_frame(
-                "assignment_start",
-                "cmsg_01k0z6r1w8f4jy2m7q9v3x5abn",
-                start,
-            ))
+            .send(start)
             .await
             .expect("start the accepted assignment");
         let (leader, descendant) = with_watchdog(serve_started_assignment(

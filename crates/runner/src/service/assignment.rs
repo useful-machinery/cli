@@ -1118,17 +1118,21 @@ impl AssignmentDependencies {
     /// running run's next step while it is: a single-workflow run's engine consults `disk`,
     /// and a tree run's `useful` commands are given `tree_gate`, the same disk and minimum,
     /// which they read themselves; none, when the minimum is 0, gives them nothing to hold
-    /// by. Call it after `with_tree_run`, whose dependencies carry the tree run's gate.
+    /// by. The enabled gate also gives both execution paths the work root's step fence.
+    /// Call it after `with_tree_run`, whose dependencies carry the gate and fence.
     pub(super) fn with_disk(
         mut self,
         disk: DiskReadingHandle,
         tree_gate: Option<RunnerDiskGate>,
-    ) -> Self {
+    ) -> Result<Self, super::workspace::WorkRootError> {
         self.disk = disk;
         if let Some(gate) = tree_gate {
-            self.tree_run = self.tree_run.with_disk_gate(gate);
+            self.tree_run = self
+                .tree_run
+                .with_disk_gate(gate, self.work_root.step_fence_path())
+                .map_err(|_| super::workspace::WorkRootError::UnsafeWorkRoot)?;
         }
-        self
+        Ok(self)
     }
 
     /// Executes published trees with `tree_run`.

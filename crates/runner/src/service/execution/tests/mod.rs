@@ -1,6 +1,7 @@
 // Runner execution and artifact delivery intentionally own separate broker fixtures;
 // their matching imports keep each test module independently readable.
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
@@ -15,10 +16,11 @@ use crate::service::test_support::{
     controlled_sleeper, fixture_run_view, require_internal_worker_executable, run_fixture_git,
     sleep_request, step_execution_transition, tree_fixture, with_watchdog,
 };
+use crate::service::{Sleeper, TokioSleeper};
 use useful_execution::{
     CommitFailure, CommitFailureClass, ExecutionSettlement, ObservedExecutions,
     RecoveryFailureKind, SettledExecution, StartGateReading, StartedExecution, StepFailureKind,
-    StepStartGate,
+    StepFence, StepStartGate,
 };
 use useful_runner_protocol::{MAXIMUM_ORDINARY_FRAME_BYTES, RunnerEnvelope, RunnerFrame};
 
@@ -1976,18 +1978,16 @@ async fn the_pairs_second_observer_sees_a_transition_after_the_runners_counted_i
     assert_eq!(*second.seen.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
 }
 
-/// A start gate finding the disk low at every read, telling the test of each read.
-struct LowDiskGate {
+/// A start gate with a fixed reading that tells the test of each read.
+struct ReportingStartGate {
+    reading: StartGateReading,
     reads: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
-impl StepStartGate for LowDiskGate {
+impl StepStartGate for ReportingStartGate {
     fn read(&self) -> StartGateReading {
         let _ = self.reads.send(());
-        StartGateReading::DiskLow {
-            available_bytes: 1024 * 1024 * 1024,
-            minimum_free_bytes: 5 * 1024 * 1024 * 1024,
-        }
+        self.reading
     }
 }
 
@@ -2048,7 +2048,13 @@ async fn a_single_workflow_runs_first_step_waits_at_a_low_disk_gate_until_cancel
     let marker = accepted_roots(&fixture.manager).0.join("marker");
     let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
     start_offered(&mut fixture.manager, &fixture.offer)
-        .with_start_gate(Arc::new(LowDiskGate { reads }))
+        .with_start_gate(Arc::new(ReportingStartGate {
+            reading: StartGateReading::DiskLow {
+                available_bytes: 1024 * 1024 * 1024,
+                minimum_free_bytes: 5 * 1024 * 1024 * 1024,
+            },
+            reads,
+        }))
         .spawn();
 
     with_watchdog(read.recv())
@@ -2098,4 +2104,92 @@ async fn a_single_workflow_runs_first_step_waits_at_a_low_disk_gate_until_cancel
         "{reports:#?}"
     );
     assert!(!marker.exists(), "the held step's command ran");
+}
+
+async fn step_fence_fixture() -> (tree_fixture::Fixture, Arc<StepFence>, PathBuf) {
+    let mut fixture = single_workflow_fixture(
+        "schemaVersion: 1\nsteps:\n  task:\n    kind: cmd\n    command:\n      argv: [sh, -c, 'touch started; while [ ! -f release ]; do sleep 0.01; done']\n",
+    );
+    let fence_path = fixture._temporary.path().join("step-fence");
+    std::fs::File::create(&fence_path).unwrap();
+    let fence = Arc::new(StepFence::open(fence_path).unwrap());
+    assert_eq!(
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
+    );
+    let workspace = accepted_roots(&fixture.manager).0;
+    (fixture, fence, workspace)
+}
+
+async fn wait_for_file(path: &Path) {
+    while !path.is_file() {
+        TokioSleeper.sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn release_fenced_command(fixture: &mut tree_fixture::Fixture, workspace: &Path) {
+    std::fs::write(workspace.join("release"), b"").unwrap();
+    wait_for_reports(&mut fixture.manager, |reports| {
+        reports.iter().any(|report| {
+            matches!(
+                report,
+                ExecutionReport::Transition { workflow_event, .. }
+                    if workflow_event["eventType"] == "step_state_changed"
+                        && workflow_event["stepId"] == "task"
+                        && workflow_event["to"] == "succeeded"
+            )
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_single_workflow_holds_the_step_fence_while_its_command_runs() {
+    let (mut fixture, fence, workspace) = step_fence_fixture().await;
+    start_offered(&mut fixture.manager, &fixture.offer)
+        .with_step_fence(Some(Arc::clone(&fence)))
+        .spawn();
+
+    with_watchdog(wait_for_file(&workspace.join("started")))
+        .await
+        .expect("the command did not start");
+    let excluded = fence.try_exclude().unwrap().is_some();
+    release_fenced_command(&mut fixture, &workspace).await;
+    assert!(
+        !excluded,
+        "the step fence was available while the command ran"
+    );
+}
+
+#[tokio::test]
+async fn a_single_workflow_waits_for_the_step_fence_before_starting_its_command() {
+    let (mut fixture, fence, workspace) = step_fence_fixture().await;
+    let exclusion = fence.try_exclude().unwrap().unwrap();
+    let started = workspace.join("started");
+    let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
+    start_offered(&mut fixture.manager, &fixture.offer)
+        .with_step_fence(Some(fence))
+        .with_start_gate(Arc::new(ReportingStartGate {
+            reading: StartGateReading::Open,
+            reads,
+        }))
+        .spawn();
+
+    let retried = with_watchdog(async {
+        tokio::select! {
+            _ = wait_for_file(&started) => false,
+            () = async {
+                read.recv().await.expect("the start gate was dropped unread");
+                read.recv().await.expect("the start gate was not read again");
+            } => !started.exists(),
+        }
+    })
+    .await
+    .expect("the step did not attempt to start");
+    drop(exclusion);
+    with_watchdog(wait_for_file(&started))
+        .await
+        .expect("the command did not start after the exclusion ended");
+    release_fenced_command(&mut fixture, &workspace).await;
+    assert!(retried, "the command started before the exclusion ended");
 }

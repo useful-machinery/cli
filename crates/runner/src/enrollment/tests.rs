@@ -247,6 +247,7 @@ fn operator_config_build_caches_is_judged_alike_by_schema_and_loader() {
     let cache = |path: &str| BuildCache {
         path: PathBuf::from(path),
         maximum_bytes: 1,
+        evict_first: Vec::new(),
     };
     let numbered = |count: usize| {
         (0..count)
@@ -256,11 +257,28 @@ fn operator_config_build_caches_is_judged_alike_by_schema_and_loader() {
     let sixteen = numbered(16);
     let seventeen = numbered(17);
     let fleet = "/var/lib/scherzo-cloud/build-cache/cargo-target";
+    let with_evict_first = |directories| {
+        Some(serde_json::json!([{"path": fleet, "maximumBytes": 1, "evictFirst": directories}]))
+    };
 
     let mut cases = vec![
         (None, Accepted(Vec::new())),
         (Some(serde_json::json!([])), Accepted(Vec::new())),
         (Some(entries(&[fleet])), Accepted(vec![cache(fleet)])),
+        (
+            with_evict_first(serde_json::json!([
+                "debug/incremental",
+                "release/incremental"
+            ])),
+            Accepted(vec![BuildCache {
+                evict_first: vec!["debug/incremental".into(), "release/incremental".into()],
+                ..cache(fleet)
+            }]),
+        ),
+        (
+            with_evict_first(serde_json::json!([])),
+            Accepted(vec![cache(fleet)]),
+        ),
         (
             Some(entries(&sixteen)),
             Accepted(sixteen.iter().map(|path| cache(path)).collect()),
@@ -282,6 +300,17 @@ fn operator_config_build_caches_is_judged_alike_by_schema_and_loader() {
         (Some(entries(&["/srv/cache/../work"])), Refused),
         (Some(entries(&["/srv/.."])), Refused),
     ];
+    for directories in [
+        serde_json::json!(["/srv/cache/debug"]),
+        serde_json::json!(["../work"]),
+        serde_json::json!(["debug/../.."]),
+        serde_json::json!([""]),
+        serde_json::json!([1]),
+        serde_json::Value::Null,
+        serde_json::json!(vec!["debug/incremental"; 17]),
+    ] {
+        cases.push((with_evict_first(directories), Refused));
+    }
     for maximum_bytes in [
         serde_json::json!(0),
         serde_json::json!(-1),

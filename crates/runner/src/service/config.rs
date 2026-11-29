@@ -59,6 +59,8 @@ impl Default for KeptRunBounds {
 pub(crate) struct BuildCache {
     pub(crate) path: PathBuf,
     pub(crate) maximum_bytes: u64,
+    /// Directories relative to the cache path whose files an eviction takes first.
+    pub(crate) evict_first: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -627,7 +629,11 @@ mod tests {
         let path = directory.path().join("cache");
         let cached = Host::with_member(Some((
             "buildCaches",
-            serde_json::json!([{"path": path, "maximumBytes": 1_073_741_824_u64}]),
+            serde_json::json!([{
+                "path": path,
+                "maximumBytes": 1_073_741_824_u64,
+                "evictFirst": ["debug/incremental", "release/incremental"]
+            }]),
         )));
         cached.enroll();
         assert_eq!(
@@ -638,6 +644,7 @@ mod tests {
             [BuildCache {
                 path,
                 maximum_bytes: 1_073_741_824,
+                evict_first: vec!["debug/incremental".into(), "release/incremental".into()],
             }],
         );
 

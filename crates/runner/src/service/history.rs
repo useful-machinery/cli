@@ -12,8 +12,8 @@ use time::format_description::well_known::Rfc3339;
 
 use super::control::milliseconds;
 use crate::control_protocol::{
-    AgentLoginSetupCause, AgentLoginSetupResult, ConnectionFailure, ControlError, OpenWord,
-    OverviewEvent, RunnerEventKind,
+    AgentLoginSetupCause, AgentLoginSetupResult, ConnectionFailure, ControlError, DiskReclaimCause,
+    OpenWord, OverviewEvent, RunnerEventKind,
 };
 use crate::telemetry::DroppedRecordObserver;
 
@@ -122,12 +122,20 @@ pub(super) enum LoggedEvent {
         run_id: String,
         assignment_id: String,
     },
+    DiskReclaimed {
+        removed_bytes: u64,
+    },
+    DiskReclaimShort {
+        cause: DiskReclaimCause,
+        available_bytes: u64,
+        minimum_free_bytes: u64,
+    },
     Stopping,
 }
 
 impl LoggedEvent {
-    /// Whether `newer` is this event once more: the same kind and facts, the delay of a
-    /// `connection_failed` aside, since it differs at every attempt.
+    /// Whether `newer` is this event once more. A repeated connection failure or reclaim
+    /// shortfall keeps its cause while its delay or reading can change.
     fn repeated_by(&self, newer: &Self) -> bool {
         match (self, newer) {
             (
@@ -137,6 +145,12 @@ impl LoggedEvent {
                     ..
                 },
             ) => failure == newer_failure,
+            (
+                Self::DiskReclaimShort { cause, .. },
+                Self::DiskReclaimShort {
+                    cause: newer_cause, ..
+                },
+            ) => cause == newer_cause,
             _ => self == newer,
         }
     }
@@ -220,6 +234,20 @@ impl LoggedEntry {
                 assignment_id: Some(assignment_id),
                 ..event(RunnerEventKind::DiskLowOfferDeclined)?
             },
+            LoggedEvent::DiskReclaimed { removed_bytes } => OverviewEvent {
+                removed_bytes: Some(removed_bytes),
+                ..event(RunnerEventKind::DiskReclaimed)?
+            },
+            LoggedEvent::DiskReclaimShort {
+                cause,
+                available_bytes,
+                minimum_free_bytes,
+            } => OverviewEvent {
+                reclaim_cause: Some(OpenWord::Known(cause)),
+                available_bytes: Some(available_bytes),
+                minimum_free_bytes: Some(minimum_free_bytes),
+                ..event(RunnerEventKind::DiskReclaimShort)?
+            },
             LoggedEvent::Stopping => event(RunnerEventKind::Stopping)?,
         })
     }
@@ -247,6 +275,8 @@ pub(super) fn listed_event(
         workspaces: None,
         available_bytes: None,
         minimum_free_bytes: None,
+        removed_bytes: None,
+        reclaim_cause: None,
     })
 }
 

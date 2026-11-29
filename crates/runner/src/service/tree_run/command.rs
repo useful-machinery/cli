@@ -34,6 +34,7 @@ use tokio::process::ChildStderr;
 use super::super::Sleeper;
 use super::super::command_fence::{CommandFence, FenceEntry};
 use super::super::run_inputs::PreparationDeadline;
+use super::DiskStepGate;
 use super::activity::{CommandInFlight, RunActivity};
 use super::records::{RecordState, read_record};
 use crate::agent_login::CommandEnvironment;
@@ -41,8 +42,8 @@ use serde_json::Value;
 use useful_execution::{
     CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_HAND_BACK, CONTROL_LIFT, CONTROL_RETRY,
     CancellationReason, CancellationSource, CaptureCancellation, ControlEvent,
-    LocalRunDirectoryError, RUNNER_DISK_GATE_ENVIRONMENT, WITHDRAWN_OUTCOME, start_in_new_session,
-    wait_identity,
+    LocalRunDirectoryError, RUNNER_DISK_GATE_ENVIRONMENT, RUNNER_STEP_FENCE_ENVIRONMENT,
+    WITHDRAWN_OUTCOME, start_in_new_session, wait_identity,
 };
 use useful_runner_protocol::{
     RunControlAction, RunControlAnswer, RunControlOutcome, RunWaitEvent, RunWaitEventOutcome,
@@ -117,9 +118,9 @@ pub(in crate::service) struct UsefulCommand {
     pub(in crate::service) log: RunLog,
     pub(in crate::service) sleeper: Arc<dyn Sleeper>,
     pub(in crate::service) bound: Duration,
-    /// The `RUNNER_DISK_GATE_ENVIRONMENT` value each command is given; with none the variable
-    /// is removed from what the environment offers.
-    pub(in crate::service) disk_gate: Option<OsString>,
+    /// The disk gate and step fence each command is given; with none both variables are
+    /// removed from what the environment offers.
+    pub(in crate::service) disk_gate: Option<DiskStepGate>,
 }
 
 impl UsefulCommand {
@@ -154,11 +155,15 @@ impl UsefulCommand {
             .args(arguments)
             .env_clear()
             .envs(environment.variables());
-        // The daemon's environment is offered whole, so a gate it happens to carry is
-        // removed unless the service gives one.
+        // The daemon's environment is offered whole, so clear both variables when the
+        // service runs without a gate.
         match &self.disk_gate {
-            Some(gate) => command.env(RUNNER_DISK_GATE_ENVIRONMENT, gate),
-            None => command.env_remove(RUNNER_DISK_GATE_ENVIRONMENT),
+            Some(gate) => command
+                .env(RUNNER_DISK_GATE_ENVIRONMENT, gate.disk.environment_value())
+                .env(RUNNER_STEP_FENCE_ENVIRONMENT, &gate.step_fence_path),
+            None => command
+                .env_remove(RUNNER_DISK_GATE_ENVIRONMENT)
+                .env_remove(RUNNER_STEP_FENCE_ENVIRONMENT),
         };
         let socket_name = super::super::step_credentials::SOCKET_ENVIRONMENT;
         match &self.step_credentials {

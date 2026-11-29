@@ -48,15 +48,16 @@ use useful_execution::{
     RecoveryDiagnosticKindV1, RecoveryHandlerActivity, RecoveryHandlerKind,
     RecoveryInvocationDiagnosticV1, RecoveryInvocationRoleV1, RecoveryInvocationStateV1,
     RecoveryInvocationUsageV1, RecoveryInvocationV1, RunOutcome, SchedulingGate, StartedExecution,
-    StepDiagnostic, StepDiagnosticLog, StepFailureCause, StepFailureKind, StepRecoveryState,
-    StepStartGate, StepState, StepStateKind, SystemProcessIdentityInspector, TargetExecutionNumber,
-    TransitionEvent, TransitionObservation, ValidatedRecoveryHandler, ValidatedStep,
-    WorkflowExecutionResult, WorkflowExecutionStart, WorkflowNodeRole, WorkflowRunCancellation,
-    WorkflowRunFinalization, WorkflowRunFinalizationCancellation, WorkflowRunId, WorkflowRunResult,
-    WorkflowRunStep, WorkflowRunStepKind, WorkflowRunTiming, WorkflowState, WorkflowStepTiming,
-    cloud_continuation_record, command_output_v1, execute_workflow, load_cloud_continuation_seed,
-    prepare_cloud_workflow_result, production_agent_dispatcher, step_recovery_summary_v1,
-    summary_disposition_matches, terminate_authenticated_process_group,
+    StepDiagnostic, StepDiagnosticLog, StepFailureCause, StepFailureKind, StepFence,
+    StepRecoveryState, StepStartGate, StepState, StepStateKind, SystemProcessIdentityInspector,
+    TargetExecutionNumber, TransitionEvent, TransitionObservation, ValidatedRecoveryHandler,
+    ValidatedStep, WorkflowExecutionResult, WorkflowExecutionStart, WorkflowNodeRole,
+    WorkflowRunCancellation, WorkflowRunFinalization, WorkflowRunFinalizationCancellation,
+    WorkflowRunId, WorkflowRunResult, WorkflowRunStep, WorkflowRunStepKind, WorkflowRunTiming,
+    WorkflowState, WorkflowStepTiming, cloud_continuation_record, command_output_v1,
+    execute_workflow, load_cloud_continuation_seed, prepare_cloud_workflow_result,
+    production_agent_dispatcher, step_recovery_summary_v1, summary_disposition_matches,
+    terminate_authenticated_process_group,
 };
 #[cfg(test)]
 use useful_execution::{
@@ -290,6 +291,7 @@ pub(super) struct ExecutionJob {
     /// step: the disk monitor's published reading, or an empty reading, which never holds
     /// a step, when the service runs no monitor.
     start_gate: Arc<dyn StepStartGate>,
+    step_fence: Option<Arc<StepFence>>,
 }
 
 struct RunnerResultFailure {

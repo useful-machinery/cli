@@ -1920,7 +1920,9 @@ credential mode: host
 
 After its `log:` line `runner show` prints a `disk:` line with the free space and the size
 of the disk the work root is on and the path read and, while the free space is below the
-minimum, a `disk warning:` line that gives the minimum.
+minimum, a `disk warning:` line that gives the minimum. When reclaim falls short, a
+`disk reclaim:` line follows the warning and explains why a held run's next command or
+agent step still waits for that much free space.
 
 `runner watch` shows the same live runner in a full-screen terminal view that it refreshes
 every second: the runner's ID, boot ID, version and uptime, the free space on its work
@@ -2020,16 +2022,35 @@ target directory the runner's environment gives its runs, each with a `maximumBy
 
 ```json
 "buildCaches": [
-  { "path": "/var/lib/useful/cargo-target", "maximumBytes": 64424509440 }
+  {
+    "path": "/var/lib/useful/cargo-target",
+    "maximumBytes": 64424509440,
+    "evictFirst": ["debug/incremental"]
+  }
 ]
 ```
 
-On the same occasions, while none of its runs is working, the runner removes the least
-recently used files of each named directory down to nine tenths of its `maximumBytes`, and
-reports each eviction on standard error as `runner.build_cache_evicted`. It knows no build
-tool: it neither sets a tool's variables nor finds its directories, so point the tool at the
-directory through the runner's environment. Do not name `CARGO_HOME`, since Cargo does not
-extract a package again when one of its files is missing.
+In every eviction, the runner takes files under the optional `evictFirst` directories
+before other cache files, least recently used first within each group. Directory names
+are relative to the cache path.
+
+On the same occasions, while none of its runs is working, the runner evicts files from
+each cache over its bound down to nine tenths of its `maximumBytes`.
+While the work root's disk is below `minimumFreeDiskBytes`, the runner also evicts files
+by cache in configuration order, even when the caches are below their bounds, aiming to
+bring free space to twice the configured minimum. It starts this reclaim only
+when no command or agent step, finalizer, or recovery handler of its own runs is executing.
+Those wait to start until reclaim ends. If the runner removes files, it reads the disk
+again immediately and wakes held single-workflow steps once free space reaches the minimum.
+Keep each cache on the same disk as the work root: the runner measures only the work root's
+disk, so this reclaim empties a cache on another disk without freeing the space it needs.
+
+`runner watch` shows `disk_reclaimed` with the size removed and `disk_reclaim_short` with
+the free space, minimum, and cause. The runner records `runner.disk_reclaim_short` on
+standard error when the cause changes or first appears. It reports each cache eviction
+as `runner.build_cache_evicted`.
+Set the build tool's cache location in the runner's environment as well. Do not name
+`CARGO_HOME`, since Cargo does not extract a package again when one of its files is missing.
 
 `useful runner prune` asks the serving runner, through its control socket, what it keeps:
 each kept workspace with its run, why it was kept, its age and its size, each build cache

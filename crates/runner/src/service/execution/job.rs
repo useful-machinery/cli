@@ -28,6 +28,7 @@ impl ExecutionJob {
             view: None,
             command_fence: authority.command_fence,
             start_gate: Arc::new(super::super::disk::DiskReadingHandle::new()),
+            step_fence: None,
         }
     }
 
@@ -44,6 +45,10 @@ impl ExecutionJob {
     /// or agent step.
     pub(in crate::service) fn with_start_gate(self, start_gate: Arc<dyn StepStartGate>) -> Self {
         Self { start_gate, ..self }
+    }
+
+    pub(in crate::service) fn with_step_fence(self, step_fence: Option<Arc<StepFence>>) -> Self {
+        Self { step_fence, ..self }
     }
 
     #[cfg(test)]

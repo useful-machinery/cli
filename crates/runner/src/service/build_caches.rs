@@ -1,21 +1,25 @@
 //! Build-cache eviction: each cache the operator configuration names that occupies more than
-//! its bound loses its least recently used files down to nine tenths of it, or under an
-//! operator's `all` every file but its `CACHEDIR.TAG`, through
+//! its bound loses files down to nine tenths of it, or under an operator's `all` every
+//! file but its `CACHEDIR.TAG`. Low disk reclaim frees a requested amount regardless of
+//! the bounds. Files in named directories go first, least recently used first within
+//! each group. All removal goes through
 //! `useful_execution::evict_least_recently_used`, with one record per cache. The measure
 //! states what an eviction would find and removes nothing.
 
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use opentelemetry::KeyValue;
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, Stat, fstat, openat, statat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use rustix::io::Errno;
-use useful_execution::{Evicted, Eviction, evict_least_recently_used};
+use useful_execution::{Evicted, Eviction, StepFence, evict_least_recently_used};
 
 use super::BuildCache;
 use super::command_fence::CommandFence;
-use crate::control_protocol::PruneScope;
+use super::disk::ReclaimOutcome;
+use crate::control_protocol::{DiskReclaimCause, PruneScope};
 use crate::telemetry::{Recorder, attribute};
 
 /// The names an eviction keeps directly in a cache.
@@ -27,6 +31,54 @@ pub(super) struct CacheEviction {
     pub(super) path: PathBuf,
     pub(super) maximum_bytes: u64,
     pub(super) evicted: Evicted,
+}
+
+/// What one request to reclaim build-cache space did.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Reclaim {
+    StepsRunning,
+    NoCachesConfigured,
+    Attempted {
+        evictions: Vec<CacheEviction>,
+        removed_bytes: u64,
+        reached: bool,
+    },
+}
+
+impl Reclaim {
+    pub(super) fn removed_bytes(&self) -> u64 {
+        match self {
+            Self::Attempted { removed_bytes, .. } => *removed_bytes,
+            Self::StepsRunning | Self::NoCachesConfigured => 0,
+        }
+    }
+
+    /// The reportable result. Shutdown can interrupt before a cache or inside an eviction.
+    ///
+    /// A reclaim that removed files reports the removal alone, even short of its amount:
+    /// the disk is read again at once, and whether it is still low is not known until
+    /// then. The reclaim of that next low reading, finding nothing to remove, is the one
+    /// that says the caches are exhausted, with the space then available.
+    pub(super) fn outcome(&self, stopping: bool) -> Option<ReclaimOutcome> {
+        if stopping {
+            return None;
+        }
+        let short = match self {
+            Self::StepsRunning => Some(DiskReclaimCause::StepsRunning),
+            Self::NoCachesConfigured => Some(DiskReclaimCause::NoBuildCaches),
+            Self::Attempted {
+                evictions,
+                removed_bytes,
+                reached,
+            } => {
+                if evictions.last().is_some_and(|entry| entry.evicted.stopped) {
+                    return None;
+                }
+                (!reached && *removed_bytes == 0).then_some(DiskReclaimCause::CachesExhausted)
+            }
+        };
+        Some(ReclaimOutcome::new(self.removed_bytes(), short))
+    }
 }
 
 /// What the measure found at one configured cache's `path`.
@@ -79,14 +131,15 @@ pub(super) fn evict_build_caches(
         if !may_continue() {
             break;
         }
-        let Some(evicted) = evict_cache(cache, &protected, scope, may_continue) else {
+        let (above, down_to) = match scope {
+            PruneScope::Bounds => (cache.maximum_bytes, bounded_target(cache.maximum_bytes)),
+            PruneScope::All => (0, 0),
+        };
+        let request = Eviction::bounded(above, down_to, KEPT_NAMES, &protected, may_continue);
+        let Some(eviction) = evict_cache(cache, &protected, request) else {
             continue;
         };
-        let eviction = CacheEviction {
-            path: cache.path.clone(),
-            maximum_bytes: cache.maximum_bytes,
-            evicted,
-        };
+        let evicted = eviction.evicted;
         if let Some(recorder) = recorder
             && (evicted.removed_files > 0 || evicted.failed_files > 0)
         {
@@ -98,6 +151,51 @@ pub(super) fn evict_build_caches(
         }
     }
     evictions
+}
+
+/// Reclaims from caches in configuration order up to the requested amount, without their
+/// bounds. It holds the step fence for the pass and returns immediately if it cannot
+/// exclude steps. Like the bounded pass, it runs on a blocking thread.
+pub(super) fn reclaim_build_caches(
+    caches: &[BuildCache],
+    protected: &[PathBuf],
+    fence: &StepFence,
+    bytes: u64,
+    may_continue: &dyn Fn() -> bool,
+    recorder: &Recorder,
+) -> io::Result<Reclaim> {
+    if caches.is_empty() {
+        return Ok(Reclaim::NoCachesConfigured);
+    }
+    let Some(_exclusion) = fence.try_exclude()? else {
+        return Ok(Reclaim::StepsRunning);
+    };
+    let protected = protected_identities(protected);
+    let mut evictions = Vec::new();
+    let mut removed_bytes = 0_u64;
+    for cache in caches {
+        if removed_bytes >= bytes || !may_continue() {
+            break;
+        }
+        let request = Eviction::free(bytes - removed_bytes, KEPT_NAMES, &protected, may_continue);
+        let Some(eviction) = evict_cache(cache, &protected, request) else {
+            continue;
+        };
+        removed_bytes = removed_bytes.saturating_add(eviction.evicted.removed_bytes);
+        if eviction.evicted.removed_files > 0 {
+            record_evicted(recorder, &eviction);
+        }
+        let stopped = eviction.evicted.stopped;
+        evictions.push(eviction);
+        if stopped {
+            break;
+        }
+    }
+    Ok(Reclaim::Attempted {
+        evictions,
+        removed_bytes,
+        reached: removed_bytes >= bytes,
+    })
 }
 
 /// The cache half of a kept-run pass: evicts as `evict_build_caches` does while
@@ -146,17 +244,10 @@ pub(super) fn measure_build_caches(
         let state = match cache_directory(&cache.path, &protected) {
             Err(state) => state,
             Ok(directory) => {
-                // A tree at most `above` loses nothing; its first measure is what an
-                // eviction starts from.
+                // Asking to free nothing only measures the tree.
                 let measured = evict_least_recently_used(
                     &directory,
-                    &Eviction {
-                        above: u64::MAX,
-                        down_to: u64::MAX,
-                        keep: KEPT_NAMES,
-                        protected: &protected,
-                        may_continue,
-                    },
+                    &Eviction::free(0, KEPT_NAMES, &protected, may_continue),
                 );
                 if measured.stopped {
                     return None;
@@ -210,29 +301,26 @@ fn bounded_target(maximum_bytes: u64) -> u64 {
     u64::try_from(u128::from(maximum_bytes) * 9 / 10).unwrap_or(u64::MAX)
 }
 
-/// Opens the cache's `path` without following a link and evicts from it as the scope says;
-/// none when it opens no directory or is protected.
+/// Opens the cache's `path` without following a link and evicts from its named directories
+/// first; none when it opens no directory or is protected.
 fn evict_cache(
     cache: &BuildCache,
     protected: &[(u64, u64)],
-    scope: PruneScope,
-    may_continue: &dyn Fn() -> bool,
-) -> Option<Evicted> {
+    request: Eviction<'_>,
+) -> Option<CacheEviction> {
     let directory = cache_directory(&cache.path, protected).ok()?;
-    let (above, down_to) = match scope {
-        PruneScope::Bounds => (cache.maximum_bytes, bounded_target(cache.maximum_bytes)),
-        PruneScope::All => (0, 0),
-    };
-    Some(evict_least_recently_used(
-        &directory,
-        &Eviction {
-            above,
-            down_to,
-            keep: KEPT_NAMES,
-            protected,
-            may_continue,
-        },
-    ))
+    let identities: Vec<_> = cache
+        .evict_first
+        .iter()
+        .filter_map(|name| statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).ok())
+        .filter(|metadata| FileType::from_raw_mode(metadata.st_mode) == FileType::Directory)
+        .filter_map(|metadata| identity(&metadata))
+        .collect();
+    Some(CacheEviction {
+        path: cache.path.clone(),
+        maximum_bytes: cache.maximum_bytes,
+        evicted: evict_least_recently_used(&directory, &request.first(&identities)),
+    })
 }
 
 /// The cache's directory, or why no eviction enters it: what opening it answered, or that
@@ -266,7 +354,7 @@ fn open_cache(path: &Path) -> Result<OwnedFd, Errno> {
     )
 }
 
-/// A directory's `(st_dev, st_ino)` as `Eviction::protected` holds it.
+/// A directory's `(st_dev, st_ino)` as an eviction request holds it.
 fn identity(metadata: &Stat) -> Option<(u64, u64)> {
     fn widened<T: TryInto<u64>>(value: T) -> Option<u64> {
         value.try_into().ok()
@@ -312,7 +400,7 @@ fn record_evicted(recorder: &Recorder, eviction: &CacheEviction) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
@@ -356,6 +444,7 @@ mod tests {
         let cache = |path: &Path, maximum_bytes| BuildCache {
             path: path.to_path_buf(),
             maximum_bytes,
+            evict_first: Vec::new(),
         };
         let caches = [
             cache(&over, over_bytes / 2),
@@ -431,6 +520,7 @@ mod tests {
         let cache = |path: &Path, maximum_bytes| BuildCache {
             path: path.to_path_buf(),
             maximum_bytes,
+            evict_first: Vec::new(),
         };
         let caches = [
             cache(&over, over_bytes / 2),
@@ -543,6 +633,7 @@ mod tests {
         let caches = [BuildCache {
             path: path.clone(),
             maximum_bytes: u64::MAX,
+            evict_first: vec!["nested".into()],
         }];
         let measures = measure_build_caches(&caches, &[], PruneScope::All, &|| true)
             .expect("a measure that is never stopped");
@@ -610,6 +701,7 @@ mod tests {
         BuildCache {
             path: path.to_path_buf(),
             maximum_bytes,
+            evict_first: Vec::new(),
         }
     }
 
@@ -704,5 +796,252 @@ mod tests {
         assert!(eviction.evicted.bytes_after > bound * 9 / 10);
         assert!(!after.is_empty());
         assert_eq!(listing, after);
+    }
+
+    #[test]
+    fn reclaim_skips_a_held_step_fence_and_frees_enough_in_configuration_order() {
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("first");
+        let second = temporary.path().join("second");
+        let third = temporary.path().join("third");
+        let first_bytes = filled(&first);
+        let second_bytes = filled(&second);
+        let third_bytes = filled(&third);
+        let protected = first.join("protected");
+        filled(&protected);
+        let caches = [
+            (&first, first_bytes),
+            (&second, second_bytes),
+            (&third, third_bytes),
+        ]
+        .map(|(path, bytes)| {
+            fs::write(path.join("CACHEDIR.TAG"), b"keep this").unwrap();
+            BuildCache {
+                path: path.clone(),
+                maximum_bytes: bytes * 2,
+                evict_first: Vec::new(),
+            }
+        });
+        let path = temporary.path().join("step-fence");
+        let pass = fs::File::create(&path).unwrap();
+        let fence = StepFence::open(&path).unwrap();
+        let (recorder, capture) = test_recorder("rbt_fixture");
+        let reclaim = || {
+            reclaim_build_caches(
+                &caches,
+                std::slice::from_ref(&protected),
+                &fence,
+                first_bytes + 1,
+                &|| true,
+                &recorder,
+            )
+            .unwrap()
+        };
+
+        pass.lock_shared().unwrap();
+        assert_eq!(reclaim(), Reclaim::StepsRunning);
+        assert_eq!(
+            reclaim().outcome(false),
+            Some(ReclaimOutcome::new(0, Some(DiskReclaimCause::StepsRunning)))
+        );
+        assert_eq!(listed(&first).len(), 6);
+        assert_eq!(listed(&second).len(), 5);
+        assert_eq!(listed(&third).len(), 5);
+        assert!(capture.records().is_empty());
+        drop(pass);
+
+        let result = reclaim();
+        let Reclaim::Attempted {
+            ref evictions,
+            removed_bytes,
+            reached,
+        } = result
+        else {
+            panic!("the step fence was free");
+        };
+        assert!(reached);
+        assert_eq!(
+            result.outcome(false),
+            Some(ReclaimOutcome::new(removed_bytes, None))
+        );
+        assert!(removed_bytes > first_bytes);
+        let [first_eviction, second_eviction] = evictions.as_slice() else {
+            panic!("expected two cache evictions: {evictions:?}");
+        };
+        assert_eq!(first_eviction.path, first);
+        assert_eq!(first_eviction.evicted.removed_bytes, first_bytes);
+        assert_eq!(second_eviction.path, second);
+        assert_eq!(second_eviction.evicted.removed_files, 1);
+        assert_eq!(
+            listed(&first),
+            ["CACHEDIR.TAG".into(), "protected".into()].into()
+        );
+        assert_eq!(listed(&protected).len(), 4);
+        assert_eq!(listed(&second).len(), 4);
+        assert_eq!(listed(&third).len(), 5);
+        for cache in caches {
+            assert_eq!(
+                fs::read(cache.path.join("CACHEDIR.TAG")).unwrap(),
+                b"keep this"
+            );
+        }
+        assert_eq!(capture.records().len(), 2);
+    }
+
+    fn cache_with_incremental(path: &Path) -> (BuildCache, u64, BTreeSet<OsString>) {
+        let mut cache = old_cache(path);
+        let outside = listed(path);
+        let outside_bytes: u64 = outside.iter().map(|name| allocated(&path.join(name))).sum();
+        let debug = path.join("debug");
+        fs::create_dir(&debug).unwrap();
+        let incremental = debug.join("incremental");
+        let incremental_bytes = filled(&incremental);
+        cache.evict_first = vec!["debug/incremental".into()];
+        // Put the cache just over its bound so nine tenths still covers the older files.
+        cache.maximum_bytes =
+            outside_bytes + incremental_bytes + allocated(&debug) + allocated(&incremental) - 1;
+        (cache, incremental_bytes, outside)
+    }
+
+    #[test]
+    fn reclaim_removes_files_from_named_directories_before_older_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (cache, bytes, outside) = cache_with_incremental(&temporary.path().join("cache"));
+        let fence_path = temporary.path().join("step-fence");
+        fs::File::create(&fence_path).unwrap();
+        let fence = StepFence::open(&fence_path).unwrap();
+        let (recorder, _) = test_recorder("rbt_fixture");
+
+        let result = reclaim_build_caches(
+            std::slice::from_ref(&cache),
+            &[],
+            &fence,
+            bytes / 2,
+            &|| true,
+            &recorder,
+        )
+        .unwrap();
+
+        assert!(matches!(result, Reclaim::Attempted { reached: true, .. }));
+        assert!(outside.is_subset(&listed(&cache.path)));
+        assert!(listed(&cache.path.join("debug/incremental")).len() < 4);
+    }
+
+    #[test]
+    fn bounded_eviction_removes_files_from_named_directories_before_older_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (cache, _, outside) = cache_with_incremental(&temporary.path().join("cache"));
+
+        let evictions = evict_build_caches(
+            std::slice::from_ref(&cache),
+            &[],
+            PruneScope::Bounds,
+            &|| true,
+            None,
+        );
+
+        assert_eq!(evictions.len(), 1);
+        assert!(evictions[0].evicted.bytes_after <= bounded_target(cache.maximum_bytes));
+        assert!(outside.is_subset(&listed(&cache.path)));
+        assert!(evictions[0].evicted.removed_files > 0);
+    }
+
+    #[test]
+    fn reclaim_skips_missing_and_symbolic_link_eviction_directories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary.path().join("target");
+        filled(&target);
+        let target_files = listed(&target);
+        let fence_path = temporary.path().join("step-fence");
+        fs::File::create(&fence_path).unwrap();
+        let fence = StepFence::open(&fence_path).unwrap();
+        let (recorder, _) = test_recorder("rbt_fixture");
+
+        for name in ["missing", "link"] {
+            let mut cache = old_cache(&temporary.path().join(name));
+            if name == "link" {
+                std::os::unix::fs::symlink(&target, cache.path.join(name)).unwrap();
+            }
+            cache.evict_first = vec![name.into()];
+            let mut expected = listed(&cache.path);
+            expected.remove(OsStr::new("file-00"));
+
+            let result = reclaim_build_caches(
+                std::slice::from_ref(&cache),
+                &[],
+                &fence,
+                1,
+                &|| true,
+                &recorder,
+            )
+            .unwrap();
+
+            assert!(matches!(result, Reclaim::Attempted { reached: true, .. }));
+            assert_eq!(listed(&cache.path), expected);
+            assert_eq!(listed(&target), target_files);
+        }
+    }
+
+    #[test]
+    fn reclaim_distinguishes_empty_caches_from_absent_caches_and_shutdown() {
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = temporary.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("CACHEDIR.TAG"), b"keep this").unwrap();
+        fs::write(cache.join("old"), vec![0_u8; 4096]).unwrap();
+        let caches = [BuildCache {
+            path: cache.clone(),
+            maximum_bytes: u64::MAX,
+            evict_first: Vec::new(),
+        }];
+        let fence_path = temporary.path().join("step-fence");
+        fs::File::create(&fence_path).unwrap();
+        let fence = StepFence::open(&fence_path).unwrap();
+        let (recorder, _) = test_recorder("rbt_fixture");
+        let reclaim = |caches: &[BuildCache], may_continue: &dyn Fn() -> bool| {
+            reclaim_build_caches(caches, &[], &fence, u64::MAX, may_continue, &recorder).unwrap()
+        };
+        assert_eq!(
+            reclaim(&[], &|| true).outcome(false),
+            Some(ReclaimOutcome::new(
+                0,
+                Some(DiskReclaimCause::NoBuildCaches)
+            ))
+        );
+
+        let checks = std::cell::Cell::new(0);
+        let interrupted = reclaim(&caches, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() <= 1
+        });
+        assert!(matches!(&interrupted, Reclaim::Attempted { evictions, .. }
+            if evictions.last().is_some_and(|entry| entry.evicted.stopped)));
+        assert_eq!(interrupted.outcome(false), None);
+        assert_eq!(reclaim(&caches, &|| false).outcome(true), None);
+
+        let exhausted = reclaim(&caches, &|| true);
+        let Reclaim::Attempted {
+            removed_bytes,
+            reached: false,
+            ..
+        } = exhausted
+        else {
+            panic!("expected reclaim to empty the cache: {exhausted:?}");
+        };
+        assert!(removed_bytes > 0);
+        assert_eq!(listed(&cache), ["CACHEDIR.TAG".into()].into());
+        // The disk is read again after a removal, so only the reclaim that then finds
+        // nothing to remove says the caches are exhausted.
+        assert_eq!(
+            exhausted.outcome(false),
+            Some(ReclaimOutcome::new(removed_bytes, None))
+        );
+        assert_eq!(
+            reclaim(&caches, &|| true).outcome(false),
+            Some(ReclaimOutcome::new(
+                0,
+                Some(DiskReclaimCause::CachesExhausted)
+            ))
+        );
     }
 }

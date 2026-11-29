@@ -6868,15 +6868,23 @@ impl ExecutionObserver<TestInstant> for HeldStartRecorder {
     }
 }
 
+fn environment_with_host_path() -> EnvironmentSnapshot {
+    EnvironmentSnapshot::new([(OsString::from("PATH"), std::env::var_os("PATH").unwrap())])
+}
+
 /// A one-step workflow whose `task` creates `marker` in the execution root.
 fn admit_marker_fixture(temporary: &Path) -> (AdmittedWorkflow, PathBuf) {
     let execution_root = temporary.join("execution");
     fs::create_dir(&execution_root).unwrap();
     let argv = ["touch", "marker"];
     let source = workflow_source(&[("task", None, argv.as_slice())]);
-    let environment =
-        EnvironmentSnapshot::new([(OsString::from("PATH"), std::env::var_os("PATH").unwrap())]);
-    let admitted = admit_fixture(temporary, &execution_root, &source, environment, 1);
+    let admitted = admit_fixture(
+        temporary,
+        &execution_root,
+        &source,
+        environment_with_host_path(),
+        1,
+    );
     (admitted, execution_root.join("marker"))
 }
 
@@ -6942,6 +6950,232 @@ async fn a_low_disk_holds_a_command_step_before_it_is_prepared_until_the_gate_op
     .await;
 }
 
+fn test_step_fence(directory: &Path) -> (Arc<StepFence>, fs::File) {
+    let path = directory.join("step-fence");
+    fs::write(&path, []).unwrap();
+    let contender = fs::File::open(&path).unwrap();
+    (Arc::new(StepFence::open(path).unwrap()), contender)
+}
+
+fn try_step_exclusion(contender: &fs::File) -> rustix::io::Result<()> {
+    rustix::fs::flock(
+        contender,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+}
+
+#[tokio::test]
+async fn a_step_pass_protects_a_command_and_a_finalizer_until_each_ends() {
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("execution");
+        fs::create_dir(&root).unwrap();
+        let source = r#"schemaVersion: 1
+steps:
+  task:
+    kind: cmd
+    command:
+      argv: ["/bin/sh", "-c", "until [ -e release-task ]; do sleep 0.1; done"]
+finalizers:
+  cleanup:
+    kind: cmd
+    command:
+      argv: ["/bin/sh", "-c", "until [ -e release-cleanup ]; do sleep 0.1; done"]
+"#;
+        let admitted = admit_fixture(
+            temporary.path(),
+            &root,
+            source,
+            environment_with_host_path(),
+            1,
+        );
+        let (fence, contender) = test_step_fence(temporary.path());
+        let artifacts = test_artifacts(&admitted);
+        let diagnostics = StepDiagnosticLog::default();
+        let (commits, mut committed) = mpsc::unbounded_channel();
+        let execution = execute_workflow_observed(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &diagnostics,
+            TestClock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default()).with_step_fence(fence),
+        );
+        let assert_passes = async {
+            for step in ["task", "cleanup"] {
+                loop {
+                    let state = committed.recv().await.unwrap().state;
+                    if state
+                        .steps
+                        .get(step)
+                        .is_some_and(|step| step.state == StepState::Running)
+                    {
+                        break;
+                    }
+                }
+                let locked = try_step_exclusion(&contender);
+                fs::write(root.join(format!("release-{step}")), []).unwrap();
+                assert_eq!(locked, Err(rustix::io::Errno::WOULDBLOCK), "{step}");
+            }
+        };
+        let (result, ()) = tokio::join!(execution, assert_passes);
+        assert_eq!(result.unwrap().state.workflow, WorkflowState::Succeeded);
+        try_step_exclusion(&contender).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_step_pass_waits_for_reclaim_and_reads_the_gate_again_before_preparation() {
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let (admitted, marker) = admit_marker_fixture(temporary.path());
+        let (fence, contender) = test_step_fence(temporary.path());
+        try_step_exclusion(&contender).unwrap();
+        let now = TestInstant(Duration::ZERO);
+        let (clock, mut clock_control) = AdvancingClock::new(now);
+        let (gate, mut reads) = queued_start_gate(vec![
+            StartGateReading::Open,
+            DISK_LOW,
+            StartGateReading::Open,
+        ]);
+        let artifacts = test_artifacts(&admitted);
+        let diagnostics = StepDiagnosticLog::default();
+        let (commits, mut committed) = mpsc::unbounded_channel();
+        let execution = execute_workflow_observed(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &diagnostics,
+            clock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default())
+                .with_start_gate(gate)
+                .with_step_fence(fence),
+        );
+        let release_reclaim = async {
+            assert_eq!(reads.recv().await, Some(StartGateReading::Open));
+            let retry = clock_control.next_deadline().await;
+            assert_eq!(retry, now + Duration::from_secs(1));
+            let mut last = committed.recv().await.unwrap();
+            while let Ok(commit) = committed.try_recv() {
+                last = commit;
+            }
+            assert_eq!(last.state.steps["task"].state, StepState::Starting);
+            assert!(!marker.exists());
+            drop(contender);
+            clock_control.advance_to(retry);
+
+            assert_eq!(reads.recv().await, Some(DISK_LOW));
+            let reread = clock_control.next_deadline().await;
+            assert_eq!(reread, retry + START_GATE_REREAD);
+            assert!(!marker.exists());
+            clock_control.advance_to(reread);
+            assert_eq!(reads.recv().await, Some(StartGateReading::Open));
+        };
+        let (result, ()) = tokio::join!(execution, release_reclaim);
+        assert_eq!(result.unwrap().state.workflow, WorkflowState::Succeeded);
+        assert!(marker.exists());
+    })
+    .await;
+}
+
+#[derive(Clone)]
+struct GatedChildDispatcher {
+    admitted: AdmittedWorkflow,
+    clock: ControlledClock,
+    gate: Arc<dyn StepStartGate>,
+    fence: Arc<StepFence>,
+}
+
+impl ChildRunDispatcher for GatedChildDispatcher {
+    async fn stop_before(&self, _step: &str) -> bool {
+        false
+    }
+
+    async fn run(
+        &self,
+        _request: ChildRunRequest,
+        mut control: ChildRunControl,
+    ) -> ChildRunOutcome {
+        control.report_started(PathBuf::from("children/design/000001"));
+        let artifacts = test_artifacts(&self.admitted);
+        let (commits, _committed) = mpsc::unbounded_channel();
+        let result = execute_workflow_observed(
+            self.admitted.clone(),
+            &artifacts.staging,
+            &artifacts.inputs,
+            &StepDiagnosticLog::default(),
+            self.clock.clone(),
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default())
+                .with_start_gate(self.gate.clone())
+                .with_step_fence(self.fence.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+        exited("planned")
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_step_pass_is_free_while_the_child_command_is_held_at_the_gate() {
+    with_watchdog(async {
+        let parent = admit_child_fixture();
+        let child = tempfile::tempdir().unwrap();
+        let (admitted, marker) = admit_marker_fixture(child.path());
+        let (fence, contender) = test_step_fence(parent._temporary.path());
+        let now = TestInstant(Duration::ZERO);
+        let (clock, mut clock_control) = ControlledClock::new(now);
+        let (gate, mut reads) = queued_start_gate(vec![DISK_LOW, StartGateReading::Open]);
+        let artifacts = test_artifacts(&parent.admitted);
+        let diagnostics = StepDiagnosticLog::default();
+        let (commits, _committed) = mpsc::unbounded_channel();
+        let execution = execute_workflow_observed_with_children(
+            parent.admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &diagnostics,
+            TestClock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            ChildRuns::Enabled {
+                dispatcher: GatedChildDispatcher {
+                    admitted,
+                    clock,
+                    gate: gate.clone(),
+                    fence: fence.clone(),
+                },
+                controls: ControlContext::default(),
+            },
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default())
+                .with_start_gate(gate)
+                .with_step_fence(fence),
+        );
+        let check_child = async {
+            assert_eq!(reads.recv().await, Some(DISK_LOW));
+            assert_eq!(clock_control.next_deadline().await, now + START_GATE_REREAD);
+            assert!(!marker.exists());
+            try_step_exclusion(&contender).unwrap();
+            drop(contender);
+            clock_control.release();
+        };
+        let (result, ()) = tokio::join!(execution, check_child);
+        assert_eq!(result.unwrap().state.workflow, WorkflowState::Succeeded);
+        assert!(marker.exists());
+    })
+    .await;
+}
+
 // A held step's wake ends it as any unlaunched start ends, with nothing launched.
 #[tokio::test]
 async fn a_held_step_cancelled_at_the_start_gate_quiesces_unlaunched() {
@@ -6998,15 +7232,19 @@ steps:
           argv:
             - /bin/sh
             - -c
-            - printf '%s' '{"schemaVersion":1,"decision":"recheck","summary":"repaired","reason":"recheck"}' > "$USEFUL_RECOVERY_RESULT"
+            - |
+              until [ -e release-handler ]; do sleep 0.1; done
+              printf '%s' '{"schemaVersion":1,"decision":"recheck","summary":"repaired","reason":"recheck"}' > "$USEFUL_RECOVERY_RESULT"
     command:
       argv: ["/bin/false"]
 "#;
 
 // The gate stands before a command or agent step of the workflow's own steps alone; a
-// `workflow` step, a finalizer and a recovery handler start without reading it.
+// `workflow` step, a finalizer and a recovery handler start without reading it. A running
+// recovery handler still prevents reclaim.
 #[tokio::test]
-async fn the_start_gate_holds_no_workflow_step_finalizer_or_recovery_handler() {
+async fn the_start_gate_holds_no_workflow_step_finalizer_or_recovery_handler_but_a_handler_holds_a_step_pass()
+ {
     with_watchdog(async {
         let fixture = admit_child_parent(&format!(
             "{CHILD_PARENT_WORKFLOW}finalizers:\n  release:\n    kind: cmd\n    command:\n      argv: [\"/bin/sh\", \"-c\", \": > finalized\"]\n"
@@ -7040,11 +7278,12 @@ async fn the_start_gate_holds_no_workflow_step_finalizer_or_recovery_handler() {
         let temporary = tempfile::tempdir().unwrap();
         let execution_root = temporary.path().join("execution");
         fs::create_dir(&execution_root).unwrap();
+        let (fence, contender) = test_step_fence(temporary.path());
         let admitted = admit_fixture(
             temporary.path(),
             &execution_root,
             RECOVERED_TASK_WORKFLOW,
-            EnvironmentSnapshot::default(),
+            environment_with_host_path(),
             1,
         );
         let initialized = runtime::initialize::<
@@ -7091,17 +7330,23 @@ async fn the_start_gate_holds_no_workflow_step_finalizer_or_recovery_handler() {
             sender,
             TestClock,
         )
-        .with_start_gate(Some(gate));
+        .with_start_gate(Some(gate))
+        .with_step_fence(Some(fence));
         runtime.release(handler).await;
 
         assert!(matches!(
             next_occurrence(&mut receiver).await,
             Occurrence::RecoveryHandlerStarted { action, .. } if action == handler_action
         ));
+        let locked = try_step_exclusion(&contender);
+        fs::write(execution_root.join("release-handler"), []).unwrap();
+        assert_eq!(locked, Err(rustix::io::Errno::WOULDBLOCK));
         assert!(matches!(
             next_occurrence(&mut receiver).await,
             Occurrence::RecoveryHandlerCompleted { action, .. } if action == handler_action
         ));
+        runtime.shutdown().await;
+        try_step_exclusion(&contender).unwrap();
         assert!(reads.try_recv().is_err());
     })
     .await;

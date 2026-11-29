@@ -5,15 +5,20 @@
 //!
 //! It also holds the gate a `useful workflow run` process builds from the runner's internal
 //! variable: the runner writes the variable through `RunnerDiskGate` and the attempt reads
-//! it back through the same type, so the two ends cannot drift.
+//! it back through the same type, so the two ends cannot drift. The step fence coordinates
+//! the runner's cache reclaim with step execution across processes.
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+
+use fs4::{FileExt, TryLockError};
+use rustix::fs::{Mode, OFlags};
 
 use crate::{StartGateReading, StepStartGate};
 
@@ -217,6 +222,91 @@ impl StepStartGate for RunnerDiskStartGate {
     }
 }
 
+/// The runner's internal variable naming the existing step fence file.
+pub const RUNNER_STEP_FENCE_ENVIRONMENT: &str = "USEFUL_RUNNER_STEP_FENCE";
+
+/// Shared by steps that may run in parallel. Passes on this open file take one shared
+/// lock between them. Reclaim attempts take an exclusive lock on a separate open.
+pub struct StepFence {
+    path: PathBuf,
+    file: File,
+    passes: Mutex<usize>,
+}
+
+impl StepFence {
+    /// Opens an absolute path to an existing regular file without following a final symlink.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute path to the step fence",
+            ));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file: open_step_fence(path)?,
+            passes: Mutex::new(0),
+        })
+    }
+
+    pub(crate) fn try_pass(&self) -> io::Result<Option<StepPass<'_>>> {
+        let mut passes = self.passes.lock().unwrap_or_else(PoisonError::into_inner);
+        if *passes == 0 {
+            match FileExt::try_lock_shared(&self.file) {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        *passes += 1;
+        Ok(Some(StepPass { fence: self }))
+    }
+
+    /// Takes the fence exclusively without waiting, or returns `None` if it is held.
+    /// The returned file holds the exclusion until it is dropped.
+    pub fn try_exclude(&self) -> io::Result<Option<File>> {
+        let file = open_step_fence(&self.path)?;
+        match FileExt::try_lock(&file) {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+fn open_step_fence(path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected the step fence to be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) struct StepPass<'a> {
+    fence: &'a StepFence,
+}
+
+impl Drop for StepPass<'_> {
+    fn drop(&mut self) {
+        let mut passes = self
+            .fence
+            .passes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *passes -= 1;
+        if *passes == 0
+            && let Err(error) = FileExt::unlock(&self.fence.file)
+        {
+            tracing::warn!(event = "step_fence_unlock_failed", kind = ?error.kind());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +475,25 @@ mod tests {
         let paths = paths.lock().unwrap();
         assert_eq!(paths.len(), 6);
         assert!(paths.iter().all(|path| path == Path::new("/srv/work:root")));
+    }
+
+    #[test]
+    fn disk_space_step_pass_remains_shared_until_the_last_holder_leaves() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fence");
+        std::fs::write(&path, []).unwrap();
+        let fence = StepFence::open(path).unwrap();
+
+        let first = fence.try_pass().unwrap().unwrap();
+        let second = fence.try_pass().unwrap().unwrap();
+        assert!(fence.try_exclude().unwrap().is_none());
+        drop(first);
+        assert!(fence.try_exclude().unwrap().is_none());
+        drop(second);
+
+        let exclusion = fence.try_exclude().unwrap().unwrap();
+        assert!(fence.try_pass().unwrap().is_none());
+        drop(exclusion);
+        assert!(fence.try_pass().unwrap().is_some());
     }
 }

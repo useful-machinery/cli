@@ -1,20 +1,24 @@
 //! The serving runner's disk monitor: it reads the work root's filesystem when the service
-//! starts and again `DISK_READ_INTERVAL` after each read ends, each read on a thread of its
-//! own, and publishes the reading in a handle every reader copies from, the start gate of a
-//! single-workflow assignment's engine among them. Where a reading changes whether the disk
-//! is low it writes one `runner.disk_space` record and records the runner's event.
+//! starts and again `DISK_READ_INTERVAL` after each read ends or after reclaim frees bytes.
+//! Each read runs on a thread of its own. The monitor publishes it in a handle that serves
+//! as the single-workflow engine's start gate. When a reading changes whether the disk is
+//! low, the monitor writes one `runner.disk_space` record and records the runner's event.
 
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 use useful_execution::{DiskSpace, StartGateReading, StepStartGate, read_disk_space};
 
 use super::Sleeper;
 use super::history::{EventLog, LoggedEvent};
+use crate::control_protocol::DiskReclaimCause;
 use crate::telemetry::{self, Recorder};
 
 /// How long the monitor waits after a read ends before it reads again.
@@ -51,12 +55,44 @@ pub(super) struct DiskReading {
     pub(super) read_at: OffsetDateTime,
 }
 
+/// What a completed reclaim removed, and why it fell short if it did.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ReclaimOutcome {
+    removed_bytes: u64,
+    short: Option<DiskReclaimCause>,
+    error: Option<io::ErrorKind>,
+}
+
+impl ReclaimOutcome {
+    pub(super) fn new(removed_bytes: u64, short: Option<DiskReclaimCause>) -> Self {
+        Self {
+            removed_bytes,
+            short,
+            error: None,
+        }
+    }
+
+    pub(super) fn failed(error: io::ErrorKind) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::new(0, Some(DiskReclaimCause::ReclaimFailed))
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PublishedDisk {
+    reading: Option<DiskReading>,
+    reclaim_short: Option<DiskReclaimCause>,
+}
+
 /// The newest reading the monitor published, none before its first read succeeds. Its lock
-/// is taken to copy the reading or to swap it, and for nothing else: nothing is read,
-/// awaited or locked inside it.
+/// protects the reading and its reclaim cause. Nothing is read from disk, awaited or
+/// locked inside it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct DiskReadingHandle {
-    reading: Arc<Mutex<Option<DiskReading>>>,
+    published: Arc<Mutex<PublishedDisk>>,
+    recovered: Arc<Notify>,
 }
 
 impl DiskReadingHandle {
@@ -80,16 +116,93 @@ impl DiskReadingHandle {
 
     /// A copy of the newest published reading.
     pub(super) fn published(&self) -> Option<DiskReading> {
-        self.lock().clone()
+        self.lock().reading.clone()
+    }
+
+    /// A copy of the published reading and its current reclaim shortfall, taken together.
+    pub(super) fn published_with_reclaim(&self) -> (Option<DiskReading>, Option<DiskReclaimCause>) {
+        let published = self.lock();
+        (published.reading.clone(), published.reclaim_short)
+    }
+
+    /// Records the result against the low reading that started reclaim. A shortfall is
+    /// dropped when the monitor has published a reading that is not low since.
+    pub(super) fn record_reclaim(
+        &self,
+        reading: &DiskReading,
+        outcome: ReclaimOutcome,
+        events: &EventLog,
+        recorder: &Recorder,
+    ) {
+        let (short, changed) = {
+            let mut published = self.lock();
+            let short = outcome.short.filter(|_| {
+                published
+                    .reading
+                    .as_ref()
+                    .is_some_and(|current| current.low)
+            });
+            let previous = std::mem::replace(&mut published.reclaim_short, short);
+            (short, previous != short)
+        };
+        if outcome.removed_bytes > 0 {
+            events.record(LoggedEvent::DiskReclaimed {
+                removed_bytes: outcome.removed_bytes,
+            });
+        }
+        let Some(cause) = short else {
+            return;
+        };
+        events.record(LoggedEvent::DiskReclaimShort {
+            cause,
+            available_bytes: reading.available_bytes,
+            minimum_free_bytes: reading.minimum_free_bytes,
+        });
+        if changed {
+            let attributes = [
+                KeyValue::new(telemetry::attribute::DISK_RECLAIM_CAUSE, cause.as_str()),
+                KeyValue::new(
+                    telemetry::attribute::DISK_AVAILABLE_BYTES,
+                    telemetry::integer(reading.available_bytes),
+                ),
+                KeyValue::new(
+                    telemetry::attribute::DISK_MINIMUM_FREE_BYTES,
+                    telemetry::integer(reading.minimum_free_bytes),
+                ),
+            ];
+            let error = outcome.error.map(|kind| {
+                KeyValue::new(
+                    telemetry::attribute::DISK_RECLAIM_ERROR,
+                    format!("{kind:?}"),
+                )
+            });
+            recorder.record(
+                "runner.disk_reclaim_short",
+                attributes.into_iter().chain(error),
+            );
+        }
     }
 
     /// Publishes `reading`, answering the one it replaces.
     fn replace(&self, reading: DiskReading) -> Option<DiskReading> {
-        self.lock().replace(reading)
+        let low = reading.low;
+        let previous = {
+            let mut published = self.lock();
+            if !low {
+                published.reclaim_short = None;
+            }
+            published.reading.replace(reading)
+        };
+        if !low && previous.as_ref().is_some_and(|previous| previous.low) {
+            self.recovered.notify_waiters();
+        }
+        previous
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<DiskReading>> {
-        self.reading.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, PublishedDisk> {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -106,12 +219,40 @@ impl StepStartGate for DiskReadingHandle {
             _ => StartGateReading::Open,
         }
     }
+
+    fn wait_until_open(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let recovered = self.recovered.notified();
+                tokio::pin!(recovered);
+                // Register before reading so a recovery between the read and await is
+                // observed, and a recovery before registration is already published.
+                recovered.as_mut().enable();
+                if self
+                    .lock()
+                    .reading
+                    .as_ref()
+                    .is_none_or(|reading| !reading.low)
+                {
+                    return;
+                }
+                recovered.await;
+            }
+        })
+    }
 }
 
 /// What the monitor reads with and sleeps on; a service without it starts no monitor.
 pub(super) struct DiskMonitorDependencies {
     pub(super) reader: Arc<dyn DiskReader>,
     pub(super) sleeper: Arc<dyn Sleeper>,
+}
+
+/// The monitor and the cache reclaim schedule each notify the other of work to do.
+#[derive(Default)]
+pub(super) struct ReclaimSignals {
+    pub(super) low_reading: Notify,
+    pub(super) read_now: Notify,
 }
 
 /// The running monitor; dropping it stops it. A read in flight then finishes on its own
@@ -130,6 +271,7 @@ impl DiskMonitor {
         minimum_free_bytes: u64,
         events: Arc<EventLog>,
         recorder: Arc<Recorder>,
+        reclaim: Arc<ReclaimSignals>,
     ) -> Self {
         let monitor = Monitor {
             reader: dependencies.reader,
@@ -139,6 +281,7 @@ impl DiskMonitor {
             minimum_free_bytes,
             events,
             recorder,
+            reclaim,
         };
         Self {
             task: tokio::spawn(monitor.run()),
@@ -160,6 +303,7 @@ struct Monitor {
     minimum_free_bytes: u64,
     events: Arc<EventLog>,
     recorder: Arc<Recorder>,
+    reclaim: Arc<ReclaimSignals>,
 }
 
 impl Monitor {
@@ -170,7 +314,11 @@ impl Monitor {
             if let Some(space) = read_on_own_thread(&self.reader, &self.path).await {
                 self.publish(space);
             }
-            self.sleeper.sleep(DISK_READ_INTERVAL).await;
+            tokio::select! {
+                biased;
+                () = self.reclaim.read_now.notified() => {}
+                () = self.sleeper.sleep(DISK_READ_INTERVAL) => {}
+            }
         }
     }
 
@@ -210,6 +358,9 @@ impl Monitor {
                 );
             }
             (false, false) | (true, true) => {}
+        }
+        if reading.low {
+            self.reclaim.low_reading.notify_one();
         }
     }
 
@@ -289,6 +440,7 @@ mod tests {
         answers: std::sync::mpsc::Sender<io::Result<DiskSpace>>,
         sleeps: UnboundedReceiver<(Duration, SleepRelease)>,
         events: Arc<EventLog>,
+        recorder: Arc<Recorder>,
         capture: TestCapture,
         work_root: PathBuf,
         origin: OffsetDateTime,
@@ -316,7 +468,8 @@ mod tests {
                 work_root.clone(),
                 minimum_free_bytes,
                 Arc::clone(&events),
-                recorder,
+                Arc::clone(&recorder),
+                Arc::default(),
             );
             Self {
                 _monitor: monitor,
@@ -325,6 +478,7 @@ mod tests {
                 answers,
                 sleeps,
                 events,
+                recorder,
                 capture,
                 work_root,
                 origin,
@@ -414,6 +568,155 @@ mod tests {
             available_bytes,
             total_bytes: TOTAL,
         })
+    }
+
+    #[tokio::test]
+    async fn repeated_shortfalls_keep_the_newest_facts_and_log_each_change_of_cause() {
+        let mut harness = Harness::start(MINIMUM);
+        let mut release = None;
+        for available in [GIB, 2 * GIB, 3 * GIB] {
+            harness.read_called().await;
+            let next = harness.answer(space(available)).await;
+            let reading = harness.published().await.unwrap();
+            harness.handle.record_reclaim(
+                &reading,
+                ReclaimOutcome::new(0, Some(DiskReclaimCause::StepsRunning)),
+                &harness.events,
+                &harness.recorder,
+            );
+            if available < 3 * GIB {
+                next.release();
+            } else {
+                release = Some(next);
+            }
+        }
+
+        let shortfalls = || {
+            harness
+                .events
+                .newest_first()
+                .into_iter()
+                .filter(|event| event.kind == OpenWord::Known(RunnerEventKind::DiskReclaimShort))
+                .collect::<Vec<_>>()
+        };
+        let records = || {
+            harness
+                .capture
+                .records()
+                .into_iter()
+                .filter(|record| record["event.name"] == "runner.disk_reclaim_short")
+                .collect::<Vec<_>>()
+        };
+        let shorts = shortfalls();
+        let [short] = shorts.as_slice() else {
+            panic!("expected one shortfall: {shorts:?}");
+        };
+        assert_eq!(short.count, 3);
+        assert_eq!(
+            short.reclaim_cause,
+            Some(OpenWord::Known(DiskReclaimCause::StepsRunning))
+        );
+        assert_eq!(short.available_bytes, Some(3 * GIB));
+        assert_eq!(short.minimum_free_bytes, Some(MINIMUM));
+        let captured = records();
+        let [record] = captured.as_slice() else {
+            panic!("expected one shortfall record: {captured:?}");
+        };
+        assert_eq!(record["um.disk.reclaim_cause"], "steps_running");
+        assert_eq!(record["um.disk.available_bytes"], GIB);
+        assert_eq!(record["um.disk.minimum_free_bytes"], MINIMUM);
+        let (reading, cause) = harness.handle.published_with_reclaim();
+        assert_eq!(cause, Some(DiskReclaimCause::StepsRunning));
+
+        let low = reading.unwrap();
+        harness.handle.record_reclaim(
+            &low,
+            ReclaimOutcome::failed(io::ErrorKind::PermissionDenied),
+            &harness.events,
+            &harness.recorder,
+        );
+        let shorts = shortfalls();
+        assert_eq!(shorts.len(), 2);
+        assert_eq!(shorts[0].count, 1);
+        assert_eq!(
+            shorts[0].reclaim_cause,
+            Some(OpenWord::Known(DiskReclaimCause::ReclaimFailed))
+        );
+        let captured = records();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1]["um.disk.reclaim_cause"], "reclaim_failed");
+        assert_eq!(captured[1]["um.disk.reclaim_error"], "PermissionDenied");
+        assert_eq!(
+            harness.handle.published_with_reclaim().1,
+            Some(DiskReclaimCause::ReclaimFailed)
+        );
+        release.unwrap().release();
+        harness.read_called().await;
+        let _sleep = harness.answer(space(MINIMUM)).await;
+        assert_eq!(harness.handle.published_with_reclaim().1, None);
+
+        // A reclaim that ends after the disk has recovered reports no shortfall.
+        harness.handle.record_reclaim(
+            &low,
+            ReclaimOutcome::new(0, Some(DiskReclaimCause::StepsRunning)),
+            &harness.events,
+            &harness.recorder,
+        );
+        assert_eq!(harness.handle.published_with_reclaim().1, None);
+        assert_eq!(
+            harness.events.newest_first()[0].kind,
+            OpenWord::Known(RunnerEventKind::DiskSpaceRecovered)
+        );
+        let short_records = harness
+            .capture
+            .records()
+            .into_iter()
+            .filter(|record| record["event.name"] == "runner.disk_reclaim_short")
+            .count();
+        assert_eq!(short_records, 2);
+    }
+
+    #[test]
+    fn a_reclaim_that_reaches_its_amount_logs_removed_bytes_and_clears_the_cause() {
+        let reading = DiskReading {
+            path: PathBuf::from("/var/lib/useful/runner/work"),
+            available_bytes: GIB,
+            total_bytes: TOTAL,
+            minimum_free_bytes: MINIMUM,
+            low: true,
+            read_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let handle = DiskReadingHandle::holding(reading.clone());
+        let events = EventLog::new();
+        let (recorder, capture) = test_recorder("rbt_fixture");
+        handle.record_reclaim(
+            &reading,
+            ReclaimOutcome::new(0, Some(DiskReclaimCause::NoBuildCaches)),
+            &events,
+            &recorder,
+        );
+        handle.record_reclaim(
+            &reading,
+            ReclaimOutcome::new(9 * GIB, None),
+            &events,
+            &recorder,
+        );
+
+        assert_eq!(handle.published_with_reclaim().1, None);
+        let listed = events.newest_first();
+        let [reclaimed, previous] = listed.as_slice() else {
+            panic!("expected a reclaim after the earlier shortfall: {listed:?}");
+        };
+        assert_eq!(
+            reclaimed.kind,
+            OpenWord::Known(RunnerEventKind::DiskReclaimed)
+        );
+        assert_eq!(reclaimed.removed_bytes, Some(9 * GIB));
+        assert_eq!(
+            previous.kind,
+            OpenWord::Known(RunnerEventKind::DiskReclaimShort)
+        );
+        assert_eq!(capture.records().len(), 1);
     }
 
     // The monitor reads at once and again only once each 30-second sleep is released; each
@@ -540,8 +843,8 @@ mod tests {
     // The handle a single-workflow assignment's engine consults as its start gate answers
     // from the published reading alone: low while the reading is low, with its available
     // bytes and minimum, and open when it is not low or none is held.
-    #[test]
-    fn the_handle_as_a_start_gate_holds_only_while_the_published_reading_is_low() {
+    #[tokio::test]
+    async fn the_handle_as_a_start_gate_holds_only_while_the_published_reading_is_low() {
         let reading = |available_bytes: u64| DiskReading {
             path: PathBuf::from("/var/lib/useful/runner/work"),
             available_bytes,
@@ -563,7 +866,14 @@ mod tests {
             }
         );
 
+        let mut waiting = gate.wait_until_open();
+        let mut also_waiting = gate.wait_until_open();
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(futures_util::poll!(&mut also_waiting).is_pending());
         handle.publish(reading(10 * GIB));
         assert_eq!(gate.read(), StartGateReading::Open);
+        assert!(futures_util::poll!(&mut waiting).is_ready());
+        assert!(futures_util::poll!(&mut also_waiting).is_ready());
+        assert!(futures_util::poll!(gate.wait_until_open()).is_ready());
     }
 }

@@ -136,6 +136,8 @@ pub(crate) mod attribute {
     pub(crate) const DISK_AVAILABLE_BYTES: &str = "um.disk.available_bytes";
     pub(crate) const DISK_TOTAL_BYTES: &str = "um.disk.total_bytes";
     pub(crate) const DISK_MINIMUM_FREE_BYTES: &str = "um.disk.minimum_free_bytes";
+    pub(crate) const DISK_RECLAIM_CAUSE: &str = "um.disk.reclaim_cause";
+    pub(crate) const DISK_RECLAIM_ERROR: &str = "um.disk.reclaim_error";
     pub(crate) const PROTOCOL_ACKNOWLEDGED_MESSAGE_ID: &str = "um.protocol.acknowledged_message_id";
     pub(crate) const PROTOCOL_ACKNOWLEDGED_SEQUENCE: &str = "um.protocol.acknowledged_sequence";
     pub(crate) const PROTOCOL_CLOSE_CODE: &str = "um.protocol.close_code";

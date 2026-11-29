@@ -430,31 +430,33 @@ fn status_shows_the_log_the_serving_runner_writes() {
     assert!(home.log().is_file());
 }
 
-/// Asks `useful runner show` of `home` until it prints a `disk:` line, answering its
-/// standard output's lines; panics once `serve` has exited.
-fn wait_for_status_disk(home: &ServeHome, serve: &mut ServeProcess) -> Vec<String> {
+/// Asks `useful runner show` until reclaim reports why the disk is still low.
+fn wait_for_status_disk_reclaim(home: &ServeHome, serve: &mut ServeProcess) -> Vec<String> {
     poll_until(
-        "a disk reading in the status",
+        "a reclaim cause after the disk warning",
         || {
             if let Some(status) = serve.exited() {
-                panic!("Runner Serve exited {status} before its status gave a disk reading");
+                panic!("Runner Serve exited {status} before showing its disk reclaim cause");
             }
             let output = home.run(&["runner", "show"]);
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            let reading =
-                output.status.success() && stdout.lines().any(|line| line.starts_with("disk:"));
-            (reading, stdout)
+            let lines: Vec<_> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let has_reclaim_cause = output.status.success()
+                && lines.windows(2).any(|pair| {
+                    pair[0].starts_with("disk warning:") && pair[1].starts_with("disk reclaim:")
+                });
+            (has_reclaim_cause, lines)
         },
-        |(reading, _)| *reading,
+        |(has_reclaim_cause, _)| *has_reclaim_cause,
     )
     .1
-    .lines()
-    .map(str::to_owned)
-    .collect()
 }
 
 // The status of a runner whose configuration names a minimum no disk reaches gives the
-// reading of its work root and, directly after it, the low warning.
+// reading of its work root, the low warning, and the reason the disk is still low.
 #[test]
 fn status_shows_the_work_roots_disk_and_a_warning_while_it_is_low() {
     let witness = ConnectionWitness::new();
@@ -463,7 +465,7 @@ fn status_shows_the_work_roots_disk_and_a_warning_while_it_is_low() {
     home.write_enrolled_state(&witness.url);
 
     let mut serve = home.serve(&[]);
-    let lines = wait_for_status_disk(&home, &mut serve);
+    let lines = wait_for_status_disk_reclaim(&home, &mut serve);
     serve.stop();
 
     let disk = lines
@@ -478,10 +480,12 @@ fn status_shows_the_work_roots_disk_and_a_warning_while_it_is_low() {
         fs::canonicalize(home.runner().join("work")).unwrap(),
         "{lines:?}"
     );
+    assert!(lines[disk + 1].starts_with("disk warning:"), "{lines:?}");
     assert!(
         lines
-            .get(disk + 1)
-            .is_some_and(|line| line.starts_with("disk warning:")),
+            .get(disk + 2)
+            .and_then(|line| line.strip_prefix("disk reclaim:"))
+            .is_some_and(|cause| cause.contains("No build caches")),
         "{lines:?}"
     );
 }

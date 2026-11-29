@@ -30,8 +30,8 @@ pub use codex::{
 };
 pub use disk_space::{
     DEFAULT_MINIMUM_FREE_DISK_BYTES, DiskSpace, MAXIMUM_MINIMUM_FREE_DISK_BYTES,
-    RUNNER_DISK_GATE_ENVIRONMENT, RunnerDiskGate, RunnerDiskGateError, RunnerDiskStartGate,
-    format_bytes, read_disk_space,
+    RUNNER_DISK_GATE_ENVIRONMENT, RUNNER_STEP_FENCE_ENVIRONMENT, RunnerDiskGate,
+    RunnerDiskGateError, RunnerDiskStartGate, StepFence, format_bytes, read_disk_space,
 };
 pub use owned_tree::{
     Evicted, Eviction, RemovalError, allocated_tree_bytes, evict_least_recently_used,

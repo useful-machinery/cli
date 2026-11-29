@@ -3290,21 +3290,19 @@ fn control_wait_fixture_tuned(
     fixture
 }
 
-/// The work root and minimum the disk-gate tests give a tree run's `useful` commands.
-const GATED_WORK_ROOT: &str = "/var/lib/useful/runner/work";
+/// The minimum the disk-gate tests give a tree run's `useful` commands.
 const GATED_MINIMUM: u64 = 5 * 1024 * 1024 * 1024;
 
-/// The `create` and `resume` environments' `USEFUL_RUNNER_DISK_GATE` lines of a run that
-/// waited for an answer and was resumed once, the tree-run dependencies carrying `gate` and
-/// the daemon's environment holding `variables`.
+/// The disk gate and step fence lines from `create` and `resume` of a run that waited for
+/// an answer. The tree-run dependencies carry `gate` and the daemon offers `variables`.
 async fn disk_gate_lines(
-    gate: Option<RunnerDiskGate>,
+    gate: Option<(RunnerDiskGate, &Path)>,
     variables: &[(&str, &str)],
 ) -> [Vec<String>; 2] {
     let mut fixture = control_wait_fixture_tuned("answer", variables, move |dependencies| {
         let dependencies = tuned(super::command::SHORT_COMMAND_BOUND)(dependencies);
         match gate {
-            Some(gate) => dependencies.with_disk_gate(gate),
+            Some((gate, fence)) => dependencies.with_disk_gate(gate, fence).unwrap(),
             None => dependencies,
         }
     });
@@ -3312,32 +3310,50 @@ async fn disk_gate_lines(
     ["create.env", "resume.env"].map(|name| {
         logged_lines(&fixture.log, name)
             .into_iter()
-            .filter(|line| line.starts_with("USEFUL_RUNNER_DISK_GATE="))
+            .filter(|line| {
+                line.starts_with("USEFUL_RUNNER_DISK_GATE=")
+                    || line.starts_with("USEFUL_RUNNER_STEP_FENCE=")
+            })
             .collect()
     })
 }
 
-// A tree run's `create` and its `resume` are each told the work root's disk and the minimum
-// they hold a step by.
+// The run's `create` and `resume` are each given the disk gate and step fence.
 #[tokio::test]
 async fn a_gated_tree_runs_useful_commands_carry_the_disk_gate() {
-    let gate = RunnerDiskGate::new(PathBuf::from(GATED_WORK_ROOT), GATED_MINIMUM).unwrap();
-    let expected = format!("USEFUL_RUNNER_DISK_GATE={GATED_MINIMUM}:{GATED_WORK_ROOT}");
+    let work_root = tempfile::tempdir().unwrap();
+    let fence = work_root.path().join(".useful-runner-step-fence");
+    fs::File::create(&fence).unwrap();
+    let gate = RunnerDiskGate::new(work_root.path().to_owned(), GATED_MINIMUM).unwrap();
+    let expected = [
+        format!(
+            "USEFUL_RUNNER_DISK_GATE={GATED_MINIMUM}:{}",
+            work_root.path().display()
+        ),
+        format!("USEFUL_RUNNER_STEP_FENCE={}", fence.display()),
+    ];
 
-    let [created, resumed] = disk_gate_lines(Some(gate), &[]).await;
+    let [created, resumed] = disk_gate_lines(Some((gate, &fence)), &[]).await;
 
-    assert_eq!(created, std::slice::from_ref(&expected));
-    assert_eq!(resumed, [expected]);
+    for mut lines in [created, resumed] {
+        lines.sort();
+        assert_eq!(lines, expected);
+    }
 }
 
-// Without a gate the variable is removed from what the daemon's environment offers,
-// so no `useful` command holds a step for disk space.
+// An ungated run discards the disk gate and step fence the daemon offers.
 #[tokio::test]
 async fn an_ungated_tree_runs_useful_commands_carry_no_disk_gate() {
-    let offered = format!("{GATED_MINIMUM}:{GATED_WORK_ROOT}");
+    let offered = format!("{GATED_MINIMUM}:/offered/work-root");
 
-    let [created, resumed] =
-        disk_gate_lines(None, &[("USEFUL_RUNNER_DISK_GATE", offered.as_str())]).await;
+    let [created, resumed] = disk_gate_lines(
+        None,
+        &[
+            ("USEFUL_RUNNER_DISK_GATE", &offered),
+            ("USEFUL_RUNNER_STEP_FENCE", "/offered/step-fence"),
+        ],
+    )
+    .await;
 
     assert_eq!(created, Vec::<String>::new());
     assert_eq!(resumed, Vec::<String>::new());

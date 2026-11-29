@@ -191,6 +191,30 @@ pub struct StatusDisk {
     pub low: bool,
     /// When the read ended, RFC 3339.
     pub read_at: String,
+    /// Why the latest reclaim fell short, while the disk is low.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_short: Option<DiskReclaimCause>,
+}
+
+/// Why reclaiming space from the build caches fell short.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskReclaimCause {
+    StepsRunning,
+    NoBuildCaches,
+    CachesExhausted,
+    ReclaimFailed,
+}
+
+impl DiskReclaimCause {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::StepsRunning => "steps_running",
+            Self::NoBuildCaches => "no_build_caches",
+            Self::CachesExhausted => "caches_exhausted",
+            Self::ReclaimFailed => "reclaim_failed",
+        }
+    }
 }
 
 /// A provider in the runner's agent-login readiness.
@@ -1229,6 +1253,8 @@ pub enum RunnerEventKind {
     DiskSpaceLow,
     DiskSpaceRecovered,
     DiskLowOfferDeclined,
+    DiskReclaimed,
+    DiskReclaimShort,
     Stopping,
 }
 
@@ -1278,13 +1304,17 @@ pub struct OverviewEvent {
     pub assignment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<u64>,
-    /// The space available on the work root's disk, of a `disk_space_low` or a
-    /// `disk_space_recovered`.
+    /// The space available on the work root's disk, of a `disk_space_low`,
+    /// `disk_space_recovered` or `disk_reclaim_short`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
-    /// The minimum the disk fell below, of a `disk_space_low`.
+    /// The minimum the disk fell below, of a `disk_space_low` or `disk_reclaim_short`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_cause: Option<OpenWord<DiskReclaimCause>>,
 }
 
 const fn once() -> u64 {
@@ -2562,7 +2592,6 @@ mod tests {
             encode_response(&Response::Status(status.clone())).unwrap(),
             valid
         );
-
         let invalid = read("invalid/status-held-run-unknown-state.json");
         assert!(!validator.is_valid(&serde_json::from_slice(&invalid).unwrap()));
         assert_eq!(decode_response(&invalid), Err(ProtocolFailure::Invalid));
@@ -2652,6 +2681,21 @@ mod tests {
         assert_eq!(
             encode_response(&Response::Status(status.clone())).unwrap(),
             valid
+        );
+
+        assert_eq!(status.disk.as_ref().unwrap().reclaim_short, None);
+
+        let short = read("valid/status-disk-reclaim-short-response.json");
+        let Ok(Response::Status(short_status)) = decode_response(&short) else {
+            panic!("the short reclaim snapshot did not decode");
+        };
+        assert_eq!(
+            short_status.disk.as_ref().unwrap().reclaim_short,
+            Some(DiskReclaimCause::StepsRunning)
+        );
+        assert_eq!(
+            encode_response(&Response::Status(short_status)).unwrap(),
+            short
         );
 
         for refused in [
@@ -3778,6 +3822,8 @@ mod tests {
             workspaces: None,
             available_bytes: None,
             minimum_free_bytes: None,
+            removed_bytes: None,
+            reclaim_cause: None,
         };
         vec![
             event(12, RunnerEventKind::Stopping, 1),
@@ -3869,9 +3915,7 @@ mod tests {
         );
     }
 
-    // The disk's three events decode with their kinds and their facts, the space available
-    // and, of the turn to low, the minimum, and of the declined offer, its run and
-    // assignment, and encode back to their bytes.
+    // The disk events decode with the facts of each kind and encode back to their bytes.
     #[test]
     fn the_disk_events_decode_with_their_facts_and_encode_to_their_bytes() {
         let bytes = overview_fixture("valid/overview-disk-events-response.json");
@@ -3885,6 +3929,8 @@ mod tests {
                     event.count,
                     event.available_bytes,
                     event.minimum_free_bytes,
+                    event.removed_bytes,
+                    event.reclaim_cause.clone(),
                     event.run_id.as_deref(),
                     event.assignment_id.as_deref(),
                 )
@@ -3899,11 +3945,35 @@ mod tests {
                     Some(8_589_934_592),
                     None,
                     None,
+                    None,
+                    None,
+                    None
+                ),
+                (
+                    OpenWord::Known(RunnerEventKind::DiskReclaimed),
+                    1,
+                    None,
+                    None,
+                    Some(10_737_418_240),
+                    None,
+                    None,
+                    None
+                ),
+                (
+                    OpenWord::Known(RunnerEventKind::DiskReclaimShort),
+                    3,
+                    Some(2_147_483_648),
+                    Some(5_368_709_120),
+                    None,
+                    Some(OpenWord::Known(DiskReclaimCause::StepsRunning)),
+                    None,
                     None
                 ),
                 (
                     OpenWord::Known(RunnerEventKind::DiskLowOfferDeclined),
                     1,
+                    None,
+                    None,
                     None,
                     None,
                     Some("run_01k0z6r1w8f4jy2m7q9v3x5abg"),
@@ -3914,6 +3984,8 @@ mod tests {
                     1,
                     Some(1_073_741_824),
                     Some(5_368_709_120),
+                    None,
+                    None,
                     None,
                     None
                 ),

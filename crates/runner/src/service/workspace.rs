@@ -29,6 +29,7 @@ use kept_inventory::KeptRuns;
 pub(super) use kept_inventory::{KeptAttempt, KeptGroup};
 
 const LOCK_FILE_NAME: &str = ".useful-runner-serve.lock";
+const STEP_FENCE_FILE_NAME: &str = ".useful-runner-step-fence";
 const OWNERSHIP_MARKER_NAME: &str = ".useful-runner-serve-owner-v1";
 const ATTEMPT_RECORD_NAME: &str = ".useful-runner-serve-attempt-v1";
 const CLAIM_RECORD_NAME: &str = ".useful-runner-serve-claim-v1";
@@ -1345,6 +1346,7 @@ impl RetainedClaim {
 
 pub(super) struct WorkRootLease {
     boot_tree: OwnedTree,
+    step_fence_path: PathBuf,
     engine: CleanupEngine,
     cancellation: Arc<CleanupCancellation>,
     retained: Arc<AtomicBool>,
@@ -1404,6 +1406,8 @@ impl WorkRootLease {
         authority
             .validate()
             .map_err(|()| WorkRootError::UnsafeWorkRoot)?;
+        let step_fence_path = work_root.join(STEP_FENCE_FILE_NAME);
+        verify_lock_identity(&step_fence_path, &open_lock(&step_fence_path)?)?;
         let cancellation = Arc::new(CleanupCancellation::default());
         let engine = CleanupEngine {
             remover: filesystem.remover,
@@ -1468,6 +1472,7 @@ impl WorkRootLease {
         kept.add_live_boot(&boot_tree);
         Ok(Arc::new(Self {
             boot_tree,
+            step_fence_path,
             engine,
             cancellation,
             retained: Arc::new(AtomicBool::new(false)),
@@ -1875,6 +1880,10 @@ impl WorkRootLease {
 
     pub(super) fn startup_retained(&self) -> &[RetainedWorkspace] {
         &self.startup_retained
+    }
+
+    pub(super) fn step_fence_path(&self) -> &Path {
+        &self.step_fence_path
     }
 
     pub(super) fn boot_id(&self) -> Option<&str> {

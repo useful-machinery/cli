@@ -8,11 +8,13 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::disk_space::{StepFence, StepPass};
 use crate::process::start_in_new_session;
 
 use super::admission::{
@@ -79,6 +81,8 @@ use super::validated::{
 use super::validation::CHILD_OUTCOME_OUTPUT;
 use super::value::{CapturedJson, CapturedValue};
 use super::wait::WaitRecord;
+
+const STEP_FENCE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkingDirectoryFailure {
@@ -858,6 +862,7 @@ pub(crate) struct StepRuntime<
     children: ChildRuns<Children>,
     /// The gate a command or agent step waits at before it is prepared.
     start_gate: Option<Arc<dyn StepStartGate>>,
+    step_fence: Option<Arc<StepFence>>,
     clock: Clock,
     observer: Observer,
     work: Arc<Mutex<CommandWorkRegistry<Clock::Instant>>>,
@@ -1031,6 +1036,7 @@ where
             agents,
             children: ChildRuns::Disabled,
             start_gate: None,
+            step_fence: None,
             clock,
             observer,
             work: Arc::new(Mutex::new(CommandWorkRegistry::new())),
@@ -1059,6 +1065,7 @@ where
             agents: self.agents,
             children,
             start_gate: self.start_gate,
+            step_fence: self.step_fence,
             clock: self.clock,
             observer: self.observer,
             work: self.work,
@@ -1082,6 +1089,11 @@ where
     /// The same runtime holding command and agent steps at `start_gate`.
     fn with_start_gate(mut self, start_gate: Option<Arc<dyn StepStartGate>>) -> Self {
         self.start_gate = start_gate;
+        self
+    }
+
+    fn with_step_fence(mut self, step_fence: Option<Arc<StepFence>>) -> Self {
+        self.step_fence = step_fence;
         self
     }
 
@@ -1196,13 +1208,9 @@ where
         input_sources: ChosenSources,
         mut cancellation: oneshot::Receiver<()>,
     ) -> Result<(), StepRuntimeError> {
-        let preparation_runtime = self.clone();
-        let preparation_step = step.clone();
+        let body = workflow_node(&self.admitted, &step).map(StepBody::from);
         if let ChildRuns::Enabled { dispatcher, .. } = &self.children
-            && matches!(
-                workflow_node(&self.admitted, &step).map(StepBody::from),
-                Some(StepBody::Workflow(_))
-            )
+            && matches!(body, Some(StepBody::Workflow(_)))
         {
             // A withdrawal recorded for the run ends the attempt before an ordinary
             // `workflow` step starts.
@@ -1230,13 +1238,27 @@ where
                     .await;
             }
         }
-        if let Some(gate) = self.gated_start(&step)
-            && let StartGateWait::Woken = self
-                .wait_at_start_gate(gate, &step, action, &mut cancellation)
+        let _step_pass = if matches!(body, Some(StepBody::Command(_) | StepBody::Agent(_))) {
+            // Finalizers need the step pass without waiting for a disk reading.
+            let gate = self.start_gate.as_ref().filter(|_| {
+                self.admitted
+                    .workflow()
+                    .definition
+                    .steps
+                    .contains_key(&step)
+            });
+            match self
+                .wait_to_start(gate, &step, action, &mut cancellation)
                 .await
-        {
-            return self.withdraw_woken(step, action).await;
-        }
+            {
+                StepStartWait::Ready(pass) => pass,
+                StepStartWait::Woken => return self.withdraw_woken(step, action).await,
+            }
+        } else {
+            None
+        };
+        let preparation_runtime = self.clone();
+        let preparation_step = step.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             preparation_runtime.prepare_step(&preparation_step, action, &inputs, &input_sources)
         })
@@ -1305,63 +1327,73 @@ where
         }
     }
 
-    // The start gate stands only before a command or agent step of the workflow's own steps:
-    // a finalizer is not one of them, a recovery handler never reaches the driver's start
-    // path, and a `workflow` step's child holds its own steps.
-    fn gated_start(&self, step: &str) -> Option<&Arc<dyn StepStartGate>> {
-        let gate = self.start_gate.as_ref()?;
-        let gated = self.admitted.workflow().definition.steps.contains_key(step)
-            && matches!(
-                workflow_node(&self.admitted, step).map(StepBody::from),
-                Some(StepBody::Command(_) | StepBody::Agent(_))
-            );
-        gated.then_some(gate)
-    }
-
-    // A held step stays `starting` with nothing prepared: the driver reports the hold once
-    // for this start and reads the gate again each `START_GATE_REREAD` of the runtime's
-    // clock, until the gate is open or the start's wake fires. A read whose worker is lost
-    // counts as open, so a broken gate never holds a run.
-    async fn wait_at_start_gate(
+    // An open disk gate permits trying the pass. After waiting for reclaim, read the gate
+    // again before trying the pass: the disk could have gone low while the step waited.
+    async fn wait_to_start(
         &self,
-        gate: &Arc<dyn StepStartGate>,
+        gate: Option<&Arc<dyn StepStartGate>>,
         step: &str,
         action: ActionId,
         cancellation: &mut oneshot::Receiver<()>,
-    ) -> StartGateWait {
+    ) -> StepStartWait<'_> {
         let mut reported = false;
         loop {
-            let reading_gate = Arc::clone(gate);
-            let reading = tokio::select! {
-                biased;
-                _ = &mut *cancellation => return StartGateWait::Woken,
-                reading = tokio::task::spawn_blocking(move || reading_gate.read()) => {
-                    reading.unwrap_or(StartGateReading::Open)
+            let reading = if let Some(gate) = gate {
+                let gate = Arc::clone(gate);
+                tokio::select! {
+                    biased;
+                    _ = &mut *cancellation => return StepStartWait::Woken,
+                    reading = tokio::task::spawn_blocking(move || gate.read()) => {
+                        reading.unwrap_or(StartGateReading::Open)
+                    }
+                }
+            } else {
+                StartGateReading::Open
+            };
+            let low_gate = gate.filter(|_| matches!(reading, StartGateReading::DiskLow { .. }));
+            let retry_after = match reading {
+                StartGateReading::DiskLow {
+                    available_bytes,
+                    minimum_free_bytes,
+                } => {
+                    if !reported {
+                        reported = true;
+                        self.observer
+                            .observe(ExecutionObservation::StartHeld(StartHeldObservation {
+                                step: step.to_owned(),
+                                invocation: action,
+                                available_bytes,
+                                minimum_free_bytes,
+                            }))
+                            .await;
+                    }
+                    START_GATE_REREAD
+                }
+                StartGateReading::Open => {
+                    let Some(fence) = &self.step_fence else {
+                        return StepStartWait::Ready(None);
+                    };
+                    match fence.try_pass() {
+                        Ok(Some(pass)) => return StepStartWait::Ready(Some(pass)),
+                        Ok(None) => STEP_FENCE_RETRY,
+                        Err(error) => {
+                            tracing::warn!(event = "step_fence_lock_failed", kind = ?error.kind());
+                            return StepStartWait::Ready(None);
+                        }
+                    }
                 }
             };
-            let StartGateReading::DiskLow {
-                available_bytes,
-                minimum_free_bytes,
-            } = reading
-            else {
-                return StartGateWait::Open;
-            };
-            if !reported {
-                reported = true;
-                self.observer
-                    .observe(ExecutionObservation::StartHeld(StartHeldObservation {
-                        step: step.to_owned(),
-                        invocation: action,
-                        available_bytes,
-                        minimum_free_bytes,
-                    }))
-                    .await;
-            }
-            let reread_at = self.clock.clone().now() + START_GATE_REREAD;
+            let retry_at = self.clock.clone().now() + retry_after;
             tokio::select! {
                 biased;
-                _ = &mut *cancellation => return StartGateWait::Woken,
-                () = self.clock.wait_until(reread_at) => {}
+                _ = &mut *cancellation => return StepStartWait::Woken,
+                () = async {
+                    match low_gate {
+                        Some(gate) => gate.wait_until_open().await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+                () = self.clock.wait_until(retry_at) => {}
             }
         }
     }
@@ -1374,9 +1406,29 @@ where
         round: RecoveryRoundNumber,
         action: ActionId,
         history: Vec<RecoveryRoundRecord<StepFailureCause>>,
-        cancellation: oneshot::Receiver<()>,
+        mut cancellation: oneshot::Receiver<()>,
     ) -> Result<(), StepRuntimeError> {
         self.diagnostics.mark_recovery_handler(&step, action);
+        let _step_pass = match self
+            .wait_to_start(None, &step, action, &mut cancellation)
+            .await
+        {
+            StepStartWait::Ready(pass) => pass,
+            StepStartWait::Woken => {
+                return match self.cancellation_for(action) {
+                    Some(cancellation) => self.quiesce_unlaunched(action, cancellation).await,
+                    None => {
+                        self.settle_recovery_start_failure(
+                            step,
+                            round,
+                            action,
+                            RecoveryHandlerFailure::ContextUnavailable,
+                        )
+                        .await
+                    }
+                };
+            }
+        };
         let preparation_runtime = self.clone();
         let preparation_step = step.clone();
         let prepared = tokio::task::spawn_blocking(move || {
@@ -4335,6 +4387,7 @@ pub struct WorkflowExecutionStart {
     seed: super::runtime::ExecutionSeed<CapturedValue>,
     finalization_identity: Option<(String, String)>,
     start_gate: Option<Arc<dyn StepStartGate>>,
+    step_fence: Option<Arc<StepFence>>,
 }
 
 impl WorkflowExecutionStart {
@@ -4351,6 +4404,7 @@ impl WorkflowExecutionStart {
             seed,
             finalization_identity: None,
             start_gate: None,
+            step_fence: None,
         }
     }
 
@@ -4363,6 +4417,12 @@ impl WorkflowExecutionStart {
     /// prepared.
     pub fn with_start_gate(mut self, start_gate: Arc<dyn StepStartGate>) -> Self {
         self.start_gate = Some(start_gate);
+        self
+    }
+
+    /// Holds a pass across preparation and execution of each command and agent invocation.
+    pub fn with_step_fence(mut self, step_fence: Arc<StepFence>) -> Self {
+        self.step_fence = Some(step_fence);
         self
     }
 }
@@ -4488,6 +4548,7 @@ where
         seed,
         finalization_identity,
         start_gate,
+        step_fence,
     } = start.into();
     if !artifacts.is_bound_to(admitted.execution()) {
         return Err(CoordinationError::ArtifactStagingMismatch);
@@ -4518,7 +4579,8 @@ where
         process_guards,
     )
     .with_children(children)
-    .with_start_gate(start_gate);
+    .with_start_gate(start_gate)
+    .with_step_fence(step_fence);
     let lifecycle = actions.clone();
     let result = Coordinator::new_seeded(admitted, receiver, clock, commits, actions, seed)
         .with_finalization_identity(finalization_identity)
@@ -4535,9 +4597,9 @@ where
     result
 }
 
-/// How a wait at the start gate ended.
-enum StartGateWait {
-    Open,
+/// How the wait before preparation ended.
+enum StepStartWait<'a> {
+    Ready(Option<StepPass<'a>>),
     /// The start's wake fired while it was held.
     Woken,
 }
