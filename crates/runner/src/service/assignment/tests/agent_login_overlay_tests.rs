@@ -7,13 +7,13 @@ use useful_execution::{
 
 use crate::agent_login::blocked::AdmittedMode;
 use crate::agent_login::cloud::{
-    CloudFailure, CredentialSourcesFailure, CredentialSourcesRequest, DeliveryRefusal,
-    GrantProvider, GrantProvidersFailure, GrantTokenFailure, GrantTokenRefusal, ListedProvider,
-    LoginStatus, ProviderLogin, ReportedSource, ReportedTokenService, TokenServiceSource,
+    CloudFailure, CredentialPick, CredentialPickSource, CredentialPicksFailure,
+    CredentialPicksRequest, DeliveryRefusal, GrantProvider, GrantProvidersFailure,
+    GrantTokenFailure, GrantTokenRefusal, ListedProvider, LoginStatus,
 };
 use crate::agent_login::directory::LoginDirectory;
 use crate::agent_login::readiness::{
-    GrantReadiness, LoginReadiness, ReadinessDocument, UseOutcome, readiness_path,
+    GrantReadiness, LoginReadiness, ReadinessDocument, RecordedLogin, UseOutcome, readiness_path,
 };
 use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
 use crate::control_protocol::{
@@ -22,11 +22,11 @@ use crate::control_protocol::{
 use crate::service::HeldRunGate;
 use crate::service::control::{AdmissionAgentLogins, LiveStatus};
 use crate::service::test_support::{
-    CountedGate, FAKE_AGENT_LOGIN_ID, FAKE_CONNECTION_AUTHORIZATION_ID, FAKE_GRANT_ID,
-    FAKE_INTEGRATION_TOKEN_ID, FakeAgentLoginCloud, FakeGrantToken, SleepRelease,
-    controlled_sleeper, fake_agent_login_material, fake_agent_login_setup,
-    fake_agent_login_setup_serving, fake_codex_answer, fake_codex_authorized, fake_grant_expiry,
-    fake_grant_token, preparation_teardown_holding_sleeper,
+    CountedGate, FAKE_AGENT_LOGIN_ID, FAKE_INTEGRATION_TOKEN_ID, FakeAgentLoginCloud,
+    FakeGrantToken, SleepRelease, controlled_sleeper, fake_agent_login_material,
+    fake_agent_login_setup, fake_agent_login_setup_serving, fake_codex_answer,
+    fake_codex_authorized, fake_grant_expiry, fake_grant_token,
+    preparation_teardown_holding_sleeper,
 };
 use crate::telemetry::test_recorder;
 
@@ -195,10 +195,9 @@ steps:
 }
 
 #[tokio::test]
-async fn a_token_in_the_process_environment_passes_through_unchanged() {
+async fn a_host_token_passes_through_when_the_runner_holds_no_claude_code_login() {
     let workflow = PASSING_WORKFLOW.replace(DELIVERED, "service-token");
     let (_temporary, mut manager) = manager_without_agent_logins(&workflow);
-    keep_token(login_directory(&manager));
     let mut variables = manager.environment.variables().clone();
     variables.insert(
         OsString::from(TOKEN_VARIABLE),
@@ -270,9 +269,8 @@ steps:
 }
 
 #[tokio::test]
-async fn a_codex_home_in_the_process_environment_passes_through_unchanged() {
+async fn a_host_codex_home_passes_through_when_the_runner_holds_no_codex_login() {
     let (temporary, mut manager) = manager_without_agent_logins(PASSING_CODEX_WORKFLOW);
-    keep_codex_login(login_directory(&manager));
     let own = temporary.path().join("service-codex");
     create_private_directory(&own);
     write_private(&own.join("auth.json"), b"{\"operator\":true}");
@@ -446,6 +444,27 @@ impl SettingUp {
             &self.temporary.path().join("runner-state.json"),
         ))
         .unwrap()
+    }
+
+    /// A host login recorded before Cloud takes precedence on the next admission.
+    fn record_host_codex(&self) {
+        let checked_at = time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap();
+        ReadinessDocument {
+            updated_at: checked_at,
+            logins: vec![LoginReadiness {
+                provider: AgentLoginProvider::Codex,
+                state: AgentLoginState::ForeignLogin,
+                checked_at: Some(checked_at),
+                login: Some(RecordedLogin::Named(FAKE_AGENT_LOGIN_ID.to_owned())),
+                last_use: None,
+                source: Some(CredentialSource::Host),
+            }],
+            unknown: Vec::new(),
+        }
+        .write(&readiness_path(
+            &self.temporary.path().join("runner-state.json"),
+        ))
+        .unwrap();
     }
 
     fn codex(&self) -> LoginReadiness {
@@ -691,7 +710,7 @@ fn answer_every_route(cloud: &FakeAgentLoginCloud) {
         cloud.answer_grant_token(provider, FakeGrantToken::Issue(1));
     }
     cloud.answer_grant_token(mergify(), FakeGrantToken::IssueIntegrationToken(1));
-    cloud.answer_credential_sources(Ok(()));
+    cloud.answer_credential_picks(Ok(()));
 }
 
 #[tokio::test]
@@ -731,12 +750,11 @@ async fn an_offer_that_names_host_is_offered_nothing_the_runner_holds_from_cloud
         )
     );
     assert_eq!(
-        fixture.cloud.credential_source_reports(),
-        [CredentialSourcesRequest {
+        fixture.cloud.credential_pick_reports(),
+        [CredentialPicksRequest {
             boot_id: SETTING_UP_BOOT.to_owned(),
             assignment_id: first.assignment_id.clone(),
-            sources: Vec::new(),
-            token_services: Vec::new(),
+            picks: Vec::new(),
         }]
     );
 
@@ -781,30 +799,19 @@ async fn an_offer_that_names_host_keeps_the_services_own_logins_and_asks_cloud_n
     );
     assert_eq!(fixture.accepted("GH_TOKEN_FILE"), None);
     assert_eq!(route_requests(&fixture.cloud), RouteRequests::default());
+    let reports = fixture.cloud.credential_pick_reports();
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report.boot_id, SETTING_UP_BOOT);
+    assert_eq!(report.assignment_id, offered.assignment_id);
     assert_eq!(
-        fixture
-            .cloud
-            .credential_source_reports()
-            .iter()
-            .map(|report| (report.sources.clone(), report.token_services.clone()))
-            .collect::<Vec<_>>(),
-        [(
-            vec![
-                reported(
-                    AgentLoginProvider::Codex,
-                    CredentialSource::Host,
-                    None,
-                    None
-                ),
-                reported(
-                    AgentLoginProvider::Github,
-                    CredentialSource::Host,
-                    None,
-                    None
-                ),
-            ],
-            Vec::new()
-        )]
+        serde_json::to_value(&report.picks).unwrap(),
+        serde_json::json!([
+            {"integration": "codex", "source": "host", "workflowPath": null,
+             "requirement": null, "ordinal": 0, "step": null, "reason": null},
+            {"integration": "github", "source": "host", "workflowPath": null,
+             "requirement": null, "ordinal": 0, "step": null, "reason": null},
+        ])
     );
 }
 
@@ -827,7 +834,7 @@ async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_
     }]));
     cloud.answer_grant_token(AgentLoginProvider::Github, FakeGrantToken::Issue(1));
     cloud.answer_credential_providers(Ok(runner_three()));
-    cloud.answer_credential_sources(Ok(()));
+    cloud.answer_credential_picks(Ok(()));
     let fixture = SettingUp::running_serving(
         PASSING_CODEX_AND_GITHUB_WORKFLOW,
         cloud,
@@ -865,31 +872,7 @@ async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_
             .any(|request| request.provider.agent_login_provider()
                 == Some(AgentLoginProvider::Github))
     );
-    assert_eq!(
-        fixture
-            .cloud
-            .credential_source_reports()
-            .iter()
-            .map(|report| (report.sources.clone(), report.token_services.clone()))
-            .collect::<Vec<_>>(),
-        [(
-            vec![
-                reported(
-                    AgentLoginProvider::Codex,
-                    CredentialSource::Credential,
-                    None,
-                    Some(FAKE_AGENT_LOGIN_ID)
-                ),
-                reported(
-                    AgentLoginProvider::Github,
-                    CredentialSource::Credential,
-                    Some(FAKE_GRANT_ID),
-                    None
-                ),
-            ],
-            Vec::new()
-        )]
-    );
+    assert!(fixture.cloud.credential_pick_reports().is_empty());
     let github = fixture.grant(AgentLoginProvider::Github);
     assert_eq!(
         (github.state, github.source),
@@ -906,7 +889,7 @@ async fn an_offer_that_names_cloud_leaves_a_blocked_name_unset_where_the_runner_
     let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
     cloud.answer_grant_providers(Ok(Vec::new()));
     cloud.answer_credential_providers(Ok(Vec::new()));
-    cloud.answer_credential_sources(Ok(()));
+    cloud.answer_credential_picks(Ok(()));
     let names = ["GH_TOKEN", "GH_TOKEN_FILE", CODEX_HOME];
     let fixture = SettingUp::running_serving(
         &workflow_checking(&names.join(", "), &unset(&names)),
@@ -921,15 +904,7 @@ async fn an_offer_that_names_cloud_leaves_a_blocked_name_unset_where_the_runner_
     for name in names {
         assert_eq!(accepted_variable(&manager, name), None, "{name}");
     }
-    assert_eq!(
-        fixture.cloud.credential_source_reports(),
-        [CredentialSourcesRequest {
-            boot_id: SETTING_UP_BOOT.to_owned(),
-            assignment_id: offered.assignment_id.clone(),
-            sources: Vec::new(),
-            token_services: Vec::new(),
-        }]
-    );
+    assert!(fixture.cloud.credential_pick_reports().is_empty());
     assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
 }
 
@@ -939,7 +914,7 @@ async fn an_offer_that_names_cloud_is_offered_a_declared_token_services_token_in
     let token = fake_grant_token(mergify(), 1);
     let cloud = cloud_issuing_mergify();
     cloud.answer_credential_providers(Ok(mergify_and_buildkite()));
-    cloud.answer_credential_sources(Ok(()));
+    cloud.answer_credential_picks(Ok(()));
     let fixture = SettingUp::running_serving(
         &workflow_declaring(
             "mergify",
@@ -967,19 +942,22 @@ async fn an_offer_that_names_cloud_is_offered_a_declared_token_services_token_in
             .iter()
             .any(|request| request.provider == mergify())
     );
+    let report = with_watchdog(fixture.cloud.wait_for_credential_pick_report(|_| true))
+        .await
+        .expect("the runner reports the token service pick");
     assert_eq!(
-        fixture
-            .cloud
-            .credential_source_reports()
-            .iter()
-            .map(|report| report.token_services.clone())
-            .collect::<Vec<_>>(),
-        [vec![ReportedTokenService {
-            provider: "mergify".to_owned(),
-            source: TokenServiceSource::Token {
-                integration_token_id: FAKE_INTEGRATION_TOKEN_ID.to_owned(),
+        report.picks,
+        [CredentialPick {
+            workflow_path: Some("workflow.yaml".to_owned()),
+            integration: "mergify".to_owned(),
+            requirement: Some(useful_execution::IntegrationAs::Any),
+            ordinal: 0,
+            step: None,
+            source: CredentialPickSource::Token {
+                credential_id: FAKE_INTEGRATION_TOKEN_ID.to_owned(),
             },
-        }]]
+            reason: None,
+        }]
     );
 }
 
@@ -992,11 +970,7 @@ async fn an_offer_that_names_cloud_installs_the_login_a_foreign_login_record_sto
         cloud,
         &[(CODEX_HOME, "/service/codex-home")],
     );
-    // A pass governed by no mode stands back for the service's Codex home.
-    assert!(matches!(
-        fixture.periodic_pass().await,
-        SetupOutcome::Recorded(_)
-    ));
+    fixture.record_host_codex();
     assert_eq!(fixture.codex().state, AgentLoginState::ForeignLogin);
     assert_eq!(fixture.installed(), None);
     let before = fixture.requests();
@@ -1021,6 +995,32 @@ async fn an_offer_that_names_cloud_installs_the_login_a_foreign_login_record_sto
     );
 }
 
+// SC-RUNNERCRED-12
+#[tokio::test]
+async fn an_offer_without_a_mode_installs_and_offers_clouds_codex_login_over_the_services_home() {
+    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+    answer_every_route(&cloud);
+    let (temporary, manager) = manager_without_agent_logins(PASSING_CODEX_WORKFLOW);
+    let service_home = temporary.path().join("service-home");
+    let fixture = SettingUp::serving(
+        temporary,
+        manager,
+        cloud,
+        &[(CODEX_HOME, service_home.to_str().unwrap())],
+    );
+    fixture.record_host_codex();
+
+    assert_succeeded(&fixture.run(&offer_in("bg", None)).await);
+
+    assert_eq!(fixture.installed(), Some(fake_agent_login_material(1)));
+    assert_eq!(fs::read_dir(service_home).unwrap().count(), 0);
+    let codex = fixture.codex();
+    assert_eq!(
+        (codex.state, codex.source),
+        (AgentLoginState::Ready, Some(CredentialSource::Credential))
+    );
+}
+
 /// What shows that a file was read, changed or removed: its access and
 /// modification times, its length and its mode.
 fn untouched_metadata(path: &Path) -> (std::time::SystemTime, std::time::SystemTime, u64, u32) {
@@ -1038,7 +1038,7 @@ async fn an_offer_that_names_cloud_is_admitted_whatever_logins_the_services_home
     let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
     cloud.answer_grant_providers(Ok(Vec::new()));
     cloud.answer_credential_providers(Ok(runner_three()));
-    cloud.answer_credential_sources(Ok(()));
+    cloud.answer_credential_picks(Ok(()));
     let fixture = SettingUp::running_serving(PASSING_CODEX_AND_GITHUB_WORKFLOW, cloud, &[]);
     let home = fixture.temporary.path().join("service-home");
     // A Codex and a Claude Code login of the service's own, each last read
@@ -1138,7 +1138,7 @@ async fn an_offer_that_names_cloud_is_declined_where_cloud_gives_no_list_of_the_
             "{cause}"
         );
         assert!(
-            fixture.cloud.credential_source_reports().is_empty(),
+            fixture.cloud.credential_pick_reports().is_empty(),
             "{cause}"
         );
         assert!(!mark.exists(), "{cause}");
@@ -1170,7 +1170,7 @@ async fn an_offer_that_names_no_mode_or_host_asks_for_no_provider_table_and_is_a
     for (suffix, mode) in [("bg", None), ("bh", Some(CredentialMode::Host))] {
         // A Cloud without the route, which would decline a `cloud` offer.
         let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
-        cloud.answer_credential_sources(Ok(()));
+        cloud.answer_credential_picks(Ok(()));
         let fixture = SettingUp::running(PASSING_CODEX_AND_GITHUB_WORKFLOW, cloud);
 
         assert_succeeded(&fixture.run(&offer_in(suffix, mode)).await);
@@ -1370,7 +1370,7 @@ async fn codex_last_use_after_a_codex_step(service_codex_home: bool) -> Option<U
         None,
     ));
     manager.set_up_agent_logins_with(AdmissionAgentLogins::new(&setup, status));
-    let offered = offer("bg");
+    let offered = offer_in("bg", service_codex_home.then_some(CredentialMode::Host));
 
     offer_then_prepare(&mut manager, &offered).await;
     let runner_codex_home = LoginDirectory::beside(&state).codex_home();
@@ -1405,7 +1405,7 @@ async fn an_admissions_observer_notes_a_use_of_the_codex_home_the_runner_added()
 }
 
 #[tokio::test]
-async fn a_codex_home_the_service_carried_notes_no_use() {
+async fn a_codex_step_in_host_mode_notes_no_use_of_a_cloud_login() {
     assert_eq!(codex_last_use_after_a_codex_step(true).await, None);
 }
 
@@ -1556,43 +1556,23 @@ steps:
 async fn a_declared_providers_token_and_its_file_reach_every_step() {
     for (provider, variable, file_variable) in GRANT_NAMES {
         let token = fake_grant_token(provider, 4);
-        let fixture = SettingUp::running(
-            &workflow_declaring(
-                declared_id(provider),
-                &format!(
-                    r#"test "${variable}" = {token} && test "$(cat "${file_variable}")" = {token}"#
-                ),
+        let workflow = workflow_declaring(
+            declared_id(provider),
+            &format!(
+                r#"test "${variable}" = {token} && test "$(cat "${file_variable}")" = {token}"#
             ),
-            FakeAgentLoginCloud::new(Ok(Vec::new())),
         );
-        fixture
-            .cloud
-            .answer_grant_token(provider, FakeGrantToken::Issue(4));
-        assert_succeeded(&fixture.run(&offer("bg")).await);
-
-        let service = |name: &str| {
-            SERVICE_GRANT_VALUES
-                .iter()
-                .find(|(service, _)| *service == name)
-                .map(|(_, value)| *value)
-                .unwrap()
-        };
-        let fixture = SettingUp::running_serving(
-            &workflow_declaring(
-                declared_id(provider),
-                &format!(
-                    r#"test "${variable}" = {} && test "${file_variable}" = {}"#,
-                    service(variable),
-                    service(file_variable)
-                ),
-            ),
-            FakeAgentLoginCloud::new(Ok(Vec::new())),
-            &SERVICE_GRANT_VALUES,
-        );
-        fixture
-            .cloud
-            .answer_grant_token(provider, FakeGrantToken::Issue(1));
-        assert_succeeded(&fixture.run(&offer("bg")).await);
+        for service in [&[][..], &SERVICE_GRANT_VALUES] {
+            let fixture = SettingUp::running_serving(
+                &workflow,
+                FakeAgentLoginCloud::new(Ok(Vec::new())),
+                service,
+            );
+            fixture
+                .cloud
+                .answer_grant_token(provider, FakeGrantToken::Issue(4));
+            assert_succeeded(&fixture.run(&offer("bg")).await);
+        }
     }
 }
 
@@ -1622,38 +1602,27 @@ fn cloud_issuing_mergify() -> Arc<FakeAgentLoginCloud> {
 #[tokio::test]
 async fn a_declared_token_services_token_and_its_file_reach_every_step() {
     let token = fake_grant_token(mergify(), 1);
-    let fixture = SettingUp::running(
-        &workflow_declaring(
-            "mergify",
-            &format!(
-                r#"test "$MERGIFY_TOKEN" = {token} && test "$(cat "$MERGIFY_TOKEN_FILE")" = {token}"#
-            ),
+    let workflow = workflow_declaring(
+        "mergify",
+        &format!(
+            r#"test "$MERGIFY_TOKEN" = {token} && test "$(cat "$MERGIFY_TOKEN_FILE")" = {token}"#
         ),
-        cloud_issuing_mergify(),
     );
-    assert_succeeded(&fixture.run(&offer("bg")).await);
-
-    // The host provides Mergify: its two values reach every step, and the
-    // runner asks Cloud for no token of it.
-    let fixture = SettingUp::running_serving(
-        &workflow_declaring(
-            "mergify",
-            r#"test "$MERGIFY_TOKEN" = service-mergify-token && test "$MERGIFY_TOKEN_FILE" = /service/mergify-token"#,
-        ),
-        cloud_issuing_mergify(),
-        &[
-            ("MERGIFY_TOKEN", "service-mergify-token"),
-            ("MERGIFY_TOKEN_FILE", "/service/mergify-token"),
-        ],
-    );
-    assert_succeeded(&fixture.run(&offer("bg")).await);
-    assert!(
-        fixture
-            .cloud
-            .grant_requests()
-            .iter()
-            .all(|request| request.provider != mergify())
-    );
+    let host_values = [
+        ("MERGIFY_TOKEN", "service-mergify-token"),
+        ("MERGIFY_TOKEN_FILE", "/service/mergify-token"),
+    ];
+    for service in [&[][..], &host_values] {
+        let fixture = SettingUp::running_serving(&workflow, cloud_issuing_mergify(), service);
+        assert_succeeded(&fixture.run(&offer("bg")).await);
+        assert!(
+            fixture
+                .cloud
+                .grant_requests()
+                .iter()
+                .any(|request| request.provider == mergify())
+        );
+    }
 }
 
 #[tokio::test]
@@ -1769,7 +1738,7 @@ fn asked_for(cloud: &FakeAgentLoginCloud) -> Vec<AgentLoginProvider> {
 
 // SC-RUNNERCRED-14
 #[tokio::test]
-async fn a_gh_token_the_service_sets_reaches_the_step_and_a_grant_fills_only_its_absence() {
+async fn a_github_grant_replaces_the_services_token_and_a_refusal_leaves_it() {
     let issuing_every_grant = || {
         let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
         for (provider, _, _) in GRANT_NAMES {
@@ -1779,8 +1748,41 @@ async fn a_gh_token_the_service_sets_reaches_the_step_and_a_grant_fills_only_its
     };
     let offered = offer("bg");
 
-    // The host provides `github`: its value reaches the step, no file is
-    // added, and Cloud is asked for no GitHub token, only the other two.
+    let token = fake_grant_token(AgentLoginProvider::Github, 1);
+    let fixture = SettingUp::running_serving(
+        &workflow_checking(
+            "GH_TOKEN, GH_TOKEN_FILE",
+            &format!(r#"test "$GH_TOKEN" = {token} && test "$(cat "$GH_TOKEN_FILE")" = {token}"#),
+        ),
+        issuing_every_grant(),
+        &[("GH_TOKEN", "service-gh-token")],
+    );
+    assert_succeeded(&fixture.run(&offered).await);
+    assert_eq!(
+        asked_for(&fixture.cloud),
+        GRANT_NAMES.map(|(provider, _, _)| provider)
+    );
+    let github = fixture.grant(AgentLoginProvider::Github);
+    assert_eq!(
+        (
+            github.state,
+            github.source,
+            github.checked_at.is_some(),
+            github.run_id.as_deref()
+        ),
+        (
+            AgentLoginState::Ready,
+            Some(CredentialSource::Credential),
+            true,
+            Some(offered.run_id.as_str())
+        )
+    );
+
+    let cloud = issuing_every_grant();
+    cloud.answer_grant_token(
+        AgentLoginProvider::Github,
+        refused(GrantTokenRefusal::Unauthorized),
+    );
     let fixture = SettingUp::running_serving(
         &workflow_checking(
             "GH_TOKEN, GH_TOKEN_FILE",
@@ -1789,52 +1791,28 @@ async fn a_gh_token_the_service_sets_reaches_the_step_and_a_grant_fills_only_its
                 unset(&["GH_TOKEN_FILE"])
             ),
         ),
-        issuing_every_grant(),
+        cloud,
         &[("GH_TOKEN", "service-gh-token")],
-    );
-    assert_succeeded(&fixture.run(&offered).await);
-    assert_eq!(
-        asked_for(&fixture.cloud),
-        [AgentLoginProvider::Gitlab, AgentLoginProvider::Linear]
-    );
-    let github = fixture.grant(AgentLoginProvider::Github);
-    assert_eq!(
-        (
-            github.state,
-            github.issued,
-            github.checked_at.is_some(),
-            github.run_id.as_deref()
-        ),
-        (
-            AgentLoginState::NotDelivered,
-            None,
-            true,
-            Some(offered.run_id.as_str())
-        )
-    );
-
-    // The host sets none of the six names: the token issued, and its file,
-    // reach the step.
-    let token = fake_grant_token(AgentLoginProvider::Github, 1);
-    let fixture = SettingUp::running(
-        &workflow_checking(
-            "GH_TOKEN, GH_TOKEN_FILE",
-            &format!(r#"test "$GH_TOKEN" = {token} && test "$(cat "$GH_TOKEN_FILE")" = {token}"#),
-        ),
-        issuing_every_grant(),
     );
     assert_succeeded(&fixture.run(&offered).await);
     assert_eq!(
         asked_for(&fixture.cloud),
         GRANT_NAMES.map(|(provider, _, _)| provider)
     );
+    assert_eq!(
+        fixture.grant(AgentLoginProvider::Github).source,
+        Some(CredentialSource::Host)
+    );
 }
 
 #[tokio::test]
-async fn every_provider_the_host_provides_keeps_the_services_names_whatever_cloud_holds() {
-    let check = SERVICE_GRANT_VALUES
+async fn every_issued_provider_replaces_the_services_names() {
+    let check = GRANT_NAMES
         .iter()
-        .map(|(name, value)| format!(r#"test "${name}" = {value}"#))
+        .map(|(provider, name, file)| {
+            let token = fake_grant_token(*provider, 1);
+            format!(r#"test "${name}" = {token} && test "$(cat "${file}")" = {token}"#)
+        })
         .collect::<Vec<_>>()
         .join(" && ");
     let fixture = SettingUp::running_serving(
@@ -1849,11 +1827,17 @@ async fn every_provider_the_host_provides_keeps_the_services_names_whatever_clou
     }
 
     assert_succeeded(&fixture.run(&offer("bg")).await);
-    assert!(fixture.cloud.grant_requests().is_empty());
+    assert_eq!(
+        asked_for(&fixture.cloud),
+        GRANT_NAMES.map(|(provider, _, _)| provider)
+    );
     for (provider, _, _) in GRANT_NAMES {
         assert_eq!(
-            fixture.grant(provider).state,
-            AgentLoginState::NotDelivered,
+            (
+                fixture.grant(provider).state,
+                fixture.grant(provider).source
+            ),
+            (AgentLoginState::Ready, Some(CredentialSource::Credential)),
             "{provider:?}"
         );
     }
@@ -2086,154 +2070,6 @@ async fn a_running_assignment_has_its_configured_providers_token_file_replaced()
 /// The boot `SettingUp`'s live status serves as.
 const SETTING_UP_BOOT: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abc";
 
-/// The entry of `provider` reported as `source`, with `grant_id` or
-/// `agent_login_id` where it names one.
-fn reported(
-    provider: AgentLoginProvider,
-    source: CredentialSource,
-    grant_id: Option<&str>,
-    agent_login_id: Option<&str>,
-) -> ReportedSource {
-    ReportedSource {
-        provider,
-        source,
-        grant_id: grant_id.map(str::to_owned),
-        connection_authorization_id: None,
-        agent_login_id: agent_login_id.map(str::to_owned),
-    }
-}
-
-/// A fake Cloud that authorizes the fake Claude Code login, issues a
-/// Linear token and records each credential-source report.
-fn cloud_issuing_linear_and_claude_code() -> Arc<FakeAgentLoginCloud> {
-    let cloud = FakeAgentLoginCloud::new(Ok(vec![ProviderLogin {
-        provider: AgentLoginProvider::ClaudeCode,
-        agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
-        status: LoginStatus::Authorized {
-            generation: 1,
-            record_schema_version: 1,
-        },
-    }]));
-    cloud.answer_grant_token(AgentLoginProvider::Linear, FakeGrantToken::Issue(1));
-    cloud.answer_credential_sources(Ok(()));
-    cloud
-}
-
-/// The entries of the five `cloud_issuing_linear_and_claude_code` and a
-/// service carrying `GH_TOKEN` report.
-fn reported_five() -> Vec<ReportedSource> {
-    vec![
-        reported(
-            AgentLoginProvider::ClaudeCode,
-            CredentialSource::Credential,
-            None,
-            Some(FAKE_AGENT_LOGIN_ID),
-        ),
-        reported(
-            AgentLoginProvider::Github,
-            CredentialSource::Host,
-            None,
-            None,
-        ),
-        reported(
-            AgentLoginProvider::Linear,
-            CredentialSource::Credential,
-            Some(FAKE_GRANT_ID),
-            None,
-        ),
-    ]
-}
-
-/// Admits an assignment against `cloud`, after a pass installs its Claude
-/// Code login, for a service whose environment carries `GH_TOKEN` and
-/// `service`, and answers the reports Cloud took and the assignment's id.
-async fn admission_reports(
-    cloud: Arc<FakeAgentLoginCloud>,
-    service: &[(&str, &str)],
-) -> (Vec<CredentialSourcesRequest>, String) {
-    let service: Vec<(&str, &str)> = [("GH_TOKEN", "service-gh-token")]
-        .into_iter()
-        .chain(service.iter().copied())
-        .collect();
-    admission_reports_serving(cloud, &service).await
-}
-
-/// `admission_reports` for a service whose environment carries `service`
-/// alone.
-async fn admission_reports_serving(
-    cloud: Arc<FakeAgentLoginCloud>,
-    service: &[(&str, &str)],
-) -> (Vec<CredentialSourcesRequest>, String) {
-    let fixture =
-        SettingUp::running_serving(&workflow_checking("OTHER_NAME", "true"), cloud, service);
-    assert!(matches!(
-        fixture.periodic_pass().await,
-        SetupOutcome::Recorded(_)
-    ));
-    assert!(fixture.cloud.credential_source_reports().is_empty());
-    let offered = offer("bg");
-
-    fixture.admit(&offered).await;
-
-    (
-        fixture.cloud.credential_source_reports(),
-        offered.assignment_id,
-    )
-}
-
-#[tokio::test]
-async fn an_admission_reports_each_providers_source_once_before_it_is_accepted() {
-    // The host provides GitHub, Cloud issues a Linear token, and the runner
-    // keeps a Claude Code login its readiness records as installed; it has
-    // no source of GitLab or Codex.
-    let (reports, assignment_id) =
-        admission_reports(cloud_issuing_linear_and_claude_code(), &[]).await;
-
-    // The report was made on the admission's preparation, so it is there
-    // once the assignment is accepted, and only once.
-    assert_eq!(
-        reports,
-        [CredentialSourcesRequest {
-            boot_id: SETTING_UP_BOOT.to_owned(),
-            assignment_id,
-            sources: reported_five(),
-            token_services: Vec::new(),
-        }]
-    );
-}
-
-#[tokio::test]
-async fn an_admission_reports_githubs_org_connection_by_the_authorization_its_token_was_issued_under()
- {
-    // The host does not provide GitHub, and Cloud issues its token under a
-    // connection authorization.
-    let cloud = cloud_issuing_linear_and_claude_code();
-    cloud.answer_grant_token(
-        AgentLoginProvider::Github,
-        FakeGrantToken::IssueFrom(FAKE_CONNECTION_AUTHORIZATION_ID, 1),
-    );
-
-    let (reports, assignment_id) = admission_reports_serving(cloud, &[]).await;
-
-    let mut sources = reported_five();
-    sources[1] = ReportedSource {
-        provider: AgentLoginProvider::Github,
-        source: CredentialSource::OrgIntegration,
-        grant_id: None,
-        connection_authorization_id: Some(FAKE_CONNECTION_AUTHORIZATION_ID.to_owned()),
-        agent_login_id: None,
-    };
-    assert_eq!(
-        reports,
-        [CredentialSourcesRequest {
-            boot_id: SETTING_UP_BOOT.to_owned(),
-            assignment_id,
-            sources,
-            token_services: Vec::new(),
-        }]
-    );
-}
-
 /// Cloud's token-service list naming `mergify` and `buildkite`, each with
 /// its two names.
 fn mergify_and_buildkite() -> Vec<ListedProvider> {
@@ -2258,107 +2094,32 @@ fn mergify() -> GrantProvider {
     GrantProvider::token_service("mergify").unwrap()
 }
 
-/// The service environment of the token-service report tests: it carries
-/// Buildkite's token and not Mergify's.
-const SERVICE_BUILDKITE: [(&str, &str); 1] = [("BUILDKITE_API_TOKEN", "service-buildkite-token")];
-
-#[tokio::test]
-async fn an_admissions_one_report_names_each_listed_token_service_with_a_source_after_the_five() {
-    // Cloud lists both token services and issues Mergify's token from an
-    // integration token; the service carries Buildkite's.
-    let cloud = cloud_issuing_linear_and_claude_code();
-    cloud.answer_token_services(Ok(mergify_and_buildkite()));
-    cloud.answer_grant_token(mergify(), FakeGrantToken::IssueIntegrationToken(1));
-
-    let (reports, assignment_id) = admission_reports(cloud, &SERVICE_BUILDKITE).await;
-
-    assert_eq!(
-        reports,
-        [CredentialSourcesRequest {
-            boot_id: SETTING_UP_BOOT.to_owned(),
-            assignment_id,
-            sources: reported_five(),
-            token_services: vec![
-                ReportedTokenService {
-                    provider: "mergify".to_owned(),
-                    source: TokenServiceSource::Token {
-                        integration_token_id: FAKE_INTEGRATION_TOKEN_ID.to_owned(),
-                    },
-                },
-                ReportedTokenService {
-                    provider: "buildkite".to_owned(),
-                    source: TokenServiceSource::Host,
-                },
-            ],
-        }]
-    );
-}
-
-#[tokio::test]
-async fn a_report_names_no_token_service_cloud_did_not_list_or_the_runner_has_no_source_of() {
-    // A Cloud without the token-service list: the report is today's,
-    // although the service carries Buildkite's token.
-    let cloud = cloud_issuing_linear_and_claude_code();
-    cloud.answer_token_services(Err(GrantProvidersFailure::NoRoute));
-    cloud.answer_grant_token(mergify(), FakeGrantToken::IssueIntegrationToken(1));
-    let (reports, _) = admission_reports(cloud, &SERVICE_BUILDKITE).await;
-    assert_eq!(
-        reports
-            .iter()
-            .map(|report| (report.sources.clone(), report.token_services.clone()))
-            .collect::<Vec<_>>(),
-        [(reported_five(), Vec::new())]
-    );
-
-    // Cloud refuses Mergify's token, which the host does not provide: only
-    // Buildkite, which it does, is named.
-    let cloud = cloud_issuing_linear_and_claude_code();
-    cloud.answer_token_services(Ok(mergify_and_buildkite()));
-    cloud.answer_grant_token(mergify(), refused(GrantTokenRefusal::Unauthorized));
-    let (reports, _) = admission_reports(cloud, &SERVICE_BUILDKITE).await;
-    assert_eq!(
-        reports
-            .iter()
-            .map(|report| (report.sources.clone(), report.token_services.clone()))
-            .collect::<Vec<_>>(),
-        [(
-            reported_five(),
-            vec![ReportedTokenService {
-                provider: "buildkite".to_owned(),
-                source: TokenServiceSource::Host,
-            }]
-        )]
-    );
-}
-
 #[tokio::test]
 async fn an_admission_whose_report_cloud_does_not_take_is_accepted_and_runs_all_the_same() {
     for answer in [
-        Err(CredentialSourcesFailure::Cloud(CloudFailure::Status(409))),
-        Err(CredentialSourcesFailure::Cloud(CloudFailure::Transport)),
-        Err(CredentialSourcesFailure::NoRoute),
+        Err(CredentialPicksFailure::Cloud(CloudFailure::Status(409))),
+        Err(CredentialPicksFailure::Cloud(CloudFailure::Transport)),
+        Err(CredentialPicksFailure::NoRoute),
     ] {
         let fixture = SettingUp::running_serving(
             &workflow_checking("GH_TOKEN", r#"test "$GH_TOKEN" = service-gh-token"#),
             FakeAgentLoginCloud::new(Ok(Vec::new())),
             &[("GH_TOKEN", "service-gh-token")],
         );
-        fixture.cloud.answer_credential_sources(answer);
+        fixture.cloud.answer_credential_picks(answer);
 
-        assert_succeeded(&fixture.run(&offer("bg")).await);
-        assert_eq!(
-            fixture
-                .cloud
-                .credential_source_reports()
-                .iter()
-                .map(|report| report.sources.clone())
-                .collect::<Vec<_>>(),
-            [vec![reported(
-                AgentLoginProvider::Github,
-                CredentialSource::Host,
-                None,
-                None,
-            )]],
+        assert_succeeded(
+            &fixture
+                .run(&offer_in("bg", Some(CredentialMode::Host)))
+                .await,
+        );
+        let reports = fixture.cloud.credential_pick_reports();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].picks.contains(&CredentialPick::whole_run(
+                "github",
+                CredentialPickSource::Host,
+            )),
             "{answer:?}"
         );
     }
@@ -2369,7 +2130,7 @@ async fn an_admission_whose_report_cloud_does_not_take_is_accepted_and_runs_all_
     clippy::await_holding_lock,
     reason = "the admission's setup must not take the manager's lock"
 )]
-async fn a_continuations_admission_reports_its_own_sources() {
+async fn a_continuation_with_a_step_resolver_reports_nothing_at_admission() {
     let (temporary, manager, initial, workspace, _baseline) =
         super::git_continuation_tests::retained_initial_attempt(false).await;
     let fixture = SettingUp::serving(
@@ -2389,23 +2150,5 @@ async fn a_continuations_admission_reports_its_own_sources() {
         held_assignment(&manager),
         Some(HeldAssignment::Accepted(_))
     ));
-    // The fixture's own coding-agent logins may add host entries; the
-    // continuation's one report is its own assignment's.
-    let reports = fixture.cloud.credential_source_reports();
-    assert_eq!(
-        reports
-            .iter()
-            .map(|report| (report.boot_id.as_str(), report.assignment_id.as_str()))
-            .collect::<Vec<_>>(),
-        [(SETTING_UP_BOOT, successor.assignment_id.as_str())]
-    );
-    assert!(
-        reports[0].sources.contains(&reported(
-            AgentLoginProvider::Github,
-            CredentialSource::Host,
-            None,
-            None,
-        )),
-        "{reports:?}"
-    );
+    assert!(fixture.cloud.credential_pick_reports().is_empty());
 }

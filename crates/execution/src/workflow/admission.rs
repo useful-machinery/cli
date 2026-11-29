@@ -19,7 +19,10 @@ use super::claude_code::ClaudeCodeConfig;
 use super::claude_code::ClaudeCodeStreamJsonV1ProtocolLimits;
 use super::codex::CodexAppServerV1ProtocolLimits;
 use super::codex::CodexConfig;
-use super::document::{IntegrationProvider, WaitRule};
+use super::document::{
+    IntegrationAs, IntegrationProvider, IntegrationRequirement, WaitRule,
+    effective_integration_requirement,
+};
 use super::execution_root::{AdmittedExecutionRoot, ExecutionRootAdmissionFailure};
 use super::git_capture::{
     CloudGitCaptureProjection, GitCaptureContext, GitWorkspaceAdmissionFailure, LocalGitBaseline,
@@ -1243,14 +1246,45 @@ impl fmt::Debug for SharedHarnessLoginObserver {
     }
 }
 
+/// The workflow file, node ID, and provider sides of one step about to start.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepCredentialRequest {
+    pub workflow_path: String,
+    pub step: String,
+    pub requirements: Vec<(IntegrationProvider, IntegrationAs)>,
+}
+
+/// The integration variable names and values offered to a step.
+pub type StepCredentialEnvironment = BTreeMap<OsString, OsString>;
+
+/// The host's credential resolver, called on a blocking worker before each step starts.
+/// On failure the step receives none of the requested providers' variables.
+pub trait StepCredentialResolver: Send + Sync {
+    fn resolve(&self, request: StepCredentialRequest)
+    -> std::io::Result<StepCredentialEnvironment>;
+}
+
+#[derive(Clone)]
+struct SharedStepCredentialResolver(Arc<dyn StepCredentialResolver>);
+
+impl fmt::Debug for SharedStepCredentialResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("StepCredentialResolver")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
     root: PathBuf,
     limits: ExecutionPolicyLimits,
     environment: EnvironmentSnapshot,
     harness_login_observer: Option<SharedHarnessLoginObserver>,
+    step_credentials: Option<SharedStepCredentialResolver>,
     cancellation: CancellationPolicy,
     source_revision: Option<SourceRevisionProvenance>,
+    parent_integration_requirement: Option<IntegrationRequirement>,
+    parent_forwarded_integration_names: BTreeSet<&'static str>,
     pi_installation: Option<ValidatedPiInstallation>,
     claude_code_installation: Option<ValidatedClaudeCodeInstallation>,
     codex_installation: Option<ValidatedCodexInstallation>,
@@ -1273,8 +1307,11 @@ impl ExecutionContext {
             limits,
             environment,
             harness_login_observer: None,
+            step_credentials: None,
             cancellation,
             source_revision: None,
+            parent_integration_requirement: None,
+            parent_forwarded_integration_names: BTreeSet::new(),
             pi_installation: None,
             claude_code_installation: None,
             codex_installation: None,
@@ -1290,6 +1327,12 @@ impl ExecutionContext {
     /// fared at each agent invocation. None unless given; a local run gives none.
     pub fn with_harness_login_observer(mut self, observer: Arc<dyn HarnessLoginObserver>) -> Self {
         self.harness_login_observer = Some(SharedHarnessLoginObserver(observer));
+        self
+    }
+
+    /// Asks the host for the step's credentials when it starts.
+    pub fn with_step_credentials(mut self, resolver: Arc<dyn StepCredentialResolver>) -> Self {
+        self.step_credentials = Some(SharedStepCredentialResolver(resolver));
         self
     }
 
@@ -1315,6 +1358,19 @@ impl ExecutionContext {
 
     pub fn with_source_revision(mut self, source_revision: SourceRevisionProvenance) -> Self {
         self.source_revision = Some(source_revision);
+        self
+    }
+
+    /// The effective integration requirement of the workflow that runs this child, and
+    /// the integration names that workflow forwards through `environmentPassthrough`
+    /// (`AdmittedExecutionContext::forwarded_integration_names`).
+    pub fn with_parent_integration_requirement(
+        mut self,
+        requirement: IntegrationRequirement,
+        forwarded_names: BTreeSet<&'static str>,
+    ) -> Self {
+        self.parent_integration_requirement = Some(requirement);
+        self.parent_forwarded_integration_names = forwarded_names;
         self
     }
 
@@ -1466,10 +1522,15 @@ pub struct AdmittedExecutionContext {
     root: AdmittedExecutionRoot,
     limits: ExecutionLimits,
     environment: EnvironmentSnapshot,
+    integration_requirement: IntegrationRequirement,
     /// The environment names of the run's declared integrations, which no node's own
     /// `environmentPassthrough` removes.
     integration_environment_names: BTreeSet<&'static str>,
+    /// The integration names this run's file and every file on the way to it list in
+    /// `environmentPassthrough`, less those of a tree-declared integration the run drops.
+    forwarded_integration_names: BTreeSet<&'static str>,
     harness_login_observer: Option<SharedHarnessLoginObserver>,
+    step_credentials: Option<SharedStepCredentialResolver>,
     cancellation: CancellationPolicy,
     source_revision: Option<SourceRevisionProvenance>,
 }
@@ -1489,6 +1550,19 @@ impl AdmittedExecutionContext {
 
     pub fn environment(&self) -> &EnvironmentSnapshot {
         &self.environment
+    }
+
+    /// The effective integration requirement that admission delivers to this run's steps
+    /// and that child admissions inherit or narrow.
+    pub fn integration_requirement(&self) -> &IntegrationRequirement {
+        &self.integration_requirement
+    }
+
+    /// The integration names a step credential resolver may fill beyond the requirement's:
+    /// those every file from the root to this run lists in `environmentPassthrough`. A
+    /// child admission narrows them by its own list.
+    pub fn forwarded_integration_names(&self) -> &BTreeSet<&'static str> {
+        &self.forwarded_integration_names
     }
 
     pub fn cancellation(&self) -> &CancellationPolicy {
@@ -1761,15 +1835,16 @@ impl AdmittedWorkflow {
     }
 
     /// The admitted environment a step or finalizer process starts from, narrowed by the
-    /// node's own `environmentPassthrough` when it declares one.
+    /// node's own `environmentPassthrough` when it declares one, with its resolved credentials.
     pub(crate) fn node_environment(&self, node: &str) -> EnvironmentSnapshot {
-        self.environment_narrowed_to(self.node_passthrough(node))
+        self.environment_for_step(node, self.node_passthrough(node))
     }
 
     /// The admitted environment the recovery handler of `step` starts from: narrowed by
-    /// the handler's own `environmentPassthrough`, or its step's when it declares none.
+    /// the handler's own `environmentPassthrough`, or its step's when it declares none,
+    /// with the handler's resolved credentials.
     pub(crate) fn recovery_handler_environment(&self, step: &str) -> EnvironmentSnapshot {
-        self.environment_narrowed_to(self.recovery_handler_passthrough(step))
+        self.environment_for_step(step, self.recovery_handler_passthrough(step))
     }
 
     /// The `environmentPassthrough` a node declares, if any.
@@ -1811,6 +1886,55 @@ impl AdmittedWorkflow {
             ),
             None => self.execution.environment.clone(),
         }
+    }
+
+    fn environment_for_step(
+        &self,
+        step: &str,
+        kept: Option<&BTreeSet<String>>,
+    ) -> EnvironmentSnapshot {
+        let mut environment = self.environment_narrowed_to(kept);
+        let Some(resolver) = &self.execution.step_credentials else {
+            return environment;
+        };
+        // A forwarded provider is offered under the names the step's list keeps, no others.
+        let passthrough = kept.unwrap_or(&self.workflow.definition.environment_passthrough);
+        let mut requirements = self.execution.integration_requirement().clone();
+        let mut names = self.execution.integration_environment_names.clone();
+        for provider in IntegrationProvider::ALL {
+            if requirements.contains_key(&provider) {
+                continue;
+            }
+            let offered = names.len();
+            names.extend(provider.environment_names().iter().copied().filter(|name| {
+                passthrough.contains(*name)
+                    && self.execution.forwarded_integration_names.contains(name)
+            }));
+            if names.len() > offered {
+                requirements.insert(provider, IntegrationAs::Any);
+            }
+        }
+        if requirements.is_empty() {
+            return environment;
+        }
+
+        let is_requested_name =
+            |name: &OsStr| name.to_str().is_some_and(|name| names.contains(name));
+        let variables = Arc::make_mut(&mut environment.variables);
+        variables.retain(|name, _| !is_requested_name(name));
+        let request = StepCredentialRequest {
+            workflow_path: self.workflow.source.workflow_path.clone(),
+            step: step.to_owned(),
+            requirements: requirements.into_iter().collect(),
+        };
+        if let Ok(answer) = resolver.0.resolve(request) {
+            variables.extend(
+                answer
+                    .into_iter()
+                    .filter(|(name, _)| is_requested_name(name)),
+            );
+        }
+        environment
     }
 
     /// Engine-only binding after the continuation claim, never from caller-supplied
@@ -2249,28 +2373,42 @@ pub fn admit_workflow(
     admit_local_workflow_for(workflow, inputs, context)
 }
 
-/// The environment names of the run's declared integrations: the tree root's
-/// declaration in a run admitted from a tree, for the root and every child run alike,
-/// and otherwise the admitted file's own `requires.integrations`. A stage file's
-/// override names a subset of the root's, so it is never read alone.
+/// The environment names of the tree root's declaration, or of the file's declaration
+/// without a tree. Admission with a parent instead uses the file's effective requirement.
 pub(crate) fn declared_integration_environment_names(
     tree: Option<&ValidatedTree>,
     workflow: &ResolvedWorkflow,
 ) -> BTreeSet<&'static str> {
-    let providers: Vec<IntegrationProvider> = match tree {
-        Some(tree) => tree.required_integrations.keys().copied().collect(),
-        None => workflow
-            .definition
-            .root
-            .as_ref()
-            .and_then(|root| root.requires.as_ref())
-            .map(|requires| requires.integrations.keys().copied().collect())
-            .unwrap_or_default(),
-    };
+    integration_environment_names(run_integration_requirement(tree, None, workflow).into_keys())
+}
+
+fn integration_environment_names(
+    providers: impl Iterator<Item = IntegrationProvider>,
+) -> BTreeSet<&'static str> {
     providers
-        .into_iter()
         .flat_map(|provider| provider.environment_names().iter().copied())
         .collect()
+}
+
+fn run_integration_requirement(
+    tree: Option<&ValidatedTree>,
+    parent: Option<&IntegrationRequirement>,
+    workflow: &ResolvedWorkflow,
+) -> IntegrationRequirement {
+    let file_requires = workflow
+        .definition
+        .root
+        .as_ref()
+        .and_then(|root| root.requires.as_ref());
+    match (tree, parent) {
+        (Some(_), Some(parent)) => effective_integration_requirement(Some(parent), file_requires).0,
+        (Some(tree), None) => tree
+            .required_integrations
+            .iter()
+            .map(|(&provider, entry)| (provider, entry.acting_as.unwrap_or(IntegrationAs::Any)))
+            .collect(),
+        (None, _) => effective_integration_requirement(None, file_requires).0,
+    }
 }
 
 fn collect_input_admission_failures(
@@ -2541,12 +2679,41 @@ fn admit_workflow_for(
     }
 
     let root = canonical_execution_root(&context.root)?;
+    let integration_requirement = run_integration_requirement(
+        context.tree.as_ref(),
+        context.parent_integration_requirement.as_ref(),
+        &workflow,
+    );
     let integration_environment_names =
-        declared_integration_environment_names(context.tree.as_ref(), &workflow);
+        integration_environment_names(integration_requirement.keys().copied());
     let mut environment = context.environment.for_workflow_children(
         &workflow.definition.environment_passthrough,
         &integration_environment_names,
     );
+    let mut dropped_integration_environment_names = BTreeSet::new();
+    if let (Some(tree), Some(_)) = (&context.tree, &context.parent_integration_requirement) {
+        let root_names = declared_integration_environment_names(Some(tree), &workflow);
+        dropped_integration_environment_names = root_names
+            .difference(&integration_environment_names)
+            .copied()
+            .collect();
+        environment = environment.without_variables_matching(|name| {
+            name.to_str()
+                .is_some_and(|name| dropped_integration_environment_names.contains(name))
+        });
+    }
+    // A child's launching environment is what its parent admitted, so a name its parent
+    // did not forward cannot reach it, whatever its own list says.
+    let forwarded_integration_names = IntegrationProvider::ALL
+        .into_iter()
+        .flat_map(|provider| provider.environment_names().iter().copied())
+        .filter(|name| {
+            workflow.definition.environment_passthrough.contains(*name)
+                && !dropped_integration_environment_names.contains(name)
+                && (context.parent_integration_requirement.is_none()
+                    || context.parent_forwarded_integration_names.contains(name))
+        })
+        .collect();
     if let Some(source_revision) = &context.source_revision {
         environment = environment.with_variable(
             OsString::from("USEFUL_SOURCE_COMMIT_OID"),
@@ -2591,8 +2758,11 @@ fn admit_workflow_for(
             maximum_step_log_bytes,
         },
         environment,
+        integration_requirement,
         integration_environment_names,
+        forwarded_integration_names,
         harness_login_observer: context.harness_login_observer,
+        step_credentials: context.step_credentials,
         cancellation: context.cancellation,
         source_revision: context.source_revision,
     };

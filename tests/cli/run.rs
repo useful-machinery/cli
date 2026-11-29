@@ -1938,66 +1938,73 @@ fn run_show_reports_the_run_actor() {
     }
 }
 
-// `useful workflow run show` prints, after the run's actor, one line for each provider of the
-// run's credential sources, naming the organization's GitHub App installation for an
-// `org_integration` source, none for a run that records none, and passes the member and the
-// source through in JSON.
 #[test]
-fn run_show_reports_each_providers_credential_source() {
+fn run_show_reports_credential_picks_in_answer_order() {
     let principal = "prn_01k0z6r1w8f4jy2m7q9v3x5abd";
-    let sources = serde_json::json!({
-        "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "recordedAt": "2026-11-17T11:00:00Z",
-        "sources": [
-            {"provider": "github", "source": "host", "principalId": null},
-            {"provider": "linear", "source": "credential", "principalId": principal},
-            {"provider": "codex", "source": "credential", "principalId": null},
-        ],
-    });
+    let recorded_at = "2026-11-17T11:00:00Z";
+    let picks = serde_json::json!([
+        {
+            "workflowPath": null, "integration": "linear", "requirement": null, "step": null,
+            "source": "host", "side": null, "principalId": null, "connectedBy": null,
+            "tokenVersion": null, "reason": null, "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "build.yaml", "integration": "github", "requirement": "any",
+            "step": null, "source": "org_integration", "side": "org", "principalId": null,
+            "connectedBy": principal, "tokenVersion": null, "reason": null, "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "build.yaml", "integration": "github", "requirement": "any",
+            "step": "write", "source": "credential", "side": "member", "principalId": principal,
+            "connectedBy": null, "tokenVersion": null, "reason": "preferred_credential_available",
+            "recordedAt": "2026-11-17T11:01:00Z"
+        },
+        {
+            "workflowPath": "release.yaml", "integration": "mergify", "requirement": "any",
+            "step": null, "source": "token", "side": "member", "principalId": null,
+            "connectedBy": principal, "tokenVersion": 1, "reason": null, "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "release.yaml", "integration": "mergify", "requirement": "any",
+            "step": "publish", "source": "token", "side": "org", "principalId": null,
+            "connectedBy": principal, "tokenVersion": 2, "reason": "revoked",
+            "recordedAt": "2026-11-17T11:02:00Z"
+        },
+        {
+            "workflowPath": "release.yaml", "integration": "slack", "requirement": "any",
+            "step": null, "source": "none", "side": null, "principalId": null, "connectedBy": null,
+            "tokenVersion": null, "reason": null, "recordedAt": recorded_at
+        },
+    ]);
     for (value, expected) in [
         (
-            sources.clone(),
+            Some(picks),
             vec![
-                "credential github: host".to_owned(),
-                format!("credential linear: member credential of {principal}"),
-                "credential codex: member credential".to_owned(),
+                "credential linear: host".to_owned(),
+                format!(
+                    "credential build.yaml github any: the organization's GitHub App installation, authorized by {principal}"
+                ),
+                format!(
+                    "credential build.yaml github any: at step write, member credential of {principal} (preferred_credential_available)"
+                ),
+                format!(
+                    "credential release.yaml mergify any: member token, connected by {principal}, token v1"
+                ),
+                format!(
+                    "credential release.yaml mergify any: at step publish, the organization's token, connected by {principal}, token v2 (revoked)"
+                ),
+                "credential release.yaml slack any: not provided".to_owned(),
             ],
         ),
-        (
-            serde_json::json!({
-                "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "recordedAt": "2026-11-17T11:00:00Z",
-                "sources": [{"provider": "github", "source": "org_integration", "principalId": null}],
-            }),
-            vec!["credential github: the organization's GitHub App installation".to_owned()],
-        ),
-        (serde_json::Value::Null, vec![]),
+        (None, vec![]),
     ] {
         let mut body = run_body();
         body["actor"] = serde_json::json!({"kind": "app"});
-        body["credentialSources"] = value.clone();
-        let (output, server) = run_show_with_responses(path_run_responses(body.clone()));
-        assert!(output.status.success());
-        let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(shown["run"]["credentialSources"], value);
-        server.finish();
+        if let Some(picks) = &value {
+            body["credentialPicks"] = picks.clone();
+        }
 
-        let (server, _directory, credential_path) = prepared_run(path_run_responses(body));
-        let environment = deployment_environment(&server.api_url, &credential_path);
-        let output = run_with_env(
-            &[
-                "workflow",
-                "run",
-                "show",
-                RUN_ID,
-                "--org",
-                ORGANIZATION,
-                "--allow-insecure-http",
-            ],
-            &environment,
-        );
-        assert!(output.status.success());
-        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stdout = run_show_plain(body.clone());
         let after_actor = stdout
             .lines()
             .skip_while(|line| *line != "actor: app")
@@ -2013,99 +2020,11 @@ fn run_show_reports_each_providers_credential_source() {
             expected.len(),
             "in {stdout:?}"
         );
-        server.finish();
-    }
-}
 
-// `useful workflow run show` prints, after the credential lines, one line for each entry of the
-// run's integration sources in the API's order, naming the organization's GitHub App
-// installation and the member who authorized it for an `org_integration` source, none for a run
-// without the member, and passes the member through in JSON as received or omitted.
-#[test]
-fn run_show_reports_each_declared_integrations_source() {
-    let principal = "prn_01k0z6r1w8f4jy2m7q9v3x5abd";
-    let integrations = serde_json::json!([
-        {"integration": "github", "actedAs": "member", "connectedBy": principal, "source": "credential", "tokenVersion": null},
-        {"integration": "linear", "actedAs": null, "connectedBy": null, "source": "host", "tokenVersion": null},
-        {"integration": "claude_code", "actedAs": "member", "connectedBy": null, "source": "credential", "tokenVersion": null},
-        {"integration": "codex", "actedAs": null, "connectedBy": null, "source": null, "tokenVersion": null},
-        {"integration": "mergify", "actedAs": "org", "connectedBy": null, "source": "token", "tokenVersion": 2},
-    ]);
-    for (value, expected) in [
-        (
-            Some(integrations),
-            vec![
-                format!("integration github: connected by {principal}"),
-                "integration linear: host".to_owned(),
-                "integration claude_code: connected by a member".to_owned(),
-                "integration codex: not provided".to_owned(),
-                "integration mergify: connected by the organization, token v2".to_owned(),
-            ],
-        ),
-        (
-            Some(serde_json::json!([
-                {"integration": "github", "actedAs": "org", "connectedBy": principal, "source": "org_integration", "tokenVersion": null},
-            ])),
-            vec![format!(
-                "integration github: the organization's GitHub App installation, authorized by {principal}"
-            )],
-        ),
-        (
-            Some(serde_json::json!([
-                {"integration": "github", "actedAs": "org", "connectedBy": null, "source": "org_integration", "tokenVersion": null},
-            ])),
-            vec!["integration github: the organization's GitHub App installation".to_owned()],
-        ),
-        (None, vec![]),
-    ] {
-        let mut body = run_body();
-        body["actor"] = serde_json::json!({"kind": "app"});
-        body["credentialSources"] = serde_json::json!({
-            "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "recordedAt": "2026-11-17T11:00:00Z",
-            "sources": [{"provider": "github", "source": "credential", "principalId": principal}],
-        });
-        if let Some(value) = &value {
-            body["integrationSources"] = value.clone();
-        }
-        let (output, server) = run_show_with_responses(path_run_responses(body.clone()));
-        assert!(output.status.success());
+        let (output, server) = run_show_with_responses(path_run_responses(body));
+        assert!(output.status.success(), "{output:?}");
         let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(shown["run"].get("integrationSources"), value.as_ref());
-        server.finish();
-
-        let (server, _directory, credential_path) = prepared_run(path_run_responses(body));
-        let environment = deployment_environment(&server.api_url, &credential_path);
-        let output = run_with_env(
-            &[
-                "workflow",
-                "run",
-                "show",
-                RUN_ID,
-                "--org",
-                ORGANIZATION,
-                "--allow-insecure-http",
-            ],
-            &environment,
-        );
-        assert!(output.status.success());
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let after_credentials = stdout
-            .lines()
-            .skip_while(|line| *line != "actor: app")
-            .skip(1)
-            .skip_while(|line| line.starts_with("credential "))
-            .take_while(|line| line.starts_with("integration "))
-            .collect::<Vec<_>>();
-        assert_eq!(after_credentials, expected, "in {stdout:?}");
-        assert_eq!(
-            stdout
-                .lines()
-                .filter(|line| line.starts_with("integration ") && *line != "integration context:")
-                .count(),
-            expected.len(),
-            "in {stdout:?}"
-        );
+        assert_eq!(shown["run"].get("credentialPicks"), value.as_ref());
         server.finish();
     }
 }

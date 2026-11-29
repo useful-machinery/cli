@@ -1,6 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "provider": "mergify",
+  "side": "org",
   "issuerId": "itk_01k0z6r1w8f4jy2m7q9v3x5abc",
   "generation": 2,
   "accessToken": "synthetic-integration-token",

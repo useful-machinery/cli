@@ -21,18 +21,20 @@ use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderValue, header};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 use useful_execution::{
-    FailurePolicy, ObservedExecutions, ObservedStepTransition, SettledExecution, StartedExecution,
-    StepStateKind, TransitionEvent, TransitionObservation, TransitionSequence, WorkflowNodeRole,
+    FailurePolicy, IntegrationAs, ObservedExecutions, ObservedStepTransition, SettledExecution,
+    StartedExecution, StepStateKind, TransitionEvent, TransitionObservation, TransitionSequence,
+    WorkflowNodeRole,
 };
 use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, WatchdogExpired, host_scaled_timeout};
 
 use crate::agent_login::ServiceEnvironment;
 use crate::agent_login::check::{LoginCheck, LoginCheckOutcome};
 use crate::agent_login::cloud::{
-    AgentLoginCloud, CloudFailure, CredentialSourcesFailure, CredentialSourcesRequest, Delivery,
+    AgentLoginCloud, CloudFailure, CredentialPicksFailure, CredentialPicksRequest, Delivery,
     DeliveryFailure, DeliveryRefusal, DeliveryRequest, GrantAccessToken, GrantProvider,
-    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRequest,
-    IssuedToken, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin, StatusRequest,
+    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
+    GrantTokenRequest, IssuedToken, IssuedTokenSide, Issuer, ListedProvider, LoginMaterial,
+    LoginStatus, ProviderLogin, StatusRequest,
 };
 use crate::agent_login::readiness::Installation;
 use crate::agent_login::setup::{AssignmentGate, SetupDependencies};
@@ -1265,7 +1267,7 @@ pub(crate) struct FakeAgentLoginCloud {
     status_requests: AtomicU64,
     reports: Mutex<Vec<StatusRequest>>,
     deliveries: AtomicU64,
-    grant_tokens: Mutex<Vec<(GrantProvider, FakeGrantToken)>>,
+    grant_tokens: Mutex<Vec<(GrantProvider, Option<IntegrationAs>, FakeGrantToken)>>,
     /// The wait and the expiry each issued token carries.
     grant_terms: Mutex<(Duration, time::OffsetDateTime)>,
     grant_providers_answer: Mutex<Result<Vec<ListedProvider>, GrantProvidersFailure>>,
@@ -1275,8 +1277,9 @@ pub(crate) struct FakeAgentLoginCloud {
     /// grant-token request, in the order they arrived.
     grant_requests: Mutex<Vec<FakeGrantRequest>>,
     grant_request_hook: Mutex<Option<GrantRequestHook>>,
-    credential_sources_answer: Mutex<Result<(), CredentialSourcesFailure>>,
-    credential_source_reports: Mutex<Vec<CredentialSourcesRequest>>,
+    credential_picks_answer: Mutex<Result<(), CredentialPicksFailure>>,
+    credential_pick_reports: Mutex<Vec<CredentialPicksRequest>>,
+    credential_pick_reported: Notify,
 }
 
 impl FakeAgentLoginCloud {
@@ -1297,27 +1300,47 @@ impl FakeAgentLoginCloud {
             credential_providers_answer: Mutex::new(Err(GrantProvidersFailure::NoRoute)),
             grant_requests: Mutex::new(Vec::new()),
             grant_request_hook: Mutex::new(None),
-            credential_sources_answer: Mutex::new(Err(CredentialSourcesFailure::NoRoute)),
-            credential_source_reports: Mutex::new(Vec::new()),
+            credential_picks_answer: Mutex::new(Err(CredentialPicksFailure::NoRoute)),
+            credential_pick_reports: Mutex::new(Vec::new()),
+            credential_pick_reported: Notify::new(),
         })
     }
 
-    /// What later credential-source reports answer; until a test sets one,
+    /// What later credential pick reports answer; until a test sets one,
     /// each is answered as by a Cloud without the route.
-    pub(crate) fn answer_credential_sources(&self, answer: Result<(), CredentialSourcesFailure>) {
+    pub(crate) fn answer_credential_picks(&self, answer: Result<(), CredentialPicksFailure>) {
         *self
-            .credential_sources_answer
+            .credential_picks_answer
             .lock()
             .expect("fake Cloud mutex poisoned") = answer;
     }
 
-    /// Each credential-source report answered so far, in the order they
+    /// Each credential pick report answered so far, in the order they
     /// arrived.
-    pub(crate) fn credential_source_reports(&self) -> Vec<CredentialSourcesRequest> {
-        self.credential_source_reports
+    pub(crate) fn credential_pick_reports(&self) -> Vec<CredentialPicksRequest> {
+        self.credential_pick_reports
             .lock()
             .expect("fake Cloud mutex poisoned")
             .clone()
+    }
+
+    pub(crate) async fn wait_for_credential_pick_report(
+        &self,
+        observed: impl Fn(&CredentialPicksRequest) -> bool,
+    ) -> CredentialPicksRequest {
+        loop {
+            let report = self
+                .credential_pick_reports
+                .lock()
+                .expect("fake Cloud mutex poisoned")
+                .last()
+                .filter(|report| observed(report))
+                .cloned();
+            if let Some(report) = report {
+                return report;
+            }
+            self.credential_pick_reported.notified().await;
+        }
     }
 
     /// What later grant-token requests for `provider` answer; until a test
@@ -1327,10 +1350,66 @@ impl FakeAgentLoginCloud {
         P: TryInto<GrantProvider>,
         P::Error: std::fmt::Debug,
     {
-        let provider = grant_provider(provider);
+        self.set_grant_answer(grant_provider(provider), None, answer);
+    }
+
+    pub(crate) fn answer_grant_token_at<P>(
+        &self,
+        provider: P,
+        side: IntegrationAs,
+        answer: FakeGrantToken,
+    ) where
+        P: TryInto<GrantProvider>,
+        P::Error: std::fmt::Debug,
+    {
+        self.set_grant_answer(grant_provider(provider), Some(side), answer);
+    }
+
+    fn set_grant_answer(
+        &self,
+        provider: GrantProvider,
+        side: Option<IntegrationAs>,
+        answer: FakeGrantToken,
+    ) {
         let mut answers = self.grant_tokens.lock().expect("fake Cloud mutex poisoned");
-        answers.retain(|(answered, _)| *answered != provider);
-        answers.push((provider, answer));
+        answers.retain(|(answered, at, _)| *answered != provider || *at != side);
+        answers.push((provider, side, answer));
+    }
+
+    fn grant_answer(&self, request: &GrantTokenRequest) -> (IntegrationAs, FakeGrantToken) {
+        let answers = self.grant_tokens.lock().expect("fake Cloud mutex poisoned");
+        let find = |side| {
+            answers.iter().find_map(|(provider, at, answer)| {
+                (*provider == request.provider && *at == side).then_some(*answer)
+            })
+        };
+        let default = find(None).unwrap_or(FakeGrantToken::Fail(GrantTokenFailure::NoRoute));
+        if request.side != IntegrationAs::Any {
+            return (request.side, find(Some(request.side)).unwrap_or(default));
+        }
+        let member = find(Some(IntegrationAs::Member));
+        let org = find(Some(IntegrationAs::Org));
+        if member.is_none() && org.is_none() {
+            return (IntegrationAs::Any, default);
+        }
+        let unauthorized =
+            FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized));
+        let member = member.unwrap_or(unauthorized);
+        let org = org.unwrap_or(unauthorized);
+        match member {
+            FakeGrantToken::Fail(GrantTokenFailure::Refused(refusal))
+                if refusal != GrantTokenRefusal::AssignmentNotCurrent =>
+            {
+                if matches!(org, FakeGrantToken::Fail(GrantTokenFailure::Refused(reason)) if reason != GrantTokenRefusal::AssignmentNotCurrent)
+                    && member != unauthorized
+                {
+                    (IntegrationAs::Member, member)
+                } else {
+                    (IntegrationAs::Org, org)
+                }
+            }
+            _ => (IntegrationAs::Member, member),
+        }
     }
 
     /// What later provider-list requests answer; until a test sets one,
@@ -1588,16 +1667,7 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .lock()
             .expect("fake Cloud mutex poisoned")
             .push(FakeGrantRequest::Token(request.clone()));
-        let answer = self
-            .grant_tokens
-            .lock()
-            .expect("fake Cloud mutex poisoned")
-            .iter()
-            .find(|(provider, _)| *provider == request.provider)
-            .map_or(
-                FakeGrantToken::Fail(GrantTokenFailure::NoRoute),
-                |(_, answer)| *answer,
-            );
+        let (answered_at, answer) = self.grant_answer(request);
         let (refresh_after, expires_at) =
             *self.grant_terms.lock().expect("fake Cloud mutex poisoned");
         let (grant_id, generation) = match answer {
@@ -1612,8 +1682,23 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .provider
             .issuer(grant_id.to_owned())
             .ok_or(GrantTokenFailure::Cloud(CloudFailure::InvalidResponse))?;
+        let side = match issuer {
+            Issuer::IntegrationToken(_) if answered_at == IntegrationAs::Org => {
+                IssuedTokenSide::Org
+            }
+            Issuer::Grant(_) | Issuer::IntegrationToken(_) => IssuedTokenSide::Member,
+            Issuer::ConnectionAuthorization(_) => IssuedTokenSide::Org,
+        };
+        if matches!(
+            (request.side, side),
+            (IntegrationAs::Member, IssuedTokenSide::Org)
+                | (IntegrationAs::Org, IssuedTokenSide::Member)
+        ) {
+            return Err(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized));
+        }
         Ok(IssuedToken {
             issuer,
+            side,
             generation,
             access_token: GrantAccessToken::new(
                 fake_grant_token(request.provider.clone(), generation).as_bytes(),
@@ -1666,16 +1751,17 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .clone()
     }
 
-    fn credential_sources(
+    fn credential_picks(
         &self,
-        request: &CredentialSourcesRequest,
-    ) -> Result<(), CredentialSourcesFailure> {
-        self.credential_source_reports
+        request: &CredentialPicksRequest,
+    ) -> Result<(), CredentialPicksFailure> {
+        self.credential_pick_reports
             .lock()
             .expect("fake Cloud mutex poisoned")
             .push(request.clone());
+        self.credential_pick_reported.notify_one();
         *self
-            .credential_sources_answer
+            .credential_picks_answer
             .lock()
             .expect("fake Cloud mutex poisoned")
     }

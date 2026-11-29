@@ -41,6 +41,126 @@ fn engineering_like_tree() -> TempDir {
     temporary
 }
 
+fn integration_workflow(requirements: &str, child: Option<&str>) -> String {
+    let steps = match child {
+        Some(child) => format!(
+            "steps:\n  run:\n    kind: workflow\n    workflow: {child}\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n"
+        ),
+        None => "steps:\n  prepare: {kind: cmd, command: {argv: [\"true\"]}}\n".to_owned(),
+    };
+    format!("schemaVersion: 1\nrequires:\n{requirements}\n{steps}")
+}
+
+#[test]
+fn a_stage_can_narrow_an_integration_side_but_cannot_widen_it() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    let entries = |side: &str| format!("  integrations: {{linear: {{{side}}}}}");
+    for (parent, child, valid) in [
+        ("as: member", "as: org", false),
+        ("as: member", "as: any", false),
+        ("as: any", "as: member", true),
+        ("", "as: member", true),
+        ("as: member", "", true),
+    ] {
+        write(
+            tree.path(),
+            "workflow.yaml",
+            integration_workflow(&entries(parent), Some("stage.yaml")).as_bytes(),
+        );
+        write(
+            tree.path(),
+            "stage.yaml",
+            integration_workflow(&entries(child), None).as_bytes(),
+        );
+
+        let result = validate_workflow_tree(tree.path());
+        if valid {
+            result.expect("the stage requirement should validate");
+        } else {
+            let diagnostics = result.expect_err("the widened stage requirement should fail");
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(diagnostics[0].code, "integration_side_widened");
+            assert_eq!(
+                diagnostics[0].location,
+                TreeLocation::new("workflow")
+                    .path("stage.yaml")
+                    .key("requires")
+                    .integration("linear")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_nested_stage_must_follow_its_parents_effective_integrations() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    for (file, requirements, child) in [
+        (
+            "workflow.yaml",
+            "  integrations: {github: {}, linear: {as: any}}",
+            Some("nested.yaml"),
+        ),
+        (
+            "nested.yaml",
+            "  as: member\n  integrations: {linear: {}}",
+            Some("stage.yaml"),
+        ),
+        (
+            "stage.yaml",
+            "  integrations: {linear: {as: org}, github: {}}",
+            None,
+        ),
+    ] {
+        write(
+            tree.path(),
+            file,
+            integration_workflow(requirements, child).as_bytes(),
+        );
+    }
+
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("invalid nested stage");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for (diagnostic, (code, provider)) in diagnostics.iter().zip([
+        ("integration_undeclared", "github"),
+        ("integration_side_widened", "linear"),
+    ]) {
+        assert_eq!(diagnostic.code, code);
+        assert_eq!(
+            diagnostic.location,
+            TreeLocation::new("workflow")
+                .path("stage.yaml")
+                .key("requires")
+                .integration(provider)
+        );
+    }
+}
+
+#[test]
+fn an_unreferenced_stage_must_follow_the_roots_requirement() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    for (file, requirements) in [
+        ("workflow.yaml", "  integrations: {github: {as: member}}"),
+        ("stage.yaml", "  as: org"),
+    ] {
+        write(
+            tree.path(),
+            file,
+            integration_workflow(requirements, None).as_bytes(),
+        );
+    }
+
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("invalid unreferenced stage");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "integration_side_widened");
+    assert_eq!(
+        diagnostics[0].location,
+        TreeLocation::new("workflow")
+            .path("stage.yaml")
+            .key("requires")
+            .integration("github")
+    );
+}
+
 fn tree_digest(root: &Path) -> String {
     validate_workflow_tree(root)
         .unwrap_or_else(|diagnostics| panic!("tree should be valid: {diagnostics:?}"))

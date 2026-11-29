@@ -652,6 +652,7 @@ impl AssignmentManager {
                 return;
             }
             let grant_tokens = grant_tokens.map(|mut tokens| {
+                tokens.start_reporting();
                 if let Some(refreshing) = &grant_token_refresh {
                     refreshing.start(&mut tokens);
                 }
@@ -676,13 +677,10 @@ impl AssignmentManager {
                 grant_tokens.as_ref(),
                 credential_mode,
             );
-            // The admission reports where each provider's credential comes
-            // from to Cloud once, before any step starts, from what the
-            // offer settled, each token service Cloud listed that has a
-            // source included. Whatever Cloud answers, a panic included,
-            // the admission goes on with the offer as it is; a report
-            // Cloud does not take is the setup's own record.
-            if let Some(setup) = &agent_login_setup {
+            // An offer without a step resolver reports its whole-run picks once.
+            if let Some(setup) = &agent_login_setup
+                && offered.commands.step_resolver().is_none()
+            {
                 let sources = crate::agent_login::reported_sources(&offered, grant_tokens.as_ref());
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     setup.report_sources(&worker_offer.assignment_id, sources);

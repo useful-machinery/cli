@@ -386,7 +386,7 @@ fn integrations_lines(directory: &str) -> Vec<String> {
 #[test]
 fn a_root_declaring_integrations_reports_them_and_publishes_as_without_them() {
     let declared_root = declaring_integrations(
-        "  as: member\n  integrations: {linear: {as: org}, github: {}, claude_code: {}}\n",
+        "  as: member\n  integrations: {linear: {as: org}, github: {as: any}, claude_code: {}}\n",
     );
     let without_identity = |mut report: Value| {
         let object = report.as_object_mut().unwrap();
@@ -403,7 +403,7 @@ fn a_root_declaring_integrations_reports_them_and_publishes_as_without_them() {
         declared_report["requiresIntegrations"],
         json!({
             "claude_code": {"as": "member"},
-            "github": {"as": "member"},
+            "github": {"as": "any"},
             "linear": {"as": "org"},
         })
     );
@@ -421,7 +421,7 @@ fn a_root_declaring_integrations_reports_them_and_publishes_as_without_them() {
 
     let lines = integrations_lines(declared.path());
     assert_eq!(lines.len(), 1, "{lines:?}");
-    for expected in ["claude_code as member", "github as member", "linear as org"] {
+    for expected in ["claude_code as member", "github as any", "linear as org"] {
         assert!(
             lines[0].contains(expected),
             "missing {expected:?} in {lines:?}"
@@ -466,8 +466,8 @@ fn a_root_declaring_a_host_check_reports_as_without_it() {
     assert_eq!(location["key"], "requires");
 }
 
-// Without `requires.as` an entry's own `as` is reported and an entry without one has none;
-// a stage file's override is not reported.
+// Without `requires.as`, a root entry's own `as` is reported or defaults to `any`.
+// A stage file can narrow it while the report keeps the root's side.
 #[test]
 fn validate_reports_the_roots_own_as_for_each_integration() {
     let tree = Tree::with(
@@ -476,16 +476,16 @@ fn validate_reports_the_roots_own_as_for_each_integration() {
     );
     assert_eq!(
         valid_report(tree.path())["requiresIntegrations"],
-        json!({"github": {}, "linear": {"as": "org"}})
+        json!({"github": {"as": "any"}, "linear": {"as": "org"}})
     );
 
     let overridden = Tree::with(
-        &declaring_integrations("  integrations: {linear: {as: org}}\n"),
+        &declaring_integrations("  integrations: {linear: {as: any}}\n"),
         &format!("{DESIGN_WORKFLOW}requires:\n  integrations:\n    linear: {{as: member}}\n"),
     );
     assert_eq!(
         valid_report(overridden.path())["requiresIntegrations"],
-        json!({"linear": {"as": "org"}})
+        json!({"linear": {"as": "any"}})
     );
 }
 
@@ -494,16 +494,14 @@ fn validate_reports_the_roots_own_as_for_each_integration() {
 #[test]
 fn a_root_declaring_token_services_reports_them_and_publishes() {
     let declared = Tree::with(
-        &declaring_integrations(
-            "  as: member\n  integrations: {mergify: {as: org}, buildkite: {}}\n",
-        ),
+        &declaring_integrations("  integrations: {mergify: {as: org}, buildkite: {}}\n"),
         DESIGN_WORKFLOW,
     );
     let mut declared_report = valid_report(declared.path());
     let mut plain_report = valid_report(Tree::engineering().path());
     assert_eq!(
         declared_report["requiresIntegrations"],
-        json!({"buildkite": {"as": "member"}, "mergify": {"as": "org"}})
+        json!({"buildkite": {"as": "any"}, "mergify": {"as": "org"}})
     );
     for report in [&mut declared_report, &mut plain_report] {
         let object = report.as_object_mut().unwrap();
@@ -585,7 +583,7 @@ fn root_only_block_in_a_stage_file_is_rejected() {
 fn a_stage_file_overrides_only_integrations_the_root_declares() {
     let declaring = declaring_integrations("  integrations: {linear: {}, github: {}}\n");
     let overriding = |block: &str| format!("{DESIGN_WORKFLOW}requires:\n{block}");
-    let assert_undeclared = |location: &Value, integration: &str| {
+    let assert_requirement_location = |location: &Value, integration: &str| {
         assert_eq!(location["kind"], "workflow");
         assert_eq!(location["path"], "design.yaml");
         assert_eq!(location["key"], "requires");
@@ -606,7 +604,7 @@ fn a_stage_file_overrides_only_integrations_the_root_declares() {
     let codex = overriding("  integrations:\n    codex: {}\n");
     let (code, location) = single_rejection(&declaring, &codex);
     assert_eq!(code, "integration_undeclared");
-    assert_undeclared(&location, "codex");
+    assert_requirement_location(&location, "codex");
     let tree = Tree::with(&declaring, &codex);
     let human = validate(tree.path(), false);
     assert_eq!(human.status.code(), Some(1), "{human:?}");
@@ -623,7 +621,7 @@ fn a_stage_file_overrides_only_integrations_the_root_declares() {
         &overriding("  integrations:\n    linear: {}\n"),
     );
     assert_eq!(code, "integration_undeclared");
-    assert_undeclared(&location, "linear");
+    assert_requirement_location(&location, "linear");
 
     let tree = Tree::with(
         &declaring,
@@ -633,12 +631,19 @@ fn a_stage_file_overrides_only_integrations_the_root_declares() {
     assert_eq!(codes.len(), 2, "{codes:?}");
     for ((code, location), integration) in codes.iter().zip(["codex", "gitlab.com"]) {
         assert_eq!(code, "integration_undeclared");
-        assert_undeclared(location, integration);
+        assert_requirement_location(location, integration);
     }
 
     let tree = Tree::with(&declaring, &overriding("  as: org\n"));
     let output = validate(tree.path(), true);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    let (code, location) = single_rejection(
+        &declaring_integrations("  integrations: {linear: {as: member}}\n"),
+        &overriding("  as: org\n"),
+    );
+    assert_eq!(code, "integration_side_widened");
+    assert_requirement_location(&location, "linear");
 
     for block in [
         "  tools: [git]\n",
@@ -764,8 +769,8 @@ fn nested_rejection(from: &str, to: &str) -> (String, Value) {
     single_rejection(&NESTED_ROOT.replacen(from, to, 1), DESIGN_WORKFLOW)
 }
 
-// Each integration's bindings are reported with it, `{kind, default?, required}` as a flat
-// binding is, and a trigger's source as written.
+// Each integration's bindings are reported beside its side, `{kind, default?, required}`
+// as a flat binding is, and a trigger's source is reported as written.
 #[test]
 fn validate_reports_each_integrations_bindings_and_its_source() {
     let tree = Tree::nested();
@@ -774,8 +779,8 @@ fn validate_reports_each_integrations_bindings_and_its_source() {
     assert_eq!(
         report["requiresIntegrations"],
         json!({
-            "github": {"bindings": {"repository": {"kind": "repository", "required": true}}},
-            "linear": {"bindings": {
+            "github": {"as": "any", "bindings": {"repository": {"kind": "repository", "required": true}}},
+            "linear": {"as": "any", "bindings": {
                 "backlog": state("Backlog"),
                 "canceled": state("Canceled"),
                 "done": state("Done"),

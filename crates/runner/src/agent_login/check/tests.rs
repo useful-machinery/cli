@@ -79,7 +79,7 @@ fn a_check_made_under_cloud_runs_with_the_runners_login_and_without_the_blocked_
 }
 
 #[test]
-fn a_check_made_under_no_mode_runs_with_the_process_environment_but_the_logins_variable() {
+fn a_check_made_under_no_mode_uses_the_runners_login_and_keeps_other_names() {
     let (_state, directory) = keeping_the_runners_token();
     let process = process();
 
@@ -91,9 +91,7 @@ fn a_check_made_under_no_mode_runs_with_the_process_environment_but_the_logins_v
         claude_code::offered_token,
     );
 
-    // The service has a Claude Code login of its own, so the offer sets
-    // none and the check never falls back to the service's.
     let mut expected = process.variables().clone();
-    expected.remove(OsStr::new(CLAUDE_CODE_LOGIN_VARIABLE));
+    expected.insert(CLAUDE_CODE_LOGIN_VARIABLE.into(), RUNNERS_TOKEN.into());
     assert_eq!(environment.variables(), &expected);
 }

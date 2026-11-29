@@ -920,9 +920,7 @@ pub(in crate::cli) fn write_run_attempt(out: &mut impl Write, run: &Run) -> anyh
         Some(principal) => writeln!(out, "actor: {actor} {principal}")?,
         None => writeln!(out, "actor: {actor}")?,
     }
-    output::write_credential_sources(out, run)?;
-    output::write_integration_sources(out, run)?;
-    Ok(())
+    output::write_credential_picks(out, run)
 }
 
 /// A Cloud run's workflow and workspace sources, inputs, integration context, cancellation,

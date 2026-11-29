@@ -509,70 +509,71 @@ pub(crate) fn write_route(out: &mut impl Write, run: &Run) -> io::Result<()> {
     Ok(())
 }
 
-/// How `useful workflow run show` names an `org_integration` credential or integration
-/// source.
 const ORG_CONNECTION_WORDS: &str = "the organization's GitHub App installation";
 
-/// One line for each provider of a Cloud run's credential sources, where the runner took its
-/// credential: the host, a member credential with or without a recorded principal, or the
-/// organization's GitHub App installation. A run that records none prints no line.
-pub(super) fn write_credential_sources(out: &mut impl Write, run: &Run) -> anyhow::Result<()> {
-    let Some(Some(sources)) = &run.credential_sources else {
+/// The run's first credential picks and subsequent changes, in Cloud's order.
+pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow::Result<()> {
+    let Some(picks) = &run.credential_picks else {
         return Ok(());
     };
-    for entry in &sources.sources {
-        let provider = visible_text(&super::enum_text(&entry.provider)?);
-        let source = super::enum_text(&entry.source)?;
-        match (source.as_str(), entry.principal_id.as_deref()) {
-            ("credential", Some(principal)) => writeln!(
-                out,
-                "credential {provider}: member credential of {}",
-                visible_text(principal)
-            )?,
-            ("credential", None) => writeln!(out, "credential {provider}: member credential")?,
-            ("org_integration", _) => {
-                writeln!(out, "credential {provider}: {ORG_CONNECTION_WORDS}")?
+    for pick in picks {
+        let integration = visible_text(&pick.integration);
+        if let Some(path) = &pick.workflow_path {
+            write!(out, "credential {} {integration}", visible_text(path))?;
+            if let Some(requirement) = &pick.requirement {
+                write!(out, " {}", super::enum_text(requirement)?)?;
             }
-            _ => writeln!(out, "credential {provider}: {}", visible_text(&source))?,
+        } else {
+            write!(out, "credential {integration}")?;
         }
-    }
-    Ok(())
-}
 
-/// One line for each integration a Cloud run's workflow declares, in the API's order, saying
-/// where its credential came from: the host, the organization's GitHub App installation and
-/// the member who authorized it where Cloud names one, the member who connected it, the
-/// organization or a member Cloud names no principal of, or that nothing provided one, with
-/// the token version where there is one. A run without integration sources prints no line; a
-/// source this release has no words for prints as given.
-pub(super) fn write_integration_sources(out: &mut impl Write, run: &Run) -> anyhow::Result<()> {
-    let Some(entries) = &run.integration_sources else {
-        return Ok(());
-    };
-    for entry in entries {
-        let integration = visible_text(&entry.integration);
-        let source = entry.source.as_ref().map(super::enum_text).transpose()?;
-        let acted_as = entry.acted_as.as_ref().map(super::enum_text).transpose()?;
-        let what = match (source.as_deref(), entry.connected_by.as_deref()) {
-            (None, _) => "not provided".to_owned(),
-            (Some("host"), _) => "host".to_owned(),
-            (Some("org_integration"), Some(principal)) => format!(
+        write!(out, ": ")?;
+        if let Some(step) = &pick.step {
+            write!(out, "at step {}, ", visible_text(step))?;
+        }
+
+        let source = super::enum_text(&pick.source)?;
+        let what = match (
+            source.as_str(),
+            pick.principal_id.as_deref(),
+            pick.connected_by.as_deref(),
+        ) {
+            ("host", _, _) => "host".to_owned(),
+            ("none", _, _) => "not provided".to_owned(),
+            ("credential", Some(principal), _) => {
+                format!("member credential of {}", visible_text(principal))
+            }
+            ("credential", None, _) => "member credential".to_owned(),
+            ("org_integration", _, Some(principal)) => format!(
                 "{ORG_CONNECTION_WORDS}, authorized by {}",
                 visible_text(principal)
             ),
-            (Some("org_integration"), None) => ORG_CONNECTION_WORDS.to_owned(),
-            (Some(_), Some(principal)) => format!("connected by {}", visible_text(principal)),
-            (Some(source), None) => match acted_as.as_deref() {
-                Some("org") => "connected by the organization".to_owned(),
-                Some("member") => "connected by a member".to_owned(),
-                _ if source == "credential" => "member credential".to_owned(),
-                _ => visible_text(source),
-            },
+            ("org_integration", _, None) => ORG_CONNECTION_WORDS.to_owned(),
+            // A token service has a token on each side, so the line says whose answered.
+            ("token", _, connected_by) => {
+                let side = pick.side.as_ref().map(super::enum_text).transpose()?;
+                let whose = match side.as_deref() {
+                    Some("org") => "the organization's token",
+                    Some("member") => "member token",
+                    _ => "token credential",
+                };
+                match connected_by {
+                    Some(principal) => {
+                        format!("{whose}, connected by {}", visible_text(principal))
+                    }
+                    None => whose.to_owned(),
+                }
+            }
+            _ => visible_text(&source),
         };
-        match entry.token_version {
-            Some(version) => writeln!(out, "integration {integration}: {what}, token v{version}")?,
-            None => writeln!(out, "integration {integration}: {what}")?,
+        write!(out, "{what}")?;
+        if let Some(version) = pick.token_version {
+            write!(out, ", token v{version}")?;
         }
+        if let Some(reason) = &pick.reason {
+            write!(out, " ({})", super::enum_text(reason)?)?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }

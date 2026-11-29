@@ -24,6 +24,7 @@ pub const MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAXIMUM_TERMINAL_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PROTOCOL_VERSION: i64 = 1;
 const PAYLOAD_VERSION: i64 = 1;
+const CREDENTIAL_ROUTES_VERSION: i64 = 2;
 const RUNNER_TO_CLOUD: &str = "runner_to_cloud";
 const CLOUD_TO_RUNNER: &str = "cloud_to_runner";
 
@@ -70,7 +71,7 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
-        /// Advertises `credentialRoutes: 1`: this runner uses the renamed credential routes.
+        /// Advertises `credentialRoutes: 2`: this runner names and reads token sides.
         credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
         registration_mode: bool,
@@ -1813,7 +1814,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
                 payload["credentialMode"] = json!(1);
             }
             if *credential_routes {
-                payload["credentialRoutes"] = json!(1);
+                payload["credentialRoutes"] = json!(CREDENTIAL_ROUTES_VERSION);
             }
             if *registration_mode {
                 payload["registrationMode"] = json!(1);

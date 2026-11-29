@@ -75,28 +75,35 @@ both. `onStep` maps root step or finalizer IDs to `{message}` hooks keyed by `st
 `succeeded`, `failed`, `skipped`, `cancelled`, `blocked` or `notRun`. Messages have
 1 to 2,000 characters and accept `{{run.url}}`, `{{run.id}}` and `{{step}}`.
 
-Root `requires` holds at least one of `tools`, `check`, `as`, and `integrations`, which declares
-services by id: `github`, `gitlab.com`, `linear`, `claude_code`, `codex`, `mergify`,
-`buildkite`, or `cloudflare`. An entry's `as` overrides `requires.as` (both `member` or `org`).
-Integration bindings are `{kind, default?}` with a text default. Kinds are `team` or
-`state` for `linear`, and `repository` for `github`. Reference them as `$<id>.<name>`
-(`$linear.done` in a mirror). A trigger can name the integration itself (`source: linear`).
-A flat binding that shares an integration binding's name or its integration id is
-`binding_declared_twice`. A publish's `--bindings` file nests integration values by id
-(`{"linear": {"team": "AUTO"}}`). `useful workflow doctor` lists integrations. `useful
-workflow run show` reports Cloud credential sources. Declared integration variables
-reach all steps, finalizers and recovery handlers independently of `environmentPassthrough`
-(missing values are unset): `GH_TOKEN`,
-`GITLAB_TOKEN`, `USEFUL_LINEAR_ACCESS_TOKEN`, `MERGIFY_TOKEN`, `BUILDKITE_API_TOKEN`, and `CLOUDFLARE_API_TOKEN`,
-each with a `_FILE` twin, `CLAUDE_CODE_OAUTH_TOKEN`, and `CODEX_HOME`. A tree's root
-declaration covers every file. Unless its host sets them, a Cloud run gets the
-organization's `mergify`, `buildkite` or `cloudflare` token with `as: org`, else its member's. Runs read
-no other `as` or `bindings`; only `tools` is probed at admission. `check: {argv: [host-check]}`
-is one command whose `argv[0]` is a program name without `/`, found on `programs` and `PATH`;
-only `useful workflow run resume` runs it, for a run waiting on a host wait (below). Another
-workflow file of a tree may carry `requires` without `tools` or `check` as an override; `useful workflow validate` of the tree
-and `publish` refuse one naming an integration the root does not declare
-(`integration_undeclared`).
+Root `requires` needs at least one of `tools`, `check`, `as`, or `integrations`.
+Integration IDs are `github`, `gitlab.com`, `linear`, `claude_code`, `codex`, `mergify`,
+`buildkite`, and `cloudflare`. Each side comes from the entry's `as`, `requires.as`, then
+`any`. `any` admits all sides. `member` and `org` admit only themselves.
+
+A stage inherits its caller's requirement (the root's if uncalled). Stage `requires`
+accepts only `as` and `integrations`. Without a provider list it keeps all parent providers.
+Each side comes from the entry's `as`, the stage's `requires.as`, then the parent's side.
+Validate and publish refuse providers absent from the parent (`integration_undeclared`)
+and sides the parent disallows (`integration_side_widened`).
+
+Bindings take `{kind, default?}` with text defaults (`team` or `state` for `linear`,
+`repository` for `github`). Reference `$<id>.<name>` or use the bare ID as a trigger source.
+Flat bindings sharing an integration's ID or binding name fail with
+`binding_declared_twice`. Nest `--bindings` values by ID (`{"linear": {"team": "AUTO"}}`).
+
+Each file gives steps, finalizers, and recovery handlers its integration variables.
+Dropped providers' names stay unset in that subtree despite `environmentPassthrough`.
+Missing values stay unset. Names are `GH_TOKEN`,
+`GITLAB_TOKEN`, `USEFUL_LINEAR_ACCESS_TOKEN`, `MERGIFY_TOKEN`, `BUILDKITE_API_TOKEN`, and
+`CLOUDFLARE_API_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CODE_OAUTH_TOKEN` and
+`CODEX_HOME`. By default Cloud credentials take precedence over host values and logins.
+Mode `host` uses only host credentials. Mode `cloud` offers only Cloud credentials.
+Cloud issues tokens by `as`, trying the member
+first and then the org if refused for `any`.
+`useful workflow doctor` lists integrations. `useful workflow run show` lists token sources.
+
+Admission probes `tools` alone. `useful workflow run resume` runs `check: {argv: [host-check]}`
+only for host waits. The bare program name resolves via `programs` and `PATH`.
 
 ```yaml
 requires:
@@ -178,17 +185,15 @@ step, finalizer or handler give `invalid_workflow_structure`.
 
 To call GitHub, GitLab.com, or Linear as the person who started the run, declare it under
 `requires.integrations` or pass its two variables (above) in the root
-`environmentPassthrough`; a step's own list must keep passed names. A runner that sets
-either name of a provider itself keeps both; the run acts as the host. Otherwise the token
-is the run's member's, issued only if they hold a credential and authorized the runner (`useful
-account credential connect`, then `authorize`); a run acting for nobody (a service
-principal's or a schedule's) gets none. For GitHub, where an owner's integration
-authorization covers the run (its app runs, or every run if the owner chose), the token is
-instead the organization's GitHub App installation's, for the run's one repository, and the
-run acts at GitHub as the App; never a fallback for a missing credential. `useful workflow run
-show` prints each source (`host`, `member credential of PRINCIPAL`, `member credential` when
-no member was recorded, or `the organization's GitHub App installation`). A local run uses
-its environment. The variable is fixed when the runner takes the run; the file stays current.
+`environmentPassthrough`; a step's own list must keep passed names. By default, a Cloud token
+takes both names. The host's values are the fallback when Cloud issues none. Cloud's member side
+uses the run actor's OAuth credential if authorized for the runner (`useful account credential
+connect`, then `authorize`). GitHub's org side uses the App installation for the run's one
+repository when its authorization covers the run (`runs: app` for app runs, `runs: all` for
+every run). An app run can use the org side with `org` or `any`. `useful workflow run show`
+prints `credential FILE INTEGRATION REQUIREMENT: PICK` or `credential INTEGRATION: PICK`
+for a whole-run pick, with `at step STEP, PICK (REASON)` for a change. A local run uses its
+environment. The variable is fixed at step start and the file stays current.
 Tokens live about 8 hours
 (GitHub), 2 (GitLab.com), or 24 (Linear) and are replaced a fifth of that before expiry,
 ending the old one, so a long step rereads the file; an installation token lives an hour, is
@@ -201,8 +206,8 @@ git -c credential.helper= \
   clone https://github.com/OWNER/REPO.git
 ```
 
-A revoked credential or authorization, or one needing reconnection, removes the file when the
-runner next asks, as does a refused installation.
+When Cloud refuses a refresh because the credential or authorization ended or needs
+reconnection, the runner removes the file.
 
 ## Conditional steps and finalizers
 
@@ -450,8 +455,9 @@ steps:
   location. A child declares `workflow` steps only as a nested workflow (below) and may
   not carry `name`, `version`, `subject`, or a root-only block
   (`child_workflow_root_blocks`), except a `requires` without `tools` or `check`, whose
-  integrations are judged against the tree's root, not here. The child file and the static files it names join the
-  parent's closure and digest. These failures are at location `step_workflow`.
+  integrations are judged against the parent workflow during tree validation. The child file
+  and the static files it names join the parent's closure and digest. These step failures
+  are at location `step_workflow`.
 - `inputs` maps the child's input names to references of the parent's inputs or of an
   earlier step's outputs. Every child input that is neither optional nor defaulted must
   be mapped (`child_input_missing`), only declared names may be mapped

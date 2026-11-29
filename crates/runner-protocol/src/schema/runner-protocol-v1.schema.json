@@ -1191,7 +1191,7 @@
                 "cloudWaits": {"const": 1},
                 "holdsWaitingRuns": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 1},
+                "credentialRoutes": {"const": 2},
                 "registrationMode": {"const": 1},
                 "workspaceRecoveryRoot": {
                   "type": "object", "additionalProperties": false,

@@ -1432,12 +1432,14 @@ useful org credential authorize --all --runner build-1 --org acme --yes
 `gitlab` or `linear` makes an integration authorization for the runs of that project on that
 runner. `--project` must be given on the command line, since the project is part of what the
 command writes; it is never taken from the checkout, and without it the command exits 2 before
-any request and names this form. `--runs app`, the default, covers every app run of the
-project on the runner, whoever or whatever caused the run, and leaves members' runs as they
-were; `--runs all` covers every run of the project on the runner, so that a member's run there
-acts at GitHub as the organization's GitHub App and uses no GitHub sign-in of the member's. A
-run the authorization covers is issued the installation's token for its one repository,
-expiring within the hour. `--runs` needs `--project` and is refused for a token, exit 2.
+any request and names this form. `--runs` says which runs are eligible for the installation:
+`--runs app`, the default, admits every app run of the project on the runner, whoever or
+whatever caused the run, and no member's run; `--runs all` admits every run of the project on
+the runner. The workflow's requirement, not `--runs`, picks the side: with `any` or no side a
+member's run uses the member's own GitHub credential first and the installation when Cloud
+refuses that, and with `org` it uses the installation alone. A run issued the installation's
+token, for its one repository and expiring within the hour, acts at GitHub as the
+organization's GitHub App. `--runs` needs `--project` and is refused for a token, exit 2.
 
 For `github` the command first reads the project and the organization's GitHub installations
 and takes the one that holds the project's repository: a project with no active GitHub
@@ -1457,8 +1459,8 @@ organization, and an integration ID the read does not list exits 1 the same way 
 `useful org credential list`.
 
 Before it acts the command states which runs the authorization covers and, for `github`, the
-GitHub account that owns the installation, the project's repository, that the runs act as the
-App, so that what they push is attributed to the App, and that each token is issued for one
+GitHub account that owns the installation, the project's repository, that GitHub attributes
+what the installation's token does to the App, and that each token is issued for one
 run. Without `--yes` it asks for confirmation on a terminal; off a terminal or with `--json`,
 confirmation requires `--yes` (exit 2 otherwise). Given no `--runner` it exits 2 and lists the
 organization's runners that hold no authorization for that project and provider; it never
@@ -1726,8 +1728,11 @@ report held runs, it omits them.
 
 A runner's credential mode is where the credentials of the runs it serves come from. An
 owner sets it with `useful runner credentials RUNNER MODE [--org ORG]`. The mode can
-switch between `cloud` and `host` once set. `useful runner list` and `useful runner show` print it, with `host first`
+switch between `cloud` and `host` once set. `useful runner list` and `useful runner show` print it, with `cloud first`
 where none is set, and `show` says when the runner's release does not apply the mode. While
+none is set, Runner Serve offers the tokens and the native credential Cloud issued in place of
+the host's values of their names, and a run keeps the host's value of a name Cloud issued
+nothing for. While
 the mode is `cloud`, Runner Serve removes the host's values of the provider credential names
 from each run and offers under them only the tokens and the native credential Cloud issued, and
 while it is `host` it asks Cloud for none; [Runner serve](#runner-serve) lists the names and
@@ -2263,10 +2268,12 @@ or Claude Code configuration, and offers them to each assignment as `CODEX_HOME`
 `CLAUDE_CODE_OAUTH_TOKEN`. A workflow's steps use a delivered native credential only when the workflow's
 `environmentPassthrough` names that variable or the workflow declares that coding agent,
 `codex` or `claude_code`, under `requires.integrations`. Steps given the runner's `CODEX_HOME` read
-only its configuration there, not the service's own Codex configuration. The service's own
-login comes first: while the service sets `CODEX_HOME` or has an `auth.json` in `~/.codex`,
-or has a Claude Code login of its own, that provider is reported `foreign_login`, nothing is
-installed for it, and steps run on the service's login. Where neither the service nor the
+only its configuration there, not the service's own Codex configuration. A delivered native
+credential comes before the service's own login unless the runner's credential mode is `host`:
+while the service sets `CODEX_HOME` or `CLAUDE_CODE_OAUTH_TOKEN`, Runner Serve still installs
+the credential in its own directory and offers it under that name in place of the service's
+value, and steps run on the service's login only where the runner holds no credential for that
+agent. Where neither the service nor the
 runner has a credential for that agent, the variable stays unset and the step starts. Runner Serve
 checks a native credential by running the coding agent's program with the credential outside any run,
 using a fixed prompt that asks for a one-word answer. It checks a credential installed at first setup
@@ -2299,7 +2306,8 @@ An OAuth token refused because its owner must reconnect has `state` `needs_atten
 Each line, in `useful runner show` too, ends with where the provider's credential comes from
 where Runner Serve recorded one, and `--json` carries it as `source`: `host` when the
 service provides it (its own Claude Code or Codex login, or a `GH_TOKEN`, `GITLAB_TOKEN` or
-`USEFUL_LINEAR_ACCESS_TOKEN` in its environment, or the `_FILE` form), `credential` when a member credential
+`USEFUL_LINEAR_ACCESS_TOKEN` in its environment, or the `_FILE` form) and, unless the mode is
+`host`, Runner Serve holds nothing from Cloud for that provider, `credential` when a member credential
 does (a native credential Runner Serve installed and offers, or a token issued for the run named), and,
 for `github` alone, `org_integration`, printed as `the organization's GitHub App installation`,
 when the token issued for the run named is the organization's GitHub App installation's
@@ -3646,18 +3654,16 @@ Progress goes to stderr. `workflow run show` of a Cloud run prints one document 
 `controls` and `slackMessages`, a failure's code under `diagnostics`. Human show results show the Run's automatic publication
 handoff and any observed Publication state, outcome, receipt disposition, failure, and
 redacted confirmed pull-request URL separately from execution. After the run's actor,
-`workflow run show` prints one `credential PROVIDER:` line for each provider whose credential source
-the run's runner reported: `host`, `member credential of` and the member's principal ID,
-`member credential` when Cloud recorded no member, or for `github`'s `org_integration` source
-`the organization's GitHub App installation`; a run with no reported sources prints none.
-After them it prints one `integration ID:` line for each integration the run's workflow
-declares, in Cloud's order: `host`, `the organization's GitHub App installation` for an
-`org_integration` source followed by `, authorized by` and the principal id of the member who
-made the integration authorization when Cloud names one, `connected by` and the member's
-principal id, `connected by the organization` or `connected by a member` when Cloud names no
-principal, or `not provided`, followed by
-`, token v` and the version when there is one; a run whose read carries no integration
-sources prints none. On failure, inspect the existing publication or handoff
+`workflow run show` prints each recorded pick in Cloud's order as
+`credential FILE INTEGRATION REQUIREMENT: PICK`. For a whole-run pick it prints
+`credential INTEGRATION: PICK`. A change prints `at step STEP, PICK (REASON)` after the
+colon. A pick reads `host`, `not provided`, `member credential of PRINCIPAL` (or
+`member credential`), or `the organization's GitHub App installation` with
+`, authorized by PRINCIPAL` when recorded. A token pick names the side that answered
+(`the organization's token` or `member token`) and appends `, connected by PRINCIPAL`
+and `, token vN` when recorded. A run with no recorded picks prints no credential
+lines. The JSON report carries the same record in `run.credentialPicks`.
+On failure, inspect the existing publication or handoff
 and provider effects before creating another publication attempt. Human cancellation
 errors retain the requested mode, known receipt, Run state, interruption, and artifact
 delivery evidence for same-key reconciliation.

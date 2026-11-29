@@ -10,6 +10,7 @@ use crate::agent_login::blocked::AdmittedMode;
 use crate::agent_login::cloud::{
     AgentLoginCloud, CloudFailure, LoginMaterial, LoginStatus, ProviderLogin,
 };
+use crate::agent_login::mode::CredentialModeCell;
 use crate::agent_login::readiness::{ReadinessDocument, readiness_path};
 use crate::agent_login::setup::{AgentLoginSetup, SetupDependencies, SetupOutcome};
 use crate::agent_login::{FailureCause, FailureStage, StepFailure, offer};
@@ -75,6 +76,7 @@ struct Fixture {
     state: tempfile::TempDir,
     cloud: Arc<FakeAgentLoginCloud>,
     setup: Arc<AgentLoginSetup>,
+    mode: Arc<CredentialModeCell>,
     capture: TestCapture,
 }
 
@@ -82,13 +84,15 @@ impl Fixture {
     fn new(environment: ServiceEnvironment, cloud: Arc<FakeAgentLoginCloud>) -> Self {
         let state = state_directory();
         let (recorder, capture) = test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abc");
+        let mode = Arc::new(CredentialModeCell::default());
         let dependencies = SetupDependencies::new(
             Arc::clone(&cloud) as Arc<dyn AgentLoginCloud>,
             FakeLoginCheck::new(),
             environment,
             &state.path().join("runner-state.json"),
             recorder,
-        );
+        )
+        .with_credential_mode(Arc::clone(&mode));
         let setup = Arc::new(AgentLoginSetup::new(
             dependencies,
             Arc::new(CountedGate::idle()),
@@ -98,6 +102,7 @@ impl Fixture {
             state,
             cloud,
             setup,
+            mode,
             capture,
         }
     }
@@ -222,7 +227,7 @@ async fn setup_asks_for_claude_code_and_keeps_each_newer_generation() {
 }
 
 #[tokio::test]
-async fn a_service_with_its_own_claude_code_login_gets_no_token_and_asks_for_none() {
+async fn a_service_with_its_own_claude_code_login_gets_a_token_outside_host_mode() {
     let token_home = tempfile::tempdir().unwrap();
     let configured = tempfile::tempdir().unwrap();
     fs::write(configured.path().join(".credentials.json"), "{}").unwrap();
@@ -257,10 +262,19 @@ async fn a_service_with_its_own_claude_code_login_gets_no_token_and_asks_for_non
         let fixture = Fixture::new(service, FakeAgentLoginCloud::new(authorized(1)));
         assert_eq!(
             fixture.claude_code_state().await,
+            AgentLoginState::Ready,
+            "{case}"
+        );
+        assert_eq!(fixture.cloud.deliveries(), 1, "{case}");
+        assert!(fixture.token_path().is_file(), "{case}");
+
+        fixture.mode.learn(Some(CredentialMode::Host));
+        assert_eq!(
+            fixture.claude_code_state().await,
             AgentLoginState::ForeignLogin,
             "{case}"
         );
-        assert_eq!(fixture.cloud.deliveries(), 0, "{case}");
+        assert_eq!(fixture.cloud.deliveries(), 1, "{case}");
         assert!(!fixture.token_path().exists(), "{case}");
     }
 
@@ -276,7 +290,7 @@ async fn a_service_with_its_own_claude_code_login_gets_no_token_and_asks_for_non
 }
 
 #[tokio::test]
-async fn a_token_the_runner_kept_is_removed_once_ended_or_outranked() {
+async fn a_token_the_runner_kept_is_removed_once_ended_or_the_runner_switches_to_host() {
     let home = tempfile::tempdir().unwrap();
     for (answer, state) in [
         (claude_code(LoginStatus::Revoked), AgentLoginState::Revoked),
@@ -301,7 +315,7 @@ async fn a_token_the_runner_kept_is_removed_once_ended_or_outranked() {
         assert!(!fixture.token_path().exists(), "{state:?}");
     }
 
-    // A login the service gains later outranks the kept token, which goes.
+    // A login the service gains later takes precedence only in host mode.
     let fixture = Fixture::new(
         environment(&[("HOME", home.path().as_os_str())]),
         FakeAgentLoginCloud::new(authorized(1)),
@@ -309,6 +323,10 @@ async fn a_token_the_runner_kept_is_removed_once_ended_or_outranked() {
     assert_eq!(fixture.claude_code_state().await, AgentLoginState::Ready);
     fs::create_dir(home.path().join(".claude")).unwrap();
     fs::write(home.path().join(".claude/.credentials.json"), "{}").unwrap();
+    assert_eq!(fixture.claude_code_state().await, AgentLoginState::Ready);
+    assert!(fixture.token_path().is_file());
+
+    fixture.mode.learn(Some(CredentialMode::Host));
     assert_eq!(
         fixture.claude_code_state().await,
         AgentLoginState::ForeignLogin
@@ -318,7 +336,7 @@ async fn a_token_the_runner_kept_is_removed_once_ended_or_outranked() {
 }
 
 #[test]
-fn the_token_is_offered_only_where_the_process_environment_has_no_claude_code_login() {
+fn the_runners_token_replaces_a_claude_code_login_in_the_process_environment() {
     let state = state_directory();
     let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
     let path = directory.claude_code_token();
@@ -360,14 +378,15 @@ fn the_token_is_offered_only_where_the_process_environment_has_no_claude_code_lo
         ("HOME", home.path().as_os_str()),
         (CLAUDE_CODE_LOGIN_VARIABLE, OsStr::new("service-token")),
     ]);
+    assert_eq!(offered(&carrying), Some(OsString::from(token(1))));
     assert_eq!(
-        offer(&carrying, Some(&directory), AdmittedMode::Unnamed).environment,
+        offer(&carrying, Some(&directory), AdmittedMode::Host).environment,
         carrying
     );
 
     fs::create_dir(home.path().join(".claude")).unwrap();
     fs::write(home.path().join(".claude/.credentials.json"), "{}").unwrap();
-    assert_eq!(offered(&process), None);
+    assert_eq!(offered(&process), Some(OsString::from(token(1))));
     fs::remove_file(home.path().join(".claude/.credentials.json")).unwrap();
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();

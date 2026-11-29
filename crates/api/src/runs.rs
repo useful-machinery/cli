@@ -2853,85 +2853,42 @@ mod run_client_tests {
         }
     }
 
-    // The run reader takes a run's credential sources, null or reported, and
-    // re-serializes them as received; an entry without its member is not Cloud's.
     #[test]
-    fn run_reader_keeps_credential_sources_as_received() {
+    fn run_reader_keeps_credential_picks_as_received() {
         let mut run = pending_fixture_run();
-        let sources = serde_json::json!({
-            "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "recordedAt": "2026-11-17T11:00:00Z",
-            "sources": [
-                {"provider": "github", "source": "host", "principalId": null},
-                {"provider": "claude_code", "source": "credential",
-                 "principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abd"},
-            ],
-        });
-        for value in [serde_json::Value::Null, sources.clone()] {
-            run["credentialSources"] = value.clone();
-            assert_eq!(
-                show_fixture_run(&run).map(|shown| shown["credentialSources"].clone()),
-                Some(value)
-            );
-        }
-        run["credentialSources"] = sources;
-        run["credentialSources"]["sources"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("principalId");
-        assert!(matches!(
-            read_fixture_run(&run),
-            Err(RunFailure::Protocol { .. })
-        ));
-    }
-
-    // The run reader takes a run's integration sources and re-serializes them as received,
-    // with every member of an entry, including a provider, source and acting identity Cloud
-    // does not record yet; a run without them re-serializes without them, and an entry
-    // without one of its members is not Cloud's.
-    #[test]
-    fn run_reader_keeps_integration_sources_as_received() {
-        let mut run = pending_fixture_run();
-        assert!(run.get("integrationSources").is_none());
         assert_eq!(
-            show_fixture_run(&run).map(|shown| shown.get("integrationSources").is_none()),
+            show_fixture_run(&run).map(|shown| shown.get("credentialPicks").is_none()),
             Some(true)
         );
 
-        let integrations = serde_json::json!([
-            {"integration": "claude_code", "actedAs": "member", "connectedBy": null,
-             "source": "credential", "tokenVersion": null},
-            {"integration": "codex", "actedAs": null, "connectedBy": null,
-             "source": null, "tokenVersion": null},
-            {"integration": "github", "actedAs": null, "connectedBy": null,
-             "source": "host", "tokenVersion": null},
-            {"integration": "linear", "actedAs": "member",
-             "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "source": "credential",
-             "tokenVersion": null},
-            {"integration": "mergify", "actedAs": "org", "connectedBy": null,
-             "source": "token", "tokenVersion": 2},
+        let picks = serde_json::json!([
+            {
+                "workflowPath": null, "integration": "github", "requirement": null, "step": null,
+                "source": "host", "side": null, "principalId": null, "connectedBy": null,
+                "tokenVersion": null, "reason": null, "recordedAt": "2026-11-17T11:00:00Z"
+            },
+            {
+                "workflowPath": "build.yaml", "integration": "new-provider", "requirement": "any",
+                "step": "write", "source": "token", "side": "org", "principalId": null,
+                "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "tokenVersion": 2,
+                "reason": "preferred_credential_available", "recordedAt": "2026-11-17T11:01:00Z"
+            },
         ]);
-        run["integrationSources"] = integrations.clone();
+        run["credentialPicks"] = picks.clone();
         assert_eq!(
-            show_fixture_run(&run).map(|shown| shown["integrationSources"].clone()),
-            Some(integrations.clone())
+            show_fixture_run(&run).map(|shown| shown["credentialPicks"].clone()),
+            Some(picks.clone())
         );
 
-        for member in [
-            "integration",
-            "actedAs",
-            "connectedBy",
-            "source",
-            "tokenVersion",
-        ] {
-            run["integrationSources"] = integrations.clone();
-            run["integrationSources"][4]
+        for member in picks[0].as_object().unwrap().keys() {
+            run["credentialPicks"] = picks.clone();
+            run["credentialPicks"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove(member);
             assert!(
                 matches!(read_fixture_run(&run), Err(RunFailure::Protocol { .. })),
-                "an entry without {member} was read"
+                "a pick without {member} was read"
             );
         }
     }

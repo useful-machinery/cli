@@ -106,9 +106,9 @@ type OfferedLogin = fn(&ServiceEnvironment, &LoginDirectory) -> Option<(OsString
 /// the setup that asks, from the process snapshot `process`: `variable` as
 /// `offered` sets it from the runner's `directory`, or unset where it sets
 /// none, so the check never falls back to a login of the host's own, and
-/// every other name as the process has it. Under `cloud` the fixed blocked
-/// names are removed first and `offered` is asked of a service environment
-/// that provides nothing, so the login is the runner's and no key or
+/// every other name as the process has it. With no mode or in `cloud`,
+/// `offered` is asked of a service environment that provides nothing.
+/// Under `cloud` the fixed blocked names are removed first, so no key or
 /// configuration directory of the host's reaches the check. A standing setup has no assignment and so no list of
 /// Cloud's: the fixed names are the whole set.
 fn checked_environment(

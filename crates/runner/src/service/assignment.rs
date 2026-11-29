@@ -961,6 +961,10 @@ impl AdmissionRuntime {
                 Some(observer) => context.with_harness_login_observer(Arc::clone(observer)),
                 None => context,
             };
+            let context = match self.command_environment.step_resolver() {
+                Some(resolver) => context.with_step_credentials(resolver),
+                None => context,
+            };
             let carried = &offer.execution_spec.capacity;
             let transition_budget = self.outbox.reserve(
                 usize::try_from(carried.selected_maximum_transitions)

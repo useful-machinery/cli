@@ -796,6 +796,18 @@ fn root_requires_decodes_as_and_integrations_as_declared() {
 }
 
 #[test]
+fn root_requires_decodes_any_at_both_levels() {
+    let source = fs::read(fixture_root().join("valid/root-integrations-any.yaml")).unwrap();
+    let workflow = decode(&source).unwrap();
+    let requires = workflow.root.unwrap().requires.unwrap();
+    assert_eq!(requires.acting_as, Some(IntegrationAs::Any));
+    assert_eq!(
+        requires.integrations[&IntegrationProvider::Github].acting_as,
+        Some(IntegrationAs::Any)
+    );
+}
+
+#[test]
 fn root_slack_hooks_decode_by_step_and_transition() {
     let source = fs::read(fixture_root().join("valid/root-slack-hooks.yaml")).unwrap();
     let workflow = decode(&source).expect("a workflow with Slack hooks should decode");
@@ -1370,13 +1382,13 @@ fn a_structural_failure_names_the_field_and_the_rule() {
             "root-integration-as-unknown.yaml",
             "requires.integrations.linear.as",
             "enum",
-            Some(serde_json::json!(["member", "org"])),
+            Some(serde_json::json!(["member", "org", "any"])),
         ),
         (
             "root-requires-as-unknown.yaml",
             "requires.as",
             "enum",
-            Some(serde_json::json!(["member", "org"])),
+            Some(serde_json::json!(["member", "org", "any"])),
         ),
         (
             "root-integration-unknown-field.yaml",

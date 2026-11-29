@@ -463,6 +463,7 @@ fn grant_token_request() -> GrantTokenRequest {
         boot_id: request["bootId"].as_str().unwrap().to_owned(),
         assignment_id: request["assignmentId"].as_str().unwrap().to_owned(),
         provider: GrantProvider::try_from(AgentLoginProvider::Gitlab).unwrap(),
+        side: IntegrationAs::Any,
     }
 }
 
@@ -499,11 +500,15 @@ fn a_grant_token_request_posts_the_pinned_body_and_reads_the_issued_token() {
         Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
     );
     assert_eq!(header(&request, "content-type"), Some("application/json"));
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["schemaVersion"], 2);
+    assert_eq!(body["side"], "any");
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
+        body,
         serde_json::from_str::<serde_json::Value>(&grant_token_fixture("request.json")).unwrap()
     );
     assert_eq!(token.issuer, Issuer::Grant(GRANT_ID.to_owned()));
+    assert_eq!(token.side, IssuedTokenSide::Member);
     assert_eq!(token.generation, 4);
     assert_eq!(
         token.access_token.as_bytes(),
@@ -605,7 +610,7 @@ fn a_grant_token_answer_of_another_shape_or_an_unusable_token_is_invalid() {
     let valid = grant_token_fixture("issued.json");
     for body in [
         valid.replace(r#""provider": "gitlab.com""#, r#""provider": "gitlab""#),
-        valid.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 2"#),
+        valid.replace(r#""schemaVersion": 2"#, r#""schemaVersion": 1"#),
         valid.replace(r#""generation": 4"#, r#""generation": 0"#),
         valid.replace(GRANT_ID, AGENT_LOGIN),
         valid.replace("synthetic-grant-access-token", "two words"),
@@ -1140,6 +1145,7 @@ fn a_credential_provider_list_is_no_route_assignment_not_current_or_invalid_as_c
 fn a_token_request_for_a_token_service_reads_only_an_integration_tokens_answer() {
     let mergify = GrantTokenRequest {
         provider: GrantProvider::token_service("mergify").unwrap(),
+        side: IntegrationAs::Org,
         ..grant_token_request()
     };
     let issued = grant_token_fixture("issued-integration-token.json");
@@ -1153,6 +1159,7 @@ fn a_token_request_for_a_token_service_reads_only_an_integration_tokens_answer()
     let mut expected =
         serde_json::from_str::<serde_json::Value>(&grant_token_fixture("request.json")).unwrap();
     expected["provider"] = "mergify".into();
+    expected["side"] = "org".into();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
         expected
@@ -1161,6 +1168,7 @@ fn a_token_request_for_a_token_service_reads_only_an_integration_tokens_answer()
         token.issuer,
         Issuer::IntegrationToken(INTEGRATION_TOKEN_ID.to_owned())
     );
+    assert_eq!(token.side, IssuedTokenSide::Org);
     assert_eq!(token.generation, 2);
     assert_eq!(
         token.access_token.as_bytes(),
@@ -1242,19 +1250,72 @@ fn issued_for(provider: &str, id: &str) -> String {
 }
 
 #[test]
+fn a_grant_token_answer_requires_a_concrete_side_matching_its_issuer() {
+    let github = GrantTokenRequest {
+        provider: GrantProvider::try_from(AgentLoginProvider::Github).unwrap(),
+        ..grant_token_request()
+    };
+    let mut answer: serde_json::Value =
+        serde_json::from_str(&issued_for("github", GRANT_ID)).unwrap();
+    answer.as_object_mut().unwrap().remove("side");
+    assert_eq!(
+        answer_token_request(&github, &answer.to_string()).unwrap_err(),
+        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
+    );
+    for (id, side) in [
+        (GRANT_ID, "any"),
+        (GRANT_ID, "org"),
+        (CONNECTION_AUTHORIZATION_ID, "member"),
+    ] {
+        answer["issuerId"] = id.into();
+        answer["side"] = side.into();
+        assert_eq!(
+            answer_token_request(&github, &answer.to_string()).unwrap_err(),
+            GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
+            "{id} as {side}"
+        );
+    }
+}
+
+#[test]
+fn an_integration_token_answer_can_name_either_side_and_must_match_a_specific_request() {
+    let mut request = GrantTokenRequest {
+        provider: GrantProvider::token_service("mergify").unwrap(),
+        ..grant_token_request()
+    };
+    let org = grant_token_fixture("issued-integration-token.json");
+    let member = org.replace(r#""side": "org""#, r#""side": "member""#);
+    assert_eq!(
+        answer_token_request(&request, &org).unwrap().side,
+        IssuedTokenSide::Org
+    );
+    assert_eq!(
+        answer_token_request(&request, &member).unwrap().side,
+        IssuedTokenSide::Member
+    );
+    request.side = IntegrationAs::Member;
+    assert_eq!(
+        answer_token_request(&request, &org).unwrap_err(),
+        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
+    );
+}
+
+#[test]
 fn a_github_answer_is_read_as_issued_under_the_connection_authorization_or_grant_it_names() {
     let github = GrantTokenRequest {
         provider: GrantProvider::try_from(AgentLoginProvider::Github).unwrap(),
         ..grant_token_request()
     };
 
-    let token =
-        answer_token_request(&github, &issued_for("github", CONNECTION_AUTHORIZATION_ID)).unwrap();
+    let org = issued_for("github", CONNECTION_AUTHORIZATION_ID)
+        .replace(r#""side": "member""#, r#""side": "org""#);
+    let token = answer_token_request(&github, &org).unwrap();
 
     assert_eq!(
         token.issuer,
         Issuer::ConnectionAuthorization(CONNECTION_AUTHORIZATION_ID.to_owned())
     );
+    assert_eq!(token.side, IssuedTokenSide::Org);
     assert_eq!(token.generation, 4);
     assert_eq!(
         token.access_token.as_bytes(),
@@ -1327,54 +1388,45 @@ fn a_connection_authorizations_answer_is_invalid_for_any_provider_but_github() {
 const BOOT: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abe";
 const ASSIGNMENT: &str = "asn_01k0z6r1w8f4jy2m7q9v3x5abc";
 
-/// A report naming each kind of entry: a host provider, an OAuth grant, a
-/// coding agent's grant with the agent login the record names and one
-/// without.
-fn credential_sources_request() -> CredentialSourcesRequest {
-    let entry =
-        |provider, source, grant_id: Option<&str>, agent_login_id: Option<&str>| ReportedSource {
-            provider,
-            source,
-            grant_id: grant_id.map(str::to_owned),
-            connection_authorization_id: None,
-            agent_login_id: agent_login_id.map(str::to_owned),
-        };
-    CredentialSourcesRequest {
+const CREDENTIAL_PICKS_FIXTURE: &str =
+    include_str!("../../../../../tests/fixtures/runner-credential-sources/v2/request.json");
+
+fn credential_picks_request() -> CredentialPicksRequest {
+    let installation = |path: &str, requirement| CredentialPick {
+        workflow_path: Some(path.to_owned()),
+        integration: "github".to_owned(),
+        requirement: Some(requirement),
+        ordinal: 0,
+        step: None,
+        source: CredentialPickSource::OrgIntegration {
+            authorization_id: CONNECTION_AUTHORIZATION_ID.to_owned(),
+        },
+        reason: None,
+    };
+    CredentialPicksRequest {
         boot_id: BOOT.to_owned(),
         assignment_id: ASSIGNMENT.to_owned(),
-        sources: vec![
-            entry(
-                AgentLoginProvider::ClaudeCode,
-                CredentialSource::Credential,
-                None,
-                Some(AGENT_LOGIN),
-            ),
-            entry(
-                AgentLoginProvider::Codex,
-                CredentialSource::Credential,
-                None,
-                None,
-            ),
-            entry(
-                AgentLoginProvider::Github,
-                CredentialSource::Host,
-                None,
-                None,
-            ),
-            entry(
-                AgentLoginProvider::Gitlab,
-                CredentialSource::Credential,
-                Some(GRANT_ID),
-                None,
-            ),
+        picks: vec![
+            installation("build.yaml", IntegrationAs::Any),
+            installation("release.yaml", IntegrationAs::Org),
+            CredentialPick {
+                workflow_path: Some("build.yaml".to_owned()),
+                integration: "github".to_owned(),
+                requirement: Some(IntegrationAs::Any),
+                ordinal: 1,
+                step: Some("write".to_owned()),
+                source: CredentialPickSource::Credential {
+                    credential_id: Some(GRANT_ID.to_owned()),
+                },
+                reason: Some(CredentialPickReason::PreferredCredentialAvailable),
+            },
         ],
-        token_services: Vec::new(),
     }
 }
 
-fn answer_credential_sources(status: &str, headers: &str) -> Result<(), CredentialSourcesFailure> {
+fn answer_credential_picks(status: &str, headers: &str) -> Result<(), CredentialPicksFailure> {
     let (endpoint, _request, server) = test_server::respond_once(status, headers, "");
-    let result = client(&endpoint).credential_sources(&credential_sources_request());
+    let result = client(&endpoint).credential_picks(&credential_picks_request());
     server.join().unwrap();
     result
 }
@@ -1385,7 +1437,7 @@ fn a_credential_source_report_posts_the_closed_body_and_a_204_records_it() {
         test_server::respond_once("204 No Content", "Cache-Control: private, no-store\r\n", "");
 
     client(&endpoint)
-        .credential_sources(&credential_sources_request())
+        .credential_picks(&credential_picks_request())
         .unwrap();
 
     let request = request.recv().unwrap();
@@ -1400,107 +1452,47 @@ fn a_credential_source_report_posts_the_closed_body_and_a_204_records_it() {
         Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
     );
     assert_eq!(header(&request, "content-type"), Some("application/json"));
-    // Cloud names GitLab as its provider table does; a grant carries the ID
-    // its kind names, and a host entry none.
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
-        serde_json::json!({
-            "schemaVersion": 1,
-            "bootId": BOOT,
-            "assignmentId": ASSIGNMENT,
-            "sources": [
-                {"provider": "claude_code", "source": "credential", "credentialId": AGENT_LOGIN},
-                {"provider": "codex", "source": "credential"},
-                {"provider": "github", "source": "host"},
-                {"provider": "gitlab.com", "source": "credential", "credentialId": GRANT_ID},
-            ],
-        })
-    );
+    let expected: String = CREDENTIAL_PICKS_FIXTURE
+        .lines()
+        .map(|line| line.trim().replace("\": ", "\":"))
+        .collect();
+    assert_eq!(request.body, expected);
 }
 
 #[test]
-fn a_credential_source_report_names_each_token_service_after_the_providers_by_its_listed_id() {
-    let (endpoint, request, server) =
-        test_server::respond_once("204 No Content", "Cache-Control: private, no-store\r\n", "");
-
-    client(&endpoint)
-        .credential_sources(&CredentialSourcesRequest {
-            token_services: vec![
-                ReportedTokenService {
-                    provider: "mergify".to_owned(),
-                    source: TokenServiceSource::Token {
-                        integration_token_id: INTEGRATION_TOKEN_ID.to_owned(),
-                    },
-                },
-                ReportedTokenService {
-                    provider: "buildkite".to_owned(),
-                    source: TokenServiceSource::Host,
-                },
-            ],
-            ..credential_sources_request()
-        })
-        .unwrap();
-
-    let request = request.recv().unwrap();
-    server.join().unwrap();
-    // The providers' entries are as they are without token services; a
-    // token service's names no grant or agent login.
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
-        serde_json::json!({
-            "schemaVersion": 1,
-            "bootId": BOOT,
-            "assignmentId": ASSIGNMENT,
-            "sources": [
-                {"provider": "claude_code", "source": "credential", "credentialId": AGENT_LOGIN},
-                {"provider": "codex", "source": "credential"},
-                {"provider": "github", "source": "host"},
-                {"provider": "gitlab.com", "source": "credential", "credentialId": GRANT_ID},
-                {"provider": "mergify", "source": "token", "credentialId": INTEGRATION_TOKEN_ID},
-                {"provider": "buildkite", "source": "host"},
-            ],
-        })
-    );
-}
-
-#[test]
-fn a_credential_source_report_names_githubs_org_integration_by_its_connection_authorization() {
-    let (endpoint, request, server) =
-        test_server::respond_once("204 No Content", "Cache-Control: private, no-store\r\n", "");
-    let mut report = credential_sources_request();
-    report.sources[2] = ReportedSource {
-        provider: AgentLoginProvider::Github,
-        source: CredentialSource::OrgIntegration,
-        grant_id: None,
-        connection_authorization_id: Some(CONNECTION_AUTHORIZATION_ID.to_owned()),
-        agent_login_id: None,
-    };
-
-    client(&endpoint).credential_sources(&report).unwrap();
-
-    let request = request.recv().unwrap();
-    server.join().unwrap();
-    let body = serde_json::from_str::<serde_json::Value>(&request.body).unwrap();
-    assert_eq!(
-        body["sources"][2],
-        serde_json::json!({
-            "provider": "github",
-            "source": "org_integration",
-            "authorizationId": CONNECTION_AUTHORIZATION_ID,
-        })
-    );
-    // Every other entry is as it is without one.
-    assert_eq!(
-        body["sources"][3],
-        serde_json::json!({"provider": "gitlab.com", "source": "credential", "credentialId": GRANT_ID})
-    );
+fn a_credential_pick_reason_uses_clouds_closed_wire_names() {
+    for (reason, wire) in [
+        (
+            CredentialPickReason::Refused(GrantTokenRefusal::Unauthorized),
+            "unauthorized",
+        ),
+        (
+            CredentialPickReason::Refused(GrantTokenRefusal::Revoked),
+            "revoked",
+        ),
+        (
+            CredentialPickReason::Refused(GrantTokenRefusal::NeedsAttention),
+            "needs_attention",
+        ),
+        (
+            CredentialPickReason::Refused(GrantTokenRefusal::ProviderUnavailable),
+            "provider_unavailable",
+        ),
+        (
+            CredentialPickReason::Refused(GrantTokenRefusal::AssignmentNotCurrent),
+            "assignment_not_current",
+        ),
+        (CredentialPickReason::CloudUnavailable, "cloud_unavailable"),
+    ] {
+        assert_eq!(serde_json::to_value(reason).unwrap(), wire);
+    }
 }
 
 #[test]
 fn a_cloud_without_the_credential_source_route_is_no_route_and_any_other_answer_a_failure() {
     assert_eq!(
-        answer_credential_sources("404 Not Found", ""),
-        Err(CredentialSourcesFailure::NoRoute)
+        answer_credential_picks("404 Not Found", ""),
+        Err(CredentialPicksFailure::NoRoute)
     );
     for (status, code, headers) in [
         (
@@ -1514,15 +1506,15 @@ fn a_cloud_without_the_credential_source_route_is_no_route_and_any_other_answer_
         ("503 Service Unavailable", 503, ""),
     ] {
         assert_eq!(
-            answer_credential_sources(status, headers),
-            Err(CredentialSourcesFailure::Cloud(CloudFailure::Status(code))),
+            answer_credential_picks(status, headers),
+            Err(CredentialPicksFailure::Cloud(CloudFailure::Status(code))),
             "{status}"
         );
     }
 
     assert_eq!(
-        never_answered(|cloud| cloud.credential_sources(&credential_sources_request())),
-        Err(CredentialSourcesFailure::Cloud(CloudFailure::Transport))
+        never_answered(|cloud| cloud.credential_picks(&credential_picks_request())),
+        Err(CredentialPicksFailure::Cloud(CloudFailure::Transport))
     );
 }
 

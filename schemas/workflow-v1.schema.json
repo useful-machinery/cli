@@ -1127,8 +1127,8 @@
       "enum": ["github", "gitlab.com", "linear", "claude_code", "codex", "mergify", "buildkite", "cloudflare"]
     },
     "IntegrationAs": {
-      "description": "Whose credentials act for an integration: a member's or the organization's.",
-      "enum": ["member", "org"]
+      "description": "Which credential side a requirement admits: member, org, or either side (any).",
+      "enum": ["member", "org", "any"]
     },
     "Integration": {
       "type": "object",

@@ -10,9 +10,9 @@ use time::OffsetDateTime;
 use super::*;
 use crate::agent_login::check::LoginCheck;
 use crate::agent_login::cloud::{
-    AgentLoginCloud, CloudFailure, GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure,
-    GrantTokenRefusal, Issuer, ListedProvider, ReportedSource, ReportedTokenService,
-    TokenServiceSource,
+    AgentLoginCloud, CloudFailure, CredentialPick, CredentialPickSource, GrantProvidersFailure,
+    GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal, Issuer, ListedProvider,
+    ReportedTokenService, TokenServiceSource,
 };
 use crate::agent_login::readiness::{ReadinessDocument, readiness_path};
 use crate::agent_login::setup::{
@@ -30,7 +30,7 @@ use crate::service::{
 use crate::telemetry::{TestCapture, test_recorder};
 
 const BOOT: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abe";
-const ASSIGNMENT: &str = "asn_01k0z6r1w8f4jy2m7q9v3x5abc";
+pub(in crate::agent_login) const ASSIGNMENT: &str = "asn_01k0z6r1w8f4jy2m7q9v3x5abc";
 const NEXT_ASSIGNMENT: &str = "asn_01k0z6r1w8f4jy2m7q9v3x5abd";
 const RUN: &str = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
 const NEXT_RUN: &str = "run_01k0z6r1w8f4jy2m7q9v3x5abd";
@@ -54,9 +54,9 @@ fn expiry() -> OffsetDateTime {
 
 /// Setup for a service whose state directory is under a temporary root,
 /// against a fake Cloud that authorizes no agent login.
-struct Fixture {
+pub(in crate::agent_login) struct Fixture {
     root: tempfile::TempDir,
-    cloud: Arc<FakeAgentLoginCloud>,
+    pub(in crate::agent_login) cloud: Arc<FakeAgentLoginCloud>,
     setup: Arc<AgentLoginSetup>,
     capture: TestCapture,
     /// The setup's clock, in seconds since the epoch.
@@ -64,7 +64,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::agent_login) fn new() -> Self {
         Self::serving(&[])
     }
 
@@ -111,7 +111,7 @@ impl Fixture {
         self.clock.store(at.unix_timestamp(), Ordering::SeqCst);
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(in crate::agent_login) fn state_path(&self) -> PathBuf {
         self.root.path().join("state/runner-state.json")
     }
 
@@ -144,7 +144,7 @@ impl Fixture {
     }
 
     /// Admits the assignment `assignment_id` of the run `RUN`.
-    fn admit(&self, assignment_id: &str) -> AdmissionSetup {
+    pub(in crate::agent_login) fn admit(&self, assignment_id: &str) -> AdmissionSetup {
         self.admit_of(RUN, assignment_id)
     }
 
@@ -155,7 +155,11 @@ impl Fixture {
 
     /// Admits the assignment `assignment_id` of the run `RUN` under the
     /// credential mode its offer names, `mode`.
-    fn admit_in(&self, mode: Option<CredentialMode>, assignment_id: &str) -> AdmissionSetup {
+    pub(in crate::agent_login) fn admit_in(
+        &self,
+        mode: Option<CredentialMode>,
+        assignment_id: &str,
+    ) -> AdmissionSetup {
         self.setup.set_up_admission(mode, BOOT, RUN, assignment_id)
     }
 
@@ -188,7 +192,7 @@ impl Fixture {
     }
 
     /// Lets Cloud list the providers of Cloud's `ids` for each assignment.
-    fn list(&self, ids: &[&str]) {
+    pub(in crate::agent_login) fn list(&self, ids: &[&str]) {
         self.cloud.answer_grant_providers(Ok(ids
             .iter()
             .map(|id| ListedProvider {
@@ -539,8 +543,7 @@ fn an_admission_asks_for_each_provider_and_keeps_each_issued_token_in_its_own_pr
 }
 
 #[test]
-fn an_admission_asks_for_no_token_of_a_provider_the_host_provides() {
-    // Either of a provider's two names is the host's providing it.
+fn an_admission_asks_for_tokens_even_where_the_host_provides_a_name() {
     let service = [
         ("GH_TOKEN_FILE", "/service/gh-token"),
         ("USEFUL_LINEAR_ACCESS_TOKEN", "service-linear-token"),
@@ -563,60 +566,29 @@ fn an_admission_asks_for_no_token_of_a_provider_the_host_provides() {
 
     let admitted = fixture.admit(ASSIGNMENT);
 
-    assert_eq!(
-        fixture
-            .cloud
-            .grant_requests()
-            .iter()
-            .map(|request| request.provider.agent_login_provider())
-            .collect::<Vec<_>>(),
-        [Some(AgentLoginProvider::Gitlab)]
-    );
-    for provider in [AgentLoginProvider::Github, AgentLoginProvider::Linear] {
-        assert!(!fixture.token_file(provider).exists(), "{provider:?}");
+    assert_eq!(fixture.asked(), brokered_providers().collect::<Vec<_>>());
+    let offered = offer(&EnvironmentSnapshot::new(service), Some(&admitted.tokens));
+    for (provider, token_variable, file_variable) in OFFERED_VARIABLES {
+        let file = fixture.token_file(provider);
+        let token = fake_grant_token(provider, 2);
+        assert_eq!(fs::read_to_string(&file).unwrap(), token);
         assert_eq!(
             fixture.recorded().grant(provider).cloned(),
             Some(GrantReadiness {
                 provider,
-                source: Some(CredentialSource::Host),
-                ..not_ready(AgentLoginState::NotDelivered)
+                ..ready(2, expiry())
             }),
             "{provider:?}"
         );
-    }
-    assert_eq!(
-        fixture
-            .recorded()
-            .grant(AgentLoginProvider::Gitlab)
-            .map(|grant| grant.state),
-        Some(AgentLoginState::Ready)
-    );
-    // The provider whose state changed is recorded.
-    let github = fixture
-        .records()
-        .iter()
-        .map(grant_attributes)
-        .find(|record| record["um.grant_token.provider"] == "github")
-        .unwrap();
-    assert_eq!(github["um.grant_token.state"], "not_delivered");
-    // The service's names stay as it has them; only `gitlab` is offered.
-    let environment = EnvironmentSnapshot::new(service);
-    let offered = offer(&environment, Some(&admitted.tokens));
-    for (name, value) in service {
         assert_eq!(
-            offered.variable(std::ffi::OsStr::new(name)),
-            Some(std::ffi::OsStr::new(value))
+            variable(&offered, token_variable),
+            Some(std::ffi::OsStr::new(&token)),
         );
-    }
-    for name in ["GH_TOKEN", "USEFUL_LINEAR_ACCESS_TOKEN_FILE"] {
-        assert_eq!(offered.variable(std::ffi::OsStr::new(name)), None, "{name}");
+        assert_eq!(variable(&offered, file_variable), Some(file.as_os_str()),);
     }
     assert_eq!(
-        offered.variable(std::ffi::OsStr::new("GITLAB_TOKEN")),
-        Some(std::ffi::OsStr::new(&fake_grant_token(
-            AgentLoginProvider::Gitlab,
-            2
-        )))
+        fixture.admission_record("github")["um.grant_token.state"],
+        "delivered"
     );
 }
 
@@ -953,7 +925,7 @@ fn a_list_cloud_did_not_answer_usefully_asks_for_no_token_and_is_a_failure_of_st
 
         fixture.assert_listed_once_first();
         assert_eq!(fixture.asked(), [], "{failure:?}");
-        for provider in ["gitlab", "linear"] {
+        for provider in ["github", "gitlab", "linear"] {
             let mut expected = serde_json::json!({
                 "um.grant_token.provider": provider,
                 "um.grant_token.phase": "admission",
@@ -985,16 +957,8 @@ fn a_list_cloud_did_not_answer_usefully_asks_for_no_token_and_is_a_failure_of_st
                 .cloned(),
             Some(GrantReadiness {
                 source: Some(CredentialSource::Host),
-                ..not_ready(AgentLoginState::NotDelivered)
+                ..not_ready(AgentLoginState::CloudUnavailable)
             }),
-            "{failure:?}"
-        );
-        // The host's provider is not a failure of the list.
-        assert!(
-            fixture
-                .records()
-                .iter()
-                .all(|record| record["um.grant_token.provider"] != "github"),
             "{failure:?}"
         );
     }
@@ -1028,12 +992,12 @@ fn an_admission_records_each_oauth_providers_source_with_its_run() {
 
     let admitted = fixture.admit(ASSIGNMENT);
 
-    // The host's `github` is its source whatever the runner asked, a token
-    // issued and kept is the grant's, and a refused one has none.
+    // The host provides a fallback for GitHub after Cloud refuses.
+    // A kept token is the grant's, and a refusal with no host value has no source.
     let expected = [
         (
             AgentLoginProvider::Github,
-            AgentLoginState::NotDelivered,
+            AgentLoginState::NotAuthorized,
             Some(CredentialSource::Host),
         ),
         (
@@ -1624,7 +1588,7 @@ fn one_record_is_written_per_changed_state_or_failed_request() {
 }
 
 #[test]
-fn a_kept_token_never_replaces_a_name_the_offers_own_environment_carries() {
+fn a_kept_token_replaces_a_name_the_offers_own_environment_carries() {
     // The setup's service environment carries none of the names, so the
     // admission holds a token of each provider.
     let fixture = Fixture::new();
@@ -1639,23 +1603,16 @@ fn a_kept_token_never_replaces_a_name_the_offers_own_environment_carries() {
 
     let offered = offer(&service, Some(&admitted.tokens));
 
-    let variable = |name: &str| offered.variable(std::ffi::OsStr::new(name));
-    assert_eq!(
-        variable("GH_TOKEN"),
-        Some(std::ffi::OsStr::new("service-github-token"))
-    );
-    assert_eq!(
-        variable("USEFUL_LINEAR_ACCESS_TOKEN_FILE"),
-        Some(std::ffi::OsStr::new("/srv/linear-token"))
-    );
-    for name in ["GH_TOKEN_FILE", "USEFUL_LINEAR_ACCESS_TOKEN"] {
-        assert_eq!(variable(name), None, "{name}");
+    for (provider, token, file) in OFFERED_VARIABLES {
+        assert_eq!(
+            variable(&offered, token),
+            Some(std::ffi::OsStr::new(&fake_grant_token(provider, 3))),
+        );
+        assert_eq!(
+            variable(&offered, file),
+            Some(fixture.token_file(provider).as_os_str()),
+        );
     }
-    let gitlab = fake_grant_token(AgentLoginProvider::Gitlab, 3);
-    assert_eq!(
-        variable("GITLAB_TOKEN"),
-        Some(std::ffi::OsStr::new(&gitlab))
-    );
 }
 
 #[test]
@@ -1776,7 +1733,7 @@ fn a_listed_configured_providers_token_is_kept_in_a_file_of_its_own_and_offered_
 }
 
 #[test]
-fn a_configured_provider_the_host_provides_is_asked_for_nothing_and_keeps_the_services_names() {
+fn a_configured_provider_is_asked_for_even_where_the_host_provides_a_name() {
     let service = [("EXAMPLE_ACCESS_TOKEN_FILE", "/srv/example-token")];
     let fixture = Fixture::serving(&service);
     fixture.list_named(&[GITHUB_ENTRY, EXAMPLE_ENTRY]);
@@ -1789,19 +1746,23 @@ fn a_configured_provider_the_host_provides_is_asked_for_nothing_and_keeps_the_se
 
     let admitted = fixture.admit(ASSIGNMENT);
 
-    assert_eq!(fixture.asked_ids(), ["github"]);
-    assert!(!fixture.configured_file("example").exists());
-    assert_eq!(fixture.records_naming("example"), []);
+    assert_eq!(fixture.asked_ids(), ["example", "github"]);
+    let file = fixture.configured_file("example");
+    let token = fake_grant_token(configured("example"), 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), token);
     let offered = offer(&EnvironmentSnapshot::new(service), Some(&admitted.tokens));
     assert_eq!(
         variable(&offered, "EXAMPLE_ACCESS_TOKEN_FILE"),
-        Some(std::ffi::OsStr::new("/srv/example-token"))
+        Some(file.as_os_str())
     );
-    assert_eq!(variable(&offered, "EXAMPLE_ACCESS_TOKEN"), None);
+    assert_eq!(
+        variable(&offered, "EXAMPLE_ACCESS_TOKEN"),
+        Some(std::ffi::OsStr::new(&token))
+    );
 }
 
 #[test]
-fn a_kept_configured_token_never_replaces_a_name_the_offers_own_environment_carries() {
+fn a_kept_configured_token_replaces_a_name_the_offers_own_environment_carries() {
     // The setup's service environment carries neither name, so the
     // admission holds a token of `example`.
     let fixture = Fixture::new();
@@ -1813,17 +1774,9 @@ fn a_kept_configured_token_never_replaces_a_name_the_offers_own_environment_carr
     assert!(fixture.configured_file("example").exists());
 
     // The environment the offer is built from carries one of the names.
-    for (carried, value, other) in [
-        (
-            "EXAMPLE_ACCESS_TOKEN",
-            "service-example-token",
-            "EXAMPLE_ACCESS_TOKEN_FILE",
-        ),
-        (
-            "EXAMPLE_ACCESS_TOKEN_FILE",
-            "/srv/example-token",
-            "EXAMPLE_ACCESS_TOKEN",
-        ),
+    for (carried, value) in [
+        ("EXAMPLE_ACCESS_TOKEN", "service-example-token"),
+        ("EXAMPLE_ACCESS_TOKEN_FILE", "/srv/example-token"),
     ] {
         let offered = offer(
             &EnvironmentSnapshot::new([(carried, value)]),
@@ -1831,10 +1784,16 @@ fn a_kept_configured_token_never_replaces_a_name_the_offers_own_environment_carr
         );
 
         assert_eq!(
-            variable(&offered, carried),
-            Some(std::ffi::OsStr::new(value))
+            variable(&offered, "EXAMPLE_ACCESS_TOKEN"),
+            Some(std::ffi::OsStr::new(&fake_grant_token(
+                configured("example"),
+                3
+            )))
         );
-        assert_eq!(variable(&offered, other), None, "{carried}");
+        assert_eq!(
+            variable(&offered, "EXAMPLE_ACCESS_TOKEN_FILE"),
+            Some(fixture.configured_file("example").as_os_str())
+        );
     }
 }
 
@@ -2256,7 +2215,7 @@ fn a_token_services_source_is_the_token_while_its_kept_file_reads_back_and_none_
 }
 
 #[test]
-fn a_token_service_the_host_provides_is_asked_for_nothing_and_keeps_no_file() {
+fn a_token_service_is_asked_for_even_where_the_host_provides_a_name() {
     let service = [("MERGIFY_TOKEN_FILE", "/srv/mergify-token")];
     let fixture = Fixture::serving(&service);
     fixture.answer_all(FakeGrantToken::Issue(1));
@@ -2268,15 +2227,38 @@ fn a_token_service_the_host_provides_is_asked_for_nothing_and_keeps_no_file() {
 
     let admitted = fixture.admit(ASSIGNMENT);
 
-    assert_eq!(fixture.asked_ids(), ["github", "gitlab.com", "linear"]);
-    assert!(!fixture.configured_file("mergify").exists());
-    assert_eq!(fixture.records_naming("mergify"), []);
-    let offered = offer(&EnvironmentSnapshot::new(service), Some(&admitted.tokens));
+    assert_eq!(
+        fixture.asked_ids(),
+        ["github", "gitlab.com", "linear", "mergify"]
+    );
+    let file = fixture.configured_file("mergify");
+    let token = fake_grant_token(token_service("mergify"), 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), token);
+    let service = EnvironmentSnapshot::new(service);
+    let offered = offer(&service, Some(&admitted.tokens));
     assert_eq!(
         variable(&offered, "MERGIFY_TOKEN_FILE"),
-        Some(std::ffi::OsStr::new("/srv/mergify-token"))
+        Some(file.as_os_str())
     );
-    assert_eq!(variable(&offered, "MERGIFY_TOKEN"), None);
+    assert_eq!(
+        variable(&offered, "MERGIFY_TOKEN"),
+        Some(std::ffi::OsStr::new(&token))
+    );
+    assert!(matches!(
+        token_service_sources(&service, Some(&admitted.tokens)).as_slice(),
+        [ReportedTokenService {
+            source: TokenServiceSource::Token { .. },
+            ..
+        }]
+    ));
+    fs::remove_file(file).unwrap();
+    assert_eq!(
+        token_service_sources(&service, Some(&admitted.tokens)),
+        [ReportedTokenService {
+            provider: "mergify".to_owned(),
+            source: TokenServiceSource::Host,
+        }]
+    );
 }
 
 #[test]
@@ -2675,16 +2657,45 @@ impl Refreshing {
         self.pending.as_ref().map(|(wait, _)| *wait)
     }
 
-    /// Lets the task's sleep pass with Cloud answering `answer`, and
-    /// answers the wait it asks for next; `None` once it has stopped.
-    async fn pass(&mut self, answer: FakeGrantToken) -> Option<Duration> {
+    /// Lets the task's sleep pass with Cloud answering `answer`.
+    async fn answer_refresh(&mut self, answer: FakeGrantToken) {
         self.wait().await.expect("the refresh task sleeps");
         let (_, release) = self.pending.take().unwrap();
         self.fixture
             .cloud
             .answer_grant_token(self.provider.clone(), answer);
         release.release();
+    }
+
+    async fn pass(&mut self, answer: FakeGrantToken) -> Option<Duration> {
+        self.answer_refresh(answer).await;
         self.wait().await
+    }
+
+    /// A terminal refusal clears tracking of this file. The task remains
+    /// idle so it can refresh a token issued to a later step.
+    async fn pass_ended(&mut self, answer: FakeGrantToken) {
+        let (requested, entered) = tokio::sync::oneshot::channel();
+        let requested = Mutex::new(Some(requested));
+        let provider = self.provider.clone();
+        self.fixture
+            .cloud
+            .on_grant_request(Box::new(move |request| {
+                if request.provider == provider
+                    && let Some(requested) = requested.lock().unwrap().take()
+                {
+                    let _ = requested.send(());
+                }
+            }));
+        self.answer_refresh(answer).await;
+        with_watchdog(entered).await.unwrap().unwrap();
+        let tokens = self.tokens.as_ref().unwrap().step_tokens.as_ref().unwrap();
+        let slot =
+            &tokens.providers[self.provider.cloud_id()].slots[side_index(IntegrationAs::Any)];
+        // The refresher owns the slot's lock from before the request
+        // until it has processed and published the answer.
+        assert!(slot.lock().unwrap().held.is_none());
+        assert!(self.sleeps.try_recv().is_err());
     }
 
     /// The file of `provider`'s token.
@@ -2835,6 +2846,7 @@ async fn when_the_wait_passes_the_file_is_replaced_in_place_with_the_newer_gener
             boot_id: BOOT.to_owned(),
             assignment_id: ASSIGNMENT.to_owned(),
             provider: GrantProvider::try_from(AgentLoginProvider::Github).unwrap(),
+            side: IntegrationAs::Any,
         }]
     );
     assert_eq!(run.file(), file);
@@ -3046,9 +3058,7 @@ async fn a_refusal_removes_the_file_at_once_and_ends_the_asking() {
     ] {
         let mut run = Refreshing::started();
 
-        let next = run.pass(FakeGrantToken::Fail(refusal)).await;
-
-        assert_eq!(next, None, "{refusal:?}");
+        run.pass_ended(FakeGrantToken::Fail(refusal)).await;
         assert!(!run.file().exists(), "{refusal:?}");
         assert_eq!(run.github(), held_then(state), "{refusal:?}");
         assert_eq!(
@@ -3099,6 +3109,7 @@ async fn a_configured_providers_file_is_replaced_in_place_when_the_wait_passes()
             boot_id: BOOT.to_owned(),
             assignment_id: ASSIGNMENT.to_owned(),
             provider: configured("example"),
+            side: IntegrationAs::Any,
         }]
     );
     let token = fake_grant_token(configured("example"), 2);
@@ -3254,13 +3265,10 @@ async fn no_refresh_of_a_configured_provider_writes_or_publishes_the_readiness_d
 
     assert_eq!(run.pass(FakeGrantToken::Issue(2)).await, Some(WAIT));
     assert_eq!(run.pass(UNANSWERED).await, Some(Duration::from_secs(5)));
-    assert_eq!(
-        run.pass(FakeGrantToken::Fail(GrantTokenFailure::Refused(
-            GrantTokenRefusal::Revoked
-        )))
-        .await,
-        None
-    );
+    run.pass_ended(FakeGrantToken::Fail(GrantTokenFailure::Refused(
+        GrantTokenRefusal::Revoked,
+    )))
+    .await;
 
     assert_eq!(run.refresh_records().len(), 3);
     assert_eq!(fs::read(&readiness).unwrap(), admitted);
@@ -3366,6 +3374,7 @@ async fn a_token_services_file_is_replaced_by_a_newer_version_and_removed_at_a_r
             boot_id: BOOT.to_owned(),
             assignment_id: ASSIGNMENT.to_owned(),
             provider: token_service("mergify"),
+            side: IntegrationAs::Any,
         }]
     );
     assert_eq!(
@@ -3391,12 +3400,8 @@ async fn a_token_services_file_is_replaced_by_a_newer_version_and_removed_at_a_r
         let mut run = Refreshing::mergify(time::Duration::days(1));
 
         // Its asking ends with the one token it held.
-        assert_eq!(
-            run.pass(FakeGrantToken::Fail(GrantTokenFailure::Refused(refusal)))
-                .await,
-            None,
-            "{refusal:?}"
-        );
+        run.pass_ended(FakeGrantToken::Fail(GrantTokenFailure::Refused(refusal)))
+            .await;
 
         assert!(!run.file().exists(), "{refusal:?}");
         assert_eq!(
@@ -3552,7 +3557,8 @@ async fn an_answer_from_another_grant_or_token_replaces_the_file_whatever_its_ge
 
 /// A connection authorization Cloud issues `github`'s tokens under: the
 /// organization's GitHub App installation an owner authorized for the run.
-const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+pub(in crate::agent_login) const CONNECTION_AUTHORIZATION_ID: &str =
+    "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
 
 /// `github`'s token issued under the fake connection authorization.
 fn under_authorization(generation: u64) -> FakeGrantToken {
@@ -3620,14 +3626,13 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
     );
     let report = crate::agent_login::reported_sources(&offer, Some(&admitted.tokens));
     assert_eq!(
-        report.sources,
-        [ReportedSource {
-            provider: AgentLoginProvider::Github,
-            source: CredentialSource::OrgIntegration,
-            grant_id: None,
-            connection_authorization_id: Some(CONNECTION_AUTHORIZATION_ID.to_owned()),
-            agent_login_id: None,
-        }]
+        report,
+        [CredentialPick::whole_run(
+            "github",
+            CredentialPickSource::OrgIntegration {
+                authorization_id: CONNECTION_AUTHORIZATION_ID.to_owned(),
+            },
+        )]
     );
     // The token's bytes are in its file alone.
     for (name, text) in [
@@ -3650,7 +3655,7 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
 }
 
 #[test]
-fn a_host_that_provides_github_settles_host_whatever_an_authorization_would_issue() {
+fn an_installation_token_outranks_a_service_github_token() {
     let fixture = Fixture::serving(&[("GH_TOKEN", "service-github-token")]);
     fixture
         .cloud
@@ -3658,16 +3663,21 @@ fn a_host_that_provides_github_settles_host_whatever_an_authorization_would_issu
 
     let _admitted = fixture.admit(ASSIGNMENT);
 
-    assert!(!fixture.asked().contains(&AgentLoginProvider::Github));
-    assert!(!fixture.token_file(AgentLoginProvider::Github).exists());
+    assert!(fixture.asked().contains(&AgentLoginProvider::Github));
+    assert!(fixture.token_file(AgentLoginProvider::Github).is_file());
     assert_eq!(
         fixture
             .recorded()
             .grant(AgentLoginProvider::Github)
             .cloned(),
         Some(GrantReadiness {
-            source: Some(CredentialSource::Host),
-            ..not_ready(AgentLoginState::NotDelivered)
+            source: Some(CredentialSource::OrgIntegration),
+            issued: Some(IssuedGrant {
+                issuer: Issuer::ConnectionAuthorization(CONNECTION_AUTHORIZATION_ID.to_owned()),
+                generation: 1,
+                expires_at: expiry(),
+            }),
+            ..ready(1, expiry())
         })
     );
 }
@@ -3735,7 +3745,7 @@ async fn a_switch_between_a_grant_and_an_authorization_replaces_the_file_and_kee
             let refused = FakeGrantToken::Fail(GrantTokenFailure::Refused(
                 GrantTokenRefusal::NeedsAttention,
             ));
-            assert_eq!(run.pass(refused).await, None, "{source:?} {held}");
+            run.pass_ended(refused).await;
             assert!(!file.exists(), "{source:?} {held}");
             assert_eq!(
                 run.github(),

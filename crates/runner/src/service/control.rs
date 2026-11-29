@@ -30,8 +30,7 @@ use super::kept_runs::{
 use super::tree_run::published_path;
 use super::workspace::RetentionReason;
 use crate::agent_login::OfferedLogin;
-use crate::agent_login::ReportedSources;
-use crate::agent_login::cloud::CredentialSourcesRequest;
+use crate::agent_login::cloud::{CredentialPick, CredentialPicksRequest};
 use crate::agent_login::grant_token::AssignmentGrantTokens;
 use crate::agent_login::mode::CredentialModeCell;
 use crate::agent_login::readiness::ReadinessDocument;
@@ -238,23 +237,18 @@ impl AdmissionAgentLogins {
         Some(admitted.tokens)
     }
 
-    /// Reports to Cloud where the credentials of the assignment
-    /// `assignment_id` of this boot come from, `reported`, through the
-    /// setup, on the admission's preparation task once it has settled
-    /// them; the setup records a report Cloud does not take, and nothing
-    /// here fails the admission. Nothing is reported when the setup is
-    /// gone.
-    pub(super) fn report_sources(&self, assignment_id: &str, reported: ReportedSources) {
-        let ReportedSources {
-            sources,
-            token_services,
-        } = reported;
+    /// Reports to Cloud the whole-run `picks` of the assignment
+    /// `assignment_id` of this boot, whose offer has no step resolver,
+    /// through the setup, on the admission's preparation task once it has
+    /// settled them; the setup records a report Cloud does not take, and
+    /// nothing here fails the admission. Nothing is reported when the
+    /// setup is gone.
+    pub(super) fn report_sources(&self, assignment_id: &str, picks: Vec<CredentialPick>) {
         if let Some(setup) = self.setup.upgrade() {
-            setup.report_credential_sources(&CredentialSourcesRequest {
+            setup.report_credential_picks(&CredentialPicksRequest {
                 boot_id: self.status.boot_id().to_owned(),
                 assignment_id: assignment_id.to_owned(),
-                sources,
-                token_services,
+                picks,
             });
         }
     }

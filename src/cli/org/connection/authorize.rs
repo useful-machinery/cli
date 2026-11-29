@@ -55,7 +55,7 @@ pub(super) struct Command {
         value_enum,
         value_name = "RUNS",
         requires = "project",
-        help = "With --project, the runs of the project on the runner the authorization covers: app, its app runs, or all, every run, each acting as the organization's integration; omit for app"
+        help = "With --project, which runs on the runner are eligible for the installation: app for app runs (the default), or all for every run. GitHub attributes actions taken with the installation token to the GitHub App"
     )]
     runs: Option<Runs>,
 

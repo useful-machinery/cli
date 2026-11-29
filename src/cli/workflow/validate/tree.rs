@@ -238,13 +238,14 @@ fn write_human_valid(tree: &ValidatedTree) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Each provider id with the `as` that applies to it: `github as member, linear as org`.
+/// Each provider id with its effective root side, such as `github as any, linear as org`.
 fn display_integrations(integrations: &BTreeMap<IntegrationProvider, Integration>) -> String {
     integrations
         .iter()
         .map(|(provider, integration)| match integration.acting_as {
             Some(IntegrationAs::Member) => format!("{} as member", display(provider.as_str())),
             Some(IntegrationAs::Org) => format!("{} as org", display(provider.as_str())),
+            Some(IntegrationAs::Any) => format!("{} as any", display(provider.as_str())),
             None => display(provider.as_str()),
         })
         .collect::<Vec<_>>()
@@ -360,8 +361,7 @@ struct JsonReport<'a> {
     workflow_files: &'a [String],
     programs: &'a [String],
     requires_tools: &'a [String],
-    /// Provider id to `{as?, bindings?}`, in bytewise order; absent when the root declares
-    /// none.
+    /// Provider id to `{as, bindings?}` in bytewise order, absent when the root declares none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     requires_integrations: BTreeMap<&'a str, JsonIntegration<'a>>,
     triggers: BTreeMap<&'a str, JsonTrigger<'a>>,
@@ -403,8 +403,7 @@ struct JsonSlackHook<'a> {
     message: &'a str,
 }
 
-/// The `as` that applies to a declared integration, absent where none does, and its bindings
-/// by name, absent where it declares none.
+/// A declared integration's effective root side and any bindings it declares by name.
 #[derive(Serialize)]
 struct JsonIntegration<'a> {
     #[serde(rename = "as", skip_serializing_if = "Option::is_none")]

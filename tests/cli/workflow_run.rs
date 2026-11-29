@@ -4638,7 +4638,7 @@ fn local_run_forwards_only_declared_host_environment() {
     }
 }
 
-// SC-WFEXEC-8, SC-WFEXEC-11
+// SC-WFEXEC-11
 #[test]
 fn local_run_delivers_a_declared_integrations_names_to_every_step() {
     let observe = |name: &str, declaration: &str| {

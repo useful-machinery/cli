@@ -538,11 +538,11 @@ fn write_assigned_run_to(
     Ok(())
 }
 
-// A registration with no credential mode set, or from a Cloud that reports none, is host first.
+// A registration with an unset or omitted credential mode uses the cloud-first default.
 fn credential_mode_text(runner: &RunnerRegistration) -> anyhow::Result<String> {
     match &runner.administration.credential_mode {
         Some(mode) => enum_text(mode),
-        None => Ok("host first".to_owned()),
+        None => Ok("cloud first".to_owned()),
     }
 }
 

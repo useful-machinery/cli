@@ -1,7 +1,6 @@
 //! Keeping a delivered Claude Code login, the token `claude setup-token`
 //! printed, in a private file in the runner's agent-login directory and
-//! offering it to each assignment as `CLAUDE_CODE_OAUTH_TOKEN`, while
-//! standing back when the service has a Claude Code login of its own.
+//! offering it to assignments outside host mode as `CLAUDE_CODE_OAUTH_TOKEN`.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
@@ -99,9 +98,8 @@ pub(crate) fn read_token(path: &Path) -> Option<ClaudeCodeToken> {
 
 /// `CLAUDE_CODE_OAUTH_TOKEN` with the token the runner keeps in `directory`,
 /// when it keeps one and the service has no Claude Code login of its own.
-/// For an assignment admitted in `cloud` it is asked of a service
-/// environment that provides nothing (`ServiceEnvironment::under`), so the
-/// service's own login does not count.
+/// For an assignment admitted in `cloud` or with no mode, the supplied
+/// service environment provides nothing (`ServiceEnvironment::under`).
 pub(crate) fn offered_token(
     service: &ServiceEnvironment,
     directory: &LoginDirectory,

@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 2,
+  "bootId": "rbt_01k0z6r1w8f4jy2m7q9v3x5abe",
+  "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
+  "picks": [
+    {
+      "workflowPath": "build.yaml",
+      "integration": "github",
+      "requirement": "any",
+      "ordinal": 0,
+      "step": null,
+      "source": "org_integration",
+      "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "reason": null
+    },
+    {
+      "workflowPath": "release.yaml",
+      "integration": "github",
+      "requirement": "org",
+      "ordinal": 0,
+      "step": null,
+      "source": "org_integration",
+      "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "reason": null
+    },
+    {
+      "workflowPath": "build.yaml",
+      "integration": "github",
+      "requirement": "any",
+      "ordinal": 1,
+      "step": "write",
+      "source": "credential",
+      "credentialId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "reason": "preferred_credential_available"
+    }
+  ]
+}

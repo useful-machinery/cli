@@ -38,6 +38,7 @@ use useful_runner_protocol::{
 use super::Sleeper;
 use super::command_fence::CommandFence;
 use super::run_inputs::PreparationDeadline;
+use super::step_credentials::StepCredentialSocket;
 use crate::agent_login::CommandEnvironment;
 use crate::agent_login::required::CredentialCheck;
 
@@ -576,6 +577,7 @@ pub(super) fn prepare(
         executable: (dependencies.executable)()
             .map_err(|_| environment_decline("workflow_tree_publication"))?,
         environment: preparation.environment.clone(),
+        step_credentials: bind_step_credentials(preparation.private, preparation.environment)?,
         activity: activity_logging_to(&layout.log),
         home: layout.home.clone(),
         log: RunLog::new(layout.log.clone()),
@@ -759,6 +761,7 @@ pub(super) fn adopt(
         executable: (dependencies.executable)()
             .map_err(|_| environment_decline("workflow_tree_adoption"))?,
         environment: adoption.environment.clone(),
+        step_credentials: bind_step_credentials(adoption.private, adoption.environment)?,
         activity: activity_logging_to(&layout.log),
         home: adoption.home.to_owned(),
         log: RunLog::new(layout.log.clone()),
@@ -784,6 +787,20 @@ pub(super) fn adopt(
         Some(runs),
         layout,
     ))
+}
+
+fn bind_step_credentials(
+    private: &Path,
+    environment: &CommandEnvironment,
+) -> Result<Option<Arc<StepCredentialSocket>>, AssignmentDecline> {
+    environment
+        .step_resolver()
+        .map(|resolver| StepCredentialSocket::bind(private, resolver).map(Arc::new))
+        .transpose()
+        .map_err(|_| {
+            AssignmentDecline::RunnerUnable(RunnerUnableReason::ExecutionEnvironmentUnavailable)
+                .diagnosed("step_credentials", "step_credentials_socket_unavailable")
+        })
 }
 
 /// The first step, in document order, of a tree's root workflow, and whether the root is

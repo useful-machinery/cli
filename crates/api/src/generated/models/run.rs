@@ -86,14 +86,9 @@ pub struct Run {
         skip_serializing_if = "Option::is_none"
     )]
     pub routing: Option<Option<Box<models::RunRouting>>>,
-    /// The newest credential-source report Cloud recorded for the run: the runner that made it, when, and where each provider it named took its credential from. Null for a run no runner has reported for: one not yet prepared, one whose runner's release reports none, and one that ran before sources were recorded.
-    #[serde(
-        rename = "credentialSources",
-        default,
-        with = "crate::nullable::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub credential_sources: Option<Option<Box<models::RunCredentialSources>>>,
+    /// Picks from the newest assignment with any recorded picks. Ordered by workflow path (whole-run picks first), then by integration, both bytewise, then by the sequence of changes. Absent when Cloud has recorded no picks.
+    #[serde(rename = "credentialPicks", skip_serializing_if = "Option::is_none")]
+    pub credential_picks: Option<Vec<models::RunCredentialPick>>,
     /// The runner's report of the workspace it kept when the current attempt ended. The host's kept-run bounds or `useful runner prune` may remove the directory later without Cloud knowing. Null when no kept workspace was reported, including by a runner whose release keeps none for a succeeded run, or when the runner reported the workspace released.
     #[serde(
         rename = "keptWorkspace",
@@ -102,9 +97,6 @@ pub struct Run {
         skip_serializing_if = "Option::is_none"
     )]
     pub kept_workspace: Option<Option<Box<models::RunKeptWorkspace>>>,
-    /// The integration records of the newest credential-source report Cloud recorded for the run: one entry for each integration the run's workflow declares, in bytewise order of `integration`. Absent, never null or empty, for every other run: one whose workflow declares no integrations, one no runner has reported for, one by `workflowPath`, and one whose workflow tree was sealed before Cloud kept its declaration.
-    #[serde(rename = "integrationSources", skip_serializing_if = "Option::is_none")]
-    pub integration_sources: Option<Vec<models::RunIntegrationSource>>,
     /// The outcome the runner reported the current attempt's workflow chose when it exited, distinct from `state`; null until one is recorded, when the runner reported none, and for a run by `workflowPath`.
     #[serde(
         rename = "workflowOutcome",
@@ -234,9 +226,8 @@ impl Run {
             subject_claim: None,
             owner: None,
             routing: None,
-            credential_sources: None,
+            credential_picks: None,
             kept_workspace: None,
-            integration_sources: None,
             workflow_outcome: None,
             workflow_state: None,
             workflow_progress: None,

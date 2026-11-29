@@ -17,7 +17,7 @@ use useful_execution::{
 };
 
 use super::cloud_api::RunWaitArgs;
-use super::create::{ChildRecovery, ExecutionLeaf};
+use super::create::{ChildLaunchEnvironment, ChildRecovery, ExecutionLeaf};
 use super::target::{Found, RunArg};
 use crate::cli::context::OrgArgs;
 use crate::cli::{HttpOptions, PrincipalAuthenticationArgs};
@@ -1096,12 +1096,12 @@ pub(super) async fn admit_continuation(
     admit_continuation_in(pending, candidate, None, cancellation, output).await
 }
 
-/// `admit_continuation` launched from `environment` rather than the host's: a child's repair
-/// continuation keeps its parent's admitted environment.
+/// Admits a continuation from its parent's admitted environment and requirement when it
+/// has a parent, or from the host environment otherwise.
 pub(super) async fn admit_continuation_in(
     pending: &PendingLocalContinuation,
     candidate: ContinuationCandidate<'_>,
-    environment: Option<useful_execution::EnvironmentSnapshot>,
+    parent_environment: Option<ChildLaunchEnvironment>,
     cancellation: &CancellationSource,
     (config, leaf): (&useful_execution::PresentationConfig, ExecutionLeaf),
 ) -> Result<(AdmittedWorkflow, Vec<UntestedHarnessAdvisory>), Unadmitted> {
@@ -1138,7 +1138,7 @@ pub(super) async fn admit_continuation_in(
             execution_root,
             maximum_parallel_steps,
             context_cancellation,
-            environment,
+            parent_environment,
         )
     })
     .await

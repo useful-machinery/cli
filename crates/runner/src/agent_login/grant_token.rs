@@ -1,6 +1,6 @@
 //! The grant tokens of each assignment the serving runner holds: at each admission the runner asks Cloud for the
 //! assignment's providers and, at the same time, its token services, then for the token of the run's grant of each
-//! provider listed, and of each token service, that the host does not provide, which for an assignment admitted in `cloud` is each listed, for which it also asks for the names of Cloud's provider
+//! provider listed, and of each token service, whatever the host provides, unless the assignment was admitted in `host`, for which it also asks for the names of Cloud's provider
 //! table, keeps each token it is issued in a private file of its own
 //! in the assignment's own directory of its agent-login directory, records
 //! the outcome of each of GitHub, GitLab.com and Linear for the run in the
@@ -23,31 +23,35 @@
 //! its own since; a refresh records an entry only while its admission is the
 //! last that recorded them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use opentelemetry::KeyValue;
 use time::OffsetDateTime;
+use tokio::sync::mpsc;
 use useful_execution::{
-    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, EnvironmentSnapshot,
-    is_declared_only_environment_name,
+    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, EnvironmentSnapshot, IntegrationAs,
+    IntegrationProvider, is_declared_only_environment_name,
 };
 
 use super::cloud::{
-    AgentLoginCloud, CloudFailure, GrantAccessToken, GrantProvider, GrantProvidersFailure,
-    GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal, GrantTokenRequest, IssuedToken,
-    Issuer, ListedProvider, ReportedTokenService, TokenServiceSource,
+    AgentLoginCloud, CloudFailure, CredentialPicksRequest, GrantAccessToken, GrantProvider,
+    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
+    GrantTokenRequest, IssuedToken, IssuedTokenSide, Issuer, ListedProvider, ReportedTokenService,
+    TokenServiceSource,
 };
 use super::directory::{self, LoginDirectory};
 use super::readiness::{GrantReadiness, IssuedGrant, ReadinessDocument, brokered_providers};
 use super::required::Answers;
 use super::setup::{AgentLoginSetup, SetupOutcome};
+use super::step::CredentialPickRecord;
 use super::{FailureCause, ServiceEnvironment, credential_source};
 use crate::control_protocol::{AgentLoginProvider, AgentLoginState, CredentialMode};
 use crate::service::Sleeper;
@@ -191,12 +195,6 @@ impl Offering {
             variable: variable.to_owned(),
             file_variable: file_variable.to_owned(),
         })
-    }
-
-    /// Whether the service environment carries either name, the host's
-    /// providing the provider.
-    fn provided_by(&self, service: &ServiceEnvironment) -> bool {
-        service.carries(&self.variable) || service.carries(&self.file_variable)
     }
 }
 
@@ -386,16 +384,32 @@ impl TokenFiles {
 /// is offered under, what Cloud issued it under, and the wait Cloud
 /// named with it.
 #[derive(Clone, Debug)]
-struct HeldToken {
+pub(super) struct HeldToken {
     offering: Offering,
+    asked_at: IntegrationAs,
+    pub(super) side: IssuedTokenSide,
     /// The grant, `github`'s connection authorization or a token service's
-    /// integration token, as issued at the admission, which the admission
-    /// reports.
-    issuer: Issuer,
+    /// integration token, as issued, which the run's credential picks name.
+    pub(super) issuer: Issuer,
     file: PathBuf,
     generation: u64,
     expires_at: OffsetDateTime,
     refresh_after: Duration,
+}
+
+impl HeldToken {
+    pub(super) fn environment(&self, token: &GrantAccessToken) -> [(OsString, OsString); 2] {
+        [
+            (
+                OsString::from(&self.offering.variable),
+                OsString::from_vec(token.as_bytes().to_vec()),
+            ),
+            (
+                OsString::from(&self.offering.file_variable),
+                self.file.as_os_str().to_owned(),
+            ),
+        ]
+    }
 }
 
 /// What an admission holds of its assignment's grant tokens, which the manager
@@ -411,14 +425,14 @@ pub(crate) struct AssignmentGrantTokens {
     /// The setup each refresh is made and recorded through, and the end
     /// marked through.
     setup: Weak<AgentLoginSetup>,
-    boot_id: String,
     run_id: String,
     assignment_id: String,
     /// Each token the admission kept.
     held: Vec<HeldToken>,
+    step_tokens: Option<Arc<StepTokens>>,
     /// Each token service Cloud's list named whose names the runner
     /// checked, in the list's order, whether or not a token of it was kept:
-    /// those whose source the admission reports. None where Cloud did not
+    /// those the offer settles a source of. None where Cloud did not
     /// answer the list.
     services: Vec<Offering>,
     /// What Cloud answered for the provider table's names, which only an
@@ -431,6 +445,7 @@ pub(crate) struct AssignmentGrantTokens {
     answers: Answers,
     /// The task keeping the files current, once started.
     refresh: Option<GrantTokenRefresh>,
+    reporter: Option<tokio::task::JoinHandle<()>>,
     /// Where each readiness document a refresh or the end records is
     /// published, once given.
     publish: Option<PublishReadiness>,
@@ -518,17 +533,29 @@ impl AssignmentGrantTokens {
         self.publish = Some(publish);
     }
 
-    /// Starts the task that keeps each token file this hold has current
-    /// while it is held, of the runner's three and of any other provider
-    /// alike: for each provider, it waits on `sleeper` the time Cloud
-    /// named with its token, from now, then asks again, and publishes each
-    /// readiness document a refresh records as `publish_with` named.
-    /// Nothing is started without a token, without a runtime to run on, or
-    /// a second time.
+    pub(super) fn step_tokens(&self) -> Option<Weak<StepTokens>> {
+        self.step_tokens.as_ref().map(Arc::downgrade)
+    }
+
+    /// Starts the reporter that follows this hold's step credential picks.
+    pub(crate) fn start_reporting(&mut self) {
+        if let (None, Some(tokens), Ok(runtime)) = (
+            &self.reporter,
+            self.step_tokens.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            self.reporter = Some(runtime.spawn(tokens.report_picks()));
+        }
+    }
+
+    /// Starts refreshing admission and step tokens while the assignment is held.
     pub(crate) fn keep_current(&mut self, sleeper: Arc<dyn Sleeper>) {
-        if self.refresh.is_some() || self.held.is_empty() {
+        if self.refresh.is_some() {
             return;
         }
+        let Some(tokens) = self.step_tokens.clone() else {
+            return;
+        };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -536,31 +563,263 @@ impl AssignmentGrantTokens {
         let due = self
             .held
             .iter()
-            .map(|held| Due {
-                offering: held.offering.clone(),
-                file: held.file.clone(),
-                issuer: held.issuer.clone(),
-                generation: held.generation,
-                expires_at: Some(held.expires_at),
-                recorded: Recorded {
-                    state: AgentLoginState::Ready,
-                    issuer: Some(held.issuer.clone()),
-                    generation: Some(held.generation),
-                },
-                at: after(started, held.refresh_after),
-                retry: MINIMUM_WAIT,
-                ended: false,
+            .map(|held| Due::new(held, started, TokenFile::Admission, 0))
+            .collect();
+        let receiver = tokens
+            .receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(receiver) = receiver {
+            self.refresh = Some(GrantTokenRefresh {
+                task: runtime.spawn(tokens.keep_current(
+                    due,
+                    receiver,
+                    sleeper,
+                    self.publish.clone(),
+                )),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TokenFile {
+    Admission,
+    Step(IntegrationAs),
+}
+
+fn side_index(side: IntegrationAs) -> usize {
+    match side {
+        IntegrationAs::Any => 0,
+        IntegrationAs::Member => 1,
+        IntegrationAs::Org => 2,
+    }
+}
+
+fn side_directory(side: IntegrationAs) -> &'static str {
+    match side {
+        IntegrationAs::Any => "any",
+        IntegrationAs::Member => "member",
+        IntegrationAs::Org => "org",
+    }
+}
+
+fn concrete_side(side: IssuedTokenSide) -> IntegrationAs {
+    match side {
+        IssuedTokenSide::Member => IntegrationAs::Member,
+        IssuedTokenSide::Org => IntegrationAs::Org,
+    }
+}
+
+#[derive(Default)]
+struct TokenSlot {
+    held: Option<HeldToken>,
+    /// Rejects a queued refresh from before a step replaced a file.
+    revisions: [u64; 2],
+    /// Once a step sees the admission file, its refresh must keep the same side.
+    admission_side: Option<IssuedTokenSide>,
+    failure: Option<GrantTokenFailure>,
+}
+
+impl TokenSlot {
+    fn revision(&mut self, side: IssuedTokenSide) -> &mut u64 {
+        match side {
+            IssuedTokenSide::Member => &mut self.revisions[0],
+            IssuedTokenSide::Org => &mut self.revisions[1],
+        }
+    }
+}
+
+struct ProviderTokens {
+    offering: Offering,
+    slots: [Mutex<TokenSlot>; 3],
+}
+
+pub(super) struct StepTokens {
+    setup: Weak<AgentLoginSetup>,
+    files: Arc<TokenFiles>,
+    boot_id: String,
+    run_id: String,
+    assignment_id: String,
+    active: AtomicBool,
+    pub(super) picks: CredentialPickRecord,
+    providers: BTreeMap<String, ProviderTokens>,
+    scheduled: mpsc::UnboundedSender<Scheduled>,
+    receiver: Mutex<Option<mpsc::UnboundedReceiver<Scheduled>>>,
+}
+
+struct Scheduled {
+    held: HeldToken,
+    kind: TokenFile,
+    revision: u64,
+}
+
+pub(super) fn hold_ended() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "the assignment credential hold has ended",
+    )
+}
+
+pub(super) struct StepTokenAnswer {
+    pub(super) token: Option<(HeldToken, GrantAccessToken)>,
+    pub(super) failure: Option<GrantTokenFailure>,
+}
+
+impl StepTokens {
+    fn new(
+        asking: &Asking<'_>,
+        setup: Weak<AgentLoginSetup>,
+        offerings: Vec<Offering>,
+        held: &[HeldToken],
+    ) -> Self {
+        let (scheduled, receiver) = mpsc::unbounded_channel();
+        let providers = offerings
+            .into_iter()
+            .map(|offering| {
+                let mut slots = <[TokenSlot; 3]>::default();
+                slots[side_index(IntegrationAs::Any)].held = held
+                    .iter()
+                    .find(|token| token.offering.provider == offering.provider)
+                    .cloned();
+                (
+                    offering.provider.cloud_id().to_owned(),
+                    ProviderTokens {
+                        offering,
+                        slots: slots.map(Mutex::new),
+                    },
+                )
             })
             .collect();
-        let refresh = Refresh {
-            setup: Weak::clone(&self.setup),
-            boot_id: self.boot_id.clone(),
-            run_id: self.run_id.clone(),
-            assignment_id: self.assignment_id.clone(),
+        Self {
+            setup,
+            files: Arc::clone(asking.files),
+            boot_id: asking.boot_id.to_owned(),
+            run_id: asking.run_id.to_owned(),
+            assignment_id: asking.assignment_id.to_owned(),
+            active: AtomicBool::new(true),
+            picks: CredentialPickRecord::default(),
+            providers,
+            scheduled,
+            receiver: Mutex::new(Some(receiver)),
+        }
+    }
+
+    pub(super) fn ensure_active(&self) -> io::Result<()> {
+        if self.active.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(hold_ended())
+        }
+    }
+
+    async fn report_picks(self: Arc<Self>) {
+        loop {
+            self.picks.changed.notified().await;
+            let tokens = Arc::clone(&self);
+            // A permit coalesces picks made while this request is in flight.
+            let result = tokio::task::spawn_blocking(move || {
+                let picks = tokens.picks.snapshot();
+                if tokens.ensure_active().is_err() {
+                    return;
+                }
+                if let Some(setup) = tokens.setup.upgrade() {
+                    setup.report_credential_picks(&CredentialPicksRequest {
+                        boot_id: tokens.boot_id.clone(),
+                        assignment_id: tokens.assignment_id.clone(),
+                        picks,
+                    });
+                }
+            })
+            .await;
+            if result.is_err() || self.ensure_active().is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn resolve(
+        &self,
+        provider: IntegrationProvider,
+        side: IntegrationAs,
+    ) -> io::Result<StepTokenAnswer> {
+        self.ensure_active()?;
+        let Some(provider) = self.providers.get(provider.as_str()) else {
+            return Ok(StepTokenAnswer {
+                token: None,
+                failure: None,
+            });
         };
-        self.refresh = Some(GrantTokenRefresh {
-            task: runtime.spawn(refresh.keep_current(due, sleeper, self.publish.clone())),
-        });
+        let mut slot = provider.slots[side_index(side)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.ensure_active()?;
+        let current = slot
+            .held
+            .as_ref()
+            .and_then(|held| read_token(&held.file).map(|token| (held.clone(), token)));
+        if let Some((held, _)) = &current
+            && side == IntegrationAs::Any
+            && slot.revisions == [0, 0]
+        {
+            slot.admission_side = Some(held.side);
+        }
+        if let Some((held, _)) = &current
+            && (side != IntegrationAs::Any || held.side == IssuedTokenSide::Member)
+        {
+            return Ok(StepTokenAnswer {
+                token: current,
+                failure: slot.failure,
+            });
+        }
+        let Some(setup) = self.setup.upgrade() else {
+            return Ok(StepTokenAnswer {
+                token: current,
+                failure: Some(CloudFailure::Transport.into()),
+            });
+        };
+        let asked_at = if current.is_some() {
+            IntegrationAs::Member
+        } else {
+            side
+        };
+        let asking = setup.step_token_asking(&self.boot_id, &self.run_id, &self.assignment_id);
+        let answer = asking.grant_token(&provider.offering.provider, asked_at);
+        self.ensure_active()?;
+        match answer {
+            Ok(issued) => {
+                let files = self.files.held();
+                self.ensure_active()?;
+                let kind = TokenFile::Step(side);
+                if let Some(held) = asking
+                    .keep(&provider.offering, &issued, asked_at, kind)
+                    .kept
+                {
+                    let failure = slot.failure.take();
+                    let revision = slot.revision(held.side);
+                    *revision += 1;
+                    let _ = self.scheduled.send(Scheduled {
+                        held: held.clone(),
+                        kind,
+                        revision: *revision,
+                    });
+                    slot.held = Some(held.clone());
+                    return Ok(StepTokenAnswer {
+                        token: Some((held, issued.access_token)),
+                        failure,
+                    });
+                }
+                drop(files);
+            }
+            Err(failure) => {
+                slot.failure = Some(failure);
+            }
+        }
+        Ok(StepTokenAnswer {
+            token: current,
+            failure: slot.failure,
+        })
     }
 }
 
@@ -583,8 +842,13 @@ fn after(start: Instant, wait: Duration) -> Instant {
 
 /// When the refresh task next asks for one provider's token, and what it
 /// holds of it.
+#[derive(Clone)]
 struct Due {
     offering: Offering,
+    kind: TokenFile,
+    revision: u64,
+    asked_at: IntegrationAs,
+    side: IssuedTokenSide,
     /// The file the admission kept the token in.
     file: PathBuf,
     /// The grant, connection authorization or integration token the token
@@ -602,13 +866,70 @@ struct Due {
     at: Instant,
     /// The wait after the next failure.
     retry: Duration,
-    /// Whether the task asks no more for the provider.
-    ended: bool,
+}
+
+impl Due {
+    fn new(held: &HeldToken, start: Instant, kind: TokenFile, revision: u64) -> Self {
+        Self {
+            offering: held.offering.clone(),
+            kind,
+            revision,
+            asked_at: held.asked_at,
+            side: held.side,
+            file: held.file.clone(),
+            issuer: held.issuer.clone(),
+            generation: held.generation,
+            expires_at: Some(held.expires_at),
+            recorded: Recorded {
+                state: AgentLoginState::Ready,
+                issuer: Some(held.issuer.clone()),
+                generation: Some(held.generation),
+            },
+            at: after(start, held.refresh_after),
+            retry: MINIMUM_WAIT,
+        }
+    }
+
+    fn advance(&mut self, next: Next, answered_at: Instant) -> bool {
+        match next {
+            Next::Kept {
+                issuer,
+                side,
+                generation,
+                expires_at,
+                wait,
+            } => {
+                self.issuer = issuer;
+                self.side = side;
+                self.generation = generation;
+                self.expires_at = Some(expires_at);
+                self.at = after(answered_at, wait);
+                self.retry = MINIMUM_WAIT;
+            }
+            Next::Unchanged { expires_at, wait } => {
+                self.expires_at = Some(expires_at);
+                self.at = after(answered_at, wait);
+                self.retry = MINIMUM_WAIT;
+            }
+            Next::Retry { removed, .. } => {
+                if removed {
+                    self.expires_at = None;
+                }
+                self.at = answered_at + self.retry;
+                self.retry = self.retry.saturating_mul(2).min(MAXIMUM_RETRY);
+            }
+            Next::End { .. } => return false,
+        }
+        true
+    }
 }
 
 /// One refresh of a provider's token, as the setup makes it.
 pub(crate) struct RefreshStep {
     offering: Offering,
+    kind: TokenFile,
+    asked_at: IntegrationAs,
+    side: IssuedTokenSide,
     /// The file the admission kept the token in.
     file: PathBuf,
     /// The grant, connection authorization or integration token the token
@@ -669,6 +990,7 @@ pub(crate) enum Next {
     /// again after `wait`.
     Kept {
         issuer: Issuer,
+        side: IssuedTokenSide,
         generation: u64,
         expires_at: OffsetDateTime,
         wait: Duration,
@@ -681,107 +1003,153 @@ pub(crate) enum Next {
     },
     /// Ask again after the next retry; `removed` when the file was removed,
     /// since its token had expired.
-    Retry { removed: bool },
+    Retry {
+        removed: bool,
+        failure: Option<GrantTokenFailure>,
+    },
     /// Ask no more for the provider: Cloud refused it, or the files are no
     /// longer the assignment's.
-    End,
+    End { failure: Option<GrantTokenFailure> },
 }
 
-/// What the refresh task asks through.
-struct Refresh {
-    setup: Weak<AgentLoginSetup>,
-    boot_id: String,
-    run_id: String,
-    assignment_id: String,
-}
-
-impl Refresh {
-    /// Asks for each provider in `due` when it falls due, until none is
-    /// left to ask for or the setup is gone. Each request and file write
-    /// blocks, so each refresh runs on the blocking pool.
+impl StepTokens {
     async fn keep_current(
-        self,
+        self: Arc<Self>,
         mut due: Vec<Due>,
+        mut scheduled: mpsc::UnboundedReceiver<Scheduled>,
         sleeper: Arc<dyn Sleeper>,
         publish: Option<PublishReadiness>,
     ) {
-        let refresh = Arc::new(self);
-        while let Some(next) = due.iter().map(|due| due.at).min() {
-            if let Some(wait) = next
-                .checked_duration_since(sleeper.now())
-                .filter(|wait| !wait.is_zero())
-            {
-                sleeper.sleep(wait).await;
+        loop {
+            let next = due.iter().enumerate().min_by_key(|(_, due)| due.at);
+            let index = if let Some((index, next)) = next {
+                let wait = next.at.saturating_duration_since(sleeper.now());
+                tokio::select! {
+                    biased;
+                    schedule = scheduled.recv() => {
+                        let Some(schedule) = schedule else { return; };
+                        due.retain(|queued| queued.file != schedule.held.file);
+                        due.push(Due::new(&schedule.held, sleeper.now(), schedule.kind, schedule.revision));
+                        continue;
+                    }
+                    () = async {
+                        if !wait.is_zero() {
+                            sleeper.sleep(wait).await;
+                        }
+                    } => index,
+                }
+            } else {
+                let Some(schedule) = scheduled.recv().await else {
+                    return;
+                };
+                due.push(Due::new(
+                    &schedule.held,
+                    sleeper.now(),
+                    schedule.kind,
+                    schedule.revision,
+                ));
+                continue;
+            };
+            let mut entry = due.remove(index);
+            let tokens = Arc::clone(&self);
+            let utc_now = sleeper.utc_now();
+            let refresh_entry = entry.clone();
+            let publish = publish.clone();
+            let refreshed = tokio::task::spawn_blocking(move || {
+                tokens.refresh(&refresh_entry, utc_now, publish.as_ref())
+            })
+            .await;
+            let next = match refreshed {
+                Ok(Some((next, recorded))) => {
+                    entry.recorded = recorded;
+                    next
+                }
+                Ok(None) => continue,
+                Err(_) => Next::Retry {
+                    removed: false,
+                    failure: None,
+                },
+            };
+            if entry.advance(next, sleeper.now()) {
+                due.push(entry);
             }
-            let now = sleeper.now();
-            for due in due.iter_mut().filter(|due| due.at <= now) {
-                let step = RefreshStep {
-                    offering: due.offering.clone(),
-                    file: due.file.clone(),
-                    issuer: due.issuer.clone(),
-                    generation: due.generation,
-                    held: due.expires_at.is_some(),
-                    expired: due
-                        .expires_at
-                        .is_some_and(|expires_at| sleeper.utc_now() >= expires_at),
-                    recorded: due.recorded.clone(),
-                };
-                let asking = Arc::clone(&refresh);
-                let answered = tokio::task::spawn_blocking(move || {
-                    let setup = asking.setup.upgrade()?;
-                    Some(setup.refresh_grant_token(
-                        &asking.boot_id,
-                        &asking.run_id,
-                        &asking.assignment_id,
-                        &step,
-                    ))
-                })
-                .await;
-                let next = match answered {
-                    Ok(Some((next, recorded, document))) => {
-                        due.recorded = recorded;
-                        if let (Some(document), Some(publish)) = (document, &publish) {
-                            publish(&document);
-                        }
-                        next
-                    }
-                    Ok(None) => return,
-                    // A refresh that panicked is retried.
-                    Err(_) => Next::Retry { removed: false },
-                };
-                let answered_at = sleeper.now();
-                match next {
-                    Next::Kept {
-                        issuer,
-                        generation,
-                        expires_at,
-                        wait,
-                    } => {
-                        due.issuer = issuer;
-                        due.generation = generation;
-                        due.expires_at = Some(expires_at);
-                        due.at = after(answered_at, wait);
-                        due.retry = MINIMUM_WAIT;
-                    }
-                    // Each answer for the held token names the expiry the
-                    // file stands until.
-                    Next::Unchanged { expires_at, wait } => {
-                        due.expires_at = Some(expires_at);
-                        due.at = after(answered_at, wait);
-                        due.retry = MINIMUM_WAIT;
-                    }
-                    Next::Retry { removed } => {
-                        if removed {
-                            due.expires_at = None;
-                        }
-                        due.at = answered_at + due.retry;
-                        due.retry = due.retry.saturating_mul(2).min(MAXIMUM_RETRY);
-                    }
-                    Next::End => due.ended = true,
+        }
+    }
+
+    fn refresh(
+        &self,
+        due: &Due,
+        utc_now: OffsetDateTime,
+        publish: Option<&PublishReadiness>,
+    ) -> Option<(Next, Recorded)> {
+        self.ensure_active().ok()?;
+        let setup = self.setup.upgrade()?;
+        let provider = self.providers.get(due.offering.provider.cloud_id())?;
+        let side = match due.kind {
+            TokenFile::Admission => IntegrationAs::Any,
+            TokenFile::Step(side) => side,
+        };
+        let mut slot = provider.slots[side_index(side)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let asked_at = match due.kind {
+            TokenFile::Admission => slot.admission_side.map_or(due.asked_at, concrete_side),
+            TokenFile::Step(_) if *slot.revision(due.side) != due.revision => return None,
+            TokenFile::Step(_) => concrete_side(due.side),
+        };
+        let step = RefreshStep {
+            offering: due.offering.clone(),
+            kind: due.kind,
+            asked_at,
+            side: due.side,
+            file: due.file.clone(),
+            issuer: due.issuer.clone(),
+            generation: due.generation,
+            held: due.expires_at.is_some(),
+            expired: due
+                .expires_at
+                .is_some_and(|expires_at| utc_now >= expires_at),
+            recorded: due.recorded.clone(),
+        };
+        let (next, recorded, document) = match due.kind {
+            TokenFile::Admission => {
+                setup.refresh_grant_token(&self.boot_id, &self.run_id, &self.assignment_id, &step)
+            }
+            TokenFile::Step(_) => {
+                let asking =
+                    setup.step_token_asking(&self.boot_id, &self.run_id, &self.assignment_id);
+                let (next, recorded, _) = asking.refresh(&step, None);
+                (next, recorded, None)
+            }
+        };
+        if let (Some(document), Some(publish)) = (document, publish) {
+            publish(&document);
+        }
+        if let Some(held) = slot.held.as_mut().filter(|held| held.file == due.file) {
+            match &next {
+                Next::Kept {
+                    issuer,
+                    side,
+                    generation,
+                    expires_at,
+                    wait,
+                } => {
+                    held.issuer = issuer.clone();
+                    held.side = *side;
+                    held.generation = *generation;
+                    held.expires_at = *expires_at;
+                    held.refresh_after = *wait;
+                    slot.failure = None;
+                }
+                Next::Unchanged { .. } => slot.failure = None,
+                Next::Retry { failure, .. } => slot.failure = *failure,
+                Next::End { failure } => {
+                    slot.failure = *failure;
+                    slot.held = None;
                 }
             }
-            due.retain(|due| !due.ended);
         }
+        Some((next, recorded))
     }
 }
 
@@ -803,7 +1171,13 @@ impl Drop for AssignmentGrantTokens {
     fn drop(&mut self) {
         // The task asks no more once the hold is gone; a refresh already
         // on the blocking pool writes nothing once the files are released.
+        if let Some(tokens) = &self.step_tokens {
+            tokens.active.store(false, Ordering::Release);
+        }
         drop(self.refresh.take());
+        if let Some(reporter) = self.reporter.take() {
+            reporter.abort();
+        }
         let files = Arc::clone(&self.files);
         let setup = Weak::clone(&self.setup);
         let publish = self.publish.take();
@@ -833,43 +1207,18 @@ impl Drop for AssignmentGrantTokens {
 /// token as its file holds it under the first of the two names the hold
 /// carries for it and the file's path under the second, the runner's own
 /// for its three and the checked names of Cloud's list for any other
-/// provider. The admission asks for no token of a provider
-/// the host provides, and a token either of whose names `environment`
-/// carries is skipped here too, so a token never replaces a value the
-/// service carries, whichever reading of the service's environment the
-/// admission asked from. For an assignment admitted in
-/// `cloud`, `environment` no longer carries a name of any token the
-/// admission holds, which the offer removed first, so each is offered. Every other name stays as
-/// `environment` has it: nothing is removed or withheld, and a provider the
-/// host does not provide and the admission holds no token of has its names
-/// unset as the service has them.
+/// provider. The held token replaces any existing values under those
+/// names. Every other name stays as `environment` has it.
 pub(crate) fn offer(
     environment: &EnvironmentSnapshot,
     tokens: Option<&AssignmentGrantTokens>,
 ) -> EnvironmentSnapshot {
     let mut variables = environment.variables().clone();
     for held in tokens.map_or(&[][..], |tokens| tokens.held.as_slice()) {
-        // The host provides a provider either of whose names `environment`
-        // carries, whatever the admission held.
-        if carried(environment, &held.offering) {
-            continue;
-        }
         let Some(token) = read_token(&held.file) else {
             continue;
         };
-        let Offering {
-            variable,
-            file_variable,
-            ..
-        } = &held.offering;
-        variables.insert(
-            OsString::from(variable),
-            OsString::from_vec(token.as_bytes().to_vec()),
-        );
-        variables.insert(
-            OsString::from(file_variable),
-            held.file.as_os_str().to_owned(),
-        );
+        variables.extend(held.environment(&token));
     }
     EnvironmentSnapshot::new(variables)
 }
@@ -884,10 +1233,11 @@ fn carried(environment: &EnvironmentSnapshot, offering: &Offering) -> bool {
 
 /// The source of each token service Cloud listed for the assignment of
 /// `tokens` whose names the runner checked, in the list's order, settled
-/// from what `offer` reads of `environment` and `tokens`: `host` where `environment` carries either of its names,
-/// else `token`, with the `itk_` ID it was issued from, where the
-/// admission kept its token and the file reads back, else none, and no
-/// entry. None where Cloud did not answer the list, or there is no hold.
+/// from what `offer` reads of `environment` and `tokens`: `token`, with
+/// the `itk_` ID it was issued from, where the admission kept its token and
+/// the file reads back. Otherwise `host` where `environment` carries either
+/// name, and no entry where neither source is available. None where Cloud
+/// did not answer the list or there is no hold.
 /// For an assignment admitted in `cloud`, `environment` carries neither
 /// name of a checked token service, which the offer removed, so no source is
 /// `host`.
@@ -902,17 +1252,17 @@ pub(crate) fn token_service_sources(
         .services
         .iter()
         .filter_map(|offering| {
-            let source = if carried(environment, offering) {
-                TokenServiceSource::Host
-            } else {
-                let held = tokens
-                    .held
-                    .iter()
-                    .find(|held| held.offering.provider == offering.provider)
-                    .filter(|held| read_token(&held.file).is_some())?;
+            let held = tokens
+                .held
+                .iter()
+                .find(|held| held.offering.provider == offering.provider)
+                .filter(|held| read_token(&held.file).is_some());
+            let source = if let Some(held) = held {
                 TokenServiceSource::Token {
                     integration_token_id: held.issuer.integration_token_id()?.to_owned(),
                 }
+            } else {
+                carried(environment, offering).then_some(TokenServiceSource::Host)?
             };
             Some(ReportedTokenService {
                 provider: offering.provider.cloud_id().to_owned(),
@@ -1051,8 +1401,8 @@ impl Asking<'_> {
     /// providers and, at the same time, once for its token
     /// services, then for the token of the grant of
     /// each provider the first list names, and of each token service the
-    /// second names, that the host, whose environment is `service`, does not
-    /// provide, the token requests at once so
+    /// second names, whatever the host, whose environment is `service`,
+    /// provides, the token requests at once so
     /// that a Cloud that does not answer them costs one bounded request; the
     /// two lists are independent. A token service is asked for, kept,
     /// offered and recorded as a configured provider is; a Cloud without its
@@ -1068,8 +1418,7 @@ impl Asking<'_> {
     /// would have asked for `install_failed` with stage `remove`; a leftover
     /// it cannot remove is recorded and withholds nothing. Keeps each
     /// issued token in its file; records the entry of each of the three in
-    /// `document`, as `previous` recorded it before, a provider the host
-    /// provides as `not_delivered` for the run, each with its source as
+    /// `document`, as `previous` recorded it before, each with its source as
     /// `credential_source` settles it from what the hold keeps, and writes one record per changed state or failure,
     /// a provider that has no entry counting as `not_delivered`. It never
     /// fails: an answer it cannot use is the provider's state. Its hold
@@ -1078,12 +1427,9 @@ impl Asking<'_> {
     /// hold and clears the directory as above, asks for neither list and no
     /// token, and records each of the three `not_delivered`, with its source
     /// as `credential_source` settles it in `host`; a directory it cannot
-    /// clear is recorded as a leftover it cannot remove is, and withholds
-    /// nothing. In `cloud` it makes the requests it makes
-    /// with no mode, but asks of a service environment that provides nothing
-    /// (`ServiceEnvironment::under`): it asks for a token of each provider
-    /// and token service the lists name whatever `service` carries, and
-    /// records no provider `not_delivered` because the host provides it. In `cloud` alone it also asks, once,
+    /// clear is recorded as a leftover. In `cloud` and with no mode it asks
+    /// for a token of each provider and token service the lists name. In
+    /// `cloud` alone it also asks, once,
     /// at the same time as the two lists and whether or not it could clear
     /// the directory, for the names of every row of Cloud's provider table, and keeps what Cloud answered on the hold
     /// (`AssignmentGrantTokens::credential_providers`), from which the
@@ -1104,14 +1450,15 @@ impl Asking<'_> {
         let mut tokens = AssignmentGrantTokens {
             files: Arc::clone(self.files),
             setup,
-            boot_id: self.boot_id.to_owned(),
             run_id: self.run_id.to_owned(),
             assignment_id: self.assignment_id.to_owned(),
             held: Vec::new(),
+            step_tokens: None,
             services: Vec::new(),
             credential_providers: None,
             answers: Answers::default(),
             refresh: None,
+            reporter: None,
             publish: None,
         };
         let uncleared = self.files.admit(self.assignment_id);
@@ -1130,9 +1477,6 @@ impl Asking<'_> {
             }
             None | Some(CredentialMode::Cloud) => {}
         }
-        // In `cloud` the host provides nothing: each provider and token
-        // service the lists name is asked for whatever the service carries.
-        let service = service.under(mode);
         let (providers, services, credential_providers) =
             self.lists(mode == Some(CredentialMode::Cloud));
         tokens.credential_providers = credential_providers;
@@ -1144,7 +1488,7 @@ impl Asking<'_> {
         let oauth = listed.as_ref().map_or(&[][..], Listed::configured);
         let services = Self::token_services(&services, oauth, &mut earlier);
         let service_entries = services.as_ref().map_or(&[][..], Vec::as_slice);
-        // The token services whose source the report names: each the list
+        // The token services the offer settles a source of: each the list
         // named whose names the runner checked, kept or not.
         let checked_services: Vec<Offering> = service_entries
             .iter()
@@ -1154,17 +1498,12 @@ impl Asking<'_> {
             })
             .collect();
         let configured: Vec<&Configured> = oauth.iter().chain(service_entries).collect();
-        let asked: Vec<GrantProvider> = brokered_providers()
-            .filter(|&provider| {
-                !service.provides(provider)
-                    && listed.as_ref().is_ok_and(|listed| listed.names(provider))
-            })
-            .filter_map(|provider| GrantProvider::try_from(provider).ok())
+        let asked: Vec<Offering> = brokered_providers()
+            .filter(|&provider| listed.as_ref().is_ok_and(|listed| listed.names(provider)))
+            .filter_map(Offering::runner)
             .chain(configured.iter().copied().filter_map(|entry| match entry {
-                Configured::Checked(offering) if !offering.provided_by(service) => {
-                    Some(offering.provider.clone())
-                }
-                Configured::Checked(_) | Configured::Refused(_) => None,
+                Configured::Checked(offering) => Some(offering.clone()),
+                Configured::Refused(_) => None,
             }))
             .filter(|_| uncleared.is_none())
             .collect();
@@ -1178,7 +1517,9 @@ impl Asking<'_> {
                 .find(|(asked, _)| **asked == offering.provider),
         ) {
             (Some(failure), _) => self.failed_write(&offering.provider, failure),
-            (None, Some((_, answer))) => self.settle(offering, answer),
+            (None, Some((_, answer))) => {
+                self.settle(offering, answer, IntegrationAs::Any, TokenFile::Admission)
+            }
             (None, None) => {
                 self.unavailable(&offering.provider, Stage::Issue, CloudFailure::Transport)
             }
@@ -1189,9 +1530,6 @@ impl Asking<'_> {
             for offering in brokered_providers().filter_map(Offering::runner) {
                 let provider = &offering.provider;
                 let outcome = match provider.agent_login_provider() {
-                    Some(own) if service.provides(own) => {
-                        self.settled(provider, AgentLoginState::NotDelivered)
-                    }
                     Some(own) => match &listed {
                         Err(failure) => self.unavailable(provider, Stage::List, *failure),
                         Ok(listed) if !listed.names(own) => {
@@ -1212,9 +1550,6 @@ impl Asking<'_> {
                     Configured::Refused(provider) => {
                         self.unavailable(provider, Stage::List, CloudFailure::InvalidResponse)
                     }
-                    // The host provides it, so it is `not_delivered`, which
-                    // it already counts as: nothing is recorded.
-                    Configured::Checked(offering) if offering.provided_by(service) => continue,
                     Configured::Checked(offering) => answer(offering),
                 };
                 settled.push(outcome);
@@ -1230,6 +1565,12 @@ impl Asking<'_> {
             .iter_mut()
             .filter_map(|outcome| outcome.kept.take())
             .collect();
+        tokens.step_tokens = Some(Arc::new(StepTokens::new(
+            self,
+            tokens.setup.clone(),
+            asked,
+            &tokens.held,
+        )));
         tokens.services = checked_services;
         self.record_admitted(&settled, mode, service, &tokens, previous, document);
         if let Err(failure) = services {
@@ -1295,18 +1636,19 @@ impl Asking<'_> {
         let offering = &step.offering;
         let provider = &offering.provider;
         if !self.files.holds(self.assignment_id) {
-            return (Next::End, step.recorded.clone(), false);
+            return (Next::End { failure: None }, step.recorded.clone(), false);
         }
-        let answer = self.grant_token(provider);
+        let answer = self.grant_token(provider, step.asked_at);
         let held = self.files.held();
         if !held.contains(self.assignment_id) {
-            return (Next::End, step.recorded.clone(), false);
+            return (Next::End { failure: None }, step.recorded.clone(), false);
         }
         let (outcome, next) = match &answer {
             // The token in the file is still the current one: issued under
             // the issuer it was, of its kind, at no newer generation.
             Ok(issued)
                 if step.held
+                    && issued.side == step.side
                     && issued.issuer == step.issuer
                     && issued.generation <= step.generation =>
             {
@@ -1319,34 +1661,53 @@ impl Asking<'_> {
                 )
             }
             Ok(issued) => {
-                let outcome = self.keep(offering, issued);
+                let outcome = self.keep(offering, issued, step.asked_at, step.kind);
                 let next = match &outcome.kept {
                     Some(kept) => Next::Kept {
                         issuer: kept.issuer.clone(),
+                        side: kept.side,
                         generation: kept.generation,
                         expires_at: kept.expires_at,
                         wait: kept.refresh_after,
                     },
                     // A failed write leaves the earlier file in place.
-                    None => Next::Retry { removed: false },
+                    None => Next::Retry {
+                        removed: false,
+                        failure: None,
+                    },
                 };
                 (outcome, next)
             }
             Err(
-                GrantTokenFailure::Cloud(_)
-                | GrantTokenFailure::Refused(GrantTokenRefusal::AssignmentNotCurrent),
+                failure @ (GrantTokenFailure::Cloud(_)
+                | GrantTokenFailure::Refused(GrantTokenRefusal::AssignmentNotCurrent)),
             ) => {
-                let outcome = self.settle(offering, &answer);
-                let removed = step.held && step.expired && self.remove(provider, &step.file);
-                (outcome, Next::Retry { removed })
+                let outcome = self.settle(offering, &answer, step.asked_at, step.kind);
+                let removed =
+                    step.held && step.expired && self.remove(provider, &step.file, step.kind);
+                (
+                    outcome,
+                    Next::Retry {
+                        removed,
+                        failure: Some(*failure),
+                    },
+                )
             }
-            Err(_) => {
-                let outcome = self.settle(offering, &answer);
-                self.remove(provider, &step.file);
-                (outcome, Next::End)
+            Err(failure) => {
+                let outcome = self.settle(offering, &answer, step.asked_at, step.kind);
+                self.remove(provider, &step.file, step.kind);
+                (
+                    outcome,
+                    Next::End {
+                        failure: Some(*failure),
+                    },
+                )
             }
         };
         drop(held);
+        if let TokenFile::Step(_) = step.kind {
+            return (next, Recorded::outcome(&outcome), false);
+        }
         let entry = match (provider.agent_login_provider(), entries) {
             (Some(own), Some((previous, document))) => Some((
                 own,
@@ -1380,15 +1741,17 @@ impl Asking<'_> {
     /// Removes the provider's token file at `file`, which the caller holds
     /// the files' lock for, recording a failure; answers whether it is
     /// gone.
-    fn remove(&self, provider: &GrantProvider, file: &Path) -> bool {
+    fn remove(&self, provider: &GrantProvider, file: &Path, kind: TokenFile) -> bool {
         match self.files.remove_at(file) {
             Ok(()) => true,
             Err(error) => {
-                self.files.record_removal_failure(
-                    Some(record_name(provider)),
-                    Some(self.assignment_id),
-                    &error,
-                );
+                if kind == TokenFile::Admission {
+                    self.files.record_removal_failure(
+                        Some(record_name(provider)),
+                        Some(self.assignment_id),
+                        &error,
+                    );
+                }
                 false
             }
         }
@@ -1490,11 +1853,16 @@ impl Asking<'_> {
     }
 
     /// Cloud's answer for the provider's token.
-    fn grant_token(&self, provider: &GrantProvider) -> Result<IssuedToken, GrantTokenFailure> {
+    fn grant_token(
+        &self,
+        provider: &GrantProvider,
+        side: IntegrationAs,
+    ) -> Result<IssuedToken, GrantTokenFailure> {
         self.cloud.grant_token(&GrantTokenRequest {
             boot_id: self.boot_id.to_owned(),
             assignment_id: self.assignment_id.to_owned(),
             provider: provider.clone(),
+            side,
         })
     }
 
@@ -1502,15 +1870,18 @@ impl Asking<'_> {
     /// its own, or on this one when no thread can be started.
     fn ask<'p>(
         &self,
-        providers: &'p [GrantProvider],
+        offerings: &'p [Offering],
     ) -> Vec<(&'p GrantProvider, Result<IssuedToken, GrantTokenFailure>)> {
         std::thread::scope(|scope| {
-            let started: Vec<_> = providers
+            let started: Vec<_> = offerings
                 .iter()
-                .map(|provider| {
+                .map(|offering| {
+                    let provider = &offering.provider;
                     let spawned = std::thread::Builder::new()
                         .name("useful-grant-token".to_owned())
-                        .spawn_scoped(scope, move || self.grant_token(provider));
+                        .spawn_scoped(scope, move || {
+                            self.grant_token(provider, IntegrationAs::Any)
+                        });
                     (provider, spawned)
                 })
                 .collect();
@@ -1522,7 +1893,7 @@ impl Asking<'_> {
                         Ok(thread) => thread
                             .join()
                             .unwrap_or(Err(GrantTokenFailure::Cloud(CloudFailure::Transport))),
-                        Err(_) => self.grant_token(provider),
+                        Err(_) => self.grant_token(provider, IntegrationAs::Any),
                     };
                     (provider, answer)
                 })
@@ -1536,10 +1907,12 @@ impl Asking<'_> {
         &self,
         offering: &Offering,
         answer: &Result<IssuedToken, GrantTokenFailure>,
+        asked_at: IntegrationAs,
+        kind: TokenFile,
     ) -> Settled {
         let provider = &offering.provider;
         let state = match answer {
-            Ok(issued) => return self.keep(offering, issued),
+            Ok(issued) => return self.keep(offering, issued, asked_at, kind),
             Err(GrantTokenFailure::Cloud(failure)) => {
                 return self.unavailable(provider, Stage::Issue, *failure);
             }
@@ -1585,12 +1958,31 @@ impl Asking<'_> {
     /// file of its own in `grant-tokens` for any other provider. Each
     /// directory on the way, the agent-login directory, `assignments`, the
     /// assignment's and its `grant-tokens`, is made a private one first.
-    fn keep(&self, offering: &Offering, issued: &IssuedToken) -> Settled {
+    fn keep(
+        &self,
+        offering: &Offering,
+        issued: &IssuedToken,
+        asked_at: IntegrationAs,
+        kind: TokenFile,
+    ) -> Settled {
         let provider = &offering.provider;
         let directory = &self.files.directory;
-        let file = match provider.agent_login_provider() {
-            Some(own) => directory.grant_token(self.assignment_id, own),
-            None => directory.configured_grant_token(self.assignment_id, provider.cloud_id()),
+        let file = match kind {
+            TokenFile::Admission => match provider.agent_login_provider() {
+                Some(own) => directory.grant_token(self.assignment_id, own),
+                None => directory.configured_grant_token(self.assignment_id, provider.cloud_id()),
+            },
+            TokenFile::Step(side) => directory.assignment(self.assignment_id).map(|assignment| {
+                let path = assignment
+                    .join("step-credentials")
+                    .join(side_directory(side))
+                    .join(format!(
+                        "{}-{}.token",
+                        provider.cloud_id(),
+                        side_directory(concrete_side(issued.side))
+                    ));
+                (path, ".step-credential.tmp")
+            }),
         };
         let Some((path, temporary_prefix)) = file else {
             return self.failed_write(
@@ -1617,6 +2009,8 @@ impl Asking<'_> {
             Ok(()) => Settled {
                 kept: Some(HeldToken {
                     offering: offering.clone(),
+                    asked_at,
+                    side: issued.side,
                     issuer: issued.issuer.clone(),
                     file: path,
                     generation: issued.generation,
@@ -1749,4 +2143,4 @@ fn failure_attributes(failure: Failure) -> Vec<KeyValue> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

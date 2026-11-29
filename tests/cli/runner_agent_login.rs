@@ -1113,8 +1113,9 @@ fn cloud_issuing_a_github_token(request: &[u8]) -> Vec<u8> {
     assert!(text.contains(r#""bootId":"rbt_"#), "{text}");
     if text.contains(r#""provider":"github""#) {
         private_json_answer(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "provider": "github",
+            "side": "member",
             "issuerId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
             "generation": 2,
             "accessToken": GRANT_TOKEN,
@@ -1178,8 +1179,9 @@ fn cloud_listing_github_and_example(request: &[u8]) -> Vec<u8> {
         && text.contains(r#""provider":"example""#)
     {
         private_json_answer(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "provider": "example",
+            "side": "member",
             "issuerId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abd",
             "generation": 1,
             "accessToken": EXAMPLE_GRANT_TOKEN,

@@ -3016,7 +3016,7 @@ fn runner_show_and_list_print_the_credential_mode() {
 
     let mut unapplied_note = None;
     for (case, runner, mode) in [
-        ("unset", &unset, "host first"),
+        ("unset", &unset, "cloud first"),
         ("applied", &applied, "cloud"),
         ("unapplied", &unapplied, "cloud"),
         ("unconnected", &unconnected, "host"),

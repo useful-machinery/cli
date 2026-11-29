@@ -12,9 +12,9 @@ use crate::agent_login::ProviderSource;
 use crate::agent_login::blocked::AdmittedMode;
 use crate::agent_login::check::LoginCheckOutcome;
 use crate::agent_login::cloud::{
-    CloudFailure, CredentialSourcesFailure, GrantProvidersFailure, GrantProvidersRequest,
-    GrantTokenFailure, GrantTokenRequest, IssuedToken, ListedProvider, LoginStatus, ProviderLogin,
-    ReportedSource,
+    CloudFailure, CredentialPick, CredentialPickSource, CredentialPicksFailure,
+    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRequest,
+    IssuedToken, ListedProvider, LoginStatus, ProviderLogin,
 };
 use crate::agent_login::mode::CredentialModeCell;
 use crate::agent_login::readiness::readiness_path;
@@ -314,8 +314,9 @@ async fn setup_preserves_a_refreshed_codex_login_when_upgrading_readiness() {
 }
 
 #[tokio::test]
-async fn a_service_that_sets_codex_home_is_never_sent_a_codex_login() {
+async fn host_mode_never_asks_for_a_codex_login_even_when_cloud_authorizes_one() {
     let fixture = Fixture::serving(fake_codex_authorized(1), true);
+    fixture.learn_host();
 
     for _pass in 0..2 {
         let document = fixture.pass().await;
@@ -325,15 +326,14 @@ async fn a_service_that_sets_codex_home_is_never_sent_a_codex_login() {
         );
     }
 
-    // The first pass also reports the `foreign_login` it recorded.
-    assert_eq!(fixture.cloud.status_requests(), 3);
+    assert_eq!(fixture.cloud.status_requests(), 0);
     assert_eq!(fixture.cloud.deliveries(), 0);
     assert!(!fixture.auth_path().exists());
     assert_eq!(fixture.service_entries(), 0);
 }
 
 #[tokio::test]
-async fn a_codex_login_the_runner_holds_is_removed_once_the_service_sets_codex_home() {
+async fn a_codex_login_stays_installed_when_the_service_restarts_with_codex_home() {
     let fixture = Fixture::new(fake_codex_authorized(1));
     fixture.pass().await;
     assert!(fixture.auth_path().is_file());
@@ -342,6 +342,7 @@ async fn a_codex_login_the_runner_holds_is_removed_once_the_service_sets_codex_h
     // state.
     let (recorder, _capture) = test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abc");
     let service_codex = OsString::from(fixture.root.path().join("service-codex"));
+    let mode = Arc::new(CredentialModeCell::default());
     let restarted = Arc::new(AgentLoginSetup::new(
         SetupDependencies::new(
             Arc::clone(&fixture.cloud) as Arc<dyn AgentLoginCloud>,
@@ -349,7 +350,8 @@ async fn a_codex_login_the_runner_holds_is_removed_once_the_service_sets_codex_h
             ServiceEnvironment::from_variables([("CODEX_HOME", service_codex)]),
             &fixture.root.path().join("state/runner-state.json"),
             recorder,
-        ),
+        )
+        .with_credential_mode(Arc::clone(&mode)),
         Arc::new(CountedGate::idle()),
         now,
     ));
@@ -358,8 +360,26 @@ async fn a_codex_login_the_runner_holds_is_removed_once_the_service_sets_codex_h
     };
 
     let codex = document.login(AgentLoginProvider::Codex).unwrap();
-    assert_eq!(codex.state, AgentLoginState::ForeignLogin);
-    assert_eq!(codex.installation(), None);
+    assert_eq!(
+        (codex.state, codex.source),
+        (AgentLoginState::Ready, Some(CredentialSource::Credential))
+    );
+    assert!(fixture.auth_path().is_file());
+    assert_eq!(fixture.cloud.deliveries(), 1);
+
+    mode.learn(Some(CredentialMode::Host));
+    let SetupOutcome::Recorded(document) = restarted.run_pass().await else {
+        panic!("setup did not record readiness");
+    };
+    let codex = document.login(AgentLoginProvider::Codex).unwrap();
+    assert_eq!(
+        (codex.state, codex.installation(), codex.source),
+        (
+            AgentLoginState::ForeignLogin,
+            None,
+            Some(CredentialSource::Host)
+        )
+    );
     assert!(!fixture.directory().codex_home().exists());
     assert_eq!(fixture.cloud.deliveries(), 1);
     assert_eq!(fixture.service_entries(), 0);
@@ -629,7 +649,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn a_codex_login_in_the_default_home_under_the_service_home_is_the_services_own() {
+async fn a_service_login_in_its_default_codex_home_is_used_only_in_host_mode_when_cloud_delivers() {
     // With no Codex login of the service's own, the runner's is installed
     // and offered.
     let fixture = Fixture::new(fake_codex_authorized(1));
@@ -649,11 +669,21 @@ async fn a_codex_login_in_the_default_home_under_the_service_home_is_the_service
     write_private(&own, b"{\"operator\":true}");
     let deliveries = fixture.cloud.deliveries();
 
+    let document = fixture.pass().await;
+    let codex = document.login(AgentLoginProvider::Codex).unwrap();
+    assert_eq!(
+        (codex.state, codex.source),
+        (AgentLoginState::Ready, Some(CredentialSource::Credential))
+    );
+    assert!(fixture.auth_path().is_file());
+
+    fixture.learn_host();
     for _pass in 0..2 {
         let document = fixture.pass().await;
         let codex = document.login(AgentLoginProvider::Codex).unwrap();
         assert_eq!(codex.state, AgentLoginState::ForeignLogin);
         assert_eq!(codex.installation(), None);
+        assert_eq!(codex.source, Some(CredentialSource::Host));
     }
 
     assert_eq!(fixture.cloud.deliveries(), deliveries);
@@ -737,40 +767,34 @@ async fn a_pass_governed_by_cloud_installs_what_cloud_authorizes_beside_the_serv
 }
 
 #[tokio::test]
-async fn a_foreign_login_record_is_installed_under_cloud_and_removed_again_under_no_mode() {
-    for host in [false, true] {
-        // The service sets `CODEX_HOME`: with no mode, or in `host`, the
-        // runner stands back.
+async fn a_host_login_record_is_replaced_under_cloud_or_no_mode() {
+    for mode in [None, Some(CredentialMode::Cloud)] {
         let fixture = Fixture::serving(fake_codex_authorized(1), true);
-        if host {
-            fixture.learn_host();
-        }
+        fixture.learn_host();
         let document = fixture.pass().await;
         assert_eq!(
             state_of(&document, AgentLoginProvider::Codex),
             AgentLoginState::ForeignLogin,
-            "{host}"
+            "{mode:?}"
         );
-        assert!(!fixture.auth_path().exists(), "{host}");
+        assert!(!fixture.auth_path().exists(), "{mode:?}");
 
-        // The first pass governed by `cloud` installs what Cloud authorizes.
-        fixture.learn_cloud();
+        fixture.mode.learn(mode);
         let document = fixture.pass().await;
         let codex = document.login(AgentLoginProvider::Codex).unwrap();
         assert_eq!(
             (codex.state, codex.source),
             (AgentLoginState::Ready, Some(CredentialSource::Credential)),
-            "{host}"
+            "{mode:?}"
         );
         assert_eq!(
             fs::read(fixture.auth_path()).unwrap(),
             fake_agent_login_material(1),
-            "{host}"
+            "{mode:?}"
         );
 
-        // Back to no mode: the service's own login counts again, and the
-        // runner's is removed and the removal reported.
-        fixture.mode.learn(None);
+        // Returning to host mode removes the Cloud login and reports it.
+        fixture.learn_host();
         let document = fixture.pass().await;
         let codex = document.login(AgentLoginProvider::Codex).unwrap();
         assert_eq!(
@@ -780,14 +804,18 @@ async fn a_foreign_login_record_is_installed_under_cloud_and_removed_again_under
                 None,
                 Some(CredentialSource::Host)
             ),
-            "{host}"
+            "{mode:?}"
         );
-        assert!(!fixture.directory().codex_home().exists(), "{host}");
+        assert!(!fixture.directory().codex_home().exists(), "{mode:?}");
         let reports = fixture.cloud.reports();
         let report = codex_report(reports.last().unwrap());
-        assert_eq!(report.installed, None, "{host}");
-        assert_eq!(report.state, Some(AgentLoginState::ForeignLogin), "{host}");
-        assert_eq!(fixture.service_entries(), 0, "{host}");
+        assert_eq!(report.installed, None, "{mode:?}");
+        assert_eq!(
+            report.state,
+            Some(AgentLoginState::ForeignLogin),
+            "{mode:?}"
+        );
+        assert_eq!(fixture.service_entries(), 0, "{mode:?}");
     }
 }
 
@@ -809,13 +837,20 @@ async fn a_sync_checks_each_ready_login_under_the_mode_that_governs_it() {
 }
 
 #[tokio::test]
-async fn a_pass_records_the_hosts_claude_code_login_as_its_source_whatever_cloud_answers() {
-    for (answer, state) in [
+async fn a_pass_records_the_hosts_claude_code_source_only_where_it_offers_no_cloud_login() {
+    for (answer, state, source, deliveries) in [
         (
             Ok(vec![authorized(AgentLoginProvider::ClaudeCode, 1)]),
-            AgentLoginState::ForeignLogin,
+            AgentLoginState::Ready,
+            CredentialSource::Credential,
+            1,
         ),
-        (Ok(Vec::new()), AgentLoginState::NotAuthorized),
+        (
+            Ok(Vec::new()),
+            AgentLoginState::NotAuthorized,
+            CredentialSource::Host,
+            0,
+        ),
     ] {
         let fixture = Fixture::new(answer);
         fixture.sign_in_to_claude_code();
@@ -828,11 +863,19 @@ async fn a_pass_records_the_hosts_claude_code_login_as_its_source_whatever_cloud
             fixture.sources(&document),
             [
                 (AgentLoginState::NotAuthorized, None),
-                (state, Some(CredentialSource::Host)),
+                (state, Some(source)),
             ],
             "{state:?}"
         );
-        assert_eq!(fixture.cloud.deliveries(), 0, "{state:?}");
+        assert_eq!(fixture.cloud.deliveries(), deliveries, "{state:?}");
+
+        fixture.learn_host();
+        let document = fixture.pass().await;
+        assert_eq!(
+            fixture.sources(&document)[1],
+            (AgentLoginState::ForeignLogin, Some(CredentialSource::Host))
+        );
+        assert_eq!(fixture.cloud.deliveries(), deliveries, "{state:?}");
     }
 }
 
@@ -1611,11 +1654,11 @@ impl AgentLoginCloud for ObservingCloud {
         self.inner.credential_providers(request)
     }
 
-    fn credential_sources(
+    fn credential_picks(
         &self,
-        request: &CredentialSourcesRequest,
-    ) -> Result<(), CredentialSourcesFailure> {
-        self.inner.credential_sources(request)
+        request: &CredentialPicksRequest,
+    ) -> Result<(), CredentialPicksFailure> {
+        self.inner.credential_picks(request)
     }
 }
 
@@ -3066,27 +3109,25 @@ fn credential_source_records(
 #[test]
 fn a_credential_source_report_cloud_does_not_take_is_recorded_unless_cloud_lacks_the_route() {
     let fixture = Fixture::new(Ok(Vec::new()));
-    let request = CredentialSourcesRequest {
+    let request = CredentialPicksRequest {
         boot_id: BOOT.to_owned(),
         assignment_id: ASSIGNMENT.to_owned(),
-        sources: vec![ReportedSource {
-            provider: AgentLoginProvider::Linear,
-            source: CredentialSource::Credential,
-            grant_id: Some(crate::service::FAKE_GRANT_ID.to_owned()),
-            connection_authorization_id: None,
-            agent_login_id: None,
-        }],
-        token_services: Vec::new(),
+        picks: vec![CredentialPick::whole_run(
+            "linear",
+            CredentialPickSource::Credential {
+                credential_id: Some(crate::service::FAKE_GRANT_ID.to_owned()),
+            },
+        )],
     };
 
     // A report Cloud records, and one a Cloud without the route answers,
     // write nothing.
-    for answer in [Ok(()), Err(CredentialSourcesFailure::NoRoute)] {
-        fixture.cloud.answer_credential_sources(answer);
-        fixture.setup.report_credential_sources(&request);
+    for answer in [Ok(()), Err(CredentialPicksFailure::NoRoute)] {
+        fixture.cloud.answer_credential_picks(answer);
+        fixture.setup.report_credential_picks(&request);
     }
     assert_eq!(
-        fixture.cloud.credential_source_reports(),
+        fixture.cloud.credential_pick_reports(),
         [request.clone(), request.clone()]
     );
     assert!(credential_source_records(&fixture.capture).is_empty());
@@ -3101,10 +3142,10 @@ fn a_credential_source_report_cloud_does_not_take_is_recorded_unless_cloud_lacks
     ] {
         fixture
             .cloud
-            .answer_credential_sources(Err(CredentialSourcesFailure::Cloud(failure)));
+            .answer_credential_picks(Err(CredentialPicksFailure::Cloud(failure)));
         let before = credential_source_records(&fixture.capture).len();
 
-        fixture.setup.report_credential_sources(&request);
+        fixture.setup.report_credential_picks(&request);
 
         let records = credential_source_records(&fixture.capture);
         assert_eq!(records.len(), before + 1, "{failure:?}");

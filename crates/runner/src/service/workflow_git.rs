@@ -70,10 +70,7 @@ fn run_helper_process() -> anyhow::Result<()> {
         return Err(anyhow!("workflow Git credential request is oversized"));
     }
     let mut stream = UnixStream::connect(socket).context("connect workflow Git authority")?;
-    stream
-        .set_read_timeout(Some(HELPER_IO_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(HELPER_IO_TIMEOUT)))
-        .context("bound workflow Git helper I/O")?;
+    bound_helper_io(&stream).context("bound workflow Git helper I/O")?;
     write_frame(&mut stream, &request).context("send workflow Git credential request")?;
     let mut status = [0_u8; 1];
     stream
@@ -223,7 +220,7 @@ pub(super) struct WorkflowGitAuthority {
 }
 
 #[derive(Clone, Copy)]
-struct PathIdentity {
+pub(super) struct PathIdentity {
     device: u64,
     inode: u64,
 }
@@ -362,8 +359,8 @@ impl WorkflowGitAuthority {
         }
         let helper_path = private_root.join(HELPER_FILE);
         let socket_path = private_root.join(SOCKET_FILE);
-        let socket_alias =
-            create_socket_alias(private_root).context("create workflow Git socket alias")?;
+        let socket_alias = create_socket_alias(private_root, SOCKET_FILE)
+            .context("create workflow Git socket alias")?;
         let helper_contents: Arc<[u8]> =
             helper_script(helper_executable, &socket_alias.socket_address)
                 .context("construct workflow Git helper")?
@@ -472,23 +469,9 @@ impl WorkflowGitAuthority {
                 return Err(anyhow!("workflow Git authority is not activatable"));
             }
         }
-        let listener = UnixListener::bind(&self.inner.socket_address)
-            .context("bind workflow Git authority socket")?;
-        let socket_identity = match PathIdentity::capture(&self.inner.socket_path) {
-            Ok(identity) => identity,
-            Err(error) => {
-                drop(listener);
-                let _ = fs::remove_file(&self.inner.socket_path);
-                return Err(error).context("record workflow Git authority socket identity");
-            }
-        };
-        if let Err(error) =
-            fs::set_permissions(&self.inner.socket_path, Permissions::from_mode(0o600))
-        {
-            drop(listener);
-            let _ = remove_recorded_path(&self.inner.socket_path, Some(socket_identity), None);
-            return Err(error).context("protect workflow Git authority socket");
-        }
+        let (listener, socket_identity) =
+            bind_private_socket(&self.inner.socket_address, &self.inner.socket_path)
+                .context("activate workflow Git authority")?;
         {
             let mut state = self.lock();
             if state.lifecycle != AuthorityLifecycle::Installed {
@@ -701,9 +684,7 @@ fn serve_helper(listener: UnixListener, inner: Arc<WorkflowGitAuthorityInner>) {
         if inner.stop.load(Ordering::Acquire) {
             break;
         }
-        let _ = stream
-            .set_read_timeout(Some(HELPER_IO_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(HELPER_IO_TIMEOUT)));
+        let _ = bound_helper_io(&stream);
         let request = read_frame(&mut stream, MAXIMUM_CREDENTIAL_REQUEST_BYTES);
         let matched = request
             .as_deref()
@@ -893,15 +874,18 @@ fn read_frame(stream: &mut UnixStream, maximum: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct SocketAlias {
+pub(super) struct SocketAlias {
     directory: PathBuf,
     directory_identity: PathIdentity,
     link: PathBuf,
     link_identity: PathIdentity,
-    socket_address: PathBuf,
+    pub(super) socket_address: PathBuf,
 }
 
-fn create_socket_alias(private_root: &Path) -> io::Result<SocketAlias> {
+pub(super) fn create_socket_alias(
+    private_root: &Path,
+    socket_file: &str,
+) -> io::Result<SocketAlias> {
     for _ in 0..16 {
         let identity = ulid::Ulid::generate().to_string().to_ascii_lowercase();
         let directory = Path::new(SOCKET_ALIAS_ROOT).join(format!(".szg-{identity}"));
@@ -929,7 +913,7 @@ fn create_socket_alias(private_root: &Path) -> io::Result<SocketAlias> {
                         return Err(error);
                     }
                 };
-                let socket_address = link.join(SOCKET_FILE);
+                let socket_address = link.join(socket_file);
                 return Ok(SocketAlias {
                     directory,
                     directory_identity,
@@ -944,11 +928,11 @@ fn create_socket_alias(private_root: &Path) -> io::Result<SocketAlias> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "workflow Git socket alias identities were exhausted",
+        "runner socket alias identities were exhausted",
     ))
 }
 
-fn remove_socket_alias(alias: &SocketAlias) -> bool {
+pub(super) fn remove_socket_alias(alias: &SocketAlias) -> bool {
     let link_removed = remove_recorded_path(&alias.link, Some(alias.link_identity), None);
     let directory_removed = match fs::symlink_metadata(&alias.directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
@@ -960,7 +944,7 @@ fn remove_socket_alias(alias: &SocketAlias) -> bool {
     link_removed && directory_removed
 }
 
-fn remove_recorded_path(
+pub(super) fn remove_recorded_path(
     path: &Path,
     identity: Option<PathIdentity>,
     expected_contents: Option<&[u8]>,
@@ -1208,6 +1192,32 @@ fn isolated_git(workspace: &Path, environment: &EnvironmentSnapshot) -> Command 
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+pub(super) fn bind_private_socket(
+    address: &Path,
+    path: &Path,
+) -> anyhow::Result<(UnixListener, PathIdentity)> {
+    let listener = UnixListener::bind(address).context("bind runner socket")?;
+    let identity = match PathIdentity::capture(path) {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(listener);
+            let _ = fs::remove_file(path);
+            return Err(error).context("record runner socket identity");
+        }
+    };
+    if let Err(error) = fs::set_permissions(path, Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = remove_recorded_path(path, Some(identity), None);
+        return Err(error).context("protect runner socket");
+    }
+    Ok((listener, identity))
+}
+
+pub(super) fn bound_helper_io(stream: &UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(HELPER_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(HELPER_IO_TIMEOUT))
 }
 
 fn wake_helper(socket: &Path) {

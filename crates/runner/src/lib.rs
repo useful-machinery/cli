@@ -136,6 +136,12 @@ pub fn run_workflow_git_helper() -> bool {
     service::run_workflow_git_helper()
 }
 
+/// Reads the assignment's internal step credential socket for a supervised tree runtime.
+pub fn step_credentials_from_environment()
+-> Option<std::sync::Arc<dyn useful_execution::StepCredentialResolver>> {
+    service::step_credentials_from_environment()
+}
+
 fn is_loopback(endpoint: &url::Url) -> bool {
     match endpoint.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),

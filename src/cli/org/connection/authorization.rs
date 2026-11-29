@@ -703,24 +703,16 @@ impl Scope<'_> {
         Ok(Err(self.unready(&unready).write(api_url, false)?))
     }
 
-    /// What authorizing the runner reaches, which `authorize` states before it acts: the runs
-    /// the authorization covers; for `github`, besides, the account that owns the installation
-    /// and the project's repository, each another party's text, that the runs act as Cloud's
-    /// GitHub App, and that the runner is issued a token for a run only.
+    /// What `authorize` states before it acts: which runs are eligible for the installation,
+    /// who owns it, which repository its token reaches and how GitHub attributes its use.
     pub(super) fn statement(&self, reached: &Reached) -> Vec<String> {
         let github = self.provider() == Provider::Github;
-        let runs = match (self.runs, github) {
-            (ConnectionAuthorizationRuns::App, _) => {
-                "the authorization covers every app run of the project on the runner, whoever or \
-                 whatever caused it; members' runs are unaffected"
+        let runs = match self.runs {
+            ConnectionAuthorizationRuns::App => {
+                "every app run of the project on the runner is eligible for the installation"
             }
-            (ConnectionAuthorizationRuns::All, true) => {
-                "the authorization covers every run of the project on the runner: each member's \
-                 run acts at GitHub as the App, and no member's GitHub sign-in is used there"
-            }
-            (ConnectionAuthorizationRuns::All, false) => {
-                "the authorization covers every run of the project on the runner, whoever caused \
-                 it"
+            ConnectionAuthorizationRuns::All => {
+                "every run of the project on the runner is eligible for the installation"
             }
         };
         let mut lines = vec![runs.to_owned()];
@@ -739,8 +731,8 @@ impl Scope<'_> {
             }
             lines.extend(
                 [
-                    "the runs act as Cloud's GitHub App: GitHub attributes the commits, pushes \
-                     and pull requests made with the token to the App, not to a member",
+                    "GitHub attributes commits, pushes and pull requests made with the \
+                     installation token to Cloud's GitHub App",
                     "the runner is issued a token for a run only, each expiring within the hour",
                 ]
                 .map(str::to_owned),

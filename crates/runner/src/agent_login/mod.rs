@@ -6,10 +6,10 @@
 //! what it offered, and checking a login it holds with its provider. Each
 //! admission also asks Cloud for the grant tokens of its own assignment and
 //! keeps them, in a directory of that assignment's own, until the assignment
-//! ends. Where each provider's credential comes from, the host, a grant or
-//! for `github` the organization's installation, is settled by one rule,
-//! `credential_source`, which the readiness document, the offer and what the
-//! runner reports all take.
+//! ends. With no credential mode set, the runner offers Cloud credentials
+//! first and falls back to the host where it holds none. The readiness
+//! document and admission reports use the source settled by
+//! `credential_source`.
 
 pub(crate) mod blocked;
 pub(crate) mod check;
@@ -22,6 +22,7 @@ pub(crate) mod mode;
 pub(crate) mod readiness;
 pub(crate) mod required;
 pub(crate) mod setup;
+pub(crate) mod step;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -54,8 +55,8 @@ pub(crate) fn valid_token(bytes: &[u8]) -> bool {
     (1..=TOKEN_LIMIT).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic)
 }
 
-/// The serving process's environment as far as standing back for the
-/// service's own credentials needs it. Setup takes it as a value so that the
+/// The serving process's environment as far as identifying the service's
+/// credentials needs it. Setup takes it as a value so that the
 /// decision rests on the service's environment, which only the serving
 /// process has. It keeps the name of every variable the service carries,
 /// never a value, so that whether the host provides an OAuth provider can be
@@ -114,9 +115,7 @@ impl ServiceEnvironment {
         self.names.contains(OsStr::new(name))
     }
 
-    /// Whether the host provides the OAuth provider: the service carries
-    /// either of its two names, so the runner asks for and offers no grant
-    /// token of it, and both names stay as the service has them.
+    /// Whether the host provides the OAuth provider by carrying either of its two names.
     pub(crate) fn provides(&self, provider: AgentLoginProvider) -> bool {
         grant_token::OFFERED_VARIABLES
             .iter()
@@ -125,15 +124,13 @@ impl ServiceEnvironment {
             })
     }
 
-    /// The service environment each rule that asks what the host provides
-    /// is asked of for an assignment admitted under `mode`: this one, but in
-    /// `cloud` one that carries no name and has no home, so that the host
-    /// provides nothing, no login of the service's own counts and no source
-    /// is `host`.
+    /// The environment considered when deciding whether to set up or offer a
+    /// Cloud credential. Only explicit host mode gives the service's
+    /// credentials precedence.
     pub(crate) fn under(&self, mode: Option<CredentialMode>) -> &Self {
         match mode {
-            Some(CredentialMode::Cloud) => &PROVIDES_NOTHING,
-            None | Some(CredentialMode::Host) => self,
+            Some(CredentialMode::Host) => self,
+            None | Some(CredentialMode::Cloud) => &PROVIDES_NOTHING,
         }
     }
 
@@ -274,8 +271,9 @@ impl FailureCause {
     }
 }
 
-/// The source the admission can actually offer. Cloud mode ignores the host, and host
-/// mode never inspects the runner's installed logins or assignment token files.
+/// The source the admission can actually offer. Host mode uses only the
+/// service's credentials. With no mode, the host is the fallback when the
+/// runner holds no credential it can offer from Cloud.
 pub(crate) fn credential_source(
     provider: AgentLoginProvider,
     mode: Option<CredentialMode>,
@@ -283,24 +281,24 @@ pub(crate) fn credential_source(
     directory: Option<&LoginDirectory>,
     grant_tokens: Option<&grant_token::AssignmentGrantTokens>,
 ) -> Option<CredentialSource> {
-    let service = service.under(mode);
-    let host = match provider {
-        AgentLoginProvider::Codex => codex::foreign_login(service),
-        AgentLoginProvider::ClaudeCode => claude_code::foreign_login(service),
-        _ => service.provides(provider),
+    let host_source = || {
+        let provided = match provider {
+            AgentLoginProvider::Codex => codex::foreign_login(service),
+            AgentLoginProvider::ClaudeCode => claude_code::foreign_login(service),
+            _ => service.provides(provider),
+        };
+        provided.then_some(CredentialSource::Host)
     };
-    if host {
-        return Some(CredentialSource::Host);
-    }
     if mode == Some(CredentialMode::Host) {
-        return None;
+        return host_source();
     }
-    match provider {
+    let cloud_service = service.under(mode);
+    let cloud_source = match provider {
         AgentLoginProvider::Codex => directory
-            .filter(|directory| codex::offered_home(service, directory).is_some())
+            .filter(|directory| codex::offered_home(cloud_service, directory).is_some())
             .map(|_| CredentialSource::Credential),
         AgentLoginProvider::ClaudeCode => directory
-            .filter(|directory| claude_code::offered_token(service, directory).is_some())
+            .filter(|directory| claude_code::offered_token(cloud_service, directory).is_some())
             .map(|_| CredentialSource::Credential),
         AgentLoginProvider::Github | AgentLoginProvider::Gitlab | AgentLoginProvider::Linear => {
             grant_tokens
@@ -313,6 +311,11 @@ pub(crate) fn credential_source(
                     }
                 })
         }
+    };
+    if mode.is_none() {
+        cloud_source.or_else(host_source)
+    } else {
+        cloud_source
     }
 }
 
@@ -365,22 +368,29 @@ pub(crate) struct Offer {
 /// admitted in `host` is offered the process environment unchanged at
 /// every command, whatever the directory holds then. One admitted in `cloud` has its blocked names removed
 /// from the process environment at every build, before anything is added,
-/// and is offered the agent logins the directory holds then whatever the
-/// service has. Every build
+/// and is offered the agent logins the directory holds then. With no mode,
+/// the runner's credentials replace the host's under their offered names.
+/// Every build
 /// sets `USEFUL_RUNNER_CREDENTIAL_MODE` to `cloud` for an assignment
 /// admitted in `cloud` and removes an inherited value otherwise.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CommandEnvironment {
     process: EnvironmentSnapshot,
     directory: Option<LoginDirectory>,
-    /// Each grant token variable the admission's offer added, with its value.
+    /// Each grant token variable the admission added or replaced.
     grant_tokens: Vec<(OsString, OsString)>,
     /// The credential mode the assignment was admitted under, with the
     /// names it blocks in `cloud`.
     mode: AdmittedMode,
+    step_resolver: Option<std::sync::Arc<step::StepResolver>>,
 }
 
 impl CommandEnvironment {
+    /// The resolver shared by this assignment's engines, when it holds credentials.
+    pub(crate) fn step_resolver(&self) -> Option<std::sync::Arc<step::StepResolver>> {
+        self.step_resolver.clone()
+    }
+
     /// What a runner that keeps no agent login offers: the process
     /// environment, unchanged.
     pub(crate) fn process(process: EnvironmentSnapshot) -> Self {
@@ -389,6 +399,7 @@ impl CommandEnvironment {
             directory: None,
             grant_tokens: Vec::new(),
             mode: AdmittedMode::Unnamed,
+            step_resolver: None,
         }
     }
 
@@ -427,22 +438,7 @@ impl CommandEnvironment {
             .unwrap_or_default();
         let mut variables = base.variables().clone();
         variables.extend(logins.into_iter().map(|login| login.added));
-        for (name, value) in &self.grant_tokens {
-            match self.mode {
-                // Its names were removed, so the token takes their place.
-                AdmittedMode::Cloud(_) => {
-                    variables.insert(name.clone(), value.clone());
-                }
-                // The admission added a token only under names its
-                // environment did not carry, so none of them replaces a
-                // value here either.
-                AdmittedMode::Unnamed | AdmittedMode::Host => {
-                    variables
-                        .entry(name.clone())
-                        .or_insert_with(|| value.clone());
-                }
-            }
-        }
+        variables.extend(self.grant_tokens.iter().cloned());
         variables
     }
 }
@@ -465,9 +461,8 @@ pub(crate) struct OfferedLogin {
 /// grant token held; an admission is offered its grant tokens through
 /// `offer_with_grant_tokens`, which builds on this. In `host` it is offered
 /// the process environment unchanged, and nothing the runner keeps. In `cloud` it starts from the process environment
-/// without the names `mode` blocks, and adds each agent login the runner
-/// keeps as the rules asked of a service that provides nothing offer it,
-/// whatever login the service has.
+/// without the names `mode` blocks. With no mode or in `cloud` it adds
+/// each agent login the runner keeps, replacing any value under that name.
 pub(crate) fn offer(
     process: &EnvironmentSnapshot,
     directory: Option<&LoginDirectory>,
@@ -476,7 +471,9 @@ pub(crate) fn offer(
     let service = ServiceEnvironment::of(process);
     let (environment, offered) = match &mode {
         AdmittedMode::Host => (process.clone(), Vec::new()),
-        AdmittedMode::Unnamed => with_agent_logins(process, &service, directory),
+        AdmittedMode::Unnamed => {
+            with_agent_logins(process, service.under(mode.credential_mode()), directory)
+        }
         AdmittedMode::Cloud(blocked) => with_agent_logins(
             &blocked.remove_from(process),
             service.under(mode.credential_mode()),
@@ -493,6 +490,7 @@ pub(crate) fn offer(
             directory: directory.cloned(),
             grant_tokens: Vec::new(),
             mode,
+            step_resolver: None,
         },
     }
 }
@@ -501,17 +499,16 @@ pub(crate) fn offer(
 /// tokens it holds, `grant_tokens`, and their files offered as well
 /// (`grant_token::offer`), and each provider's source settled
 /// with them, each token service Cloud
-/// listed for the assignment included. With no mode the
-/// admission holds no token of a provider the host provides, whose names
-/// stay as the process environment has them, and nothing is withheld. In
+/// listed for the assignment included. With no mode each held token
+/// replaces the host's values under its two names. Other names are kept. In
 /// `cloud` the set of blocked names is settled here, once, from the tokens
 /// the admission holds, the token services it checked and the names of
 /// Cloud's provider table it was answered (`AdmittedMode::of`), the offer starts from the process environment
 /// without them, and each token is offered under its two names whatever
 /// the service carried. No
 /// `OfferedLogin` records a grant token, whose uses are not noted. Its
-/// `commands` keep the token variables it added, as values, so the
-/// environment the admission reports its sources from and the one its tree
+/// `commands` keep the token variables it added or replaced, so the
+/// environment the admission settles its sources from and the one its tree
 /// run's first command is given come from this one call.
 /// It goes by the assignment's credential mode, `mode`, read once by the
 /// admission: in `host` it is `offer`'s, since the
@@ -528,12 +525,10 @@ pub(crate) fn offer_with_grant_tokens(
         None | Some(CredentialMode::Cloud) => {}
     }
     let environment = grant_token::offer(&offered.environment, grant_tokens);
-    // `grant_token::offer` only adds names, and only ones its input did not
-    // carry: in `cloud` its input carries no name of a token held.
     let added = environment
         .variables()
         .iter()
-        .filter(|(name, _)| offered.environment.variable(name).is_none())
+        .filter(|(name, value)| offered.environment.variable(name) != Some(value.as_os_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     Offer {
@@ -547,23 +542,21 @@ pub(crate) fn offer_with_grant_tokens(
         token_services: grant_token::token_service_sources(&offered.environment, grant_tokens),
         commands: CommandEnvironment {
             grant_tokens: added,
+            step_resolver: grant_tokens.and_then(|tokens| {
+                step::StepResolver::new(process, directory, &offered.commands.mode, tokens)
+            }),
             ..offered.commands
         },
         ..offered
     }
 }
 
-/// `process`, the environment of the service `service` describes, with each
-/// agent login the runner keeps in `directory` added as the variable its
-/// coding agent reads (`CODEX_HOME`, `CLAUDE_CODE_OAUTH_TOKEN`) where the
-/// service has no login of that agent's own, and each added
-/// variable whose login the readiness document records as installed. Where
-/// the runner keeps none either, nothing is added and nothing withheld: the
-/// variable is as the process environment has it. A variable the process
-/// environment carries, a grant token name included, is never replaced or removed, and the process
-/// environment itself is never changed. For an assignment admitted in
-/// `cloud`, `process` is the process environment without the blocked names
-/// and `service` one that provides nothing. A missing or unreadable readiness
+/// `process` with each login the runner offers added under its agent's
+/// variable (`CODEX_HOME`, `CLAUDE_CODE_OAUTH_TOKEN`), and each offered
+/// login that readiness records as installed. A variable stays as it was in
+/// `process` where the runner offers no login under it. In `cloud` the
+/// caller has already removed the blocked names from `process`. In both
+/// `cloud` and no mode, `service` provides nothing for the offer. A missing or unreadable readiness
 /// document records no install of what is added. Which steps receive a
 /// variable is the workflow's `environmentPassthrough` and its declared
 /// integrations.
@@ -579,18 +572,7 @@ fn with_agent_logins(
     let document = recorded_readiness(directory);
     let offered = logins
         .iter()
-        .filter_map(|login| {
-            let installation = document
-                .as_ref()
-                .and_then(|document| document.login(login.provider))
-                .and_then(readiness::LoginReadiness::installation)?;
-            Some(OfferedLogin {
-                variable: login.variable,
-                provider: login.provider,
-                agent_login_id: installation.agent_login_id.clone(),
-                generation: installation.generation,
-            })
-        })
+        .filter_map(|login| offered_login(login, document.as_ref()))
         .collect();
     let environment = if logins.is_empty() {
         process.clone()
@@ -658,69 +640,67 @@ fn sources(
         .collect()
 }
 
-/// What an admission reports to Cloud of the sources its offer settled,
-/// in one request.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReportedSources {
-    /// Each provider's that has one, in `AgentLoginProvider::ALL`'s order.
-    pub(crate) sources: Vec<cloud::ReportedSource>,
-    /// Each token service's that has one, in Cloud's list's order, after
-    /// the providers'.
-    pub(crate) token_services: Vec<cloud::ReportedTokenService>,
-}
-
-/// What an admission reports to Cloud of `offer`'s sources: each provider
-/// that has one, an OAuth grant by the ID of the grant its token in
-/// `grant_tokens` was issued from, `github`'s `org_integration` by the ID of
-/// the connection authorization it was issued under, and a coding agent's
-/// grant by the agent login the offer's `offered` records for it, absent when
-/// the readiness document records no install; then each token service the
-/// offer settled a source of, a token by the `itk_` ID it was issued from. An
-/// OAuth source whose token's issuer is not known is left out, since Cloud
-/// records no such entry; `offer` gives it a source only for a token it
-/// holds.
+/// The whole-run picks of an offer without a step resolver.
 pub(crate) fn reported_sources(
     offer: &Offer,
     grant_tokens: Option<&grant_token::AssignmentGrantTokens>,
-) -> ReportedSources {
-    let offered = &offer.offered;
-    let sources = offer
+) -> Vec<cloud::CredentialPick> {
+    use cloud::{CredentialPick, CredentialPickSource, TokenServiceSource};
+
+    offer
         .sources
         .iter()
         .filter_map(|&ProviderSource { provider, source }| {
             let issuer = || grant_tokens?.issuer(provider);
-            let (grant_id, connection_authorization_id, agent_login_id) = match source {
-                CredentialSource::Host => (None, None, None),
-                CredentialSource::OrgIntegration => (
-                    None,
-                    Some(issuer()?.connection_authorization_id()?.to_owned()),
-                    None,
-                ),
+            let source = match source {
+                CredentialSource::Host => CredentialPickSource::Host,
+                CredentialSource::OrgIntegration => CredentialPickSource::OrgIntegration {
+                    authorization_id: issuer()?.connection_authorization_id()?.to_owned(),
+                },
                 CredentialSource::Credential if provider.is_brokered() => {
-                    (Some(issuer()?.grant_id()?.to_owned()), None, None)
+                    CredentialPickSource::Credential {
+                        credential_id: Some(issuer()?.grant_id()?.to_owned()),
+                    }
                 }
-                CredentialSource::Credential => (
-                    None,
-                    None,
-                    offered
+                CredentialSource::Credential => CredentialPickSource::Credential {
+                    credential_id: offer
+                        .offered
                         .iter()
                         .find(|login| login.provider == provider)
                         .map(|login| login.agent_login_id.clone()),
-                ),
+                },
             };
-            Some(cloud::ReportedSource {
-                provider,
+            Some(CredentialPick::whole_run(
+                provider.grant_provider().unwrap_or(provider.as_str()),
                 source,
-                grant_id,
-                connection_authorization_id,
-                agent_login_id,
-            })
+            ))
         })
-        .collect();
-    ReportedSources {
-        sources,
-        token_services: offer.token_services.clone(),
-    }
+        .chain(offer.token_services.iter().map(|service| {
+            let source = match &service.source {
+                TokenServiceSource::Host => CredentialPickSource::Host,
+                TokenServiceSource::Token {
+                    integration_token_id,
+                } => CredentialPickSource::Token {
+                    credential_id: integration_token_id.clone(),
+                },
+            };
+            CredentialPick::whole_run(&service.provider, source)
+        }))
+        .take(cloud::MAXIMUM_CREDENTIAL_PICKS)
+        .collect()
+}
+
+fn offered_login(
+    login: &AddedLogin,
+    document: Option<&readiness::ReadinessDocument>,
+) -> Option<OfferedLogin> {
+    let installation = document?.login(login.provider)?.installation()?;
+    Some(OfferedLogin {
+        variable: login.variable,
+        provider: login.provider,
+        agent_login_id: installation.agent_login_id.clone(),
+        generation: installation.generation,
+    })
 }
 
 /// The readiness document beside `directory`; none when there is none or it

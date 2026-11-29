@@ -1,7 +1,6 @@
 //! Keeping a delivered Codex login as `auth.json` in a Codex home of the
-//! runner's own and offering that home to each assignment as `CODEX_HOME`,
-//! while standing back when the service has a Codex login of its own. The
-//! service's own Codex home is never written.
+//! runner's own and offering that home to assignments outside host mode as
+//! `CODEX_HOME`. The service's own Codex home is never written.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -84,9 +83,8 @@ pub(crate) fn install_codex(
 
 /// `CODEX_HOME` naming the runner's Codex home, when the runner keeps a
 /// Codex login there and the service has no Codex login of its own. For an
-/// assignment admitted in `cloud` it is asked of a service environment that
-/// provides nothing (`ServiceEnvironment::under`), so the service's own
-/// login does not count.
+/// assignment admitted in `cloud` or with no mode, the supplied service
+/// environment provides nothing (`ServiceEnvironment::under`).
 pub(crate) fn offered_home(
     service: &ServiceEnvironment,
     directory: &LoginDirectory,

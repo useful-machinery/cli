@@ -986,14 +986,15 @@ async fn a_run_admitted_in_host_resumes_with_no_login_that_appeared_while_it_wai
 }
 
 // the runtime that creates the run is
-// offered the admission's issued GitHub token and its file, and the service's own GitLab token,
-// for which Cloud is asked for none.
+// offered the admission's issued GitHub token and its file over the service's own token,
+// and the service's GitLab values after Cloud refuses that grant.
 #[tokio::test]
 async fn issued_grant_token_reaches_the_runtime_that_creates_the_run() {
     use crate::control_protocol::AgentLoginProvider;
     use crate::service::test_support::fake_grant_token;
 
     let service = [
+        ("GH_TOKEN", "service-github-token"),
         ("GITLAB_TOKEN", "service-gitlab-token"),
         ("GITLAB_TOKEN_FILE", "/service/gitlab-token"),
     ];
@@ -1006,7 +1007,7 @@ async fn issued_grant_token_reaches_the_runtime_that_creates_the_run() {
     let token = fake_grant_token(AgentLoginProvider::Github, 3);
     assert!(environment.contains(&format!("GH_TOKEN={token}")));
     assert!(environment.contains(&format!("GH_TOKEN_FILE={}", issued.file.display())));
-    for (name, value) in service {
+    for (name, value) in &service[1..] {
         assert!(
             environment.contains(&format!("{name}={value}")),
             "create.env lacks {name}"
@@ -1017,9 +1018,166 @@ async fn issued_grant_token_reaches_the_runtime_that_creates_the_run() {
             .cloud
             .grant_requests()
             .iter()
-            .all(|request| request.provider.agent_login_provider()
-                != Some(AgentLoginProvider::Gitlab))
+            .any(|request| request.provider.agent_login_provider()
+                == Some(AgentLoginProvider::Gitlab))
     );
+}
+
+const STEP_CREDENTIAL_TREE_FILES: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: build
+requires: {integrations: {github: {}}}
+outcomes: [landed, failed]
+steps:
+  first:
+    kind: workflow
+    workflow: build.yaml
+    on: {done: release, failed: exit.failed}
+  release:
+    kind: workflow
+    workflow: release.yaml
+    on: {done: second, failed: exit.failed}
+  second:
+    kind: workflow
+    workflow: build.yaml
+    on: {done: exit.landed, failed: exit.failed}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "build.yaml",
+        bytes: br#"schemaVersion: 1
+outcomes: [done, failed]
+outcome: {from: outputs.write.verdict, onFailure: failed}
+steps:
+  write:
+    kind: cmd
+    command:
+      argv: [sh, -ec, 'test -z "${USEFUL_INTERNAL_STEP_CREDENTIALS_SOCKET+set}"; token=first-token; if test -f "$token"; then token=second-token; fi; printf "%s" "$GH_TOKEN" > "$token"; printf done > verdict']
+    outputs:
+      verdict: {kind: text, from: path, path: verdict}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "release.yaml",
+        bytes: br#"schemaVersion: 1
+requires: {integrations: {github: {as: org}}}
+outcomes: [done, failed]
+outcome: {from: outputs.publish.verdict, onFailure: failed}
+steps:
+  publish:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf "%s" "$GH_TOKEN" > release-token; printf done > verdict']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict}
+"#,
+        executable: false,
+    },
+];
+
+// SC-RUNNERCRED-18
+#[tokio::test]
+async fn a_tree_resolves_each_steps_github_side_and_picks_up_the_reconnected_member() {
+    use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
+    use crate::control_protocol::AgentLoginProvider;
+    use crate::service::test_support::{
+        FAKE_CONNECTION_AUTHORIZATION_ID, FakeGrantToken, fake_grant_token, with_watchdog,
+    };
+    use useful_execution::IntegrationAs;
+
+    let github = AgentLoginProvider::Github;
+    let mut fixture = fixture_sourced(
+        TREE_DIGEST,
+        "exited",
+        "null",
+        &[],
+        None,
+        tuned(super::command::SHORT_COMMAND_BOUND),
+        fixture_source_broker,
+        OfferedTree {
+            files: STEP_CREDENTIAL_TREE_FILES,
+            useful: |_| built_useful(),
+        },
+    );
+    let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+    tree.digest = validated_digest(&built_useful(), STEP_CREDENTIAL_TREE_FILES);
+    tree.bindings = json!({});
+    tree.resolution = json!({});
+    tree.stop_before = None;
+    let issued = issue_github_token(&mut fixture, &[]);
+    issued.cloud.answer_credential_picks(Ok(()));
+    issued.cloud.answer_grant_token_at(
+        github,
+        IntegrationAs::Member,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(
+            GrantTokenRefusal::NeedsAttention,
+        )),
+    );
+    issued.cloud.answer_grant_token_at(
+        github,
+        IntegrationAs::Org,
+        FakeGrantToken::IssueFrom(FAKE_CONNECTION_AUTHORIZATION_ID, 9),
+    );
+    let cloud = Arc::downgrade(&issued.cloud);
+    let member_attempts = AtomicUsize::new(0);
+    issued.cloud.on_grant_request(Box::new(move |request| {
+        if request.provider.agent_login_provider() == Some(github)
+            && request.side != IntegrationAs::Org
+            && member_attempts.fetch_add(1, Ordering::Relaxed) == 2
+        {
+            cloud.upgrade().unwrap().answer_grant_token_at(
+                github,
+                IntegrationAs::Member,
+                FakeGrantToken::Issue(3),
+            );
+        }
+    }));
+
+    assert_eq!(
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
+    );
+    let (workspace, _) = accepted_roots(&fixture.manager);
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    let reports = finished_reports(&mut fixture.manager).await;
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, exit, .. })
+            if outcome["outcome"] == "succeeded" && exit.chosen_outcome.as_deref() == Some("landed")),
+        "{reports:#?}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("first-token")).unwrap(),
+        fake_grant_token(github, 9)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("release-token")).unwrap(),
+        fake_grant_token(github, 9)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("second-token")).unwrap(),
+        fake_grant_token(github, 3)
+    );
+    let last_report = with_watchdog(issued.cloud.wait_for_credential_pick_report(|report| {
+        report.picks.iter().any(|pick| pick.ordinal == 1)
+    }))
+    .await
+    .expect("the runner reports the new build pick");
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/runner-credential-sources/v2/request.json",
+    ))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(last_report.picks).unwrap(),
+        expected["picks"]
+    );
+    let reports = issued.cloud.credential_pick_reports();
+    for report in reports {
+        let body = serde_json::to_string(&report.picks).unwrap();
+        assert!(!body.contains(crate::service::FAKE_GRANT_TOKEN_SENTINEL));
+    }
 }
 
 /// Every name an assignment admitted in `cloud` blocks whatever it holds, each
@@ -1078,7 +1236,7 @@ const SERVICE_MERGIFY_VALUES: [(&str, &str); 2] = [
 // service's value of every blocked name is removed, both names of a row of Cloud's provider
 // table among them although Cloud issued it no token, and every other name, `HOME` included, is
 // as the service has it, a listed `HOME` and `USEFUL_HOME`, which no step receives by declaring
-// them, included. A run admitted with no mode keeps every service value.
+// them, included. With no mode, it keeps the service's values where Cloud issued nothing.
 #[tokio::test]
 async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names() {
     use crate::agent_login::cloud::ListedProvider;
@@ -1130,12 +1288,16 @@ async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names()
             for (name, value) in SERVICE_BLOCKED_VALUES
                 .into_iter()
                 .chain(SERVICE_MERGIFY_VALUES)
+                .filter(|(name, _)| !matches!(*name, "GH_TOKEN" | "GH_TOKEN_FILE"))
             {
                 assert!(
                     environment.contains(&format!("{name}={value}")),
                     "create.env lacks {name}"
                 );
             }
+            let token = fake_grant_token(AgentLoginProvider::Github, 3);
+            assert!(environment.contains(&format!("GH_TOKEN={token}")));
+            assert!(environment.contains(&format!("GH_TOKEN_FILE={}", issued.file.display())));
             continue;
         }
         assert!(
@@ -1258,21 +1420,7 @@ async fn a_cloud_run_whose_tree_calls_for_a_provider_it_holds_starts_with_what_c
     assert!(environment.contains(&format!("GH_TOKEN={token}")));
     assert!(!environment.contains(&format!("GH_TOKEN={SERVICE_GH_TOKEN}")));
 
-    let reports = issued.cloud.credential_source_reports();
-    let source = reports[0]
-        .sources
-        .iter()
-        .find(|entry| entry.provider == AgentLoginProvider::Github)
-        .unwrap();
-    assert_eq!(
-        source.source,
-        crate::control_protocol::CredentialSource::OrgIntegration
-    );
-    assert_eq!(
-        source.connection_authorization_id.as_deref(),
-        Some(authorization)
-    );
-    assert_eq!(source.grant_id, None);
+    assert!(issued.cloud.credential_pick_reports().is_empty());
 }
 
 #[tokio::test]
@@ -1297,14 +1445,7 @@ async fn cloud_mode_rejects_a_revoked_github_credential_even_when_the_host_has_a
         )
     );
     assert!(!fixture.log.join("create.args").exists());
-    assert!(
-        issued
-            .cloud
-            .credential_source_reports()
-            .iter()
-            .flat_map(|report| &report.sources)
-            .all(|entry| entry.provider != AgentLoginProvider::Github)
-    );
+    assert!(issued.cloud.credential_pick_reports().is_empty());
 }
 
 // SC-RUNNERCRED-17: a `cloud` run whose tree also binds a `linear.team`, where
@@ -11396,6 +11537,7 @@ async fn restore_recovery_record(
             ("PATH", std::env::var_os("PATH").unwrap()),
             ("HOME", private.to_owned().into_os_string()),
         ])),
+        step_credentials: None,
         home: layout.home,
         log: super::RunLog::new(layout.log.clone()),
         activity: super::activity_logging_to(&layout.log),

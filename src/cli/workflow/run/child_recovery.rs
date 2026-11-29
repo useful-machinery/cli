@@ -27,7 +27,10 @@ use useful_execution::{
     resolve_workflow_file_with_agent_profiles, wait_child,
 };
 
-use super::create::{BlockingOperationError, ChildRecovery, ExecutionLeaf, blocking_operation};
+use super::create::{
+    BlockingOperationError, ChildLaunchEnvironment, ChildRecovery, ExecutionLeaf,
+    blocking_operation,
+};
 use super::resume::{
     ContinuationCandidate, Unadmitted, admit_continuation_in, continuation_output,
 };
@@ -299,7 +302,7 @@ async fn prepare_stage(
         handover: false,
         tree: Some(tree),
     };
-    let environment = admitted.execution().environment().clone();
+    let environment = ChildLaunchEnvironment::from_parent(admitted);
     let (child_admitted, _) =
         match admit_continuation_in(&pending, candidate, Some(environment), cancellation, output)
             .await
@@ -533,7 +536,7 @@ async fn prepare_nested(
         handover: false,
         tree: Some(tree),
     };
-    let environment = admitted.execution().environment().clone();
+    let environment = ChildLaunchEnvironment::from_parent(admitted);
     let (nested_admitted, _) =
         match admit_continuation_in(&pending, candidate, Some(environment), cancellation, output)
             .await
@@ -692,7 +695,7 @@ pub(super) async fn prepare_abandoned(
         handover: false,
         tree: Some(tree),
     };
-    let environment = admitted.execution().environment().clone();
+    let environment = ChildLaunchEnvironment::from_parent(admitted);
     let (nested_admitted, _) =
         match admit_continuation_in(&pending, candidate, Some(environment), cancellation, output)
             .await

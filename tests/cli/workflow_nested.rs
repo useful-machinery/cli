@@ -364,6 +364,112 @@ fn a_stage_of_a_tree_receives_the_names_of_the_roots_declared_integrations() {
     }
 }
 
+// SC-WFEXEC-8
+#[test]
+fn a_nested_workflow_delivers_only_its_own_integration_names() {
+    let command = |file: &str| {
+        format!(
+            r#"    command:
+      argv: [sh, -c, 'printf "%s %s %s %s %s %s" "${{GH_TOKEN-unset}}" "${{GH_TOKEN_FILE-unset}}" "${{USEFUL_LINEAR_ACCESS_TOKEN-unset}}" "${{USEFUL_LINEAR_ACCESS_TOKEN_FILE-unset}}" "${{GITLAB_TOKEN-unset}}" "${{WORKFLOW_VISIBLE-unset}}" > {file}.txt']
+"#
+        )
+    };
+    let bundle = TreeBundle::new(&format!(
+        r#"schemaVersion: 1
+requires:
+  integrations:
+    github: {{}}
+    linear: {{}}
+environmentPassthrough: [WORKFLOW_VISIBLE]
+steps:
+  wide:
+    kind: workflow
+    workflow: wide.yaml
+    on:
+      succeeded: narrow
+      failed: exit.failed
+  narrow:
+    kind: workflow
+    workflow: narrow.yaml
+    on:
+      succeeded: exit.succeeded
+      failed: exit.failed
+finalizers:
+  observe:
+    when: [succeeded]
+    kind: cmd
+{}"#,
+        command("root")
+    ));
+    bundle.write_source(
+        "narrow.yaml",
+        &format!(
+            r#"schemaVersion: 1
+requires: {{integrations: {{github: {{}}}}}}
+environmentPassthrough: [USEFUL_LINEAR_ACCESS_TOKEN]
+steps:
+  inner:
+    kind: workflow
+    workflow: inner.yaml
+    on:
+      succeeded: exit.succeeded
+      failed: exit.failed
+finalizers:
+  observe:
+    when: [succeeded]
+    kind: cmd
+{}"#,
+            command("narrow")
+        ),
+    );
+    for file in ["wide", "inner"] {
+        bundle.write_source(
+            &format!("{file}.yaml"),
+            &format!(
+                "schemaVersion: 1\nsteps:\n  observe:\n    kind: cmd\n{}",
+                command(file)
+            ),
+        );
+    }
+
+    let output = isolated_command(&bundle.args(&bundle.result("integration-environment")))
+        .env("GH_TOKEN", "local-gh-token")
+        .env("GH_TOKEN_FILE", "/local/gh-token")
+        .env("USEFUL_LINEAR_ACCESS_TOKEN", "local-linear-token")
+        .env("USEFUL_LINEAR_ACCESS_TOKEN_FILE", "/local/linear-token")
+        .env("GITLAB_TOKEN", "local-gitlab-token")
+        .env("WORKFLOW_VISIBLE", "visible")
+        .output()
+        .unwrap();
+    let terminal = completed(&output);
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+
+    for (file, expected) in [
+        (
+            "root",
+            "local-gh-token /local/gh-token local-linear-token /local/linear-token unset visible",
+        ),
+        (
+            "wide",
+            "local-gh-token /local/gh-token local-linear-token /local/linear-token unset unset",
+        ),
+        (
+            "narrow",
+            "local-gh-token /local/gh-token unset unset unset unset",
+        ),
+        (
+            "inner",
+            "local-gh-token /local/gh-token unset unset unset unset",
+        ),
+    ] {
+        assert_eq!(
+            fs::read_to_string(bundle.execution_root().join(format!("{file}.txt"))).unwrap(),
+            expected,
+            "{file}.yaml"
+        );
+    }
+}
+
 /// The nested workflow of the asking tree: `ask` waits for answers when it is blocked, and
 /// `work` after it waits for a repair when it fails; each wait continues at its own step.
 pub(super) const ASKING_TREE_PART: &str = "schemaVersion: 1

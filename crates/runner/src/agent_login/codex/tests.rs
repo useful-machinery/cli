@@ -207,23 +207,34 @@ fn a_directory_that_is_not_the_runners_own_is_an_install_failure() {
 }
 
 #[test]
-fn the_runners_codex_home_is_offered_only_when_it_keeps_a_login_and_the_service_sets_none() {
+fn an_installed_codex_home_is_offered_over_the_services_home_outside_host_mode() {
     let (_state, directory) = state();
     let service = ServiceEnvironment::default();
     assert_eq!(offered_home(&service, &directory), None);
 
     installed(&directory, None, 1, b"{}");
+    let runner_home = (
+        OsString::from(CODEX_LOGIN_VARIABLE),
+        directory.codex_home().into_os_string(),
+    );
     assert_eq!(
         offered_home(&service, &directory),
-        Some((
-            OsString::from(CODEX_LOGIN_VARIABLE),
-            directory.codex_home().into_os_string()
-        ))
+        Some(runner_home.clone())
     );
 
     let own_home = ServiceEnvironment::from_variables([(CODEX_LOGIN_VARIABLE, "/srv/codex")]);
     assert!(foreign_login(&own_home));
-    assert_eq!(offered_home(&own_home, &directory), None);
+    assert_eq!(
+        offered_home(own_home.under(None), &directory),
+        Some(runner_home)
+    );
+    assert_eq!(
+        offered_home(
+            own_home.under(Some(crate::control_protocol::CredentialMode::Host)),
+            &directory
+        ),
+        None
+    );
 
     fs::remove_file(auth_path(&directory)).unwrap();
     fs::create_dir(auth_path(&directory)).unwrap();

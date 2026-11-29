@@ -21,6 +21,7 @@ pub(crate) mod registration_drain;
 mod retirement;
 mod run_inputs;
 mod source;
+mod step_credentials;
 #[cfg(test)]
 mod test_support;
 mod tree_run;
@@ -899,6 +900,11 @@ pub(crate) fn workflow_git_helper_requested() -> bool {
 
 pub(crate) fn run_workflow_git_helper() -> bool {
     workflow_git::run_internal_helper()
+}
+
+pub(crate) fn step_credentials_from_environment()
+-> Option<Arc<dyn useful_execution::StepCredentialResolver>> {
+    step_credentials::from_environment()
 }
 
 /// Serves `config` until a stop or an end. Every task the run started, the
@@ -5822,7 +5828,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(first_hello["payload"]["credentialRoutes"], 1);
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 2);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -5875,7 +5881,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(second_hello["payload"]["credentialRoutes"], 1);
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 2);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();

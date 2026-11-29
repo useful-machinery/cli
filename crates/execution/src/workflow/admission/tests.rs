@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -2061,6 +2061,48 @@ fn launching_values(names: &[&'static str]) -> Vec<(&'static str, &'static str)>
 }
 
 #[test]
+fn a_nested_stage_cannot_pass_through_an_integration_its_requirement_drops() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires:\n  integrations:\n    github: {}\n    linear: {}\n",
+    ));
+    let stage = Path::new("stage.yaml");
+    fs::write(
+        fixture.source_root.join(stage),
+        declaring_workflow(
+            "requires: {integrations: {github: {}}}\nenvironmentPassthrough: [USEFUL_LINEAR_ACCESS_TOKEN]\n",
+        ),
+    )
+    .unwrap();
+    let workflow = resolution::resolve(&fixture.source_root, stage).unwrap();
+    let admit = |parent_requirement: Option<IntegrationRequirement>| {
+        let mut context = integration_context(&fixture, integration_launching_environment())
+            .with_tree(validated_tree(&fixture.source_root));
+        if let Some(requirement) = parent_requirement {
+            context = context.with_parent_integration_requirement(requirement, BTreeSet::new());
+        }
+        admit_local_workflow(workflow.clone(), ResolvedInputs::default(), context).unwrap()
+    };
+    let root_only = admit(None);
+    assert_eq!(
+        named_values(root_only.execution().environment()),
+        launching_values(&[
+            "GH_TOKEN",
+            "GH_TOKEN_FILE",
+            "USEFUL_LINEAR_ACCESS_TOKEN",
+            "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
+        ])
+    );
+    let nested = admit(Some(BTreeMap::from([
+        (IntegrationProvider::Github, IntegrationAs::Any),
+        (IntegrationProvider::Linear, IntegrationAs::Any),
+    ])));
+    assert_eq!(
+        named_values(nested.execution().environment()),
+        launching_values(&["GH_TOKEN", "GH_TOKEN_FILE"])
+    );
+}
+
+#[test]
 fn admission_keeps_the_environment_names_of_each_declared_integration() {
     for (provider, names) in [
         ("github", &["GH_TOKEN", "GH_TOKEN_FILE"][..]),
@@ -2199,6 +2241,221 @@ steps:
         ],
         "a node without its own list keeps every root name"
     );
+}
+
+#[derive(Default)]
+struct RecordingStepCredentials {
+    requests: Mutex<Vec<StepCredentialRequest>>,
+    refuse: bool,
+}
+
+impl StepCredentialResolver for RecordingStepCredentials {
+    fn resolve(
+        &self,
+        request: StepCredentialRequest,
+    ) -> std::io::Result<StepCredentialEnvironment> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(request);
+        if self.refuse {
+            return Err(std::io::Error::other("step credentials unavailable"));
+        }
+        let call = requests.len();
+        Ok([
+            ("GH_TOKEN", format!("github-{call}")),
+            ("GH_TOKEN_FILE", format!("/github-{call}")),
+            ("USEFUL_LINEAR_ACCESS_TOKEN", format!("linear-{call}")),
+            ("USEFUL_LINEAR_ACCESS_TOKEN_FILE", format!("/linear-{call}")),
+            ("GITLAB_TOKEN", format!("gitlab-{call}")),
+            ("GITLAB_TOKEN_FILE", format!("/gitlab-{call}")),
+            ("MERGIFY_TOKEN", format!("mergify-{call}")),
+            ("OTHER", "outside the provider names".to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect())
+    }
+}
+
+fn step_credentials_fixture() -> WorkflowFixture {
+    WorkflowFixture::new(
+        "schemaVersion: 1
+environmentPassthrough: [GITLAB_TOKEN, GITLAB_TOKEN_FILE, OTHER]
+requires:
+  integrations:
+    github: {}
+    linear: {as: member}
+steps:
+  check:
+    kind: cmd
+    environmentPassthrough: [GITLAB_TOKEN, OTHER]
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        environmentPassthrough: [OTHER]
+        command:
+          argv: [\"true\"]
+    command:
+      argv: [\"true\"]
+",
+    )
+}
+
+fn step_credentials_context(
+    fixture: &WorkflowFixture,
+    resolver: Arc<RecordingStepCredentials>,
+) -> ExecutionContext {
+    integration_context(
+        fixture,
+        integration_launching_environment().with_variable("OTHER".into(), "other".into()),
+    )
+    .with_tree(validated_tree(&fixture.source_root))
+    .with_step_credentials(resolver)
+}
+
+#[test]
+fn each_step_start_resolves_its_requirements_and_passthrough_providers() {
+    let fixture = step_credentials_fixture();
+    let resolver = Arc::new(RecordingStepCredentials::default());
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        step_credentials_context(&fixture, resolver.clone()),
+    )
+    .unwrap();
+    assert!(resolver.requests.lock().unwrap().is_empty());
+
+    for call in 1..=2 {
+        let environment = admitted.node_environment("check");
+        assert_eq!(
+            named_values(&environment),
+            [
+                ("GH_TOKEN", format!("github-{call}").as_str()),
+                ("GH_TOKEN_FILE", format!("/github-{call}").as_str()),
+                ("GITLAB_TOKEN", format!("gitlab-{call}").as_str()),
+                ("OTHER", "other"),
+                ("PATH", "/bin"),
+                (
+                    "USEFUL_LINEAR_ACCESS_TOKEN",
+                    format!("linear-{call}").as_str()
+                ),
+                (
+                    "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
+                    format!("/linear-{call}").as_str()
+                ),
+            ]
+        );
+    }
+    let recovery = admitted.recovery_handler_environment("check");
+    assert_eq!(
+        named_values(&recovery),
+        [
+            ("GH_TOKEN", "github-3"),
+            ("GH_TOKEN_FILE", "/github-3"),
+            ("OTHER", "other"),
+            ("PATH", "/bin"),
+            ("USEFUL_LINEAR_ACCESS_TOKEN", "linear-3"),
+            ("USEFUL_LINEAR_ACCESS_TOKEN_FILE", "/linear-3"),
+        ]
+    );
+
+    let requests = resolver.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        assert_eq!(request.workflow_path, "workflow.yaml");
+        assert_eq!(request.step, "check");
+    }
+    let required = [
+        (IntegrationProvider::Github, IntegrationAs::Any),
+        (IntegrationProvider::Linear, IntegrationAs::Member),
+    ];
+    let includes_gitlab = vec![
+        required[0],
+        (IntegrationProvider::GitlabCom, IntegrationAs::Any),
+        required[1],
+    ];
+    assert_eq!(requests[0].requirements, includes_gitlab);
+    assert_eq!(requests[1].requirements, includes_gitlab);
+    assert_eq!(requests[2].requirements, required);
+}
+
+#[test]
+fn a_nested_stage_resolves_at_its_side_and_cannot_restore_a_dropped_provider() {
+    let fixture = step_credentials_fixture();
+    let stage = Path::new("stage.yaml");
+    fs::write(
+        fixture.source_root.join(stage),
+        declaring_workflow(
+            "requires: {integrations: {github: {as: org}}}\nenvironmentPassthrough: [USEFUL_LINEAR_ACCESS_TOKEN, GITLAB_TOKEN, MERGIFY_TOKEN]\n",
+        ),
+    )
+    .unwrap();
+    let resolver = Arc::new(RecordingStepCredentials::default());
+    let parent = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        step_credentials_context(&fixture, resolver.clone()),
+    )
+    .unwrap();
+    // A child launches from what its parent admitted.
+    let admitted = admit_local_workflow(
+        resolution::resolve(&fixture.source_root, stage).unwrap(),
+        ResolvedInputs::default(),
+        integration_context(&fixture, parent.execution().environment().clone())
+            .with_tree(validated_tree(&fixture.source_root))
+            .with_step_credentials(resolver.clone())
+            .with_parent_integration_requirement(
+                parent.execution().integration_requirement().clone(),
+                parent.execution().forwarded_integration_names().clone(),
+            ),
+    )
+    .unwrap();
+
+    // The root forwards `GITLAB_TOKEN` and not `MERGIFY_TOKEN`, so the stage's own list
+    // gains it the first alone, under the one name it lists.
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [
+            ("GH_TOKEN", "github-1"),
+            ("GH_TOKEN_FILE", "/github-1"),
+            ("GITLAB_TOKEN", "gitlab-1"),
+            ("PATH", "/bin")
+        ],
+    );
+    let requests = resolver.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one step credential request, got {requests:?}");
+    };
+    assert_eq!(request.workflow_path, "stage.yaml");
+    assert_eq!(request.step, "check");
+    assert_eq!(
+        request.requirements,
+        [
+            (IntegrationProvider::Github, IntegrationAs::Org),
+            (IntegrationProvider::GitlabCom, IntegrationAs::Any),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_step_credential_request_leaves_requested_provider_names_unset() {
+    let fixture = step_credentials_fixture();
+    let resolver = Arc::new(RecordingStepCredentials {
+        refuse: true,
+        ..Default::default()
+    });
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        step_credentials_context(&fixture, resolver.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [("OTHER", "other"), ("PATH", "/bin")],
+    );
+    assert_eq!(resolver.requests.lock().unwrap().len(), 1);
 }
 
 fn execution_context(

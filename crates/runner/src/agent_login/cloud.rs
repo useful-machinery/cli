@@ -16,11 +16,12 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use useful_execution::IntegrationAs;
 use zeroize::Zeroizing;
 
 use super::readiness::{LastUse, UseOutcome};
 use super::{FailureCause, OperatingSystem};
-use crate::control_protocol::{AgentLoginProvider, AgentLoginState, CredentialSource};
+use crate::control_protocol::{AgentLoginProvider, AgentLoginState};
 use crate::runner_http::{self, SensitiveString, ServingTarget};
 
 const STATUS_PATH: &str = "/v1/runner/credentials/status";
@@ -89,10 +90,10 @@ pub(crate) trait AgentLoginCloud: Send + Sync {
     /// come from, a token service's included, in one bounded request; Cloud
     /// answers nothing more than that it recorded the report. A Cloud
     /// without the route answers `NoRoute`.
-    fn credential_sources(
+    fn credential_picks(
         &self,
-        request: &CredentialSourcesRequest,
-    ) -> Result<(), CredentialSourcesFailure>;
+        request: &CredentialPicksRequest,
+    ) -> Result<(), CredentialPicksFailure>;
 }
 
 /// What the runner tells Cloud when it asks for its status.
@@ -448,12 +449,13 @@ fn valid_provider_id(id: &str) -> bool {
 }
 
 /// A request for the access token of the grant of an assignment the runner
-/// holds, for one OAuth provider.
+/// holds, for one provider and credential side.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GrantTokenRequest {
     pub(crate) boot_id: String,
     pub(crate) assignment_id: String,
     pub(crate) provider: GrantProvider,
+    pub(crate) side: IntegrationAs,
 }
 
 /// A request for the OAuth providers of an assignment the runner
@@ -491,6 +493,32 @@ impl From<CloudFailure> for GrantProvidersFailure {
     }
 }
 
+/// The concrete credential side Cloud used to issue a token.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum IssuedTokenSide {
+    Member,
+    Org,
+}
+
+impl IssuedTokenSide {
+    fn matches(self, requested: IntegrationAs, issuer: &Issuer) -> bool {
+        let requested_side_matches = matches!(
+            (requested, self),
+            (IntegrationAs::Any, _)
+                | (IntegrationAs::Member, Self::Member)
+                | (IntegrationAs::Org, Self::Org)
+        );
+        requested_side_matches
+            && matches!(
+                (issuer, self),
+                (Issuer::Grant(_), Self::Member)
+                    | (Issuer::ConnectionAuthorization(_), Self::Org)
+                    | (Issuer::IntegrationToken(_), _)
+            )
+    }
+}
+
 /// The access token Cloud issued from a grant, for `github` under a
 /// connection authorization, or from an integration token for a token
 /// service.
@@ -498,6 +526,7 @@ impl From<CloudFailure> for GrantProvidersFailure {
 pub(crate) struct IssuedToken {
     /// What issued it, as the provider admits (`GrantProvider::issuer`).
     pub(crate) issuer: Issuer,
+    pub(crate) side: IssuedTokenSide,
     /// The grant's generation the token belongs to, or the integration
     /// token's version, at least 1.
     pub(crate) generation: u64,
@@ -529,7 +558,7 @@ impl std::fmt::Debug for GrantAccessToken {
 }
 
 /// The reason Cloud names when it issues no token.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GrantTokenRefusal {
     Unauthorized,
@@ -553,18 +582,15 @@ impl From<CloudFailure> for GrantTokenFailure {
     }
 }
 
-/// The runner's report of where each provider's credential comes from for
-/// an assignment of this boot.
+/// The most picks Cloud accepts in one report.
+pub(super) const MAXIMUM_CREDENTIAL_PICKS: usize = 256;
+
+/// A snapshot of the assignment's credential picks.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CredentialSourcesRequest {
+pub(crate) struct CredentialPicksRequest {
     pub(crate) boot_id: String,
     pub(crate) assignment_id: String,
-    /// Each provider that has a source, at most once.
-    pub(crate) sources: Vec<ReportedSource>,
-    /// Each token service Cloud listed for the assignment that has a
-    /// source, in the list's order, at most once: reported in the same
-    /// `sources` array, after the providers'.
-    pub(crate) token_services: Vec<ReportedTokenService>,
+    pub(crate) picks: Vec<CredentialPick>,
 }
 
 /// One token service's source as the runner reports it, by the id Cloud's
@@ -585,26 +611,68 @@ pub(crate) enum TokenServiceSource {
     Token { integration_token_id: String },
 }
 
-/// One provider's source as the runner reports it: an OAuth `credential` names the
-/// credential its token was issued from, `github`'s `org_integration` the
-/// connection authorization its token was issued under, and a coding
-/// agent's grant the agent login the runner's record names, where it names
-/// one; a host source names none.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReportedSource {
-    pub(crate) provider: AgentLoginProvider,
-    pub(crate) source: CredentialSource,
-    /// The `pgr_` ID of an OAuth provider's grant.
-    pub(crate) grant_id: Option<String>,
-    /// The `cna_` ID of `github`'s connection authorization.
-    pub(crate) connection_authorization_id: Option<String>,
-    /// The `agl_` ID of a coding agent's agent login.
-    pub(crate) agent_login_id: Option<String>,
+/// The runner's claim about what answered one integration requirement.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CredentialPick {
+    pub(crate) workflow_path: Option<String>,
+    pub(crate) integration: String,
+    pub(crate) requirement: Option<IntegrationAs>,
+    pub(crate) ordinal: usize,
+    pub(crate) step: Option<String>,
+    #[serde(flatten)]
+    pub(crate) source: CredentialPickSource,
+    pub(crate) reason: Option<CredentialPickReason>,
+}
+
+impl CredentialPick {
+    pub(crate) fn whole_run(integration: &str, source: CredentialPickSource) -> Self {
+        Self {
+            workflow_path: None,
+            integration: integration.to_owned(),
+            requirement: None,
+            ordinal: 0,
+            step: None,
+            source,
+            reason: None,
+        }
+    }
+}
+
+/// The claim's source and the identifier Cloud uses to verify it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "source",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum CredentialPickSource {
+    Host,
+    None,
+    Credential {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
+    },
+    OrgIntegration {
+        authorization_id: String,
+    },
+    Token {
+        credential_id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CredentialPickReason {
+    CloudUnavailable,
+    PreferredCredentialAvailable,
+    #[serde(untagged)]
+    Refused(GrantTokenRefusal),
 }
 
 /// A credential-source report Cloud did not record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CredentialSourcesFailure {
+pub(crate) enum CredentialPicksFailure {
     /// Cloud has no such route, so it records no source.
     NoRoute,
     /// Cloud refused the report (409), or answered it with another status,
@@ -612,7 +680,7 @@ pub(crate) enum CredentialSourcesFailure {
     Cloud(CloudFailure),
 }
 
-impl From<CloudFailure> for CredentialSourcesFailure {
+impl From<CloudFailure> for CredentialPicksFailure {
     fn from(failure: CloudFailure) -> Self {
         Self::Cloud(failure)
     }
@@ -851,10 +919,11 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
     fn grant_token(&self, request: &GrantTokenRequest) -> Result<IssuedToken, GrantTokenFailure> {
         let provider = request.provider.cloud_id();
         let body = GrantTokenRequestBody {
-            schema_version: 1,
+            schema_version: 2,
             boot_id: &request.boot_id,
             assignment_id: &request.assignment_id,
             provider,
+            side: request.side,
         };
         let response = self.post(
             GRANT_TOKEN_PATH,
@@ -878,7 +947,7 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
             serde_json::from_slice(&response.body).map_err(|_| CloudFailure::InvalidResponse)?;
         let expires_at = OffsetDateTime::parse(&answer.expires_at, &Rfc3339)
             .map_err(|_| CloudFailure::InvalidResponse)?;
-        if answer.schema_version != 1 || answer.provider != provider || answer.generation < 1 {
+        if answer.schema_version != 2 || answer.provider != provider || answer.generation < 1 {
             return Err(CloudFailure::InvalidResponse.into());
         }
         let issuer = request
@@ -887,13 +956,18 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
             .ok_or(CloudFailure::InvalidResponse)?;
         let access_token = GrantAccessToken::new(answer.access_token.0.as_bytes())
             .ok_or(CloudFailure::InvalidResponse)?;
-        Ok(IssuedToken {
+        let token = IssuedToken {
             issuer,
+            side: answer.side,
             generation: answer.generation,
             access_token,
             expires_at,
             refresh_after: std::time::Duration::from_secs(answer.refresh_after_seconds),
-        })
+        };
+        if !token.side.matches(request.side, &token.issuer) {
+            return Err(CloudFailure::InvalidResponse.into());
+        }
+        Ok(token)
     }
 
     fn grant_providers(
@@ -932,55 +1006,22 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
         )
     }
 
-    fn credential_sources(
+    fn credential_picks(
         &self,
-        request: &CredentialSourcesRequest,
-    ) -> Result<(), CredentialSourcesFailure> {
-        let body = CredentialSourcesRequestBody {
-            schema_version: 1,
+        request: &CredentialPicksRequest,
+    ) -> Result<(), CredentialPicksFailure> {
+        let body = CredentialPicksRequestBody {
+            schema_version: 2,
             boot_id: &request.boot_id,
             assignment_id: &request.assignment_id,
-            sources: request
-                .sources
-                .iter()
-                .map(|entry| CredentialSourceBody {
-                    // Cloud names an OAuth provider as its provider table
-                    // does, `gitlab.com` for GitLab.
-                    provider: entry
-                        .provider
-                        .grant_provider()
-                        .unwrap_or(entry.provider.as_str()),
-                    source: entry.source.as_str(),
-                    credential_id: entry
-                        .grant_id
-                        .as_deref()
-                        .or(entry.agent_login_id.as_deref()),
-                    authorization_id: entry.connection_authorization_id.as_deref(),
-                })
-                // A token service's entry follows the providers', by the id
-                // Cloud listed it by, and names no grant, authorization or agent login.
-                .chain(request.token_services.iter().map(|entry| {
-                    let (source, integration_token_id) = match &entry.source {
-                        TokenServiceSource::Host => ("host", None),
-                        TokenServiceSource::Token {
-                            integration_token_id,
-                        } => ("token", Some(integration_token_id.as_str())),
-                    };
-                    CredentialSourceBody {
-                        provider: &entry.provider,
-                        source,
-                        credential_id: integration_token_id,
-                        authorization_id: None,
-                    }
-                }))
-                .collect(),
+            picks: &request.picks,
         };
         // Cloud's answer carries nothing the runner reads: a refusal's
         // reason is recorded as its status alone.
         let response = self.post(CREDENTIAL_SOURCES_PATH, &body, &[])?;
         match response.status {
             StatusCode::NO_CONTENT => Ok(()),
-            StatusCode::NOT_FOUND => Err(CredentialSourcesFailure::NoRoute),
+            StatusCode::NOT_FOUND => Err(CredentialPicksFailure::NoRoute),
             status => Err(CloudFailure::Status(status.as_u16()).into()),
         }
     }
@@ -1089,6 +1130,7 @@ struct GrantTokenRequestBody<'a> {
     boot_id: &'a str,
     assignment_id: &'a str,
     provider: &'a str,
+    side: IntegrationAs,
 }
 
 #[derive(Serialize)]
@@ -1133,22 +1175,11 @@ struct GrantProvidersRefusalAnswer {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CredentialSourcesRequestBody<'a> {
+struct CredentialPicksRequestBody<'a> {
     schema_version: u32,
     boot_id: &'a str,
     assignment_id: &'a str,
-    sources: Vec<CredentialSourceBody<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CredentialSourceBody<'a> {
-    provider: &'a str,
-    source: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    credential_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    authorization_id: Option<&'a str>,
+    picks: &'a [CredentialPick],
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1187,7 @@ struct CredentialSourceBody<'a> {
 struct IssuedTokenAnswer {
     schema_version: u64,
     provider: String,
+    side: IssuedTokenSide,
     #[serde(rename = "issuerId")]
     grant_id: String,
     generation: u64,

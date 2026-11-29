@@ -1227,7 +1227,10 @@ fn tree_code_message(code: &str) -> &'static str {
             "Move the root-only block into the tree's root workflow.yaml."
         }
         "integration_undeclared" => {
-            "Declare the integration under the root's `requires.integrations`, or name only declared ones."
+            "For a stage, use an integration available to its parent workflow. For a trigger, declare the integration under the root's `requires.integrations`."
+        }
+        "integration_side_widened" => {
+            "Use a side the parent workflow admits, or omit the side to inherit it."
         }
         "program_directory_missing" => {
             "Create the directory the root's `programs` names, or remove the entry."

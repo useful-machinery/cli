@@ -5,8 +5,8 @@
 //! login only while, in addition, no command of a held run is in flight, and a pass that
 //! changes a provider's readiness, or cannot record it, writes one
 //! `runner.agent_login_setup` record. Each admission makes
-//! a pass of its own before the assignment is offered anything, then asks Cloud for its assignment's grant tokens of the
-//! providers the service's environment does not provide, whose files each refresh while it runs replaces or removes
+//! a pass of its own when due, then asks Cloud for the assignment's grant
+//! tokens outside host mode. Each refresh while it runs replaces or removes those files
 //! under the same lock as a pass; the admission then reports
 //! the sources it settled to Cloud, a report Cloud does not take writing one
 //! `runner.credential_sources` record. How
@@ -37,7 +37,7 @@ use useful_execution::{HarnessLoginObserver, HarnessLoginOutcome};
 use super::check::{CHECK_ALLOWANCE, LoginCheck, LoginCheckOutcome};
 use super::claude_code;
 use super::cloud::{
-    AgentLoginCloud, CredentialSourcesFailure, CredentialSourcesRequest, Delivery, DeliveryFailure,
+    AgentLoginCloud, CredentialPicksFailure, CredentialPicksRequest, Delivery, DeliveryFailure,
     DeliveryRefusal, DeliveryRequest, HttpAgentLoginCloud, InstalledLogin, LoginStatus,
     ProviderLogin, ProviderReport, StatusRequest,
 };
@@ -64,7 +64,7 @@ use crate::telemetry::{self, Outcome, Recorder, attribute};
 /// The record a pass writes when it changes a provider's readiness or fails.
 pub(crate) const SETUP_EVENT: &str = "runner.agent_login_setup";
 
-/// The record of a credential-source report Cloud did not
+/// The record of a credential pick report Cloud did not
 /// take.
 pub(crate) const CREDENTIAL_SOURCES_EVENT: &str = "runner.credential_sources";
 
@@ -292,7 +292,7 @@ impl SetupDependencies {
     }
 
     /// Setup that asks `cloud`, checks logins with `check`, stands back
-    /// where `environment` has logins of its own, and keeps its readiness
+    /// for the host's logins in host mode, and keeps its readiness
     /// document and agent-login directory beside the protected state at
     /// `runner_state_path`.
     pub(crate) fn new(
@@ -677,10 +677,8 @@ impl AgentLoginSetup {
         }
     }
 
-    /// Asks Cloud for the assignment's grant tokens of each provider the
-    /// service's environment does not provide, none in
-    /// `host` and each listed whatever the service carries
-    /// in `cloud`, and records each
+    /// Asks Cloud for the assignment's grant tokens for each listed provider
+    /// outside host mode, and records each
     /// provider's entry for the run in the readiness document, with each coding agent's source as it stands at this
     /// admission under `mode`; the caller holds the pass lock, whose `recording` it
     /// sets to the assignment, so the end of an earlier one no longer marks
@@ -776,17 +774,12 @@ impl AgentLoginSetup {
         (marked && self.write(&document)).then_some(document)
     }
 
-    /// Reports to Cloud where the credentials of the assignment `request`
-    /// names come from, in one bounded request, on the admission's
-    /// preparation task. It never fails: a report Cloud does not take
-    /// leaves the run with no recorded source, and each such failure but a
-    /// Cloud without the route writes one `runner.credential_sources`
-    /// record with the assignment and the closed cause, never a source, a
-    /// grant or an agent login. It changes nothing the runner keeps, so it
-    /// takes no lock.
-    pub(crate) fn report_credential_sources(&self, request: &CredentialSourcesRequest) {
-        let Err(CredentialSourcesFailure::Cloud(failure)) =
-            self.dependencies.cloud.credential_sources(request)
+    /// Sends the assignment's credential picks from a blocking worker. A
+    /// failure writes one `runner.credential_sources` event with only the
+    /// assignment and the closed cause. A Cloud without the route is silent.
+    pub(crate) fn report_credential_picks(&self, request: &CredentialPicksRequest) {
+        let Err(CredentialPicksFailure::Cloud(failure)) =
+            self.dependencies.cloud.credential_picks(request)
         else {
             return;
         };
@@ -805,6 +798,15 @@ impl AgentLoginSetup {
             .recorder
             .start(CREDENTIAL_SOURCES_EVENT, attributes)
             .finish(Outcome::Failure);
+    }
+
+    pub(super) fn step_token_asking<'a>(
+        &'a self,
+        boot_id: &'a str,
+        run_id: &'a str,
+        assignment_id: &'a str,
+    ) -> grant_token::Asking<'a> {
+        self.asking(boot_id, run_id, assignment_id, (self.clock)())
     }
 
     /// What a grant-token request of the assignment `assignment_id` of the
@@ -902,9 +904,8 @@ impl AgentLoginSetup {
     /// none for a pass that failed, or that the gate stopped before it
     /// changed anything. In `host` it is the `host` pass, which asks Cloud
     /// nothing but the report of a removal;
-    /// `cloud` and none make the same pass, except that in `cloud` the
-    /// service's own login does not count and no provider ends
-    /// `foreign_login`. Any status request Cloud answers
+    /// `cloud` and no mode make the same pass and give Cloud's logins
+    /// precedence. Any status request Cloud answers
     /// leaves no removal unreported.
     fn pass_recording(
         &self,
@@ -1029,7 +1030,7 @@ impl AgentLoginSetup {
                 )),
                 Ok(_) => {
                     match installed.filter(|installation| self.superseded(installation, named)) {
-                        None => self.settle(gate, provider, installed, named, now, mode),
+                        None => self.settle(gate, provider, installed, named, now),
                         // Cloud names another agent login, or this build
                         // keeps the provider's login elsewhere: the install
                         // the record names ends, and is recorded as ended,
@@ -1062,7 +1063,7 @@ impl AgentLoginSetup {
                                 recorded_change = true;
                                 installed = None;
                                 ended = Some(entry);
-                                self.settle(gate, provider, None, named, now, mode)
+                                self.settle(gate, provider, None, named, now)
                             }
                             failed => failed,
                         },
@@ -1449,8 +1450,9 @@ impl AgentLoginSetup {
     }
 
     /// One provider's readiness from Cloud's answer about it, each install
-    /// and removal under `gate`, going by `mode`, the pass's credential
-    /// mode; `None` when the gate refused a request, install or removal it
+    /// and removal under `gate`, in a pass that goes by `cloud` or by no
+    /// mode, where a login of the service's own never stands in the way;
+    /// `None` when the gate refused a request, install or removal it
     /// needed.
     fn settle(
         &self,
@@ -1459,7 +1461,6 @@ impl AgentLoginSetup {
         installed: Option<&Installation>,
         answer: Option<&ProviderLogin>,
         now: OffsetDateTime,
-        mode: Option<CredentialMode>,
     ) -> Option<Settled> {
         let Some(answer) = answer else {
             // Cloud no longer names the provider: nothing is authorized.
@@ -1516,21 +1517,6 @@ impl AgentLoginSetup {
             }
             LoginStatus::Authorized { generation, .. } => generation,
         };
-        // While the service has a login of its own the runner keeps and
-        // asks for none: a kept token would outrank the service's Claude
-        // Code login, and the service's own Codex login is
-        // never replaced. In `cloud` the
-        // service's own login does not count, and the runner keeps, asks
-        // for and installs what Cloud names.
-        if self.foreign_login(provider, mode) {
-            return self.end(
-                gate,
-                provider,
-                installed,
-                AgentLoginState::ForeignLogin,
-                Some(named()),
-            );
-        }
         // The install the record names is still held only while its file
         // is there and is what admission would offer: one deleted under the
         // runner (`codex logout` with the runner's Codex home), or a token
@@ -1692,20 +1678,6 @@ impl AgentLoginSetup {
                 ),
             },
         )
-    }
-
-    /// Whether the service has a login of the provider's own, which the
-    /// runner never outranks or replaces, under `mode`: in `cloud` it is
-    /// asked of a service environment that provides nothing, so none counts.
-    fn foreign_login(&self, provider: AgentLoginProvider, mode: Option<CredentialMode>) -> bool {
-        let environment = self.dependencies.environment.under(mode);
-        match provider {
-            AgentLoginProvider::Codex => codex::foreign_login(environment),
-            AgentLoginProvider::ClaudeCode => claude_code::foreign_login(environment),
-            AgentLoginProvider::Github
-            | AgentLoginProvider::Gitlab
-            | AgentLoginProvider::Linear => false,
-        }
     }
 
     /// Where this build keeps the provider's login; `None` for a brokered

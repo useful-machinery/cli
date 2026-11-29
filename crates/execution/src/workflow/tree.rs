@@ -14,8 +14,9 @@ use serde::Serialize;
 
 use super::document::{
     Binding, BindingKey, BindingKind, BusyBehavior, Integration, IntegrationBinding,
-    IntegrationProvider, OwnerDeclaration, OwnerSource, RootBlocks, RootRequires, StartRule,
-    StopBefore, Trigger, TriggerControlAction, TriggerRule,
+    IntegrationProvider, IntegrationRequirement, IntegrationRequirementRefusal, OwnerDeclaration,
+    OwnerSource, RootBlocks, RootRequires, StartRule, StopBefore, Trigger, TriggerControlAction,
+    TriggerRule, effective_integration_requirement,
 };
 use super::mirror::{MirrorBlock, MirrorGuard, MirrorGuardError, Template, hook_variables};
 use super::presentation_feed::normalize_terminal_scalar;
@@ -51,9 +52,8 @@ pub struct ValidatedTree {
     /// The argv of the root's `requires.check`, which only the host condition
     /// runs.
     pub required_check: Option<Vec<String>>,
-    /// The root's declared integrations by provider id, each with the `as` that applies to
-    /// it (the entry's own, else `requires.as`, else none) as its `acting_as`, and its
-    /// bindings as declared.
+    /// The root's declared integrations by provider id, with the effective side as
+    /// `acting_as` and the bindings as declared.
     pub required_integrations: BTreeMap<IntegrationProvider, Integration>,
     pub triggers: BTreeMap<String, TreeTrigger>,
     pub bindings: BTreeMap<String, Binding>,
@@ -336,12 +336,32 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
 
     let workflow_files = workflow_files(&walk.files);
     check_commands(ROOT_WORKFLOW, &root_workflow.definition, &mut diagnostics);
-    for file in workflow_files.iter().skip(1) {
-        match resolve_workflow_file(&root, &root.join(file)) {
+    let stages: StageWorkflows<'_> = workflow_files
+        .iter()
+        .skip(1)
+        .map(|file| {
+            let definition =
+                resolve_workflow_file(&root, &root.join(file)).map(|workflow| workflow.definition);
+            (file.as_str(), definition)
+        })
+        .collect();
+    let (root_requirement, _) = effective_integration_requirement(None, blocks.requires.as_ref());
+    let mut stage_refusals =
+        stage_integration_refusals(&root_workflow.definition, &root_requirement, &stages);
+    for (file, stage) in stages {
+        match stage {
             Ok(workflow) => {
                 check_stage_file(file, &workflow, &mut diagnostics);
-                check_integration_overrides(file, &workflow, &blocks, &mut diagnostics);
-                check_commands(file, &workflow.definition, &mut diagnostics);
+                for (provider, refusal) in stage_refusals.remove(file).into_iter().flatten() {
+                    diagnostics.push(TreeDiagnostic::new(
+                        refusal.code(),
+                        TreeLocation::new("workflow")
+                            .path(file)
+                            .key("requires")
+                            .integration(provider.as_str()),
+                    ));
+                }
+                check_commands(file, &workflow, &mut diagnostics);
             }
             Err(failure) => diagnostics.push(TreeDiagnostic::resolution(file, failure)),
         }
@@ -373,9 +393,12 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
     let RootRequires {
         tools: required_tools,
         check: required_check,
-        acting_as,
-        integrations,
+        mut integrations,
+        ..
     } = blocks.requires.unwrap_or_default();
+    for (provider, integration) in &mut integrations {
+        integration.acting_as = root_requirement.get(provider).copied();
+    }
     Ok(ValidatedTree {
         root,
         digest: digest_tree(&walk.files),
@@ -384,18 +407,7 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
         workflow_files,
         required_tools,
         required_check,
-        required_integrations: integrations
-            .into_iter()
-            .map(|(provider, integration)| {
-                (
-                    provider,
-                    Integration {
-                        acting_as: integration.acting_as.or(acting_as),
-                        bindings: integration.bindings,
-                    },
-                )
-            })
-            .collect(),
+        required_integrations: integrations,
         programs: blocks.programs,
         triggers: blocks
             .triggers
@@ -506,10 +518,9 @@ pub(crate) fn is_workflow_file_beside_root(path: &str) -> bool {
 
 fn check_stage_file(
     file: &str,
-    workflow: &ResolvedWorkflow,
+    definition: &ValidatedWorkflow,
     diagnostics: &mut Vec<TreeDiagnostic>,
 ) {
-    let definition = &workflow.definition;
     let blocks = definition.root.as_ref().map(RootBlocks::without_override);
     let blocks = blocks.as_ref();
     let present = [
@@ -550,36 +561,62 @@ fn check_stage_file(
     }
 }
 
-/// A stage file's `requires` override names only integrations the tree's root declares.
-/// Every stage file is resolved as its own top, so only the tree knows the root an
-/// override is judged against; names alone are compared, never `as` or `bindings`.
-fn check_integration_overrides(
+type StageWorkflows<'a> = BTreeMap<&'a str, Result<ValidatedWorkflow, ResolutionFailure>>;
+type StageIntegrationRefusals<'a> =
+    BTreeMap<&'a str, BTreeSet<(IntegrationProvider, IntegrationRequirementRefusal)>>;
+
+fn workflow_children(workflow: &ValidatedWorkflow) -> impl Iterator<Item = &str> {
+    workflow.steps.values().filter_map(|step| match step {
+        ValidatedStep::Workflow(step) => Some(step.workflow.as_str()),
+        _ => None,
+    })
+}
+
+/// Check each way a stage can be reached, including files that start from the root's
+/// requirement because no workflow step names them. Resolution already bounds the depth.
+fn stage_integration_refusals<'a>(
+    root: &ValidatedWorkflow,
+    root_requirement: &IntegrationRequirement,
+    stages: &StageWorkflows<'a>,
+) -> StageIntegrationRefusals<'a> {
+    let referenced: BTreeSet<_> = std::iter::once(root)
+        .chain(stages.values().filter_map(|stage| stage.as_ref().ok()))
+        .flat_map(workflow_children)
+        .collect();
+    let first_stages: BTreeSet<_> = workflow_children(root)
+        .chain(
+            stages
+                .keys()
+                .copied()
+                .filter(|file| !referenced.contains(file)),
+        )
+        .collect();
+    let mut refusals = BTreeMap::new();
+    for file in first_stages {
+        collect_stage_integration_refusals(file, root_requirement, stages, &mut refusals);
+    }
+    refusals
+}
+
+fn collect_stage_integration_refusals<'a>(
     file: &str,
-    workflow: &ResolvedWorkflow,
-    root: &RootBlocks,
-    diagnostics: &mut Vec<TreeDiagnostic>,
+    parent: &IntegrationRequirement,
+    stages: &StageWorkflows<'a>,
+    refusals: &mut StageIntegrationRefusals<'a>,
 ) {
-    let Some(requires) = workflow
-        .definition
-        .root
-        .as_ref()
-        .and_then(|blocks| blocks.requires.as_ref())
-    else {
+    let Some((&file, Ok(workflow))) = stages.get_key_value(file) else {
         return;
     };
-    let declared = |provider: &IntegrationProvider| {
-        root.requires
-            .as_ref()
-            .is_some_and(|root| root.integrations.contains_key(provider))
-    };
-    for provider in requires.integrations.keys().filter(|key| !declared(key)) {
-        diagnostics.push(TreeDiagnostic::new(
-            "integration_undeclared",
-            TreeLocation::new("workflow")
-                .path(file)
-                .key("requires")
-                .integration(provider.as_str()),
-        ));
+    let requires = workflow
+        .root
+        .as_ref()
+        .and_then(|blocks| blocks.requires.as_ref());
+    let (requirement, refused) = effective_integration_requirement(Some(parent), requires);
+    if !refused.is_empty() {
+        refusals.entry(file).or_default().extend(refused);
+    }
+    for child in workflow_children(workflow).collect::<BTreeSet<_>>() {
+        collect_stage_integration_refusals(child, &requirement, stages, refusals);
     }
 }
 

@@ -49,7 +49,8 @@ pub use workflow::admission::{
     CODEX_LOGIN_VARIABLE, CancellationPolicy, CancellationReason, CancellationSource,
     EnvironmentSnapshot, ExecutionContext, HarnessLoginObserver, HarnessLoginOutcome,
     OrdinaryCancellationRequestResult, ResolvedAttachment, ResolvedFile, ResolvedInput,
-    ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance, USEFUL_RUNNER_CREDENTIAL_MODE,
+    ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance, StepCredentialEnvironment,
+    StepCredentialRequest, StepCredentialResolver, USEFUL_RUNNER_CREDENTIAL_MODE,
     WorkflowCapacityBudget, admit_local_continuation_workflow, admit_local_workflow,
     admit_runner_workflow, completed_inputs_match, default_execution_policy_limits,
     grant_token_environment_names, is_declared_only_environment_name,
@@ -105,6 +106,7 @@ pub use workflow::document::FinalizationTrigger;
 pub use workflow::document::RootBlocks;
 pub use workflow::document::{
     BindingKey, Integration, IntegrationAs, IntegrationBinding, IntegrationProvider,
+    IntegrationRequirement,
 };
 pub use workflow::document::{
     BusyBehavior, OwnerDeclaration, OwnerSource, StopBefore, TriggerControlAction,

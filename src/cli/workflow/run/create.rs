@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -27,18 +27,18 @@ use useful_execution::{
     CommitFailure, ContinuingControl, CoordinationError, CoordinatorClock, DisplayDeadline,
     DurableDeadline, DurableInvocationStateV1, DurableInvocationV1, EnvironmentSnapshot,
     ExecutionContext, ExecutionObservation, ExecutionObserver, FailurePolicy, InitialLocalRun,
-    InputStaging, InvocationAccountingLog, LocalAttemptOwner, LocalAttemptOwnershipReleased,
-    LocalPublicationError, LocalPublicationPhase, MAXIMUM_PARALLEL_STEPS, ObservationClock,
-    PresentationConfig, PresentationFailure, PresentationFailureOperation, PresentationMode,
-    PublicationFailurePhaseV1, PublicationPresentation, RecoveryDiagnosticKindV1,
-    RecoveryInvocationDiagnosticV1, RecoveryInvocationStateV1, RecoveryInvocationV1,
-    RequestedPresentationMode, ResolvedAttachment, ResolvedFile, ResolvedInput, ResolvedInputs,
-    ResolvedJsonInput, ResolvedWorkflow, RunOutcome, RunState, RunTimingObservation,
-    RunTimingSnapshot, SourceRevisionProvenance, StepDiagnosticLog, SystemObservationClock,
-    TerminalCapabilities, TerminalHostExit, TransitionSequence, TreeDiagnostic,
-    UntestedHarnessAdvisory, ValidatedHarness, ValidatedRecoveryHandler, ValidatedStep,
-    ValidatedTree, WorkflowExecutionResult, WorkflowExecutionStart, WorkflowNodeRole,
-    WorkflowRunCancellation, WorkflowRunCleanupResult, WorkflowRunFinalization,
+    InputStaging, IntegrationRequirement, InvocationAccountingLog, LocalAttemptOwner,
+    LocalAttemptOwnershipReleased, LocalPublicationError, LocalPublicationPhase,
+    MAXIMUM_PARALLEL_STEPS, ObservationClock, PresentationConfig, PresentationFailure,
+    PresentationFailureOperation, PresentationMode, PublicationFailurePhaseV1,
+    PublicationPresentation, RecoveryDiagnosticKindV1, RecoveryInvocationDiagnosticV1,
+    RecoveryInvocationStateV1, RecoveryInvocationV1, RequestedPresentationMode, ResolvedAttachment,
+    ResolvedFile, ResolvedInput, ResolvedInputs, ResolvedJsonInput, ResolvedWorkflow, RunOutcome,
+    RunState, RunTimingObservation, RunTimingSnapshot, SourceRevisionProvenance, StepDiagnosticLog,
+    SystemObservationClock, TerminalCapabilities, TerminalHostExit, TransitionSequence,
+    TreeDiagnostic, UntestedHarnessAdvisory, ValidatedHarness, ValidatedRecoveryHandler,
+    ValidatedStep, ValidatedTree, WorkflowExecutionResult, WorkflowExecutionStart,
+    WorkflowNodeRole, WorkflowRunCancellation, WorkflowRunCleanupResult, WorkflowRunFinalization,
     WorkflowRunFinalizationCancellation, WorkflowRunId, WorkflowRunOutput, WorkflowRunPresentation,
     WorkflowRunPresentationResult, WorkflowRunPublicationResult, WorkflowRunRecord,
     WorkflowRunResult, WorkflowRunStep, WorkflowRunStepKind, WorkflowRunTerminalResultV1,
@@ -2514,7 +2514,7 @@ pub(super) fn execution_context_for_workflow(
         maximum_parallel_steps,
         cancellation,
         false,
-        EnvironmentSnapshot::new(env::vars_os()),
+        None,
     );
     match failures.pop() {
         Some(failure) => Err(failure),
@@ -2522,15 +2522,14 @@ pub(super) fn execution_context_for_workflow(
     }
 }
 
-/// The admission context of a continuation, every missing harness collected: the launching
-/// environment is the host's, or for a child's repair continuation `environment`, its
-/// parent's admitted environment.
+/// The admission context of a continuation, every missing harness collected. A child's
+/// continuation launches with its parent's admitted environment and requirement.
 pub(super) fn continuation_execution_context(
     workflow: &ResolvedWorkflow,
     root: PathBuf,
     maximum_parallel_steps: usize,
     cancellation: CancellationSource,
-    environment: Option<EnvironmentSnapshot>,
+    parent_environment: Option<ChildLaunchEnvironment>,
 ) -> (ExecutionContext, Vec<AgentHarnessInstallationFailure>) {
     execution_context_with_profile_failures(
         workflow,
@@ -2538,7 +2537,7 @@ pub(super) fn continuation_execution_context(
         maximum_parallel_steps,
         cancellation,
         true,
-        environment.unwrap_or_else(|| EnvironmentSnapshot::new(env::vars_os())),
+        parent_environment,
     )
 }
 
@@ -2548,16 +2547,32 @@ fn execution_context_with_profile_failures(
     maximum_parallel_steps: usize,
     cancellation: CancellationSource,
     collect_all: bool,
-    environment: EnvironmentSnapshot,
+    parent_environment: Option<ChildLaunchEnvironment>,
 ) -> (ExecutionContext, Vec<AgentHarnessInstallationFailure>) {
+    let (environment, parent_integrations) = match parent_environment {
+        Some(parent) => (
+            parent.environment,
+            Some((
+                parent.integration_requirement,
+                parent.forwarded_integration_names,
+            )),
+        ),
+        None => (EnvironmentSnapshot::new(env::vars_os()), None),
+    };
     // An `external` wait admits on a condition this CLI evaluates.
     let mut context = ExecutionContext::new(
         root,
         default_execution_policy_limits(maximum_parallel_steps),
-        environment.clone(),
+        environment,
         CancellationPolicy::new(cancellation, CANCELLATION_GRACE),
     )
     .with_conditions(super::condition::Conditions::default().supported());
+    if let Some(resolver) = useful_runner::step_credentials_from_environment() {
+        context = context.with_step_credentials(resolver);
+    }
+    if let Some((requirement, forwarded_names)) = parent_integrations {
+        context = context.with_parent_integration_requirement(requirement, forwarded_names);
+    }
     if workflow.requires_git_capture() {
         context = context.with_local_git_capture();
     }
@@ -2847,6 +2862,26 @@ struct LocalChildRunDispatcher {
     parent: Arc<LocalChildRunParent>,
 }
 
+/// The admitted environment, effective requirement and forwarded integration names a
+/// parent passes together to its children's admission.
+#[derive(Clone)]
+pub(super) struct ChildLaunchEnvironment {
+    environment: EnvironmentSnapshot,
+    integration_requirement: IntegrationRequirement,
+    forwarded_integration_names: BTreeSet<&'static str>,
+}
+
+impl ChildLaunchEnvironment {
+    pub(super) fn from_parent(admitted: &AdmittedWorkflow) -> Self {
+        let execution = admitted.execution();
+        Self {
+            environment: execution.environment().clone(),
+            integration_requirement: execution.integration_requirement().clone(),
+            forwarded_integration_names: execution.forwarded_integration_names().clone(),
+        }
+    }
+}
+
 struct LocalChildRunParent {
     run: ChildRunParent,
     /// The root run the dispatching run belongs to and the path from the root to it: the
@@ -2856,10 +2891,10 @@ struct LocalChildRunParent {
     copy_root: PathBuf,
     execution_root: PathBuf,
     maximum_parallel_steps: usize,
-    /// The parent's admitted environment, the launching environment of each child: its
-    /// admission drops the engine's `USEFUL_` names again and its `environmentPassthrough`
-    /// selects among the names the root admitted.
-    environment: EnvironmentSnapshot,
+    /// Each child launches from the parent's admitted environment and inherits or narrows
+    /// its integrations. Admission strips engine variables and applies the child's
+    /// `environmentPassthrough`.
+    environment: ChildLaunchEnvironment,
     /// The parent's source revision, which each child's admission sets again since it
     /// drops the parent's `USEFUL_` names.
     source_revision: Option<SourceRevisionProvenance>,
@@ -2899,7 +2934,6 @@ impl LocalChildRunDispatcher {
             .child_run_parent()
             .map_err(anyhow::Error::new)
             .context("prepare local child runs")?;
-        let environment = admitted.execution().environment().clone();
         let replacement = replacement
             .map(|(step, profiles)| {
                 control_replacement_document(profiles).map(|document| (step, document))
@@ -2917,7 +2951,7 @@ impl LocalChildRunDispatcher {
                     .limits()
                     .maximum_parallel_steps()
                     .get(),
-                environment,
+                environment: ChildLaunchEnvironment::from_parent(admitted),
                 source_revision: admitted.execution().source_revision().cloned(),
                 replacement,
                 recovery: std::sync::Mutex::new(recovery),
@@ -3453,9 +3487,9 @@ fn begin_nested_continuation(
     Ok((workflow, admitted, owned))
 }
 
-/// The admission context of a child: the parent's execution root, limits, admitted
-/// environment and source revision, and the parent's tree copy; a missing harness is the
-/// child's rejection code.
+/// The admission context of a child: the parent's execution root, limits, environment,
+/// integration requirement, source revision and tree copy. A missing harness is the child's
+/// rejection code.
 fn child_execution_context(
     parent: &LocalChildRunParent,
     workflow: &ResolvedWorkflow,
@@ -3468,7 +3502,7 @@ fn child_execution_context(
         parent.maximum_parallel_steps,
         cancellation,
         false,
-        parent.environment.clone(),
+        Some(parent.environment.clone()),
     );
     if let Some(failure) = failures.first() {
         return Err(

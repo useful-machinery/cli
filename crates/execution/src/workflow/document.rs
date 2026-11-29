@@ -50,7 +50,7 @@ pub struct RootBlocks {
 impl RootBlocks {
     /// The blocks a workflow file other than a tree's root may not carry: all of these but
     /// a `requires` that holds neither `tools` nor `check`, which such a file may carry to
-    /// override the root's.
+    /// override its parent's integration requirement.
     pub(crate) fn without_override(&self) -> Self {
         let mut blocks = self.clone();
         if blocks
@@ -66,8 +66,8 @@ impl RootBlocks {
 
 /// The `requires` block: the tools admission probes, the check the host condition runs,
 /// and the integrations the workflow declares with whose credentials act for them, kept as
-/// declared. Admission probes `tools` alone and keeps the environment names of each
-/// declared integration's id for every step; the engine reads no `as` or `bindings`.
+/// declared. Admission probes `tools` and keeps each effective integration's environment
+/// names for every step. The step credential resolver receives the effective sides.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RootRequires {
     pub tools: Vec<String>,
@@ -117,6 +117,17 @@ impl IntegrationProvider {
         }
     }
 
+    pub(super) const ALL: [Self; 8] = [
+        Self::Buildkite,
+        Self::ClaudeCode,
+        Self::Cloudflare,
+        Self::Codex,
+        Self::Github,
+        Self::GitlabCom,
+        Self::Linear,
+        Self::Mergify,
+    ];
+
     /// The environment names a run delivers to every step for a declared integration: the
     /// token and its file a runner offers an OAuth provider's grant token under, the
     /// variable a runner offers a coding agent's login as, and the token and its file a
@@ -139,14 +150,82 @@ impl IntegrationProvider {
     }
 }
 
-/// Whose credentials act for an integration: a member's or the
-/// organization's.
+/// The credential side a requirement admits.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum IntegrationAs {
     #[serde(rename = "member")]
     Member,
     #[serde(rename = "org")]
     Org,
+    #[serde(rename = "any")]
+    Any,
+}
+
+/// The effective credential side of each integration a workflow requires.
+pub type IntegrationRequirement = BTreeMap<IntegrationProvider, IntegrationAs>;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum IntegrationRequirementRefusal {
+    Undeclared,
+    SideWidened,
+}
+
+impl IntegrationRequirementRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Undeclared => "integration_undeclared",
+            Self::SideWidened => "integration_side_widened",
+        }
+    }
+}
+
+/// Resolve a root declaration (`parent: None`) or a stage override. A stage with no
+/// integration entries keeps the parent's providers. The result omits refused entries.
+pub(crate) fn effective_integration_requirement(
+    parent: Option<&IntegrationRequirement>,
+    requires: Option<&RootRequires>,
+) -> (
+    IntegrationRequirement,
+    BTreeMap<IntegrationProvider, IntegrationRequirementRefusal>,
+) {
+    let mut refused = BTreeMap::new();
+    let Some(requires) = requires else {
+        return (parent.cloned().unwrap_or_default(), refused);
+    };
+    let entries = &requires.integrations;
+    let providers: Vec<_> = if entries.is_empty() {
+        parent
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .copied()
+            .collect()
+    } else {
+        entries.keys().copied().collect()
+    };
+    let mut effective = BTreeMap::new();
+    for provider in providers {
+        let inherited = match parent {
+            None => IntegrationAs::Any,
+            Some(parent) => match parent.get(&provider) {
+                Some(&side) => side,
+                None => {
+                    refused.insert(provider, IntegrationRequirementRefusal::Undeclared);
+                    continue;
+                }
+            },
+        };
+        let side = entries
+            .get(&provider)
+            .and_then(|entry| entry.acting_as)
+            .or(requires.acting_as)
+            .unwrap_or(inherited);
+        if inherited == IntegrationAs::Any || inherited == side {
+            effective.insert(provider, side);
+        } else {
+            refused.insert(provider, IntegrationRequirementRefusal::SideWidened);
+        }
+    }
+    (effective, refused)
 }
 
 /// One entry of `requires.integrations`.

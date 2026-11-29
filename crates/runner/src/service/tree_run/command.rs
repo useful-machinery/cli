@@ -105,6 +105,8 @@ pub(in crate::service) struct UsefulCommand {
     pub(in crate::service) executable: PathBuf,
     /// What each command's environment is built from when it starts.
     pub(in crate::service) environment: CommandEnvironment,
+    /// The private resolver held for this tree run.
+    pub(in crate::service) step_credentials: Option<Arc<super::StepCredentialSocket>>,
     /// The run's activity, which counts each command in flight and which a setup's install
     /// or removal holds, so no command starts during one.
     pub(in crate::service) activity: Arc<RunActivity>,
@@ -157,6 +159,11 @@ impl UsefulCommand {
         match &self.disk_gate {
             Some(gate) => command.env(RUNNER_DISK_GATE_ENVIRONMENT, gate),
             None => command.env_remove(RUNNER_DISK_GATE_ENVIRONMENT),
+        };
+        let socket_name = super::super::step_credentials::SOCKET_ENVIRONMENT;
+        match &self.step_credentials {
+            Some(socket) => command.env(socket_name, socket.address()),
+            None => command.env_remove(socket_name),
         };
         command
             .env("USEFUL_HOME", &self.home)
