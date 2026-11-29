@@ -538,6 +538,8 @@ pub mod run_integration_source;
 pub use self::run_integration_source::RunIntegrationSource;
 pub mod run_interruption;
 pub use self::run_interruption::RunInterruption;
+pub mod run_kept_workspace;
+pub use self::run_kept_workspace::RunKeptWorkspace;
 pub mod run_linear_lifecycle;
 pub use self::run_linear_lifecycle::RunLinearLifecycle;
 pub mod run_linear_lifecycle_ownership_event;

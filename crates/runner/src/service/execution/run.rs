@@ -1098,7 +1098,7 @@ impl ExecutionJob {
         }
         // A tree run delivers no result set: the required field reads `failed` at
         // `preparation` for every finish, a succeeded one included, and means only that no set
-        // was delivered. The run-scoped home is removed on success.
+        // was delivered. The runner keeps the run-scoped home on success.
         let artifact_delivery = json!({
             "outcome": "failed",
             "phase": "preparation",
@@ -1141,7 +1141,10 @@ impl ExecutionJob {
                 // workspace stays retained and no boot fault is recorded.
                 let outcome = result.outcome();
                 let (diagnostic, disposition) = match result {
-                    TransportResult::Succeeded => (None, WorkspaceDisposition::Remove),
+                    TransportResult::Succeeded => (
+                        None,
+                        WorkspaceDisposition::Retain(RetentionReason::Succeeded),
+                    ),
                     TransportResult::Cancelled { .. } => (
                         None,
                         WorkspaceDisposition::Retain(RetentionReason::Cancelled),

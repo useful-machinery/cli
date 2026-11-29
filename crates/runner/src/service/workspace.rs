@@ -177,6 +177,7 @@ pub(super) enum CleanupResult {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RetentionReason {
+    Succeeded,
     Failed,
     Cancelled,
     Interrupted,
@@ -189,7 +190,8 @@ pub(super) enum RetentionReason {
 }
 
 impl RetentionReason {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
+        Self::Succeeded,
         Self::Failed,
         Self::Cancelled,
         Self::Interrupted,
@@ -203,6 +205,7 @@ impl RetentionReason {
 
     pub(super) const fn as_str(self) -> &'static str {
         match self {
+            Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Interrupted => "interrupted",
@@ -2516,14 +2519,17 @@ fn effective_disposition(
     credentials: &WorkflowGitTeardownReport,
 ) -> WorkspaceDisposition {
     match disposition {
-        WorkspaceDisposition::Retain(reason) => WorkspaceDisposition::Retain(reason),
-        WorkspaceDisposition::Remove if quiescence == ProcessQuiescence::Failed => {
+        WorkspaceDisposition::Remove | WorkspaceDisposition::Retain(RetentionReason::Succeeded)
+            if quiescence == ProcessQuiescence::Failed =>
+        {
             WorkspaceDisposition::Retain(RetentionReason::ProcessStopFailed)
         }
-        WorkspaceDisposition::Remove if !credentials.succeeded() => {
+        WorkspaceDisposition::Remove | WorkspaceDisposition::Retain(RetentionReason::Succeeded)
+            if !credentials.succeeded() =>
+        {
             WorkspaceDisposition::Retain(RetentionReason::CredentialTeardownFailed)
         }
-        WorkspaceDisposition::Remove => WorkspaceDisposition::Remove,
+        _ => disposition,
     }
 }
 
@@ -4691,6 +4697,64 @@ mod tests {
         assert_eq!(event["um.teardown.owned_processes_stopped"], false);
         assert_eq!(event["um.teardown.runner_credentials_removed"], true);
         assert_eq!(event["um.teardown.runner_credentials_revoked"], true);
+    }
+
+    #[test]
+    fn process_stop_failure_takes_precedence_over_successful_retention() {
+        let root = private_work_root();
+        let owner = WorkRootLease::acquire(root.path(), BOOT_A).unwrap();
+        let (recorder, capture) = crate::telemetry::test_recorder(BOOT_A);
+        let assignment = owner
+            .create_assignment_for_attempt(
+                ASSIGNMENT,
+                "run_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
+                Some(recorder),
+            )
+            .unwrap();
+
+        assert_eq!(
+            assignment
+                .release_pending(
+                    ProcessQuiescence::Failed,
+                    WorkspaceDisposition::Retain(RetentionReason::Succeeded),
+                )
+                .wait(),
+            CleanupResult::Retained
+        );
+        let event = capture
+            .records()
+            .into_iter()
+            .find(|event| event["event.name"] == "runner.workspace_retained")
+            .expect("retention diagnostic");
+        assert_eq!(
+            event["um.workspace.retention_reason"],
+            "process_stop_failed"
+        );
+    }
+
+    #[test]
+    fn a_credential_the_runner_could_not_remove_names_a_succeeded_run_only() {
+        let mut credential_left = WorkflowGitTeardownReport::no_issuance();
+        credential_left.local_state_destroyed = false;
+
+        assert_eq!(
+            effective_disposition(
+                WorkspaceDisposition::Retain(RetentionReason::Succeeded),
+                ProcessQuiescence::Proven,
+                &credential_left,
+            ),
+            WorkspaceDisposition::Retain(RetentionReason::CredentialTeardownFailed)
+        );
+        // Any other ending keeps the reason it was kept for.
+        assert_eq!(
+            effective_disposition(
+                WorkspaceDisposition::Retain(RetentionReason::Failed),
+                ProcessQuiescence::Failed,
+                &credential_left,
+            ),
+            WorkspaceDisposition::Retain(RetentionReason::Failed)
+        );
     }
 
     #[test]

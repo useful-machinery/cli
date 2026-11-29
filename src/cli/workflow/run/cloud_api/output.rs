@@ -431,7 +431,9 @@ fn write_cancel_context(
                 }
             )?;
         }
-        if let Some(delivery) = run.artifact_delivery.as_deref() {
+        if !super::is_definition_run(run)
+            && let Some(delivery) = run.artifact_delivery.as_deref()
+        {
             match delivery {
                 RunArtifactDelivery::RunArtifactDeliverySucceeded(delivery) => {
                     writeln!(

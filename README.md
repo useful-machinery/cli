@@ -1991,13 +1991,14 @@ run that continues an earlier attempt on this runner is still taken. With a mini
 the disk is never low. The runner writes a `runner.disk_space` record to its log when the
 disk turns low and when it recovers.
 
-The runner keeps the directory of a run that failed, was cancelled or was interrupted in
-its work root, so that `useful workflow run retry --from` can continue it, and removes those
-kept directories itself. When it starts, after a run ends and at least once an hour, while none
-of its runs is working, it removes the ones older than 14 days and then, oldest first, the
-ones beyond 50 GiB in total, always leaving the newest. This covers the directories earlier
-runner processes left in the work root. An optional `keptRuns` member of the configuration,
-the runner home's `config.json` included, sets other bounds, and `null` turns one off:
+The runner keeps the directory of a run that succeeded, failed, was cancelled or was
+interrupted in its work root. For a run eligible to continue, `useful workflow run retry
+--from` uses its kept workspace. When the runner starts, after a run ends and at least once
+an hour, while none of its runs is working, it removes the directories older than 14 days
+and then, oldest first, the ones beyond 50 GiB in total, always leaving the newest. This
+covers the directories earlier runner processes left in the work root. An optional
+`keptRuns` member of the configuration, the runner home's `config.json` included, sets
+other bounds, and `null` turns one off:
 
 ```json
 "keptRuns": { "maximumAgeDays": 30, "maximumTotalBytes": null }
@@ -2189,10 +2190,11 @@ or `USEFUL_RUNNER_JOIN_KEY`, it rejoins once it holds no work: it joins the key'
 new runner, named as the old runner was when no runner has taken that name, replaces its
 enrolled state with the new runner's, reports the new runner's ID, name, pool and
 credential ID on standard error, and serves as that runner in the same process. The
-workspaces the host kept for failed runs under the old runner stay in its work root until
-the new runner's kept-run bounds or the operator remove them, and those runs can no longer be continued. The new
-runner starts with no kept workspace of its own; as any runner does, it removes the
-workspaces of its successful runs and keeps the others for `useful workflow run retry --from`. A lost
+workspaces the host kept under the old runner stay in its work root until the new runner's
+kept-run bounds or the operator remove them, and those runs can no longer be continued. The
+new runner starts with no kept workspace of its own; as any runner does, it keeps the
+workspaces of the runs it then takes, and a kept run that can continue is continued with
+`useful workflow run retry --from`. A lost
 answer is retried as the same join, and a later start with the same key resends it, so a
 host never makes two runners from one rejoin. Cloud does not replace a runner it still
 holds: a runner an owner disabled, or whose credential was revoked, is not replaced, and a

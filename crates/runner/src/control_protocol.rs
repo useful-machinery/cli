@@ -2039,6 +2039,7 @@ pub struct KeptRunsBounds {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeptReason {
+    Succeeded,
     Released,
     Failed,
     Cancelled,
@@ -4811,7 +4812,7 @@ mod tests {
                 kept_workspace(
                     &["abc"],
                     Some(("abc", "abc")),
-                    KeptReason::Failed,
+                    KeptReason::Succeeded,
                     86_400,
                     Some(1_048_576),
                     KeptWorkspaceState::Kept,
@@ -5154,7 +5155,7 @@ mod tests {
                 value["kept"]["workspaces"][0]["directories"] = serde_json::json!([]);
             }),
             ("unknown reason", |value| {
-                value["kept"]["workspaces"][0]["reason"] = "succeeded".into();
+                value["kept"]["workspaces"][0]["reason"] = "unknown_reason".into();
             }),
             ("relative cache", |value| {
                 value["kept"]["buildCaches"][1]["path"] = "cache".into();

@@ -1080,12 +1080,28 @@ pub(in crate::cli) fn write_run_sources_through_continuation(
     Ok(())
 }
 
-/// A Cloud run's artifact delivery and when it was created and last updated.
+fn is_definition_run(run: &Run) -> bool {
+    matches!(run.definition, Some(Some(_)))
+}
+
+/// A Cloud run's artifact delivery, definition-run output, and timestamps.
 pub(in crate::cli) fn write_run_delivery_and_times(
     out: &mut impl Write,
     run: &Run,
 ) -> anyhow::Result<()> {
     writeln!(out, "\nartifact delivery:")?;
+    if is_definition_run(run) {
+        writeln!(out, "  a definition run delivers no artifact set")?;
+        write_definition_run_output(out, run)?;
+    } else {
+        write_path_run_delivery(out, run)?;
+    }
+    writeln!(out, "\ncreated: {}", run.created_at)?;
+    writeln!(out, "updated: {}", run.updated_at)?;
+    Ok(())
+}
+
+fn write_path_run_delivery(out: &mut impl Write, run: &Run) -> anyhow::Result<()> {
     match run.artifact_delivery.as_deref() {
         None => writeln!(out, "  none")?,
         Some(RunArtifactDelivery::RunArtifactDeliverySucceeded(delivery)) => {
@@ -1108,9 +1124,44 @@ pub(in crate::cli) fn write_run_delivery_and_times(
             writeln!(out, "  code: {}", enum_text(&delivery.code)?)?;
         }
     }
-    writeln!(out, "\ncreated: {}", run.created_at)?;
-    writeln!(out, "updated: {}", run.updated_at)?;
     Ok(())
+}
+
+fn write_definition_run_output(out: &mut impl Write, run: &Run) -> io::Result<()> {
+    writeln!(out, "\noutput:")?;
+    if let Some(Some(workspace)) = &run.kept_workspace {
+        let placement = run
+            .observation
+            .as_deref()
+            .and_then(|observation| observation.placement.as_deref())
+            .filter(|placement| placement.runner_id == workspace.runner_id);
+        let runner = match placement {
+            Some(placement) => format!(
+                "{} ({})",
+                visible_text(&placement.runner_name),
+                workspace.runner_id
+            ),
+            None => workspace.runner_id.clone(),
+        };
+        writeln!(
+            out,
+            "  kept workspace: {} on {runner}",
+            visible_text(&workspace.execution_root)
+        )?;
+        writeln!(
+            out,
+            "  reported at: {} · the runner host removes the directory under its kept-run bounds",
+            workspace.reported_at
+        )?;
+    } else {
+        writeln!(out, "  no kept workspace was reported")?;
+        writeln!(out, "  reported at: none")?;
+    }
+    writeln!(
+        out,
+        "  record: useful workflow run record download {} --output DIRECTORY",
+        run.id
+    )
 }
 
 /// A Cloud run's Linear lifecycle binding with its latest update, when it has

@@ -3201,7 +3201,7 @@ async fn an_offer_is_taken_while_the_held_run_waits_and_each_run_ends_alone() {
     ));
     assert_eq!(chosen_outcome(&first_reports).as_deref(), Some("landed"));
     wait_for_assignment_settled(&mut fixture.manager, &first.assignment_id).await;
-    assert!(!first_directory.exists());
+    assert!(first_directory.join("workspace").is_dir());
     assert!(second_directory.is_dir());
     assert!(second_directory.join("workspace").is_dir());
     assert_eq!(
@@ -9299,6 +9299,39 @@ fn acknowledge_retention(manager: &mut AssignmentManager) {
     }
 }
 
+#[tokio::test]
+async fn a_succeeded_tree_run_reports_and_keeps_its_workspace_and_home() {
+    let mut fixture = fixture(TREE_DIGEST, "exited", "\"landed\"");
+    let reports = execute(&mut fixture).await;
+    let settled = settled_observations(&mut fixture.manager).await;
+
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, .. })
+            if outcome["outcome"] == "succeeded"),
+        "{reports:#?}"
+    );
+    let assignment = fixture
+        ._temporary
+        .path()
+        .join("work")
+        .join(BOOT)
+        .join(&fixture.offer.assignment_id);
+    let workspace = assignment.join("workspace");
+    assert_eq!(
+        retention_reports(&settled),
+        [(
+            fixture.offer.assignment_id.clone(),
+            fixture.offer.attempt_id.clone(),
+            workspace.to_str().unwrap().to_owned(),
+        )]
+    );
+    assert!(workspace.is_dir());
+    assert!(assignment.join("private/home").is_dir());
+    let record = fs::read_to_string(assignment.join(".useful-runner-serve-attempt-v1")).unwrap();
+    assert!(record.lines().any(|line| line == "disposition=succeeded"));
+    assert!(!cleanup_failed(&mut fixture.manager));
+}
+
 /// Runs the fixture's first attempt to its terminal report, acknowledges it and its
 /// retention report, and returns the workspace the report names.
 async fn retained_first_attempt(fixture: &mut Fixture) -> PathBuf {
@@ -9434,13 +9467,19 @@ async fn continuation_offer_adopts_the_retained_run_and_resumes_it_from_the_name
     assert_eq!(outcome["outcome"], "succeeded");
     assert_eq!(exit.chosen_outcome.as_deref(), Some("landed"));
 
-    // A succeeded continuation releases what it claimed as a path continuation does: the
-    // retained workspace and its own directory go, and nothing is reported retained.
+    // A succeeded continuation keeps its own directory and the workspace it adopted.
     let settled = settled_observations(&mut fixture.manager).await;
-    assert_eq!(retention_reports(&settled), []);
+    assert_eq!(
+        retention_reports(&settled),
+        [(
+            next.assignment_id.clone(),
+            next.attempt_id.clone(),
+            workspace.to_str().unwrap().to_owned(),
+        )]
+    );
     assert!(!cleanup_failed(&mut fixture.manager));
-    assert!(!workspace.exists());
-    assert!(!assignment_directory(&workspace, &next.assignment_id).exists());
+    assert!(workspace.is_dir());
+    assert!(assignment_directory(&workspace, &next.assignment_id).is_dir());
 }
 
 // A continuation that adopts a tree run on a GitHub project resumes it with the runner's Git

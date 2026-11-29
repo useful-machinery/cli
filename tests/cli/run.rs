@@ -2691,13 +2691,20 @@ fn cancellation_signal_after_acceptance_stops_observation_without_new_post() {
 #[test]
 fn cancellation_observation_failure_retains_reconciliation_identity_without_post_retry() {
     let key = "accepted-then-forbidden-key";
-    for json in [true, false] {
+    for (json, definition) in [(true, false), (false, false), (false, true)] {
         let mut run = run_body_with_state("interrupted");
         run["interruption"]["cause"] = serde_json::json!("execution_lease_expired");
         run["interruption"]["leaseLoss"] = serde_json::json!("lease_revoked_by_cloud");
-        run["artifactDelivery"] = serde_json::json!({
-            "state": "failed", "phase": "upload", "code": "carrier_upload_failed"
-        });
+        if definition {
+            run["definition"] = workflow_run_cloud::definition_run()["definition"].clone();
+            run["artifactDelivery"] = serde_json::json!({
+                "state": "failed", "phase": "preparation", "code": "delivery_internal_failure"
+            });
+        } else {
+            run["artifactDelivery"] = serde_json::json!({
+                "state": "failed", "phase": "upload", "code": "carrier_upload_failed"
+            });
+        }
         let pending = cancellation_envelope("pending", "graceful", run);
         let (server, _directory, credential_path) = prepared_run(vec![
             unwaiting_read(),
@@ -2745,12 +2752,18 @@ fn cancellation_observation_failure_retains_reconciliation_identity_without_post
                 "effective mode: not applied",
                 "run state: interrupted",
                 "stop confirmed: yes",
-                "artifact delivery: failed (upload: carrier_upload_failed)",
             ] {
                 assert!(
                     report.lines().any(|line| line == field),
                     "missing {field} in {report}"
                 );
+            }
+            if definition {
+                assert!(!report.contains("artifact delivery: failed"), "{report}");
+            } else {
+                assert!(report.lines().any(
+                    |line| line == "artifact delivery: failed (upload: carrier_upload_failed)"
+                ));
             }
             let mut lines = report.lines();
             assert!(lines.any(|line| line == "interruption cause: execution_lease_expired"));
@@ -8547,6 +8560,72 @@ mod workflow_run_cloud {
         );
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         output
+    }
+
+    #[test]
+    fn cloud_show_tells_a_definition_run_where_its_output_is() {
+        let runner_id = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
+        let runner_name = "build-runner";
+        let execution_root = "/var/lib/useful-runner/work/rbt_01k0z6r1w8f4jy2m7q9v3x5abc/asn_01k0z6r1w8f4jy2m7q9v3x5abc";
+        let reported_at = "2026-08-10T12:05:00Z";
+        let mut run = definition_run();
+        run["artifactDelivery"] = serde_json::json!({
+            "state": "failed", "phase": "preparation", "code": "delivery_internal_failure"
+        });
+        run["keptWorkspace"] = serde_json::json!({
+            "runnerId": runner_id, "executionRoot": execution_root, "reportedAt": reported_at,
+        });
+        run["observation"] = serde_json::json!({
+            "observedAt": reported_at,
+            "placement": {
+                "runnerId": runner_id, "runnerName": runner_name,
+                "poolId": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc", "poolName": "build",
+            },
+            "assignment": null, "lastTransition": null, "lastDecline": null,
+        });
+
+        let text = String::from_utf8(shown(run.clone(), &[]).stdout).unwrap();
+        for detail in [
+            "state: failed",
+            "phase: preparation",
+            "delivery_internal_failure",
+        ] {
+            assert!(!text.contains(detail), "{detail} in {text}");
+        }
+        let (_, delivery) = reported_list(&text, "artifact delivery").unwrap();
+        assert!(
+            delivery.iter().any(|line| line.contains("no artifact set")),
+            "{text}"
+        );
+        let workspace = reported(&text, "kept workspace").unwrap();
+        for fact in [execution_root, runner_name, runner_id] {
+            assert!(workspace.contains(fact), "{fact} missing from {workspace}");
+        }
+        assert!(
+            reported(&text, "reported at")
+                .unwrap()
+                .contains(reported_at)
+        );
+        let command = format!("useful workflow run record download {RUN_ID} --output DIRECTORY");
+        assert!(reported(&text, "record").unwrap().contains(&command));
+
+        let output = shown(run.clone(), &["--json"]);
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        for field in ["keptWorkspace", "artifactDelivery"] {
+            assert_eq!(document["run"][field], run[field]);
+        }
+
+        run["observation"]["placement"]["runnerId"] =
+            serde_json::json!("rnr_01k0z6r1w8f4jy2m7q9v3x5abd");
+        let text = String::from_utf8(shown(run.clone(), &[]).stdout).unwrap();
+        let workspace = reported(&text, "kept workspace").unwrap();
+        assert!(workspace.contains(runner_id), "{workspace}");
+        assert!(!workspace.contains(runner_name), "{workspace}");
+
+        run["keptWorkspace"] = serde_json::Value::Null;
+        let text = String::from_utf8(shown(run, &[]).stdout).unwrap();
+        assert!(text.contains("no kept workspace was reported"), "{text}");
+        assert!(reported(&text, "record").unwrap().contains(&command));
     }
 
     /// The value of the human report's `questions:` line and the indented lines after it,

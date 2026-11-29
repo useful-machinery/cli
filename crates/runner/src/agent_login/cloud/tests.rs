@@ -1601,13 +1601,9 @@ fn a_cloud_without_the_routes_or_failing_is_unavailable_with_its_status() {
 
     let unavailable = CloudFailure::Transport;
 
-    let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let endpoint = Url::parse(&format!(
-        "ws://{}/v1/runner/connect",
-        closed.local_addr().unwrap()
-    ))
-    .unwrap();
-    drop(closed);
+    let refused = useful_test_support::RefusedPort::hold();
+    let address = refused.address();
+    let endpoint = Url::parse(&format!("ws://{address}/v1/runner/connect")).unwrap();
     assert_eq!(
         client(&endpoint).status(&status_request()),
         Err(unavailable)

@@ -951,6 +951,7 @@
         "attemptId": { "type": "string", "pattern": "^atm_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
         "reason": {
           "enum": [
+            "succeeded",
             "failed",
             "cancelled",
             "interrupted",

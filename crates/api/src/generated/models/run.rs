@@ -94,6 +94,14 @@ pub struct Run {
         skip_serializing_if = "Option::is_none"
     )]
     pub credential_sources: Option<Option<Box<models::RunCredentialSources>>>,
+    /// The runner's report of the workspace it kept when the current attempt ended. The host's kept-run bounds or `useful runner prune` may remove the directory later without Cloud knowing. Null when no kept workspace was reported, including by a runner whose release keeps none for a succeeded run, or when the runner reported the workspace released.
+    #[serde(
+        rename = "keptWorkspace",
+        default,
+        with = "crate::nullable::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kept_workspace: Option<Option<Box<models::RunKeptWorkspace>>>,
     /// The integration records of the newest credential-source report Cloud recorded for the run: one entry for each integration the run's workflow declares, in bytewise order of `integration`. Absent, never null or empty, for every other run: one whose workflow declares no integrations, one no runner has reported for, one by `workflowPath`, and one whose workflow tree was sealed before Cloud kept its declaration.
     #[serde(rename = "integrationSources", skip_serializing_if = "Option::is_none")]
     pub integration_sources: Option<Vec<models::RunIntegrationSource>>,
@@ -227,6 +235,7 @@ impl Run {
             owner: None,
             routing: None,
             credential_sources: None,
+            kept_workspace: None,
             integration_sources: None,
             workflow_outcome: None,
             workflow_state: None,

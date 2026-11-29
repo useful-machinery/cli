@@ -896,6 +896,7 @@ const fn kept_bound(bound: PruneBound) -> KeptBound {
 
 const fn kept_reason(reason: RetentionReason) -> KeptReason {
     match reason {
+        RetentionReason::Succeeded => KeptReason::Succeeded,
         RetentionReason::Failed => KeptReason::Failed,
         RetentionReason::Cancelled => KeptReason::Cancelled,
         RetentionReason::Interrupted => KeptReason::Interrupted,

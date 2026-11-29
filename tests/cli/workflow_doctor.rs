@@ -1220,13 +1220,9 @@ fn workflow_doctor_not_signed_in_asks_nothing_and_needs_a_session_for_a_runner()
 #[test]
 fn workflow_doctor_ends_without_a_report_when_cloud_cannot_be_reached() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
-    // A listener that is gone: nothing answers at its address.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("listener should bind");
-    let address = closed
-        .local_addr()
-        .expect("listener should have an address");
-    drop(closed);
-    let unreachable_url = format!("http://{address}/api");
+    // Keep the port reserved so connections are refused throughout the request.
+    let refused = useful_test_support::RefusedPort::hold();
+    let unreachable_url = format!("http://{}/api", refused.address());
     let signed_in = Deployment::new(Vec::new(), false);
     write_credential_fixture_for_deployment(
         &signed_in.credential,

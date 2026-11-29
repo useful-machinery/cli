@@ -1618,12 +1618,14 @@ mod tests {
                 if respond {
                     stream.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 23\r\n\r\nsecret provider message").unwrap();
                 }
+                listener
             });
             let result = loopback_upload(&spec, address).run();
             // Unblock accept if the client failed before connecting; this connection
             // cannot make a failed PUT succeed because its result is already fixed.
+            // The server returns the listener so the port stays bound through this connection.
             let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
-            server.join().unwrap();
+            drop(server.join().unwrap());
             let diagnostic = result.unwrap().unwrap();
             if respond {
                 assert_eq!(

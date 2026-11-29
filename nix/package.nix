@@ -1,6 +1,6 @@
 {
-  # Defaults to the hash part of the source fileset's store path, so the
-  # identity changes with the CLI source and with nothing else.
+  # Defaults to the hash part of the release source's store path, so the
+  # identity changes with the files the release binary builds from.
   buildIdentity ? null,
   cacert,
   cargo-nextest,
@@ -18,31 +18,46 @@
 }:
 
 let
-  sourceFiles = [
-    ../.config/nextest.toml
+  releaseFiles = [
     ../Cargo.lock
     ../Cargo.toml
     ../crates
-    ../docs/command-migration.md
     ../docs/workflow-v1.md
-    ../examples
     ../schemas
     ../src
-    ../tests
     ../vendor
+  ];
+
+  processDriverFiles = [
+    ../tests/.config
+    ../tests/Cargo.lock
+    ../tests/Cargo.toml
+    ../tests/cli
+    ../tests/cli.rs
+  ];
+
+  # Keep the workspace test tree whole apart from the standalone process suite
+  # and native-free checks. Workspace tests also read the guides and examples.
+  testFiles = releaseFiles ++ [
+    ../.config/nextest.toml
+    ../docs/command-migration.md
+    ../docs/output-style.md
+    ../examples
+    (lib.fileset.difference ../tests (
+      lib.fileset.unions (processDriverFiles ++ [ ../tests/native-free ])
+    ))
   ];
 
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions sourceFiles;
+    fileset = lib.fileset.unions releaseFiles;
   };
 
-  # The grammar suite reads the output-style guide's verb lexicon;
-  # the binary does not, so the guide joins only the test source and an edit to
-  # it leaves the package and its build identity unchanged.
+  # Use the same workspace test source to build the tests and run nextest so
+  # Cargo can reuse the artifacts against its recorded source paths.
   testSrc = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions (sourceFiles ++ [ ../docs/output-style.md ]);
+    fileset = lib.fileset.unions testFiles;
   };
 
   resolvedBuildIdentity =
@@ -171,13 +186,7 @@ let
     // {
       src = lib.fileset.toSource {
         root = ../.;
-        fileset = lib.fileset.unions (
-          sourceFiles
-          ++ [
-            ../clippy.toml
-            ../docs/output-style.md
-          ]
-        );
+        fileset = lib.fileset.unions (testFiles ++ [ ../clippy.toml ]);
       };
       cargoArtifacts = testCargoArtifacts;
       cargoExtraArgs = "--locked --workspace";
@@ -201,13 +210,7 @@ let
       // {
         src = lib.fileset.toSource {
           root = ../.;
-          fileset = lib.fileset.unions (
-            sourceFiles
-            ++ [
-              ../docs/output-style.md
-              ../scripts/test-e2e
-            ]
-          );
+          fileset = lib.fileset.unions (testFiles ++ processDriverFiles ++ [ ../scripts/test-e2e ]);
         };
         cargoArtifacts = testCargoArtifacts;
         cargoVendorDir = craneLib.vendorMultipleCargoDeps {
@@ -233,7 +236,7 @@ let
   # Keep the implementation out of the driver's build sandbox. The executable
   # enters separately below, just as a rewrite candidate would.
   e2eSourceFiles = [
-    ../tests
+    (lib.fileset.difference ../tests ../tests/native-free)
     ../scripts/test-e2e
     ../docs/command-migration.md
     ../docs/workflow-v1.md

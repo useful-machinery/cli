@@ -132,14 +132,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registration_drain_reports_a_closed_listener_as_unreachable() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let endpoint = Url::parse(&format!(
-            "ws://{}/v1/runner/connect",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
-        drop(listener);
+    async fn registration_drain_reports_a_refused_connection_as_unreachable() {
+        let refused = useful_test_support::RefusedPort::hold();
+        let address = refused.address();
+        let endpoint = Url::parse(&format!("ws://{address}/v1/runner/connect")).unwrap();
         let target = Target::new(&endpoint, &test_credential()).unwrap();
         assert_eq!(drain(target).await, Err(ControlError::CloudUnreachable));
     }
