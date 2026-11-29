@@ -337,8 +337,7 @@ impl MemberStatus {
     }
 }
 
-/// The command or step a member's next action names, each a `useful account credential` command or
-/// `useful runner sync`. Waiting for a runner names none.
+/// The command or step a member's next action names. Waiting for a runner names none.
 fn member_step(next_action: NextAction, subject: Subject<'_>) -> Option<String> {
     match (next_action, subject) {
         (NextAction::Reconnect, Subject::AgentLogin { provider, .. }) => Some(format!(
@@ -376,7 +375,7 @@ fn member_step(next_action: NextAction, subject: Subject<'_>) -> Option<String> 
             "the runner holds another login for this coding agent. Its owner can end that authorization with `useful account credential deauthorize CREDENTIAL --runner RUNNER --yes`".to_owned(),
         ),
         (NextAction::ResolveServiceLogin, _) => Some(
-            "the runner's service uses its own login; remove it from the service's environment or home to use the credential"
+            "the runner leaves this coding agent to its service's own login and does not install the credential. Credential mode `host` always skips installation. An owner of the runner's organization changes the mode with `useful runner credentials`"
                 .to_owned(),
         ),
         _ => None,

@@ -601,10 +601,9 @@ fn sync_exits_4_before_cloud_has_first_welcomed_the_runner() {
     }
 }
 
-// on a runner that goes by `host` the sync prints the mode
-// after the readiness and exits 0, and beside `foreign_login` it names the command an
-// owner changes the mode with rather than the step the line names with no mode; the
-// projection in `--json` does not change.
+// In `host` mode sync prints the mode after the readiness and exits 0.
+// Both `foreign_login` steps name the command an owner uses to change the mode.
+// The `host` step identifies the active mode, and `--json` reports the mode and readiness.
 #[test]
 fn sync_on_a_runner_that_goes_by_host_prints_the_mode_and_exits_0() {
     let (output, request) = sync_against(SYNC, SYNCED_IN_HOST.to_vec(), &[]);
@@ -640,7 +639,7 @@ fn sync_on_a_runner_that_goes_by_host_prints_the_mode_and_exits_0() {
     let step_with_no_mode = printed_step(&no_mode, "codex", "resolve_service_login");
     assert_ne!(step, step_with_no_mode, "{stdout}");
     assert!(
-        !step_with_no_mode.contains("`useful runner credentials`"),
+        step_with_no_mode.contains("`useful runner credentials`"),
         "{no_mode}"
     );
 

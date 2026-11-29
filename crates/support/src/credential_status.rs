@@ -70,7 +70,7 @@ pub enum NextAction {
     /// Check that the deployment serves the provider for the runner's
     /// operating system.
     CheckTarget,
-    /// Remove the service's own login, or keep using it.
+    /// The runner's credential mode leaves the coding agent's login to the service.
     ResolveServiceLogin,
     /// End the other login's authorization on the runner.
     ResolveRunnerConflict,

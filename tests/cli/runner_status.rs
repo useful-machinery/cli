@@ -837,8 +837,8 @@ fn runner_status_prints_the_credential_mode_the_runner_goes_by() {
     assert!(credential_mode_lines(&stdout).is_empty(), "{stdout}");
 }
 
-// beside a coding agent's `foreign_login` on a runner that goes
-// by `host`, the step names the mode's command; with no mode the line is as it was.
+// Both `foreign_login` steps name the command an owner uses to change the credential mode.
+// The `host` step identifies the active mode.
 #[test]
 fn runner_status_names_the_credential_mode_beside_foreign_login_in_host() {
     let in_host = run_status_with_response(
@@ -865,7 +865,7 @@ fn runner_status_names_the_credential_mode_beside_foreign_login_in_host() {
         "{in_host}"
     );
     assert!(
-        !step(&no_mode).contains("`useful runner credentials`"),
+        step(&no_mode).contains("`useful runner credentials`"),
         "{no_mode}"
     );
     assert_ne!(step(&in_host), step(&no_mode), "{in_host}");

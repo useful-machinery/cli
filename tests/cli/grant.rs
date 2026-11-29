@@ -653,6 +653,29 @@ fn show_prints_a_native_grants_exchange_and_ended_authorizations() {
     );
 }
 
+#[test]
+fn show_prints_the_credential_mode_command_for_a_foreign_login() {
+    let mut grant = native_grant_in_use();
+    grant["authorizations"][0]["report"] = serde_json::json!({
+        "state": "foreign_login",
+        "reportedAt": "2026-11-02T10:07:00Z"
+    });
+    let (server, _directory, credential) = prepared(vec![one(&grant), organization()]);
+    let output = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID]);
+    server.finish();
+
+    assert_eq!(output.status.code(), Some(0));
+    let text = stdout(&output);
+    let next_action = text
+        .lines()
+        .find(|line| line.contains("next action: resolve_service_login"))
+        .unwrap_or_else(|| panic!("missing resolve_service_login next action in\n{text}"));
+    assert!(
+        next_action.contains("`useful runner credentials`"),
+        "{next_action}"
+    );
+}
+
 // A runner authorized again keeps its last ended authorization listed, with its removal
 // state, beside the one in force.
 #[test]

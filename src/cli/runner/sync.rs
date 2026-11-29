@@ -328,9 +328,8 @@ pub(super) struct Login<'a> {
     pub(super) id: Option<&'a str>,
 }
 
-/// The command or step a runner's next action names, each command a `useful account credential`
-/// one or `useful runner sync`. Reconnecting a login is the agent login's owner's to do, not the
-/// runner operator's, so that names the agent login.
+/// The command or step a runner's next action names. A reconnect command names the agent
+/// login, which only its owner can reconnect.
 pub(super) fn runner_step(status: CredentialStatus, login: Option<Login<'_>>) -> Option<String> {
     let id = login.as_ref().and_then(|login| login.id);
     let credential = id.map_or_else(
@@ -353,7 +352,7 @@ pub(super) fn runner_step(status: CredentialStatus, login: Option<Login<'_>>) ->
                 .to_owned(),
         ),
         NextAction::ResolveServiceLogin => Some(
-            "the service's own login is in use; remove it from the service's environment or home to use the credential"
+            "the runner leaves this coding agent to the service's own login and installs no credential. Credential mode `host` always skips installation. An owner changes the mode with `useful runner credentials`"
                 .to_owned(),
         ),
         NextAction::None

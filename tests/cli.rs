@@ -2518,6 +2518,19 @@ fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
 
     // The host's own login is in use: the check passes and names it.
     record_codex_readiness(runner_directory.path(), "foreign_login");
+    let foreign_login = run(&with_config);
+    assert!(foreign_login.status.success(), "{foreign_login:?}");
+    let stdout = String::from_utf8_lossy(&foreign_login.stdout);
+    let codex = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("codex credential:"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        codex.contains("next action resolve_service_login"),
+        "{stdout}"
+    );
+    assert!(codex.contains("`useful runner credentials`"), "{stdout}");
+
     let json = run(&[with_config.as_slice(), &["--json"]].concat());
     assert!(json.status.success(), "{json:?}");
     let report: serde_json::Value =
