@@ -1940,7 +1940,7 @@ fn run_show_reports_the_run_actor() {
 
 // `useful workflow run show` prints, after the run's actor, one line for each provider of the
 // run's credential sources, naming the organization's GitHub App installation for an
-// `org_connection` source, none for a run that records none, and passes the member and the
+// `org_integration` source, none for a run that records none, and passes the member and the
 // source through in JSON.
 #[test]
 fn run_show_reports_each_providers_credential_source() {
@@ -1950,8 +1950,8 @@ fn run_show_reports_each_providers_credential_source() {
         "recordedAt": "2026-11-17T11:00:00Z",
         "sources": [
             {"provider": "github", "source": "host", "principalId": null},
-            {"provider": "linear", "source": "grant", "principalId": principal},
-            {"provider": "codex", "source": "grant", "principalId": null},
+            {"provider": "linear", "source": "credential", "principalId": principal},
+            {"provider": "codex", "source": "credential", "principalId": null},
         ],
     });
     for (value, expected) in [
@@ -1959,15 +1959,15 @@ fn run_show_reports_each_providers_credential_source() {
             sources.clone(),
             vec![
                 "credential github: host".to_owned(),
-                format!("credential linear: grant of {principal}"),
-                "credential codex: grant".to_owned(),
+                format!("credential linear: member credential of {principal}"),
+                "credential codex: member credential".to_owned(),
             ],
         ),
         (
             serde_json::json!({
                 "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "recordedAt": "2026-11-17T11:00:00Z",
-                "sources": [{"provider": "github", "source": "org_connection", "principalId": null}],
+                "sources": [{"provider": "github", "source": "org_integration", "principalId": null}],
             }),
             vec!["credential github: the organization's GitHub App installation".to_owned()],
         ),
@@ -2019,15 +2019,15 @@ fn run_show_reports_each_providers_credential_source() {
 
 // `useful workflow run show` prints, after the credential lines, one line for each entry of the
 // run's integration sources in the API's order, naming the organization's GitHub App
-// installation and the member who authorized it for an `org_connection` source, none for a run
+// installation and the member who authorized it for an `org_integration` source, none for a run
 // without the member, and passes the member through in JSON as received or omitted.
 #[test]
 fn run_show_reports_each_declared_integrations_source() {
     let principal = "prn_01k0z6r1w8f4jy2m7q9v3x5abd";
     let integrations = serde_json::json!([
-        {"integration": "github", "actedAs": "member", "connectedBy": principal, "source": "grant", "tokenVersion": null},
+        {"integration": "github", "actedAs": "member", "connectedBy": principal, "source": "credential", "tokenVersion": null},
         {"integration": "linear", "actedAs": null, "connectedBy": null, "source": "host", "tokenVersion": null},
-        {"integration": "claude_code", "actedAs": "member", "connectedBy": null, "source": "grant", "tokenVersion": null},
+        {"integration": "claude_code", "actedAs": "member", "connectedBy": null, "source": "credential", "tokenVersion": null},
         {"integration": "codex", "actedAs": null, "connectedBy": null, "source": null, "tokenVersion": null},
         {"integration": "mergify", "actedAs": "org", "connectedBy": null, "source": "token", "tokenVersion": 2},
     ]);
@@ -2044,7 +2044,7 @@ fn run_show_reports_each_declared_integrations_source() {
         ),
         (
             Some(serde_json::json!([
-                {"integration": "github", "actedAs": "org", "connectedBy": principal, "source": "org_connection", "tokenVersion": null},
+                {"integration": "github", "actedAs": "org", "connectedBy": principal, "source": "org_integration", "tokenVersion": null},
             ])),
             vec![format!(
                 "integration github: the organization's GitHub App installation, authorized by {principal}"
@@ -2052,7 +2052,7 @@ fn run_show_reports_each_declared_integrations_source() {
         ),
         (
             Some(serde_json::json!([
-                {"integration": "github", "actedAs": "org", "connectedBy": null, "source": "org_connection", "tokenVersion": null},
+                {"integration": "github", "actedAs": "org", "connectedBy": null, "source": "org_integration", "tokenVersion": null},
             ])),
             vec!["integration github: the organization's GitHub App installation".to_owned()],
         ),
@@ -2063,7 +2063,7 @@ fn run_show_reports_each_declared_integrations_source() {
         body["credentialSources"] = serde_json::json!({
             "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
             "recordedAt": "2026-11-17T11:00:00Z",
-            "sources": [{"provider": "github", "source": "grant", "principalId": principal}],
+            "sources": [{"provider": "github", "source": "credential", "principalId": principal}],
         });
         if let Some(value) = &value {
             body["integrationSources"] = value.clone();
@@ -4083,7 +4083,7 @@ fn run_wait_decodes_gitlab_merge_request_failure_phase() {
     let mut failed = automatic_publication("no_changes");
     failed["providerKind"] = serde_json::json!("gitlab");
     failed["target"]["fullName"] = serde_json::json!("group/subgroup/project");
-    failed["target"]["gitlabConnectionId"] = serde_json::json!("glc_01k0z6r1w8f4jy2m7q9v3x5abc");
+    failed["target"]["gitlabIntegrationId"] = serde_json::json!("glc_01k0z6r1w8f4jy2m7q9v3x5abc");
     failed["target"]["instanceUrl"] = serde_json::json!("https://gitlab.com");
     failed["providerActor"] = serde_json::Value::Null;
     failed["providerAuthorityGeneration"] = serde_json::Value::Null;
@@ -5981,7 +5981,7 @@ fn linear_lifecycle_body(state: &str, code: Option<&str>) -> serde_json::Value {
     let mut view = serde_json::json!({
         "triggerId": LIFECYCLE_TRIGGER_ID,
         "configurationVersion": 1,
-        "connectionId": LIFECYCLE_CONNECTION_ID,
+        "integrationId": LIFECYCLE_CONNECTION_ID,
         "workspaceId": LIFECYCLE_WORKSPACE_ID,
         "issueId": LIFECYCLE_ISSUE_ID,
         "ownershipState": state,
@@ -6022,7 +6022,7 @@ fn lifecycle_identity_lines(indent: &str) -> Vec<String> {
     vec![
         format!("{indent}trigger: {LIFECYCLE_TRIGGER_ID}"),
         format!("{indent}configuration version: 1"),
-        format!("{indent}connection: {LIFECYCLE_CONNECTION_ID}"),
+        format!("{indent}integration: {LIFECYCLE_CONNECTION_ID}"),
         format!("{indent}workspace: {LIFECYCLE_WORKSPACE_ID}"),
         format!("{indent}issue: {LIFECYCLE_ISSUE_ID}"),
     ]
@@ -6030,18 +6030,26 @@ fn lifecycle_identity_lines(indent: &str) -> Vec<String> {
 
 #[test]
 fn linear_lifecycle_show_writes_the_view_unchanged_and_one_line_per_member() {
-    let view = linear_lifecycle_body("skipped", Some("team_unmapped"));
-    let (output, server) = linear_lifecycle_show(Some(view.clone()), true);
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty());
-    let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(shown["command"], "useful workflow run show");
-    assert_eq!(shown["outcome"], "shown");
-    assert_eq!(shown["run"]["linearLifecycle"], view);
-    let request = server.finish().remove(0);
-    assert!(request.starts_with(&format!(
-        "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID} HTTP/1.1\r\n"
-    )));
+    for (state, reason) in [
+        ("skipped", "team_unmapped"),
+        ("stopped", "integration_disconnected"),
+        ("stopped", "integration_deleted"),
+        ("stopped", "integration_revoked"),
+        ("stopped", "integration_needs_attention"),
+    ] {
+        let view = linear_lifecycle_body(state, Some(reason));
+        let (output, server) = linear_lifecycle_show(Some(view.clone()), true);
+        assert!(output.status.success(), "{reason}: {output:?}");
+        assert!(output.stderr.is_empty());
+        let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(shown["command"], "useful workflow run show");
+        assert_eq!(shown["outcome"], "shown");
+        assert_eq!(shown["run"]["linearLifecycle"], view);
+        let request = server.finish().remove(0);
+        assert!(request.starts_with(&format!(
+            "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID} HTTP/1.1\r\n"
+        )));
+    }
 
     let (output, server) =
         linear_lifecycle_show(Some(linear_lifecycle_body("awaiting_event", None)), false);
@@ -6131,6 +6139,24 @@ fn linear_lifecycle_show_writes_the_latest_update_under_the_view() {
     }
     assert!(!stdout.contains("confirmed state"), "{stdout:?}");
     server.finish();
+
+    for reason in [
+        "integration_disconnected",
+        "integration_deleted",
+        "integration_revoked",
+        "integration_needs_attention",
+    ] {
+        let mut view = linear_lifecycle_body("awaiting_event", None);
+        view["latestUpdate"] = lifecycle_update(LIFECYCLE_UPDATE_ID, "stopped", Some(reason));
+        let (output, server) = linear_lifecycle_show(Some(view), true);
+        assert!(output.status.success(), "{reason}: {output:?}");
+        let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            shown["run"]["linearLifecycle"]["latestUpdate"]["reasonCode"],
+            reason
+        );
+        server.finish();
+    }
 }
 
 #[test]
@@ -6611,17 +6637,17 @@ fn run_show_prints_grant_required_providers_with_their_commands() {
     assert_eq!(
         commands,
         [
-            "useful account integration connect gitlab.com",
-            "useful account integration authorize gitlab.com --runner RUNNER --yes",
-            "useful account integration connect claude_code",
-            "useful account integration authorize claude_code --runner RUNNER --yes",
+            "useful account credential connect gitlab.com",
+            "useful account credential authorize gitlab.com --runner RUNNER --yes",
+            "useful account credential connect claude_code",
+            "useful account credential authorize claude_code --runner RUNNER --yes",
         ],
         "{text}"
     );
     for id in ["gitlab.com", "claude_code"] {
         let connect = under
             .iter()
-            .position(|line| *line == format!("useful account integration connect {id}"))
+            .position(|line| *line == format!("useful account credential connect {id}"))
             .unwrap();
         assert!(
             connect > 0 && under[connect - 1].ends_with(id),
@@ -6640,7 +6666,7 @@ fn run_show_prints_grant_required_providers_with_their_commands() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
         lines_under_grant_required(&text)
-            .contains(&"useful account integration connect gitlab\\x1b[2J.com"),
+            .contains(&"useful account credential connect gitlab\\x1b[2J.com"),
         "{text}"
     );
 }
@@ -8090,7 +8116,7 @@ mod workflow_run_cloud {
         serde_json::json!({
             "id": id, "definitionId": DEFINITION_ID, "revision": 3,
             "triggerName": if applied { "cancel-on-close" } else { "withdraw-on-hold" },
-            "connectionId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "integrationId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
             "eventName": "issue.state_entered",
             "event": {
                 "issue": {"id": "issue-7", "identifier": "AUTO-7"},

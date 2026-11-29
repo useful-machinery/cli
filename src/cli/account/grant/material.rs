@@ -1,6 +1,6 @@
 //! Reading a coding agent's login: a Codex `auth.json` or a Claude Code token, from a file or
 //! stream the member names or from the private home of a sign-in `useful` ran, which `useful
-//! account integration connect` reads through.
+//! account credential connect` reads through.
 
 use std::path::Path;
 

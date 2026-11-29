@@ -16,12 +16,12 @@ use super::{
     state_then_act, subject_and_runner,
 };
 
-pub(super) const ABOUT: &str = "End a runner or personal pool authorization for an integration";
+pub(super) const ABOUT: &str = "End a runner or personal pool authorization for a credential";
 
 /// End a personal pool authorization of a grant or a runner authorization of a grant or token.
 #[derive(Debug, Args)]
 pub(in crate::cli) struct Command {
-    #[arg(value_name = "INTEGRATION", value_parser = super::parse_grant, help = GRANT_HELP)]
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
     grant: GrantArg,
 
     #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
@@ -48,17 +48,17 @@ pub(in crate::cli) struct Command {
 /// runner's run; for an OAuth grant, no further token, and no stop; for a token, no
 /// further delivery of it.
 impl Stated for Command {
-    const COMMAND: &'static str = "useful account integration deauthorize";
+    const COMMAND: &'static str = "useful account credential deauthorize";
     const STATEMENT: Statement = Statement(&[
         (
-            Kind::Grant(MemberGrantKind::GrantKindOAuth),
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindOAuth),
             &[
-                "no run on the runner can be issued a token from the grant again; a token \
+                "no run on the runner can be issued a token from the credential again; a token \
                  already issued expires on its own lifetime",
             ],
         ),
         (
-            Kind::Grant(MemberGrantKind::GrantKindNative),
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindNative),
             NATIVE_DEAUTHORIZE,
         ),
         (Kind::Token, TOKEN_DEAUTHORIZE),
@@ -104,14 +104,14 @@ impl Command {
         if let Err(exit) = selection.confirm::<Self>(
             action,
             format_args!(
-                "Ending your personal pool {pool}'s authorization for grant {}:",
+                "Ending your personal pool {pool}'s authorization for credential {}:",
                 before.id
             ),
         )? {
             return Ok(exit);
         }
         let key = useful_support::generate_idempotency_key()
-            .context("generate grant deauthorization request key")?;
+            .context("generate credential deauthorization request key")?;
         let after = match super::with_api(deployment, options, |api| {
             end_grant_authorization(api, before, &authorization.id, &key)
         })? {
@@ -175,7 +175,7 @@ impl Command {
         };
         let runner_id = target.runner.id.as_str();
         let key = useful_support::generate_idempotency_key()
-            .context("generate grant deauthorization request key")?;
+            .context("generate credential deauthorization request key")?;
         state_then_act::<Self, _>(
             deployment,
             options,
@@ -241,9 +241,11 @@ fn end_grant_authorization(
 ) -> Result<Option<MemberGrant>, MemberGrantFailure> {
     replayed(|| api.deauthorize(&grant.id, id, key))?;
     // A failure to read the removal and stop leaves the authorization ended.
-    Ok((grant.kind == MemberGrantKind::GrantKindNative)
-        .then(|| api.get(&grant.id).ok())
-        .flatten())
+    Ok(
+        (grant.kind == MemberGrantKind::ProviderCredentialKindNative)
+            .then(|| api.get(&grant.id).ok())
+            .flatten(),
+    )
 }
 
 /// Reports `runner_id`'s ended authorization of `subject`.

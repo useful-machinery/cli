@@ -51,7 +51,7 @@ struct ListCommand {
 struct RevokeCommand {
     #[arg(value_name = "CREDENTIAL", help = "Runner credential ID")]
     credential: String,
-    // The same help as the `account integration` leaves' `--runner`, one help class.
+    // The same help as the `account credential` leaves' `--runner`, one help class.
     #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
     runner: String,
     #[arg(

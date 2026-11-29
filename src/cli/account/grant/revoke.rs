@@ -9,11 +9,11 @@ use useful_human_auth::Deployment;
 use super::confirmation::{Confirmation, Kind, NATIVE_REVOKE, Stated, Statement, TOKEN_REVOKE};
 use super::{GRANT_HELP, GrantArg, Options, Subject, act_on, output, replayed};
 
-pub(super) const ABOUT: &str = "Revoke one of your grants or tokens everywhere";
+pub(super) const ABOUT: &str = "Revoke one of your credentials everywhere";
 
 #[derive(Debug, Args)]
 pub(in crate::cli) struct Command {
-    #[arg(value_name = "INTEGRATION", value_parser = super::parse_grant, help = GRANT_HELP)]
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
     grant: GrantArg,
 
     #[command(flatten)]
@@ -26,27 +26,30 @@ pub(in crate::cli) struct Command {
 /// What revoking does: an OAuth grant is erased and revoked at the provider, a native grant's
 /// runners' runs are asked to stop, and a token is erased from Cloud alone.
 impl Stated for Command {
-    const COMMAND: &'static str = "useful account integration disconnect";
+    const COMMAND: &'static str = "useful account credential disconnect";
     const STATEMENT: Statement = Statement(&[
         (
-            Kind::Grant(MemberGrantKind::GrantKindOAuth),
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindOAuth),
             &[
-                "the grant is erased, and revoked at the provider where the provider offers it; \
+                "the credential is erased, and revoked at the provider where the provider offers it; \
                  no run can be issued a token from it again",
             ],
         ),
-        (Kind::Grant(MemberGrantKind::GrantKindNative), NATIVE_REVOKE),
+        (
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindNative),
+            NATIVE_REVOKE,
+        ),
         (Kind::Token, TOKEN_REVOKE),
     ]);
-    const ACTION: &'static str = "to revoke the grant or token";
+    const ACTION: &'static str = "to revoke the credential";
 }
 
 impl Command {
-    /// Revokes what `INTEGRATION` names: a grant, or the member's token of a token
+    /// Revokes what `CREDENTIAL` names: a grant, or the member's token of a token
     /// service.
     pub(super) fn run(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
         let key = useful_support::generate_idempotency_key()
-            .context("generate grant revocation request key")?;
+            .context("generate credential revocation request key")?;
         act_on::<Self, _>(
             deployment,
             &self.options,
@@ -58,8 +61,10 @@ impl Command {
                     // A revoked native grant is still read back. The read only reports each
                     // runner's removal and stop; its failure leaves the revocation done. An
                     // OAuth grant's runners kept no copy.
-                    Ok((grant.kind == MemberGrantKind::GrantKindNative)
-                        .then(|| api.get(&grant.id).ok()))
+                    Ok(
+                        (grant.kind == MemberGrantKind::ProviderCredentialKindNative)
+                            .then(|| api.get(&grant.id).ok()),
+                    )
                 }
                 // A token's runners are issued it no more; nothing is read after.
                 Subject::Token(token) => {
@@ -77,7 +82,7 @@ impl Command {
                     integration_token::write_revoked(api_url, token, None, json)
                 }
             },
-            |id| format!("useful account integration disconnect {id} --yes"),
+            |id| format!("useful account credential disconnect {id} --yes"),
         )
     }
 }

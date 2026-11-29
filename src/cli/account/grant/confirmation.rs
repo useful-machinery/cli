@@ -1,4 +1,4 @@
-//! The statement a leaf of `useful account integration` makes before it acts on a grant or a
+//! The statement a leaf of `useful account credential` makes before it acts on a grant or a
 //! token, and its `--yes`,
 //! which refuses a missing confirmation with that statement, or, for `authorize` and
 //! `deauthorize` on a terminal, is asked for in its place. The `[y/N]` question every grant
@@ -16,8 +16,8 @@ use useful_api::MemberGrantKind;
 
 /// Who can use a native grant once a runner holds it.
 pub(in crate::cli) const NATIVE_AUTHORIZE: &[&str] = &[
-    "every run the runner serves can use the agent login, whichever member caused the run",
-    "every step on the runner can read the agent login",
+    "every run the runner serves can use the credential, whichever member caused the run",
+    "every step on the runner can read the credential",
 ];
 
 /// The stop Cloud requests of the runner's run when a native grant's authorization
@@ -27,7 +27,7 @@ pub(in crate::cli) const NATIVE_DEAUTHORIZE: &[&str] =
 
 /// The stop Cloud requests of each runner's run when a native grant is revoked.
 pub(in crate::cli) const NATIVE_REVOKE: &[&str] = &[
-    "the run each of the agent login's runners is serving will be asked to stop, whichever \
+    "the run each of the credential's runners is serving will be asked to stop, whichever \
      member started it",
 ];
 
@@ -38,8 +38,9 @@ pub(in crate::cli) const TOKEN_DEAUTHORIZE: &[&str] = &[
 ];
 
 /// What revoking a token does, whoever's it is.
-pub(in crate::cli) const TOKEN_REVOKE: &[&str] =
-    &["the token is erased from Cloud; it stays valid at the service until it is ended there"];
+pub(in crate::cli) const TOKEN_REVOKE: &[&str] = &[
+    "the token credential is erased from Cloud; it stays valid at the service until it is ended there",
+];
 
 /// What a statement depends on: the kind of the grant a leaf acts on, or that it acts on the
 /// member's or the organization's token of a token service, or on a runner's authorization
@@ -56,11 +57,11 @@ impl Kind {
     /// What the statement of several kinds calls a subject of this kind.
     const fn subject(self) -> &'static str {
         match self {
-            Self::Grant(MemberGrantKind::GrantKindOAuth) => "an OAuth grant",
-            Self::Grant(MemberGrantKind::GrantKindNative) => "a native grant",
-            Self::Token => "your token",
-            Self::OrgToken => "the organization's token",
-            Self::Connection => "a connection",
+            Self::Grant(MemberGrantKind::ProviderCredentialKindOAuth) => "an OAuth credential",
+            Self::Grant(MemberGrantKind::ProviderCredentialKindNative) => "a native credential",
+            Self::Token => "your token credential",
+            Self::OrgToken => "the organization's token credential",
+            Self::Connection => "an integration",
         }
     }
 }
@@ -111,14 +112,14 @@ impl PoolAction {
     pub(super) fn lines<C: Stated>(self, kind: Option<MemberGrantKind>) -> Vec<String> {
         let common = match self {
             Self::Authorize => {
-                "every runner your personal pool holds now or later can use the grant without further approval"
+                "every runner your personal pool holds now or later can use the credential without further approval"
             }
             Self::Deauthorize => "a runner's own authorization stays in force",
         };
         let mut lines = vec![common.to_owned()];
         for grant_kind in [
-            MemberGrantKind::GrantKindOAuth,
-            MemberGrantKind::GrantKindNative,
+            MemberGrantKind::ProviderCredentialKindOAuth,
+            MemberGrantKind::ProviderCredentialKindNative,
         ] {
             if kind.is_some_and(|kind| kind != grant_kind) {
                 continue;
@@ -126,10 +127,10 @@ impl PoolAction {
             let subject = Kind::Grant(grant_kind);
             let statements = match (self, grant_kind) {
                 (Self::Authorize, _) => C::STATEMENT.of(subject),
-                (Self::Deauthorize, MemberGrantKind::GrantKindOAuth) => &[
+                (Self::Deauthorize, MemberGrantKind::ProviderCredentialKindOAuth) => &[
                     "no runner is issued a token through the pool again; a token already issued expires on its own lifetime",
                 ][..],
-                (Self::Deauthorize, MemberGrantKind::GrantKindNative) => &[
+                (Self::Deauthorize, MemberGrantKind::ProviderCredentialKindNative) => &[
                     "each runner holding the login only through the pool is asked to stop the run it serves, whichever member started it",
                 ][..],
             };
@@ -203,7 +204,7 @@ pub(in crate::cli) fn go_on(asks: bool) -> anyhow::Result<Result<(), ExitCode>> 
 }
 
 /// After the statement of a leaf that reads what it acts on before it states it, as `useful
-/// org integration authorize` of a connection does, whose runner `asks`: on a terminal and
+/// org credential authorize` of a connection does, whose runner `asks`: on a terminal and
 /// without `json`, asks as [`go_on`] does; elsewhere refuses with exit 2, having sent
 /// nothing, naming `action`, what the leaf does, and `command_line`, the leaf's command line
 /// with `--yes`.

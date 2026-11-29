@@ -55,14 +55,14 @@ pub(super) struct Command {
 
 #[derive(Debug, Subcommand)]
 enum AccountCommand {
+    #[command(about = grant::ABOUT)]
+    Credential(grant::Command),
     #[command(about = delegation::ABOUT)]
     Delegation(delegation::Command),
     #[command(about = delete::ABOUT, after_help = delete::AFTER_HELP)]
     Delete(delete::Command),
     #[command(about = identity::ABOUT)]
     Identity(identity::Command),
-    #[command(about = grant::ABOUT)]
-    Integration(grant::Command),
     #[command(about = invitation::ABOUT)]
     Invitation(invitation::Command),
     #[command(about = login::ABOUT)]
@@ -203,9 +203,9 @@ impl Command {
     pub(super) fn execute(self) -> super::CommandResult {
         match self.command {
             None => super::print_help(&[NAME]),
+            Some(AccountCommand::Credential(command)) => command.execute(),
             Some(AccountCommand::Delegation(command)) => command.execute(),
             Some(AccountCommand::Delete(command)) => command.execute(),
-            Some(AccountCommand::Integration(command)) => command.execute(),
             Some(AccountCommand::Identity(command)) => command.execute(),
             Some(AccountCommand::Invitation(command)) => command.execute(),
             Some(AccountCommand::Login(command)) => {

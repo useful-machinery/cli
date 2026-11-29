@@ -42,8 +42,8 @@ pub struct OidcIdentityLink {
     /// Whether this is the exact issuer-subject identity authenticating the request.
     #[serde(rename = "current")]
     pub current: bool,
-    #[serde(rename = "grant", skip_serializing_if = "Option::is_none")]
-    pub grant: Option<Box<models::OidcIdentityLinkGrant>>,
+    #[serde(rename = "credential", skip_serializing_if = "Option::is_none")]
+    pub credential: Option<Box<models::OidcIdentityLinkCredential>>,
 }
 
 impl OidcIdentityLink {
@@ -65,7 +65,7 @@ impl OidcIdentityLink {
             email_verified: None,
             created_at,
             current,
-            grant: None,
+            credential: None,
         }
     }
 }

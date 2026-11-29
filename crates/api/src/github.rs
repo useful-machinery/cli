@@ -5,7 +5,7 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::{StatusCode, Url};
 use serde::Serialize;
 
-use super::generated::apis::{self, source_connections_api};
+use super::generated::apis::{self, integrations_api};
 use super::generated::models;
 use super::http_client::{generated_configuration, zeroize_generated_bearer_access_token};
 use super::http_util::{self, BoundedBodyError};
@@ -13,7 +13,7 @@ use super::{HttpTransportPolicy, UnreachableCategory, classify_reqwest_error, pr
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SOURCE_CONNECTION_CONFLICT: &str =
-    "https://api.usefulmachinery.com/problems/source-connection-conflict";
+    "https://api.usefulmachinery.com/problems/source-integration-conflict";
 const AUTHORITY_UNPROVEN: &str =
     "https://api.usefulmachinery.com/problems/github-installation-authority-unproven";
 
@@ -26,6 +26,7 @@ pub struct GitHubInstallation {
     pub provider_account_login: String,
     pub provider_account_type: GitHubAccountType,
     pub state: GitHubInstallationState,
+    pub credential: models::IntegrationCredential,
     pub created_at: String,
     pub updated_at: String,
     /// When Cloud verified the organization's authority over the
@@ -162,9 +163,8 @@ impl GitHubApi {
         &self,
         organization: &str,
     ) -> Result<Vec<GitHubInstallation>, GitHubFailure> {
-        let page =
-            source_connections_api::list_git_hub_installations(&self.configuration, organization)
-                .map_err(|error| classify_git_hub_error(error, Conflicts::None))?;
+        let page = integrations_api::list_git_hub_installations(&self.configuration, organization)
+            .map_err(|error| classify_git_hub_error(error, Conflicts::None))?;
         page.items
             .into_iter()
             .map(GitHubInstallation::try_from)
@@ -173,9 +173,8 @@ impl GitHubApi {
     }
 
     pub fn begin_setup(&self, organization: &str) -> Result<GitHubSetupSession, GitHubFailure> {
-        let session =
-            source_connections_api::begin_git_hub_setup(&self.configuration, organization)
-                .map_err(|error| classify_git_hub_error(error, Conflicts::None))?;
+        let session = integrations_api::begin_git_hub_setup(&self.configuration, organization)
+            .map_err(|error| classify_git_hub_error(error, Conflicts::None))?;
         let session =
             GitHubSetupSession::try_from(session).map_err(|_| GitHubFailure::protocol(false))?;
         // Begin answers a pending, unverified session with its authorization URL;
@@ -221,7 +220,7 @@ impl GitHubApi {
     ) -> Result<GitHubInstallation, GitHubFailure> {
         let request = models::CompleteGitHubSetupRequest::new(provider_installation_id.to_owned());
         let installation = replay_once_after_transport_error(Conflicts::SetupCompletion, || {
-            source_connections_api::complete_git_hub_setup(
+            integrations_api::complete_git_hub_setup(
                 &self.configuration,
                 organization,
                 setup_session,
@@ -243,7 +242,7 @@ impl GitHubApi {
         installation: &str,
     ) -> Result<GitHubInstallation, GitHubFailure> {
         let disconnected = replay_once_after_transport_error(Conflicts::SourceConnection, || {
-            source_connections_api::disconnect_git_hub_installation(
+            integrations_api::disconnect_git_hub_installation(
                 &self.configuration,
                 organization,
                 installation,
@@ -499,6 +498,7 @@ impl TryFrom<models::GitHubInstallation> for GitHubInstallation {
                 }
                 models::git_hub_installation::State::Revoked => GitHubInstallationState::Revoked,
             },
+            credential: *value.credential,
             created_at: value.created_at,
             updated_at: value.updated_at,
             authority_verified_at: match value.authority_verified_at {
@@ -742,14 +742,14 @@ impl fmt::Display for GitHubApiError {
         match self {
             Self::InvalidEndpoint => write!(
                 formatter,
-                "the deployment API URL cannot form a GitHub connection endpoint"
+                "the deployment API URL cannot form a GitHub integration endpoint"
             ),
             Self::InsecureHttp => write!(
                 formatter,
                 "the deployment API URL uses insecure HTTP; rerun with --allow-insecure-http to permit it"
             ),
             Self::BuildClient(error) => {
-                write!(formatter, "prepare GitHub connection networking: {error}")
+                write!(formatter, "prepare GitHub integration networking: {error}")
             }
         }
     }

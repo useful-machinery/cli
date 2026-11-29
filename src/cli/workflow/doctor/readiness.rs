@@ -567,7 +567,7 @@ impl FamilyFailure for ProjectFailure {
 fn read_github(session: &Session<'_>) -> anyhow::Result<Result<ReadinessCode, Ending>> {
     session.read(
         GitHubApi::new,
-        "prepare GitHub connection networking",
+        "prepare GitHub integration networking",
         |api, organization| api.list_installations(organization),
         |installations| github_code(installations.iter().map(|installation| installation.state)),
     )
@@ -583,7 +583,7 @@ fn github_code(states: impl IntoIterator<Item = GitHubInstallationState>) -> Rea
         match state {
             GitHubInstallationState::Active => return ReadinessCode::RunnerUnverified,
             GitHubInstallationState::Disconnected | GitHubInstallationState::Revoked => {
-                code = ReadinessCode::ConnectionInactive;
+                code = ReadinessCode::IntegrationInactive;
             }
         }
     }
@@ -593,7 +593,7 @@ fn github_code(states: impl IntoIterator<Item = GitHubInstallationState>) -> Rea
 fn read_gitlab(session: &Session<'_>) -> anyhow::Result<Result<ReadinessCode, Ending>> {
     session.read(
         GitLabApi::new,
-        "prepare GitLab connection networking",
+        "prepare GitLab integration networking",
         |api, organization| {
             every_page(GitLabFailure::invalid_response(), |cursor| {
                 let mut page = api.list(organization, Some(PAGE_LIMIT), cursor)?;
@@ -611,29 +611,21 @@ fn read_gitlab(session: &Session<'_>) -> anyhow::Result<Result<ReadinessCode, En
 /// The code the organization's GitLab connections, as listed documents, give the `gitlab`
 /// requirement, by the first that holds: an active connection is held ready; a credential that
 /// expired needs replacing; a credential GitLab rejected, or a disconnected connection, is
-/// inactive; otherwise, with none or only ones never given a credential (`not-configured`),
+/// inactive; otherwise, with none or only ones lacking verified authority,
 /// none is connected.
 fn gitlab_code(connections: &[Value]) -> ReadinessCode {
-    let any = |state: &str, reasons: &[&str]| {
+    let any = |state: &str, reason: Option<&str>| {
         connections.iter().any(|connection| {
             connection["state"] == state
-                && (reasons.is_empty()
-                    || reasons
-                        .iter()
-                        .any(|reason| connection["credentialReason"] == *reason))
+                && reason.is_none_or(|reason| connection["credential"]["reason"] == reason)
         })
     };
-    if any("active", &[]) {
+    if any("active", None) {
         ReadinessCode::RunnerUnverified
-    } else if any("credential_required", &["expired"]) {
+    } else if any("needs_attention", Some("expired")) {
         ReadinessCode::CredentialExpired
-    } else if any("disconnected", &[])
-        || any(
-            "credential_required",
-            &["credentials-rejected", "identity-rejected"],
-        )
-    {
-        ReadinessCode::ConnectionInactive
+    } else if any("disconnected", None) || any("needs_attention", Some("refused")) {
+        ReadinessCode::IntegrationInactive
     } else {
         ReadinessCode::NotConnected
     }
@@ -642,7 +634,7 @@ fn gitlab_code(connections: &[Value]) -> ReadinessCode {
 fn read_linear(session: &Session<'_>) -> anyhow::Result<Result<ReadinessCode, Ending>> {
     session.read(
         LinearApi::new,
-        "prepare Linear connection networking",
+        "prepare Linear integration networking",
         |api, organization| {
             every_page(LinearFailure::invalid_response(), |cursor| {
                 api.list(organization, Some(PAGE_LIMIT), cursor)
@@ -655,7 +647,7 @@ fn read_linear(session: &Session<'_>) -> anyhow::Result<Result<ReadinessCode, En
 
 /// The code the organization's Linear connections give the `linear` requirement, by the
 /// first that holds: an active connection granted every scope it requires is held ready;
-/// an active one lacks a scope; a `recovery_required` or `disconnected` one is inactive;
+/// an active one lacks a scope; a `needs_attention` or `disconnected` one is inactive;
 /// otherwise, with none or only deleted ones, none is connected. `stateUpdatesConsented`
 /// is retained consent, not current authority, and is not read.
 fn linear_code(connections: &[LinearConnection]) -> ReadinessCode {
@@ -673,10 +665,10 @@ fn linear_code(connections: &[LinearConnection]) -> ReadinessCode {
     } else if connections.iter().any(|connection| {
         matches!(
             connection.status,
-            Status::RecoveryRequired | Status::Disconnected
+            Status::NeedsAttention | Status::Disconnected
         )
     }) {
-        ReadinessCode::ConnectionInactive
+        ReadinessCode::IntegrationInactive
     } else {
         ReadinessCode::NotConnected
     }
@@ -721,7 +713,7 @@ mod tests {
     fn linear_connections_give_the_code_of_the_best_connection() {
         let ready = || connection(Status::Active, &["read"]);
         let lacking = || connection(Status::Active, &["write"]);
-        let inactive = [Status::RecoveryRequired, Status::Disconnected]
+        let inactive = [Status::NeedsAttention, Status::Disconnected]
             .map(|status| connection(status, &["read"]));
         let deleted = || connection(Status::Deleted, &["read"]);
 
@@ -736,9 +728,9 @@ mod tests {
             ),
             (
                 vec![deleted(), inactive[1].clone()],
-                ReadinessCode::ConnectionInactive,
+                ReadinessCode::IntegrationInactive,
             ),
-            (inactive.to_vec(), ReadinessCode::ConnectionInactive),
+            (inactive.to_vec(), ReadinessCode::IntegrationInactive),
             (vec![deleted(), deleted()], ReadinessCode::NotConnected),
             (Vec::new(), ReadinessCode::NotConnected),
         ] {
@@ -747,38 +739,36 @@ mod tests {
     }
 
     fn gitlab(state: &str, credential_reason: Option<&str>) -> Value {
-        json!({"state": state, "credentialReason": credential_reason})
+        json!({"state": state, "credential": {"reason": credential_reason}})
     }
 
     #[test]
     fn gitlab_connections_give_the_code_of_the_best_connection() {
         let active = || gitlab("active", None);
-        let expired = || gitlab("credential_required", Some("expired"));
-        let rejected = || gitlab("credential_required", Some("credentials-rejected"));
-        let identity_rejected = || gitlab("credential_required", Some("identity-rejected"));
+        let expired = || gitlab("needs_attention", Some("expired"));
+        let refused = || gitlab("needs_attention", Some("refused"));
         let disconnected = || gitlab("disconnected", None);
-        let unconfigured = || gitlab("credential_required", Some("not-configured"));
+        let unverified = || gitlab("needs_attention", Some("unverified_authority"));
 
         for (connections, expected) in [
             (
-                vec![expired(), disconnected(), unconfigured(), active()],
+                vec![expired(), disconnected(), unverified(), active()],
                 ReadinessCode::RunnerUnverified,
             ),
             (
-                vec![rejected(), disconnected(), expired(), unconfigured()],
+                vec![refused(), disconnected(), expired(), unverified()],
                 ReadinessCode::CredentialExpired,
             ),
             (
-                vec![unconfigured(), rejected()],
-                ReadinessCode::ConnectionInactive,
-            ),
-            (vec![identity_rejected()], ReadinessCode::ConnectionInactive),
-            (
-                vec![unconfigured(), disconnected()],
-                ReadinessCode::ConnectionInactive,
+                vec![unverified(), refused()],
+                ReadinessCode::IntegrationInactive,
             ),
             (
-                vec![unconfigured(), unconfigured()],
+                vec![unverified(), disconnected()],
+                ReadinessCode::IntegrationInactive,
+            ),
+            (
+                vec![unverified(), unverified()],
                 ReadinessCode::NotConnected,
             ),
             (Vec::new(), ReadinessCode::NotConnected),
@@ -798,9 +788,9 @@ mod tests {
             ),
             (
                 vec![Revoked, Disconnected],
-                ReadinessCode::ConnectionInactive,
+                ReadinessCode::IntegrationInactive,
             ),
-            (vec![Disconnected], ReadinessCode::ConnectionInactive),
+            (vec![Disconnected], ReadinessCode::IntegrationInactive),
             (Vec::new(), ReadinessCode::NotConnected),
         ] {
             assert_eq!(github_code(states.clone()), expected, "{states:?}");
@@ -815,7 +805,7 @@ mod tests {
         };
         let failing = [
             ReadinessCode::NotConnected,
-            ReadinessCode::ConnectionInactive,
+            ReadinessCode::IntegrationInactive,
             ReadinessCode::CredentialExpired,
             ReadinessCode::ScopeMissing,
         ];

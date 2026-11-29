@@ -1,4 +1,4 @@
-//! The names `useful account integration list` and `show` print for the account each grant is held
+//! The names `useful account credential list` and `show` print for the account each grant is held
 //! for: an organization by its slug, a linked identity by its email or subject.
 
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ pub(super) fn named(
 ) -> anyhow::Result<Accounts> {
     let identities = if grants
         .iter()
-        .any(|grant| grant.kind == MemberGrantKind::GrantKindOAuth)
+        .any(|grant| grant.kind == MemberGrantKind::ProviderCredentialKindOAuth)
     {
         identity_names(deployment, policy)?
     } else {
@@ -47,7 +47,7 @@ pub(super) fn organization_slugs(
     let mut slugs = BTreeMap::new();
     for organization_id in grants
         .iter()
-        .filter(|grant| grant.kind == MemberGrantKind::GrantKindNative)
+        .filter(|grant| grant.kind == MemberGrantKind::ProviderCredentialKindNative)
         .filter_map(|grant| grant.organization_id.as_deref())
     {
         if slugs.contains_key(organization_id) {
@@ -89,7 +89,7 @@ fn identity_names(
         Err(failure) => {
             writeln!(
                 io::stderr().lock(),
-                "warning: {}\n\nEach OAuth grant's account is shown by its identity ID instead.",
+                "warning: {}\n\nEach OAuth credential's account is shown by its identity ID instead.",
                 failure.diagnostic(deployment.fingerprint().api_url()),
             )?;
             Vec::new()

@@ -142,7 +142,7 @@ fn documented_scenario_arguments_reach_their_installed_leaf() {
                 );
                 args.extend([&flag, row.value]);
             }
-            if path == "account integration authorize" {
+            if path == "account credential authorize" {
                 // The documented interactive form requires confirmation on a pipe.
                 let refused = invoke(&args);
                 assert_eq!(refused.status.code(), Some(2));
@@ -173,7 +173,7 @@ fn documented_scenario_arguments_reach_their_installed_leaf() {
                 | "workflow run artifact validate"
                 | "workflow run publication create"
                 | "project webhook create"
-                | "account integration connect" => 1,
+                | "account credential connect" => 1,
                 _ if args.contains(&"--api-key-file") => 1,
                 _ => 3, // The command reached authentication with no saved sign-in.
             };

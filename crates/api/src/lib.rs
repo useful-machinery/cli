@@ -99,14 +99,23 @@ pub use delegations::{
 pub use generated::models::submit_git_lab_candidate_request::{
     AccountUse as GitLabAccountUse, Kind as GitLabTokenKind,
 };
-pub use generated::models::{CreateWebhookSubscriptionRequest, PatchWebhookSubscriptionRequest};
 pub use generated::models::{
-    create_grant_session_request, provider_grant, provider_grant_session, provider_grant_use,
+    CreateWebhookSubscriptionRequest, CredentialAudience, CredentialCustody, CredentialOwner,
+    CredentialReason, CredentialState, IntegrationCredential,
+    LinearIntegrationError as LinearConnectionError, PatchWebhookSubscriptionRequest,
 };
 pub use generated::models::{
-    linear_authorization_session, linear_connection, linear_connection_error,
+    create_provider_credential_session_request, o_auth_credential, provider_credential_session,
+    provider_credential_use,
 };
-pub use generated::models::{slack_authorization_session, slack_connection};
+pub use generated::models::{
+    linear_authorization_session, linear_integration as linear_connection,
+};
+pub use generated::models::{slack_authorization_session, slack_integration as slack_connection};
+
+// Every member of the generated credential report is a closed enum.
+impl Eq for IntegrationCredential {}
+
 pub use github::{
     GitHubAccountType, GitHubApi, GitHubFailure, GitHubInstallation, GitHubInstallationState,
     GitHubRepository, GitHubRepositoryList, GitHubSetupInstallation, GitHubSetupPendingRequest,
@@ -129,13 +138,13 @@ pub use http_util::{
 };
 pub use human_principal::HumanPrincipal;
 pub use identities::{
-    CommonIdentityFailure, IdentityApiError, IdentityGrant, IdentityKind, LinkIdentityOutcome,
+    CommonIdentityFailure, IdentityApiError, IdentityCredential, IdentityKind, LinkIdentityOutcome,
     ListIdentitiesOutcome, OidcIdentity, RemoveIdentityOutcome, link_identity, list_identities,
     remove_identity,
 };
 pub use integration_tokens::{
     IntegrationToken, IntegrationTokenAuthorization, IntegrationTokenList, IntegrationTokenOwner,
-    IntegrationTokenSide, ServedIntegrations, ServedTokenService,
+    ServedIntegrations, ServedTokenService,
 };
 pub use lifecycle::{
     CancelDeletionOutcome, CommonLifecycleFailure, DeletionSchedule, LifecycleApiError,
@@ -618,7 +627,7 @@ mod tests {
         let mut configuration = generated::apis::configuration::Configuration::new();
         configuration.base_path = server.api_url.trim_end_matches("/api/").to_owned();
 
-        let result = generated::apis::source_connections_api::complete_linear_o_auth_callback(
+        let result = generated::apis::integrations_api::complete_linear_o_auth_callback(
             &configuration,
             "state",
             Some("code"),

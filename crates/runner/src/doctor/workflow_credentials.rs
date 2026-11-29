@@ -148,7 +148,7 @@ pub enum ReadinessCode {
     /// The organization has no connection of the kind other than deleted ones.
     NotConnected,
     /// The organization has a connection of the kind and none is active.
-    ConnectionInactive,
+    IntegrationInactive,
     /// No active connection was granted every scope it requires.
     ScopeMissing,
     /// No connection of the kind is active and a connection's credential expired.
@@ -168,7 +168,7 @@ impl ReadinessCode {
             Self::NotChecked => "not_checked",
             Self::RunnerUnverified => "runner_unverified",
             Self::NotConnected => "not_connected",
-            Self::ConnectionInactive => "connection_inactive",
+            Self::IntegrationInactive => "integration_inactive",
             Self::ScopeMissing => "scope_missing",
             Self::CredentialExpired => "credential_expired",
             Self::NotPermitted => "not_permitted",
@@ -184,10 +184,10 @@ impl ReadinessCode {
             | Self::NotPermitted
             | Self::ProviderUnavailable => UNVERIFIED,
             Self::NotConnected => MISSING,
-            Self::ConnectionInactive | Self::CredentialExpired | Self::RepositoryUnavailable => {
-                RECONNECT_REQUIRED
-            }
-            Self::ScopeMissing => INSUFFICIENT_PERMISSION,
+            Self::IntegrationInactive
+            | Self::CredentialExpired
+            | Self::RepositoryUnavailable
+            | Self::ScopeMissing => NEEDS_ATTENTION,
         }
     }
 
@@ -199,8 +199,7 @@ impl ReadinessCode {
 
 const UNVERIFIED: &str = "unverified";
 const MISSING: &str = "missing";
-const RECONNECT_REQUIRED: &str = "reconnect_required";
-const INSUFFICIENT_PERMISSION: &str = "insufficient_permission";
+const NEEDS_ATTENTION: &str = "needs_attention";
 
 /// The kind of workflow node a declaration sits on; a recovery handler takes its step's id.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -347,7 +346,7 @@ impl CredentialRequirement {
     /// names the variable a step reads the token from and the commands that connect the
     /// service and authorize a runner for it.
     pub fn next_action(&self, organization: Option<&str>, project: Option<&str>) -> String {
-        // The organization option of a `useful org integration` command, which acts in the
+        // The organization option of a `useful org credential` command, which acts in the
         // organization in effect when none was named.
         let org_option = organization.map_or_else(String::new, |named| format!(" --org {named}"));
         let title = self.kind.title();
@@ -358,57 +357,57 @@ impl CredentialRequirement {
             )
         };
         let missing = self.code == ReadinessCode::NotConnected;
-        // The command that lists the kind's connections, and the remedy for one Cloud shows
+        // The command that lists the kind's integrations, and the remedy for one Cloud shows
         // missing, inactive or lacking a scope.
         let list = format!(
-            "useful org integration list --provider {}{org_option}",
+            "useful org credential list --provider {}{org_option}",
             self.kind.as_str()
         );
         let remedy = match self.kind {
             CredentialKind::Github => format!(
-                "Connect the organization's GitHub App installation with useful org integration connect github{org_option}."
+                "Connect the organization's GitHub App installation with useful org credential connect github{org_option}."
             ),
             CredentialKind::Gitlab if missing => format!(
-                "Connect GitLab.com with useful org integration connect gitlab --token-file PATH --kind KIND{org_option}."
+                "Connect GitLab.com with useful org credential connect gitlab --token-file PATH --kind KIND{org_option}."
             ),
             CredentialKind::Gitlab => format!(
-                "Replace the GitLab connection's token with useful org integration reconnect INTEGRATION --token-file PATH --kind KIND{org_option}; {list} shows its ID."
+                "Replace the GitLab integration's token with useful org credential reconnect CREDENTIAL --token-file PATH --kind KIND{org_option}; {list} shows its ID."
             ),
             CredentialKind::Linear if missing => format!(
-                "Connect a Linear workspace with useful org integration connect linear{org_option}."
+                "Connect a Linear workspace with useful org credential connect linear{org_option}."
             ),
             CredentialKind::Linear => format!(
-                "Reauthorize the Linear connection with useful org integration reconnect INTEGRATION{org_option}; {list} shows its ID."
+                "Reauthorize the Linear integration with useful org credential reconnect CREDENTIAL{org_option}; {list} shows its ID."
             ),
             CredentialKind::Mergify | CredentialKind::Buildkite | CredentialKind::Cloudflare => {
                 let id = self.kind.as_str();
                 return format!(
-                    "Nothing verifies the {title} token; a step reads it from {} when the runner offers one. Connect your own with useful account integration connect {id} and authorize a runner for it with useful account integration authorize {id} --runner RUNNER --yes, or the organization's with useful org integration connect {id}{org_option} and useful org integration authorize {id} --runner RUNNER{org_option} --yes.",
+                    "Nothing verifies the {title} token; a step reads it from {} when the runner offers one. Connect your own with useful account credential connect {id} and authorize a runner for it with useful account credential authorize {id} --runner RUNNER --yes, or the organization's with useful org credential connect {id}{org_option} and useful org credential authorize {id} --runner RUNNER{org_option} --yes.",
                     self.kind.integration().environment_names()[0]
                 );
             }
             CredentialKind::ClaudeCode | CredentialKind::Codex => {
                 return format!(
-                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account integration connect {} and useful account integration authorize INTEGRATION --runner RUNNER --yes; name the runner with --runner RUNNER to check it.",
+                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect {} and useful account credential authorize CREDENTIAL --runner RUNNER --yes; name the runner with --runner RUNNER to check it.",
                     self.kind.as_str()
                 );
             }
         };
         match self.code {
             ReadinessCode::NotChecked => format!(
-                "Sign in with useful account login to have this check read the organization's {title} connections from Cloud, or list them with {list}."
+                "Sign in with useful account login to have this check read the organization's {title} integrations from Cloud, or list them with {list}."
             ),
-            // A runner uses the GitHub App installation only through a connection
+            // A runner uses the GitHub App installation only through an integration
             // authorization.
             ReadinessCode::RunnerUnverified if self.kind == CredentialKind::Github => format!(
-                "Cloud holds a ready {title} connection. A runner uses it only for runs covered by a connection authorization. Authorize the runner with useful org integration authorize github --runner RUNNER --project {}{org_option} --yes.",
+                "Cloud holds a ready {title} integration. A runner uses it only for runs covered by an integration authorization. Authorize the runner with useful org credential authorize github --runner RUNNER --project {}{org_option} --yes.",
                 project.unwrap_or("PROJECT")
             ),
             ReadinessCode::RunnerUnverified => format!(
-                "Cloud holds a ready {title} connection and issues its credential to a runner only for a run."
+                "Cloud holds a ready {title} integration and issues its credential to a runner only for a run."
             ),
             ReadinessCode::NotPermitted => format!(
-                "This caller may not read the organization's {title} connections; an organization owner can run this check."
+                "This caller may not read the organization's {title} integrations; an organization owner can run this check."
             ),
             ReadinessCode::RepositoryUnavailable => format!(
                 "The project's {title} repository is unavailable; check its connection and selection with {}.",
@@ -419,7 +418,7 @@ impl CredentialRequirement {
                 show_repository()
             ),
             ReadinessCode::NotConnected
-            | ReadinessCode::ConnectionInactive
+            | ReadinessCode::IntegrationInactive
             | ReadinessCode::ScopeMissing
             | ReadinessCode::CredentialExpired => remedy,
         }
@@ -1959,11 +1958,11 @@ slack:
                 let next_action = requirement.next_action(organization, None);
                 assert!(next_action.contains(variable), "{next_action}");
                 for command in [
-                    format!("useful account integration connect {id} "),
-                    format!("useful account integration authorize {id} --runner RUNNER --yes"),
-                    format!("useful org integration connect {id}{org_option} "),
+                    format!("useful account credential connect {id} "),
+                    format!("useful account credential authorize {id} --runner RUNNER --yes"),
+                    format!("useful org credential connect {id}{org_option} "),
                     format!(
-                        "useful org integration authorize {id} --runner RUNNER{org_option} --yes"
+                        "useful org credential authorize {id} --runner RUNNER{org_option} --yes"
                     ),
                 ] {
                     assert!(next_action.contains(&command), "{command}: {next_action}");
@@ -1983,16 +1982,33 @@ slack:
             .next_action(Some("acme"), None);
             assert!(
                 next_action.contains(&format!(
-                    "useful account integration connect {}",
+                    "useful account credential connect {}",
                     kind.as_str()
                 )),
                 "{next_action}"
             );
             assert!(
-                next_action.contains("useful account integration authorize"),
+                next_action.contains("useful account credential authorize"),
                 "{next_action}"
             );
             assert!(!next_action.contains("useful grant"), "{next_action}");
+        }
+    }
+
+    #[test]
+    fn inactive_integrations_and_other_credential_problems_need_attention() {
+        for (code, label) in [
+            (ReadinessCode::IntegrationInactive, "integration_inactive"),
+            (ReadinessCode::CredentialExpired, "credential_expired"),
+            (ReadinessCode::ScopeMissing, "scope_missing"),
+            (
+                ReadinessCode::RepositoryUnavailable,
+                "repository_unavailable",
+            ),
+        ] {
+            assert_eq!(code.state(), "needs_attention", "{code:?}");
+            assert_eq!(code.as_str(), label);
+            assert!(code.fails(), "{code:?}");
         }
     }
 
@@ -2005,11 +2021,11 @@ slack:
         };
         for code in [
             ReadinessCode::NotConnected,
-            ReadinessCode::ConnectionInactive,
+            ReadinessCode::IntegrationInactive,
         ] {
             let next_action = github(code).next_action(Some("acme"), None);
             assert!(
-                next_action.contains("useful org integration connect github --org acme"),
+                next_action.contains("useful org credential connect github --org acme"),
                 "{next_action}"
             );
         }
@@ -2018,7 +2034,7 @@ slack:
                 github(ReadinessCode::RunnerUnverified).next_action(Some("acme"), project);
             assert!(
                 next_action.contains(&format!(
-                    "useful org integration authorize github --runner RUNNER --project {named} --org acme --yes"
+                    "useful org credential authorize github --runner RUNNER --project {named} --org acme --yes"
                 )),
                 "{next_action}"
             );

@@ -1,8 +1,8 @@
 //! A runner's authorization of a grant as the member reads it: what was last delivered to the
-//! runner and what it reported, its availability and next action, and, once it ended, whether the
+//! runner and what it reported, its credential state and next action, and, once it ended, whether the
 //! runner has confirmed removing its copy and the stop requested of the run it was serving.
-//! `useful account integration list` prints it for a grant of either kind. The authorization of a
-//! token `useful account integration authorize` makes is printed here too.
+//! `useful account credential list` prints it for a grant of either kind. The authorization of a
+//! token `useful account credential authorize` makes is printed here too.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -250,7 +250,7 @@ impl RemovalView<'_> {
 }
 
 impl<'a> AuthorizationView<'a> {
-    /// The authorization of a token `useful account integration authorize` just made: the
+    /// The authorization of a token `useful account credential authorize` just made: the
     /// runner by ID and name, its organization and when. A token's runner reports nothing
     /// back, so there is no delivery or report.
     pub(in crate::cli) fn of_token(authorization: &'a IntegrationTokenAuthorization) -> Self {
@@ -351,14 +351,14 @@ impl LastUseView<'_> {
 
 const fn report_state(state: AgentLoginReportState) -> &'static str {
     match state {
-        AgentLoginReportState::AgentLoginReportStateReady => "ready",
-        AgentLoginReportState::AgentLoginReportStateNotAuthorized => "not_authorized",
-        AgentLoginReportState::AgentLoginReportStateRevoked => "revoked",
-        AgentLoginReportState::AgentLoginReportStateForeignLogin => "foreign_login",
-        AgentLoginReportState::AgentLoginReportStateUnsupportedTarget => "unsupported_target",
-        AgentLoginReportState::AgentLoginReportStateStaleGeneration => "stale_generation",
-        AgentLoginReportState::AgentLoginReportStateCloudUnavailable => "cloud_unavailable",
-        AgentLoginReportState::AgentLoginReportStateInstallFailed => "install_failed",
+        AgentLoginReportState::CredentialReportStateDelivered => "delivered",
+        AgentLoginReportState::CredentialReportStateNotAuthorized => "not_authorized",
+        AgentLoginReportState::CredentialReportStateRevoked => "revoked",
+        AgentLoginReportState::CredentialReportStateForeignLogin => "foreign_login",
+        AgentLoginReportState::CredentialReportStateUnsupportedTarget => "unsupported_target",
+        AgentLoginReportState::CredentialReportStateStaleGeneration => "stale_generation",
+        AgentLoginReportState::CredentialReportStateCloudUnavailable => "cloud_unavailable",
+        AgentLoginReportState::CredentialReportStateInstallFailed => "install_failed",
     }
 }
 
@@ -415,14 +415,14 @@ pub(in crate::cli) fn write_session_note(output: &mut impl Write) -> io::Result<
 }
 
 /// What a runner's authorization was made or ended on, under the member its result names: a
-/// grant, an integration token, or an organization's connection.
+/// provider credential, a token credential, or an organization's connection.
 #[derive(Clone, Copy, Serialize)]
 pub(in crate::cli) enum Holder<'a> {
-    #[serde(rename = "grantId")]
+    #[serde(rename = "credentialId")]
     Grant(&'a str),
-    #[serde(rename = "integrationTokenId")]
+    #[serde(rename = "credentialId")]
     IntegrationToken(&'a str),
-    #[serde(rename = "connectionId")]
+    #[serde(rename = "integrationId")]
     Connection(&'a str),
 }
 
@@ -430,17 +430,16 @@ impl Holder<'_> {
     /// What the holder is called in a sentence.
     pub(in crate::cli) const fn noun(self) -> &'static str {
         match self {
-            Self::Grant(_) => "grant",
-            Self::IntegrationToken(_) => "token",
-            Self::Connection(_) => "connection",
+            Self::Grant(_) => "credential",
+            Self::IntegrationToken(_) => "token credential",
+            Self::Connection(_) => "integration",
         }
     }
 
     fn write_human(self, output: &mut impl Write) -> io::Result<()> {
         match self {
-            Self::Grant(id) | Self::IntegrationToken(id) | Self::Connection(id) => {
-                writeln!(output, "{}: {id}", self.noun())
-            }
+            Self::Grant(id) | Self::IntegrationToken(id) => writeln!(output, "credential: {id}"),
+            Self::Connection(id) => writeln!(output, "integration: {id}"),
         }
     }
 }

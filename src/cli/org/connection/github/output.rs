@@ -54,17 +54,17 @@ pub(super) fn connect_command(organization: &str, installation: Option<&str>) ->
     let installation = installation.map_or_else(String::new, |installation| {
         format!(" --installation {installation}")
     });
-    format!("useful org integration connect github{installation} --org {organization}")
+    format!("useful org credential connect github{installation} --org {organization}")
 }
 
 /// The command that renews the binding `binding` of `organization`.
 pub(super) fn reconnect_command(organization: &str, binding: &str) -> String {
-    format!("useful org integration reconnect {binding} --org {organization}")
+    format!("useful org credential reconnect {binding} --org {organization}")
 }
 
 /// The command that shows the setup session `session` of `organization`.
 fn show_command(organization: &str, session: &str) -> String {
-    format!("useful org integration show {session} --org {organization}")
+    format!("useful org credential show {session} --org {organization}")
 }
 
 /// Where a person goes from a session begun: the GitHub App installation URL, the authorization
@@ -269,7 +269,7 @@ fn write_setup_next_step(
     match standing {
         SetupStanding::Completed => writeln!(
             output,
-            "List the organization's connections:\n  useful org integration list --org {organization}"
+            "List the organization's integrations:\n  useful org credential list --org {organization}"
         ),
         SetupStanding::Completable => {
             writeln!(
@@ -457,7 +457,7 @@ pub(in crate::cli) fn authority(installation: &GitHubInstallation) -> String {
         .map_or_else(|| "not verified".to_owned(), |at| format!("verified {at}"))
 }
 
-/// The refusal of `reconnect` for a binding GitHub revoked: outcome `source_connection_conflict`,
+/// The refusal of `reconnect` for a binding GitHub revoked: outcome `source_integration_conflict`,
 /// written before any session is begun.
 pub(super) fn write_revoked(
     deployment: &str,
@@ -475,7 +475,7 @@ pub(super) fn write_revoked(
     )
 }
 
-/// The failure of a read of the organization's installation bindings, as `useful org integration
+/// The failure of a read of the organization's installation bindings, as `useful org credential
 /// list` ends with it.
 pub(in crate::cli) fn write_list_failure(
     deployment: &str,
@@ -575,7 +575,7 @@ pub(super) fn write_repository_list(
     }
 }
 
-/// A binding as `useful org integration show` prints it, with the repositories it grants when it
+/// A binding as `useful org credential show` prints it, with the repositories it grants when it
 /// is active and `repositories` therefore were read.
 pub(super) fn write_installation_shown(
     deployment: &str,
@@ -644,6 +644,14 @@ fn write_installation_fields(
         "  State:                 {}",
         installation_state(installation.state)
     )?;
+    let credential = &installation.credential;
+    writeln!(output, "  Credential state:      {}", credential.state)?;
+    if let Some(reason) = credential.reason {
+        writeln!(output, "  Credential reason:     {reason}")?;
+    }
+    writeln!(output, "  Owner:                 {}", credential.owner)?;
+    writeln!(output, "  Custody:               {}", credential.custody)?;
+    writeln!(output, "  Audience:              {}", credential.audience)?;
     writeln!(
         output,
         "  Created:               {}",
@@ -706,27 +714,27 @@ fn write_failure(
             None,
             authentication
                 .rejected_error(
-                    "error: GitHub connection management requires sign-in\n\nSign in first:\n  useful account login",
+                    "error: GitHub integration management requires sign-in\n\nSign in first:\n  useful account login",
                 )
                 .to_owned(),
             OutcomeClass::Unauthenticated,
         ),
         GitHubFailure::Forbidden => (
             None,
-            "error: GitHub connection operation is not permitted for this account\n\nAsk an active organization owner to perform this operation.".to_owned(),
+            "error: GitHub integration operation is not permitted for this account\n\nAsk an active organization owner to perform this operation.".to_owned(),
             OutcomeClass::Forbidden,
         ),
         GitHubFailure::InvalidInput => (
             None,
             format!(
-                "error: GitHub connection input rejected by {deployment}\n\n{}",
+                "error: GitHub integration input rejected by {deployment}\n\n{}",
                 action.invalid_input_remedy()
             ),
             OutcomeClass::GeneralFailure,
         ),
         GitHubFailure::NotFound => (
             None,
-            "error: GitHub connection not found or unavailable\n\nCheck the organization and connection identifiers, then try again.".to_owned(),
+            "error: GitHub integration not found or unavailable\n\nCheck the organization and integration identifiers, then try again.".to_owned(),
             OutcomeClass::GeneralFailure,
         ),
         GitHubFailure::SourceConnectionConflict => (
@@ -744,21 +752,21 @@ fn write_failure(
         GitHubFailure::RateLimited { .. } => (
             None,
             format!(
-                "error: GitHub connection API at {deployment} is limiting requests\n\nWait a moment, then try again."
+                "error: GitHub integration API at {deployment} is limiting requests\n\nWait a moment, then try again."
             ),
             OutcomeClass::RateLimited,
         ),
         GitHubFailure::Unreachable(category) => (
             Some(category.as_str()),
             format!(
-                "error: contact GitHub connection API at {deployment}: {}\n\nCheck network access to the deployment and try again.",
+                "error: contact GitHub integration API at {deployment}: {}\n\nCheck network access to the deployment and try again.",
                 category.as_str()
             ),
             super::super::super::super::unreachable_outcome_class(*category),
         ),
         GitHubFailure::Protocol { .. } => (
             None,
-            "error: GitHub connection API response does not match the public contract\n\nTry again later.".to_owned(),
+            "error: GitHub integration API response does not match the public contract\n\nTry again later.".to_owned(),
             OutcomeClass::Protocol,
         ),
     };
@@ -787,7 +795,7 @@ const fn failure_outcome(failure: &GitHubFailure) -> &'static str {
         GitHubFailure::Forbidden => "forbidden",
         GitHubFailure::InvalidInput => "invalid_input",
         GitHubFailure::NotFound => "not_found",
-        GitHubFailure::SourceConnectionConflict => "source_connection_conflict",
+        GitHubFailure::SourceConnectionConflict => "source_integration_conflict",
         GitHubFailure::AuthorityUnproven => "authority_unproven",
         GitHubFailure::RateLimited { .. } => "rate_limited",
         GitHubFailure::Unreachable(_) => "unreachable",
@@ -814,19 +822,19 @@ impl FailureAction {
     const fn conflict_message(self) -> &'static str {
         match self {
             Self::CompleteSetup => {
-                "error: GitHub setup conflicts with the current source connection\n\nCheck that the GitHub installation belongs to this organization and is not suspended on GitHub. List the organization's connections:\n  useful org integration list\nTo start over, install the GitHub App again:\n  useful org integration connect github"
+                "error: GitHub setup conflicts with the current source integration\n\nCheck that the GitHub installation belongs to this organization and is not suspended on GitHub. List the organization's integrations:\n  useful org credential list\nTo start over, install the GitHub App again:\n  useful org credential connect github"
             }
             Self::DisconnectInstallation => {
-                "error: GitHub installation is unavailable for disconnection\n\nList the organization's connections:\n  useful org integration list\nReconnect a disconnected binding with useful org integration reconnect INTEGRATION; a revoked installation requires useful org integration connect github."
+                "error: GitHub installation is unavailable for disconnection\n\nList the organization's integrations:\n  useful org credential list\nReconnect a disconnected binding with useful org credential reconnect CREDENTIAL; a revoked installation requires useful org credential connect github."
             }
             Self::ListRepositories => {
-                "error: GitHub installation is unavailable for repository discovery\n\nList the organization's connections:\n  useful org integration list\nReconnect a disconnected binding with useful org integration reconnect INTEGRATION; a revoked installation requires useful org integration connect github."
+                "error: GitHub installation is unavailable for repository discovery\n\nList the organization's integrations:\n  useful org credential list\nReconnect a disconnected binding with useful org credential reconnect CREDENTIAL; a revoked installation requires useful org credential connect github."
             }
             Self::Reconnect => {
-                "error: GitHub removed the installation of this binding\n\nA revoked binding cannot be reconnected. Make a new connection:\n  useful org integration connect github\nThen bind each project bound through the old connection to a repository again:\n  useful project update PROJECT --repository REPOSITORY"
+                "error: GitHub removed the installation of this binding\n\nA revoked binding cannot be reconnected. Make a new integration:\n  useful org credential connect github\nThen bind each project bound through the old integration to a repository again:\n  useful project update PROJECT --repository REPOSITORY"
             }
             Self::BeginSetup | Self::ShowSetup | Self::ListInstallations => {
-                "error: GitHub connection state conflicts with this operation\n\nList installation bindings and begin a new setup session if needed."
+                "error: GitHub integration state conflicts with this operation\n\nList installation bindings and begin a new setup session if needed."
             }
         }
     }
@@ -866,7 +874,7 @@ pub(in crate::cli) const fn installation_state(state: GitHubInstallationState) -
 
 fn write_json(value: &impl Serialize) -> anyhow::Result<()> {
     super::super::super::super::write_json_line(value)
-        .context("write JSON GitHub connection result")
+        .context("write JSON GitHub integration result")
 }
 
 #[derive(Serialize)]

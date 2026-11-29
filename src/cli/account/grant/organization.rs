@@ -1,4 +1,4 @@
-//! The one organization a native grant `useful account integration connect` makes is for: the
+//! The one organization a native grant `useful account credential connect` makes is for: the
 //! organization in effect, resolved as `cli::context` resolves it. The organization `--org` or
 //! `USEFUL_ORG` named, or the organization in effect whose coding agent grants `useful workflow
 //! doctor` keeps, is read through the member grant API, and otherwise the checkout and the member's

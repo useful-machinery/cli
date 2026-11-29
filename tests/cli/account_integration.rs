@@ -1,4 +1,4 @@
-//! `useful account integration` acting on the member's token of a token service: `connect` and
+//! `useful account credential` acting on the member's token of a token service: `connect` and
 //! `reconnect` read it from a file, standard input or a prompt that does not echo, and `list`,
 //! `show`, `authorize`, `deauthorize` and `disconnect` find it by its service once no grant of
 //! that name is found. The grant cases are in `grant`, whose helpers these share.
@@ -20,29 +20,30 @@ const KNOWN_TOKEN: &str = "mergify-known-token-7f3a9c";
 const TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
 const PRINCIPAL_ID: &str = "prn_01k0z6r1w8f4jy2m7q9v3x5abc";
 const RUNNER_NAME: &str = "build-1";
-const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/integration-tokens?limit=200 HTTP/1.1";
-const STORE_MEMBER_TOKEN: &str = "POST /api/v1/me/integration-tokens HTTP/1.1";
+const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/token-credentials?limit=200 HTTP/1.1";
+const STORE_MEMBER_TOKEN: &str = "POST /api/v1/me/token-credentials HTTP/1.1";
 const REVOKE_MEMBER_TOKEN: &str =
-    "DELETE /api/v1/me/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+    "DELETE /api/v1/me/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 const AUTHORIZE_MEMBER_TOKEN: &str =
-    "POST /api/v1/me/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
-const DEAUTHORIZE_MEMBER_TOKEN: &str = "DELETE /api/v1/me/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/ita_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-const REVOKE_GITHUB: &str = "DELETE /api/v1/me/grants/pgr_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+    "POST /api/v1/me/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+const DEAUTHORIZE_MEMBER_TOKEN: &str = "DELETE /api/v1/me/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/ita_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+const REVOKE_GITHUB: &str =
+    "DELETE /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 const AUTHORIZE_GITHUB: &str =
-    "POST /api/v1/me/grants/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+    "POST /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
 /// The authorization Cloud makes of a token for a runner.
 const NEW_AUTHORIZATION_ID: &str = "ita_01k0z6r1w8f4jy2m7q9v3x5abf";
 /// What the prompt for a token shows.
 const HIDDEN: &str = "(input is hidden)";
 
-/// Runs `useful account integration args`, whose output carries no token.
+/// Runs `useful account credential args`, whose output carries no token.
 fn run(server: &ScriptedServer, credential: &Path, args: &[&str]) -> Output {
     let output = run_grant(server, credential, args);
     assert_no_secret_output(&output, &[KNOWN_TOKEN]);
     output
 }
 
-/// Runs `useful account integration args` with `input` on standard input, which is no terminal,
+/// Runs `useful account credential args` with `input` on standard input, which is no terminal,
 /// and `variables` set besides the deployment's.
 fn run_with_input(
     server: &ScriptedServer,
@@ -51,7 +52,7 @@ fn run_with_input(
     input: &[u8],
     variables: &[(&str, &str)],
 ) -> Output {
-    let mut arguments = vec!["account", "integration"];
+    let mut arguments = vec!["account", "credential"];
     arguments.extend_from_slice(args);
     arguments.push("--allow-insecure-http");
     let mut environment = deployment_environment_with_issuer(
@@ -66,11 +67,11 @@ fn run_with_input(
     output
 }
 
-/// `useful account integration args`, for a pseudo-terminal to run.
+/// `useful account credential args`, for a pseudo-terminal to run.
 fn on_a_terminal(server: &ScriptedServer, credential: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(crate::executable());
     command
-        .args(["account", "integration"])
+        .args(["account", "credential"])
         .args(args)
         .arg("--allow-insecure-http");
     for variable in DEPLOYMENT_VARIABLES
@@ -122,7 +123,7 @@ fn one_document(output: &Output) -> serde_json::Value {
 fn reports(output: &Output, version: i64) -> bool {
     let text = String::from_utf8_lossy(&output.stdout);
     text.lines()
-        .any(|line| line == format!("token: {TOKEN_ID}"))
+        .any(|line| line == format!("credential: {TOKEN_ID}"))
         && text
             .lines()
             .any(|line| line == format!("version: {version}"))
@@ -155,7 +156,10 @@ fn mergify_token(version: i64) -> serde_json::Value {
     serde_json::json!({
         "id": TOKEN_ID,
         "provider": "mergify",
-        "side": "member",
+        "owner": "member",
+        "state": "active",
+        "custody": "stored",
+        "audience": "owner_runs",
         "version": version,
         "connectedBy": PRINCIPAL_ID,
         "connectedAt": "2026-11-18T09:00:00Z",
@@ -219,7 +223,7 @@ fn token_authorized(runner_id: &str) -> Vec<u8> {
     )
 }
 
-/// Runs `useful account integration args` without `--yes`, which is refused with exit 2 before
+/// Runs `useful account credential args` without `--yes`, which is refused with exit 2 before
 /// anything is sent or printed on standard output, naming the option; its standard error.
 fn refused_without_yes(server: &ScriptedServer, credential: &Path, args: &[&str]) -> String {
     let output = run(server, credential, args);
@@ -291,11 +295,12 @@ fn connect_stores_a_token_given_in_a_file_on_standard_input_or_at_a_prompt_that_
         if args.contains(&"--json") {
             let document = one_document(&output);
             assert_eq!(document["schemaVersion"], 1, "{document}");
+            assert_eq!(document["event"], "credential_result", "{document}");
             assert_eq!(document["outcome"], "connected", "{document}");
-            assert_eq!(document["token"]["id"], TOKEN_ID, "{document}");
-            assert_eq!(document["token"]["service"], "mergify", "{document}");
-            assert_eq!(document["token"]["side"], "member", "{document}");
-            assert_eq!(document["token"]["version"], 1, "{document}");
+            assert_eq!(document["credential"]["id"], TOKEN_ID, "{document}");
+            assert_eq!(document["credential"]["service"], "mergify", "{document}");
+            assert_eq!(document["credential"]["owner"], "member", "{document}");
+            assert_eq!(document["credential"]["version"], 1, "{document}");
         } else {
             assert!(reports(&output, 1), "{args:?}");
         }
@@ -398,7 +403,7 @@ fn connect_of_a_served_oauth_provider_begins_its_consent_after_the_served_read()
         Place::Remote,
         &[
             "account",
-            "integration",
+            "credential",
             "connect",
             "example",
             "--no-wait",
@@ -481,7 +486,7 @@ fn connect_refuses_a_held_token_naming_reconnect_which_stores_its_next_version()
     let refusal = stderr(&refused);
     assert!(refusal.contains(TOKEN_ID), "{refusal}");
     assert!(
-        refusal.contains("useful account integration reconnect mergify"),
+        refusal.contains("useful account credential reconnect mergify"),
         "{refusal}"
     );
 
@@ -504,8 +509,8 @@ fn connect_refuses_a_held_token_naming_reconnect_which_stores_its_next_version()
     assert_eq!(replaced.status.code(), Some(0), "{}", stderr(&replaced));
     let document = one_document(&replaced);
     assert_eq!(document["outcome"], "replaced", "{document}");
-    assert_eq!(document["token"]["id"], TOKEN_ID, "{document}");
-    assert_eq!(document["token"]["version"], 2, "{document}");
+    assert_eq!(document["credential"]["id"], TOKEN_ID, "{document}");
+    assert_eq!(document["credential"]["version"], 2, "{document}");
     assert_eq!(
         lines(&requests),
         [
@@ -557,17 +562,15 @@ fn connect_refuses_a_held_token_naming_reconnect_which_stores_its_next_version()
 
 #[test]
 fn each_refusal_of_a_token_route_is_reported_with_its_outcome_and_remedy() {
-    let problem_of =
-        |status: &str, code: u16, slug: &str| problem(status, code, &format!("integration-{slug}"));
     // `connect` meets a token stored meanwhile, or one Cloud does not accept.
     for (answer, outcome) in [
         (
-            problem_of("409 Conflict", 409, "token-exists"),
-            "token_exists",
+            problem("409 Conflict", 409, "credential-exists"),
+            "credential_exists",
         ),
         (
-            problem_of("400 Bad Request", 400, "token-invalid"),
-            "token_invalid",
+            problem("400 Bad Request", 400, "credential-material-invalid"),
+            "credential_invalid",
         ),
     ] {
         let (server, _credentials, credential) =
@@ -586,7 +589,7 @@ fn each_refusal_of_a_token_route_is_reported_with_its_outcome_and_remedy() {
     let (server, _credentials, credential) = prepared(vec![
         serving_with(true),
         tokens(&[]),
-        problem_of("409 Conflict", 409, "token-exists"),
+        problem("409 Conflict", 409, "credential-exists"),
     ]);
     let human = run_with_input(
         &server,
@@ -598,7 +601,7 @@ fn each_refusal_of_a_token_route_is_reported_with_its_outcome_and_remedy() {
     server.finish();
     assert_eq!(human.status.code(), Some(1));
     assert!(
-        stderr(&human).contains("useful account integration reconnect mergify"),
+        stderr(&human).contains("useful account credential reconnect mergify"),
         "{}",
         stderr(&human)
     );
@@ -607,16 +610,16 @@ fn each_refusal_of_a_token_route_is_reported_with_its_outcome_and_remedy() {
     // the runner meanwhile, and a token revoked meanwhile.
     for (answer, outcome) in [
         (
-            problem_of("404 Not Found", 404, "token-runner-not-found"),
+            problem("404 Not Found", 404, "credential-runner-not-found"),
             "runner_not_found",
         ),
         (
-            problem_of("409 Conflict", 409, "token-already-authorized"),
+            problem("409 Conflict", 409, "credential-already-authorized"),
             "already_authorized",
         ),
         (
-            problem_of("404 Not Found", 404, "token-not-found"),
-            "token_not_found",
+            problem("404 Not Found", 404, "credential-not-found"),
+            "credential_not_found",
         ),
     ] {
         let mut answers = holding_token(mergify_token(1));
@@ -663,14 +666,14 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
 
     assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
     let document = json_output(&listed);
-    assert_eq!(document["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(document["providerCredentials"].as_array().unwrap().len(), 1);
     assert!(document.get("connections").is_none(), "{document}");
-    let listed_tokens = document["tokens"].as_array().unwrap();
+    let listed_tokens = document["tokenCredentials"].as_array().unwrap();
     assert_eq!(listed_tokens.len(), 1, "{document}");
     let token = &listed_tokens[0];
     assert_eq!(token["id"], TOKEN_ID, "{token}");
     assert_eq!(token["service"], "mergify", "{token}");
-    assert_eq!(token["side"], "member", "{token}");
+    assert_eq!(token["owner"], "member", "{token}");
     assert!(token.get("organization").is_none(), "{token}");
     assert_eq!(token["version"], 1, "{token}");
     assert_eq!(token["connectedBy"], PRINCIPAL_ID, "{token}");
@@ -689,8 +692,8 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
             .position(|candidate| candidate == line)
             .unwrap_or_else(|| panic!("{line} not in\n{text}"))
     };
-    let grant = at(&format!("grant: {OAUTH_GRANT_ID}"));
-    let token = at(&format!("token: {TOKEN_ID}"));
+    let grant = at(&format!("credential: {OAUTH_GRANT_ID}"));
+    let token = at(&format!("credential: {TOKEN_ID}"));
     assert!(grant < token, "{text}");
     assert!(
         at(&format!("runner: {RUNNER_NAME} ({RUNNER_ID})")) > token,
@@ -712,7 +715,10 @@ fn list_reads_no_token_unless_the_deployment_serves_a_token_service() {
             [LIST_FIRST_PAGE, READ_SERVED, READ_IDENTITIES]
         );
         assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
-        assert_eq!(json_output(&listed)["tokens"], serde_json::json!([]));
+        assert_eq!(
+            json_output(&listed)["tokenCredentials"],
+            serde_json::json!([])
+        );
     }
 
     // A token list that fails fails the command as a failed read of the grants does.
@@ -753,8 +759,8 @@ fn show_of_a_service_shows_the_members_token_once_no_grant_of_it_is_found() {
     assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
     let document = json_output(&shown);
     assert_eq!(document["outcome"], "shown", "{document}");
-    assert_eq!(document["token"]["id"], TOKEN_ID, "{document}");
-    assert_eq!(document["token"]["side"], "member", "{document}");
+    assert_eq!(document["credential"]["id"], TOKEN_ID, "{document}");
+    assert_eq!(document["credential"]["owner"], "member", "{document}");
 
     // A name that names neither a grant nor a token of the member's is not found as a grant.
     let (server, _directory, credential) = prepared(vec![
@@ -768,7 +774,7 @@ fn show_of_a_service_shows_the_members_token_once_no_grant_of_it_is_found() {
         [LIST_FIRST_PAGE, READ_SERVED, LIST_MEMBER_TOKENS]
     );
     assert_eq!(neither.status.code(), Some(1));
-    assert_eq!(json_output(&neither)["outcome"], "grant_not_found");
+    assert_eq!(json_output(&neither)["outcome"], "credential_not_found");
 
     // A token records no use, so `--uses` is refused for it once it is found.
     let (server, _directory, credential) = prepared(holding_token(authorized_mergify()));
@@ -813,9 +819,9 @@ fn disconnect_erases_the_members_token_once_no_grant_of_its_service_is_found() {
     assert_eq!(revoked.status.code(), Some(0), "{}", stderr(&revoked));
     let document = json_output(&revoked);
     assert_eq!(document["outcome"], "revoked", "{document}");
-    assert_eq!(document["integrationTokenId"], TOKEN_ID, "{document}");
+    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
     assert_eq!(document["service"], "mergify", "{document}");
-    assert_eq!(document["side"], "member", "{document}");
+    assert_eq!(document["owner"], "member", "{document}");
 
     // Before it acts it states what revoking a token does, as the refusal without --yes does,
     // and that is not what revoking a grant does.
@@ -918,8 +924,9 @@ fn authorize_and_deauthorize_act_on_the_members_token_by_its_service() {
     );
     let document = json_output(&authorized_run);
     assert_eq!(document["outcome"], "authorized", "{document}");
-    assert_eq!(document["integrationTokenId"], TOKEN_ID, "{document}");
+    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
     assert!(document.get("grantId").is_none(), "{document}");
+    assert!(document.get("integrationTokenId").is_none(), "{document}");
     let authorization = &document["authorization"];
     assert_eq!(authorization["id"], NEW_AUTHORIZATION_ID, "{document}");
     assert_eq!(authorization["runnerId"], NEW_RUNNER_ID, "{document}");
@@ -938,7 +945,7 @@ fn authorize_and_deauthorize_act_on_the_members_token_by_its_service() {
     );
     let document = json_output(&deauthorized);
     assert_eq!(document["outcome"], "deauthorized", "{document}");
-    assert_eq!(document["integrationTokenId"], TOKEN_ID, "{document}");
+    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
     assert_eq!(
         document["authorizationId"], "ita_01k0z6r1w8f4jy2m7q9v3x5abc",
         "{document}"
@@ -986,7 +993,7 @@ fn authorize_without_a_runner_names_the_runners_the_members_token_is_not_authori
     assert!(!text.contains("charlie"), "{text}");
     assert!(
         text.contains(&format!(
-            "useful account integration authorize mergify --runner {NEW_RUNNER_ID} --yes"
+            "useful account credential authorize mergify --runner {NEW_RUNNER_ID} --yes"
         )),
         "{text}"
     );
@@ -994,8 +1001,9 @@ fn authorize_without_a_runner_names_the_runners_the_members_token_is_not_authori
     assert_eq!(json.status.code(), Some(2));
     let document = json_output(&json);
     assert_eq!(document["outcome"], "runner_required", "{document}");
-    assert_eq!(document["integrationTokenId"], TOKEN_ID, "{document}");
+    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
     assert!(document.get("grantId").is_none(), "{document}");
+    assert!(document.get("integrationTokenId").is_none(), "{document}");
     assert_eq!(
         offered(&document)
             .into_iter()
@@ -1055,16 +1063,21 @@ fn authorize_all_includes_the_members_tokens() {
     let document = json_output(&every);
     assert_eq!(document["outcome"], "authorized", "{document}");
     assert_eq!(
-        outcomes_by(&document["grants"], "grantId"),
+        outcomes_by(&document["providerCredentials"], "credentialId"),
         [(OAUTH_GRANT_ID.to_owned(), "authorized".to_owned())]
     );
     assert_eq!(
-        outcomes_by(&document["tokens"], "integrationTokenId"),
+        outcomes_by(&document["tokenCredentials"], "credentialId"),
         [(TOKEN_ID.to_owned(), "authorized".to_owned())]
     );
-    assert_eq!(document["tokens"][0]["service"], "mergify", "{document}");
+    assert_eq!(
+        document["tokenCredentials"][0]["service"], "mergify",
+        "{document}"
+    );
     assert!(
-        document["tokens"][0].get("organizationId").is_none(),
+        document["tokenCredentials"][0]
+            .get("organizationId")
+            .is_none(),
         "{document}"
     );
 }
@@ -1116,15 +1129,19 @@ fn a_leaf_reads_no_token_list_unless_the_deployment_serves_a_token_service() {
         );
         for not_found in [&revoked, &shown] {
             assert_eq!(not_found.status.code(), Some(1));
-            assert_eq!(json_output(not_found)["outcome"], "grant_not_found");
+            assert_eq!(json_output(not_found)["outcome"], "credential_not_found");
         }
         assert_eq!(every.status.code(), Some(0), "{}", stderr(&every));
         let document = json_output(&every);
         assert_eq!(
-            outcomes_by(&document["grants"], "grantId"),
+            outcomes_by(&document["providerCredentials"], "credentialId"),
             [(OAUTH_GRANT_ID.to_owned(), "authorized".to_owned())]
         );
-        assert_eq!(document["tokens"], serde_json::json!([]), "{document}");
+        assert_eq!(
+            document["tokenCredentials"],
+            serde_json::json!([]),
+            "{document}"
+        );
     }
 }
 
@@ -1170,7 +1187,7 @@ fn reconnect_reads_a_file_as_the_token_and_never_makes_one() {
         nothing_held(),
         serving_buildkite,
         tokens(&[mergify_token(1)]),
-        problem("400 Bad Request", 400, "integration-token-invalid"),
+        problem("400 Bad Request", 400, "credential-material-invalid"),
     ]);
     let unserved = run(
         &server,
@@ -1187,7 +1204,7 @@ fn reconnect_reads_a_file_as_the_token_and_never_makes_one() {
         ]
     );
     assert_eq!(unserved.status.code(), Some(1), "{}", stderr(&unserved));
-    assert_eq!(one_document(&unserved)["outcome"], "token_invalid");
+    assert_eq!(one_document(&unserved)["outcome"], "credential_invalid");
 
     // A service the member holds no token of is `connect`'s: nothing is read or stored.
     for json in [true, false] {
@@ -1205,10 +1222,10 @@ fn reconnect_reads_a_file_as_the_token_and_never_makes_one() {
         );
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         if json {
-            assert_eq!(one_document(&output)["outcome"], "token_not_found");
+            assert_eq!(one_document(&output)["outcome"], "credential_not_found");
         } else {
             assert!(
-                stderr(&output).contains("useful account integration connect mergify"),
+                stderr(&output).contains("useful account credential connect mergify"),
                 "{}",
                 stderr(&output)
             );

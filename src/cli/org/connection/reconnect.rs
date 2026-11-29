@@ -1,4 +1,4 @@
-//! `useful org integration reconnect`: renews a connection's access, keeping its ID, a
+//! `useful org credential reconnect`: renews a connection's access, keeping its ID, a
 //! GitHub binding's once its setup session is verified, or stores the next version of the
 //! organization's token of a token service, keeping its ID and authorizations.
 use std::path::PathBuf;
@@ -16,14 +16,13 @@ use crate::cli::context::OrgArgs;
 use crate::cli::{CommandFailure, CommandResult, WaitTimeoutArgs};
 use crate::exit_code::ExitCode;
 
-pub(super) const ABOUT: &str =
-    "Renew the access of one of the organization's connections, or store its token's next version";
-const AFTER_HELP: &str = "Providers:\n  A GitHub binding is renewed for its own installation once you prove at GitHub that you\n  administer it: the command prints the URL to open, opens it where this machine has a\n  browser and waits for the proof unless --no-wait is given. A disconnected binding becomes\n  active again and an active one has its repositories refreshed. A binding GitHub revoked cannot be reconnected; make a new connection instead:\n    useful org integration connect github\n  A GitLab connection is given the token --token-file names: the command stages it, waits\n  for GitLab to verify it, asks for the verified identity to be confirmed and activates it.\n  Without a terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  A Linear or Slack connection is reauthorized: the command prints the URL to open and waits for the\n  approval unless --no-wait is given. Show a session it stopped observing:\n    useful org integration show SESSION\n  For a disconnected Slack workspace, run useful org integration connect slack.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+pub(super) const ABOUT: &str = "Renew the access of one of the organization's integrations, or store the next version of its token credential";
+const AFTER_HELP: &str = "Providers:\n  A GitHub binding is renewed for its own installation once you prove at GitHub that you\n  administer it: the command prints the URL to open, opens it where this machine has a\n  browser and waits for the proof unless --no-wait is given. A disconnected binding becomes\n  active again and an active one has its repositories refreshed. A binding GitHub revoked cannot be reconnected; make a new integration instead:\n    useful org credential connect github\n  A GitLab integration is given the token --token-file names: the command stages it, waits\n  for GitLab to verify it, asks for the verified identity to be confirmed and activates it.\n  Without a terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  A Linear or Slack integration is reauthorized: the command prints the URL to open and waits for the\n  approval unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n  For a disconnected Slack workspace, run useful org credential connect slack.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
 pub(super) struct Command {
-    #[arg(value_name = target::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
+    #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
     connection: Integration,
 
     #[arg(long, value_name = "PATH", help = FROM_FILE_HELP)]
@@ -75,9 +74,9 @@ impl Command {
                 if let Some(option) = unsuited {
                     return Err(CommandFailure::with_exit_code(
                         anyhow!(
-                            "{option} does not apply to a token\n\nThe next version of the \
+                            "{option} does not apply to a token credential\n\nThe next version of the \
                              organization's {service} token is read from --from-file PATH, from \
-                             standard input or at a prompt:\n  useful org integration reconnect \
+                             standard input or at a prompt:\n  useful org credential reconnect \
                              {service}"
                         ),
                         ExitCode::UsageError,

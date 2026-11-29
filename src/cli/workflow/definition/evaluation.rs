@@ -257,8 +257,8 @@ fn write_evaluation(
     writeln!(out, "event actor: {actor_label}")?;
     writeln!(
         out,
-        "connection: {}",
-        or_dash(evaluation.connection_id.as_deref())
+        "integration: {}",
+        or_dash(evaluation.integration_id.as_deref())
     )?;
     writeln!(
         out,

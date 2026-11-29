@@ -1887,7 +1887,7 @@ mod tests {
         }
     }
 
-    const SYNC_REQUEST: &[u8] = b"{\"schemaVersion\":1,\"operation\":\"sync_agent_logins\"}\n";
+    const SYNC_REQUEST: &[u8] = b"{\"schemaVersion\":1,\"operation\":\"sync_credentials\"}\n";
     const STATUS_REQUEST: &[u8] = b"{\"schemaVersion\":1,\"operation\":\"status\"}\n";
 
     /// The cause and result of each `agent_logins_set_up` the overview of `context` lists,
@@ -1931,7 +1931,7 @@ mod tests {
             panic!("status request did not return a snapshot");
         };
         assert_eq!(status.agent_logins, None);
-        assert!(!String::from_utf8(before).unwrap().contains("agentLogins"));
+        assert!(!String::from_utf8(before).unwrap().contains("credentials"));
 
         let response = exchange_in(context.clone(), SYNC_REQUEST).await;
         let Response::AgentLoginsSynced(synced) = decode_response(&response).unwrap() else {
@@ -2139,7 +2139,7 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "agentLogins",
+                "credentials",
                 "outcome",
                 "schemaVersion",
                 "unansweredChecks"
@@ -2161,7 +2161,7 @@ mod tests {
             .providers
             .iter()
             .filter(|entry| !entry.provider.is_brokered())
-            .map(|entry| (entry.provider, entry.state, entry.agent_login_id.as_deref()))
+            .map(|entry| (entry.provider, entry.state, entry.credential_id.as_deref()))
             .collect::<Vec<_>>();
         assert_eq!(
             coding_agents,

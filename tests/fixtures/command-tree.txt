@@ -1,4 +1,12 @@
 account
+account credential
+account credential authorize
+account credential connect
+account credential deauthorize
+account credential disconnect
+account credential list
+account credential reconnect
+account credential show
 account delegation
 account delegation accept
 account delegation end
@@ -10,14 +18,6 @@ account identity
 account identity link
 account identity list
 account identity remove
-account integration
-account integration authorize
-account integration connect
-account integration deauthorize
-account integration disconnect
-account integration list
-account integration reconnect
-account integration show
 account invitation
 account invitation accept
 account invitation decline
@@ -39,19 +39,20 @@ org
 org audit
 org audit list
 org create
+org credential
+org credential authorize
+org credential connect
+org credential deauthorize
+org credential disconnect
+org credential list
+org credential reconnect
+org credential show
 org delete
 org integration
-org integration authorize
-org integration connect
-org integration deauthorize
-org integration disconnect
-org integration list
-org integration reconnect
 org integration repository
 org integration repository add
 org integration repository list
 org integration repository remove
-org integration show
 org integration team
 org integration team list
 org integration team show

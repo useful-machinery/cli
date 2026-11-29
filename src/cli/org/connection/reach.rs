@@ -16,7 +16,7 @@ use crate::cli::{CommandResult, CommonArgs, JsonOutputKind, PrincipalAuthenticat
 use crate::exit_code::ExitCode;
 
 /// The help of the `--integration` that names the connection a repository is bound through.
-pub(in crate::cli) const HELP: &str = "GitHub binding or GitLab connection ID, or github or gitlab for the organization's connection to it (default: the one connection that reaches the repository)";
+pub(in crate::cli) const HELP: &str = "GitHub binding or GitLab integration ID, or github or gitlab for the organization's integration with that provider (default: the one integration that reaches the repository)";
 /// The providers whose connections reach repositories.
 const PROVIDERS: [Provider; 2] = [Provider::Github, Provider::Gitlab];
 /// The page size a GitLab connection's selected repositories are read in, the most the route
@@ -81,7 +81,7 @@ pub(in crate::cli) fn find<F: JsonOutputKind>(
     };
     if !PROVIDERS.contains(&connection.provider()) {
         bail!(
-            "a {} connection reaches no repository",
+            "a {} integration reaches no repository",
             connection.provider().as_str()
         );
     }
@@ -101,7 +101,7 @@ pub(in crate::cli) fn find<F: JsonOutputKind>(
         Ok(repositories) => match matching(&repositories, repository) {
             Some(repository_id) => Ok(Ok(Reached::new(provider, id, &repository_id))),
             None => unreached(
-                &format!("the connection {id} does not reach"),
+                &format!("the integration {id} does not reach"),
                 repository,
                 &[],
             ),
@@ -158,7 +158,7 @@ fn among_all<F: JsonOutputKind>(
     }
     match reaching.as_slice() {
         [] => unreached(
-            "no connection of the organization reaches",
+            "no integration of the organization reaches",
             repository,
             &passed_over,
         ),
@@ -171,7 +171,7 @@ fn among_all<F: JsonOutputKind>(
             let mut error = io::stderr().lock();
             writeln!(
                 error,
-                "error: more than one connection reaches the repository {repository}\n"
+                "error: more than one integration reaches the repository {repository}\n"
             )?;
             for (record, _) in several {
                 writeln!(error, "  {}", record.row())?;
@@ -241,7 +241,7 @@ fn reaches<F: JsonOutputKind>(
         })?
         .map_err(Refusal::Gitlab),
         Provider::Linear | Provider::Slack => {
-            bail!("a {} connection reaches no repository", provider.as_str())
+            bail!("a {} integration reaches no repository", provider.as_str())
         }
     })
 }
@@ -272,7 +272,7 @@ fn unreached(
     }
     writeln!(
         error,
-        "\nList the repositories a connection reaches:\n  useful org integration repository list INTEGRATION\nSelect a repository for a GitLab connection:\n  useful org integration repository add REPOSITORY --integration INTEGRATION"
+        "\nList the repositories an integration reaches:\n  useful org integration repository list INTEGRATION\nSelect a repository for a GitLab integration:\n  useful org integration repository add REPOSITORY --integration INTEGRATION"
     )?;
     Ok(Err(ExitCode::GeneralFailure))
 }

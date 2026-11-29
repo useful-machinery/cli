@@ -230,7 +230,8 @@ fn discovery_and_project_management_feed_an_inputless_cloud_run() {
         "state": "active",
         "createdAt": "2026-09-05T11:00:00Z",
         "updatedAt": "2026-09-05T11:00:00Z",
-        "authorityVerifiedAt": null
+        "authorityVerifiedAt": null,
+        "credential": super::github::installation_credential("active", false)
     });
     let discovered_repository = serde_json::json!({
         "providerRepositoryId": REPOSITORY_ID,
@@ -323,7 +324,7 @@ fn discovery_and_project_management_feed_an_inputless_cloud_run() {
     let installations = run_project(
         &[
             "org",
-            "integration",
+            "credential",
             "list",
             "--provider",
             "github",
@@ -575,7 +576,7 @@ fn discovery_and_project_management_feed_an_inputless_cloud_run() {
     let authorizations = requests.remove(2);
     assert!(
         authorizations.starts_with(&format!(
-            "GET /api/v1/organizations/{ORGANIZATION}/connection-authorizations?limit=200 "
+            "GET /api/v1/organizations/{ORGANIZATION}/integration-authorizations?limit=200 "
         )),
         "{authorizations}"
     );
@@ -908,7 +909,7 @@ fn run_create(args: &[&str], server: &ScriptedServer, credential_path: &str) -> 
 const LIST_BINDINGS: &str = "GET /api/v1/organizations/acme-research/github/installations HTTP/1.1";
 const LIST_BINDING_REPOSITORIES: &str = "GET /api/v1/organizations/acme-research/github/installations/ghi_01k0z6r1w8f4jy2m7q9v3x5abc/repositories HTTP/1.1";
 const LIST_GITLAB_CONNECTIONS: &str =
-    "GET /api/v1/organizations/acme-research/connections/gitlab?limit=100 HTTP/1.1";
+    "GET /api/v1/organizations/acme-research/integrations/gitlab?limit=100 HTTP/1.1";
 const CREATE_PROJECT: &str = "POST /api/v1/organizations/acme-research/projects HTTP/1.1";
 
 /// The organization's GitHub bindings: the one active binding.
@@ -938,7 +939,7 @@ fn gitlab_connections(connections: &[serde_json::Value]) -> Vec<u8> {
     )
 }
 
-/// The repositories selected for the GitLab connection: `full_name` as `REPOSITORY_ID`.
+/// The repositories selected for the GitLab integration: `full_name` as `REPOSITORY_ID`.
 fn selected(full_name: &str) -> Vec<u8> {
     json_http_response(
         "200 OK",
@@ -958,7 +959,7 @@ fn selected(full_name: &str) -> Vec<u8> {
 /// Whether `line` reads the selected repositories of the GitLab connection.
 fn reads_selected(line: &str) -> bool {
     line.starts_with(&format!(
-        "GET /api/v1/organizations/acme-research/connections/gitlab/{GITLAB_CONNECTION_ID}/repositories?"
+        "GET /api/v1/organizations/acme-research/integrations/gitlab/{GITLAB_CONNECTION_ID}/repositories?"
     )) && line.contains("selected=true")
 }
 
@@ -968,7 +969,7 @@ fn created_project(provider: &str) -> Vec<u8> {
         repository = serde_json::json!({
             "connectionId": CONNECTION_ID,
             "providerKind": "gitlab",
-            "gitlabConnectionId": GITLAB_CONNECTION_ID,
+            "gitlabIntegrationId": GITLAB_CONNECTION_ID,
             "instanceUrl": "https://gitlab.com",
             "providerRepositoryId": REPOSITORY_ID,
             "fullName": "group/widget",
@@ -994,7 +995,7 @@ fn github_selection() -> serde_json::Value {
 fn gitlab_selection() -> serde_json::Value {
     serde_json::json!({
         "providerKind": "gitlab",
-        "gitlabConnectionId": GITLAB_CONNECTION_ID,
+        "gitlabIntegrationId": GITLAB_CONNECTION_ID,
         "providerRepositoryId": REPOSITORY_ID
     })
 }
@@ -1504,7 +1505,7 @@ fn project_update_finds_the_connection_that_reaches_the_repository() {
 }
 
 // `project update` takes the project ID `project show` printed and reaches the repository
-// through the binding `org integration list` printed and `org integration reconnect`
+// through the binding `org credential list` printed and `org credential reconnect`
 // restored.
 #[test]
 fn a_shown_project_is_updated_through_the_binding_reconnected_before_it() {
@@ -1512,7 +1513,7 @@ fn a_shown_project_is_updated_through_the_binding_reconnected_before_it() {
 }
 
 /// `project update --repository` finding the binding that reaches the repository, alone or
-/// `after_reconnect`: after `project show`, `org integration list` and `org integration
+/// `after_reconnect`: after `project show`, `org credential list` and `org credential
 /// reconnect`, each given an ID the command before it printed.
 fn update_finds_the_connection(after_reconnect: bool) {
     use super::github::{
@@ -1556,9 +1557,9 @@ fn update_finds_the_connection(after_reconnect: bool) {
             super::github::documents(&output).pop().unwrap()
         };
         let project = invoke(&["project", "show", PROJECT_ID]);
-        let connections = invoke(&["org", "integration", "list", "--provider", "github"]);
+        let connections = invoke(&["org", "credential", "list", "--provider", "github"]);
         let binding = connections["items"][0]["id"].as_str().unwrap();
-        let restored = invoke(&["org", "integration", "reconnect", binding]);
+        let restored = invoke(&["org", "credential", "reconnect", binding]);
         assert_eq!(restored["installation"]["state"], "active");
         assert_eq!(restored["installation"]["id"], binding);
         project["project"]["id"].as_str().unwrap().to_owned()
@@ -1581,7 +1582,7 @@ fn update_finds_the_connection(after_reconnect: bool) {
         let organization = "/api/v1/organizations/acme-research";
         let show = format!("GET {organization}/projects/{PROJECT_ID} HTTP/1.1");
         let authorizations =
-            format!("GET {organization}/connection-authorizations?limit=200 HTTP/1.1");
+            format!("GET {organization}/integration-authorizations?limit=200 HTTP/1.1");
         let sessions = format!("POST {organization}/github/setup-sessions");
         assert_eq!(
             request_lines(&requests[..before_update]),
@@ -1704,7 +1705,7 @@ fn gitlab_project_create_bind_and_read_preserve_provider_identity() {
     let repository = serde_json::json!({
         "connectionId": CONNECTION_ID,
         "providerKind": "gitlab",
-        "gitlabConnectionId": GITLAB_CONNECTION_ID,
+        "gitlabIntegrationId": GITLAB_CONNECTION_ID,
         "instanceUrl": "https://gitlab.com",
         "admissionDiagnostic": "gitlab_admission_closed",
         "providerRepositoryId": REPOSITORY_ID,
@@ -1722,9 +1723,10 @@ fn gitlab_project_create_bind_and_read_preserve_provider_identity() {
             "200 OK",
             serde_json::json!({
                 "id": GITLAB_CONNECTION_ID, "organizationId": ORGANIZATION_ID,
-                "instanceUrl": "https://gitlab.com", "state": "active", "credentialReason": null,
+                "instanceUrl": "https://gitlab.com", "state": "active",
+                "credential": super::connection::integration_credential("active", None, "stored", "platform"),
                 "version": 5, "providerUser": {"id":"42","username":"automation-bot"},
-                "credential": {"providerTokenId":"77","kind":"personal_access_token",
+                "token": {"providerTokenId":"77","kind":"personal_access_token",
                     "accountUse":"dedicated_user","permissionProfile":"api",
                     "expiresAt":"2027-09-05T00:00:00Z","validatedAt":"2026-09-05T12:00:00Z",
                     "expiryNotice":"none"},
@@ -1818,7 +1820,7 @@ fn gitlab_project_create_bind_and_read_preserve_provider_identity() {
     );
     let text = String::from_utf8(show.stdout).unwrap();
     assert!(text.contains(&format!("repository: {long_path}")));
-    assert!(text.contains(&format!("GitLab connection: {GITLAB_CONNECTION_ID}")));
+    assert!(text.contains(&format!("GitLab integration: {GITLAB_CONNECTION_ID}")));
     assert!(text.contains(&format!("provider repository: {REPOSITORY_ID}")));
     assert!(text.contains("repository_unavailable"));
     assert!(text.contains("admission: GitLab run admission is closed"));
@@ -1826,7 +1828,7 @@ fn gitlab_project_create_bind_and_read_preserve_provider_identity() {
     let requests = server.finish();
     assert_eq!(requests.len(), 4);
     assert!(requests[0].starts_with(&format!(
-        "PATCH /api/v1/organizations/{ORGANIZATION}/connections/gitlab/{GITLAB_CONNECTION_ID}/repository-selection "
+        "PATCH /api/v1/organizations/{ORGANIZATION}/integrations/gitlab/{GITLAB_CONNECTION_ID}/repository-selection "
     )));
     assert_eq!(
         request_body(&requests[0])["addProviderRepositoryIds"],
@@ -1840,7 +1842,7 @@ fn gitlab_project_create_bind_and_read_preserve_provider_identity() {
             &body
         };
         assert_eq!(selection["providerKind"], "gitlab");
-        assert_eq!(selection["gitlabConnectionId"], GITLAB_CONNECTION_ID);
+        assert_eq!(selection["gitlabIntegrationId"], GITLAB_CONNECTION_ID);
         assert!(selection.get("installationBindingId").is_none());
     }
 }
@@ -1855,7 +1857,7 @@ fn ready_gitlab_project_prints_no_closed_admission_line() {
         Some(serde_json::json!({
             "connectionId": CONNECTION_ID,
             "providerKind": "gitlab",
-            "gitlabConnectionId": GITLAB_CONNECTION_ID,
+            "gitlabIntegrationId": GITLAB_CONNECTION_ID,
             "instanceUrl": "https://gitlab.com",
             "providerRepositoryId": REPOSITORY_ID,
             "fullName": "group/sub/project",
@@ -1889,7 +1891,7 @@ fn ready_gitlab_project_prints_no_closed_admission_line() {
     );
     assert!(
         text.lines()
-            .any(|line| line == format!("GitLab connection: {GITLAB_CONNECTION_ID}")),
+            .any(|line| line == format!("GitLab integration: {GITLAB_CONNECTION_ID}")),
         "{text}"
     );
     assert!(
@@ -2458,7 +2460,7 @@ fn project_api_errors_have_closed_json_outcomes_and_exit_codes() {
                 ORGANIZATION,
             ],
             "409 Conflict",
-            "https://api.usefulmachinery.com/problems/source-connection-conflict",
+            "https://api.usefulmachinery.com/problems/source-integration-conflict",
             "source_conflict",
             1,
         ),

@@ -22,8 +22,8 @@ pub struct RunLinearLifecycle {
     pub trigger_id: String,
     #[serde(rename = "configurationVersion")]
     pub configuration_version: i32,
-    #[serde(rename = "connectionId")]
-    pub connection_id: String,
+    #[serde(rename = "integrationId")]
+    pub integration_id: String,
     #[serde(rename = "workspaceId")]
     pub workspace_id: String,
     #[serde(rename = "issueId")]
@@ -49,7 +49,7 @@ impl RunLinearLifecycle {
     pub fn new(
         trigger_id: String,
         configuration_version: i32,
-        connection_id: String,
+        integration_id: String,
         workspace_id: String,
         issue_id: String,
         ownership_state: OwnershipState,
@@ -57,7 +57,7 @@ impl RunLinearLifecycle {
         RunLinearLifecycle {
             trigger_id,
             configuration_version,
-            connection_id,
+            integration_id,
             workspace_id,
             issue_id,
             ownership_state,
@@ -109,14 +109,14 @@ pub enum ReasonCode {
     TriggerDeleted,
     #[serde(rename = "grant_replaced")]
     GrantReplaced,
-    #[serde(rename = "connection_disconnected")]
-    ConnectionDisconnected,
-    #[serde(rename = "connection_deleted")]
-    ConnectionDeleted,
-    #[serde(rename = "connection_revoked")]
-    ConnectionRevoked,
-    #[serde(rename = "connection_recovery_required")]
-    ConnectionRecoveryRequired,
+    #[serde(rename = "integration_disconnected")]
+    IntegrationDisconnected,
+    #[serde(rename = "integration_deleted")]
+    IntegrationDeleted,
+    #[serde(rename = "integration_revoked")]
+    IntegrationRevoked,
+    #[serde(rename = "integration_needs_attention")]
+    IntegrationNeedsAttention,
     #[serde(rename = "write_permission_lost")]
     WritePermissionLost,
     #[serde(rename = "team_access_lost")]

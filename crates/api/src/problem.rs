@@ -22,11 +22,12 @@ pub(super) const PROVIDER_UNAVAILABLE: &str =
     "https://api.usefulmachinery.com/problems/provider-unavailable";
 pub(super) const IDENTITY_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/identity-not-found";
-pub(super) const GRANT_NOT_FOUND: &str = "https://api.usefulmachinery.com/problems/grant-not-found";
+pub(super) const GRANT_NOT_FOUND: &str =
+    "https://api.usefulmachinery.com/problems/credential-not-found";
 pub(super) const GRANT_SESSION_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/grant-session-not-found";
+    "https://api.usefulmachinery.com/problems/credential-session-not-found";
 pub(super) const GRANT_SESSION_CONFLICT: &str =
-    "https://api.usefulmachinery.com/problems/grant-session-conflict";
+    "https://api.usefulmachinery.com/problems/credential-session-conflict";
 pub(super) const SERVICE_UNAVAILABLE: &str =
     "https://api.usefulmachinery.com/problems/service-unavailable";
 pub(super) const RETRYABLE_CONFLICT: &str =

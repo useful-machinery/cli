@@ -10,15 +10,15 @@ const GROUPS: &str = "account artifact audit credential definition delegation de
 const COMMON: [&str; 3] = ["json", "api-key-file", "allow-insecure-http"];
 // These leaves have no limit/cursor contract; see cli/docs/output-style.md.
 const UNPAGINATED_LISTS: [&str; 4] = [
-    "org integration list",
-    "account integration list",
+    "org credential list",
+    "account credential list",
     "runner join-key list",
     "workflow definition list",
 ];
 // These destructive leaves' own confirmation refuses a missing --yes with the statement the
 // leaf makes before it acts, which clap's refusal of a required argument cannot carry;
 // destructive_leaves_require_confirmation_but_runner_modes_do_not pins that refusal.
-const SELF_CONFIRMING: [&str; 1] = ["account integration disconnect"];
+const SELF_CONFIRMING: [&str; 1] = ["account credential disconnect"];
 // These destructive leaves take no --yes at all: `project webhook secret revoke` ends only the
 // overlap of a secret a rotation already replaced, so the subscription keeps a working secret
 // and the tree writes the leaf without a confirmation.
@@ -45,7 +45,7 @@ fn semantic_class(path: &str, long: &str) -> Option<String> {
         "api-key-file"
         | "key-file"
         | "allow-insecure-http"
-        // The connection a `useful org integration` leaf acts on (`org/connection/target.rs`).
+        // The connection a `useful org credential` leaf acts on (`org/connection/target.rs`).
         | "connection"
         | "cursor"
         | "org"
@@ -116,22 +116,22 @@ fn semantic_class(path: &str, long: &str) -> Option<String> {
             let family = if matches!(
                 path,
                 "account login"
-                    | "account integration connect"
-                    | "account integration reconnect"
+                    | "account credential connect"
+                    | "account credential reconnect"
                     | "account identity link"
                     | "account restore"
-                    | "org integration connect"
-                    | "org integration reconnect"
+                    | "org credential connect"
+                    | "org credential reconnect"
                     | "org restore"
             ) {
                 "streaming-events"
-            } else if path.starts_with("org integration ") {
+            } else if path.starts_with("org credential ") || path.starts_with("org integration ") {
                 "org-connection"
             } else if matches!(path, "account logout" | "account show") {
                 "sign-in"
             } else if path.starts_with("account identity ") {
                 "identity"
-            } else if path.starts_with("account integration ") {
+            } else if path.starts_with("account credential ") {
                 "grant"
             } else if path.starts_with("org invitation ") || path.starts_with("account invitation ")
             {
@@ -527,11 +527,11 @@ fn destructive_leaves_require_confirmation_but_runner_modes_do_not() {
             "--runner",
             "runner",
         ],
-        &["account", "integration", "disconnect", "codex"],
+        &["account", "credential", "disconnect", "codex"],
         &["account", "identity", "remove", "identity"],
         &[
             "org",
-            "integration",
+            "credential",
             "disconnect",
             "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
         ],
@@ -570,7 +570,7 @@ fn destructive_leaves_require_confirmation_but_runner_modes_do_not() {
         let input = [
             "useful",
             "account",
-            "integration",
+            "credential",
             leaf,
             "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
             "--runner",
@@ -580,7 +580,7 @@ fn destructive_leaves_require_confirmation_but_runner_modes_do_not() {
     }
 }
 
-// `authorize` takes `INTEGRATION` or `--all`, never both, and either leaf names its runner with
+// `authorize` takes `CREDENTIAL` or `--all`, never both, and either leaf names its runner with
 // `--runner`, by ID or by name, or names none, to be told the runners it can name.
 #[test]
 fn authorize_and_deauthorize_take_runner_as_an_option_and_refuse_a_malformed_target() {
@@ -596,7 +596,7 @@ fn authorize_and_deauthorize_take_runner_as_an_option_and_refuse_a_malformed_tar
         &["authorize", "--all", "--runner", "build-1"],
         &["deauthorize", GRANT, "--runner", "build-1"],
     ] {
-        let input = ["useful", "account", "integration"]
+        let input = ["useful", "account", "credential"]
             .into_iter()
             .chain(args.iter().copied());
         assert!(super::parse(input).is_ok(), "{args:?}");
@@ -620,7 +620,7 @@ fn authorize_and_deauthorize_take_runner_as_an_option_and_refuse_a_malformed_tar
             clap::error::ErrorKind::MissingRequiredArgument,
         ),
     ] {
-        let input = ["useful", "account", "integration"]
+        let input = ["useful", "account", "credential"]
             .into_iter()
             .chain(args.iter().copied());
         assert_eq!(super::parse(input).unwrap_err().kind(), kind, "{args:?}");
@@ -628,37 +628,37 @@ fn authorize_and_deauthorize_take_runner_as_an_option_and_refuse_a_malformed_tar
 }
 
 #[test]
-fn connections_live_only_under_org_integration() {
+fn connection_commands_live_under_org_credential_and_org_integration() {
     let mut root = Cli::command();
     root.build();
     for family in ["connection", "github", "gitlab", "linear"] {
         assert!(root.find_subcommand(family).is_none(), "{family}");
     }
-    let leaves = root
-        .find_subcommand("org")
-        .and_then(|org| org.find_subcommand("integration"))
-        .unwrap()
-        .get_subcommands()
-        .map(|command| command.get_name().to_owned())
-        .filter(|name| name != "help")
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        leaves,
-        BTreeSet::from(
-            [
+    let org = root.find_subcommand("org").unwrap();
+    for (group, expected) in [
+        (
+            "credential",
+            &[
                 "authorize",
                 "connect",
                 "deauthorize",
                 "disconnect",
                 "list",
                 "reconnect",
-                "repository",
                 "show",
-                "team"
-            ]
-            .map(str::to_owned)
-        )
-    );
+            ][..],
+        ),
+        ("integration", &["repository", "team"][..]),
+    ] {
+        let subcommands = org
+            .find_subcommand(group)
+            .unwrap()
+            .get_subcommands()
+            .map(|command| command.get_name())
+            .filter(|name| *name != "help")
+            .collect::<BTreeSet<_>>();
+        assert_eq!(subcommands, expected.iter().copied().collect(), "{group}");
+    }
     for path in [
         &["connection"][..],
         &["github"][..],
@@ -751,8 +751,8 @@ fn renamed_leaves_have_only_the_approved_verb_paths() {
     let mut root = Cli::command();
     root.build();
     for (family, replacement, old) in [
-        (&["org", "integration"][..], "disconnect", "remove"),
-        (&["org", "integration"][..], "disconnect", "delete"),
+        (&["org", "credential"][..], "disconnect", "remove"),
+        (&["org", "credential"][..], "disconnect", "delete"),
         (&["runner", "join-key"][..], "issue", "create"),
     ] {
         let command = family.iter().fold(&root, |parent, token| {
@@ -781,8 +781,8 @@ fn renamed_leaves_have_only_the_approved_verb_paths() {
         assert!(project.find_subcommand(gone).is_none(), "{gone}");
     }
     for path in [
-        &["org", "integration", "remove"][..],
-        &["org", "integration", "delete"][..],
+        &["org", "credential", "remove"][..],
+        &["org", "credential", "delete"][..],
         &["runner", "join-key", "create"][..],
         &["runner", "activation", "issue"][..],
         &["runner", "create"][..],

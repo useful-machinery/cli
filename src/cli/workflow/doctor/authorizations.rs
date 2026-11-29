@@ -62,7 +62,7 @@ pub(super) fn read<'a>(
     };
     let listed = session.call(
         MemberGrantApi::new,
-        "prepare connection authorization networking",
+        "prepare integration authorization networking",
         |api, organization| {
             api.connection_authorizations(organization, filter, Some(PAGE_LIMIT), None)
         },

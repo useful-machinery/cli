@@ -32,7 +32,7 @@ pub(crate) struct WaitsOnCloud {
 pub(crate) const WAITS_ON_CLOUD: &[WaitsOnCloud] = &[
     // Without `--installation`, `connect github` prints the installation page.
     WaitsOnCloud {
-        command: "org integration connect",
+        command: "org credential connect",
         flag: "installation",
         value: "12345678",
         required: false,

@@ -1,5 +1,5 @@
-//! A token service's token, as both `integration` groups act on it: `useful account integration`
-//! on the member's and `useful org integration` on the organization's. Here are the reads of an
+//! A token service's token, as both `integration` groups act on it: `useful account credential`
+//! on the member's and `useful org credential` on the organization's. Here are the reads of an
 //! owner's tokens and of the token services the deployment serves, the token read from a file,
 //! standard input or a prompt that does not echo and stored under one request key, and the views
 //! and documents of a token in `output`. The token stays in zeroizing storage from the read to
@@ -25,7 +25,7 @@ use useful_api::{
 };
 use useful_human_auth::Deployment;
 
-pub(in crate::cli) use output::{ListedToken, Tokens, side, write_refusal, write_revoked};
+pub(in crate::cli) use output::{ListedToken, Tokens, write_refusal, write_revoked};
 
 /// The most bytes of a token.
 const MAX_TOKEN: usize = 4096;
@@ -33,7 +33,7 @@ const MAX_TOKEN: usize = 4096;
 /// A token read from a file or standard input: at most [`MAX_TOKEN`] bytes, and one trailing LF
 /// or CRLF, which is trimmed after reading.
 const TOKEN_INPUT: SecretInput = SecretInput {
-    name: "integration token",
+    name: "token credential",
     max_bytes: MAX_TOKEN as u64 + 2,
     max_text: "4 KiB",
 };
@@ -93,12 +93,12 @@ pub(in crate::cli) fn directory(api: &MemberGrantApi, reference: &str) -> BTreeM
     .unwrap_or_default()
 }
 
-/// The refusal of `reconnect` for a service whose token is not held, `token_not_found` with
+/// The refusal of `reconnect` for a service whose token is not held, `credential_not_found` with
 /// exit 1: `reconnect` never makes a token, and `connect`, the command that does, is the
 /// remedy.
 pub(in crate::cli) fn not_held(held: &str, connect: &str) -> ApiFailureReport {
     ApiFailureReport::new(
-        "token_not_found",
+        "credential_not_found",
         format!("error: {held}"),
         format!("Connect it first:\n  {connect}"),
         crate::exit_code::OutcomeClass::GeneralFailure,
@@ -160,7 +160,7 @@ impl Store<'_> {
         let api_url = self.deployment.fingerprint().api_url();
         let token = self.read()?;
         let key = useful_support::generate_idempotency_key()
-            .context("generate integration token request key")?;
+            .context("generate token credential request key")?;
         let stored =
             super::with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
                 replayed(|| {

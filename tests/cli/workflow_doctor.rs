@@ -347,7 +347,7 @@ fn workflow_doctor_reports_tree_credentials_as_json() {
     );
     assert_eq!(
         report["summary"],
-        json!({"met": 0, "missing": 0, "reconnectRequired": 0, "insufficientPermission": 0, "unverified": 3, "unknown": 10})
+        json!({"met": 0, "missing": 0, "needsAttention": 0, "unverified": 3, "unknown": 10})
     );
 }
 
@@ -458,7 +458,7 @@ fn workflow_doctor_reads_root_bindings_mirror_and_tools() {
     );
     assert_eq!(
         report["summary"],
-        json!({"met": 0, "missing": 0, "reconnectRequired": 0, "insufficientPermission": 0, "unverified": 3, "unknown": 3})
+        json!({"met": 0, "missing": 0, "needsAttention": 0, "unverified": 3, "unknown": 3})
     );
 
     let human = doctor(&tree, false);
@@ -772,6 +772,7 @@ fn linear_connection(status: &str, granted_scopes: &[&str]) -> Value {
         "id": "lcn_01k0z6r1w8f4jy2m7q9v3x5abc",
         "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
         "status": status,
+        "credential": super::connection::oauth_integration_credential(status),
         "workspaceId": "workspace-1",
         "workspaceName": "Research",
         "requiredScopes": ["read"],
@@ -790,10 +791,13 @@ fn gitlab_connection(state: &str, credential_reason: Option<&str>) -> Value {
         "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
         "instanceUrl": "https://gitlab.com",
         "state": state,
-        "credentialReason": credential_reason,
+        "credential": super::connection::integration_credential(
+            if state == "disconnected" { "revoked" } else { state },
+            credential_reason, "stored", "platform",
+        ),
         "version": 3,
         "providerUser": null,
-        "credential": null,
+        "token": null,
         "selectedRepositoryIds": [],
         "support": {"state": "unverified", "observedVersion": null},
         "createdAt": "2026-09-05T12:00:00Z",
@@ -810,6 +814,7 @@ fn github_installation(state: &str) -> Value {
         "providerAccountLogin": "acme",
         "providerAccountType": "Organization",
         "state": state,
+        "credential": super::github::installation_credential(state, false),
         "createdAt": "2026-09-05T12:00:00Z",
         "updatedAt": "2026-09-05T12:01:00Z",
         "authorityVerifiedAt": null
@@ -981,8 +986,8 @@ fn with_no_grants(mut responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 }
 
 /// The request lines of the organization's connection lists, up to the query or the version.
-pub(super) const LINEAR_LIST: &str = "GET /api/v1/organizations/acme/connections/linear?limit=100";
-const GITLAB_LIST: &str = "GET /api/v1/organizations/acme/connections/gitlab?limit=100";
+pub(super) const LINEAR_LIST: &str = "GET /api/v1/organizations/acme/integrations/linear?limit=100";
+const GITLAB_LIST: &str = "GET /api/v1/organizations/acme/integrations/gitlab?limit=100";
 const GITHUB_LIST: &str = "GET /api/v1/organizations/acme/github/installations HTTP/1.1\r\n";
 
 fn json_report(output: &Output) -> Value {
@@ -1022,8 +1027,8 @@ fn workflow_doctor_reports_a_ready_linear_connection_as_met() {
     assert_eq!(report["deployment"], deployment.server.api_url.as_str());
     let linear = requirement(&report, "linear");
     assert_eq!(linear["state"], "met");
-    assert_eq!(linear["metBy"], "connection");
-    assert_eq!(linear["code"], "connection_ready");
+    assert_eq!(linear["metBy"], "integration");
+    assert_eq!(linear["code"], "integration_ready");
     assert_eq!(linear["cloud"], "ready");
     // Without --runner a coding agent is not judged.
     let claude_code = requirement(&report, "claude_code");
@@ -1033,7 +1038,7 @@ fn workflow_doctor_reports_a_ready_linear_connection_as_met() {
     assert!(claude_code.get("metBy").is_none(), "{claude_code}");
     assert_eq!(
         report["summary"],
-        json!({"met": 1, "missing": 0, "reconnectRequired": 0, "insufficientPermission": 0, "unverified": 1, "unknown": 2})
+        json!({"met": 1, "missing": 0, "needsAttention": 0, "unverified": 1, "unknown": 2})
     );
     // The Linear list, and none for GitLab or GitHub, then the member's grants.
     assert_eq!(deployment.linear_list_requests().len(), 1);
@@ -1049,13 +1054,13 @@ fn workflow_doctor_reports_a_linear_connection_that_is_not_ready() {
             "not_connected",
         ),
         (
-            vec![linear_connection("recovery_required", &["read"])],
-            "reconnect_required",
-            "connection_inactive",
+            vec![linear_connection("needs_attention", &["read"])],
+            "needs_attention",
+            "integration_inactive",
         ),
         (
             vec![linear_connection("active", &[])],
-            "insufficient_permission",
+            "needs_attention",
             "scope_missing",
         ),
     ] {
@@ -1073,9 +1078,9 @@ fn workflow_doctor_reports_a_linear_connection_that_is_not_ready() {
         assert_eq!(linear["code"], code, "{linear}");
         assert_eq!(linear["cloud"], state, "{linear}");
         let remedy = if code == "not_connected" {
-            format!("useful org integration connect linear --org {ORGANIZATION}")
+            format!("useful org credential connect linear --org {ORGANIZATION}")
         } else {
-            format!("useful org integration reconnect INTEGRATION --org {ORGANIZATION}")
+            format!("useful org credential reconnect CREDENTIAL --org {ORGANIZATION}")
         };
         assert!(next_action(linear).contains(&remedy), "{linear}");
         assert_eq!(deployment.linear_list_requests().len(), 1);
@@ -1135,7 +1140,7 @@ fn workflow_doctor_reads_every_page_of_linear_connections() {
     assert_eq!(requests.len(), 2);
     assert!(
         requests[1].starts_with(&format!(
-            "GET /api/v1/organizations/{ORGANIZATION}/connections/linear?limit=100&cursor=opaque-second-page "
+            "GET /api/v1/organizations/{ORGANIZATION}/integrations/linear?limit=100&cursor=opaque-second-page "
         )),
         "{}",
         requests[1]
@@ -1183,7 +1188,7 @@ fn workflow_doctor_not_signed_in_asks_nothing_and_needs_a_session_for_a_runner()
     assert_eq!(linear["cloud"], "not_checked");
     for command in [
         "useful account login",
-        "useful org integration list --provider linear",
+        "useful org credential list --provider linear",
     ] {
         assert!(next_action(linear).contains(command), "{linear}");
     }
@@ -1280,12 +1285,12 @@ fn workflow_doctor_with_a_service_key_reads_the_connections_alone() {
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = json_report(&output);
-    assert_eq!(requirement(&report, "linear")["metBy"], "connection");
+    assert_eq!(requirement(&report, "linear")["metBy"], "integration");
     for requirement in report["requirements"]
         .as_array()
         .expect("requirements should be an array")
     {
-        assert!(requirement.get("grant").is_none(), "{requirement}");
+        assert!(requirement.get("credential").is_none(), "{requirement}");
     }
     let requests = deployment.server.finish();
     assert_eq!(requests.len(), 1, "{requests:?}");
@@ -1361,37 +1366,34 @@ fn workflow_doctor_reports_a_gitlab_connection_that_is_not_ready() {
             vec![],
             "missing",
             "not_connected",
-            "useful org integration connect gitlab --token-file PATH --kind KIND --org",
+            "useful org credential connect gitlab --token-file PATH --kind KIND --org",
         ),
         (
             vec![gitlab_connection(
-                "credential_required",
-                Some("not-configured"),
+                "needs_attention",
+                Some("unverified_authority"),
             )],
             "missing",
             "not_connected",
-            "useful org integration connect gitlab --token-file PATH --kind KIND --org",
+            "useful org credential connect gitlab --token-file PATH --kind KIND --org",
         ),
         (
-            vec![gitlab_connection("credential_required", Some("expired"))],
-            "reconnect_required",
+            vec![gitlab_connection("needs_attention", Some("expired"))],
+            "needs_attention",
             "credential_expired",
-            "useful org integration reconnect INTEGRATION --token-file PATH --kind KIND --org",
+            "useful org credential reconnect CREDENTIAL --token-file PATH --kind KIND --org",
         ),
         (
-            vec![gitlab_connection(
-                "credential_required",
-                Some("credentials-rejected"),
-            )],
-            "reconnect_required",
-            "connection_inactive",
-            "useful org integration reconnect INTEGRATION --token-file PATH --kind KIND --org",
+            vec![gitlab_connection("needs_attention", Some("refused"))],
+            "needs_attention",
+            "integration_inactive",
+            "useful org credential reconnect CREDENTIAL --token-file PATH --kind KIND --org",
         ),
         (
             vec![gitlab_connection("disconnected", None)],
-            "reconnect_required",
-            "connection_inactive",
-            "useful org integration reconnect INTEGRATION --token-file PATH --kind KIND --org",
+            "needs_attention",
+            "integration_inactive",
+            "useful org credential reconnect CREDENTIAL --token-file PATH --kind KIND --org",
         ),
     ] {
         let tree = gitlab_tree();
@@ -1424,8 +1426,8 @@ fn workflow_doctor_reports_an_active_gitlab_connection_as_met() {
     let report = json_report(&output);
     let gitlab = requirement(&report, "gitlab");
     assert_eq!(gitlab["state"], "met");
-    assert_eq!(gitlab["metBy"], "connection");
-    assert_eq!(gitlab["code"], "connection_ready");
+    assert_eq!(gitlab["metBy"], "integration");
+    assert_eq!(gitlab["code"], "integration_ready");
     assert_eq!(gitlab["cloud"], "ready");
     let requests = deployment.connection_requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -1445,8 +1447,8 @@ fn workflow_doctor_reports_github_installations() {
                 github_installation("revoked"),
                 github_installation("disconnected"),
             ],
-            "reconnect_required",
-            "connection_inactive",
+            "needs_attention",
+            "integration_inactive",
         ),
         (
             vec![
@@ -1455,7 +1457,7 @@ fn workflow_doctor_reports_github_installations() {
                 github_installation("disconnected"),
             ],
             "met",
-            "connection_ready",
+            "integration_ready",
         ),
     ] {
         let tree = github_tree();
@@ -1464,7 +1466,7 @@ fn workflow_doctor_reports_github_installations() {
 
         let output = deployment.doctor(&tree, true);
 
-        if code == "connection_ready" {
+        if code == "integration_ready" {
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let report = json_report(&output);
             let github = requirement(&report, "github");
@@ -1474,7 +1476,7 @@ fn workflow_doctor_reports_github_installations() {
             // A runner uses the connection only through a connection authorization.
             assert!(
                 next_action(github).contains(
-                    "useful org integration authorize github --runner RUNNER --project PROJECT"
+                    "useful org credential authorize github --runner RUNNER --project PROJECT"
                 ),
                 "{github}"
             );
@@ -1484,7 +1486,7 @@ fn workflow_doctor_reports_github_installations() {
                 "github",
                 state,
                 code,
-                "useful org integration connect github --org",
+                "useful org credential connect github --org",
             );
         }
         let requests = deployment.connection_requests();
@@ -1521,7 +1523,7 @@ fn workflow_doctor_finds_an_expired_gitlab_credential_beside_a_ready_linear() {
     // The reads are made in kind order: GitLab, then Linear.
     let deployment = Deployment::signed_in(with_no_grants(vec![
         connection_page(
-            &[gitlab_connection("credential_required", Some("expired"))],
+            &[gitlab_connection("needs_attention", Some("expired"))],
             None,
         ),
         connection_page(&[linear_connection("active", &["read"])], None),
@@ -1532,21 +1534,21 @@ fn workflow_doctor_finds_an_expired_gitlab_credential_beside_a_ready_linear() {
     assert_fails_on(
         &output,
         "gitlab",
-        "reconnect_required",
+        "needs_attention",
         "credential_expired",
-        "useful org integration reconnect INTEGRATION --token-file PATH --kind KIND --org",
+        "useful org credential reconnect CREDENTIAL --token-file PATH --kind KIND --org",
     );
     let report = json_report(&output);
     let linear = requirement(&report, "linear");
     assert_eq!(linear["state"], "met");
-    assert_eq!(linear["metBy"], "connection");
+    assert_eq!(linear["metBy"], "integration");
     assert_eq!(linear["cloud"], "ready");
     let claude_code = requirement(&report, "claude_code");
     assert_eq!(claude_code["code"], "runner_unverified");
     assert!(claude_code.get("cloud").is_none(), "{claude_code}");
     assert_eq!(
         report["summary"],
-        json!({"met": 1, "missing": 0, "reconnectRequired": 1, "insufficientPermission": 0, "unverified": 1, "unknown": 2})
+        json!({"met": 1, "missing": 0, "needsAttention": 1, "unverified": 1, "unknown": 2})
     );
     // Exactly the GitLab and Linear lists: nothing for GitHub.
     let requests = deployment.connection_requests();
@@ -1595,7 +1597,7 @@ fn gitlab_repository(availability: &str, admission_diagnostic: Option<&str>) -> 
     let mut repository = json!({
         "connectionId": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc",
         "providerKind": "gitlab",
-        "gitlabConnectionId": "glc_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "gitlabIntegrationId": "glc_01k0z6r1w8f4jy2m7q9v3x5abc",
         "instanceUrl": "https://gitlab.com",
         "providerRepositoryId": "123456789",
         "fullName": "acme/widget",
@@ -1682,7 +1684,7 @@ fn workflow_doctor_takes_the_repository_provider_from_the_project() {
     let report = json_report(&output);
     let github = requirement(&report, "github");
     assert_eq!(github["state"], "met");
-    assert_eq!(github["code"], "connection_ready");
+    assert_eq!(github["code"], "integration_ready");
     assert_eq!(github["cloud"], "ready");
     assert_eq!(
         github["origins"],
@@ -1731,7 +1733,7 @@ fn workflow_doctor_reports_an_unavailable_project_repository() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let report = json_report(&output);
         let github = requirement(&report, "github");
-        assert_eq!(github["state"], "reconnect_required", "{github}");
+        assert_eq!(github["state"], "needs_attention", "{github}");
         assert_eq!(github["code"], "repository_unavailable", "{github}");
         assert!(
             next_action(github).contains(&format!(
@@ -1878,7 +1880,7 @@ fn grants_tree() -> WorkflowTree {
 }
 
 /// The member's grants list: an active GitHub grant authorized for `RUNNER_ID`, a Codex grant
-/// that runner reported ready and accepted at its last use, and a revoked Linear grant.
+/// that runner reported delivered and accepted at its last use, and a revoked Linear grant.
 fn held_grants() -> Vec<u8> {
     page(
         &[
@@ -1922,7 +1924,7 @@ fn assert_grants_tree_requests(deployment: Deployment, runs: usize) {
 
 /// The one grant a requirement of `kind` reports.
 pub(super) fn held<'a>(report: &'a Value, kind: &str) -> &'a Value {
-    let grants = requirement(report, kind)["grant"]["grants"]
+    let grants = requirement(report, kind)["credential"]["credentials"]
         .as_array()
         .unwrap_or_else(|| panic!("{kind} carries no grants in {report}"));
     assert_eq!(grants.len(), 1, "{kind}: {grants:?}");
@@ -1966,8 +1968,8 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
         &report,
         "linear",
         "met",
-        "connection_ready",
-        Some("connection"),
+        "integration_ready",
+        Some("integration"),
     );
     assert_judged(&report, "codex", "unverified", "runner_unverified", None);
     for (kind, id, generation, account, account_id) in [
@@ -1980,7 +1982,7 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
             ORGANIZATION_ID,
         ),
     ] {
-        assert_eq!(requirement(&report, kind)["grant"]["provider"], kind);
+        assert_eq!(requirement(&report, kind)["credential"]["provider"], kind);
         let grant = held(&report, kind);
         assert_eq!(grant["id"], id, "{kind}");
         assert_eq!(grant["state"], "active", "{kind}");
@@ -1988,15 +1990,15 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
         assert_eq!(grant[account], account_id, "{kind}");
         assert_eq!(
             grant["authorizations"],
-            json!([{"runnerId": RUNNER_ID, "access": "direct", "availability": "available", "nextAction": "none"}]),
+            json!([{"runnerId": RUNNER_ID, "access": "direct", "runnerState": "ready", "nextAction": "none"}]),
             "{kind}"
         );
-        assert!(grant.get("availability").is_none(), "{grant}");
+        assert!(grant.get("runnerState").is_none(), "{grant}");
     }
     // The revoked Linear grant is not held.
     assert_eq!(
-        requirement(&report, "linear")["grant"],
-        json!({"provider": "linear", "grants": [], "availability": "not_connected", "nextAction": "connect"})
+        requirement(&report, "linear")["credential"],
+        json!({"provider": "linear", "credentials": [], "runnerState": "not_delivered", "nextAction": "connect"})
     );
 
     let human = deployment.doctor(&tree, false);
@@ -2005,10 +2007,11 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
     assert_no_secret_output(&human, &[SENTINEL, SESSION_TOKEN]);
     let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
     for fragment in [
-        OAUTH_GRANT_ID,
-        NATIVE_GRANT_ID,
+        "credentials of github:",
+        &format!("credential {OAUTH_GRANT_ID} ·"),
+        &format!("credential {NATIVE_GRANT_ID} ·"),
         RUNNER_ID,
-        "useful account integration connect linear",
+        "useful account credential connect linear",
         deployment.server.api_url.as_str(),
     ] {
         assert!(
@@ -2037,8 +2040,8 @@ fn workflow_doctor_keeps_the_coding_agent_grants_of_the_organization_in_effect()
     let report = json_report(&output);
     assert_eq!(held(&report, "github")["id"], OAUTH_GRANT_ID);
     assert_eq!(
-        requirement(&report, "codex")["grant"],
-        json!({"provider": "codex", "grants": [], "availability": "not_connected", "nextAction": "connect"})
+        requirement(&report, "codex")["credential"],
+        json!({"provider": "codex", "credentials": [], "runnerState": "not_delivered", "nextAction": "connect"})
     );
     // An organization named by ID is not read before the grants.
     let requests = deployment.requests();
@@ -2074,20 +2077,26 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
         let grant = held(&named, kind);
         assert_eq!(
             grant["authorizations"],
-            json!([{"runnerId": RUNNER_ID, "access": "direct", "availability": "available", "nextAction": "none"}]),
+            json!([{"runnerId": RUNNER_ID, "access": "direct", "runnerState": "ready", "nextAction": "none"}]),
             "{kind}"
         );
-        assert!(grant.get("availability").is_none(), "{grant}");
-        assert_judged(&named, kind, "met", "grant_usable", Some("grant"));
+        assert!(grant.get("runnerState").is_none(), "{grant}");
+        assert_judged(&named, kind, "met", "credential_usable", Some("credential"));
         let grant = held(&other, kind);
         assert_eq!(grant["authorizations"], json!([]), "{kind}");
-        assert_eq!(grant["availability"], "not_connected", "{kind}");
+        assert_eq!(grant["runnerState"], "not_delivered", "{kind}");
         assert_eq!(grant["nextAction"], "authorize_runner", "{kind}");
     }
     // On the other runner GitHub keeps the code its connection read gave it, and Codex takes
     // its grant's.
     assert_judged(&other, "github", "missing", "not_connected", None);
-    assert_judged(&other, "codex", "missing", "grant_not_authorized", None);
+    assert_judged(
+        &other,
+        "codex",
+        "missing",
+        "credential_not_authorized",
+        None,
+    );
     assert_grants_tree_requests(deployment, 2);
 
     let report = |state: &str, last_use: Option<&str>| {
@@ -2098,21 +2107,27 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
         }
         report
     };
-    for (runner_report, availability, next_action, state, code) in [
-        (None, "pending", "wait_for_runner", "met", "grant_usable"),
+    for (runner_report, runner_state, next_action, state, code) in [
         (
-            Some(report("ready", Some("refused"))),
-            "reconnect_required",
+            None,
+            "pending",
+            "wait_for_runner",
+            "met",
+            "credential_usable",
+        ),
+        (
+            Some(report("delivered", Some("refused"))),
+            "refused",
             "reconnect",
-            "reconnect_required",
-            "grant_reconnect_required",
+            "needs_attention",
+            "credential_needs_attention",
         ),
         (
             Some(report("install_failed", None)),
-            "delivery_failed",
+            "not_delivered",
             "sync_runner",
             "missing",
-            "grant_not_ready",
+            "credential_not_ready",
         ),
     ] {
         let mut codex = native_grant_in_use();
@@ -2126,11 +2141,13 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
         let deployment = Deployment::signed_in(grants_tree_reads(page(&[codex], None)));
 
         let output = deployment.doctor_on(&tree, true, RUNNER_ID);
+        // GitHub is still missing even when the Codex credential meets its requirement.
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
 
         let report = json_report(&output);
         assert_eq!(
             held(&report, "codex")["authorizations"],
-            json!([{"runnerId": RUNNER_ID, "access": "direct", "availability": availability, "nextAction": next_action}]),
+            json!([{"runnerId": RUNNER_ID, "access": "direct", "runnerState": runner_state, "nextAction": next_action}]),
             "{runner_report:?}"
         );
         assert_judged(
@@ -2138,7 +2155,7 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
             "codex",
             state,
             code,
-            (state == "met").then_some("grant"),
+            (state == "met").then_some("credential"),
         );
         assert_grants_tree_requests(deployment, 1);
     }
@@ -2240,16 +2257,22 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
         &report,
         "linear",
         "met",
-        "connection_ready",
-        Some("connection"),
+        "integration_ready",
+        Some("integration"),
     );
     // The host's own Codex login, which the runner reported on the grant's authorization.
     assert_judged(&report, "codex", "met", "host_login", Some("host"));
     // A Claude Code grant pending on the runner.
-    assert_judged(&report, "claude_code", "met", "grant_usable", Some("grant"));
+    assert_judged(
+        &report,
+        "claude_code",
+        "met",
+        "credential_usable",
+        Some("credential"),
+    );
     assert_eq!(
         report["summary"],
-        json!({"met": 3, "missing": 0, "reconnectRequired": 0, "insufficientPermission": 0, "unverified": 0, "unknown": 10})
+        json!({"met": 3, "missing": 0, "needsAttention": 0, "unverified": 0, "unknown": 10})
     );
 
     let human = deployment.doctor_on(&tree, false, RUNNER_ID);
@@ -2258,9 +2281,9 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
     let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
     for field in [
-        "met by: connection",
+        "met by: integration",
         "met by: host",
-        "met by: grant",
+        "met by: credential",
         "met: 3",
     ] {
         assert!(lines.contains(&field), "{field} missing from:\n{stdout}");
@@ -2285,9 +2308,9 @@ fn workflow_doctor_on_a_runner_fails_a_grant_not_authorized_for_it() {
         &report,
         "claude_code",
         "missing",
-        "grant_not_authorized",
+        "credential_not_authorized",
         "authorize_runner",
-        &format!("useful account integration authorize {CLAUDE_CODE_GRANT_ID} --runner"),
+        &format!("useful account credential authorize {CLAUDE_CODE_GRANT_ID} --runner"),
     );
     assert_judged(&report, "codex", "met", "host_login", Some("host"));
     assert_eq!(report["summary"]["missing"], 1);
@@ -2301,19 +2324,19 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
         (
             vec![],
             "missing",
-            "grant_not_connected",
+            "credential_not_connected",
             "connect",
-            "useful account integration connect claude_code",
+            "useful account credential connect claude_code",
         ),
         (
             vec![claude_code_grant(Some(runner_report(
-                "ready",
+                "delivered",
                 Some("refused"),
             )))],
-            "reconnect_required",
-            "grant_reconnect_required",
+            "needs_attention",
+            "credential_needs_attention",
             "reconnect",
-            "useful account integration reconnect",
+            "useful account credential reconnect",
         ),
         (
             vec![claude_code_grant(Some(runner_report(
@@ -2321,7 +2344,7 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
                 None,
             )))],
             "missing",
-            "grant_not_ready",
+            "credential_not_ready",
             "sync_runner",
             "useful runner sync",
         ),
@@ -2332,7 +2355,7 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
                 claude_code_grant(Some(runner_report("install_failed", None))),
             ],
             "missing",
-            "grant_not_ready",
+            "credential_not_ready",
             "sync_runner",
             "useful runner sync",
         ),
@@ -2349,8 +2372,8 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
             &report,
             "linear",
             "met",
-            "connection_ready",
-            Some("connection"),
+            "integration_ready",
+            Some("integration"),
         );
         assert_eq!(deployment.linear_list_requests().len(), 1);
     }
@@ -2361,7 +2384,11 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
     assert_eq!(human.status.code(), Some(1), "{human:?}");
     let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
     let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
-    for field in ["✗ Claude Code", "code: grant_not_connected", "missing: 1"] {
+    for field in [
+        "✗ Claude Code",
+        "code: credential_not_connected",
+        "missing: 1",
+    ] {
         assert!(lines.contains(&field), "{field} missing from:\n{stdout}");
     }
     deployment.linear_list_requests();
@@ -2372,8 +2399,8 @@ fn workflow_doctor_on_a_runner_meets_a_need_with_a_grant_it_can_use() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
     // Available, unverified at its generation and pending the runner's report.
     for claude_code in [
-        claude_code_grant(Some(runner_report("ready", Some("accepted")))),
-        claude_code_grant(Some(runner_report("ready", None))),
+        claude_code_grant(Some(runner_report("delivered", Some("accepted")))),
+        claude_code_grant(Some(runner_report("delivered", None))),
         claude_code_grant(None),
     ] {
         let grants = [
@@ -2396,21 +2423,27 @@ fn workflow_doctor_on_a_runner_meets_a_need_with_a_grant_it_can_use() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json_report(&output);
         for kind in ["linear", "claude_code"] {
-            assert_judged(&report, kind, "met", "grant_usable", Some("grant"));
+            assert_judged(
+                &report,
+                kind,
+                "met",
+                "credential_usable",
+                Some("credential"),
+            );
         }
         assert_eq!(deployment.linear_list_requests().len(), 1);
     }
 }
 
-// SC-GRANTAUTH-3
+// SC-CREDAUTH-3
 #[test]
 fn workflow_doctor_judges_a_pool_runners_login_and_conflict() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
     for (conflict, report, expected) in [
         (
             false,
-            Some(runner_report("ready", Some("accepted"))),
-            "grant",
+            Some(runner_report("delivered", Some("accepted"))),
+            "credential",
         ),
         (true, None, "conflict"),
         (false, Some(runner_report("foreign_login", None)), "host"),
@@ -2436,12 +2469,18 @@ fn workflow_doctor_judges_a_pool_runners_login_and_conflict() {
                 &report,
                 "claude_code",
                 "missing",
-                "grant_not_ready",
+                "credential_not_ready",
                 "resolve_runner_conflict",
-                "useful account integration deauthorize",
+                "useful account credential deauthorize",
             ),
             "host" => assert_judged(&report, "claude_code", "met", "host_login", Some("host")),
-            _ => assert_judged(&report, "claude_code", "met", "grant_usable", Some("grant")),
+            _ => assert_judged(
+                &report,
+                "claude_code",
+                "met",
+                "credential_usable",
+                Some("credential"),
+            ),
         }
         assert_only_reads(deployment);
     }
@@ -2465,14 +2504,14 @@ fn workflow_doctor_on_a_runner_keeps_a_failing_connection_code() {
     assert_judged(&report, "linear", "missing", "not_connected", None);
     assert!(
         next_action(requirement(&report, "linear"))
-            .contains("useful org integration connect linear"),
+            .contains("useful org credential connect linear"),
         "{report}"
     );
     assert_judged(
         &report,
         "claude_code",
         "missing",
-        "grant_not_connected",
+        "credential_not_connected",
         None,
     );
     deployment.linear_list_requests();
@@ -2526,11 +2565,11 @@ fn workflow_doctor_names_the_grant_commands_for_each_coding_agent() {
     for kind in ["claude_code", "codex"] {
         let next_action = next_action(requirement(&report, kind));
         assert!(
-            next_action.contains(&format!("useful account integration connect {kind}")),
+            next_action.contains(&format!("useful account credential connect {kind}")),
             "{kind}: {next_action}"
         );
         assert!(
-            next_action.contains("useful account integration authorize"),
+            next_action.contains("useful account credential authorize"),
             "{kind}: {next_action}"
         );
     }
@@ -2771,7 +2810,7 @@ fn workflow_doctor_reports_a_declared_token_service_as_unverified() {
     assert_eq!(mergify["code"], "runner_unverified", "{mergify}");
     assert!(mergify.get("cloud").is_none(), "{mergify}");
     assert!(
-        next_action(mergify).contains("useful account integration connect mergify"),
+        next_action(mergify).contains("useful account credential connect mergify"),
         "{mergify}"
     );
     assert_eq!(
@@ -2813,7 +2852,7 @@ fn workflow_doctor_asks_nothing_when_only_a_token_service_is_declared() {
             let report = json_report(output);
             assert_eq!(report["requirements"].as_array().map(Vec::len), Some(1));
             let mergify = requirement(&report, "mergify");
-            assert!(mergify.get("grant").is_none(), "{report}");
+            assert!(mergify.get("credential").is_none(), "{report}");
             assert_eq!(mergify["code"], "runner_unverified", "{mergify}");
         }
     }
@@ -2844,7 +2883,7 @@ fn workflow_doctor_reads_the_project_beside_a_token_service_when_the_repository_
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = json_report(&output);
     let github = requirement(&report, "github");
-    assert_eq!(github["code"], "connection_ready", "{github}");
+    assert_eq!(github["code"], "integration_ready", "{github}");
     assert_eq!(
         requirement(&report, "mergify")["code"],
         "runner_unverified",
@@ -2873,7 +2912,7 @@ fn workflow_doctor_shows_no_grant_beside_a_token_service() {
     let report = json_report(&output);
     assert_eq!(held(&report, "github")["id"], OAUTH_GRANT_ID);
     let mergify = requirement(&report, "mergify");
-    assert!(mergify.get("grant").is_none(), "{report}");
+    assert!(mergify.get("credential").is_none(), "{report}");
     assert_eq!(mergify["state"], "unverified", "{mergify}");
     assert!(mergify.get("cloud").is_none(), "{mergify}");
     let requests = deployment.requests();
@@ -2905,12 +2944,18 @@ fn workflow_doctor_never_fails_a_token_service_on_a_named_runner() {
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = json_report(&output);
-    assert_judged(&report, "github", "met", "grant_usable", Some("grant"));
+    assert_judged(
+        &report,
+        "github",
+        "met",
+        "credential_usable",
+        Some("credential"),
+    );
     let mergify = requirement(&report, "mergify");
     assert_eq!(mergify["state"], "unverified", "{mergify}");
     assert_eq!(mergify["code"], "runner_unverified", "{mergify}");
     assert!(mergify.get("cloud").is_none(), "{mergify}");
-    assert!(mergify.get("grant").is_none(), "{mergify}");
+    assert!(mergify.get("credential").is_none(), "{mergify}");
     assert_eq!(report["summary"]["unverified"], 1, "{report}");
     assert_eq!(deployment.requests().len(), 3);
 }
@@ -2948,8 +2993,8 @@ fn github_authorization(runs: &str) -> Value {
         "projectName": "widget",
         "runnerId": RUNNER_ID,
         "runnerName": "builder",
-        "connectionId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "connectionAccount": "acme",
+        "integrationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "integrationAccount": "acme",
         "repository": "acme/widget",
         "runs": runs,
         "authorizedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
@@ -2978,7 +3023,7 @@ fn authorization_reads(authorizations: Vec<u8>) -> Vec<Vec<u8>> {
 /// `RUNNER_ID` at `github`, up to the version.
 fn authorizations_read() -> String {
     format!(
-        "GET /api/v1/organizations/{ORGANIZATION}/connection-authorizations?limit=200&projectId={PROJECT_ID}&runnerId={RUNNER_ID}&provider=github HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORGANIZATION}/integration-authorizations?limit=200&projectId={PROJECT_ID}&runnerId={RUNNER_ID}&provider=github HTTP/1.1\r\n"
     )
 }
 
@@ -3026,7 +3071,7 @@ fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_forc
     let report = json_report(&output);
     let github = requirement(&report, "github");
     assert_eq!(
-        github["connectionAuthorization"],
+        github["integrationAuthorization"],
         json!({"id": CONNECTION_AUTHORIZATION_ID, "runs": "all", "repository": "acme/widget"})
     );
     // The authorization changes no requirement's state, code or `metBy`.
@@ -3034,18 +3079,18 @@ fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_forc
         &report,
         "github",
         "met",
-        "connection_ready",
-        Some("connection"),
+        "integration_ready",
+        Some("integration"),
     );
     assert!(
         next_action(github).contains(&format!(
-            "useful org integration authorize github --runner RUNNER --project {PROJECT_ID}"
+            "useful org credential authorize github --runner RUNNER --project {PROJECT_ID}"
         )),
         "{github}"
     );
     assert!(
         requirement(&report, "claude_code")
-            .get("connectionAuthorization")
+            .get("integrationAuthorization")
             .is_none(),
         "{report}"
     );
@@ -3059,7 +3104,7 @@ fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_forc
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = json_report(&output);
     assert_eq!(
-        requirement(&report, "github").get("connectionAuthorization"),
+        requirement(&report, "github").get("integrationAuthorization"),
         Some(&Value::Null),
         "{report}"
     );
@@ -3103,13 +3148,13 @@ fn workflow_doctor_passes_over_a_refused_authorization_read() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let report = json_report(&output);
         let github = requirement(&report, "github");
-        assert!(github.get("connectionAuthorization").is_none(), "{github}");
+        assert!(github.get("integrationAuthorization").is_none(), "{github}");
         assert_judged(
             &report,
             "github",
             "met",
-            "connection_ready",
-            Some("connection"),
+            "integration_ready",
+            Some("integration"),
         );
         assert_authorization_requests(&deployment.requests());
     }
@@ -3150,7 +3195,7 @@ fn workflow_doctor_reads_no_authorization_without_a_github_requirement() {
     let report = json_report(&output);
     assert!(
         requirement(&report, "gitlab")
-            .get("connectionAuthorization")
+            .get("integrationAuthorization")
             .is_none(),
         "{report}"
     );
@@ -3161,7 +3206,7 @@ fn workflow_doctor_reads_no_authorization_without_a_github_requirement() {
 
 const SLACK_HOOK: &str = "  onStep:\n    build:\n      started: {message: Build started}\n";
 const SLACK_CONNECTION: &str = "scn_01k0z6r1w8f4jy2m7q9v3x5abc";
-const SLACK_LIST: &str = "GET /api/v1/organizations/acme/connections/slack?limit=100";
+const SLACK_LIST: &str = "GET /api/v1/organizations/acme/integrations/slack?limit=100";
 const SLACK_SCOPES: &[&str] = &["chat:write", "users:read", "users:read.email"];
 const SLACK_CHANNEL_SCOPES: &[&str] = &[
     "chat:write",
@@ -3198,6 +3243,7 @@ fn slack_connection(status: &str, granted_scopes: &[&str]) -> Value {
         "workspaceId": "T12345678",
         "workspaceName": "Research",
         "status": status,
+        "credential": super::connection::oauth_integration_credential(status),
         "grantedScopes": granted_scopes,
         "lifecycleGeneration": 1,
         "createdAt": "2026-09-05T12:00:00Z",
@@ -3211,7 +3257,7 @@ fn slack_linear_page() -> Vec<u8> {
 
 fn slack_channel_request(channel: &str) -> String {
     format!(
-        "GET /api/v1/organizations/acme/connections/slack/{SLACK_CONNECTION}/channel-check?channel=%23{channel} HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme/integrations/slack/{SLACK_CONNECTION}/channel-check?channel=%23{channel} HTTP/1.1\r\n"
     )
 }
 
@@ -3242,12 +3288,12 @@ fn workflow_doctor_slack_missing_changes_no_credential_result() {
     assert_eq!(report["summary"], without_report["summary"]);
     let slack = &report["slack"][0];
     assert_eq!(slack["workflow"], "main.yaml");
-    assert_slack_finding(&slack["connection"], "missing", "not_connected");
+    assert_slack_finding(&slack["integration"], "missing", "not_connected");
     assert!(
-        next_action(&slack["connection"])
-            .contains("useful org integration connect slack --org acme")
+        next_action(&slack["integration"])
+            .contains("useful org credential connect slack --org acme")
     );
-    assert_slack_finding(&slack["channel"], "not_checked", "connection_not_ready");
+    assert_slack_finding(&slack["channel"], "not_checked", "integration_not_ready");
     let requests = deployment.connection_requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(LINEAR_LIST), "{requests:?}");
@@ -3255,10 +3301,10 @@ fn workflow_doctor_slack_missing_changes_no_credential_result() {
 }
 
 #[test]
-fn workflow_doctor_slack_reports_connections_that_need_reconnecting() {
+fn workflow_doctor_slack_reports_integrations_that_need_attention() {
     let tree = slack_tree(true, true, Some("#runs"));
     for (status, code) in [
-        ("recovery_required", "connection_inactive"),
+        ("needs_attention", "integration_inactive"),
         ("active", "channel_access_missing"),
     ] {
         let deployment = Deployment::signed_in(with_no_grants(vec![
@@ -3269,11 +3315,11 @@ fn workflow_doctor_slack_reports_connections_that_need_reconnecting() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json_report(&output);
         let slack = &report["slack"][0];
-        assert_slack_finding(&slack["connection"], "reconnect_required", code);
-        assert!(next_action(&slack["connection"]).contains(&format!(
-            "useful org integration reconnect {SLACK_CONNECTION} --org acme"
+        assert_slack_finding(&slack["integration"], "needs_attention", code);
+        assert!(next_action(&slack["integration"]).contains(&format!(
+            "useful org credential reconnect {SLACK_CONNECTION} --org acme"
         )));
-        assert_slack_finding(&slack["channel"], "not_checked", "connection_not_ready");
+        assert_slack_finding(&slack["channel"], "not_checked", "integration_not_ready");
         assert_eq!(deployment.connection_requests().len(), 2);
     }
 }
@@ -3309,7 +3355,7 @@ fn workflow_doctor_slack_checks_the_default_and_an_option() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json_report(&output);
         let slack = &report["slack"][0];
-        assert_slack_finding(&slack["connection"], "ready", "connection_ready");
+        assert_slack_finding(&slack["integration"], "ready", "integration_ready");
         let checked = &slack["channel"];
         assert_slack_finding(checked, state, code);
         assert_eq!(checked["binding"], "runsChannel");
@@ -3355,7 +3401,7 @@ fn workflow_doctor_slack_skips_a_channel_check_without_a_value_or_reference() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json_report(&output);
         let slack = &report["slack"][0];
-        assert_slack_finding(&slack["connection"], "ready", "connection_ready");
+        assert_slack_finding(&slack["integration"], "ready", "integration_ready");
         if channel {
             assert_slack_finding(&slack["channel"], "not_checked", "no_value");
             assert!(slack["channel"].get("value").is_none(), "{slack}");
@@ -3389,9 +3435,9 @@ fn workflow_doctor_slack_only_reads_slack_and_reports_when_signed_out() {
     assert_eq!(report["requirements"], json!([]));
     assert_eq!(report["deployment"], deployment.server.api_url.as_str());
     assert_slack_finding(
-        &report["slack"][0]["connection"],
+        &report["slack"][0]["integration"],
         "ready",
-        "connection_ready",
+        "integration_ready",
     );
     assert_slack_finding(&report["slack"][0]["channel"], "usable", "channel_usable");
     let requests = deployment.requests();
@@ -3408,7 +3454,7 @@ fn workflow_doctor_slack_only_reads_slack_and_reports_when_signed_out() {
     assert_not_asked(&output);
     let report = json_report(&output);
     let slack = &report["slack"][0];
-    assert_slack_finding(&slack["connection"], "unverified", "not_signed_in");
+    assert_slack_finding(&slack["integration"], "unverified", "not_signed_in");
     assert_slack_finding(&slack["channel"], "unverified", "not_signed_in");
     assert_eq!(slack["channel"]["value"], "#runs");
     assert!(signed_out.requests().is_empty());
@@ -3429,7 +3475,7 @@ fn workflow_doctor_slack_human_report_carries_the_findings() {
         "main.yaml",
         "not_connected",
         "#runs",
-        "connection_not_ready",
+        "integration_not_ready",
     ] {
         assert!(slack.contains(finding), "{stdout}");
     }
@@ -3462,7 +3508,7 @@ fn workflow_doctor_slack_pages_and_checks_a_shared_value_once() {
     assert_eq!(findings.len(), 2);
     for (finding, workflow) in findings.iter().zip(["main.yaml", "other.yaml"]) {
         assert_eq!(finding["workflow"], workflow);
-        assert_slack_finding(&finding["connection"], "ready", "connection_ready");
+        assert_slack_finding(&finding["integration"], "ready", "integration_ready");
         assert_slack_finding(&finding["channel"], "unverified", "not_permitted");
         assert_eq!(finding["channel"]["value"], "#deploys");
         assert_eq!(finding["channel"]["from"], "option");
@@ -3482,7 +3528,7 @@ fn workflow_doctor_slack_list_refusal_leaves_credential_status_intact() {
     let report = json_report(&output);
     assert_eq!(requirement(&report, "linear")["state"], "met");
     let slack = &report["slack"][0];
-    assert_slack_finding(&slack["connection"], "unverified", "not_permitted");
-    assert_slack_finding(&slack["channel"], "not_checked", "connection_not_ready");
+    assert_slack_finding(&slack["integration"], "unverified", "not_permitted");
+    assert_slack_finding(&slack["channel"], "not_checked", "integration_not_ready");
     assert_eq!(deployment.connection_requests().len(), 2);
 }

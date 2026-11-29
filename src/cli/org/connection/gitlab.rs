@@ -1,4 +1,4 @@
-//! GitLab through `useful org integration`: `create gitlab` and `reconnect` stage a token as a
+//! GitLab through `useful org credential`: `create gitlab` and `reconnect` stage a token as a
 //! credential candidate, wait for its verification, have its identity confirmed and activate it
 //! in one command, and the reads and changes of a GitLab connection.
 use super::authorization::InForce;
@@ -75,7 +75,7 @@ pub(super) struct ExpectedVersion {
     #[arg(
         long,
         value_name = "VERSION",
-        help = "Connection version shown by useful org integration show (read when omitted)"
+        help = "Integration version shown by useful org credential show (read when omitted)"
     )]
     expected_version: Option<i64>,
 }
@@ -104,7 +104,7 @@ struct Attribution {
     )]
     delegator_principal_id: Option<String>,
 }
-/// The options of a `useful org integration` mutation that only a GitLab connection
+/// The options of a `useful org credential` mutation that only a GitLab connection
 /// takes.
 #[derive(Debug, Args)]
 pub(super) struct Mutation {
@@ -267,7 +267,7 @@ fn usage(error: anyhow::Error) -> CommandFailure {
 fn version(value: i64) -> anyhow::Result<i64> {
     if !(1..=9_007_199_254_740_991).contains(&value) {
         bail!(
-            "invalid expected version: use the positive safe JSON integer from useful org integration show"
+            "invalid expected version: use the positive safe JSON integer from useful org credential show"
         );
     }
     Ok(value)
@@ -308,10 +308,10 @@ fn write_result(
                     let mut out = io::stdout().lock();
                     let kind = if outcome == "repositories_listed" {
                         "GitLab repositories"
-                    } else if value.get("connectionId").is_some() {
+                    } else if value.get("integrationId").is_some() {
                         "GitLab credential candidate"
                     } else {
-                        "GitLab connection"
+                        "GitLab integration"
                     };
                     writeln!(out, "{kind}: {}", outcome.replace('_', " "))?;
                     if let Some(items) = value.get("items").and_then(Value::as_array) {
@@ -337,7 +337,7 @@ fn write_result(
                                     item["id"].as_str().unwrap_or("?"),
                                     item["state"].as_str().unwrap_or("?"),
                                     item["instanceUrl"].as_str().unwrap_or("?"),
-                                    item["credential"]["expiryNotice"].as_str().unwrap_or("-")
+                                    item["token"]["expiryNotice"].as_str().unwrap_or("-")
                                 )?;
                             }
                         }
@@ -347,7 +347,7 @@ fn write_result(
                     } else {
                         for (field, label) in [
                             ("id", "id"),
-                            ("connectionId", "connection"),
+                            ("integrationId", "integration"),
                             ("instanceUrl", "instance"),
                             ("state", "state"),
                             ("version", "version"),
@@ -371,6 +371,13 @@ fn write_result(
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| v.to_string())
                                 )?;
+                                if field == "state"
+                                    && let Some(credential) = value.get("credential")
+                                {
+                                    let credential = serde_json::from_value(credential.clone())
+                                        .context("read the integration credential")?;
+                                    super::write_credential(&mut out, &credential)?;
+                                }
                             }
                         }
                     }
@@ -393,7 +400,7 @@ fn write_result(
                             writeln!(out, "provider username: {username}")?;
                         }
                     }
-                    if let Some(credential) = value.get("credential").filter(|v| !v.is_null()) {
+                    if let Some(token) = value.get("token").filter(|v| !v.is_null()) {
                         for (field, label) in [
                             ("kind", "kind"),
                             ("accountUse", "account use"),
@@ -401,7 +408,7 @@ fn write_result(
                             ("expiresAt", "expires (UTC instant)"),
                             ("expiryNotice", "expiry notice"),
                         ] {
-                            if let Some(v) = credential.get(field).filter(|v| !v.is_null()) {
+                            if let Some(v) = token.get(field).filter(|v| !v.is_null()) {
                                 writeln!(
                                     out,
                                     "credential {label}: {}",
@@ -457,8 +464,8 @@ fn report(refusal: GitLabFailure) -> Report {
         ),
         GitLabFailure::Conflict => Report::new(
             "conflict",
-            "connection conflict",
-            "Show the current connection before retrying with a new request key.",
+            "integration conflict",
+            "Show the current integration before retrying with a new request key.",
             ExitCode::Conflict,
         ),
         GitLabFailure::CandidateUnavailable => Report::new(
@@ -475,7 +482,7 @@ fn report(refusal: GitLabFailure) -> Report {
         ),
         GitLabFailure::Unreachable(_) => Report::new(
             "unreachable",
-            "gitlab connection API unavailable",
+            "gitlab integration API unavailable",
             "Show the resource before replaying a mutation with the same request key.",
             ExitCode::Unavailable,
         ),
@@ -487,25 +494,25 @@ fn report(refusal: GitLabFailure) -> Report {
         ),
         GitLabFailure::ServiceUnavailable => Report::new(
             "service_unavailable",
-            "gitlab connection service unavailable",
+            "gitlab integration service unavailable",
             "This deployment cannot serve this GitLab operation. Review the setup guide.",
             ExitCode::Unavailable,
         ),
         GitLabFailure::InvalidInput => Report::new(
             "invalid_input",
-            "invalid gitlab connection request",
+            "invalid gitlab integration request",
             "Review the setup guide and correct the request.",
             ExitCode::UsageError,
         ),
         GitLabFailure::NotFound => Report::new(
             "not_found",
-            "gitlab connection or candidate not found",
+            "gitlab integration or candidate not found",
             "Check the organization and resource IDs.",
             ExitCode::GeneralFailure,
         ),
         GitLabFailure::Protocol => Report::new(
             "invalid_response",
-            "invalid gitlab connection response",
+            "invalid gitlab integration response",
             "Check the deployment and try again later.",
             ExitCode::GeneralFailure,
         ),
@@ -581,7 +588,7 @@ fn mutate<F: JsonOutputKind + Send + 'static>(
 ) -> CommandResult {
     let stopped_key = key.clone();
     super::super::super::execute_mutation_with_signals(
-        "GitLab connection mutation",
+        "GitLab integration mutation",
         (),
         move |control| {
             if !control.begin_dispatch() {
@@ -843,7 +850,7 @@ impl Credential {
     ) -> Result<Staged, CommandFailure> {
         let (Some(path), Some(kind)) = (self.token_file, self.kind) else {
             return Err(usage(anyhow!(
-                "a GitLab connection requires --token-file PATH and --kind KIND"
+                "a GitLab integration requires --token-file PATH and --kind KIND"
             )));
         };
         let explicit_key = self.key.idempotency_key.is_some();
@@ -1019,7 +1026,7 @@ impl Writer {
                 document["category"] = category.as_str().into();
             }
             for (field, value) in [
-                ("connectionId", held.connection.as_deref()),
+                ("integrationId", held.connection.as_deref()),
                 ("candidateId", held.candidate.as_deref()),
                 ("failureCode", failure_code),
                 ("cancellation", cancellation),
@@ -1032,7 +1039,7 @@ impl Writer {
         }
         let mut facts = Vec::new();
         for (label, value) in [
-            ("connection", held.connection.as_deref()),
+            ("integration", held.connection.as_deref()),
             ("candidate", held.candidate.as_deref()),
             ("failure code", failure_code),
         ] {
@@ -1050,7 +1057,7 @@ impl Writer {
         }
         let next = held.connection.as_ref().map(|connection| {
             format!(
-                "Supply another token:\n  useful org integration reconnect {connection} --token-file PATH --kind KIND"
+                "Supply another token:\n  useful org credential reconnect {connection} --token-file PATH --kind KIND"
             )
         });
         write_refusal(report, &facts, Some(&self.key), next.as_deref())
@@ -1061,7 +1068,7 @@ impl Writer {
 fn interrupted(signal: ExitCode) -> Report {
     Report::new(
         "interrupted",
-        "gitlab connection command interrupted",
+        "gitlab integration command interrupted",
         "The token was not activated. A candidate the command staged and did not cancel expires within ten minutes of its submission.",
         signal,
     )
@@ -1086,7 +1093,7 @@ fn connect<F: JsonOutputKind + Send + 'static>(
     let abandoned = writer.clone();
     let timeout = timeout.unwrap_or(VERIFICATION_TIMEOUT);
     super::super::super::execute_mutation_with_signal_cleanup(
-        "GitLab connection",
+        "GitLab integration",
         Held::default(),
         move |control, stop| {
             if !control.begin_dispatch() {
@@ -1401,7 +1408,7 @@ impl<F: JsonOutputKind> Flow<'_, F> {
                 Report::new(
                     "conflict",
                     "credential candidate conflict",
-                    "The connection changed, or another credential candidate of it is still in review; a candidate left behind expires within ten minutes of its submission. Show the connection, then run the command again.",
+                    "The integration changed, or another credential candidate of it is still in review; a candidate left behind expires within ten minutes of its submission. Show the integration, then run the command again.",
                     ExitCode::Conflict,
                 )
             }

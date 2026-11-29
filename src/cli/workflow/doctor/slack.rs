@@ -1,4 +1,4 @@
-//! Slack connection and channel reads, reported as warnings beside credential requirements.
+//! Slack integration and channel reads, reported as warnings beside credential requirements.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::io::{self, Write};
@@ -19,7 +19,7 @@ use super::readiness::{Ending, FamilyFailure, Session};
 
 const PAGE_LIMIT: i32 = 100;
 const CHANNEL_SCOPES: [&str; 3] = ["chat:write.public", "channels:read", "groups:read"];
-const NETWORKING: &str = "prepare Slack connection networking";
+const NETWORKING: &str = "prepare Slack integration networking";
 
 pub(super) type Bindings = HashMap<String, String>;
 
@@ -233,7 +233,7 @@ fn channel_value<'a>(
 #[derive(Serialize)]
 pub(super) struct SlackFinding {
     workflow: String,
-    connection: Verdict,
+    integration: Verdict,
     #[serde(skip_serializing_if = "Option::is_none")]
     channel: Option<Channel>,
 }
@@ -311,7 +311,7 @@ fn finding(
                 Some(Err(failure)) => failure.verdict(),
                 None => Verdict::new(
                     "not_checked",
-                    "connection_not_ready",
+                    "integration_not_ready",
                     connection_verdict.next_action.as_str(),
                 ),
             },
@@ -325,7 +325,7 @@ fn finding(
     });
     SlackFinding {
         workflow: declaration.workflow.clone(),
-        connection: connection_verdict,
+        integration: connection_verdict,
         channel,
     }
 }
@@ -339,25 +339,25 @@ fn connection_verdict(
         return Verdict::new(
             "missing",
             "not_connected",
-            format!("Run useful org integration connect slack --org {organization}."),
+            format!("Run useful org credential connect slack --org {organization}."),
         );
     };
-    let code = if connection.status == Status::RecoveryRequired {
-        "connection_inactive"
+    let code = if connection.status == Status::NeedsAttention {
+        "integration_inactive"
     } else if has_channel && !can_check_channel(connection) {
         "channel_access_missing"
     } else {
         return Verdict::new(
             "ready",
-            "connection_ready",
-            "Cloud holds a ready Slack connection.",
+            "integration_ready",
+            "Cloud holds a ready Slack integration.",
         );
     };
     Verdict::new(
-        "reconnect_required",
+        "needs_attention",
         code,
         format!(
-            "Ask an organization owner to run useful org integration reconnect {} --org {organization}.",
+            "Ask an organization owner to run useful org credential reconnect {} --org {organization}.",
             connection.id
         ),
     )
@@ -398,7 +398,7 @@ fn channel_verdict(check: &SlackChannelCheck) -> Verdict {
         ),
         Some(Reason::CredentialUnavailable) => (
             "credential_unavailable",
-            "Check the Slack connection and try again.",
+            "Check the Slack integration and try again.",
         ),
         Some(Reason::RateLimited) => ("rate_limited", "Try the doctor again later."),
         Some(Reason::SlackUnavailable) => {
@@ -421,7 +421,7 @@ pub(super) fn write_human(output: &mut impl Write, findings: &[SlackFinding]) ->
     )?;
     for finding in findings {
         writeln!(output, "{}", finding.workflow.escape_debug())?;
-        finding.connection.write_human(output, "connection")?;
+        finding.integration.write_human(output, "integration")?;
         if let Some(channel) = &finding.channel {
             let mut label = format!("channel {}", channel.binding.escape_debug());
             if let Some((value, from)) = channel.value.as_deref().zip(channel.from) {

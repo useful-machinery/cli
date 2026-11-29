@@ -1,4 +1,4 @@
-//! `useful org integration disconnect`: disconnects a GitHub binding, a GitLab connection or a
+//! `useful org credential disconnect`: disconnects a GitHub binding, a GitLab connection or a
 //! Linear connection, or deletes a Linear connection and releases its workspace.
 use clap::Args;
 use useful_human_auth::Deployment;
@@ -11,18 +11,18 @@ use crate::cli::context::OrgArgs;
 use crate::cli::{CommandResult, ConfirmationArgs};
 
 pub(super) const ABOUT: &str =
-    "Remove one of the organization's connections, or erase its token of a token service";
-const AFTER_HELP: &str = "Providers:\n  A GitHub binding or a GitLab connection is disconnected. A Linear connection is disconnected\n  and keeps its workspace held, or with --release-workspace is deleted and releases it. Disconnecting a Slack connection releases its workspace.\n  --expected-version, --idempotency-key and --delegator-principal-id belong to a GitLab\n  connection; without --expected-version the command reads the connection's current version.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+    "Remove one of the organization's integrations, or erase its token credential for a service";
+const AFTER_HELP: &str = "Providers:\n  A GitHub binding or a GitLab integration is disconnected. A Linear integration is disconnected\n  and keeps its workspace held, or with --release-workspace is deleted and releases it. Disconnecting a Slack integration releases its workspace.\n  --expected-version, --idempotency-key and --delegator-principal-id belong to a GitLab\n  integration; without --expected-version the command reads the integration's current version.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
 pub(super) struct Command {
-    #[arg(value_name = target::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
+    #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
     connection: Integration,
 
     #[arg(
         long,
-        help = "Delete a Linear connection and release its workspace instead of disconnecting it"
+        help = "Delete a Linear integration and release its workspace instead of disconnecting it"
     )]
     release_workspace: bool,
 
@@ -58,8 +58,8 @@ impl Command {
                 if let Some(option) = unsuited {
                     return Err(crate::cli::CommandFailure::with_exit_code(
                         anyhow::anyhow!(
-                            "{option} does not apply to a token\n\nErase the organization's \
-                             {service} token with:\n  useful org integration disconnect \
+                            "{option} does not apply to a token credential\n\nErase the organization's \
+                             {service} token with:\n  useful org credential disconnect \
                              {service} --yes"
                         ),
                         crate::exit_code::ExitCode::UsageError,

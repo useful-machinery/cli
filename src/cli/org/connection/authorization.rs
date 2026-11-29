@@ -1,5 +1,5 @@
 //! A runner's authorization for one of the organization's connections in one project: the
-//! connection `authorize INTEGRATION --project` chooses, for `github` the installation that
+//! connection `authorize CREDENTIAL --project` chooses, for `github` the installation that
 //! holds the project's repository, read with the project and offered the guided setup where it
 //! needs it; the organization's authorizations in force for the project, read to name a runner
 //! or to find the one to end; the statement of what an authorization reaches; the authorization
@@ -42,7 +42,7 @@ const PAGE: i32 = 200;
 /// issued the installation no more for the project's runs, a token issued already lives out
 /// its hour, and no run is touched.
 pub(super) const CONNECTION_DEAUTHORIZE: &[&str] = &[
-    "the runner is issued the connection no more for the project's runs",
+    "the runner is issued the integration no more for the project's runs",
     "a token already issued stays valid until it expires, within the hour",
     "no run is asked to stop",
 ];
@@ -119,7 +119,7 @@ impl InForce {
         Self(
             authorizations
                 .iter()
-                .filter(|authorization| authorization.connection_id == connection_id)
+                .filter(|authorization| authorization.integration_id == connection_id)
                 .cloned()
                 .collect(),
         )
@@ -167,7 +167,9 @@ struct NamedView<'a> {
     project_name: &'a str,
     runner_id: &'a str,
     runner_name: &'a str,
+    #[serde(rename = "integrationId")]
     connection_id: &'a str,
+    #[serde(rename = "integrationAccount")]
     connection_account: &'a str,
 }
 
@@ -285,7 +287,7 @@ impl<'a> AuthorizationView<'a> {
             }
             None => writeln!(
                 output,
-                "{indent}repository: none, the project has no active repository of this connection"
+                "{indent}repository: none, the project has no active repository of this integration"
             )?,
         }
         writeln!(output, "{indent}authorized by: {}", self.authorized_by)?;
@@ -303,8 +305,8 @@ impl<'a> NamedView<'a> {
             project_name: &authorization.project_name,
             runner_id: &authorization.runner_id,
             runner_name: &authorization.runner_name,
-            connection_id: &authorization.connection_id,
-            connection_account: &authorization.connection_account,
+            connection_id: &authorization.integration_id,
+            connection_account: &authorization.integration_account,
         }
     }
 
@@ -327,7 +329,7 @@ impl<'a> NamedView<'a> {
         )?;
         writeln!(
             output,
-            "{indent}connection: {} ({})",
+            "{indent}integration: {} ({})",
             visible_text(self.connection_account),
             self.connection_id
         )
@@ -355,7 +357,7 @@ impl RouteFailure {
 
 /// The organization's connection authorizations at one provider in one project, which
 /// `authorize` and `deauthorize` given `--project` act on: the organization by the reference in
-/// effect, the project by its ID, the connection `INTEGRATION` names, by its provider or its ID,
+/// effect, the project by its ID, the connection `CREDENTIAL` names, by its provider or its ID,
 /// the leaf's command path and the runs `authorize` makes one for.
 pub(super) struct Scope<'a> {
     pub(super) command: &'static str,
@@ -406,7 +408,7 @@ enum NotReady {
 /// and the organization's installations, judged in this order.
 enum Unreached {
     /// The project has no repository, or one that is not GitHub's or not `active`, or
-    /// `INTEGRATION` names another installation than the one that holds it; the reason, as the
+    /// `CREDENTIAL` names another installation than the one that holds it; the reason, as the
     /// refusal states it.
     RepositoryNotConnected(&'static str),
     /// The installation the project's repository names is not among those listed, by its ID.
@@ -439,7 +441,7 @@ impl Unready {
 
 impl Unreached {
     /// What the organization's GitHub `records`, read from its list of installations, reach of
-    /// the project whose repository is `repository`, with `named` the installation `INTEGRATION`
+    /// the project whose repository is `repository`, with `named` the installation `CREDENTIAL`
     /// names by ID.
     fn judged(
         repository: Option<ProjectRepository>,
@@ -493,7 +495,7 @@ impl Scope<'_> {
         self.target.provider()
     }
 
-    /// The connection `INTEGRATION` named by its ID, where it named one.
+    /// The connection `CREDENTIAL` named by its ID, where it named one.
     fn connection_id(&self) -> Option<&str> {
         match self.target {
             Target::Id(_, id) => Some(id),
@@ -502,7 +504,7 @@ impl Scope<'_> {
     }
 
     /// The leaf's command line for `runner` and the connection `connection`, by its ID, or
-    /// where none is given as `INTEGRATION` named it, with `--runs` where it names `all`.
+    /// where none is given as `CREDENTIAL` named it, with `--runs` where it names `all`.
     pub(super) fn command_line(&self, runner: &str, connection: Option<&str>) -> String {
         let named = connection
             .or_else(|| self.connection_id())
@@ -587,7 +589,7 @@ impl Scope<'_> {
     }
 
     /// The refusal of `unreached`: `repository_not_connected` with the command that shows
-    /// the project, `connection_not_found` with the list of the organization's
+    /// the project, `integration_not_found` with the list of the organization's
     /// integrations, and an installation that is not ready as [`Scope::unready`] reports
     /// it.
     fn unreached(&self, unreached: &Unreached) -> ApiFailureReport {
@@ -613,7 +615,7 @@ impl Scope<'_> {
     }
 
     /// The refusal of authorizing for the installation `unready` names, where no setup ran:
-    /// `connection_inactive` or `connection_unverified`, exit 1, naming the guided setup of
+    /// `integration_inactive` or `integration_unverified`, exit 1, naming the guided setup of
     /// that installation by its GitHub ID.
     pub(super) fn unready(&self, unready: &Unready) -> ApiFailureReport {
         connection_not_ready(
@@ -657,7 +659,7 @@ impl Scope<'_> {
     }
 
     /// Runs the guided setup of the installation `unready` names for the organization, under the
-    /// member's session with the transport `options` selects, as `useful org integration connect
+    /// member's session with the transport `options` selects, as `useful org credential connect
     /// github --installation ID` runs it, printing its reports. Where it completes and answers
     /// that installation `active` and verified, what `authorize` then acts on; where it answers
     /// another or one not ready, the refusal [`Scope::unready`] words; otherwise the setup's
@@ -748,11 +750,11 @@ impl Scope<'_> {
     }
 
     /// The connection a runner is authorized for, read from the provider's list of the
-    /// organization's connections under the leaf's credential: the one `INTEGRATION` names by
+    /// organization's connections under the leaf's credential: the one `CREDENTIAL` names by
     /// ID, whatever its state, else the one whose state is `active`. Otherwise the command ends
-    /// here, having reported it: several `active`, exit 2 (`connection_required`), naming each by
+    /// here, having reported it: several `active`, exit 2 (`integration_required`), naming each by
     /// ID and account with the command line that names one; none, or none by the ID named,
-    /// exit 1 (`connection_not_found`); or the read's refusal, as the provider's commands report
+    /// exit 1 (`integration_not_found`); or the read's refusal, as the provider's commands report
     /// it.
     pub(super) fn connection(
         &self,
@@ -809,7 +811,7 @@ impl Scope<'_> {
     }
 
     /// The authorizations [`Scope::in_force`] reads, of `runner_id` alone where one is given
-    /// and of the connection `INTEGRATION` names by ID alone where it names one: those
+    /// and of the connection `CREDENTIAL` names by ID alone where it names one: those
     /// `deauthorize` can end.
     pub(super) fn to_end(
         &self,
@@ -939,8 +941,8 @@ impl Scope<'_> {
         format!(
             "Ending runner {runner}'s authorization for {}:",
             self.connection_named(
-                &authorization.connection_id,
-                Some(&authorization.connection_account)
+                &authorization.integration_id,
+                Some(&authorization.integration_account)
             )
         )
     }
@@ -952,7 +954,7 @@ impl Scope<'_> {
             format!(" ({})", visible_text(account))
         });
         format!(
-            "the {} connection {connection_id}{account} of {} in project {}",
+            "the {} integration {connection_id}{account} of {} in project {}",
             self.provider().as_str(),
             self.organization,
             self.project_id
@@ -1020,7 +1022,7 @@ fn write_outcome(
             outcome,
             authorization: view,
         })
-        .context("write JSON connection authorization result")?;
+        .context("write JSON integration authorization result")?;
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
@@ -1044,12 +1046,13 @@ struct ConnectionRequiredResult<'a> {
     schema_version: u8,
     deployment: &'a str,
     outcome: &'static str,
+    #[serde(rename = "integrations")]
     connections: Vec<NamedConnectionView<'a>>,
 }
 
 /// Refuses a leaf given a provider where the organization holds several `active` connections at
 /// it: exit 2, naming each by its ID and account, then the command line `example` that names
-/// one; under `--json`, one document with outcome `connection_required`.
+/// one; under `--json`, one document with outcome `integration_required`.
 fn write_connection_required(
     deployment: &str,
     provider: Provider,
@@ -1061,7 +1064,7 @@ fn write_connection_required(
         crate::cli::write_pretty_json(&ConnectionRequiredResult {
             schema_version: 1,
             deployment,
-            outcome: "connection_required",
+            outcome: "integration_required",
             connections: connections
                 .iter()
                 .map(|connection| NamedConnectionView {
@@ -1070,12 +1073,12 @@ fn write_connection_required(
                 })
                 .collect(),
         })
-        .context("write JSON connection authorization result")?;
+        .context("write JSON integration authorization result")?;
     } else {
         let mut stderr = io::stderr().lock();
         writeln!(
             stderr,
-            "error: name the {} connection to authorize, one of:",
+            "error: name the {} integration to authorize, one of:",
             provider.as_str()
         )?;
         for connection in connections {
@@ -1098,33 +1101,33 @@ fn connecting(org: &str, provider: Provider) -> String {
         Provider::Github | Provider::Linear | Provider::Slack => "",
     };
     format!(
-        "useful org integration connect {}{required} --org {org}",
+        "useful org credential connect {}{required} --org {org}",
         provider.as_str()
     )
 }
 
 /// The refusal of a leaf that finds no connection of the organization `org` at `provider` to
 /// authorize a runner for: none `active`, with the command that connects one, or none by the ID
-/// `INTEGRATION` named, with the list of the organization's integrations.
+/// `CREDENTIAL` named, with the list of the organization's integrations.
 fn no_connection(org: &str, provider: Provider, connection_id: Option<&str>) -> ApiFailureReport {
     let name = provider.as_str();
     let (summary, remedy) = match connection_id {
         None => (
-            format!("error: the organization {org} holds no active {name} connection"),
+            format!("error: the organization {org} holds no active {name} integration"),
             format!(
                 "Connect the organization at {name}:\n  {}",
                 connecting(org, provider)
             ),
         ),
         Some(id) => (
-            format!("error: the organization {org} holds no {name} connection {id}"),
+            format!("error: the organization {org} holds no {name} integration {id}"),
             format!(
-                "List the organization's integrations:\n  useful org integration list --org {org}"
+                "List the organization's integrations:\n  useful org credential list --org {org}"
             ),
         ),
     };
     ApiFailureReport::new(
-        "connection_not_found",
+        "integration_not_found",
         summary,
         remedy,
         OutcomeClass::GeneralFailure,
@@ -1132,7 +1135,7 @@ fn no_connection(org: &str, provider: Provider, connection_id: Option<&str>) -> 
 }
 
 /// The refusal of authorizing a runner for a connection of the organization `org` at `provider`
-/// that is not ready, `connection_inactive` or `connection_unverified`, the command's own where
+/// that is not ready, `integration_inactive` or `integration_unverified`, the command's own where
 /// it read `installation` and Cloud's otherwise: exit 1, with the command that connects the
 /// organization, which makes or verifies one, naming the installation by its GitHub ID where
 /// the command read it.
@@ -1145,23 +1148,23 @@ fn connection_not_ready(
     let name = provider.as_str();
     let connecting = match installation {
         Some(installation) => format!(
-            "useful org integration connect github --installation {} --org {org}",
+            "useful org credential connect github --installation {} --org {org}",
             installation.provider_installation_id
         ),
         None => connecting(org, provider),
     };
     let connection = installation.map_or_else(
-        || format!("that {name} connection"),
-        |installation| format!("the {name} connection {}", installation.id),
+        || format!("that {name} integration"),
+        |installation| format!("the {name} integration {}", installation.id),
     );
     let (outcome, summary, remedy) = match not_ready {
         NotReady::Inactive => (
-            "connection_inactive",
+            "integration_inactive",
             format!("error: {connection} of the organization {org} is not active"),
             format!("Connect the organization at {name}:"),
         ),
         NotReady::Unverified => (
-            "connection_unverified",
+            "integration_unverified",
             format!(
                 "error: the authority of {connection} of the organization {org} was never \
                  verified"
@@ -1173,7 +1176,7 @@ fn connection_not_ready(
         outcome,
         summary,
         format!(
-            "{remedy}\n  {connecting}\nor list its integrations:\n  useful org integration list \
+            "{remedy}\n  {connecting}\nor list its integrations:\n  useful org credential list \
              --org {org}"
         ),
         OutcomeClass::GeneralFailure,
@@ -1235,17 +1238,17 @@ fn report(
 ) -> ApiFailureReport {
     use ConnectionAuthorizationRefusal as R;
     let name = provider.as_str();
-    let list = format!("useful org integration list --org {org}");
+    let list = format!("useful org credential list --org {org}");
     let refused = |outcome, summary: String, remedy: String| {
         ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
     };
     let refusal = match failure {
         RouteFailure::NotServed => {
             return refused(
-                "connection_authorizations_not_served",
-                "error: this deployment does not serve connection authorizations".to_owned(),
+                "integration_authorizations_not_served",
+                "error: this deployment does not serve integration authorizations".to_owned(),
                 "Ask the deployment's operator when it will; until then no command authorizes a \
-                 runner for an organization's connection there."
+                 runner for an organization's integration there."
                     .to_owned(),
             );
         }
@@ -1254,7 +1257,7 @@ fn report(
                 "forbidden",
                 format!(
                     "! Only an owner of the organization {org} can authorize a runner for its \
-                     connections or end that authorization."
+                     integrations or end that authorization."
                 ),
                 format!(
                     "Ask an owner of {org}. List the organization's members:\n  useful org \
@@ -1280,8 +1283,8 @@ fn report(
             format!("List the organization's runners:\n  useful runner list --org {org}"),
         ),
         R::ConnectionNotFound => refused(
-            "connection_not_found",
-            format!("error: {name} connection not found in the organization {org}"),
+            "integration_not_found",
+            format!("error: {name} integration not found in the organization {org}"),
             connect,
         ),
         R::ConnectionInactive => connection_not_ready(org, provider, NotReady::Inactive, None),
@@ -1290,26 +1293,26 @@ fn report(
             "provider_ineligible",
             format!(
                 "error: this deployment cannot authorize a runner for an organization's {name} \
-                 connection"
+                 integration"
             ),
             format!("List the organization's integrations:\n  {list}"),
         ),
         R::AlreadyAuthorized => refused(
             "already_authorized",
             format!(
-                "error: the runner is already authorized for a {name} connection of the \
+                "error: the runner is already authorized for a {name} integration of the \
                  organization {org} in that project"
             ),
             format!(
                 "List the organization's integrations:\n  {list}\nAn authorization of other \
                  runs is made only after the one in force is ended. End the runner's \
-                 authorization in that project:\n  useful org integration deauthorize {name} \
+                 authorization in that project:\n  useful org credential deauthorize {name} \
                  --runner RUNNER --project PROJECT --org {org} --yes"
             ),
         ),
         R::AuthorizationNotFound => refused(
             "authorization_not_found",
-            format!("error: connection authorization not found in the organization {org}"),
+            format!("error: integration authorization not found in the organization {org}"),
             format!("List the organization's integrations:\n  {list}"),
         ),
     }

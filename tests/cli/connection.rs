@@ -38,10 +38,34 @@ pub(super) fn session(status: &str) -> serde_json::Value {
     }
     value
 }
+pub(super) fn integration_credential(
+    state: &str,
+    reason: Option<&str>,
+    custody: &str,
+    audience: &str,
+) -> serde_json::Value {
+    let mut credential = serde_json::json!({
+        "state": state, "owner": "organization", "custody": custody, "audience": audience,
+    });
+    if let Some(reason) = reason {
+        credential["reason"] = reason.into();
+    }
+    credential
+}
+
+pub(super) fn oauth_integration_credential(status: &str) -> serde_json::Value {
+    let (state, reason) = match status {
+        "active" => ("active", None),
+        "needs_attention" => ("needs_attention", Some("refused")),
+        _ => ("revoked", None),
+    };
+    integration_credential(state, reason, "brokered", "platform")
+}
+
 /// An active connection of the workspace `Research`, with a member the contract does not name.
 pub(super) fn connection() -> serde_json::Value {
     serde_json::json!({"id":CONNECTION,"organizationId":ORG_ID,"status":"active", "workspaceId":"workspace-1",
-        "workspaceName":"Research", "requiredScopes":["read"], "grantedScopes":["read"], "stateUpdatesConsented":false,
+        "workspaceName":"Research", "credential":oauth_integration_credential("active"), "requiredScopes":["read"], "grantedScopes":["read"], "stateUpdatesConsented":false,
         "lifecycleGeneration":1,"createdAt":"2026-09-05T12:00:00Z","updatedAt":"2026-09-05T12:01:00Z", "token":SECRET})
 }
 /// A session completed with the connection it made.
@@ -50,7 +74,7 @@ pub(super) fn completed_session() -> serde_json::Value {
     value
         .as_object_mut()
         .unwrap()
-        .insert("resultConnection".into(), connection());
+        .insert("resultIntegration".into(), connection());
     value
 }
 fn env_run(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
@@ -75,7 +99,7 @@ fn create_linear_with_state_updates_connects_and_waits_for_the_session() {
     let mut done = session("completed");
     done.as_object_mut()
         .unwrap()
-        .insert("resultConnection".into(), connection());
+        .insert("resultIntegration".into(), connection());
     let (server, _dir, credential) = prepared(vec![
         json_http_response("201 Created", pending),
         json_http_response("200 OK", done),
@@ -85,7 +109,7 @@ fn create_linear_with_state_updates_connects_and_waits_for_the_session() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -122,7 +146,7 @@ fn create_linear_with_state_updates_connects_and_waits_for_the_session() {
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(&format!(
-        "POST /api/v1/organizations/{ORG}/connections/linear/authorization-sessions "
+        "POST /api/v1/organizations/{ORG}/integrations/linear/authorization-sessions "
     )));
     let body: serde_json::Value =
         serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -173,7 +197,7 @@ fn team_list_and_show_page_discovery_and_print_full_set_suggestions() {
         lines(&teams),
         [
             serde_json::json!({"schemaVersion":1,"deployment":server.api_url,"organizationRef":ORG,
-            "connectionId":CONNECTION,"outcome":"listed","items":[{"id":"team","name":"Example"}],
+            "integrationId":CONNECTION,"outcome":"listed","items":[{"id":"team","name":"Example"}],
             "nextCursor":"teams-page"})
         ]
     );
@@ -204,7 +228,7 @@ fn team_list_and_show_page_discovery_and_print_full_set_suggestions() {
     let document = &lines(&states)[0];
     assert_eq!(document["outcome"], "listed");
     assert_eq!(document["organizationRef"], ORG);
-    assert_eq!(document["connectionId"], CONNECTION);
+    assert_eq!(document["integrationId"], CONNECTION);
     assert_eq!(document["teamId"], "team");
     assert_eq!(document["items"][0]["id"], "first");
     assert_eq!(document["nextCursor"], "states-page");
@@ -215,10 +239,10 @@ fn team_list_and_show_page_discovery_and_print_full_set_suggestions() {
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/linear/{CONNECTION}/teams?limit=2&cursor=C HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/linear/{CONNECTION}/teams?limit=2&cursor=C HTTP/1.1\r\n"
     )));
     assert!(requests[1].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/linear/{CONNECTION}/teams/team/states?limit=2 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/linear/{CONNECTION}/teams/team/states?limit=2 HTTP/1.1\r\n"
     )));
 }
 
@@ -269,7 +293,7 @@ fn consent_handoff_and_later_authorization_inspection_are_nonsecret() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -295,7 +319,7 @@ fn consent_handoff_and_later_authorization_inspection_are_nonsecret() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             SESSION,
             "--org",
@@ -306,7 +330,7 @@ fn consent_handoff_and_later_authorization_inspection_are_nonsecret() {
     );
     assert!(inspected.status.success());
     assert_eq!(
-        lines(&inspected)[0]["session"]["resultConnection"]["id"],
+        lines(&inspected)[0]["session"]["resultIntegration"]["id"],
         CONNECTION
     );
     assert_eq!(lines(&inspected)[0]["outcome"], "completed");
@@ -316,7 +340,7 @@ fn consent_handoff_and_later_authorization_inspection_are_nonsecret() {
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(&format!(
-        "POST /api/v1/organizations/{ORG}/connections/linear/authorization-sessions "
+        "POST /api/v1/organizations/{ORG}/integrations/linear/authorization-sessions "
     )));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(requests[0].split_once("\r\n\r\n").unwrap().1)
@@ -337,7 +361,7 @@ fn polling_completion_uses_the_same_session_and_shows_connection_metadata() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -355,11 +379,11 @@ fn polling_completion_uses_the_same_session_and_shows_connection_metadata() {
         vec!["pending", "completed"]
     );
     assert_eq!(
-        lines(&output)[1]["session"]["resultConnection"]["id"],
+        lines(&output)[1]["session"]["resultIntegration"]["id"],
         CONNECTION
     );
     assert_eq!(
-        lines(&output)[1]["session"]["resultConnection"]["workspaceId"],
+        lines(&output)[1]["session"]["resultIntegration"]["workspaceId"],
         "workspace-1"
     );
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
@@ -371,7 +395,7 @@ fn polling_completion_uses_the_same_session_and_shows_connection_metadata() {
 fn reauthorizing(connection: &str) -> serde_json::Value {
     let mut reauthorized = session("pending");
     reauthorized["operation"] = "reauthorize".into();
-    reauthorized["connectionId"] = connection.into();
+    reauthorized["integrationId"] = connection.into();
     reauthorized
 }
 fn reconnect(server: &ScriptedServer, credential: &str, connection: &str) -> Output {
@@ -380,7 +404,7 @@ fn reconnect(server: &ScriptedServer, credential: &str, connection: &str) -> Out
         credential,
         &[
             "org",
-            "integration",
+            "credential",
             "reconnect",
             connection,
             "--org",
@@ -404,15 +428,15 @@ fn reauthorization_targets_only_the_requested_connection() {
     let output = reconnect(&server, &credential, CONNECTION);
     assert!(output.status.success());
     assert_eq!(lines(&output)[0]["outcome"], "pending");
-    assert_eq!(lines(&output)[0]["session"]["connectionId"], CONNECTION);
+    assert_eq!(lines(&output)[0]["session"]["integrationId"], CONNECTION);
     assert_eq!(lines(&output)[0]["session"]["operation"], "reauthorize");
     let requests = server.finish();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with(&format!(
-        "POST /api/v1/organizations/{ORG}/connections/linear/authorization-sessions "
+        "POST /api/v1/organizations/{ORG}/integrations/linear/authorization-sessions "
     )));
     assert_eq!(request_body(&requests[0])["operation"], "reauthorize");
-    assert_eq!(request_body(&requests[0])["connectionId"], CONNECTION);
+    assert_eq!(request_body(&requests[0])["integrationId"], CONNECTION);
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
 }
 
@@ -421,7 +445,7 @@ fn reconnect_of_the_provider_reauthorizes_the_connection_its_list_names() {
     let (server, _dir, credential) = prepared(vec![
         connection_list(&[
             linear_connection(SECOND_CONNECTION, "deleted"),
-            linear_connection(CONNECTION, "recovery_required"),
+            linear_connection(CONNECTION, "needs_attention"),
         ]),
         json_http_response("201 Created", reauthorizing(CONNECTION)),
     ]);
@@ -431,12 +455,12 @@ fn reconnect_of_the_provider_reauthorizes_the_connection_its_list_names() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(lines(&output)[0]["session"]["connectionId"], CONNECTION);
+    assert_eq!(lines(&output)[0]["session"]["integrationId"], CONNECTION);
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(linear_list_request(&requests[0]), "{}", requests[0]);
     assert_eq!(request_body(&requests[1])["operation"], "reauthorize");
-    assert_eq!(request_body(&requests[1])["connectionId"], CONNECTION);
+    assert_eq!(request_body(&requests[1])["integrationId"], CONNECTION);
 }
 
 #[test]
@@ -448,7 +472,7 @@ fn reconnect_of_a_linear_connection_refuses_gitlab_token_options_without_contact
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "reconnect",
             CONNECTION,
             "--token-file",
@@ -477,7 +501,7 @@ fn reauthorization_conflict_and_role_loss_have_distinct_outcomes() {
         )
     };
     let (server, _dir, credential) = prepared(vec![
-        problem("409 Conflict", 409, "source-connection-conflict"),
+        problem("409 Conflict", 409, "source-integration-conflict"),
         problem("403 Forbidden", 403, "forbidden"),
     ]);
     let conflict = env_run(
@@ -485,7 +509,7 @@ fn reauthorization_conflict_and_role_loss_have_distinct_outcomes() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "reconnect",
             CONNECTION,
             "--org",
@@ -502,7 +526,7 @@ fn reauthorization_conflict_and_role_loss_have_distinct_outcomes() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             SESSION,
             "--org",
@@ -518,7 +542,7 @@ fn reauthorization_conflict_and_role_loss_have_distinct_outcomes() {
     let requests = server.finish();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(requests[0].split_once("\r\n\r\n").unwrap().1)
-            .unwrap()["connectionId"],
+            .unwrap()["integrationId"],
         CONNECTION
     );
 }
@@ -534,7 +558,7 @@ fn lost_start_response_reuses_one_key_and_does_not_create_second_session() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -563,7 +587,7 @@ fn unresolved_start_retries_only_within_this_invocation() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -597,7 +621,7 @@ fn ambiguous_poll_response_keeps_known_session_without_restarting_consent() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -635,7 +659,7 @@ fn polling_stops_on_owner_role_loss_without_restarting_consent() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -676,7 +700,7 @@ fn rejected_service_credential_does_not_expose_a_token() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             SESSION,
             "--org",
@@ -703,7 +727,7 @@ fn rejected_service_credential_does_not_expose_a_token() {
 #[test]
 fn remove_of_a_linear_connection_requires_confirmation() {
     for release in [&[][..], &["--release-workspace"]] {
-        let remove = ["org", "integration", "disconnect", CONNECTION, "--org", ORG];
+        let remove = ["org", "credential", "disconnect", CONNECTION, "--org", ORG];
         let output = run(&[&remove[..], release].concat());
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("--yes"));
@@ -711,8 +735,8 @@ fn remove_of_a_linear_connection_requires_confirmation() {
 }
 
 #[test]
-fn polling_respects_rate_limit_and_reports_recovery_required() {
-    let mut recovered = session("recovery_required");
+fn polling_respects_rate_limit_and_reports_needs_attention() {
+    let mut recovered = session("needs_attention");
     recovered
         .as_object_mut()
         .unwrap()
@@ -735,7 +759,7 @@ fn polling_respects_rate_limit_and_reports_recovery_required() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--org",
@@ -750,7 +774,7 @@ fn polling_respects_rate_limit_and_reports_recovery_required() {
             .iter()
             .map(|line| line["outcome"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["pending", "recovery_required"]
+        vec!["pending", "needs_attention"]
     );
     assert_eq!(
         lines(&output)[1]["session"]["reasonCode"],
@@ -774,7 +798,7 @@ fn ambiguous_disconnect_reuses_exact_key_and_target() {
         &credential,
         &[
             "org",
-            "integration",
+            "credential",
             "disconnect",
             CONNECTION,
             "--org",
@@ -793,7 +817,7 @@ fn ambiguous_disconnect_reuses_exact_key_and_target() {
         header_value(&requests[1], "idempotency-key")
     );
     for request in &requests {
-        assert!(request.contains(&format!("/connections/linear/{CONNECTION}/disconnect ")));
+        assert!(request.contains(&format!("/integrations/linear/{CONNECTION}/disconnect ")));
     }
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
 }
@@ -805,20 +829,14 @@ fn list_show_disconnect_and_delete_use_nonsecret_projections() {
         no_authorizations(),
         no_authorizations(),
         json_http_response("200 OK", connection()),
-        json_http_response("200 OK", {
-            let mut c = connection();
-            c.as_object_mut()
-                .unwrap()
-                .insert("status".into(), "disconnected".into());
-            c
-        }),
+        json_http_response("200 OK", linear_connection(CONNECTION, "disconnected")),
         http_response("204 No Content", None, b""),
     ]);
     let commands: [(&[&str], &str); 4] = [
         (
             &[
                 "org",
-                "integration",
+                "credential",
                 "list",
                 "--provider",
                 "linear",
@@ -828,13 +846,13 @@ fn list_show_disconnect_and_delete_use_nonsecret_projections() {
             "listed",
         ),
         (
-            &["org", "integration", "show", CONNECTION, "--org", ORG],
+            &["org", "credential", "show", CONNECTION, "--org", ORG],
             "shown",
         ),
         (
             &[
                 "org",
-                "integration",
+                "credential",
                 "disconnect",
                 CONNECTION,
                 "--org",
@@ -846,7 +864,7 @@ fn list_show_disconnect_and_delete_use_nonsecret_projections() {
         (
             &[
                 "org",
-                "integration",
+                "credential",
                 "disconnect",
                 CONNECTION,
                 "--org",
@@ -886,7 +904,7 @@ fn interrupted_removal_reports_unknown_commitment_without_retrying() {
     command
         .args([
             "org",
-            "integration",
+            "credential",
             "disconnect",
             CONNECTION,
             "--org",
@@ -907,7 +925,7 @@ fn interrupted_removal_reports_unknown_commitment_without_retrying() {
     }
     let child = command.spawn().unwrap();
     let request = server.wait_for_request();
-    assert!(request.contains(&format!("/connections/linear/{CONNECTION}/disconnect ")));
+    assert!(request.contains(&format!("/integrations/linear/{CONNECTION}/disconnect ")));
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap(),
         rustix::process::Signal::INT,
@@ -917,7 +935,7 @@ fn interrupted_removal_reports_unknown_commitment_without_retrying() {
     server.release_paused_response();
     assert_eq!(output.status.code(), Some(130));
     assert_eq!(lines(&output)[0]["outcome"], "commitment_unknown");
-    assert_eq!(lines(&output)[0]["connectionId"], CONNECTION);
+    assert_eq!(lines(&output)[0]["integrationId"], CONNECTION);
     assert_eq!(
         lines(&output)[0]["idempotencyKey"],
         header_value(&request, "idempotency-key")
@@ -944,7 +962,7 @@ fn interruption_after_start_preserves_session_for_later_inspection() {
         command
             .args([
                 "org",
-                "integration",
+                "credential",
                 "connect",
                 "linear",
                 "--org",
@@ -1007,7 +1025,7 @@ fn interruption_before_start_response_preserves_request_identity() {
         command
             .args([
                 "org",
-                "integration",
+                "credential",
                 "connect",
                 "linear",
                 "--org",
@@ -1051,13 +1069,15 @@ const SECOND_CONNECTION: &str = "lcn_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) fn installation() -> serde_json::Value {
     serde_json::json!({"id":INSTALLATION,"providerInstallationId":"713","providerAccountId":"829",
         "providerAccountLogin":"acme","providerAccountType":"Organization","state":"active",
+        "credential":integration_credential("active", None, "brokered", "all_runs"),
         "createdAt":"2026-09-05T12:00:00Z","updatedAt":"2026-09-05T12:01:00Z",
         "authorityVerifiedAt":"2026-09-05T12:01:00Z"})
 }
 pub(super) fn gitlab_connection() -> serde_json::Value {
     serde_json::json!({"id":GITLAB_CONNECTION,"organizationId":ORG_ID,
-        "instanceUrl":"https://gitlab.com","state":"credential_required","credentialReason":"not-configured",
-        "version":3,"providerUser":null,"credential":null,"selectedRepositoryIds":[],
+        "instanceUrl":"https://gitlab.com","state":"needs_attention",
+        "credential":integration_credential("needs_attention", Some("unverified_authority"), "stored", "platform"),
+        "version":3,"providerUser":null,"token":null,"selectedRepositoryIds":[],
         "support":{"state":"unverified","observedVersion":null},
         "createdAt":"2026-09-05T12:00:00Z","updatedAt":"2026-09-05T12:01:00Z"})
 }
@@ -1069,7 +1089,7 @@ fn refused(status: &str, code: u16, kind: &str) -> Vec<u8> {
     )
 }
 fn list_connections(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
-    let mut command = vec!["org", "integration", "list", "--org", ORG];
+    let mut command = vec!["org", "credential", "list", "--org", ORG];
     command.extend_from_slice(args);
     command.extend_from_slice(&["--json", "--allow-insecure-http"]);
     env_run(server, credential, &command)
@@ -1080,6 +1100,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
     let mut second = connection();
     second["id"] = SECOND_CONNECTION.into();
     second["status"] = "disconnected".into();
+    second["credential"] = oauth_integration_credential("disconnected");
     second["workspaceName"] = "Platform".into();
     let (server, _dir, credential) = prepared(vec![
         json_http_response("200 OK", serde_json::json!({"items":[installation()]})),
@@ -1131,7 +1152,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
             (
                 "gitlab",
                 GITLAB_CONNECTION,
-                "credential_required",
+                "needs_attention",
                 "https://gitlab.com"
             ),
             ("linear", CONNECTION, "active", "Research"),
@@ -1140,9 +1161,9 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
         ]
     );
     assert!(items[4].get("authorizations").is_none());
-    assert_eq!(items[0]["connection"]["providerInstallationId"], "713");
-    assert_eq!(items[1]["connection"]["version"], 3);
-    assert_eq!(items[2]["connection"]["workspaceId"], "workspace-1");
+    assert_eq!(items[0]["integration"]["providerInstallationId"], "713");
+    assert_eq!(items[1]["integration"]["version"], 3);
+    assert_eq!(items[2]["integration"]["workspaceId"], "workspace-1");
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
 
     let requests = server.finish();
@@ -1151,15 +1172,15 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
         "GET /api/v1/organizations/{ORG}/github/installations HTTP/1.1\r\n"
     )));
     assert!(requests[1].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/gitlab?limit=100 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/gitlab?limit=100 HTTP/1.1\r\n"
     )));
     assert!(requests[2].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/linear?limit=100 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/linear?limit=100 HTTP/1.1\r\n"
     )));
     let last = requests[3].lines().next().unwrap();
     assert!(
         last.starts_with(&format!(
-            "GET /api/v1/organizations/{ORG}/connections/linear?"
+            "GET /api/v1/organizations/{ORG}/integrations/linear?"
         )) && last.contains("limit=100")
             && last.contains("cursor=linear-page-2"),
         "{last}"
@@ -1184,11 +1205,11 @@ fn org_connection_list_of_one_provider_reads_that_provider_alone() {
     assert_eq!(document["items"].as_array().unwrap().len(), 1);
     assert_eq!(document["unlisted"], serde_json::json!([]));
     // `--provider` keeps one provider's connections, and no token.
-    assert_eq!(document["tokens"], serde_json::json!([]));
+    assert_eq!(document["tokenCredentials"], serde_json::json!([]));
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/gitlab?limit=100 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/gitlab?limit=100 HTTP/1.1\r\n"
     )));
 }
 
@@ -1263,7 +1284,7 @@ fn show_connection(server: &ScriptedServer, credential: &str, connection: &str) 
         credential,
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             connection,
             "--org",
@@ -1277,6 +1298,7 @@ fn linear_connection(id: &str, status: &str) -> serde_json::Value {
     let mut value = connection();
     value["id"] = id.into();
     value["status"] = status.into();
+    value["credential"] = oauth_integration_credential(status);
     value
 }
 fn connection_list(items: &[serde_json::Value]) -> Vec<u8> {
@@ -1284,7 +1306,7 @@ fn connection_list(items: &[serde_json::Value]) -> Vec<u8> {
 }
 fn linear_list_request(request: &str) -> bool {
     request.starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/linear?limit=100 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/linear?limit=100 HTTP/1.1\r\n"
     ))
 }
 
@@ -1305,15 +1327,64 @@ fn org_connection_show_of_a_provider_shows_its_connection_in_use() {
     let document = &lines(&output)[0];
     assert_eq!(document["outcome"], "shown");
     assert_eq!(document["organizationRef"], ORG);
-    assert_eq!(document["connectionId"], CONNECTION);
-    assert_eq!(document["connection"]["status"], "active");
+    assert_eq!(document["integrationId"], CONNECTION);
+    assert_eq!(document["integration"]["status"], "active");
+    let attributes = &document["integration"]["credential"];
+    assert_eq!(attributes["state"], "active");
+    assert_eq!(attributes["owner"], "organization");
+    assert_eq!(attributes["custody"], "brokered");
+    assert_eq!(attributes["audience"], "platform");
+    assert!(attributes.get("reason").is_none());
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
     let requests = server.finish();
     assert_eq!(requests.len(), 3);
     assert!(linear_list_request(&requests[0]), "{}", requests[0]);
     assert!(requests[2].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/linear/{CONNECTION} HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/linear/{CONNECTION} HTTP/1.1\r\n"
     )));
+}
+
+#[test]
+fn org_connection_show_reports_why_a_linear_integration_needs_attention() {
+    let integration = linear_connection(CONNECTION, "needs_attention");
+    let (server, _dir, credential) = prepared(vec![
+        connection_list(std::slice::from_ref(&integration)),
+        no_authorizations(),
+        json_http_response("200 OK", integration.clone()),
+        connection_list(std::slice::from_ref(&integration)),
+        no_authorizations(),
+        json_http_response("200 OK", integration),
+    ]);
+    let json = show_connection(&server, &credential, "linear");
+    let human = env_run(
+        &server,
+        &credential,
+        &[
+            "org",
+            "credential",
+            "show",
+            "linear",
+            "--org",
+            ORG,
+            "--allow-insecure-http",
+        ],
+    );
+    assert!(json.status.success(), "{json:?}");
+    let attributes = &lines(&json)[0]["integration"]["credential"];
+    assert_eq!(attributes["state"], "needs_attention");
+    assert_eq!(attributes["reason"], "refused");
+    assert!(human.status.success(), "{human:?}");
+    let report = String::from_utf8(human.stdout).unwrap();
+    for line in [
+        "credential state: needs_attention",
+        "credential reason: refused",
+        "owner: organization",
+        "custody: brokered",
+        "audience: platform",
+    ] {
+        assert!(report.contains(line), "{report}");
+    }
+    server.finish();
 }
 
 #[test]
@@ -1330,10 +1401,10 @@ fn org_connection_show_of_a_provider_with_one_removed_connection_shows_it() {
     let output = show_connection(&server, &credential, "linear");
 
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(lines(&output)[0]["connectionId"], SECOND_CONNECTION);
+    assert_eq!(lines(&output)[0]["integrationId"], SECOND_CONNECTION);
     let requests = server.finish();
     assert_eq!(requests.len(), 3);
-    assert!(requests[2].contains(&format!("/connections/linear/{SECOND_CONNECTION} ")));
+    assert!(requests[2].contains(&format!("/integrations/linear/{SECOND_CONNECTION} ")));
 }
 
 #[test]
@@ -1366,7 +1437,7 @@ fn org_connection_show_of_a_provider_with_no_connection_names_create() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("useful org integration connect"),
+        String::from_utf8_lossy(&output.stderr).contains("useful org credential connect"),
         "{output:?}"
     );
     assert_eq!(server.finish().len(), 1);
@@ -1382,16 +1453,16 @@ fn org_connection_show_of_an_id_sends_that_connection_request_alone() {
     let output = show_connection(&server, &credential, CONNECTION);
 
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(lines(&output)[0]["connectionId"], CONNECTION);
+    assert_eq!(lines(&output)[0]["integrationId"], CONNECTION);
     // The connection's authorizations in force are read first.
     assert_eq!(lines(&output)[0]["authorizations"], serde_json::json!([]));
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connection-authorizations?limit=200&connectionId={CONNECTION} HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integration-authorizations?limit=200&integrationId={CONNECTION} HTTP/1.1\r\n"
     )));
     assert!(requests[1].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/connections/linear/{CONNECTION} HTTP/1.1\r\n"
+        "GET /api/v1/organizations/{ORG}/integrations/linear/{CONNECTION} HTTP/1.1\r\n"
     )));
 }
 
@@ -1421,7 +1492,7 @@ fn org_connection_show_refuses_a_malformed_connection_without_contacting_the_dep
     let requests = server.finish();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(
-        requests[0].starts_with("GET /api/v1/me/grant-providers HTTP/1.1\r\n"),
+        requests[0].starts_with("GET /api/v1/me/credential-providers HTTP/1.1\r\n"),
         "{}",
         requests[0]
     );
@@ -1475,6 +1546,7 @@ fn org_connection_reads_refuse_another_providers_connection_or_option_without_co
 fn org_connection_remove_disconnects_a_linear_connection_or_with_release_workspace_deletes_it() {
     let mut disconnected = connection();
     disconnected["status"] = "disconnected".into();
+    disconnected["credential"] = oauth_integration_credential("disconnected");
     let (server, _dir, credential) = prepared(vec![
         json_http_response("200 OK", disconnected),
         http_response("204 No Content", None, b""),
@@ -1486,7 +1558,7 @@ fn org_connection_remove_disconnects_a_linear_connection_or_with_release_workspa
     ] {
         let remove = [
             "org",
-            "integration",
+            "credential",
             "disconnect",
             CONNECTION,
             "--org",
@@ -1501,7 +1573,7 @@ fn org_connection_remove_disconnects_a_linear_connection_or_with_release_workspa
     }
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
-    let path = format!("/api/v1/organizations/{ORG}/connections/linear/{CONNECTION}");
+    let path = format!("/api/v1/organizations/{ORG}/integrations/linear/{CONNECTION}");
     assert!(
         requests[0].starts_with(&format!("POST {path}/disconnect HTTP/1.1\r\n")),
         "{}",
@@ -1590,7 +1662,12 @@ fn org_connection_mutations_refuse_another_providers_connection_or_option_withou
     ];
 
     for (args, needed) in cases {
-        let mut command = vec!["org", "integration"];
+        let group = if args.starts_with(&["repository"]) {
+            "integration"
+        } else {
+            "credential"
+        };
+        let mut command = vec!["org", group];
         command.extend(args);
         command.extend(["--org", ORG, "--json", "--allow-insecure-http"]);
         let output = env_run(&server, &credential, &command);
@@ -1621,14 +1698,14 @@ fn slack_session(status: &str) -> serde_json::Value {
 
 fn slack_connection(status: &str) -> serde_json::Value {
     serde_json::json!({"id": SLACK_CONNECTION, "organizationId": ORG_ID, "status": status,
-        "workspaceId":"T001","workspaceName":"Engineering","grantedScopes":["chat:write"],
+        "workspaceId":"T001","workspaceName":"Engineering","credential":oauth_integration_credential(status),"grantedScopes":["chat:write"],
         "lifecycleGeneration":1,"createdAt":"2026-09-05T12:00:00Z","updatedAt":ERROR_TIME,
         "lastError":{"reasonCode":"credential_refresh_ambiguous","observedAt":ERROR_TIME}})
 }
 
 fn integration(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
     let command = [
-        &["org", "integration"][..],
+        &["org", "credential"][..],
         args,
         &["--org", ORG, "--json", "--allow-insecure-http"],
     ]
@@ -1637,14 +1714,14 @@ fn integration(server: &ScriptedServer, credential: &str, args: &[&str]) -> Outp
 }
 
 fn slack_path(method: &str, suffix: &str) -> String {
-    format!("{method} /api/v1/organizations/{ORG}/connections/slack{suffix} HTTP/1.1")
+    format!("{method} /api/v1/organizations/{ORG}/integrations/slack{suffix} HTTP/1.1")
 }
 
 // SC-SLACK-1
 #[test]
 fn connect_slack_waits_for_workspace_consent_and_reports_the_active_connection() {
     let mut completed = slack_session("completed");
-    completed["resultConnection"] = slack_connection("active");
+    completed["resultIntegration"] = slack_connection("active");
     let (server, _dir, credential) = prepared(vec![
         json_http_response("201 Created", slack_session("pending")),
         json_http_response("200 OK", completed),
@@ -1656,9 +1733,12 @@ fn connect_slack_waits_for_workspace_consent_and_reports_the_active_connection()
     assert_eq!(events[0]["outcome"], "pending");
     assert_eq!(events[0]["session"]["authorizationUrl"], SLACK_URL);
     assert_eq!(events[1]["outcome"], "completed");
-    assert_eq!(events[1]["session"]["resultConnection"]["status"], "active");
     assert_eq!(
-        events[1]["session"]["resultConnection"]["workspaceName"],
+        events[1]["session"]["resultIntegration"]["status"],
+        "active"
+    );
+    assert_eq!(
+        events[1]["session"]["resultIntegration"]["workspaceName"],
         "Engineering"
     );
     let requests = server.finish();
@@ -1710,7 +1790,7 @@ fn slack_consent_reports_role_loss_unavailable_service_and_failed_or_pending_ses
 fn slack_reconnect_uses_the_live_connection_and_refuses_a_disconnected_workspace() {
     let mut pending = slack_session("pending");
     pending["operation"] = "reauthorize".into();
-    pending["connectionId"] = SLACK_CONNECTION.into();
+    pending["integrationId"] = SLACK_CONNECTION.into();
     let (server, _dir, credential) = prepared(vec![
         connection_list(&[slack_connection("active")]),
         json_http_response("201 Created", pending),
@@ -1727,14 +1807,14 @@ fn slack_reconnect_uses_the_live_connection_and_refuses_a_disconnected_workspace
         assert!(
             document
                 .to_string()
-                .contains("useful org integration connect slack")
+                .contains("useful org credential connect slack")
         );
     }
     let requests = server.finish();
     assert_eq!(requests.len(), 4);
     assert_eq!(
         request_body(&requests[1]),
-        serde_json::json!({"operation":"reauthorize", "connectionId":SLACK_CONNECTION})
+        serde_json::json!({"operation":"reauthorize", "integrationId":SLACK_CONNECTION})
     );
     assert_eq!(
         requests[2].lines().next().unwrap(),
@@ -1764,7 +1844,7 @@ fn slack_list_and_show_read_only_the_connection_or_session_named() {
     for target in ["slack", SLACK_CONNECTION] {
         let output = show_connection(&server, &credential, target);
         assert!(output.status.success(), "{output:?}");
-        let record = &lines(&output)[0]["connection"];
+        let record = &lines(&output)[0]["integration"];
         assert_eq!(record["status"], "active");
         assert_eq!(record["workspaceName"], "Engineering");
         assert_eq!(record["grantedScopes"], serde_json::json!(["chat:write"]));

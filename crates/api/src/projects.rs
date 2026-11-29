@@ -23,7 +23,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MUTATION_ATTEMPTS: usize = 2;
 const REPOSITORY_NOT_BOUND: &str = "https://api.usefulmachinery.com/problems/repository-not-bound";
 const NAME_UNAVAILABLE: &str = "https://api.usefulmachinery.com/problems/project-name-unavailable";
-const SOURCE_CONFLICT: &str = "https://api.usefulmachinery.com/problems/source-connection-conflict";
+const SOURCE_CONFLICT: &str =
+    "https://api.usefulmachinery.com/problems/source-integration-conflict";
 const REPOSITORY_UNAVAILABLE: &str =
     "https://api.usefulmachinery.com/problems/repository-unavailable";
 
@@ -58,7 +59,7 @@ impl ProjectRepositorySelector<'_> {
             }
             Self::GitLab(id) => {
                 repository.provider_kind = Some(ProviderKind::Gitlab);
-                repository.gitlab_connection_id = Some(id.to_owned());
+                repository.gitlab_integration_id = Some(id.to_owned());
             }
         }
         repository.default_branch = default_branch.map(str::to_owned);
@@ -290,7 +291,7 @@ impl ProjectApi {
                     models::SetProjectRepositoryRequest::new(repository_id.to_owned());
                 selection.provider_kind =
                     Some(models::set_project_repository_request::ProviderKind::Gitlab);
-                selection.gitlab_connection_id = Some(id.to_owned());
+                selection.gitlab_integration_id = Some(id.to_owned());
                 selection
             }
         };
@@ -841,7 +842,7 @@ fn valid_repository_fields(repository: &ProjectRepository) -> bool {
                 .installation_binding_id
                 .as_deref()
                 .is_some_and(|id| useful_support::valid_typed_id(id, "ghi_"))
-                && repository.gitlab_connection_id.is_none()
+                && repository.gitlab_integration_id.is_none()
                 && repository.instance_url.is_none()
                 && repository.admission_diagnostic.is_none()
                 && valid_bounded_text(&repository.full_name, 1, 255)
@@ -849,7 +850,7 @@ fn valid_repository_fields(repository: &ProjectRepository) -> bool {
         models::project_repository::ProviderKind::Gitlab => {
             repository.installation_binding_id.is_none()
                 && repository
-                    .gitlab_connection_id
+                    .gitlab_integration_id
                     .as_deref()
                     .is_some_and(|id| useful_support::valid_typed_id(id, "glc_"))
                 && repository

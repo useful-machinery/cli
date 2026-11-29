@@ -1,4 +1,4 @@
-//! `useful org integration authorize`: authorizes a runner of the organization to be issued the
+//! `useful org credential authorize`: authorizes a runner of the organization to be issued the
 //! organization's token of a token service, or every token of it, or, with `--project`, to use
 //! one of the organization's connections for the runs of that project `--runs` names, offering
 //! the guided setup of a GitHub installation that is not ready. `deauthorize` ends either,
@@ -11,7 +11,7 @@ use useful_human_auth::Deployment;
 
 use super::authorization::{self, CONNECTION_DEAUTHORIZE, Reaching, RouteFailure, Scope, Unready};
 use super::list::{Options, Provider};
-use super::target::{self, Integration, Target, VALUE_NAME};
+use super::target::{self, Integration, Target};
 use super::token::{GROUP, ORG_TOKEN_AUTHORIZE, OrgTokens, member_session};
 use crate::cli::account::grant::authorization::Holder;
 use crate::cli::account::grant::confirmation::{
@@ -27,21 +27,20 @@ use crate::cli::{
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{ConnectionAuthorizationRefusal, MemberGrantFailure};
 
-pub(super) const ABOUT: &str =
-    "Authorize a runner to use the organization's token, or one of its connections in a project";
+pub(super) const ABOUT: &str = "Authorize a runner to use the organization's token credential, or one of its integrations in a project";
 pub(super) const PROJECT_HELP: &str =
-    "Project ID or exact name whose runs may use the connection; required for a connection";
+    "Project ID or exact name whose runs may use the integration; required for an integration";
 
 #[derive(Debug, Args)]
 #[group(id = "target", args = ["integration", "all"], required = true, multiple = false)]
 pub(super) struct Command {
-    #[arg(value_name = VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
+    #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
     integration: Option<Integration>,
 
     #[arg(
         long,
         conflicts_with = "project",
-        help = "Authorize the runner for every token of the organization, in place of INTEGRATION"
+        help = "Authorize the runner for every token credential of the organization, in place of CREDENTIAL"
     )]
     all: bool,
 
@@ -56,7 +55,7 @@ pub(super) struct Command {
         value_enum,
         value_name = "RUNS",
         requires = "project",
-        help = "With --project, the runs of the project on the runner the authorization covers: app, its app runs, or all, every run, each acting as the organization's connection; omit for app"
+        help = "With --project, the runs of the project on the runner the authorization covers: app, its app runs, or all, every run, each acting as the organization's integration; omit for app"
     )]
     runs: Option<Runs>,
 
@@ -90,7 +89,7 @@ impl From<Runs> for ConnectionAuthorizationRuns {
 /// authorizing a runner for a connection in a project reaches is stated once the command
 /// has read it.
 impl Stated for Command {
-    const COMMAND: &'static str = "useful org integration authorize";
+    const COMMAND: &'static str = "useful org credential authorize";
     const STATEMENT: Statement = Statement(&[(Kind::OrgToken, ORG_TOKEN_AUTHORIZE)]);
     const ACTION: &'static str = "to authorize the runner";
     const ASKS: bool = true;
@@ -120,23 +119,22 @@ impl Command {
     }
 }
 
-/// `useful org integration deauthorize`: ends a runner's authorization for the organization's
+/// `useful org credential deauthorize`: ends a runner's authorization for the organization's
 /// token of a token service, or, with `--project`, for one of its connections in that
 /// project.
 pub(super) mod deauthorize {
     use super::{
         Arguments, CONNECTION_DEAUTHORIZE, CommandResult, Confirmation,
         ConnectionAuthorizationRuns, Deployment, Integration, Kind, Leaf, Options, OrgArgs,
-        PROJECT_HELP_ENDING, ProjectRef, RUNNER_HELP, Stated, Statement, TOKEN_DEAUTHORIZE,
-        VALUE_NAME, run,
+        PROJECT_HELP_ENDING, ProjectRef, RUNNER_HELP, Stated, Statement, TOKEN_DEAUTHORIZE, run,
     };
     use clap::Args;
 
-    pub(in crate::cli::org::connection) const ABOUT: &str = "End a runner's authorization for the organization's token, or for one of its connections in a project";
+    pub(in crate::cli::org::connection) const ABOUT: &str = "End a runner's authorization for the organization's token credential, or for one of its integrations in a project";
 
     #[derive(Debug, Args)]
     pub(in crate::cli::org::connection) struct Command {
-        #[arg(value_name = VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
+        #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
         integration: Integration,
 
         #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
@@ -158,7 +156,7 @@ pub(super) mod deauthorize {
     /// What ending the authorization does: the token is issued to the runner no more,
     /// and the connection's permission ends.
     impl Stated for Command {
-        const COMMAND: &'static str = "useful org integration deauthorize";
+        const COMMAND: &'static str = "useful org credential deauthorize";
         const STATEMENT: Statement = Statement(&[
             (Kind::OrgToken, TOKEN_DEAUTHORIZE),
             (Kind::Connection, CONNECTION_DEAUTHORIZE),
@@ -191,7 +189,7 @@ pub(super) mod deauthorize {
 }
 
 const PROJECT_HELP_ENDING: &str =
-    "Project ID or exact name of the authorization to end; required for a connection";
+    "Project ID or exact name of the authorization to end; required for an integration";
 
 /// Which of the two leaves runs.
 #[derive(Clone, Copy)]
@@ -256,7 +254,7 @@ fn run<C: Stated>(leaf: Leaf, arguments: Arguments, deployment: &Deployment) -> 
     let acting = match (target, project) {
         (Some(Integration::Token(service)), Some(_)) => {
             return usage(format!(
-                "--project does not apply to a token\n\nA runner is authorized for the \
+                "--project does not apply to a token credential\n\nA runner is authorized for the \
                  organization's {service} token in every project:\n  {GROUP} {name} {service} \
                  --runner RUNNER --yes"
             ));
@@ -268,7 +266,7 @@ fn run<C: Stated>(leaf: Leaf, arguments: Arguments, deployment: &Deployment) -> 
         (Some(Integration::Connection(target)), None) => {
             let named = target_name(&target);
             return usage(format!(
-                "a connection is authorized for a runner in one project, which --project names\n\n\
+                "an integration is authorized for a runner in one project, which --project names\n\n\
                  Name the project:\n  {GROUP} {name} {named} --runner RUNNER --project PROJECT \
                  --yes"
             ));
@@ -278,7 +276,7 @@ fn run<C: Stated>(leaf: Leaf, arguments: Arguments, deployment: &Deployment) -> 
     };
     member_session(
         &options.authentication,
-        "the organization's tokens or connection authorizations",
+        "the organization's token credentials or integration authorizations",
     )?;
     // Authorizing for a connection states what it reaches once it has read it, so a missing
     // `--yes` is asked for or refused after that statement.
@@ -483,7 +481,7 @@ fn authorize_reached(
             holder,
             GROUP,
             &format!(
-                "to authorize for the {} connection {}",
+                "to authorize for the {} integration {}",
                 connection.provider().as_str(),
                 connection.id()
             ),
@@ -512,7 +510,7 @@ fn authorize_reached(
         return Ok(exit);
     }
     let key = useful_support::generate_idempotency_key()
-        .context("generate connection authorization request key")?;
+        .context("generate integration authorization request key")?;
     let made = with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
         scope.authorize(api, connection.id(), &runner.id, &key)
     })?;
@@ -526,7 +524,7 @@ fn authorize_reached(
 
 /// Ends the runner's authorization for the connection `scope` names, in its project: finds it
 /// among the organization's authorizations in force for the project and the provider, of the
-/// connection `INTEGRATION` names by ID where it names one, and of the runner `--runner` names,
+/// connection `CREDENTIAL` names by ID where it names one, and of the runner `--runner` names,
 /// an ID or a name among the runners that hold one; given none, names those runners and exits 2.
 /// None is reported `authorization_not_found`, with nothing more sent. It states that the
 /// permission ends, asks where `asks`, and ends it under one key, once more under it when the
@@ -564,11 +562,11 @@ fn end_connection_authorization(
     // The connection every authorization in force names, which the runner list names.
     let connection = in_force
         .first()
-        .map(|first| first.connection_id.as_str())
+        .map(|first| first.integration_id.as_str())
         .filter(|first| {
             in_force
                 .iter()
-                .all(|authorization| authorization.connection_id == *first)
+                .all(|authorization| authorization.integration_id == *first)
         });
     let holder = connection.map(Holder::Connection);
     let example = |runner_id: &str| scope.command_line(runner_id, None);
@@ -591,7 +589,7 @@ fn end_connection_authorization(
             offer,
             holder,
             GROUP,
-            "whose authorization for the connection to end",
+            "whose authorization for the integration to end",
             example,
         );
     };
@@ -622,7 +620,7 @@ fn end_connection_authorization(
         return Ok(exit);
     }
     let key = useful_support::generate_idempotency_key()
-        .context("generate connection deauthorization request key")?;
+        .context("generate integration deauthorization request key")?;
     let ended = with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
         scope.end(api, &authorization.id, &key)
     })?;

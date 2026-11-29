@@ -2592,6 +2592,8 @@ pub(super) enum Fault {
     /// The definition list is answered with no definition, as it is read before another
     /// owner's first publication of the same tree lands.
     ListNoDefinition,
+    /// The definition cannot access its integration when enabling automatic starts.
+    IntegrationUnavailable,
 }
 
 /// A binding the fake's root declares: its kind and its default, none when it has none.
@@ -3395,7 +3397,7 @@ fn gateway_evaluation(id: &str, evaluation: &str) -> Value {
         "definitionId": id,
         "revision": 2,
         "triggerName": "start-on-todo",
-        "connectionId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "integrationId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
         "executionPrincipalId": CLOUD_PRINCIPAL,
         "eventName": "issue.state_entered",
         "event": {
@@ -3430,7 +3432,7 @@ const CLOUD_PUSH_COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 fn gateway_push_evaluation(id: &str) -> Value {
     let mut evaluation = gateway_evaluation(id, CLOUD_PUSH_EVALUATION);
     evaluation["triggerName"] = json!("pushed");
-    evaluation["connectionId"] = json!("ghi_01k0z6r1w8f4jy2m7q9v3x5ab0");
+    evaluation["integrationId"] = json!("ghi_01k0z6r1w8f4jy2m7q9v3x5ab0");
     evaluation["eventName"] = json!("push");
     evaluation["event"] = json!({
         "repository": {"id": "11", "fullName": "acme/widgets"},
@@ -3454,7 +3456,7 @@ const CLOUD_ENDED_RUN: &str = "run_01k0z6r1w8f4jy2m7q9v3x5abe";
 fn gateway_run_ended_evaluation(id: &str) -> Value {
     let mut evaluation = gateway_evaluation(id, CLOUD_RUN_ENDED_EVALUATION);
     evaluation["triggerName"] = json!("repairMain");
-    evaluation["connectionId"] = Value::Null;
+    evaluation["integrationId"] = Value::Null;
     evaluation["eventName"] = json!("run.ended");
     evaluation["reason"] = json!("export_too_large");
     evaluation["observations"] = json!({"observedAt": CLOUD_TIME, "input": "request"});
@@ -5548,13 +5550,18 @@ fn respond_settings(
             return Some(super::json_http_response("200 OK", revision(number)));
         }
         ("POST", "enable") if definition.principal.is_none() => {
+            let start_check = if state.fault(Fault::IntegrationUnavailable) {
+                "integration"
+            } else {
+                "execution-principal"
+            };
             return Some(super::problem_http_response(
                 "409 Conflict",
                 json!({
                     "type": format!("{PROBLEMS}definition-not-startable"),
                     "title": "Definition not startable",
                     "status": 409,
-                    "workflow": {"startCheck": "execution-principal"},
+                    "workflow": {"startCheck": start_check},
                 }),
             ));
         }
@@ -5934,6 +5941,11 @@ fn definition_leaves_list_show_and_change_cloud_definitions() {
     assert_eq!(refused["status"], 409);
     assert_eq!(refused["problem"], "definition-not-startable");
     assert_eq!(refused["workflow"]["startCheck"], "execution-principal");
+
+    gateway.answer_next_with(Fault::IntegrationUnavailable);
+    let (output, _) = target("enable", true);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(report(&output)["workflow"]["startCheck"], "integration");
 
     let (output, requests) = definition(&["update", &first, "--run-as", CLOUD_PRINCIPAL, "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");

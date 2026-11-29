@@ -730,7 +730,7 @@ const GITLAB_TARGET_FIELDS: &[&str] = &[
     "baseBranch",
     "destinationBranch",
     "branchVersion",
-    "gitlabConnectionId",
+    "gitlabIntegrationId",
     "instanceUrl",
 ];
 const ACTOR_FIELDS: &[&str] = &["id", "username"];
@@ -894,7 +894,7 @@ fn validate_publication(
                 })
                 && publication
                     .target
-                    .gitlab_connection_id
+                    .gitlab_integration_id
                     .as_ref()
                     .is_some_and(|id| useful_support::valid_typed_id(id, "glc_"))
                 && publication.target.instance_url.is_some()
@@ -915,7 +915,7 @@ fn validate_publication(
                 && publication.pull_request.is_none()
         } else {
             valid_repository_full_name(&publication.target.full_name)
-                && publication.target.gitlab_connection_id.is_none()
+                && publication.target.gitlab_integration_id.is_none()
                 && publication.target.instance_url.is_none()
                 && publication.provider_actor.is_none()
                 && publication.provider_authority_generation.is_none()

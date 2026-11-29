@@ -1,6 +1,6 @@
 //! Reading a secret the member gives: a private file, `-` for standard input, or a line typed
 //! at a prompt on the terminal that does not echo it. `useful runner serve --join-key` and
-//! `useful account integration connect` for a token service read a typed secret through the one
+//! `useful account credential connect` for a token service read a typed secret through the one
 //! prompt here.
 
 use std::fs::{self, OpenOptions};

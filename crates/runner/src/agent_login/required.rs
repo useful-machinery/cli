@@ -47,7 +47,7 @@ impl Answer {
         match state {
             AgentLoginState::NotAuthorized
             | AgentLoginState::Revoked
-            | AgentLoginState::ReconnectRequired
+            | AgentLoginState::NeedsAttention
             | AgentLoginState::UnsupportedTarget => Self::Refused,
             AgentLoginState::CloudUnavailable => Self::Unanswered,
             AgentLoginState::Ready
@@ -71,7 +71,7 @@ impl Answer {
             | AgentLoginState::StaleGeneration
             | AgentLoginState::InstallFailed
             | AgentLoginState::NotDelivered
-            | AgentLoginState::ReconnectRequired => Self::Unsettled,
+            | AgentLoginState::NeedsAttention => Self::Unsettled,
         }
     }
 }
@@ -269,7 +269,7 @@ impl CredentialCheck {
             .filter(|source| {
                 matches!(
                     source.source,
-                    CredentialSource::Grant | CredentialSource::OrgConnection
+                    CredentialSource::Credential | CredentialSource::OrgIntegration
                 )
             })
             .map(|source| provider_id(source.provider).to_owned())
@@ -605,7 +605,7 @@ mod tests {
         for (state, answer) in [
             (AgentLoginState::NotAuthorized, Answer::Refused),
             (AgentLoginState::Revoked, Answer::Refused),
-            (AgentLoginState::ReconnectRequired, Answer::Refused),
+            (AgentLoginState::NeedsAttention, Answer::Refused),
             (AgentLoginState::UnsupportedTarget, Answer::Refused),
             (AgentLoginState::CloudUnavailable, Answer::Unanswered),
             (AgentLoginState::InstallFailed, Answer::Unsettled),

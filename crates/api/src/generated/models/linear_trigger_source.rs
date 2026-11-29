@@ -19,17 +19,17 @@ use serde::{Deserialize, Serialize};
 pub struct LinearTriggerSource {
     #[serde(rename = "type")]
     pub r#type: Type,
-    #[serde(rename = "connectionId")]
-    pub connection_id: String,
+    #[serde(rename = "integrationId")]
+    pub integration_id: String,
     #[serde(rename = "includeSelfEvents", skip_serializing_if = "Option::is_none")]
     pub include_self_events: Option<bool>,
 }
 
 impl LinearTriggerSource {
-    pub fn new(r#type: Type, connection_id: String) -> LinearTriggerSource {
+    pub fn new(r#type: Type, integration_id: String) -> LinearTriggerSource {
         LinearTriggerSource {
             r#type,
-            connection_id,
+            integration_id,
             include_self_events: None,
         }
     }

@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::exit_code::ExitCode;
 use useful_runner::{AgentLoginProvider, CheckResult, Report, Status, built_in_registry};
-use useful_support::{Availability, CredentialStatus, NextAction};
+use useful_support::{CredentialStatus, NextAction, RunnerCredentialState};
 
 pub(super) const ABOUT: &str = "Check local runner prerequisites";
 const COMMAND_NAME: &str = "useful runner doctor";
@@ -116,7 +116,7 @@ fn write_harness_compatibility_details(
     Ok(())
 }
 
-/// Writes each provider's availability and next action, with the step it names,
+/// Writes each provider's runner state and next action, with the step it names,
 /// where a result's details carry them.
 fn write_agent_login_details(
     output: &mut impl Write,
@@ -125,27 +125,27 @@ fn write_agent_login_details(
     for provider in AgentLoginProvider::ALL {
         let provider = provider.as_str();
         let detail = |suffix: &str| details.get(&format!("{provider}_{suffix}"));
-        let availability = detail("availability").and_then(|value| {
-            Availability::ALL
+        let runner_state = detail("runner_state").and_then(|value| {
+            RunnerCredentialState::ALL
                 .into_iter()
-                .find(|availability| availability.as_str() == value)
+                .find(|runner_state| runner_state.as_str() == value)
         });
         let next_action = detail("next_action").and_then(|value| {
             NextAction::ALL
                 .into_iter()
                 .find(|next_action| next_action.as_str() == value)
         });
-        let (Some(availability), Some(next_action)) = (availability, next_action) else {
+        let (Some(runner_state), Some(next_action)) = (runner_state, next_action) else {
             continue;
         };
         let status = CredentialStatus {
-            availability,
+            runner_state,
             next_action,
         };
         let step = super::sync::runner_step(status, None);
         writeln!(
             output,
-            "  {provider} login: {}",
+            "  {provider} credential: {}",
             status.text(step.as_deref())
         )?;
     }
@@ -309,5 +309,31 @@ mod tests {
             assert!(output.lines().any(|line| line.trim() == field), "{field}");
         }
         assert!(!output.contains("observed version: 1.2.3"));
+    }
+
+    // The host's report knows the provider's state and not which credential holds it, so the
+    // reconnect step names the argument as `useful account credential reconnect --help` does.
+    #[test]
+    fn a_login_to_reconnect_names_the_member_command_and_its_argument() {
+        let report = Report {
+            results: vec![result(
+                "agent.login.fixture",
+                "Login fixture",
+                BTreeMap::from([
+                    ("codex_runner_state".to_owned(), "refused".to_owned()),
+                    ("codex_next_action".to_owned(), "reconnect".to_owned()),
+                ]),
+            )],
+            not_run: Vec::new(),
+        };
+        let mut output = Vec::new();
+
+        write_human_report_to(&mut output, &report).unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains("`useful account credential reconnect CREDENTIAL`"),
+            "{output}"
+        );
     }
 }

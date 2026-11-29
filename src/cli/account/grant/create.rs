@@ -29,7 +29,7 @@ use super::{
 };
 
 pub(super) const ABOUT: &str =
-    "Connect a service through the provider's own sign-in or with your token of it";
+    "Connect a service through the provider's own sign-in or with a token credential";
 
 // The help of the options `create` and `reconnect` share.
 pub(super) const LOGIN_HELP: &str = "Run Codex's sign-in, as when no other source is named";
@@ -60,7 +60,7 @@ pub(super) struct Command {
     #[arg(
         long,
         conflicts_with = "provider",
-        help = "Sign in to each provider you hold no grant of"
+        help = "Sign in to each provider you hold no credential of"
     )]
     all: bool,
 
@@ -134,7 +134,7 @@ pub(super) struct Command {
     options: Options,
 }
 
-/// What the flow of `useful account integration connect` reads of the command that runs it, besides
+/// What the flow of `useful account credential connect` reads of the command that runs it, besides
 /// the providers: `create` builds it from its options and `reconnect` from its own, taking the
 /// defaults for the rest.
 #[derive(Clone, Copy, Default)]
@@ -158,7 +158,7 @@ pub(in crate::cli) struct Flow<'a> {
     pub(in crate::cli) runner: Option<&'a str>,
 }
 
-/// A provider `useful account integration connect` has a built-in name for.
+/// A provider `useful account credential connect` has a built-in name for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProviderArg {
     Github,
@@ -168,7 +168,7 @@ pub(super) enum ProviderArg {
     Codex,
 }
 
-/// The `PROVIDER` `useful account integration connect` is given: one of the five it has a built-in
+/// The `PROVIDER` `useful account credential connect` is given: one of the five it has a built-in
 /// name for, or any other provider id, taken for an OAuth provider the deployment serves, which the
 /// command reads before it begins anything.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,7 +204,7 @@ struct NamedProvider {
 impl NamedProvider {
     /// The provider `served` names, when it is an OAuth provider with no built-in name.
     fn of(served: &ServedGrantProvider) -> Option<Self> {
-        (served.kind == MemberGrantKind::GrantKindOAuth
+        (served.kind == MemberGrantKind::ProviderCredentialKindOAuth
             && ProviderArg::from_name(&served.name).is_none())
         .then(|| Self {
             name: served.name.clone(),
@@ -233,7 +233,7 @@ fn served_oauth(served: &[ServedGrantProvider], name: &str) -> Option<NamedProvi
         .find(|provider| provider.name == name)
 }
 
-/// A provider in the order `useful account integration connect` signs in to several in: one of the
+/// A provider in the order `useful account credential connect` signs in to several in: one of the
 /// five it has a built-in name for, or another OAuth provider the deployment serves.
 enum Ordered {
     BuiltIn(ProviderArg),
@@ -258,7 +258,7 @@ impl Ordered {
     }
 }
 
-/// The order `useful account integration connect` signs in to several providers in, that of
+/// The order `useful account credential connect` signs in to several providers in, that of
 /// [`projection::providers`] for the providers `served` names: the OAuth providers first, whose
 /// consents need only a browser anywhere, the deployment's other OAuth providers after the built-in
 /// ones, then the coding agents.
@@ -410,7 +410,7 @@ impl Natives {
 }
 
 /// A provider every grant of which the member holds needs reconnecting, and those grants' IDs,
-/// which the summary names with `useful account integration reconnect`.
+/// which the summary names with `useful account credential reconnect`.
 struct Reconnect {
     provider: ProviderArg,
     grants: Vec<String>,
@@ -513,7 +513,7 @@ enum Outcome {
     /// A coding agent passed over because no organization was resolved for its grant.
     OrganizationRequired,
     /// A provider passed over because its grants need reconnecting.
-    ReconnectRequired,
+    NeedsAttention,
     Failed,
     /// A signal ended the command with this status.
     Stopped(ExitCode),
@@ -540,10 +540,10 @@ impl Store<'_> {
     /// grant, so one `reconnect` started names `reconnect`.
     fn codex_import(self) -> String {
         match self {
-            Self::New(..) => "useful account integration connect codex --from-file PATH".to_owned(),
+            Self::New(..) => "useful account credential connect codex --from-file PATH".to_owned(),
             Self::Next(grant) => {
                 format!(
-                    "useful account integration reconnect {} --from-file PATH",
+                    "useful account credential reconnect {} --from-file PATH",
                     grant.id
                 )
             }
@@ -569,7 +569,7 @@ impl Outcome {
             Self::Started => "started",
             Self::Unavailable => "provider_unavailable",
             Self::OrganizationRequired => output::ORGANIZATION_REQUIRED,
-            Self::ReconnectRequired => output::RECONNECT_REQUIRED,
+            Self::NeedsAttention => output::NEEDS_ATTENTION,
             Self::Failed => "failed",
             Self::Stopped(ExitCode::Terminated) => "terminated",
             Self::Stopped(_) => "interrupted",
@@ -588,7 +588,7 @@ fn unsuited(option: &str, name: &str, remedy: &str) -> CommandFailure {
 pub(super) fn claude_token_file_required() -> ApiFailureReport {
     ApiFailureReport::new(
         "provider_login_failed",
-        "error: Claude Code grants require --token-file",
+        "error: Claude Code credentials require --token-file",
         output::CLAUDE_TOKEN_FILE_REMEDY,
         OutcomeClass::GeneralFailure,
     )
@@ -611,7 +611,7 @@ fn not_served(
     CommandFailure::with_exit_code(
         anyhow!(
             "this deployment does not serve {name} as an OAuth provider or a token service\n\n\
-             Name {} or {last} instead:\n  useful account integration connect PROVIDER",
+             Name {} or {last} instead:\n  useful account credential connect PROVIDER",
             given.join(", ")
         ),
         ExitCode::UsageError,
@@ -642,7 +642,7 @@ fn summary_code(outcomes: impl Iterator<Item = Outcome> + Clone) -> ExitCode {
     for outcome in outcomes {
         match outcome {
             Outcome::Failed => return ExitCode::GeneralFailure,
-            Outcome::Unavailable | Outcome::OrganizationRequired | Outcome::ReconnectRequired => {
+            Outcome::Unavailable | Outcome::OrganizationRequired | Outcome::NeedsAttention => {
                 passed_over = true
             }
             _ => made = true,
@@ -668,7 +668,7 @@ fn supplied_on(grants: &[MemberGrant], provider: ProviderArg, runner_id: &str) -
                 .get(runner_id)
                 .and_then(|runner| runner.report)
                 .is_some_and(|report| {
-                    report.state == AgentLoginReportState::AgentLoginReportStateForeignLogin
+                    report.state == AgentLoginReportState::CredentialReportStateForeignLogin
                 })
         })
 }
@@ -764,8 +764,8 @@ impl Command {
             return Err(unsuited(
                 option,
                 &format!(
-                    "A {name} grant is made by the coding agent's own sign-in, which has no \
-                     consent to wait for:\n  useful account integration connect {name}"
+                    "A {name} credential is made by the coding agent's own sign-in, which has no \
+                     consent to wait for:\n  useful account credential connect {name}"
                 ),
             ));
         }
@@ -829,8 +829,8 @@ impl Command {
                 option,
                 name,
                 &format!(
-                    "A {name} grant is made by the provider's consent and is yours alone:\n  \
-                     useful account integration connect {name}"
+                    "A {name} credential is made by the provider's consent and is yours alone:\n  \
+                     useful account credential connect {name}"
                 ),
             )),
             None => Ok(()),
@@ -887,8 +887,8 @@ impl Command {
                 option,
                 name,
                 &format!(
-                    "A {name} token is yours, read from --from-file PATH, from standard input or \
-                     at a prompt:\n  useful account integration connect {name}"
+                    "A {name} token credential is yours. Its token is read from --from-file PATH, from standard input or \
+                     at a prompt:\n  useful account credential connect {name}"
                 ),
             ));
         }
@@ -907,9 +907,9 @@ impl Command {
             |held| {
                 CommandFailure::with_exit_code(
                     anyhow!(
-                        "you already hold a {name} token: {}\n\nStore a new token as its next \
+                        "you already hold a {name} token credential: {}\n\nStore a new token as its next \
                          version, which keeps its ID and the runners it is authorized for:\n  \
-                         useful account integration reconnect {name}",
+                         useful account credential reconnect {name}",
                         held.id
                     ),
                     ExitCode::UsageError,
@@ -932,7 +932,7 @@ impl Command {
         let roots = Roots::find(
             &self.workflows,
             self.source_root.as_deref(),
-            "useful account integration connect --workflow FILE --source-root ROOT",
+            "useful account credential connect --workflow FILE --source-root ROOT",
         )?;
         let Some(derived) = roots.derive(&roots.origin_remote(), self.options.json)? else {
             return Ok(ExitCode::GeneralFailure);
@@ -950,7 +950,7 @@ impl Command {
                         self.options.http.transport_policy(),
                     )
                 },
-                |id| format!("useful account integration connect --workflow FILE --runner {id}"),
+                |id| format!("useful account credential connect --workflow FILE --runner {id}"),
             )? {
                 Ok(acting) => Some(acting.id),
                 Err(code) => return Ok(code),
@@ -1023,7 +1023,7 @@ impl Flow<'_> {
     }
 
     /// Selects, among `wanted` and in [`order`], the providers the member lacks: those it holds no
-    /// grant of that is `active` or `reconnect_required`, for a native provider in the organization
+    /// grant of that is `active` or `needs_attention`, for a native provider in the organization
     /// a new grant would be for. The member's grants of both kinds are read once. With every
     /// provider wanted, the providers the deployment serves are read next, every time, and each
     /// other OAuth provider among them is wanted after the built-in ones; with only some of the
@@ -1195,8 +1195,8 @@ impl Flow<'_> {
 
     /// Processes each selected provider in turn, naming the provider on standard error
     /// before its prompts, then prints one outcome per provider. A held provider is never selected,
-    /// and one whose grants need reconnecting is passed over as `reconnect_required`, the summary
-    /// naming `useful account integration reconnect` with each of those grants' IDs. A sign-in that
+    /// and one whose grants need reconnecting is passed over as `needs_attention`, the summary
+    /// naming `useful account credential reconnect` with each of those grants' IDs. A sign-in that
     /// fails does not stop the ones after it, and neither does a missing Claude Code token file.
     /// A signal stops the command whether `useful` received it or it ended the Codex sign-in.
     /// A coding agent the deployment does not serve, or one no organization was resolved for,
@@ -1218,7 +1218,7 @@ impl Flow<'_> {
             if !matches!(step, Step::Kept(..)) {
                 let after = outcomes
                     .iter()
-                    .any(|(_, outcome)| !matches!(outcome, Outcome::ReconnectRequired));
+                    .any(|(_, outcome)| !matches!(outcome, Outcome::NeedsAttention));
                 output::write_provider_heading(name, after, self.json)?;
             }
             let outcome = match step {
@@ -1247,7 +1247,7 @@ impl Flow<'_> {
                 }
                 Step::Kept(_, grants) => {
                     reconnect.extend(grants.iter().map(String::as_str));
-                    Outcome::ReconnectRequired
+                    Outcome::NeedsAttention
                 }
             };
             outcomes.push((name, outcome));
@@ -1299,14 +1299,19 @@ impl Flow<'_> {
 
     /// Runs the consent once the member's grants of the provider are read in the member's
     /// session and none is held: `create` never replaces one, and refuses, naming `useful
-    /// account integration reconnect` for each.
+    /// account credential reconnect` for each.
     fn consent_unheld(
         &self,
         deployment: &Deployment,
         consent: ConsentProvider<'_>,
     ) -> super::super::super::CommandResult {
         let read = self.with_api(deployment, |api| {
-            replacement::held(api, consent.name, MemberGrantKind::GrantKindOAuth, None)
+            replacement::held(
+                api,
+                consent.name,
+                MemberGrantKind::ProviderCredentialKindOAuth,
+                None,
+            )
         })?;
         let held = match read {
             Ok(held) => held,
@@ -1401,8 +1406,8 @@ impl Flow<'_> {
                 });
             }
         };
-        let key =
-            useful_support::generate_idempotency_key().context("generate grant request key")?;
+        let key = useful_support::generate_idempotency_key()
+            .context("generate credential request key")?;
         let stored = self.with_api(deployment, |api| {
             replayed(|| match store {
                 Store::Next(grant) => api.replace(&grant.id, &material, &key),
@@ -1440,7 +1445,7 @@ impl Flow<'_> {
     /// organizations. Before a sign-in, `signs_in`, the providers the deployment serves are read
     /// first, and one it does not serve is refused as unavailable before anything else is asked
     /// or run; a deployment that predates that read is taken to serve it. A grant held there is
-    /// refused, naming `useful account integration reconnect` for each: `create` never replaces
+    /// refused, naming `useful account credential reconnect` for each: `create` never replaces
     /// one.
     fn settle(
         &self,

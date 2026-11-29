@@ -27,8 +27,11 @@ pub struct ProjectRepository {
         skip_serializing_if = "Option::is_none"
     )]
     pub installation_binding_id: Option<String>,
-    #[serde(rename = "gitlabConnectionId", skip_serializing_if = "Option::is_none")]
-    pub gitlab_connection_id: Option<String>,
+    #[serde(
+        rename = "gitlabIntegrationId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gitlab_integration_id: Option<String>,
     #[serde(rename = "instanceUrl", skip_serializing_if = "Option::is_none")]
     pub instance_url: Option<String>,
     #[serde(
@@ -61,7 +64,7 @@ impl ProjectRepository {
             provider_kind,
             connection_id,
             installation_binding_id: None,
-            gitlab_connection_id: None,
+            gitlab_integration_id: None,
             instance_url: None,
             admission_diagnostic: None,
             provider_repository_id,

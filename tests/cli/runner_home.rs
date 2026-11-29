@@ -917,12 +917,12 @@ fn status_given_a_configuration_neither_reads_nor_creates_the_runner_home() {
     assert!(names(useful_home.path()).is_empty());
 }
 
-const AGENT_LOGINS: [&str; 3] = ["--check", "credentials.agent-logins", "--json"];
+const AGENT_LOGINS: [&str; 3] = ["--check", "credentials.readiness", "--json"];
 const DOCTOR_AGENT_LOGINS: [&str; 5] = [
     "runner",
     "doctor",
     "--check",
-    "credentials.agent-logins",
+    "credentials.readiness",
     "--json",
 ];
 
@@ -971,7 +971,7 @@ fn doctor_agent_logins_reads_the_readiness_beside_the_state_the_homes_configurat
     fs::create_dir(&state_directory).unwrap();
     fs::set_permissions(&state_directory, Permissions::from_mode(0o700)).unwrap();
     home.write_development_config(&state_directory.join("state.json"));
-    record_codex_readiness(&state_directory, "ready");
+    record_codex_readiness(&state_directory, "delivered");
     // A document at the default layout's place the check must not read.
     record_codex_readiness(&home.runner(), "install_failed");
 
@@ -980,8 +980,8 @@ fn doctor_agent_logins_reads_the_readiness_beside_the_state_the_homes_configurat
     assert!(output.status.success(), "{output:?}");
     let check = only_check(&output);
     assert_eq!(check["code"], "ok");
-    assert_eq!(check["details"]["codex"], "ready");
-    assert_eq!(check["details"]["github_availability"], "not_delivered");
+    assert_eq!(check["details"]["codex"], "delivered");
+    assert_eq!(check["details"]["github_runner_state"], "not_delivered");
     assert_eq!(
         names(&home.runner()),
         BTreeSet::from([
@@ -1027,7 +1027,7 @@ fn doctor_default_checks_and_their_report_need_no_useful_home_and_create_none() 
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|check| check["id"] == "credentials.agent-logins"),
+                .any(|check| check["id"] == "credentials.readiness"),
             "{useful_home:?}: {report}"
         );
 
@@ -1040,7 +1040,7 @@ fn doctor_default_checks_and_their_report_need_no_useful_home_and_create_none() 
                 .lines()
                 .any(|line| line
                     .split_whitespace()
-                    .any(|word| word == "credentials.agent-logins")),
+                    .any(|word| word == "credentials.readiness")),
             "{useful_home:?}"
         );
         assert!(!absent.exists(), "{useful_home:?}");

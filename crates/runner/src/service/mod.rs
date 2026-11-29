@@ -5822,6 +5822,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 1);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -5874,6 +5875,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 1);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();
@@ -7628,7 +7630,7 @@ mod tests {
             assert_eq!(service.generation(), Some(1));
             let records = service.setup_records();
             assert_eq!(records.len(), 1);
-            assert_eq!(records[0]["um.agent_login.codex.state"], "ready");
+            assert_eq!(records[0]["um.agent_login.codex.state"], "delivered");
             assert_eq!(records[0]["um.agent_login.codex.generation"], 1);
             assert_eq!(records[0]["um.outcome"], "success");
 

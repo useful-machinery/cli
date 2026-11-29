@@ -1,4 +1,4 @@
-//! GitHub setup on `useful org integration`, verified through GitHub's user authorization: where
+//! GitHub setup on `useful org credential`, verified through GitHub's user authorization: where
 //! a setup session stands, as `show ghs_SESSION` prints it, and the guided setup `connect github`
 //! and `reconnect` of a GitHub binding run, which begins a session, waits for its verification
 //! and completes it, saying why where it does not. `authorize github --project` runs the same

@@ -1,7 +1,7 @@
-//! The organization's token of a token service, as `useful org integration` acts on it:
+//! The organization's token of a token service, as `useful org credential` acts on it:
 //! connected and reconnected through `integration_token`, shown and listed with who connected
 //! it named from the organization's directory, authorized for a runner of the organization,
-//! alone or with every token of the organization, and disconnected. Each is read and sent
+//! alone or with every token credential of the organization, and disconnected. Each is read and sent
 //! under the member's session, which Cloud admits for an owner alone; a service API key
 //! reaches none of them.
 
@@ -26,7 +26,7 @@ use crate::cli::{
 use crate::exit_code::{ExitCode, OutcomeClass};
 
 /// The command group of the organization's integrations, which a remedy names.
-pub(super) const GROUP: &str = "useful org integration";
+pub(super) const GROUP: &str = "useful org credential";
 
 /// Who can use the organization's token once a runner is authorized for it.
 pub(super) const ORG_TOKEN_AUTHORIZE: &[&str] = &[
@@ -45,9 +45,9 @@ pub(super) fn member_session(
         PrincipalAuthenticationKind::HumanSession => Ok(()),
         PrincipalAuthenticationKind::ServiceApiKey => Err(CommandFailure::with_exit_code(
             anyhow!(
-                "--api-key-file does not apply to {what}\n\nThe organization's tokens and \
-                 connection authorizations are managed by an owner's own session: a service API \
-                 key reaches neither. Name a connection, or run the command without \
+                "--api-key-file does not apply to {what}\n\nThe organization's token credentials and \
+                 integration authorizations are managed by an owner's own session: a service API \
+                 key reaches neither. Name an integration, or run the command without \
                  --api-key-file."
             ),
             ExitCode::UsageError,
@@ -83,42 +83,45 @@ impl OrgTokens<'_> {
         let refused = |outcome, summary: String, remedy: String| {
             ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
         };
-        let shown =
-            format!("Show the token's authorizations:\n  {GROUP} show {service} --org {org}");
+        let shown = format!(
+            "Show the token credential's authorizations:\n  {GROUP} show {service} --org {org}"
+        );
         match failure {
             MemberGrantFailure::Forbidden => ApiFailureReport::new(
                 "forbidden",
-                format!("! Only an owner of the organization {org} can manage its tokens."),
+                format!(
+                    "! Only an owner of the organization {org} can manage its token credentials."
+                ),
                 format!(
                     "Ask an owner of {org} to connect it, or connect your own:\n  \
-                     useful account integration connect {service}"
+                     useful account credential connect {service}"
                 ),
                 OutcomeClass::Forbidden,
             ),
             MemberGrantFailure::IntegrationTokenNotFound => refused(
-                "token_not_found",
-                format!("error: the organization {org} holds no {service} token"),
+                "credential_not_found",
+                format!("error: the organization {org} holds no {service} token credential"),
                 format!(
-                    "A token is named by its service. List the organization's integrations:\n  \
+                    "A token credential is named by its service. List the organization's integrations:\n  \
                      {GROUP} list --org {org}"
                 ),
             ),
             MemberGrantFailure::IntegrationTokenExists => refused(
-                "token_exists",
-                format!("error: a {service} token was connected while this command ran"),
+                "credential_exists",
+                format!("error: a {service} token credential was connected while this command ran"),
                 format!(
-                    "Store the organization's token as its next version instead:\n  \
+                    "Store the next version of the organization's token credential instead:\n  \
                      {GROUP} reconnect {service} --org {org}"
                 ),
             ),
             MemberGrantFailure::IntegrationTokenAlreadyAuthorized => refused(
                 "already_authorized",
-                "error: this token is already authorized for that runner".to_owned(),
+                "error: this token credential is already authorized for that runner".to_owned(),
                 shown,
             ),
             MemberGrantFailure::IntegrationTokenAuthorizationNotFound => refused(
                 "authorization_not_found",
-                "error: that runner holds no authorization of this token".to_owned(),
+                "error: that runner holds no authorization of this token credential".to_owned(),
                 shown,
             ),
             _ => grant_output::report(self.api_url(), failure),
@@ -129,7 +132,7 @@ impl OrgTokens<'_> {
     /// refusal reported in its place. The providers the deployment serves are read first: a name
     /// that is no token service it serves is a usage error, exit 2, naming the three providers
     /// and the token services, with no token read. A service the organization holds no token of
-    /// is `token_not_found`, whose remedy for `reconnect`, which makes no token, is `connect`.
+    /// is `credential_not_found`, whose remedy for `reconnect`, which makes no token, is `connect`.
     fn find(
         &self,
         service: &str,
@@ -148,7 +151,7 @@ impl OrgTokens<'_> {
                 self.api_url(),
                 &integration_token::not_held(
                     &format!(
-                        "the organization {} holds no {service} token",
+                        "the organization {} holds no {service} token credential",
                         self.organization
                     ),
                     &format!("{GROUP} connect {service} --org {}", self.organization),
@@ -164,7 +167,7 @@ impl OrgTokens<'_> {
                 writeln!(
                     io::stderr().lock(),
                     "error: {}",
-                    not_served(service, &served, &format!("{GROUP} {leaf} INTEGRATION"))
+                    not_served(service, &served, &format!("{GROUP} {leaf} CREDENTIAL"))
                 )?;
                 Ok(Err(ExitCode::UsageError))
             }
@@ -225,7 +228,7 @@ impl OrgTokens<'_> {
             |held| {
                 CommandFailure::with_exit_code(
                     anyhow!(
-                        "the organization {org} already holds a {name} token: {}\n\nStore a new \
+                        "the organization {org} already holds a {name} token credential: {}\n\nStore a new \
                          token as its next version, which keeps its ID and the runners it is \
                          authorized for:\n  {GROUP} reconnect {name} --org {org}",
                         held.id
@@ -279,13 +282,13 @@ impl OrgTokens<'_> {
         };
         confirmation::state(
             format_args!(
-                "Revoking {} token {} of the organization {}:",
+                "Revoking {} token credential {} of the organization {}:",
                 token.provider, token.id, self.organization
             ),
             TOKEN_REVOKE,
         )?;
         let key = useful_support::generate_idempotency_key()
-            .context("generate integration token revocation request key")?;
+            .context("generate token credential revocation request key")?;
         let revoked =
             with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
                 replayed(|| api.revoke_integration_token(self.owner(), &token.id, &key))
@@ -371,7 +374,7 @@ impl OrgTokens<'_> {
             return Ok(exit);
         }
         let key = useful_support::generate_idempotency_key()
-            .context("generate integration token authorization request key")?;
+            .context("generate token credential authorization request key")?;
         let made = with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
             authorize::authorize(api, self.owner(), &subject, &runner.id, &key)
         })?;
@@ -385,7 +388,7 @@ impl OrgTokens<'_> {
 
     /// `authorize --all --runner RUNNER`: authorizes the runner for every token of the
     /// organization, and for no connection. The tokens are read first: an organization that
-    /// holds none is `token_not_found`. Given no runner it names the organization's runners
+    /// holds none is `credential_not_found`. Given no runner it names the organization's runners
     /// and exits 2.
     pub(super) fn authorize_all(
         &self,
@@ -396,7 +399,7 @@ impl OrgTokens<'_> {
         let example = |runner_id: &str| {
             format!("{GROUP} authorize --all --runner {runner_id} --org {org} --yes")
         };
-        let every = format!("every token of the organization {org}");
+        let every = format!("every token credential of the organization {org}");
         // The tokens first: an organization that holds none is told so before any runner is
         // named, stated or asked about.
         let read = with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
@@ -405,8 +408,8 @@ impl OrgTokens<'_> {
         let subjects: Vec<_> = match read {
             Ok(tokens) if tokens.is_empty() => {
                 return ApiFailureReport::new(
-                    "token_not_found",
-                    format!("error: the organization {org} holds no token"),
+                    "credential_not_found",
+                    format!("error: the organization {org} holds no token credential"),
                     format!("Connect one for it first:\n  {GROUP} connect SERVICE --org {org}"),
                     OutcomeClass::GeneralFailure,
                 )
@@ -524,7 +527,7 @@ impl OrgTokens<'_> {
             return Ok(exit);
         }
         let key = useful_support::generate_idempotency_key()
-            .context("generate integration token deauthorization request key")?;
+            .context("generate token credential deauthorization request key")?;
         let ended =
             with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
                 deauthorize::deauthorize(api, self.owner(), &subject, &runner.id, &key)

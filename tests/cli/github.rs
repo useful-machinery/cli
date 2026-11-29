@@ -53,11 +53,21 @@ pub(super) fn installation_body(state: &str) -> serde_json::Value {
         "providerAccountLogin": "acme",
         "providerAccountType": "Organization",
         "state": state,
+        "credential": installation_credential(state, true),
         "createdAt": "2026-09-05T12:00:00Z",
         "updatedAt": "2026-09-05T12:01:00Z",
         "authorityVerifiedAt": "2026-09-05T12:01:00Z",
         "future": { "omitted": true }
     })
+}
+
+pub(super) fn installation_credential(state: &str, verified: bool) -> serde_json::Value {
+    let (state, reason) = match (state, verified) {
+        ("active", true) => ("active", None),
+        ("active", false) => ("needs_attention", Some("unverified_authority")),
+        _ => ("revoked", None),
+    };
+    super::connection::integration_credential(state, reason, "brokered", "all_runs")
 }
 
 fn github_problem(status_text: &str, status: u16, problem_type: &str) -> Vec<u8> {
@@ -121,9 +131,9 @@ pub(super) fn setup_session_response(id: &str, setup_url: &str) -> Vec<u8> {
     json_http_response("201 Created", session)
 }
 
-/// `useful org integration ARGS... --org ORGANIZATION --allow-insecure-http`.
+/// `useful org credential ARGS... --org ORGANIZATION --allow-insecure-http`.
 fn org_connection<'a>(args: &[&'a str]) -> Vec<&'a str> {
-    ["org", "integration"]
+    ["org", "credential"]
         .into_iter()
         .chain(args.iter().copied())
         .chain(["--org", ORGANIZATION, "--allow-insecure-http"])
@@ -241,6 +251,7 @@ fn held_installation(verified: bool) -> Vec<u8> {
     let mut installation = installation_body("active");
     if !verified {
         installation["authorityVerifiedAt"] = serde_json::Value::Null;
+        installation["credential"] = installation_credential("active", false);
     }
     installation_list(installation)
 }
@@ -263,10 +274,10 @@ fn completed_installation(request: &str) -> serde_json::Value {
 
 /// The command that runs the guided setup again.
 fn guided_setup() -> String {
-    format!("useful org integration connect github --org {ORGANIZATION}")
+    format!("useful org credential connect github --org {ORGANIZATION}")
 }
 
-/// Runs `useful org integration connect github --org ORGANIZATION args` against `answers`,
+/// Runs `useful org credential connect github --org ORGANIZATION args` against `answers`,
 /// where `place` decides whether this machine has a browser, with `opener` the only opener on
 /// `PATH`; its output, and the requests.
 fn guided(
@@ -284,7 +295,7 @@ fn guided(
         &[
             &[
                 "org",
-                "integration",
+                "credential",
                 "connect",
                 "github",
                 "--org",
@@ -383,7 +394,7 @@ fn connect_github_waits_for_the_proof_and_completes_the_installation_it_can() {
     for named in [
         setup_url(),
         authorization_url(),
-        format!("useful org integration show {SETUP_SESSION} --org {ORGANIZATION}"),
+        format!("useful org credential show {SETUP_SESSION} --org {ORGANIZATION}"),
     ] {
         assert!(text.contains(&named), "{named} {text}");
     }
@@ -437,7 +448,7 @@ fn connect_github_waits_for_the_proof_and_completes_the_installation_it_can() {
     assert_eq!(output.status.code(), Some(2));
     for id in ["715", "717"] {
         let command = format!(
-            "useful org integration connect github --installation {id} --org {ORGANIZATION}"
+            "useful org credential connect github --installation {id} --org {ORGANIZATION}"
         );
         assert!(stderr(&output).contains(&command), "{}", stderr(&output));
     }
@@ -525,7 +536,7 @@ fn connect_github_ends_with_the_outcome_that_stopped_the_setup() {
         ),
         // A completion Cloud refuses is reported as its refusal.
         (
-            "source_connection_conflict",
+            "source_integration_conflict",
             vec![
                 read(setup_read(
                     "pending",
@@ -534,7 +545,7 @@ fn connect_github_ends_with_the_outcome_that_stopped_the_setup() {
                 github_problem(
                     "409 Conflict",
                     409,
-                    "https://api.usefulmachinery.com/problems/source-connection-conflict",
+                    "https://api.usefulmachinery.com/problems/source-integration-conflict",
                 ),
             ],
         ),
@@ -566,7 +577,7 @@ fn connect_github_ends_with_the_outcome_that_stopped_the_setup() {
         if outcome == "awaiting_approval" {
             assert!(diagnostic.contains("acme-corp"), "{diagnostic}");
         }
-        if outcome != "source_connection_conflict" {
+        if outcome != "source_integration_conflict" {
             assert!(diagnostic.contains(&guided_setup()), "{diagnostic}");
         }
         if outcome == "installation_missing" {
@@ -585,7 +596,7 @@ fn unproven_completion_is_reported_under_the_outcome_a_read_of_the_session_names
         ))
     };
     let rerun =
-        format!("useful org integration connect github --installation 713 --org {ORGANIZATION}");
+        format!("useful org credential connect github --installation 713 --org {ORGANIZATION}");
     // A verified session is unproven whatever its pending requests, and a read answering it
     // unverified names the URL that verifies it.
     for (after, outcome, named) in [
@@ -696,7 +707,7 @@ fn connect_github_returns_once_begun_with_no_wait_and_stops_at_its_timeout() {
             // connects the installation once both steps are done.
             let stdout = String::from_utf8_lossy(&output.stdout);
             let command = format!(
-                "useful org integration connect github --installation <INSTALLATION_ID> --org {ORGANIZATION}"
+                "useful org credential connect github --installation <INSTALLATION_ID> --org {ORGANIZATION}"
             );
             assert!(stdout.contains(&command), "{stdout}");
         }
@@ -878,7 +889,7 @@ fn reconnect_of_a_revoked_binding_is_refused_before_any_session() {
     let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(document["schemaVersion"], 1);
     assert_eq!(document["organizationRef"], ORGANIZATION);
-    assert_eq!(document["outcome"], "source_connection_conflict");
+    assert_eq!(document["outcome"], "source_integration_conflict");
     assert!(json.stderr.is_empty());
 
     let human = run_with_env(&org_connection(&["reconnect", "github"]), &environment);
@@ -887,7 +898,7 @@ fn reconnect_of_a_revoked_binding_is_refused_before_any_session() {
     assert!(human.stdout.is_empty());
     let diagnostic = String::from_utf8(human.stderr).unwrap();
     assert!(diagnostic.starts_with("error: "));
-    assert!(diagnostic.contains("\n  useful org integration connect github\n"));
+    assert!(diagnostic.contains("\n  useful org credential connect github\n"));
 
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
@@ -985,7 +996,7 @@ fn installation_and_repository_lists_expose_current_provider_state() {
     let installations = run_with_env(
         &[
             "org",
-            "integration",
+            "credential",
             "list",
             "--provider",
             "github",
@@ -1005,11 +1016,11 @@ fn installation_and_repository_lists_expose_current_provider_state() {
     assert_eq!(installations_json["items"][0]["state"], "active");
     assert_eq!(installations_json["items"][1]["state"], "disconnected");
     assert_eq!(
-        installations_json["items"][1]["connection"]["providerAccountType"],
+        installations_json["items"][1]["integration"]["providerAccountType"],
         "User"
     );
     assert_eq!(
-        installations_json["items"][0]["connection"]["authorityVerifiedAt"],
+        installations_json["items"][0]["integration"]["authorityVerifiedAt"],
         "2026-09-05T12:01:00Z"
     );
     assert!(!String::from_utf8_lossy(&installations.stdout).contains("sentinel"));
@@ -1031,6 +1042,7 @@ fn installation_and_repository_lists_expose_current_provider_state() {
                 "providerAccountLogin": "acme",
         "providerAccountType": "Organization",
                 "state": "active",
+                "credential": installation_credential("active", true),
                 "createdAt": "2026-09-05T12:00:00Z",
                 "updatedAt": "2026-09-05T12:01:00Z",
                 "authorityVerifiedAt": "2026-09-05T12:01:00Z"
@@ -1059,7 +1071,7 @@ fn installation_and_repository_lists_expose_current_provider_state() {
     );
     // The installations' authorizations in force are read after them.
     assert!(requests[1].starts_with(
-        "GET /api/v1/organizations/acme-research/connection-authorizations?limit=200 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/integration-authorizations?limit=200 HTTP/1.1\r\n"
     ));
     assert!(requests[2].starts_with(&format!(
         "GET /api/v1/organizations/acme-research/github/installations/{INSTALLATION}/repositories HTTP/1.1\r\n"
@@ -1102,7 +1114,7 @@ fn github_successes_reject_mismatched_response_subjects() {
         org_connection(&["connect", "github", "--installation", "713", "--json"]),
         vec![
             "org",
-            "integration",
+            "credential",
             "disconnect",
             INSTALLATION,
             "--org",
@@ -1219,10 +1231,10 @@ fn meaningful_api_failures_have_closed_json_and_exit_statuses() {
             github_problem(
                 "409 Conflict",
                 409,
-                "https://api.usefulmachinery.com/problems/source-connection-conflict",
+                "https://api.usefulmachinery.com/problems/source-integration-conflict",
             ),
             list_repositories(INSTALLATION)[..7].to_vec(),
-            "source_connection_conflict",
+            "source_integration_conflict",
             1,
         ),
         // Only a completion can be refused for unproven authority.
@@ -1263,7 +1275,7 @@ fn setup_conflict_is_actionable_on_standard_error_without_problem_prose() {
     let response = github_problem(
         "409 Conflict",
         409,
-        "https://api.usefulmachinery.com/problems/source-connection-conflict",
+        "https://api.usefulmachinery.com/problems/source-integration-conflict",
     );
     let (server, _directory, credential_path) = prepared_github(vec![
         installation_list(installation_body("active")),
@@ -1285,8 +1297,8 @@ fn setup_conflict_is_actionable_on_standard_error_without_problem_prose() {
     let diagnostic = String::from_utf8(output.stderr).unwrap();
     assert!(diagnostic.starts_with("error: "), "{diagnostic}");
     let (_, remedy) = diagnostic.split_once("\n\n").unwrap();
-    assert!(remedy.contains("\n  useful org integration list\n"));
-    assert!(remedy.contains("\n  useful org integration connect github\n"));
+    assert!(remedy.contains("\n  useful org credential list\n"));
+    assert!(remedy.contains("\n  useful org credential connect github\n"));
     assert!(!diagnostic.contains("private-github"));
     assert!(!diagnostic.contains(TOKEN));
     assert_eq!(server.finish().len(), 4);
@@ -1425,7 +1437,7 @@ fn malformed_success_is_a_redacted_protocol_failure() {
     let output = run_with_env(
         &[
             "org",
-            "integration",
+            "credential",
             "disconnect",
             INSTALLATION,
             "--org",
@@ -1456,7 +1468,7 @@ fn show_installation(server: &ScriptedServer, credential_path: &str) -> Output {
     run_with_env(
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             INSTALLATION,
             "--org",
@@ -1588,6 +1600,7 @@ fn unverified_installation_body() -> serde_json::Value {
     installation["id"] = serde_json::Value::String("ghi_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned());
     installation["providerInstallationId"] = serde_json::Value::String("714".to_owned());
     installation["authorityVerifiedAt"] = serde_json::Value::Null;
+    installation["credential"] = installation_credential("active", false);
     installation
 }
 
@@ -1617,7 +1630,7 @@ fn installations_show_when_their_authority_was_verified() {
     let environment = deployment_environment(&server.api_url, &credential_path);
     let list_args = [
         "org",
-        "integration",
+        "credential",
         "list",
         "--provider",
         "github",
@@ -1642,7 +1655,7 @@ fn installations_show_when_their_authority_was_verified() {
     let shown = run_with_env(
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             "ghi_01k0z6r1w8f4jy2m7q9v3x5abd",
             "--org",
@@ -1659,13 +1672,21 @@ fn installations_show_when_their_authority_was_verified() {
             .any(|line| line.contains("Authority:") && line.contains("not verified")),
         "{shown}"
     );
+    // The installation's credential is reported in the same indented block as its state.
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.starts_with("  Credential reason:")
+                && line.contains("unverified_authority")),
+        "{shown}"
+    );
     assert_eq!(server.finish().len(), 5);
 }
 
 fn show_setup_args(json: bool) -> Vec<&'static str> {
     let mut args = vec![
         "org",
-        "integration",
+        "credential",
         "show",
         SETUP_SESSION,
         "--org",
@@ -1728,10 +1749,10 @@ fn show_of_a_setup_session_reads_where_its_verification_stands() {
                 "octocat".to_owned(),
                 "acme-corp".to_owned(),
                 format!(
-                    "useful org integration connect github --installation 713 --org {ORGANIZATION}"
+                    "useful org credential connect github --installation 713 --org {ORGANIZATION}"
                 ),
                 format!(
-                    "useful org integration connect github --installation 715 --org {ORGANIZATION}"
+                    "useful org credential connect github --installation 715 --org {ORGANIZATION}"
                 ),
             ],
         ),

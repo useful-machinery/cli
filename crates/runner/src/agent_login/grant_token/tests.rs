@@ -434,7 +434,7 @@ fn a_declared_token_service_names_exactly_the_variables_cloud_lists_for_it() {
     use useful_execution::IntegrationProvider;
 
     let path = format!(
-        "{}/../../tests/fixtures/runner-grant-providers/v1/token-services.json",
+        "{}/../../tests/fixtures/runner-credential-providers/v1/token-services.json",
         env!("CARGO_MANIFEST_DIR")
     );
     let fixture: serde_json::Value =
@@ -513,7 +513,7 @@ fn an_admission_asks_for_each_provider_and_keeps_each_issued_token_in_its_own_pr
                 }),
                 run_id: Some(RUN.to_owned()),
                 ended_at: None,
-                source: Some(CredentialSource::Grant),
+                source: Some(CredentialSource::Credential),
             })
         );
     }
@@ -721,12 +721,12 @@ fn a_cloud_admission_asks_for_every_listed_token_whatever_the_service_carries() 
             (
                 AgentLoginProvider::Github,
                 AgentLoginState::Ready,
-                Some(CredentialSource::Grant)
+                Some(CredentialSource::Credential)
             ),
             (
                 AgentLoginProvider::Gitlab,
                 AgentLoginState::Ready,
-                Some(CredentialSource::Grant)
+                Some(CredentialSource::Credential)
             ),
             (
                 AgentLoginProvider::Linear,
@@ -1044,7 +1044,7 @@ fn an_admission_records_each_oauth_providers_source_with_its_run() {
         (
             AgentLoginProvider::Linear,
             AgentLoginState::Ready,
-            Some(CredentialSource::Grant),
+            Some(CredentialSource::Credential),
         ),
     ];
     let grants = fixture.grants();
@@ -1109,8 +1109,8 @@ fn each_answer_without_a_token_writes_no_file_and_records_its_state() {
             AgentLoginState::Revoked,
         ),
         (
-            refused(GrantTokenRefusal::ReconnectRequired),
-            AgentLoginState::ReconnectRequired,
+            refused(GrantTokenRefusal::NeedsAttention),
+            AgentLoginState::NeedsAttention,
         ),
         (
             refused(GrantTokenRefusal::ProviderUnavailable),
@@ -1260,12 +1260,12 @@ fn an_admissions_entries_name_its_run_and_are_marked_ended_when_its_assignment_e
     for answers in [
         [
             FakeGrantToken::Issue(3),
-            refused(GrantTokenRefusal::ReconnectRequired),
+            refused(GrantTokenRefusal::NeedsAttention),
             refused(GrantTokenRefusal::Unauthorized),
         ],
         [
             refused(GrantTokenRefusal::Revoked),
-            refused(GrantTokenRefusal::ReconnectRequired),
+            refused(GrantTokenRefusal::NeedsAttention),
             FakeGrantToken::Fail(GrantTokenFailure::Cloud(CloudFailure::Transport)),
         ],
     ] {
@@ -1365,7 +1365,7 @@ fn an_idle_pass_marks_ended_each_entry_an_interrupted_runner_left_and_asks_cloud
     };
     for (provider, entry) in brokered_providers().zip([
         ready(3, expiry()),
-        not_ready(AgentLoginState::ReconnectRequired),
+        not_ready(AgentLoginState::NeedsAttention),
         not_ready(AgentLoginState::NotAuthorized),
     ]) {
         interrupted.record_grant(GrantReadiness { provider, ..entry });
@@ -1564,7 +1564,7 @@ fn one_record_is_written_per_changed_state_or_failed_request() {
             serde_json::json!({
                 "um.grant_token.provider": "github",
                 "um.grant_token.phase": "admission",
-                "um.grant_token.state": "ready",
+                "um.grant_token.state": "delivered",
                 "um.grant_token.generation": 4,
                 "um.assignment.id": ASSIGNMENT,
             }),
@@ -1741,7 +1741,7 @@ fn a_listed_configured_providers_token_is_kept_in_a_file_of_its_own_and_offered_
         [attributes(&serde_json::json!({
             "um.grant_token.provider": "example",
             "um.grant_token.phase": "admission",
-            "um.grant_token.state": "ready",
+            "um.grant_token.state": "delivered",
             "um.grant_token.generation": 3,
             "um.assignment.id": ASSIGNMENT,
         }))]
@@ -1770,7 +1770,7 @@ fn a_listed_configured_providers_token_is_kept_in_a_file_of_its_own_and_offered_
         sources,
         [ProviderSource {
             provider: AgentLoginProvider::Github,
-            source: CredentialSource::Grant,
+            source: CredentialSource::Credential,
         }]
     );
 }
@@ -2204,7 +2204,7 @@ fn a_listed_token_services_token_is_asked_for_beside_the_others_kept_and_offered
         [attributes(&serde_json::json!({
             "um.grant_token.provider": "mergify",
             "um.grant_token.phase": "admission",
-            "um.grant_token.state": "ready",
+            "um.grant_token.state": "delivered",
             "um.grant_token.generation": 2,
             "um.assignment.id": ASSIGNMENT,
         }))]
@@ -2319,7 +2319,7 @@ fn a_cloud_without_the_token_service_list_is_asked_and_recorded_exactly_as_befor
             serde_json::json!({
                 "um.grant_token.provider": "github",
                 "um.grant_token.phase": "admission",
-                "um.grant_token.state": "ready",
+                "um.grant_token.state": "delivered",
                 "um.grant_token.generation": 1,
                 "um.assignment.id": ASSIGNMENT,
             }),
@@ -2436,7 +2436,7 @@ fn a_failed_oauth_list_still_asks_for_and_keeps_a_listed_token_services_token() 
     }
     assert_eq!(
         fixture.records_naming("mergify")[0]["um.grant_token.state"],
-        "ready"
+        "delivered"
     );
 }
 
@@ -2740,7 +2740,7 @@ fn ready(generation: u64, expires_at: OffsetDateTime) -> GrantReadiness {
         }),
         run_id: Some(RUN.to_owned()),
         ended_at: None,
-        source: Some(CredentialSource::Grant),
+        source: Some(CredentialSource::Credential),
     }
 }
 
@@ -2748,7 +2748,7 @@ fn ready(generation: u64, expires_at: OffsetDateTime) -> GrantReadiness {
 /// source a refresh leaves as the admission settled it.
 fn held_then(state: AgentLoginState) -> GrantReadiness {
     GrantReadiness {
-        source: Some(CredentialSource::Grant),
+        source: Some(CredentialSource::Credential),
         ..not_ready(state)
     }
 }
@@ -2867,7 +2867,10 @@ async fn when_the_wait_passes_the_file_is_replaced_in_place_with_the_newer_gener
         fake_grant_token(AgentLoginProvider::Github, 1)
     );
     assert_eq!(run.refresh_records().len(), 1);
-    assert_eq!(run.refresh_records()[0]["um.grant_token.state"], "ready");
+    assert_eq!(
+        run.refresh_records()[0]["um.grant_token.state"],
+        "delivered"
+    );
     assert_eq!(run.refresh_records()[0]["um.grant_token.generation"], 2);
 }
 
@@ -2985,7 +2988,7 @@ async fn a_failed_refresh_keeps_the_file_is_recorded_and_retried_with_backoff() 
         assert_eq!(run.github().state, AgentLoginState::Ready);
         assert_eq!(
             run.refresh_records().last().unwrap()["um.grant_token.state"],
-            "ready"
+            "delivered"
         );
         assert_eq!(
             run.pass(FakeGrantToken::Fail(failure)).await,
@@ -3031,8 +3034,8 @@ async fn a_refusal_removes_the_file_at_once_and_ends_the_asking() {
             AgentLoginState::NotAuthorized,
         ),
         (
-            refused(GrantTokenRefusal::ReconnectRequired),
-            AgentLoginState::ReconnectRequired,
+            refused(GrantTokenRefusal::NeedsAttention),
+            AgentLoginState::NeedsAttention,
         ),
         (
             refused(GrantTokenRefusal::ProviderUnavailable),
@@ -3120,7 +3123,7 @@ async fn a_configured_providers_file_is_replaced_in_place_when_the_wait_passes()
         [attributes(&serde_json::json!({
             "um.grant_token.provider": "example",
             "um.grant_token.phase": "refresh",
-            "um.grant_token.state": "ready",
+            "um.grant_token.state": "delivered",
             "um.grant_token.generation": 2,
             "um.assignment.id": ASSIGNMENT,
         }))]
@@ -3177,7 +3180,7 @@ async fn a_configured_provider_cloud_does_not_answer_keeps_its_file_is_recorded_
         Some(attributes(&serde_json::json!({
             "um.grant_token.provider": "example",
             "um.grant_token.phase": "refresh",
-            "um.grant_token.state": "ready",
+            "um.grant_token.state": "delivered",
             "um.grant_token.generation": 1,
             "um.assignment.id": ASSIGNMENT,
         })))
@@ -3375,7 +3378,7 @@ async fn a_token_services_file_is_replaced_by_a_newer_version_and_removed_at_a_r
         [attributes(&serde_json::json!({
             "um.grant_token.provider": "mergify",
             "um.grant_token.phase": "refresh",
-            "um.grant_token.state": "ready",
+            "um.grant_token.state": "delivered",
             "um.grant_token.generation": 2,
             "um.assignment.id": ASSIGNMENT,
         }))]
@@ -3511,7 +3514,7 @@ async fn an_answer_from_another_grant_or_token_replaces_the_file_whatever_its_ge
             [attributes(&serde_json::json!({
                 "um.grant_token.provider": provider.cloud_id(),
                 "um.grant_token.phase": "refresh",
-                "um.grant_token.state": "ready",
+                "um.grant_token.state": "delivered",
                 "um.grant_token.generation": 1,
                 "um.assignment.id": ASSIGNMENT,
             }))],
@@ -3591,16 +3594,16 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
                 generation: 3,
                 expires_at: expiry(),
             }),
-            source: Some(CredentialSource::OrgConnection),
+            source: Some(CredentialSource::OrgIntegration),
             ..ready(3, expiry())
         })
     );
     let reported = admitted.grants.clone().unwrap().reported().unwrap();
     assert_eq!(
-        reported.providers[0].connection_authorization_id.as_deref(),
+        reported.providers[0].authorization_id.as_deref(),
         Some(CONNECTION_AUTHORIZATION_ID)
     );
-    assert_eq!(reported.providers[0].grant_id, None);
+    assert_eq!(reported.providers[0].credential_id, None);
     // The report names the authorization and no grant.
     let offer = crate::agent_login::offer_with_grant_tokens(
         &EnvironmentSnapshot::new(Vec::<(OsString, OsString)>::new()),
@@ -3612,7 +3615,7 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
         offer.sources,
         [ProviderSource {
             provider: AgentLoginProvider::Github,
-            source: CredentialSource::OrgConnection,
+            source: CredentialSource::OrgIntegration,
         }]
     );
     let report = crate::agent_login::reported_sources(&offer, Some(&admitted.tokens));
@@ -3620,7 +3623,7 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
         report.sources,
         [ReportedSource {
             provider: AgentLoginProvider::Github,
-            source: CredentialSource::OrgConnection,
+            source: CredentialSource::OrgIntegration,
             grant_id: None,
             connection_authorization_id: Some(CONNECTION_AUTHORIZATION_ID.to_owned()),
             agent_login_id: None,
@@ -3677,13 +3680,13 @@ async fn a_switch_between_a_grant_and_an_authorization_replaces_the_file_and_kee
     for (admitted, source, switched, issuer) in [
         (
             under_authorization as fn(u64) -> FakeGrantToken,
-            CredentialSource::OrgConnection,
+            CredentialSource::OrgIntegration,
             FakeGrantToken::Issue(1),
             grant,
         ),
         (
             FakeGrantToken::Issue,
-            CredentialSource::Grant,
+            CredentialSource::Credential,
             under_authorization(1),
             authorization,
         ),
@@ -3730,7 +3733,7 @@ async fn a_switch_between_a_grant_and_an_authorization_replaces_the_file_and_kee
 
             // A refusal removes the file, and the source stays.
             let refused = FakeGrantToken::Fail(GrantTokenFailure::Refused(
-                GrantTokenRefusal::ReconnectRequired,
+                GrantTokenRefusal::NeedsAttention,
             ));
             assert_eq!(run.pass(refused).await, None, "{source:?} {held}");
             assert!(!file.exists(), "{source:?} {held}");
@@ -3738,7 +3741,7 @@ async fn a_switch_between_a_grant_and_an_authorization_replaces_the_file_and_kee
                 run.github(),
                 GrantReadiness {
                     source: Some(source),
-                    ..not_ready(AgentLoginState::ReconnectRequired)
+                    ..not_ready(AgentLoginState::NeedsAttention)
                 },
                 "{source:?} {held}"
             );

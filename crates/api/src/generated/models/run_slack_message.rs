@@ -146,8 +146,8 @@ impl Default for State {
 pub enum Reason {
     #[serde(rename = "no_member")]
     NoMember,
-    #[serde(rename = "no_connection")]
-    NoConnection,
+    #[serde(rename = "no_integration")]
+    NoIntegration,
     #[serde(rename = "recipient_unresolved")]
     RecipientUnresolved,
     #[serde(rename = "recipient_ambiguous")]

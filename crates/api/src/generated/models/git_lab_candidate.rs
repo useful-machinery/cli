@@ -19,16 +19,16 @@ use serde::{Deserialize, Serialize};
 pub struct GitLabCandidate {
     #[serde(rename = "id")]
     pub id: String,
-    #[serde(rename = "connectionId")]
-    pub connection_id: String,
+    #[serde(rename = "integrationId")]
+    pub integration_id: String,
     #[serde(rename = "organizationId")]
     pub organization_id: String,
     #[serde(rename = "instanceUrl")]
     pub instance_url: String,
     #[serde(rename = "initiatorId")]
     pub initiator_id: String,
-    #[serde(rename = "connectionVersion")]
-    pub connection_version: i64,
+    #[serde(rename = "integrationVersion")]
+    pub integration_version: i64,
     #[serde(rename = "authorityGeneration")]
     pub authority_generation: i64,
     #[serde(rename = "generation")]
@@ -74,11 +74,11 @@ pub struct GitLabCandidate {
 impl GitLabCandidate {
     pub fn new(
         id: String,
-        connection_id: String,
+        integration_id: String,
         organization_id: String,
         instance_url: String,
         initiator_id: String,
-        connection_version: i64,
+        integration_version: i64,
         authority_generation: i64,
         generation: i64,
         kind: Kind,
@@ -99,11 +99,11 @@ impl GitLabCandidate {
     ) -> GitLabCandidate {
         GitLabCandidate {
             id,
-            connection_id,
+            integration_id,
             organization_id,
             instance_url,
             initiator_id,
-            connection_version,
+            integration_version,
             authority_generation,
             generation,
             kind,

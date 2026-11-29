@@ -1,6 +1,6 @@
 //! The member's view of a credential: what Cloud's API returns for a grant and its authorizations,
-//! mapped to one availability and one next action, with the command or step that next action names.
-//! `useful account integration list` prints it; Cloud's API carries the facts only.
+//! mapped to one runner state and one next action, with the command or step that next action names.
+//! `useful account credential list` prints it; Cloud's API carries the facts only.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -12,10 +12,10 @@ use useful_api::{
     MemberGrantKind, MemberGrantState, ServedGrantProvider,
 };
 use useful_runner::CredentialKind;
-use useful_support::{Availability, CredentialStatus, NextAction};
+use useful_support::{CredentialStatus, NextAction, RunnerCredentialState};
 
 /// The status of a grant's authorization in force, or of the grant when it has none
-/// (`authorization` is `None`), as its owner reads it. An OAuth grant is `available` on each
+/// (`authorization` is `None`), as its owner reads it. An OAuth grant is `ready` on each
 /// runner it is authorized for while it is `active`; Cloud issues its tokens per run.
 pub(in crate::cli) fn grant_authorization_status(
     grant: &MemberGrant,
@@ -52,9 +52,9 @@ pub(in crate::cli) struct GrantRunner<'a> {
 
 impl GrantRunner<'_> {
     pub(in crate::cli) fn status(&self, grant: &MemberGrant) -> CredentialStatus {
-        if self.conflict && grant.state == MemberGrantState::GrantStateActive {
+        if self.conflict && grant.state == MemberGrantState::CredentialStateActive {
             return CredentialStatus {
-                availability: Availability::NotDelivered,
+                runner_state: RunnerCredentialState::NotDelivered,
                 next_action: NextAction::ResolveRunnerConflict,
             };
         }
@@ -99,27 +99,30 @@ fn status_from_report(
     grant: &MemberGrant,
     authorization: Option<Option<&GrantReport>>,
 ) -> CredentialStatus {
-    if grant.kind == MemberGrantKind::GrantKindNative {
+    if grant.kind == MemberGrantKind::ProviderCredentialKindNative {
         return native_status(
-            grant.state == MemberGrantState::GrantStateActive,
+            grant.state == MemberGrantState::CredentialStateActive,
             grant.generation,
             authorization,
         );
     }
-    let (availability, next_action) = match (grant.state, authorization) {
-        (MemberGrantState::GrantStateRevoked, _) => (Availability::NotConnected, NextAction::None),
-        (MemberGrantState::GrantStateReconnectRequired, _) => {
-            (Availability::ReconnectRequired, NextAction::Reconnect)
+    let (runner_state, next_action) = match (grant.state, authorization) {
+        (MemberGrantState::CredentialStateRevoked, _) => {
+            (RunnerCredentialState::NotDelivered, NextAction::None)
         }
-        (MemberGrantState::GrantStateActive, None) => {
-            (Availability::NotConnected, NextAction::AuthorizeRunner)
+        (MemberGrantState::CredentialStateNeedsAttention, _) => {
+            (RunnerCredentialState::Refused, NextAction::Reconnect)
         }
-        (MemberGrantState::GrantStateActive, Some(_)) => {
-            (Availability::Available, NextAction::None)
+        (MemberGrantState::CredentialStateActive, None) => (
+            RunnerCredentialState::NotDelivered,
+            NextAction::AuthorizeRunner,
+        ),
+        (MemberGrantState::CredentialStateActive, Some(_)) => {
+            (RunnerCredentialState::Ready, NextAction::None)
         }
     };
     CredentialStatus {
-        availability,
+        runner_state,
         next_action,
     }
 }
@@ -129,11 +132,11 @@ fn status_from_report(
 pub(in crate::cli) fn grant_subject(grant: &MemberGrant) -> Subject<'_> {
     let provider = grant.provider.as_str();
     match grant.kind {
-        MemberGrantKind::GrantKindOAuth => Subject::OAuthGrant {
+        MemberGrantKind::ProviderCredentialKindOAuth => Subject::OAuthGrant {
             id: &grant.id,
             provider,
         },
-        MemberGrantKind::GrantKindNative => Subject::AgentLogin {
+        MemberGrantKind::ProviderCredentialKindNative => Subject::AgentLogin {
             id: &grant.id,
             provider,
         },
@@ -147,54 +150,58 @@ fn native_status(
     generation: i64,
     authorization: Option<Option<&GrantReport>>,
 ) -> CredentialStatus {
-    let (availability, next_action) = match (active, authorization) {
-        (false, _) => (Availability::NotConnected, NextAction::None),
-        (true, None) => (Availability::NotConnected, NextAction::AuthorizeRunner),
+    let (runner_state, next_action) = match (active, authorization) {
+        (false, _) => (RunnerCredentialState::NotDelivered, NextAction::None),
+        (true, None) => (
+            RunnerCredentialState::NotDelivered,
+            NextAction::AuthorizeRunner,
+        ),
         (true, Some(report)) => {
             match report {
                 // Cloud holds what the runner has not reported installing.
-                None => (Availability::Pending, NextAction::WaitForRunner),
+                None => (RunnerCredentialState::Pending, NextAction::WaitForRunner),
                 Some(report) => match report.state {
-                    AgentLoginReportState::AgentLoginReportStateReady
+                    AgentLoginReportState::CredentialReportStateDelivered
                         if report.generation == Some(generation) =>
                     {
                         match report.last_use.map(|last_use| last_use.as_str()) {
-                            None => (Availability::Unverified, NextAction::None),
+                            None => (RunnerCredentialState::Unverified, NextAction::None),
                             Some("refused") => {
-                                (Availability::ReconnectRequired, NextAction::Reconnect)
+                                (RunnerCredentialState::Refused, NextAction::Reconnect)
                             }
-                            Some(_) => (Availability::Available, NextAction::None),
+                            Some(_) => (RunnerCredentialState::Ready, NextAction::None),
                         }
                     }
-                    AgentLoginReportState::AgentLoginReportStateReady
-                    | AgentLoginReportState::AgentLoginReportStateNotAuthorized
-                    | AgentLoginReportState::AgentLoginReportStateRevoked => {
-                        (Availability::Pending, NextAction::WaitForRunner)
+                    AgentLoginReportState::CredentialReportStateDelivered
+                    | AgentLoginReportState::CredentialReportStateNotAuthorized
+                    | AgentLoginReportState::CredentialReportStateRevoked => {
+                        (RunnerCredentialState::Pending, NextAction::WaitForRunner)
                     }
-                    AgentLoginReportState::AgentLoginReportStateInstallFailed
-                    | AgentLoginReportState::AgentLoginReportStateStaleGeneration
-                    | AgentLoginReportState::AgentLoginReportStateCloudUnavailable => {
-                        (Availability::DeliveryFailed, NextAction::SyncRunner)
+                    AgentLoginReportState::CredentialReportStateInstallFailed
+                    | AgentLoginReportState::CredentialReportStateStaleGeneration
+                    | AgentLoginReportState::CredentialReportStateCloudUnavailable => {
+                        (RunnerCredentialState::NotDelivered, NextAction::SyncRunner)
                     }
-                    AgentLoginReportState::AgentLoginReportStateUnsupportedTarget => {
-                        (Availability::DeliveryFailed, NextAction::CheckTarget)
+                    AgentLoginReportState::CredentialReportStateUnsupportedTarget => {
+                        (RunnerCredentialState::NotDelivered, NextAction::CheckTarget)
                     }
-                    AgentLoginReportState::AgentLoginReportStateForeignLogin => {
-                        (Availability::NotDelivered, NextAction::ResolveServiceLogin)
-                    }
+                    AgentLoginReportState::CredentialReportStateForeignLogin => (
+                        RunnerCredentialState::NotDelivered,
+                        NextAction::ResolveServiceLogin,
+                    ),
                 },
             }
         }
     };
     CredentialStatus {
-        availability,
+        runner_state,
         next_action,
     }
 }
 
 /// The status of a provider the member has nothing unrevoked for.
 const NOT_CONNECTED: CredentialStatus = CredentialStatus {
-    availability: Availability::NotConnected,
+    runner_state: RunnerCredentialState::NotDelivered,
     next_action: NextAction::Connect,
 };
 
@@ -217,7 +224,7 @@ pub(in crate::cli) fn providers(served: &[ServedGrantProvider]) -> Vec<Provider<
         .into_iter()
         .partition(|provider| matches!(provider, Provider::Grant(_)));
     let others = served.iter().filter(|served| {
-        served.kind == MemberGrantKind::GrantKindOAuth
+        served.kind == MemberGrantKind::ProviderCredentialKindOAuth
             && !PROVIDERS
                 .iter()
                 .any(|provider| provider.name() == served.name)
@@ -305,7 +312,7 @@ impl MemberStatus {
         }
     }
 
-    /// The availability and the next action, a line each.
+    /// The runner state and the next action, a line each.
     pub(in crate::cli) fn write_human(
         &self,
         output: &mut impl Write,
@@ -313,8 +320,8 @@ impl MemberStatus {
     ) -> io::Result<()> {
         writeln!(
             output,
-            "{indent}availability: {}",
-            self.status.availability.as_str()
+            "{indent}runner state: {}",
+            self.status.runner_state.as_str()
         )?;
         writeln!(output, "{indent}next action: {}", self.next_action_text())
     }
@@ -330,35 +337,35 @@ impl MemberStatus {
     }
 }
 
-/// The command or step a member's next action names, each a `useful account integration` command or
+/// The command or step a member's next action names, each a `useful account credential` command or
 /// `useful runner sync`. Waiting for a runner names none.
 fn member_step(next_action: NextAction, subject: Subject<'_>) -> Option<String> {
     match (next_action, subject) {
         (NextAction::Reconnect, Subject::AgentLogin { provider, .. }) => Some(format!(
-            "sign in again with `useful account integration reconnect {provider}`"
+            "sign in again with `useful account credential reconnect {provider}`"
         )),
         (
             NextAction::Reconnect,
             Subject::Grant { provider } | Subject::OAuthGrant { provider, .. },
         ) => Some(naming_the_app(
             provider,
-            format!("consent again with `useful account integration reconnect {provider}`"),
+            format!("consent again with `useful account credential reconnect {provider}`"),
         )),
         (NextAction::Connect, Subject::Grant { provider }) => Some(naming_the_app(
             provider,
-            format!("consent with `useful account integration connect {provider}`"),
+            format!("consent with `useful account credential connect {provider}`"),
         )),
         (NextAction::Connect, Subject::CodingAgent { provider }) => {
-            Some(format!("sign in with `useful account integration connect {provider}`"))
+            Some(format!("sign in with `useful account credential connect {provider}`"))
         }
         (
             NextAction::AuthorizeRunner,
             Subject::AgentLogin { id, .. } | Subject::OAuthGrant { id, .. },
         ) => Some(format!(
-            "authorize a runner with `useful account integration authorize {id} --runner RUNNER --yes`"
+            "authorize a runner with `useful account credential authorize {id} --runner RUNNER --yes`"
         )),
         (NextAction::SyncRunner, _) => Some(
-            "on the runner's host, set grants up again with `useful runner sync`"
+            "on the runner's host, set credentials up again with `useful runner sync`"
                 .to_owned(),
         ),
         (NextAction::CheckTarget, _) => Some(
@@ -366,10 +373,10 @@ fn member_step(next_action: NextAction, subject: Subject<'_>) -> Option<String> 
                 .to_owned(),
         ),
         (NextAction::ResolveRunnerConflict, _) => Some(
-            "the runner holds another login for this coding agent. Its owner can end that authorization with `useful account integration deauthorize INTEGRATION --runner RUNNER --yes`".to_owned(),
+            "the runner holds another login for this coding agent. Its owner can end that authorization with `useful account credential deauthorize CREDENTIAL --runner RUNNER --yes`".to_owned(),
         ),
         (NextAction::ResolveServiceLogin, _) => Some(
-            "the runner's service uses its own login; remove it from the service's environment or home to use the agent login"
+            "the runner's service uses its own login; remove it from the service's environment or home to use the credential"
                 .to_owned(),
         ),
         _ => None,
@@ -387,16 +394,14 @@ fn naming_the_app(provider: &str, step: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
     use useful_api::MemberGrant;
-    use useful_support::{Availability, CredentialStatus, NextAction};
+    use useful_support::NextAction;
 
     use super::grant_authorization_status;
 
-    const fn status(availability: Availability, next_action: NextAction) -> CredentialStatus {
-        CredentialStatus {
-            availability,
-            next_action,
-        }
+    fn status(runner_state: &str, next_action: NextAction) -> Value {
+        json!({"runnerState": runner_state, "nextAction": next_action})
     }
 
     // A native grant at generation 3 whose one authorization in force carries `report`.
@@ -415,6 +420,9 @@ mod tests {
             "kind": "native",
             "provider": "codex",
             "state": state,
+            "owner": "member",
+            "custody": "stored",
+            "audience": "all_runs",
             "generation": 3,
             "createdAt": "2026-11-01T09:00:00Z",
             "authorizations": [authorization]
@@ -445,86 +453,87 @@ mod tests {
             "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
             "createdAt": "2026-11-01T09:05:00Z",
             "runners": [
-                {"runnerId": "ready", "conflict": false, "report": report("ready", Some(3), Some("accepted"))},
+                {"runnerId": "ready", "conflict": false, "report": report("delivered", Some(3), Some("accepted"))},
                 {"runnerId": "conflict", "conflict": true}
             ]
         });
         grant.authorizations = vec![serde_json::from_value(pool).unwrap()];
         let runners = super::grant_runners(&grant);
         assert_eq!(
-            runners["ready"].status(&grant),
-            status(Availability::Available, NextAction::None)
+            serde_json::to_value(runners["ready"].status(&grant)).unwrap(),
+            status("ready", NextAction::None)
         );
-        let conflict = runners["conflict"].status(&grant);
-        assert_eq!(conflict.availability, Availability::NotDelivered);
-        assert_eq!(conflict.next_action.as_str(), "resolve_runner_conflict");
+        assert_eq!(
+            serde_json::to_value(runners["conflict"].status(&grant)).unwrap(),
+            status("not_delivered", NextAction::ResolveRunnerConflict)
+        );
     }
 
     // The owner's view of a native grant's authorization and of the grant.
     #[test]
     fn an_authorization_maps_cloud_facts_to_the_owners_column() {
-        use Availability::{
-            Available, DeliveryFailed, NotConnected, NotDelivered, Pending, ReconnectRequired,
-            Unverified,
-        };
         use NextAction::{
             AuthorizeRunner, CheckTarget, Reconnect, ResolveServiceLogin, SyncRunner, WaitForRunner,
         };
         let cases = [
-            (None, status(Pending, WaitForRunner)),
+            (None, status("pending", WaitForRunner)),
             (
-                Some(report("ready", Some(2), Some("accepted"))),
-                status(Pending, WaitForRunner),
+                Some(report("delivered", Some(2), Some("accepted"))),
+                status("pending", WaitForRunner),
             ),
             (
-                Some(report("ready", None, None)),
-                status(Pending, WaitForRunner),
+                Some(report("delivered", None, None)),
+                status("pending", WaitForRunner),
             ),
             (
                 Some(report("not_authorized", None, None)),
-                status(Pending, WaitForRunner),
+                status("pending", WaitForRunner),
             ),
             (
                 Some(report("revoked", None, None)),
-                status(Pending, WaitForRunner),
+                status("pending", WaitForRunner),
             ),
             (
-                Some(report("ready", Some(3), Some("accepted"))),
-                status(Available, NextAction::None),
+                Some(report("delivered", Some(3), Some("accepted"))),
+                status("ready", NextAction::None),
             ),
             (
-                Some(report("ready", Some(3), None)),
-                status(Unverified, NextAction::None),
+                Some(report("delivered", Some(3), None)),
+                status("unverified", NextAction::None),
             ),
             (
-                Some(report("ready", Some(3), Some("refused"))),
-                status(ReconnectRequired, Reconnect),
+                Some(report("delivered", Some(3), Some("refused"))),
+                status("refused", Reconnect),
             ),
             (
                 Some(report("install_failed", Some(2), None)),
-                status(DeliveryFailed, SyncRunner),
+                status("not_delivered", SyncRunner),
             ),
             (
                 Some(report("stale_generation", Some(2), None)),
-                status(DeliveryFailed, SyncRunner),
+                status("not_delivered", SyncRunner),
             ),
             (
                 Some(report("cloud_unavailable", None, None)),
-                status(DeliveryFailed, SyncRunner),
+                status("not_delivered", SyncRunner),
             ),
             (
                 Some(report("unsupported_target", None, None)),
-                status(DeliveryFailed, CheckTarget),
+                status("not_delivered", CheckTarget),
             ),
             (
                 Some(report("foreign_login", None, None)),
-                status(NotDelivered, ResolveServiceLogin),
+                status("not_delivered", ResolveServiceLogin),
             ),
         ];
         for (report, expected) in cases {
             let grant = native("active", report.clone());
             assert_eq!(
-                grant_authorization_status(&grant, grant.authorizations.first()),
+                serde_json::to_value(grant_authorization_status(
+                    &grant,
+                    grant.authorizations.first()
+                ))
+                .unwrap(),
                 expected,
                 "{report:?}"
             );
@@ -532,13 +541,13 @@ mod tests {
 
         let active = native("active", None);
         assert_eq!(
-            grant_authorization_status(&active, None),
-            status(NotConnected, AuthorizeRunner)
+            serde_json::to_value(grant_authorization_status(&active, None)).unwrap(),
+            status("not_delivered", AuthorizeRunner)
         );
         let revoked = native("revoked", None);
         assert_eq!(
-            grant_authorization_status(&revoked, None),
-            status(NotConnected, NextAction::None)
+            serde_json::to_value(grant_authorization_status(&revoked, None)).unwrap(),
+            status("not_delivered", NextAction::None)
         );
     }
 
@@ -549,7 +558,7 @@ mod tests {
             "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
             "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
             "createdAt": "2026-11-01T09:05:00Z",
-            "report": {"state": "ready", "generation": 1, "reportedAt": "2026-11-01T09:06:00Z"}
+            "report": {"state": "delivered", "generation": 1, "reportedAt": "2026-11-01T09:06:00Z"}
         });
         let grant = |kind: &str, state: &str| -> MemberGrant {
             serde_json::from_value(serde_json::json!({
@@ -557,64 +566,67 @@ mod tests {
                 "kind": kind,
                 "provider": if kind == "oauth" { "github" } else { "codex" },
                 "state": state,
+                "owner": "member",
+                "custody": if kind == "oauth" { "brokered" } else { "stored" },
+                "audience": if kind == "oauth" { "owner_runs" } else { "all_runs" },
+                "reason": (state == "needs_attention").then_some("refused"),
                 "generation": 1,
                 "createdAt": "2026-11-01T09:00:00Z",
                 "authorizations": [authorization.clone()]
             }))
             .unwrap()
         };
-        use Availability::{Available, NotConnected, ReconnectRequired, Unverified};
         use NextAction::{AuthorizeRunner, Reconnect};
         for (kind, state, authorized, expected) in [
-            ("oauth", "active", true, status(Available, NextAction::None)),
+            ("oauth", "active", true, status("ready", NextAction::None)),
             (
                 "oauth",
                 "active",
                 false,
-                status(NotConnected, AuthorizeRunner),
+                status("not_delivered", AuthorizeRunner),
             ),
             (
                 "oauth",
-                "reconnect_required",
+                "needs_attention",
                 true,
-                status(ReconnectRequired, Reconnect),
+                status("refused", Reconnect),
             ),
             (
                 "oauth",
-                "reconnect_required",
+                "needs_attention",
                 false,
-                status(ReconnectRequired, Reconnect),
+                status("refused", Reconnect),
             ),
             (
                 "oauth",
                 "revoked",
                 false,
-                status(NotConnected, NextAction::None),
+                status("not_delivered", NextAction::None),
             ),
             // A native grant reads its runner's report, as an agent login does.
             (
                 "native",
                 "active",
                 true,
-                status(Unverified, NextAction::None),
+                status("unverified", NextAction::None),
             ),
             (
                 "native",
                 "active",
                 false,
-                status(NotConnected, AuthorizeRunner),
+                status("not_delivered", AuthorizeRunner),
             ),
             (
                 "native",
                 "revoked",
                 false,
-                status(NotConnected, NextAction::None),
+                status("not_delivered", NextAction::None),
             ),
         ] {
             let grant = grant(kind, state);
             let authorization = grant.authorizations.first().filter(|_| authorized);
             assert_eq!(
-                grant_authorization_status(&grant, authorization),
+                serde_json::to_value(grant_authorization_status(&grant, authorization)).unwrap(),
                 expected,
                 "{kind} {state} {authorized}"
             );

@@ -3,7 +3,7 @@
 //! the organization and the project in effect, the organization's connections, with `--runner`
 //! and a project the GitHub connection authorization in force for them and, with a human
 //! session, the member's grants, and judges each requirement on them. It sends reads alone: the
-//! grant flow is `useful account integration connect --workflow`'s.
+//! grant flow is `useful account credential connect --workflow`'s.
 
 mod authorizations;
 mod grants;
@@ -92,7 +92,7 @@ impl Command {
         if self.runner.is_some() && self.options.authentication.api_key_file.is_some() {
             return Err(CommandFailure::with_exit_code(
                 anyhow!(
-                    "--api-key-file cannot be used with --runner, which judges the runner by your own grants\n\n\
+                    "--api-key-file cannot be used with --runner, which judges the runner by your own credentials\n\n\
                      Sign in with useful account login and leave out --api-key-file."
                 ),
                 ExitCode::UsageError,
@@ -431,7 +431,7 @@ struct SignedOut<'a> {
 }
 
 impl SignedOut<'_> {
-    /// With `--runner`, as `useful account integration list` ends for a caller who is not signed
+    /// With `--runner`, as `useful account credential list` ends for a caller who is not signed
     /// in, exit 3; otherwise the report of `derived`, of which Cloud was asked nothing, after one
     /// line on standard error that says so.
     fn end(self, derived: DerivedCredentials, bindings: &Bindings) -> anyhow::Result<ExitCode> {

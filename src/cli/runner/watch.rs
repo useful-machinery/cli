@@ -31,14 +31,15 @@ use useful_execution::{
     SystemObservationClock, TerminalCapabilities, format_bytes,
 };
 use useful_runner::{
-    AgentLoginSetupResult, AgentLoginState, AgentLoginUse, AssignmentAnswer, AssignmentDetail,
-    AssignmentLog, AssignmentLogSource, AssignmentLogStream, AssignmentPhase, AssignmentQuery,
-    AssignmentRun, AssignmentStep, ConnectionState, ControlError, LiveStepState, OpenWord,
-    Operation, Overview, OverviewAnswer, OverviewAssignment, OverviewDisk, OverviewEvent,
-    OverviewProviderReadiness, OverviewRecentAssignment, OverviewRunElement, OverviewRunningStep,
-    OverviewWait, ProviderReadiness, RequestFailure, Response, RunResult, RunnerEventKind,
-    StepPathPart,
+    AgentLoginSetupResult, AgentLoginState, AssignmentAnswer, AssignmentDetail, AssignmentLog,
+    AssignmentLogSource, AssignmentLogStream, AssignmentPhase, AssignmentQuery, AssignmentRun,
+    AssignmentStep, ConnectionState, ControlError, LiveStepState, OpenWord, Operation, Overview,
+    OverviewAnswer, OverviewAssignment, OverviewDisk, OverviewEvent, OverviewProviderReadiness,
+    OverviewRecentAssignment, OverviewRunElement, OverviewRunningStep, OverviewWait,
+    ProviderReadiness, RequestFailure, Response, RunResult, RunnerEventKind, StepPathPart,
 };
+
+use useful_support::RunnerCredentialState;
 
 pub(super) const ABOUT: &str = "Watch live Runner Serve activity";
 
@@ -397,7 +398,7 @@ fn reload_outcome(answer: Result<Response, RequestFailure>) -> RunnerWatchOutcom
     }
 }
 
-/// How an agent-login setup was answered: each provider's readiness, and each check that
+/// How a credential setup was answered: each provider's readiness, and each check that
 /// gave no answer with its cause.
 fn setup_outcome(answer: Result<Response, RequestFailure>) -> RunnerWatchOutcome {
     match answer {
@@ -576,33 +577,39 @@ fn login(entry: &OverviewProviderReadiness) -> RunnerWatchLogin {
             RunnerWatchLogin {
                 provider: provider.clone(),
                 ready,
-                reason: (!ready).then(|| state.clone()),
+                state: state.clone(),
+                reason: None,
             }
         }
     }
 }
 
-/// A login is ready when its state is `ready` and its last use was not refused; the reason
-/// of one that is not is its failure code, or else its state word.
 fn known_login(entry: &ProviderReadiness) -> RunnerWatchLogin {
-    let ready =
-        entry.state == AgentLoginState::Ready && entry.last_use != Some(AgentLoginUse::Refused);
+    let runner_state = entry.credential_status().runner_state;
+    let ready = matches!(
+        runner_state,
+        RunnerCredentialState::Ready | RunnerCredentialState::Unverified
+    );
+    let state = runner_state.as_str();
+    let reason = entry.failure_code().unwrap_or_else(|| entry.state.as_str());
     RunnerWatchLogin {
         provider: entry.provider.as_str().to_owned(),
         ready,
-        reason: (!ready).then(|| {
-            entry
-                .failure_code()
-                .unwrap_or_else(|| entry.state.as_str())
-                .to_owned()
-        }),
+        state: state.to_owned(),
+        reason: (!ready && reason != state).then(|| reason.to_owned()),
     }
 }
 
 fn login_fact(login: &RunnerWatchLogin) -> String {
-    match &login.reason {
-        Some(reason) if !login.ready => format!("{} not ready ({reason})", login.provider),
-        _ => format!("{} ready", login.provider),
+    let RunnerWatchLogin {
+        provider,
+        state,
+        reason,
+        ..
+    } = login;
+    match reason {
+        Some(reason) => format!("{provider} {state} ({reason})"),
+        None => format!("{provider} {state}"),
     }
 }
 
@@ -753,21 +760,21 @@ fn event_text(entry: &OverviewEvent) -> (String, RunnerWatchMark) {
         RunnerEventKind::AgentLoginsSetUp => {
             let (mut text, mark) = match &entry.setup_result {
                 Some(OpenWord::Known(AgentLoginSetupResult::Finished)) => {
-                    ("agent logins set up".to_owned(), RunnerWatchMark::Success)
+                    ("credentials set up".to_owned(), RunnerWatchMark::Success)
                 }
                 Some(OpenWord::Known(AgentLoginSetupResult::RunnerBusy)) => (
-                    "agent-login setup refused (runner_busy)".to_owned(),
+                    "credential setup refused (runner_busy)".to_owned(),
                     RunnerWatchMark::Failure,
                 ),
                 Some(OpenWord::Known(AgentLoginSetupResult::Failed)) => (
-                    "agent-login setup failed".to_owned(),
+                    "credential setup failed".to_owned(),
                     RunnerWatchMark::Failure,
                 ),
                 Some(OpenWord::Unknown(result)) => (
-                    format!("agent-login setup {result}"),
+                    format!("credential setup {result}"),
                     RunnerWatchMark::Neutral,
                 ),
-                None => ("agent-login setup".to_owned(), RunnerWatchMark::Neutral),
+                None => ("credential setup".to_owned(), RunnerWatchMark::Neutral),
             };
             if let Some(cause) = &entry.setup_cause {
                 text.push_str(&format!(", asked by {}", word(cause)));
@@ -1204,12 +1211,14 @@ mod tests {
                 RunnerWatchLogin {
                     provider: "codex".to_owned(),
                     ready: true,
+                    state: "unverified".to_owned(),
                     reason: None,
                 },
                 RunnerWatchLogin {
                     provider: "github".to_owned(),
                     ready: false,
-                    reason: Some("not_delivered".to_owned()),
+                    state: "not_delivered".to_owned(),
+                    reason: None,
                 },
             ]
         );
@@ -1291,7 +1300,7 @@ mod tests {
         overview["assignments"][0]["phase"] = "thawing".into();
         overview["recentAssignments"][0]["result"] = "vanished".into();
         overview["events"][0]["kind"] = "eclipsed".into();
-        overview["agentLogins"]["providers"]
+        overview["credentials"]["providers"]
             .as_array_mut()
             .unwrap()
             .push(serde_json::json!({"provider": "gemini", "state": "paused"}));
@@ -1308,7 +1317,8 @@ mod tests {
             Some(&RunnerWatchLogin {
                 provider: "gemini".to_owned(),
                 ready: false,
-                reason: Some("paused".to_owned()),
+                state: "paused".to_owned(),
+                reason: None,
             })
         );
     }
@@ -1344,7 +1354,7 @@ mod tests {
         assert!(
             facts(&synced)
                 .iter()
-                .any(|fact| fact.contains("codex") && fact.contains("install_failed"))
+                .any(|fact| fact.contains("codex not_delivered (install_failed)"))
         );
         assert!(
             facts(&synced)

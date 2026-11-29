@@ -1,4 +1,4 @@
-//! The plan `useful account integration connect --workflow` prints before any sign-in: the
+//! The plan `useful account credential connect --workflow` prints before any sign-in: the
 //! providers a workflow tree calls for, derived by `useful workflow doctor`'s grouping
 //! ([`Roots`](crate::cli::workflow::doctor::roots::Roots)).
 
@@ -37,7 +37,7 @@ pub(super) enum State {
     /// Selected for a sign-in, since the member lacks it.
     SignIn,
     /// Passed over without a sign-in, since every grant held of it needs reconnecting, which
-    /// `useful account integration reconnect` does and this run does not.
+    /// `useful account credential reconnect` does and this run does not.
     Reconnect,
     /// Passed over as held.
     Held,
@@ -101,7 +101,7 @@ pub(super) fn write_plan(
                 .map(JsonDeclaration::from_declaration)
                 .collect(),
         })
-        .context("write JSON grant event");
+        .context("write JSON credential event");
     }
     let mut stdout = io::stdout().lock();
     write_human_plan_to(&mut stdout, credentials, planned)?;
@@ -160,7 +160,7 @@ fn write_declaration<K: useful_runner::DeclarationKind + doctor::HumanLabel>(
     )
 }
 
-/// The first event of `useful account integration connect --workflow --json`.
+/// The first event of `useful account credential connect --workflow --json`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonPlan<'a> {

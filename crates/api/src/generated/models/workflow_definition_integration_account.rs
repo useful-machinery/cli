@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// WorkflowDefinitionIntegrationAccount : The connected account an integration resolved to: a Linear connection or a GitHub installation binding, by id, and its display name when Cloud holds one; no credential.
+/// WorkflowDefinitionIntegrationAccount : The connected account an integration resolved to: a Linear integration or a GitHub installation binding, by id, and its display name when Cloud holds one; no credential.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinitionIntegrationAccount {
     #[serde(rename = "id")]
@@ -25,7 +25,7 @@ pub struct WorkflowDefinitionIntegrationAccount {
 }
 
 impl WorkflowDefinitionIntegrationAccount {
-    /// The connected account an integration resolved to: a Linear connection or a GitHub installation binding, by id, and its display name when Cloud holds one; no credential.
+    /// The connected account an integration resolved to: a Linear integration or a GitHub installation binding, by id, and its display name when Cloud holds one; no credential.
     pub fn new(id: String) -> WorkflowDefinitionIntegrationAccount {
         WorkflowDefinitionIntegrationAccount { id, name: None }
     }

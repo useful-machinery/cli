@@ -23,8 +23,8 @@ pub struct SlackAuthorizationSession {
     pub organization_id: String,
     #[serde(rename = "operation")]
     pub operation: Operation,
-    #[serde(rename = "connectionId", skip_serializing_if = "Option::is_none")]
-    pub connection_id: Option<String>,
+    #[serde(rename = "integrationId", skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<String>,
     #[serde(rename = "status")]
     pub status: Status,
     #[serde(rename = "reasonCode", skip_serializing_if = "Option::is_none")]
@@ -40,8 +40,8 @@ pub struct SlackAuthorizationSession {
     pub completed_at: Option<String>,
     #[serde(rename = "retainedUntil", skip_serializing_if = "Option::is_none")]
     pub retained_until: Option<String>,
-    #[serde(rename = "resultConnection", skip_serializing_if = "Option::is_none")]
-    pub result_connection: Option<Box<models::SlackConnection>>,
+    #[serde(rename = "resultIntegration", skip_serializing_if = "Option::is_none")]
+    pub result_integration: Option<Box<models::SlackIntegration>>,
 }
 
 impl SlackAuthorizationSession {
@@ -57,7 +57,7 @@ impl SlackAuthorizationSession {
             id,
             organization_id,
             operation,
-            connection_id: None,
+            integration_id: None,
             status,
             reason_code: None,
             authorization_url: None,
@@ -65,7 +65,7 @@ impl SlackAuthorizationSession {
             expires_at,
             completed_at: None,
             retained_until: None,
-            result_connection: None,
+            result_integration: None,
         }
     }
 }
@@ -92,8 +92,8 @@ pub enum Status {
     SlackSessionFailed,
     #[serde(rename = "expired")]
     SlackSessionExpired,
-    #[serde(rename = "recovery_required")]
-    SlackSessionRecoveryRequired,
+    #[serde(rename = "needs_attention")]
+    SlackSessionNeedsAttention,
 }
 
 impl Default for Status {
@@ -109,8 +109,8 @@ pub enum ReasonCode {
     SessionExpired,
     #[serde(rename = "owner_authority_lost")]
     OwnerAuthorityLost,
-    #[serde(rename = "connection_changed")]
-    ConnectionChanged,
+    #[serde(rename = "integration_changed")]
+    IntegrationChanged,
     #[serde(rename = "workspace_mismatch")]
     WorkspaceMismatch,
     #[serde(rename = "workspace_reserved")]

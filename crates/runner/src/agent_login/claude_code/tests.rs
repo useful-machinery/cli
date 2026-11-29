@@ -212,7 +212,7 @@ async fn setup_asks_for_claude_code_and_keeps_each_newer_generation() {
     let records = fixture.capture.events();
     assert_eq!(
         records.last().unwrap()["um.agent_login.claude_code.state"],
-        "ready"
+        "delivered"
     );
     assert_eq!(
         records.last().unwrap()["um.agent_login.claude_code.generation"],
@@ -421,7 +421,7 @@ fn in_cloud_the_runners_token_is_offered_whatever_claude_code_login_the_service_
         offered.sources,
         [crate::agent_login::ProviderSource {
             provider: AgentLoginProvider::ClaudeCode,
-            source: crate::control_protocol::CredentialSource::Grant,
+            source: crate::control_protocol::CredentialSource::Credential,
         }]
     );
     // Each command is offered the same, and is told the runner's mode.

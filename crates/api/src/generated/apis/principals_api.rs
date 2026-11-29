@@ -17,10 +17,10 @@ use crate::generated::{apis::ResponseContent, models};
 use reqwest;
 use serde::{Deserialize, Serialize, de::Error as _};
 
-/// struct for typed errors of method [`authorize_agent_login_runner`]
+/// struct for typed errors of method [`authorize_provider_credential_runner`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum AuthorizeAgentLoginRunnerError {
+pub enum AuthorizeProviderCredentialRunnerError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -33,26 +33,10 @@ pub enum AuthorizeAgentLoginRunnerError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`authorize_grant_runner`]
+/// struct for typed errors of method [`authorize_token_credential_runner`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum AuthorizeGrantRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`authorize_integration_token_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeIntegrationTokenRunnerError {
+pub enum AuthorizeTokenCredentialRunnerError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -77,39 +61,25 @@ pub enum CancelCurrentPrincipalDeletionError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`complete_grant_o_auth_callback`]
+/// struct for typed errors of method [`complete_credential_o_auth_callback`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum CompleteGrantOAuthCallbackError {
+pub enum CompleteCredentialOAuthCallbackError {
     Status400(String),
     Status503(String),
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`create_grant_session`]
+/// struct for typed errors of method [`create_provider_credential_session`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum CreateGrantSessionError {
+pub enum CreateProviderCredentialSessionError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
     Status409(models::Problem),
     Status413(models::Problem),
     Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`create_identity_grant_session`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum CreateIdentityGrantSessionError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
     Status500(models::Problem),
     Status503(models::Problem),
     UnknownValue(serde_json::Value),
@@ -129,16 +99,11 @@ pub enum CreateServicePrincipalError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`get_agent_login`]
+/// struct for typed errors of method [`get_credential_o_auth_client_metadata`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum GetAgentLoginError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
+pub enum GetCredentialOAuthClientMetadataError {
     Status404(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
     UnknownValue(serde_json::Value),
 }
 
@@ -152,10 +117,10 @@ pub enum GetCurrentPrincipalError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`get_grant`]
+/// struct for typed errors of method [`get_provider_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum GetGrantError {
+pub enum GetProviderCredentialError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -165,18 +130,10 @@ pub enum GetGrantError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`get_grant_o_auth_client_metadata`]
+/// struct for typed errors of method [`get_provider_credential_session`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum GetGrantOAuthClientMetadataError {
-    Status404(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`get_grant_session`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum GetGrantSessionError {
+pub enum GetProviderCredentialSessionError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -186,26 +143,10 @@ pub enum GetGrantSessionError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`import_agent_login`]
+/// struct for typed errors of method [`import_provider_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ImportAgentLoginError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`import_grant`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ImportGrantError {
+pub enum ImportProviderCredentialError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -244,15 +185,13 @@ pub enum LinkCurrentPrincipalIdentityError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`list_agent_logins`]
+/// struct for typed errors of method [`list_credential_providers`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ListAgentLoginsError {
-    Status400(models::Problem),
+pub enum ListCredentialProvidersError {
     Status401(models::Problem),
     Status403(models::Problem),
     Status500(models::Problem),
-    Status503(models::Problem),
     UnknownValue(serde_json::Value),
 }
 
@@ -300,20 +239,10 @@ pub enum ListCurrentServiceCredentialsError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`list_grant_providers`]
+/// struct for typed errors of method [`list_provider_credential_uses`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ListGrantProvidersError {
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status500(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`list_grant_uses`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ListGrantUsesError {
+pub enum ListProviderCredentialUsesError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -323,10 +252,10 @@ pub enum ListGrantUsesError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`list_grants`]
+/// struct for typed errors of method [`list_provider_credentials`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ListGrantsError {
+pub enum ListProviderCredentialsError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -335,10 +264,10 @@ pub enum ListGrantsError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`list_integration_tokens`]
+/// struct for typed errors of method [`list_token_credentials`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ListIntegrationTokensError {
+pub enum ListTokenCredentialsError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -360,26 +289,10 @@ pub enum RemoveCurrentPrincipalIdentityError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`replace_agent_login_material`]
+/// struct for typed errors of method [`replace_provider_credential_material`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ReplaceAgentLoginMaterialError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`replace_grant_material`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ReplaceGrantMaterialError {
+pub enum ReplaceProviderCredentialMaterialError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -404,34 +317,6 @@ pub enum RequestCurrentPrincipalDeletionError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_agent_login`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeAgentLoginError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`revoke_agent_login_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeAgentLoginAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`revoke_current_service_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -445,10 +330,10 @@ pub enum RevokeCurrentServiceCredentialError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_grant`]
+/// struct for typed errors of method [`revoke_provider_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum RevokeGrantError {
+pub enum RevokeProviderCredentialError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -459,10 +344,10 @@ pub enum RevokeGrantError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_grant_authorization`]
+/// struct for typed errors of method [`revoke_provider_credential_authorization`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum RevokeGrantAuthorizationError {
+pub enum RevokeProviderCredentialAuthorizationError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -473,10 +358,10 @@ pub enum RevokeGrantAuthorizationError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_integration_token`]
+/// struct for typed errors of method [`revoke_token_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum RevokeIntegrationTokenError {
+pub enum RevokeTokenCredentialError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -487,10 +372,10 @@ pub enum RevokeIntegrationTokenError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_integration_token_authorization`]
+/// struct for typed errors of method [`revoke_token_credential_authorization`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum RevokeIntegrationTokenAuthorizationError {
+pub enum RevokeTokenCredentialAuthorizationError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -514,10 +399,10 @@ pub enum SignupHumanError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`store_integration_token`]
+/// struct for typed errors of method [`store_token_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum StoreIntegrationTokenError {
+pub enum StoreTokenCredentialError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -543,23 +428,24 @@ pub enum UpdateCurrentPrincipalError {
     UnknownValue(serde_json::Value),
 }
 
-/// Deprecated: replaced by `authorizeGrantRunner` (`POST /v1/me/grants/{grantId}/authorizations`), which makes the same authorizations. This route stays served.  Authorizes one runner registration of the agent login's organization to receive one of the active human's own active agent logins and answers the authorization. Only the owner, while an active member of the agent login's organization, may authorize it; an agent login that is unknown, revoked or another member's, or whose owner is no longer an active member, is `agent-login-not-found`. The runner need not have enrolled yet. A runner that is unknown, deleted or in another organization is `agent-login-runner-not-found`. A runner that already has an authorization in force for the agent login's provider, from any member, is `agent-login-runner-conflict`, and nothing is replaced. A `codex` agent login, which one runner holds at a time, that already has an authorization in force is `agent-login-already-authorized`. A provider the deployment lists no operating system for, or a deployment without the agent-login key, is refused `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing agentLoginId and runnerId. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `agent-login-not-found`, `agent-login-runner-not-found`; 409 `agent-login-runner-conflict`, `agent-login-already-authorized`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn authorize_agent_login_runner(
+/// Authorizes one runner registration or personal pool to use one of the active human's own credentials and answers the authorization. Only the credential's owner may authorize it; a credential that is unknown, revoked or another member's is `credential-not-found`.  For an OAuth credential (`pgr_`) the runner is any runner of an organization the owner is an active member of, and the authorization's ID begins `pga_`. A runner that is unknown, deleted or in another organization is `credential-runner-not-found`, and a credential already authorized for the runner is `credential-already-authorized`. Alternatively the owner may authorize their own personal pool in an organization they are an active member of. Any other pool is `credential-runner-pool-not-found`. A duplicate pool authorization is `credential-already-authorized`. The pool covers its current registrations.  A native credential's authorization ID begins `aga_`. Its owner may authorize a runner or their own personal pool in the credential's organization, including an empty pool. Other runners and pools are refused with `credential-runner-not-found` and `credential-runner-pool-not-found` respectively. A `codex` credential already authorized for a runner is `credential-already-authorized`. Authorizing a pool for a `codex` credential is `credential-runner-pool-unavailable`. A duplicate pool authorization is `credential-already-authorized`. A pool already authorized for a different login of the coding agent is `credential-runner-conflict`, as is a runner that already has an authorization of its own for a login of the coding agent, this credential's included, or whose pool is authorized for a different login. Authorizing a runner that holds this credential's login only through its pool answers that runner's authorization. The pool's login reaches its current runners except those already holding another login for the coding agent. A provider the deployment lists no operating system for is refused with `provider-unavailable`.  A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and the chosen target ID. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`, `credential-runner-pool-not-found`; 409 `credential-runner-conflict`, `credential-already-authorized`, `credential-runner-pool-unavailable`; 503 `provider-unavailable`.
+pub fn authorize_provider_credential_runner(
     configuration: &configuration::Configuration,
-    agent_login_id: &str,
+    credential_id: &str,
     idempotency_key: &str,
-    authorize_agent_login_runner_request: models::AuthorizeAgentLoginRunnerRequest,
-) -> Result<models::AgentLoginAuthorization, Error<AuthorizeAgentLoginRunnerError>> {
+    authorize_provider_credential_runner_request: models::AuthorizeProviderCredentialRunnerRequest,
+) -> Result<models::ProviderCredentialAuthorization, Error<AuthorizeProviderCredentialRunnerError>>
+{
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_agent_login_id = agent_login_id;
+    let p_path_credential_id = credential_id;
     let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_agent_login_runner_request = authorize_agent_login_runner_request;
+    let p_body_authorize_provider_credential_runner_request =
+        authorize_provider_credential_runner_request;
 
     let uri_str = format!(
-        "{}/v1/me/agent-logins/{agentLoginId}/authorizations",
+        "{}/v1/me/provider-credentials/{credentialId}/authorizations",
         configuration.base_path,
-        agentLoginId = crate::generated::apis::urlencode(p_path_agent_login_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration
         .client
@@ -572,7 +458,7 @@ pub fn authorize_agent_login_runner(
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_authorize_agent_login_runner_request);
+    req_builder = req_builder.json(&p_body_authorize_provider_credential_runner_request);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -591,18 +477,19 @@ pub fn authorize_agent_login_runner(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::AgentLoginAuthorization`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialAuthorization`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::AgentLoginAuthorization`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialAuthorization`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<AuthorizeAgentLoginRunnerError> = serde_json::from_str(&content).ok();
+        let entity: Option<AuthorizeProviderCredentialRunnerError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -611,22 +498,23 @@ pub fn authorize_agent_login_runner(
     }
 }
 
-/// Authorizes one runner registration or personal pool to use one of the active human's own grants and answers the authorization. Only the grant's owner may authorize it; a grant that is unknown, revoked or another member's is `grant-not-found`.  For an OAuth grant (`pgr_`) the runner is any runner of an organization the owner is an active member of, and the authorization's ID begins `pga_`. A runner that is unknown, deleted or in another organization is `grant-runner-not-found`, and a grant already authorized for the runner is `grant-already-authorized`. Alternatively the owner may authorize their own personal pool in an organization they are an active member of. Any other pool is `grant-runner-pool-not-found`. A duplicate pool authorization is `grant-already-authorized`. The pool covers its current registrations.  A native grant's authorization ID begins `aga_`. Its owner may authorize a runner or their own personal pool in the grant's organization, including an empty pool. Other runners and pools are refused with `grant-runner-not-found` and `grant-runner-pool-not-found` respectively. A `codex` grant already authorized for a runner is `grant-already-authorized`. Authorizing a pool for a `codex` grant is `grant-runner-pool-unavailable`. A duplicate pool authorization is `grant-already-authorized`. A pool already authorized for a different login of the coding agent is `grant-runner-conflict`, as is a runner that already has an authorization of its own for a login of the coding agent, this grant's included, or whose pool is authorized for a different login. Authorizing a runner that holds this grant's login only through its pool answers that runner's authorization. The pool's login reaches its current runners except those already holding another login for the coding agent. A provider the deployment lists no operating system for is refused with `provider-unavailable`.  A deployment that does not serve the grant's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing grantId and the chosen target ID. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `grant-not-found`, `grant-runner-not-found`, `grant-runner-pool-not-found`; 409 `grant-runner-conflict`, `grant-already-authorized`, `grant-runner-pool-unavailable`; 503 `provider-unavailable`.
-pub fn authorize_grant_runner(
+/// Authorizes one runner registration of an organization the active human is an active member of to use one of their own integration tokens, and answers 201 with the authorization. A token is used on no runner until its owner authorizes that runner. A token that is unknown, revoked, another member's or an organization's is `credential-not-found`; a runner that is unknown, deleted or outside those organizations is `credential-runner-not-found`; a token already authorized for the runner is `credential-already-authorized`. A token whose provider the deployment no longer serves as a token service is refused `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and runnerId. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`; 409 `credential-already-authorized`; 503 `provider-unavailable`.
+pub fn authorize_token_credential_runner(
     configuration: &configuration::Configuration,
-    grant_id: &str,
+    credential_id: &str,
     idempotency_key: &str,
-    authorize_grant_runner_request: models::AuthorizeGrantRunnerRequest,
-) -> Result<models::GrantAuthorization, Error<AuthorizeGrantRunnerError>> {
+    authorize_token_credential_runner_request: models::AuthorizeTokenCredentialRunnerRequest,
+) -> Result<models::TokenCredentialAuthorization, Error<AuthorizeTokenCredentialRunnerError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_grant_id = grant_id;
+    let p_path_credential_id = credential_id;
     let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_grant_runner_request = authorize_grant_runner_request;
+    let p_body_authorize_token_credential_runner_request =
+        authorize_token_credential_runner_request;
 
     let uri_str = format!(
-        "{}/v1/me/grants/{grantId}/authorizations",
+        "{}/v1/me/token-credentials/{credentialId}/authorizations",
         configuration.base_path,
-        grantId = crate::generated::apis::urlencode(p_path_grant_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration
         .client
@@ -639,7 +527,7 @@ pub fn authorize_grant_runner(
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_authorize_grant_runner_request);
+    req_builder = req_builder.json(&p_body_authorize_token_credential_runner_request);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -658,86 +546,18 @@ pub fn authorize_grant_runner(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::GrantAuthorization`",
+                    "Received `text/plain` content type response that cannot be converted to `models::TokenCredentialAuthorization`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::GrantAuthorization`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::TokenCredentialAuthorization`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<AuthorizeGrantRunnerError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Authorizes one runner registration of an organization the active human is an active member of to use one of their own integration tokens, and answers 201 with the authorization. A token is used on no runner until its owner authorizes that runner. A token that is unknown, revoked, another member's or an organization's is `integration-token-not-found`; a runner that is unknown, deleted or outside those organizations is `integration-token-runner-not-found`; a token already authorized for the runner is `integration-token-already-authorized`. A token whose provider the deployment no longer serves as a token service is refused `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing integrationTokenId and runnerId. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `integration-token-not-found`, `integration-token-runner-not-found`; 409 `integration-token-already-authorized`; 503 `provider-unavailable`.
-pub fn authorize_integration_token_runner(
-    configuration: &configuration::Configuration,
-    integration_token_id: &str,
-    idempotency_key: &str,
-    authorize_integration_token_runner_request: models::AuthorizeIntegrationTokenRunnerRequest,
-) -> Result<models::IntegrationTokenAuthorization, Error<AuthorizeIntegrationTokenRunnerError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_integration_token_id = integration_token_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_integration_token_runner_request =
-        authorize_integration_token_runner_request;
-
-    let uri_str = format!(
-        "{}/v1/me/integration-tokens/{integrationTokenId}/authorizations",
-        configuration.base_path,
-        integrationTokenId = crate::generated::apis::urlencode(p_path_integration_token_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_authorize_integration_token_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::IntegrationTokenAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::IntegrationTokenAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeIntegrationTokenRunnerError> =
+        let entity: Option<AuthorizeTokenCredentialRunnerError> =
             serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
@@ -806,13 +626,13 @@ pub fn cancel_current_principal_deletion(
     }
 }
 
-/// The provider redirects the member's browser here after a provider-grant consent. The page never echoes the callback's query; the member reads the outcome through the consent session. A state that names a GitHub setup session's verification answers that verification's page instead: a confirmation whose form posts to this path, or the outcome of a verification that settled.
-pub fn complete_grant_o_auth_callback(
+/// The provider redirects the member's browser here after an OAuth credential consent. The page never echoes the callback's query; the member reads the outcome through the consent session. A state that names a GitHub setup session's verification answers that verification's page instead: a confirmation whose form posts to this path, or the outcome of a verification that settled.
+pub fn complete_credential_o_auth_callback(
     configuration: &configuration::Configuration,
     state: &str,
     code: Option<&str>,
     error: Option<&str>,
-) -> Result<String, Error<CompleteGrantOAuthCallbackError>> {
+) -> Result<String, Error<CompleteCredentialOAuthCallbackError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_query_state = state;
     let p_query_code = code;
@@ -863,7 +683,8 @@ pub fn complete_grant_o_auth_callback(
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<CompleteGrantOAuthCallbackError> = serde_json::from_str(&content).ok();
+        let entity: Option<CompleteCredentialOAuthCallbackError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -872,19 +693,20 @@ pub fn complete_grant_o_auth_callback(
     }
 }
 
-/// Starts an OAuth consent at the named provider for its scope set for an active human who has no identity link there yet; the callback creates the identity link and the grant together, or installs the grant on a link the member already holds for the returned subject. The body names only the provider and cannot choose scopes, lifetime or account. A member has at most one consent in progress per provider; a second while one is pending conflicts. A Linear consent is refused `provider-unavailable` in this release, as is a provider whose OAuth application the deployment has not configured.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing provider. Exact replay returns the original created response with the session's current state. Reusing the key for another provider conflicts.  A consent that names its provider is begun whatever the provider, so `vocabulary` does not gate it; a value that is not a positive integer is still answered 400.  Problem types: 409 `grant-session-conflict`; 503 `provider-unavailable`.
-pub fn create_grant_session(
+/// Starts an OAuth consent at the named provider for its scope set for an active human who has no identity link there yet; the callback creates the identity link and the credential together, or installs the credential on a link the member already holds for the returned subject. The body names only the provider and cannot choose scopes, lifetime or account. A member has at most one consent in progress per provider; a second while one is pending conflicts. A Linear consent is refused `provider-unavailable` in this release, as is a provider whose OAuth application the deployment has not configured.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing provider. Exact replay returns the original created response with the session's current state. Reusing the key for another provider conflicts.  A consent that names its provider is begun whatever the provider, so `vocabulary` does not gate it; a value that is not a positive integer is still answered 400.  Problem types: 409 `credential-session-conflict`; 503 `provider-unavailable`.
+pub fn create_provider_credential_session(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
-    create_grant_session_request: models::CreateGrantSessionRequest,
+    create_provider_credential_session_request: models::CreateProviderCredentialSessionRequest,
     vocabulary: Option<i32>,
-) -> Result<models::ProviderGrantSession, Error<CreateGrantSessionError>> {
+) -> Result<models::ProviderCredentialSession, Error<CreateProviderCredentialSessionError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_header_idempotency_key = idempotency_key;
-    let p_body_create_grant_session_request = create_grant_session_request;
+    let p_body_create_provider_credential_session_request =
+        create_provider_credential_session_request;
     let p_query_vocabulary = vocabulary;
 
-    let uri_str = format!("{}/v1/me/grants", configuration.base_path);
+    let uri_str = format!("{}/v1/me/provider-credentials", configuration.base_path);
     let mut req_builder = configuration
         .client
         .request(reqwest::Method::POST, &uri_str);
@@ -899,7 +721,7 @@ pub fn create_grant_session(
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_create_grant_session_request);
+    req_builder = req_builder.json(&p_body_create_provider_credential_session_request);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -918,88 +740,19 @@ pub fn create_grant_session(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderGrantSession`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialSession`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderGrantSession`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialSession`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<CreateGrantSessionError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Deprecated: replaced by `createGrantSession` (`POST /v1/me/grants`), whose consent also installs the grant on an identity link the member already holds for the returned subject. This route stays served.  Starts an OAuth consent at the provider of one of the active human's own linked identities for that provider's scope set and answers the pending consent session with its authorization URL. The request accepts no body and cannot choose scopes, lifetime or account. An identity that is unknown or belongs to another member is not found. A member has at most one consent in progress per provider; a second while one is pending conflicts. A Linear consent is refused `provider-unavailable` in this release, as is a provider whose OAuth application the deployment has not configured.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing identityId. Exact replay returns the original created response with the session's current state. Reusing the key for another identity conflicts.  An identity whose provider is outside the requested `vocabulary` is refused `provider-unavailable` and begins nothing, a replay included; the vocabulary is not part of the fingerprint.  Problem types: 404 `identity-not-found`; 409 `grant-session-conflict`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn create_identity_grant_session(
-    configuration: &configuration::Configuration,
-    identity_id: &str,
-    idempotency_key: &str,
-    vocabulary: Option<i32>,
-) -> Result<models::ProviderGrantSession, Error<CreateIdentityGrantSessionError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_identity_id = identity_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_query_vocabulary = vocabulary;
-
-    let uri_str = format!(
-        "{}/v1/me/identities/{identityId}/grants",
-        configuration.base_path,
-        identityId = crate::generated::apis::urlencode(p_path_identity_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref param_value) = p_query_vocabulary {
-        req_builder = req_builder.query(&[("vocabulary", &param_value.to_string())]);
-    }
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderGrantSession`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderGrantSession`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<CreateIdentityGrantSessionError> = serde_json::from_str(&content).ok();
+        let entity: Option<CreateProviderCredentialSessionError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1069,28 +822,24 @@ pub fn create_service_principal(
     }
 }
 
-/// Deprecated: replaced by `getGrant` (`GET /v1/me/grants/{grantId}`), which reads the same record as a native grant under the same ID. This route stays served.  Returns one of the active human's own agent logins with its organization, provider, label, state, generation, record schema version, key version, import time, the authorizations in force and, for each runner with none in force, the authorization that ended last with its removal state. Another member's agent login, an unknown one and a malformed ID are not found. No response carries material.  Problem types: 404 `agent-login-not-found`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn get_agent_login(
+/// The client metadata document of a provider whose OAuth client is `cimd`. Its URL is the client id the deployment presents at that provider, which fetches it without authentication. The answer is the same bytes for every request until the deployment restarts, is cacheable for an hour, and carries no secret. A provider with no row, or whose client is not `cimd`, is a 404.
+pub fn get_credential_o_auth_client_metadata(
     configuration: &configuration::Configuration,
-    agent_login_id: &str,
-) -> Result<models::AgentLogin, Error<GetAgentLoginError>> {
+    provider: &str,
+) -> Result<models::CredentialOAuthClientMetadata, Error<GetCredentialOAuthClientMetadataError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_agent_login_id = agent_login_id;
+    let p_path_provider = provider;
 
     let uri_str = format!(
-        "{}/v1/me/agent-logins/{agentLoginId}",
+        "{}/v1/integrations/grants/oauth/clients/{provider}",
         configuration.base_path,
-        agentLoginId = crate::generated::apis::urlencode(p_path_agent_login_id)
+        provider = crate::generated::apis::urlencode(p_path_provider)
     );
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
     if let Some(ref user_agent) = configuration.user_agent {
         req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
     }
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -1109,18 +858,19 @@ pub fn get_agent_login(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::AgentLogin`",
+                    "Received `text/plain` content type response that cannot be converted to `models::CredentialOAuthClientMetadata`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::AgentLogin`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::CredentialOAuthClientMetadata`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<GetAgentLoginError> = serde_json::from_str(&content).ok();
+        let entity: Option<GetCredentialOAuthClientMetadataError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1180,20 +930,20 @@ pub fn get_current_principal(
     }
 }
 
-/// Returns one of the active human's own grants of either kind, chosen by its ID: a `pgr_` ID names an OAuth grant and an `agl_` ID a native grant. The grant carries what the list shows for it. A grant that is unknown or belongs to another member is not found, and no response carries grant material.  An OAuth grant whose provider is outside the requested `vocabulary` is not found.  Problem types: 404 `grant-not-found`; 503 `provider-unavailable`.
-pub fn get_grant(
+/// Returns one of the active human's own credentials of either kind, chosen by its ID: a `pgr_` ID names an OAuth credential and an `agl_` ID a native credential. The credential carries what the list shows for it. A credential that is unknown or belongs to another member is not found, and no response carries credential material.  An OAuth credential whose provider is outside the requested `vocabulary` is not found.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+pub fn get_provider_credential(
     configuration: &configuration::Configuration,
-    grant_id: &str,
+    credential_id: &str,
     vocabulary: Option<i32>,
-) -> Result<models::Grant, Error<GetGrantError>> {
+) -> Result<models::ProviderCredential, Error<GetProviderCredentialError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_grant_id = grant_id;
+    let p_path_credential_id = credential_id;
     let p_query_vocabulary = vocabulary;
 
     let uri_str = format!(
-        "{}/v1/me/grants/{grantId}",
+        "{}/v1/me/provider-credentials/{credentialId}",
         configuration.base_path,
-        grantId = crate::generated::apis::urlencode(p_path_grant_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
@@ -1224,18 +974,18 @@ pub fn get_grant(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::Grant`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredential`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::Grant`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredential`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<GetGrantError> = serde_json::from_str(&content).ok();
+        let entity: Option<GetProviderCredentialError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1244,74 +994,18 @@ pub fn get_grant(
     }
 }
 
-/// The client metadata document of a provider whose OAuth client is `cimd`. Its URL is the client id the deployment presents at that provider, which fetches it without authentication. The answer is the same bytes for every request until the deployment restarts, is cacheable for an hour, and carries no secret. A provider with no row, or whose client is not `cimd`, is a 404.
-pub fn get_grant_o_auth_client_metadata(
-    configuration: &configuration::Configuration,
-    provider: &str,
-) -> Result<models::GrantOAuthClientMetadata, Error<GetGrantOAuthClientMetadataError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_provider = provider;
-
-    let uri_str = format!(
-        "{}/v1/integrations/grants/oauth/clients/{provider}",
-        configuration.base_path,
-        provider = crate::generated::apis::urlencode(p_path_provider)
-    );
-    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::GrantOAuthClientMetadata`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::GrantOAuthClientMetadata`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<GetGrantOAuthClientMetadataError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Returns one of the active human's own consent sessions with its status and reason, its authorization URL while the consent is pending and its callback unclaimed, and the resulting grant once it completed. Session inspection is authoritative for the outcome of a callback. Another member's session, an unknown one, and a malformed session ID are not found. No response carries the consent's state, verifier or grant material.  A session whose provider is outside the requested `vocabulary` is not found.  Problem types: 404 `grant-session-not-found`; 503 `provider-unavailable`.
-pub fn get_grant_session(
+/// Returns one of the active human's own consent sessions with its status and reason, its authorization URL while the consent is pending and its callback unclaimed, and the resulting credential once it completed. Session inspection is authoritative for the outcome of a callback. Another member's session, an unknown one, and a malformed session ID are not found. No response carries the consent's state, verifier or credential material.  A session whose provider is outside the requested `vocabulary` is not found.  Problem types: 404 `credential-session-not-found`; 503 `provider-unavailable`.
+pub fn get_provider_credential_session(
     configuration: &configuration::Configuration,
     session_id: &str,
     vocabulary: Option<i32>,
-) -> Result<models::ProviderGrantSession, Error<GetGrantSessionError>> {
+) -> Result<models::ProviderCredentialSession, Error<GetProviderCredentialSessionError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_path_session_id = session_id;
     let p_query_vocabulary = vocabulary;
 
     let uri_str = format!(
-        "{}/v1/me/grant-sessions/{sessionId}",
+        "{}/v1/me/provider-credential-sessions/{sessionId}",
         configuration.base_path,
         sessionId = crate::generated::apis::urlencode(p_path_session_id)
     );
@@ -1344,18 +1038,18 @@ pub fn get_grant_session(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderGrantSession`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialSession`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderGrantSession`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialSession`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<GetGrantSessionError> = serde_json::from_str(&content).ok();
+        let entity: Option<GetProviderCredentialSessionError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1364,18 +1058,20 @@ pub fn get_grant_session(
     }
 }
 
-/// Deprecated: replaced by `importGrant` (`POST /v1/me/grant-imports`), which stores the same record as a native grant. This route stays served.  Stores a coding agent's own sign-in for one organization the active human is an active member of, sealed in Cloud custody, and answers the new agent login at generation 1. The body names the organization by ID or slug, the provider, an optional label, the record schema version and the material as base64 of at most 32 KiB: for `codex` the text of a Codex `auth.json`, for `claude_code` the token `claude setup-token` prints. Material in any other form, or of a record schema version the provider does not accept, is refused `agent-login-material-invalid`, and no answer repeats it. An organization that is unknown or that the caller is not an active member of is not found. A member holds at most 16 unrevoked agent logins in one organization. A provider the deployment lists no operating system for, or a deployment without the agent-login key, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing organization, provider, label, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the agent login's current state. Reusing the key for another request conflicts.  Problem types: 400 `agent-login-material-invalid`; 409 `quantity-limit-reached`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn import_agent_login(
+/// Stores a coding agent's own sign-in as a native credential for one organization the active human is an active member of, sealed in Cloud custody and answers the credential at generation 1. The body names the organization by ID or slug, the provider, the record schema version and the material as base64 of at most 32 KiB: for `codex` the text of a Codex `auth.json`, for `claude_code` the token `claude setup-token` prints. Material in any other form, or of a record schema version the provider does not accept, is refused `credential-material-invalid`, and no answer repeats it. An organization that is unknown or that the caller is not an active member of is not found. A member holds at most 16 unrevoked native credentials in one organization. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material. An OAuth credential is made by a consent, at `POST /v1/me/provider-credentials`, not here.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing organization, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `quantity-limit-reached`; 503 `provider-unavailable`.
+pub fn import_provider_credential(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
-    import_agent_login_request: models::ImportAgentLoginRequest,
-) -> Result<models::AgentLogin, Error<ImportAgentLoginError>> {
+    import_provider_credential_request: models::ImportProviderCredentialRequest,
+) -> Result<models::ProviderCredential, Error<ImportProviderCredentialError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_header_idempotency_key = idempotency_key;
-    let p_body_import_agent_login_request = import_agent_login_request;
+    let p_body_import_provider_credential_request = import_provider_credential_request;
 
-    let uri_str = format!("{}/v1/me/agent-logins", configuration.base_path);
+    let uri_str = format!(
+        "{}/v1/me/provider-credential-imports",
+        configuration.base_path
+    );
     let mut req_builder = configuration
         .client
         .request(reqwest::Method::POST, &uri_str);
@@ -1387,7 +1083,7 @@ pub fn import_agent_login(
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_import_agent_login_request);
+    req_builder = req_builder.json(&p_body_import_provider_credential_request);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -1406,79 +1102,18 @@ pub fn import_agent_login(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::AgentLogin`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredential`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::AgentLogin`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredential`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ImportAgentLoginError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Stores a coding agent's own sign-in as a native grant for one organization the active human is an active member of, sealed in Cloud custody, and answers the grant at generation 1, with the body, limits of `POST /v1/me/agent-logins` less its label. The body names the organization by ID or slug, the provider, the record schema version and the material as base64 of at most 32 KiB: for `codex` the text of a Codex `auth.json`, for `claude_code` the token `claude setup-token` prints. Material in any other form, or of a record schema version the provider does not accept, is refused `grant-material-invalid`, and no answer repeats it. An organization that is unknown or that the caller is not an active member of is not found. A member holds at most 16 unrevoked native grants in one organization. A provider the deployment lists no operating system for, or a deployment that does not serve native grants, is refused `provider-unavailable`. No response carries material. An OAuth grant is made by a consent, at `POST /v1/me/grants`, not here.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing organization, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the grant's current state. Reusing the key for another request conflicts.  Problem types: 400 `grant-material-invalid`; 409 `quantity-limit-reached`; 503 `provider-unavailable`.
-pub fn import_grant(
-    configuration: &configuration::Configuration,
-    idempotency_key: &str,
-    import_grant_request: models::ImportGrantRequest,
-) -> Result<models::Grant, Error<ImportGrantError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_import_grant_request = import_grant_request;
-
-    let uri_str = format!("{}/v1/me/grant-imports", configuration.base_path);
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_import_grant_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::Grant`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::Grant`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<ImportGrantError> = serde_json::from_str(&content).ok();
+        let entity: Option<ImportProviderCredentialError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1607,26 +1242,13 @@ pub fn link_current_principal_identity(
     }
 }
 
-/// Deprecated: replaced by `listGrants` (`GET /v1/me/grants`) with `kind` `native`, which lists the same records as native grants. This route stays served.  Returns one page of the active human's own agent logins, oldest first by creation time and opaque agent login ID, each with its organization, provider, label, state, generation, record schema version, key version, import time, the authorizations in force and, for each runner with none in force, the authorization that ended last with its removal state. Another member's agent logins are never listed, and no response carries material. The cursor is opaque and may be used only with this operation. A deployment configured without the agent-login key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
-#[deprecated]
-pub fn list_agent_logins(
+/// Returns the providers for which this deployment makes credentials, each with its kind and its display name: every `oauth` provider of the deployment's provider table for which it holds an OAuth application, in table order, then a `native` provider (Claude Code or Codex) for which it lists a target, then, where the deployment is configured with the integration credential key, each `token` service of its table in table order. No other provider is named, and a deployment that serves none of the three kinds answers an empty list. The answer is the deployment's, not the member's: it names no credential and carries no material. A client reads it before a coding agent's sign-in, so that a provider the deployment does not serve is passed over before any provider token is minted.  The list is not paged and has no fixed length: it names as many providers as the deployment serves, and a client passes over a provider or a kind it does not know.
+pub fn list_credential_providers(
     configuration: &configuration::Configuration,
-    limit: Option<i32>,
-    cursor: Option<&str>,
-) -> Result<models::AgentLoginList, Error<ListAgentLoginsError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_query_limit = limit;
-    let p_query_cursor = cursor;
-
-    let uri_str = format!("{}/v1/me/agent-logins", configuration.base_path);
+) -> Result<models::CredentialProviderList, Error<ListCredentialProvidersError>> {
+    let uri_str = format!("{}/v1/me/credential-providers", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
-    if let Some(ref param_value) = p_query_limit {
-        req_builder = req_builder.query(&[("limit", &param_value.to_string())]);
-    }
-    if let Some(ref param_value) = p_query_cursor {
-        req_builder = req_builder.query(&[("cursor", &param_value.to_string())]);
-    }
     if let Some(ref user_agent) = configuration.user_agent {
         req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
     }
@@ -1651,18 +1273,18 @@ pub fn list_agent_logins(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::AgentLoginList`",
+                    "Received `text/plain` content type response that cannot be converted to `models::CredentialProviderList`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::AgentLoginList`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::CredentialProviderList`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ListAgentLoginsError> = serde_json::from_str(&content).ok();
+        let entity: Option<ListCredentialProvidersError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1671,7 +1293,7 @@ pub fn list_agent_logins(
     }
 }
 
-/// Returns only OIDC links belonging to the active principal. Human items include retained email provenance; service workload items omit it. Workload authentication marks its exact issuer-subject current, while a platform credential marks no workload link current. Listing is read-only.  Results are ordered from oldest to newest by creation time and opaque identity-link ID. The cursor is opaque and may be used only with this operation. If the exact authenticating identity is no longer linked when the listing query evaluates authorization, the request is forbidden and no identity metadata is returned.  A human item's grant is left out when its provider is outside the requested `vocabulary`; the link itself is listed.
+/// Returns only OIDC links belonging to the active principal. Human items include retained email provenance; service workload items omit it. Workload authentication marks its exact issuer-subject current, while a platform credential marks no workload link current. Listing is read-only.  Results are ordered from oldest to newest by creation time and opaque identity-link ID. The cursor is opaque and may be used only with this operation. If the exact authenticating identity is no longer linked when the listing query evaluates authorization, the request is forbidden and no identity metadata is returned.  A human item's credential is left out when its provider is outside the requested `vocabulary`; the link itself is listed.
 pub fn list_current_principal_identities(
     configuration: &configuration::Configuration,
     limit: Option<i32>,
@@ -1932,75 +1554,24 @@ pub fn list_current_service_credentials(
     }
 }
 
-/// Returns the providers for which this deployment makes grants, each with its kind and its display name: every `oauth` provider of the deployment's provider table for which it holds an OAuth application, in table order, then a `native` provider (Claude Code or Codex) for which it lists a target, then, where the deployment is configured with the integration credential key, each `token` service of its table in table order. No other provider is named, and a deployment that serves none of the three kinds answers an empty list. The answer is the deployment's, not the member's: it names no grant and carries no material. A client reads it before a coding agent's sign-in, so that a provider the deployment does not serve is passed over before any provider token is minted.  The list is not paged and has no fixed length: it names as many providers as the deployment serves, and a client passes over a provider or a kind it does not know.
-pub fn list_grant_providers(
+/// Returns one page of the uses of one of the active human's own credentials, newest first, each with the run, assignment, organization, provider and time of issue; a use never carries the issued token. A native credential (`agl_`), from which no token is issued, answers an empty page. A credential that is unknown or belongs to another member is not found. The cursor is opaque and may be used only with this operation and credential.  The uses of an OAuth credential whose provider is outside the requested `vocabulary` are not found, as the credential is not.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+pub fn list_provider_credential_uses(
     configuration: &configuration::Configuration,
-) -> Result<models::GrantProviderList, Error<ListGrantProvidersError>> {
-    let uri_str = format!("{}/v1/me/grant-providers", configuration.base_path);
-    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::GrantProviderList`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::GrantProviderList`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<ListGrantProvidersError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Returns one page of the uses of one of the active human's own grants, newest first, each with the run, assignment, organization, provider and time of issue; a use never carries the issued token. A native grant (`agl_`), from which no token is issued, answers an empty page. A grant that is unknown or belongs to another member is not found. The cursor is opaque and may be used only with this operation and grant.  The uses of an OAuth grant whose provider is outside the requested `vocabulary` are not found, as the grant is not.  Problem types: 404 `grant-not-found`; 503 `provider-unavailable`.
-pub fn list_grant_uses(
-    configuration: &configuration::Configuration,
-    grant_id: &str,
+    credential_id: &str,
     limit: Option<i32>,
     cursor: Option<&str>,
     vocabulary: Option<i32>,
-) -> Result<models::ProviderGrantUseList, Error<ListGrantUsesError>> {
+) -> Result<models::ProviderCredentialUseList, Error<ListProviderCredentialUsesError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_grant_id = grant_id;
+    let p_path_credential_id = credential_id;
     let p_query_limit = limit;
     let p_query_cursor = cursor;
     let p_query_vocabulary = vocabulary;
 
     let uri_str = format!(
-        "{}/v1/me/grants/{grantId}/uses",
+        "{}/v1/me/provider-credentials/{credentialId}/uses",
         configuration.base_path,
-        grantId = crate::generated::apis::urlencode(p_path_grant_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
@@ -2037,18 +1608,18 @@ pub fn list_grant_uses(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderGrantUseList`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialUseList`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderGrantUseList`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialUseList`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ListGrantUsesError> = serde_json::from_str(&content).ok();
+        let entity: Option<ListProviderCredentialUsesError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2057,21 +1628,21 @@ pub fn list_grant_uses(
     }
 }
 
-/// Returns one page of the active human's own grants of the requested `kind`: `oauth` grants (a provider of the deployment's provider table), `native` grants (Claude Code and Codex), or `all`, which lists the OAuth grants first and then the native grants. Each kind is listed oldest first by creation time and opaque grant ID. Each grant states its kind, provider, state, generation, creation time and authorizations in force, and what its kind adds: an OAuth grant its identity, scopes, last successful use and the provider-reported expiry of its access and refresh material; a native grant its organization, label, record schema and key versions, import time, each authorization's delivery and report, and its ended authorizations. Another member's grants are never listed, and no response carries grant material.  A request without `kind` is answered as `oauth`; that form is deprecated, and a client names the kind it reads. The cursor is opaque and may be used only with this operation and the `kind` that issued it; a cursor issued for another kind is refused.  A deployment may serve only one kind. `all` then lists the kind it serves, and a cursor positioned in the other kind continues from the next grant the deployment serves. A request for `oauth` or `native` where the deployment does not serve that kind, or for `all` where it serves neither, is refused as unavailable.  An OAuth grant whose provider is outside the requested `vocabulary` is left out, and a page is as full as under any vocabulary. The cursor is independent of `vocabulary`: one issued under one vocabulary continues under another.  Problem types: 503 `provider-unavailable`.
-pub fn list_grants(
+/// Returns one page of the active human's own credentials of the requested `kind`: `oauth` credentials (a provider of the deployment's provider table), `native` credentials (Claude Code and Codex), or `all`, which lists the OAuth credentials first and then the native credentials. Each kind is listed oldest first by creation time and opaque credential ID. Each credential states its kind, provider, state, generation, creation time and authorizations in force, and what its kind adds: an OAuth credential its identity, scopes, last successful use and the provider-reported expiry of its access and refresh material; a native credential its organization, label, record schema and key versions, import time, each authorization's delivery and report, and its ended authorizations. Another member's credentials are never listed, and no response carries credential material.  A request without `kind` is answered as `oauth`; that form is deprecated, and a client names the kind it reads. The cursor is opaque and may be used only with this operation and the `kind` that issued it; a cursor issued for another kind is refused.  A deployment may serve only one kind. `all` then lists the kind it serves, and a cursor positioned in the other kind continues from the next credential the deployment serves. A request for `oauth` or `native` where the deployment does not serve that kind, or for `all` where it serves neither, is refused as unavailable.  An OAuth credential whose provider is outside the requested `vocabulary` is left out, and a page is as full as under any vocabulary. The cursor is independent of `vocabulary`: one issued under one vocabulary continues under another.  Problem types: 503 `provider-unavailable`.
+pub fn list_provider_credentials(
     configuration: &configuration::Configuration,
     kind: Option<&str>,
     limit: Option<i32>,
     cursor: Option<&str>,
     vocabulary: Option<i32>,
-) -> Result<models::GrantList, Error<ListGrantsError>> {
+) -> Result<models::ProviderCredentialList, Error<ListProviderCredentialsError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_query_kind = kind;
     let p_query_limit = limit;
     let p_query_cursor = cursor;
     let p_query_vocabulary = vocabulary;
 
-    let uri_str = format!("{}/v1/me/grants", configuration.base_path);
+    let uri_str = format!("{}/v1/me/provider-credentials", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
     if let Some(ref param_value) = p_query_kind {
@@ -2110,18 +1681,18 @@ pub fn list_grants(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::GrantList`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialList`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::GrantList`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialList`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ListGrantsError> = serde_json::from_str(&content).ok();
+        let entity: Option<ListProviderCredentialsError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2131,16 +1702,16 @@ pub fn list_grants(
 }
 
 /// Returns one page of the active human's own unrevoked integration tokens, oldest first by creation time and opaque token ID, each with its ID, provider, side, version, the member who stored the current version and when, its creation time and its authorizations in force, each with its runner's ID and name and that runner's organization. No answer carries a token, and another member's tokens are never listed. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
-pub fn list_integration_tokens(
+pub fn list_token_credentials(
     configuration: &configuration::Configuration,
     limit: Option<i32>,
     cursor: Option<&str>,
-) -> Result<models::IntegrationTokenList, Error<ListIntegrationTokensError>> {
+) -> Result<models::TokenCredentialList, Error<ListTokenCredentialsError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_query_limit = limit;
     let p_query_cursor = cursor;
 
-    let uri_str = format!("{}/v1/me/integration-tokens", configuration.base_path);
+    let uri_str = format!("{}/v1/me/token-credentials", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
 
     if let Some(ref param_value) = p_query_limit {
@@ -2173,18 +1744,18 @@ pub fn list_integration_tokens(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::IntegrationTokenList`",
+                    "Received `text/plain` content type response that cannot be converted to `models::TokenCredentialList`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::IntegrationTokenList`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::TokenCredentialList`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ListIntegrationTokensError> = serde_json::from_str(&content).ok();
+        let entity: Option<ListTokenCredentialsError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2239,23 +1810,23 @@ pub fn remove_current_principal_identity(
     }
 }
 
-/// Deprecated: replaced by `replaceGrantMaterial` (`POST /v1/me/grants/{grantId}/generations`), which stores the same record's next generation. This route stays served.  Stores new material for one of the active human's own active agent logins as its next generation and answers the agent login. The earlier generation's material is erased; the agent login keeps its ID, organization, provider and authorizations. The body is the record schema version and the material as base64 of at most 32 KiB, in the form of the agent login's provider; material in any other form is refused `agent-login-material-invalid`, and no answer repeats it. An agent login that is unknown, revoked or another member's, or whose owner is no longer an active member of its organization, is not found. A provider the deployment lists no operating system for, or a deployment without the agent-login key, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing agentLoginId, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original response with the agent login's current state. Reusing the key for another request conflicts.  Problem types: 400 `agent-login-material-invalid`; 404 `agent-login-not-found`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn replace_agent_login_material(
+/// Stores new material for one of the active human's own active native credentials as its next generation and answers the credential: the earlier generation's material is erased, and the credential keeps its ID, organization, provider and authorizations. The body is the record schema version and the material as base64 of at most 32 KiB, in the form of the credential's provider; material in any other form is refused `credential-material-invalid`, and no answer repeats it. An ID that names an OAuth credential (`pgr_`) is refused `credential-kind-mismatch`, since an OAuth credential takes its next generation by consent. A native credential that is unknown, revoked or another member's, or whose owner is no longer an active member of its organization, is `credential-not-found`. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 404 `credential-not-found`; 409 `credential-kind-mismatch`; 503 `provider-unavailable`.
+pub fn replace_provider_credential_material(
     configuration: &configuration::Configuration,
-    agent_login_id: &str,
+    credential_id: &str,
     idempotency_key: &str,
-    replace_agent_login_material_request: models::ReplaceAgentLoginMaterialRequest,
-) -> Result<models::AgentLogin, Error<ReplaceAgentLoginMaterialError>> {
+    replace_provider_credential_material_request: models::ReplaceProviderCredentialMaterialRequest,
+) -> Result<models::ProviderCredential, Error<ReplaceProviderCredentialMaterialError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_agent_login_id = agent_login_id;
+    let p_path_credential_id = credential_id;
     let p_header_idempotency_key = idempotency_key;
-    let p_body_replace_agent_login_material_request = replace_agent_login_material_request;
+    let p_body_replace_provider_credential_material_request =
+        replace_provider_credential_material_request;
 
     let uri_str = format!(
-        "{}/v1/me/agent-logins/{agentLoginId}/generations",
+        "{}/v1/me/provider-credentials/{credentialId}/generations",
         configuration.base_path,
-        agentLoginId = crate::generated::apis::urlencode(p_path_agent_login_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration
         .client
@@ -2268,7 +1839,7 @@ pub fn replace_agent_login_material(
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_replace_agent_login_material_request);
+    req_builder = req_builder.json(&p_body_replace_provider_credential_material_request);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -2287,85 +1858,19 @@ pub fn replace_agent_login_material(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::AgentLogin`",
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredential`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::AgentLogin`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredential`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ReplaceAgentLoginMaterialError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Stores new material for one of the active human's own active native grants as its next generation and answers the grant: the earlier generation's material is erased, and the grant keeps its ID, organization, provider and authorizations. The body is the record schema version and the material as base64 of at most 32 KiB, in the form of the grant's provider; material in any other form is refused `grant-material-invalid`, and no answer repeats it. An ID that names an OAuth grant (`pgr_`) is refused `grant-kind-mismatch`, since an OAuth grant takes its next generation by consent. A native grant that is unknown, revoked or another member's, or whose owner is no longer an active member of its organization, is `grant-not-found`. A provider the deployment lists no operating system for, or a deployment that does not serve native grants, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing grantId, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original response with the grant's current state. Reusing the key for another request conflicts.  Problem types: 400 `grant-material-invalid`; 404 `grant-not-found`; 409 `grant-kind-mismatch`; 503 `provider-unavailable`.
-pub fn replace_grant_material(
-    configuration: &configuration::Configuration,
-    grant_id: &str,
-    idempotency_key: &str,
-    replace_grant_material_request: models::ReplaceGrantMaterialRequest,
-) -> Result<models::Grant, Error<ReplaceGrantMaterialError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_grant_id = grant_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_replace_grant_material_request = replace_grant_material_request;
-
-    let uri_str = format!(
-        "{}/v1/me/grants/{grantId}/generations",
-        configuration.base_path,
-        grantId = crate::generated::apis::urlencode(p_path_grant_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_replace_grant_material_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::Grant`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::Grant`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<ReplaceGrantMaterialError> = serde_json::from_str(&content).ok();
+        let entity: Option<ReplaceProviderCredentialMaterialError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2433,102 +1938,6 @@ pub fn request_current_principal_deletion(
     }
 }
 
-/// Deprecated: replaced by `revokeGrant` (`DELETE /v1/me/grants/{grantId}`), which revokes the same record. This route stays served.  Erases the material of one of the active human's own agent logins and ends every authorization of it, answering 204; an agent login already revoked answers 204 too. Only the owner can revoke it. The request accepts no body. An agent login that is unknown or belongs to another member is not found. Revocation serves every provider, whether or not the deployment lists an operating system for it. Revoking in Cloud does not end the session at the provider.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing agentLoginId. Exact replay returns the original 204 response. Reusing the key for another agent login conflicts.  Problem types: 404 `agent-login-not-found`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn revoke_agent_login(
-    configuration: &configuration::Configuration,
-    agent_login_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeAgentLoginError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_agent_login_id = agent_login_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/me/agent-logins/{agentLoginId}",
-        configuration.base_path,
-        agentLoginId = crate::generated::apis::urlencode(p_path_agent_login_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeAgentLoginError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Deprecated: replaced by `revokeGrantAuthorization` (`DELETE /v1/me/grants/{grantId}/authorizations/{authorizationId}`), which ends the same authorizations. This route stays served.  Ends one authorization in force of one of the active human's own agent logins, freeing its runner for another authorization, and answers 204; an authorization already ended answers 204 too. The request accepts no body. An authorization that is unknown, or not on one of the caller's agent logins, is `agent-login-authorization-not-found`. Ending an authorization serves every provider, whether or not the deployment lists an operating system for it.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing agentLoginId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `agent-login-authorization-not-found`; 503 `provider-unavailable`.
-#[deprecated]
-pub fn revoke_agent_login_authorization(
-    configuration: &configuration::Configuration,
-    agent_login_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeAgentLoginAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_agent_login_id = agent_login_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/me/agent-logins/{agentLoginId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        agentLoginId = crate::generated::apis::urlencode(p_path_agent_login_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeAgentLoginAuthorizationError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
 /// Revokes an owned active credential immediately while retaining its ID and digest. The request must have no body and must use a different active platform credential; a credential cannot revoke itself.  Problem types: 403 `platform-credential-required`; 409 `credential-removal-unavailable`.
 pub fn revoke_current_service_credential(
     configuration: &configuration::Configuration,
@@ -2575,20 +1984,20 @@ pub fn revoke_current_service_credential(
     }
 }
 
-/// Revokes one of the active human's own grants of either kind, chosen by its ID, and answers 204; an already revoked grant answers 204 too. The request accepts no body. A grant that is unknown or belongs to another member is not found. No response carries grant material.  An OAuth grant (`pgr_`) is erased in custody, with every authorization of it ended, and then revoked at the provider where the provider offers revocation, best effort; the answer is 204 whatever the provider answers. A native grant (`agl_`) has its material erased and every authorization of it ended, and a graceful stop of the runs each authorized runner holds is requested, as `DELETE /v1/me/agent-logins/{agentLoginId}` does; it serves every provider, whether or not the deployment lists an operating system for it, and does not end the session at the provider. A deployment that does not serve the grant's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing grantId. Exact replay returns the original 204 response. Reusing the key for another grant conflicts.  Problem types: 404 `grant-not-found`; 503 `provider-unavailable`.
-pub fn revoke_grant(
+/// Revokes one of the active human's own credentials of either kind, chosen by its ID, and answers 204; an already revoked credential answers 204 too. The request accepts no body. A credential that is unknown or belongs to another member is not found. No response carries credential material.  An OAuth credential (`pgr_`) is erased in custody, with every authorization of it ended, and then revoked at the provider where the provider offers revocation, best effort; the answer is 204 whatever the provider answers. A native credential (`agl_`) has its material erased and every authorization of it ended, and a graceful stop of the runs each authorized runner holds is requested. It serves every provider, whether or not the deployment lists an operating system for it, and does not end the session at the provider. A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another credential conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+pub fn revoke_provider_credential(
     configuration: &configuration::Configuration,
-    grant_id: &str,
+    credential_id: &str,
     idempotency_key: &str,
-) -> Result<(), Error<RevokeGrantError>> {
+) -> Result<(), Error<RevokeProviderCredentialError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_grant_id = grant_id;
+    let p_path_credential_id = credential_id;
     let p_header_idempotency_key = idempotency_key;
 
     let uri_str = format!(
-        "{}/v1/me/grants/{grantId}",
+        "{}/v1/me/provider-credentials/{credentialId}",
         configuration.base_path,
-        grantId = crate::generated::apis::urlencode(p_path_grant_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration
         .client
@@ -2611,7 +2020,7 @@ pub fn revoke_grant(
         Ok(())
     } else {
         let content = resp.text()?;
-        let entity: Option<RevokeGrantError> = serde_json::from_str(&content).ok();
+        let entity: Option<RevokeProviderCredentialError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2620,22 +2029,22 @@ pub fn revoke_grant(
     }
 }
 
-/// Ends one authorization in force of one of the active human's own grants of either kind and answers 204; an authorization already ended answers 204 too. The request accepts no body. An authorization that is unknown, not on one of the caller's grants, or of the other kind than its grant (an `aga_` ID under a `pgr_` grant, or a `pga_` ID under an `agl_` grant) is `grant-authorization-not-found`.  Ending a native grant's pool authorization ends the holds of its runners that have no authorization of their own and requests a graceful stop of the runs those runners hold. Ending a runner's own authorization while its pool still covers it keeps the login there and requests no stop. Ending its last authorization frees the runner for another login and requests a graceful stop of the runs it holds. Ending an OAuth grant's runner or pool authorization requests no stop. A token already issued expires on its own lifetime. The next issue requires a remaining authorization covering the runner.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing grantId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `grant-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_grant_authorization(
+/// Ends one authorization in force of one of the active human's own credentials of either kind and answers 204; an authorization already ended answers 204 too. The request accepts no body. An authorization that is unknown, not on one of the caller's credentials, or of the other kind than its credential (an `aga_` ID under a `pgr_` credential, or a `pga_` ID under an `agl_` credential) is `credential-authorization-not-found`.  Ending a native credential's pool authorization ends the holds of its runners that have no authorization of their own and requests a graceful stop of the runs those runners hold. Ending a runner's own authorization while its pool still covers it keeps the login there and requests no stop. Ending its last authorization frees the runner for another login and requests a graceful stop of the runs it holds. Ending an OAuth credential's runner or pool authorization requests no stop. A token already issued expires on its own lifetime. The next issue requires a remaining authorization covering the runner.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
+pub fn revoke_provider_credential_authorization(
     configuration: &configuration::Configuration,
-    grant_id: &str,
+    credential_id: &str,
     authorization_id: &str,
     idempotency_key: &str,
-) -> Result<(), Error<RevokeGrantAuthorizationError>> {
+) -> Result<(), Error<RevokeProviderCredentialAuthorizationError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_grant_id = grant_id;
+    let p_path_credential_id = credential_id;
     let p_path_authorization_id = authorization_id;
     let p_header_idempotency_key = idempotency_key;
 
     let uri_str = format!(
-        "{}/v1/me/grants/{grantId}/authorizations/{authorizationId}",
+        "{}/v1/me/provider-credentials/{credentialId}/authorizations/{authorizationId}",
         configuration.base_path,
-        grantId = crate::generated::apis::urlencode(p_path_grant_id),
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id),
         authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
     );
     let mut req_builder = configuration
@@ -2659,7 +2068,8 @@ pub fn revoke_grant_authorization(
         Ok(())
     } else {
         let content = resp.text()?;
-        let entity: Option<RevokeGrantAuthorizationError> = serde_json::from_str(&content).ok();
+        let entity: Option<RevokeProviderCredentialAuthorizationError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2668,20 +2078,20 @@ pub fn revoke_grant_authorization(
     }
 }
 
-/// Revokes one of the active human's own integration tokens and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, every authorization of it ends and it is no longer listed; a token stored for the same provider afterwards is a new record at version 1. Revoking serves every provider, whether or not the deployment's table still holds it. Revoking a token in Cloud does not end it at its service. A token that is unknown, another member's or an organization's is `integration-token-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing integrationTokenId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `integration-token-not-found`; 503 `provider-unavailable`.
-pub fn revoke_integration_token(
+/// Revokes one of the active human's own token credentials and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, every authorization of it ends and it is no longer listed; a token stored for the same provider afterwards is a new record at version 1. Revoking serves every provider, whether or not the deployment's table still holds it. Revoking a token in Cloud does not end it at its service. A token that is unknown, another member's or an organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+pub fn revoke_token_credential(
     configuration: &configuration::Configuration,
-    integration_token_id: &str,
+    credential_id: &str,
     idempotency_key: &str,
-) -> Result<(), Error<RevokeIntegrationTokenError>> {
+) -> Result<(), Error<RevokeTokenCredentialError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_integration_token_id = integration_token_id;
+    let p_path_credential_id = credential_id;
     let p_header_idempotency_key = idempotency_key;
 
     let uri_str = format!(
-        "{}/v1/me/integration-tokens/{integrationTokenId}",
+        "{}/v1/me/token-credentials/{credentialId}",
         configuration.base_path,
-        integrationTokenId = crate::generated::apis::urlencode(p_path_integration_token_id)
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
     );
     let mut req_builder = configuration
         .client
@@ -2704,7 +2114,7 @@ pub fn revoke_integration_token(
         Ok(())
     } else {
         let content = resp.text()?;
-        let entity: Option<RevokeIntegrationTokenError> = serde_json::from_str(&content).ok();
+        let entity: Option<RevokeTokenCredentialError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2713,22 +2123,22 @@ pub fn revoke_integration_token(
     }
 }
 
-/// Ends one authorization in force of one of the active human's own integration tokens and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one serves every provider, whether or not the deployment's table still holds it, and asks no run to stop. An authorization that is unknown or not on one of the caller's tokens is `integration-token-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing integrationTokenId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `integration-token-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_integration_token_authorization(
+/// Ends one authorization in force of one of the active human's own token credentials and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one serves every provider, whether or not the deployment's table still holds it, and asks no run to stop. An authorization that is unknown or not on one of the caller's tokens is `credential-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
+pub fn revoke_token_credential_authorization(
     configuration: &configuration::Configuration,
-    integration_token_id: &str,
+    credential_id: &str,
     authorization_id: &str,
     idempotency_key: &str,
-) -> Result<(), Error<RevokeIntegrationTokenAuthorizationError>> {
+) -> Result<(), Error<RevokeTokenCredentialAuthorizationError>> {
     // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_integration_token_id = integration_token_id;
+    let p_path_credential_id = credential_id;
     let p_path_authorization_id = authorization_id;
     let p_header_idempotency_key = idempotency_key;
 
     let uri_str = format!(
-        "{}/v1/me/integration-tokens/{integrationTokenId}/authorizations/{authorizationId}",
+        "{}/v1/me/token-credentials/{credentialId}/authorizations/{authorizationId}",
         configuration.base_path,
-        integrationTokenId = crate::generated::apis::urlencode(p_path_integration_token_id),
+        credentialId = crate::generated::apis::urlencode(p_path_credential_id),
         authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
     );
     let mut req_builder = configuration
@@ -2752,7 +2162,7 @@ pub fn revoke_integration_token_authorization(
         Ok(())
     } else {
         let content = resp.text()?;
-        let entity: Option<RevokeIntegrationTokenAuthorizationError> =
+        let entity: Option<RevokeTokenCredentialAuthorizationError> =
             serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
@@ -2820,17 +2230,17 @@ pub fn signup_human(
     }
 }
 
-/// Stores the active human's token for one token service of the deployment's provider table, held sealed in Cloud custody, and answers 201 with the token's record at version 1. The body names the provider, the token and, optionally, `replace`. A token is 1 to 4096 printable ASCII characters without a space; any other is refused `integration-token-invalid`, and no answer repeats it. Cloud does not present the token to its service.  Where the member already holds an unrevoked token of the provider, a request without `replace` true is refused `integration-token-exists` with nothing changed, and one with it stores the new token as the next version and answers 200: the record keeps its ID and its authorizations, the earlier version's token is erased, and `connectedBy` and `connectedAt` become the caller and that moment. `replace` true where the member holds none stores version 1.  A provider that is not a token service of the deployment's table, an OAuth provider's included, and every request to a deployment without the integration credential key, is refused `provider-unavailable` and changes nothing.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing provider, replace and a keyed digest of the token. Exact replay returns the original status with the token's record as it now is. Reusing the key for another request conflicts.  Problem types: 400 `integration-token-invalid`; 409 `integration-token-exists`; 503 `provider-unavailable`.
-pub fn store_integration_token(
+/// Stores the active human's token for one token service of the deployment's provider table, held sealed in Cloud custody, and answers 201 with the token's record at version 1. The body names the provider, the token and, optionally, `replace`. A token is 1 to 4096 printable ASCII characters without a space; any other is refused `credential-material-invalid`, and no answer repeats it. Cloud does not present the token to its service.  Where the member already holds an unrevoked token of the provider, a request without `replace` true is refused `credential-exists` with nothing changed, and one with it stores the new token as the next version and answers 200: the record keeps its ID and its authorizations, the earlier version's token is erased, and `connectedBy` and `connectedAt` become the caller and that moment. `replace` true where the member holds none stores version 1.  A provider that is not a token service of the deployment's table, an OAuth provider's included, and every request to a deployment without the integration credential key, is refused `provider-unavailable` and changes nothing.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing provider, replace and a keyed digest of the token. Exact replay returns the original status with the token's record as it now is. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `credential-exists`; 503 `provider-unavailable`.
+pub fn store_token_credential(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
-    store_integration_token_request: models::StoreIntegrationTokenRequest,
-) -> Result<models::IntegrationToken, Error<StoreIntegrationTokenError>> {
+    store_token_credential_request: models::StoreTokenCredentialRequest,
+) -> Result<models::TokenCredential, Error<StoreTokenCredentialError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_header_idempotency_key = idempotency_key;
-    let p_body_store_integration_token_request = store_integration_token_request;
+    let p_body_store_token_credential_request = store_token_credential_request;
 
-    let uri_str = format!("{}/v1/me/integration-tokens", configuration.base_path);
+    let uri_str = format!("{}/v1/me/token-credentials", configuration.base_path);
     let mut req_builder = configuration
         .client
         .request(reqwest::Method::POST, &uri_str);
@@ -2842,7 +2252,7 @@ pub fn store_integration_token(
     if let Some(ref token) = configuration.bearer_access_token {
         req_builder = req_builder.bearer_auth(token.to_owned());
     };
-    req_builder = req_builder.json(&p_body_store_integration_token_request);
+    req_builder = req_builder.json(&p_body_store_token_credential_request);
 
     let req = req_builder.build()?;
     let resp = configuration.client.execute(req)?;
@@ -2861,18 +2271,18 @@ pub fn store_integration_token(
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
             ContentType::Text => {
                 return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::IntegrationToken`",
+                    "Received `text/plain` content type response that cannot be converted to `models::TokenCredential`",
                 )));
             }
             ContentType::Unsupported(unknown_type) => {
                 return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::IntegrationToken`"
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::TokenCredential`"
                 ))));
             }
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<StoreIntegrationTokenError> = serde_json::from_str(&content).ok();
+        let entity: Option<StoreTokenCredentialError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

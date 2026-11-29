@@ -27,9 +27,9 @@ pub struct RunTriggerDelivery {
     pub revision: i32,
     #[serde(rename = "triggerName")]
     pub trigger_name: String,
-    /// The Linear connection the event arrived on.
-    #[serde(rename = "connectionId")]
-    pub connection_id: String,
+    /// The Linear integration the event arrived on.
+    #[serde(rename = "integrationId")]
+    pub integration_id: String,
     #[serde(rename = "eventName")]
     pub event_name: EventName,
     #[serde(rename = "event")]
@@ -63,7 +63,7 @@ impl RunTriggerDelivery {
         definition_id: String,
         revision: i32,
         trigger_name: String,
-        connection_id: String,
+        integration_id: String,
         event_name: EventName,
         event: models::WorkflowDefinitionEvaluationEvent,
         claim: models::RunTriggerDeliveryClaim,
@@ -80,7 +80,7 @@ impl RunTriggerDelivery {
             definition_id,
             revision,
             trigger_name,
-            connection_id,
+            integration_id,
             event_name,
             event: Box::new(event),
             claim: Box::new(claim),

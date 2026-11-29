@@ -202,14 +202,14 @@ pub enum ReasonCode {
     RunLinearLifecycleUpdateReasonCodeTriggerDeleted,
     #[serde(rename = "grant_replaced")]
     RunLinearLifecycleUpdateReasonCodeGrantReplaced,
-    #[serde(rename = "connection_disconnected")]
-    RunLinearLifecycleUpdateReasonCodeConnectionDisconnected,
-    #[serde(rename = "connection_deleted")]
-    RunLinearLifecycleUpdateReasonCodeConnectionDeleted,
-    #[serde(rename = "connection_revoked")]
-    RunLinearLifecycleUpdateReasonCodeConnectionRevoked,
-    #[serde(rename = "connection_recovery_required")]
-    RunLinearLifecycleUpdateReasonCodeConnectionRecoveryRequired,
+    #[serde(rename = "integration_disconnected")]
+    RunLinearLifecycleUpdateReasonCodeIntegrationDisconnected,
+    #[serde(rename = "integration_deleted")]
+    RunLinearLifecycleUpdateReasonCodeIntegrationDeleted,
+    #[serde(rename = "integration_revoked")]
+    RunLinearLifecycleUpdateReasonCodeIntegrationRevoked,
+    #[serde(rename = "integration_needs_attention")]
+    RunLinearLifecycleUpdateReasonCodeIntegrationNeedsAttention,
     #[serde(rename = "write_permission_lost")]
     RunLinearLifecycleUpdateReasonCodeWritePermissionLost,
     #[serde(rename = "team_access_lost")]

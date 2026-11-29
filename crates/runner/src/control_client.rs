@@ -176,13 +176,13 @@ mod tests {
     use std::thread;
 
     use super::{
-        RequestFailure, request_assignment, request_kept, request_overview, request_prune,
+        RequestFailure, request, request_assignment, request_kept, request_overview, request_prune,
     };
     use crate::control_protocol::{
-        AssignmentAnswer, AssignmentQuery, ControlError, OverviewAnswer, OverviewRunElement,
-        ProtocolFailure, PruneAnswer, PruneScope, decode_assignment_response, decode_kept_response,
-        decode_overview_response, decode_prune_response, encode_assignment_response,
-        encode_overview_response,
+        AssignmentAnswer, AssignmentQuery, ControlError, Operation, OverviewAnswer,
+        OverviewRunElement, ProtocolFailure, PruneAnswer, PruneScope, decode_assignment_response,
+        decode_kept_response, decode_overview_response, decode_prune_response, decode_response,
+        encode_assignment_response, encode_overview_response,
     };
 
     fn fixture(path: &str) -> Vec<u8> {
@@ -230,6 +230,36 @@ mod tests {
             b"{\"schemaVersion\":1,\"operation\":\"overview\"}\n"
         );
         assert_eq!(answered, Ok(decode_overview_response(&idle).unwrap()));
+    }
+
+    #[test]
+    fn a_version_one_overview_is_refused_by_the_client() {
+        let bytes = fixture("invalid/version-one-overview-response.json");
+        let (answered, _) = exchange(bytes);
+        assert_eq!(
+            answered,
+            Err(RequestFailure::Protocol(ProtocolFailure::Invalid))
+        );
+    }
+
+    #[test]
+    fn a_version_two_overview_reports_credentials() {
+        let (answered, _) = exchange(fixture("valid/overview-response.json"));
+        let OverviewAnswer::Overview(overview) = answered.unwrap() else {
+            panic!("the version two overview was refused");
+        };
+        let credentials = overview.agent_logins.expect("credential readiness");
+        assert_eq!(credentials.providers.len(), 2);
+    }
+
+    #[test]
+    fn a_sync_request_and_its_credentials_answer_match_the_fixtures() {
+        let synced = fixture("valid/credentials-synced-response.json");
+        let (answered, received) = exchange_with(synced.clone(), |socket| {
+            request(socket, Operation::SyncAgentLogins)
+        });
+        assert_eq!(received, fixture("valid/sync-credentials-request.json"));
+        assert_eq!(answered, Ok(decode_response(&synced).unwrap()));
     }
 
     // A serving process of an earlier release refuses the operation, which is

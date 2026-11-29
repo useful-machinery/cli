@@ -1,4 +1,4 @@
-//! `useful org integration` acting on the organization's token of a token service and on a
+//! `useful org credential` acting on the organization's token of a token service and on a
 //! runner's authorization for one of the organization's connections in one project. The
 //! connection cases themselves are in `connection`, `github` and `gitlab`.
 
@@ -26,41 +26,42 @@ const LINEAR_CONNECTION_ID: &str = "lcn_01k0z6r1w8f4jy2m7q9v3x5abc";
 const NEW_AUTHORIZATION_ID: &str = "ita_01k0z6r1w8f4jy2m7q9v3x5abf";
 
 const LIST_ACME_TOKENS: &str =
-    "GET /api/v1/organizations/acme/integration-tokens?limit=200 HTTP/1.1";
-const STORE_ACME_TOKEN: &str = "POST /api/v1/organizations/acme/integration-tokens HTTP/1.1";
+    "GET /api/v1/organizations/acme/token-credentials?limit=200 HTTP/1.1";
+const STORE_ACME_TOKEN: &str = "POST /api/v1/organizations/acme/token-credentials HTTP/1.1";
 const REVOKE_ACME_TOKEN: &str =
-    "DELETE /api/v1/organizations/acme/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-const AUTHORIZE_ACME_TOKEN: &str = "POST /api/v1/organizations/acme/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
-const DEAUTHORIZE_ACME_TOKEN: &str = "DELETE /api/v1/organizations/acme/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/ita_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+    "DELETE /api/v1/organizations/acme/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+const AUTHORIZE_ACME_TOKEN: &str = "POST /api/v1/organizations/acme/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+const DEAUTHORIZE_ACME_TOKEN: &str = "DELETE /api/v1/organizations/acme/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/ita_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 const READ_ACME_DIRECTORY: &str = "GET /api/v1/organizations/acme/memberships?limit=200 HTTP/1.1";
-const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/integration-tokens?limit=200 HTTP/1.1";
+const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/token-credentials?limit=200 HTTP/1.1";
 const AUTHORIZE_MEMBER_TOKEN: &str =
-    "POST /api/v1/me/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+    "POST /api/v1/me/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
 const LIST_ACME_INSTALLATIONS: &str =
     "GET /api/v1/organizations/acme/github/installations HTTP/1.1";
 const LIST_ACME_GITLAB: &str =
-    "GET /api/v1/organizations/acme/connections/gitlab?limit=100 HTTP/1.1";
+    "GET /api/v1/organizations/acme/integrations/gitlab?limit=100 HTTP/1.1";
 const LIST_ACME_LINEAR: &str =
-    "GET /api/v1/organizations/acme/connections/linear?limit=100 HTTP/1.1";
-const LIST_ACME_SLACK: &str = "GET /api/v1/organizations/acme/connections/slack?limit=100 HTTP/1.1";
+    "GET /api/v1/organizations/acme/integrations/linear?limit=100 HTTP/1.1";
+const LIST_ACME_SLACK: &str =
+    "GET /api/v1/organizations/acme/integrations/slack?limit=100 HTTP/1.1";
 const LIST_ACME_AUTHORIZATIONS: &str =
-    "GET /api/v1/organizations/acme/connection-authorizations?limit=200 HTTP/1.1";
+    "GET /api/v1/organizations/acme/integration-authorizations?limit=200 HTTP/1.1";
 const AUTHORIZE_ACME_CONNECTION: &str =
-    "POST /api/v1/organizations/acme/connection-authorizations HTTP/1.1";
-const LIST_ACME_PROJECT_AUTHORIZATIONS: &str = "GET /api/v1/organizations/acme/connection-authorizations?limit=200&projectId=prj_01k0z6r1w8f4jy2m7q9v3x5abc&provider=github HTTP/1.1";
-const LIST_ACME_RUNNER_AUTHORIZATIONS: &str = "GET /api/v1/organizations/acme/connection-authorizations?limit=200&projectId=prj_01k0z6r1w8f4jy2m7q9v3x5abc&runnerId=rnr_01k0z6r1w8f4jy2m7q9v3x5abc&provider=github HTTP/1.1";
-const LIST_ACME_RUNNER_CONNECTION_AUTHORIZATIONS: &str = "GET /api/v1/organizations/acme/connection-authorizations?limit=200&projectId=prj_01k0z6r1w8f4jy2m7q9v3x5abc&runnerId=rnr_01k0z6r1w8f4jy2m7q9v3x5abc&provider=github&connectionId=ghi_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-const END_ACME_CONNECTION_AUTHORIZATION: &str = "DELETE /api/v1/organizations/acme/connection-authorizations/cna_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+    "POST /api/v1/organizations/acme/integration-authorizations HTTP/1.1";
+const LIST_ACME_PROJECT_AUTHORIZATIONS: &str = "GET /api/v1/organizations/acme/integration-authorizations?limit=200&projectId=prj_01k0z6r1w8f4jy2m7q9v3x5abc&provider=github HTTP/1.1";
+const LIST_ACME_RUNNER_AUTHORIZATIONS: &str = "GET /api/v1/organizations/acme/integration-authorizations?limit=200&projectId=prj_01k0z6r1w8f4jy2m7q9v3x5abc&runnerId=rnr_01k0z6r1w8f4jy2m7q9v3x5abc&provider=github HTTP/1.1";
+const LIST_ACME_RUNNER_CONNECTION_AUTHORIZATIONS: &str = "GET /api/v1/organizations/acme/integration-authorizations?limit=200&projectId=prj_01k0z6r1w8f4jy2m7q9v3x5abc&runnerId=rnr_01k0z6r1w8f4jy2m7q9v3x5abc&provider=github&integrationId=ghi_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+const END_ACME_CONNECTION_AUTHORIZATION: &str = "DELETE /api/v1/organizations/acme/integration-authorizations/cna_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 const LIST_RUNNERS_OF_ACME: &str =
     "GET /api/v1/organizations/acme/runner-registrations?limit=200 HTTP/1.1";
 const READ_ACME: &str = "GET /api/v1/organizations/acme HTTP/1.1";
 
-/// Runs `useful org integration args --org acme`, whose output carries no token.
+/// Runs `useful org credential args --org acme`, whose output carries no token.
 fn org(server: &ScriptedServer, credential: &Path, args: &[&str]) -> Output {
     run_with_input(server, credential, args, b"")
 }
 
-/// Runs `useful org integration args --org acme` with `input` on standard input, which is no
+/// Runs `useful org credential args --org acme` with `input` on standard input, which is no
 /// terminal.
 fn run_with_input(
     server: &ScriptedServer,
@@ -68,7 +69,7 @@ fn run_with_input(
     args: &[&str],
     input: &[u8],
 ) -> Output {
-    let mut arguments = vec!["org", "integration"];
+    let mut arguments = vec!["org", "credential"];
     arguments.extend_from_slice(args);
     arguments.extend(["--org", "acme", "--allow-insecure-http"]);
     let environment = deployment_environment_with_issuer(
@@ -121,7 +122,10 @@ fn acme_mergify(version: i64) -> serde_json::Value {
     serde_json::json!({
         "id": TOKEN_ID,
         "provider": "mergify",
-        "side": "org",
+        "owner": "organization",
+        "state": "active",
+        "custody": "stored",
+        "audience": "all_runs",
         "organizationId": ORGANIZATION_ID,
         "version": version,
         "connectedBy": PRINCIPAL_ID,
@@ -143,7 +147,10 @@ fn acme_buildkite() -> serde_json::Value {
     serde_json::json!({
         "id": BUILDKITE_TOKEN_ID,
         "provider": "buildkite",
-        "side": "org",
+        "owner": "organization",
+        "state": "active",
+        "custody": "stored",
+        "audience": "all_runs",
         "organizationId": ORGANIZATION_ID,
         "version": 2,
         "connectedBy": OTHER_PRINCIPAL_ID,
@@ -232,9 +239,12 @@ fn connect_stores_the_organizations_token_and_reconnect_stores_its_next_version(
     );
     let document = one_document(&connected);
     assert_eq!(document["outcome"], "connected", "{document}");
-    assert_eq!(document["token"]["side"], "org", "{document}");
     assert_eq!(
-        document["token"]["organization"],
+        document["credential"]["owner"], "organization",
+        "{document}"
+    );
+    assert_eq!(
+        document["credential"]["organization"],
         serde_json::json!({"id": ORGANIZATION_ID, "slug": "acme"}),
         "{document}"
     );
@@ -271,7 +281,7 @@ fn connect_stores_the_organizations_token_and_reconnect_stores_its_next_version(
     assert_eq!(held.status.code(), Some(2));
     assert!(held.stdout.is_empty());
     assert!(
-        stderr(&held).contains("useful org integration reconnect mergify"),
+        stderr(&held).contains("useful org credential reconnect mergify"),
         "{}",
         stderr(&held)
     );
@@ -316,17 +326,17 @@ fn connect_stores_the_organizations_token_and_reconnect_stores_its_next_version(
         [READ_SERVED, LIST_ACME_TOKENS, READ_SERVED, LIST_ACME_TOKENS]
     );
     assert_eq!(not_held.status.code(), Some(1), "{}", stderr(&not_held));
-    assert_eq!(one_document(&not_held)["outcome"], "token_not_found");
+    assert_eq!(one_document(&not_held)["outcome"], "credential_not_found");
     assert_eq!(not_held_human.status.code(), Some(1));
     assert!(
-        stderr(&not_held_human).contains("useful org integration connect mergify"),
+        stderr(&not_held_human).contains("useful org credential connect mergify"),
         "{}",
         stderr(&not_held_human)
     );
     let document = one_document(&replaced);
     assert_eq!(document["outcome"], "replaced", "{document}");
-    assert_eq!(document["token"]["id"], TOKEN_ID, "{document}");
-    assert_eq!(document["token"]["version"], 2, "{document}");
+    assert_eq!(document["credential"]["id"], TOKEN_ID, "{document}");
+    assert_eq!(document["credential"]["version"], 2, "{document}");
 
     // A name served as no token service is refused naming those that are, once the served read
     // is made; a connection's option and a token's are refused for the other before any request.
@@ -402,7 +412,8 @@ fn each_leaf_acts_on_the_organizations_token_through_its_routes() {
         serving_tokens(),
         tokens(&[{
             let mut token = acme_mergify(1);
-            token["side"] = "member".into();
+            token["owner"] = "member".into();
+            token["audience"] = "owner_runs".into();
             token.as_object_mut().unwrap().remove("organizationId");
             token
         }]),
@@ -470,7 +481,7 @@ fn each_leaf_acts_on_the_organizations_token_through_its_routes() {
             LIST_ACME_TOKENS,
             LIST_ACME_RUNNERS,
             LIST_ACME_TOKENS,
-            "POST /api/v1/organizations/acme/integration-tokens/itk_01k0z6r1w8f4jy2m7q9v3x5abd/authorizations HTTP/1.1",
+            "POST /api/v1/organizations/acme/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abd/authorizations HTTP/1.1",
             LIST_EVERY_KIND,
             READ_SERVED,
             LIST_MEMBER_TOKENS,
@@ -480,7 +491,7 @@ fn each_leaf_acts_on_the_organizations_token_through_its_routes() {
     assert_eq!(revoked.status.code(), Some(0), "{}", stderr(&revoked));
     let document = json_output(&revoked);
     assert_eq!(document["outcome"], "revoked", "{document}");
-    assert_eq!(document["side"], "org", "{document}");
+    assert_eq!(document["owner"], "organization", "{document}");
     assert_eq!(
         authorized_run.status.code(),
         Some(0),
@@ -495,13 +506,13 @@ fn each_leaf_acts_on_the_organizations_token_through_its_routes() {
     );
     let document = json_output(&deauthorized);
     assert_eq!(document["outcome"], "deauthorized", "{document}");
-    assert_eq!(document["integrationTokenId"], TOKEN_ID, "{document}");
+    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
 
     // Given no runner, the organization's runners the token is not authorized for are named.
     assert_eq!(offered.status.code(), Some(2), "{}", stderr(&offered));
     let document = json_output(&offered);
     assert_eq!(document["outcome"], "runner_required", "{document}");
-    assert_eq!(document["integrationTokenId"], TOKEN_ID, "{document}");
+    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
     let runners: Vec<_> = document["runners"]
         .as_array()
         .unwrap()
@@ -512,15 +523,25 @@ fn each_leaf_acts_on_the_organizations_token_through_its_routes() {
 
     assert_eq!(every.status.code(), Some(0), "{}", stderr(&every));
     let document = json_output(&every);
-    assert_eq!(document["grants"], serde_json::json!([]), "{document}");
     assert_eq!(
-        document["tokens"][0]["integrationTokenId"], BUILDKITE_TOKEN_ID,
+        document["providerCredentials"],
+        serde_json::json!([]),
         "{document}"
     );
-    assert_eq!(document["tokens"][0]["side"], "org", "{document}");
-    assert_eq!(document["tokens"][0]["outcome"], "authorized", "{document}");
     assert_eq!(
-        document["tokens"][0]["organizationId"], ORGANIZATION_ID,
+        document["tokenCredentials"][0]["credentialId"], BUILDKITE_TOKEN_ID,
+        "{document}"
+    );
+    assert_eq!(
+        document["tokenCredentials"][0]["owner"], "organization",
+        "{document}"
+    );
+    assert_eq!(
+        document["tokenCredentials"][0]["outcome"], "authorized",
+        "{document}"
+    );
+    assert_eq!(
+        document["tokenCredentials"][0]["organizationId"], ORGANIZATION_ID,
         "{document}"
     );
 
@@ -607,7 +628,7 @@ fn a_refusal_ends_the_leaf_and_a_token_the_organization_lacks_is_not_found() {
         assert!(output.stdout.is_empty(), "{}", stderr(output));
     }
     assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
-    assert_eq!(json_output(&missing)["outcome"], "token_not_found");
+    assert_eq!(json_output(&missing)["outcome"], "credential_not_found");
 }
 
 /// One page of acme's GitHub App installations in `states`, the first on the account `acme` and
@@ -642,8 +663,8 @@ fn connection_authorization(
         "projectName": "Website",
         "runnerId": runner_id,
         "runnerName": "bravo",
-        "connectionId": connection_id,
-        "connectionAccount": "acme",
+        "integrationId": connection_id,
+        "integrationAccount": "acme",
         "repository": "acme/website",
         "runs": "app",
         "authorizedBy": PRINCIPAL_ID,
@@ -757,13 +778,13 @@ fn globex_reads() -> Vec<Vec<u8>> {
 /// What Cloud answers of the authorization of acme's second installation, on `globex`.
 fn globex_authorization(runs: &str) -> serde_json::Value {
     serde_json::json!({
-        "connectionAccount": "globex",
+        "integrationAccount": "globex",
         "repository": "globex/website",
         "runs": runs
     })
 }
 
-/// `useful org integration args --org acme`, to run on a terminal as the leader of a new session
+/// `useful org credential args --org acme`, to run on a terminal as the leader of a new session
 /// whose controlling terminal is its standard input, from a remote shell so that no browser is
 /// opened. The CLI test environment includes Python.
 fn org_on_terminal(server: &ScriptedServer, credential: &Path, args: &[&str]) -> Command {
@@ -775,7 +796,7 @@ fn org_on_terminal(server: &ScriptedServer, credential: &Path, args: &[&str]) ->
              fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.argv[1], sys.argv[1:])",
             crate::executable().to_str().unwrap(),
             "org",
-            "integration",
+            "credential",
         ])
         .args(args)
         .args(["--org", "acme", "--allow-insecure-http"]);
@@ -824,7 +845,7 @@ fn no_authorizations() -> Vec<u8> {
     json_http_response("200 OK", serde_json::json!({"items": []}))
 }
 
-/// Runs `useful org integration LEAF args --project PROJECT --org acme`.
+/// Runs `useful org credential LEAF args --project PROJECT --org acme`.
 fn in_project(leaf: &str, server: &ScriptedServer, credential: &Path, args: &[&str]) -> Output {
     org(
         server,
@@ -886,9 +907,9 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
         authorization["scope"]["github"]["appSlug"],
         "useful-machinery"
     );
-    let token = &document["tokens"][0];
+    let token = &document["tokenCredentials"][0];
     assert_eq!(token["id"], BUILDKITE_TOKEN_ID, "{document}");
-    assert_eq!(token["side"], "org", "{document}");
+    assert_eq!(token["owner"], "organization", "{document}");
     assert_eq!(token["connectedByName"], OTHER_PRINCIPAL_NAME, "{document}");
     assert_eq!(token["organization"]["slug"], "acme", "{document}");
 
@@ -950,7 +971,7 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
         document["items"][0].get("authorizations").is_none(),
         "{document}"
     );
-    assert_eq!(document["tokens"], serde_json::json!([]));
+    assert_eq!(document["tokenCredentials"], serde_json::json!([]));
 }
 
 #[test]
@@ -968,9 +989,12 @@ fn show_shows_the_organizations_token_or_a_connection_with_its_authorizations() 
     assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
     let document = json_output(&shown);
     assert_eq!(document["outcome"], "shown", "{document}");
-    assert_eq!(document["token"]["id"], BUILDKITE_TOKEN_ID, "{document}");
     assert_eq!(
-        document["token"]["connectedByName"], OTHER_PRINCIPAL_NAME,
+        document["credential"]["id"], BUILDKITE_TOKEN_ID,
+        "{document}"
+    );
+    assert_eq!(
+        document["credential"]["connectedByName"], OTHER_PRINCIPAL_NAME,
         "{document}"
     );
 
@@ -990,13 +1014,16 @@ fn show_shows_the_organizations_token_or_a_connection_with_its_authorizations() 
     assert_eq!(
         sent(server),
         [
-            "GET /api/v1/organizations/acme/connection-authorizations?limit=200&connectionId=lcn_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1",
-            "GET /api/v1/organizations/acme/connections/linear/lcn_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1",
+            "GET /api/v1/organizations/acme/integration-authorizations?limit=200&integrationId=lcn_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1",
+            "GET /api/v1/organizations/acme/integrations/linear/lcn_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1",
         ]
     );
     assert_eq!(connection.status.code(), Some(0), "{}", stderr(&connection));
     let document = one_document(&connection);
-    assert_eq!(document["connectionId"], LINEAR_CONNECTION_ID, "{document}");
+    assert_eq!(
+        document["integrationId"], LINEAR_CONNECTION_ID,
+        "{document}"
+    );
     assert_eq!(
         document["authorizations"][0]["id"], CONNECTION_AUTHORIZATION_ID,
         "{document}"
@@ -1092,7 +1119,7 @@ fn authorize_with_a_project_authorizes_the_installation_that_holds_the_projects_
                 "projectId": PROJECT_ID,
                 "runnerId": NEW_RUNNER_ID,
                 "provider": "github",
-                "connectionId": OTHER_INSTALLATION_ID,
+                "integrationId": OTHER_INSTALLATION_ID,
                 "runs": runs
             })
         );
@@ -1109,8 +1136,8 @@ fn authorize_with_a_project_authorizes_the_installation_that_holds_the_projects_
             "projectName": "Website",
             "runnerId": NEW_RUNNER_ID,
             "runnerName": "bravo",
-            "connectionId": OTHER_INSTALLATION_ID,
-            "connectionAccount": "globex",
+            "integrationId": OTHER_INSTALLATION_ID,
+            "integrationAccount": "globex",
             "runs": "all",
             "repository": "globex/website",
             "authorizedBy": PRINCIPAL_ID,
@@ -1312,9 +1339,9 @@ fn authorize_with_a_project_takes_the_one_active_connection_or_the_one_named() {
 
     assert_eq!(several.status.code(), Some(2), "{}", stderr(&several));
     let document = json_output(&several);
-    assert_eq!(document["outcome"], "connection_required", "{document}");
+    assert_eq!(document["outcome"], "integration_required", "{document}");
     assert_eq!(
-        document["connections"],
+        document["integrations"],
         serde_json::json!([
             {"id": LINEAR_CONNECTION_ID, "account": "Research"},
             {"id": "lcn_01k0z6r1w8f4jy2m7q9v3x5abd", "account": "Globex"}
@@ -1332,7 +1359,7 @@ fn authorize_with_a_project_takes_the_one_active_connection_or_the_one_named() {
 
     assert_eq!(named.status.code(), Some(0), "{}", stderr(&named));
     assert_eq!(
-        body(&requests[3])["connectionId"],
+        body(&requests[3])["integrationId"],
         "lcn_01k0z6r1w8f4jy2m7q9v3x5abd"
     );
     assert_eq!(body(&requests[3])["runs"], "app");
@@ -1343,10 +1370,13 @@ fn authorize_with_a_project_takes_the_one_active_connection_or_the_one_named() {
         "{}",
         stderr(&none_active)
     );
-    assert_eq!(json_output(&none_active)["outcome"], "connection_not_found");
+    assert_eq!(
+        json_output(&none_active)["outcome"],
+        "integration_not_found"
+    );
     assert_eq!(none_active_human.status.code(), Some(1));
     assert!(
-        stderr(&none_active_human).contains("useful org integration connect linear"),
+        stderr(&none_active_human).contains("useful org credential connect linear"),
         "{}",
         stderr(&none_active_human)
     );
@@ -1358,7 +1388,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
     let gitlab = serde_json::json!({
         "connectionId": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc",
         "providerKind": "gitlab",
-        "gitlabConnectionId": "glc_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "gitlabIntegrationId": "glc_01k0z6r1w8f4jy2m7q9v3x5abc",
         "instanceUrl": "https://gitlab.com",
         "providerRepositoryId": "123456789",
         "fullName": "acme/website",
@@ -1368,10 +1398,11 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
     let mut unverified = super::github::installation_body("active");
     unverified["id"] = INSTALLATION_ID.into();
     unverified["authorityVerifiedAt"] = serde_json::Value::Null;
+    unverified["credential"] = super::github::installation_credential("active", false);
     let unverified = json_http_response("200 OK", serde_json::json!({"items": [unverified]}));
     let project_show = format!("useful project show {PROJECT_ID} --org acme");
     // The guided setup naming the installation by its GitHub ID.
-    let connect = "useful org integration connect github --installation 713 --org acme";
+    let connect = "useful org credential connect github --installation 713 --org acme";
     // The project read, the installations read, the integration named, the outcome and the
     // command the report names.
     type Case<'a> = (Vec<u8>, Vec<u8>, &'a str, &'a str, Option<&'a str>);
@@ -1404,7 +1435,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
             "repository_not_connected",
             Some(project_show.as_str()),
         ),
-        // INTEGRATION names another installation than the repository's.
+        // CREDENTIAL names another installation than the repository's.
         (
             project_of(INSTALLATION_ID),
             installations_in(&["active", "active"]),
@@ -1417,7 +1448,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
             project_of(OTHER_INSTALLATION_ID),
             installations_in(&["active"]),
             "github",
-            "connection_not_found",
+            "integration_not_found",
             None,
         ),
         // It is disconnected.
@@ -1425,7 +1456,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
             project_of(INSTALLATION_ID),
             installations_in(&["disconnected"]),
             "github",
-            "connection_inactive",
+            "integration_inactive",
             Some(connect),
         ),
         // It is active, and its authority was never verified.
@@ -1433,7 +1464,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
             project_of(INSTALLATION_ID),
             unverified,
             "github",
-            "connection_unverified",
+            "integration_unverified",
             Some(connect),
         ),
     ];
@@ -1485,7 +1516,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
 
 /// The GitHub installation ID of acme's installation on `globex`.
 const GLOBEX_GITHUB_ID: &str = "717";
-const CONNECT_GLOBEX: &str = "useful org integration connect github --installation 717 --org acme";
+const CONNECT_GLOBEX: &str = "useful org credential connect github --installation 717 --org acme";
 
 /// Acme's installation on `globex`, GitHub installation 717, in `state`, its authority verified
 /// where `proven`.
@@ -1496,6 +1527,7 @@ fn globex_installation(state: &str, proven: bool) -> serde_json::Value {
     installation["providerInstallationId"] = GLOBEX_GITHUB_ID.into();
     if !proven {
         installation["authorityVerifiedAt"] = serde_json::Value::Null;
+        installation["credential"] = super::github::installation_credential("active", false);
     }
     installation
 }
@@ -1524,7 +1556,7 @@ fn unready_reads(state: &str, proven: bool) -> Vec<Vec<u8>> {
     ]
 }
 
-/// `useful org integration authorize github --runner RUNNER --project PROJECT --runs all args`
+/// `useful org credential authorize github --runner RUNNER --project PROJECT --runs all args`
 /// on a terminal.
 fn authorize_on_terminal(server: &ScriptedServer, credential: &Path, args: &[&str]) -> Command {
     org_on_terminal(
@@ -1617,7 +1649,7 @@ fn authorize_with_a_project_on_a_terminal_sets_up_an_unready_installation_and_th
                 "projectId": PROJECT_ID,
                 "runnerId": NEW_RUNNER_ID,
                 "provider": "github",
-                "connectionId": OTHER_INSTALLATION_ID,
+                "integrationId": OTHER_INSTALLATION_ID,
                 "runs": "all"
             })
         );
@@ -1690,7 +1722,7 @@ fn authorize_with_a_project_ends_with_the_setups_outcome_where_the_setup_does_no
                 &[
                     &[
                         "org",
-                        "integration",
+                        "credential",
                         "connect",
                         "github",
                         "--installation",
@@ -1724,8 +1756,8 @@ fn authorize_with_a_project_ends_with_the_setups_outcome_where_the_setup_does_no
 fn authorize_with_a_project_reports_an_unready_installation_where_the_offer_is_declined_or_not_made()
  {
     for (state, proven, outcome) in [
-        ("active", false, "connection_unverified"),
-        ("disconnected", true, "connection_inactive"),
+        ("active", false, "integration_unverified"),
+        ("disconnected", true, "integration_inactive"),
     ] {
         let (server, _directory, credential) =
             prepared((0..4).flat_map(|_| unready_reads(state, proven)).collect());
@@ -1801,7 +1833,7 @@ fn authorize_with_a_project_given_no_runner_names_those_without_an_authorization
     assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
     let document = json_output(&refused);
     assert_eq!(document["outcome"], "runner_required", "{document}");
-    assert_eq!(document["connectionId"], INSTALLATION_ID, "{document}");
+    assert_eq!(document["integrationId"], INSTALLATION_ID, "{document}");
     let runners: Vec<_> = document["runners"]
         .as_array()
         .unwrap()
@@ -1818,44 +1850,44 @@ fn authorize_with_a_project_reports_each_of_clouds_refusals_with_its_own_outcome
         (
             "404 Not Found",
             404,
-            "connection-authorization-project-not-found",
+            "integration-authorization-project-not-found",
             "project_not_found",
         ),
         (
             "404 Not Found",
             404,
-            "connection-authorization-runner-not-found",
+            "integration-authorization-runner-not-found",
             "runner_not_found",
         ),
         (
             "404 Not Found",
             404,
-            "connection-authorization-connection-not-found",
-            "connection_not_found",
+            "integration-authorization-integration-not-found",
+            "integration_not_found",
         ),
         (
             "409 Conflict",
             409,
-            "connection-authorization-connection-inactive",
-            "connection_inactive",
+            "integration-authorization-integration-inactive",
+            "integration_inactive",
         ),
         (
             "409 Conflict",
             409,
-            "connection-authorization-provider-ineligible",
+            "integration-authorization-provider-ineligible",
             "provider_ineligible",
         ),
         (
             "409 Conflict",
             409,
-            "connection-authorization-already-authorized",
+            "integration-authorization-already-authorized",
             "already_authorized",
         ),
         (
             "409 Conflict",
             409,
-            "connection-authorization-connection-unverified",
-            "connection_unverified",
+            "integration-authorization-integration-unverified",
+            "integration_unverified",
         ),
         // A Cloud that refuses the request's runs as malformed, as one released before runs is.
         ("400 Bad Request", 400, "bad-request", "runs_not_served"),
@@ -1897,8 +1929,8 @@ fn authorize_with_a_project_reports_each_of_clouds_refusals_with_its_own_outcome
         let names = match outcome {
             // Another runs is authorized only once the one in force is
             // ended.
-            "already_authorized" => Some("useful org integration deauthorize github"),
-            "connection_unverified" => Some("useful org integration connect github"),
+            "already_authorized" => Some("useful org credential deauthorize github"),
+            "integration_unverified" => Some("useful org credential connect github"),
             _ => None,
         };
         if let Some(command) = names {
@@ -1909,7 +1941,7 @@ fn authorize_with_a_project_reports_each_of_clouds_refusals_with_its_own_outcome
     // The generic not-found of a deployment that routes no connection authorization is told
     // from an organization the member cannot read by one read of the organization.
     for (organization_read, outcome) in [
-        (organization(), "connection_authorizations_not_served"),
+        (organization(), "integration_authorizations_not_served"),
         (
             problem("404 Not Found", 404, "not-found"),
             "organization_not_found",
@@ -2090,7 +2122,7 @@ fn deauthorize_with_a_project_ends_the_runners_authorization_found_in_the_organi
         no_authorizations(),
         // Ended meanwhile: the route answers the authorization not found.
         project_authorizations(RUNNER_ID),
-        problem("404 Not Found", 404, "connection-authorization-not-found"),
+        problem("404 Not Found", 404, "integration-authorization-not-found"),
         // A connection named by its ID keeps that connection's alone.
         project_authorizations(RUNNER_ID),
         deleted(),
@@ -2129,8 +2161,8 @@ fn deauthorize_with_a_project_ends_the_runners_authorization_found_in_the_organi
             "projectName": "Website",
             "runnerId": RUNNER_ID,
             "runnerName": "bravo",
-            "connectionId": INSTALLATION_ID,
-            "connectionAccount": "acme"
+            "integrationId": INSTALLATION_ID,
+            "integrationAccount": "acme"
         })
     );
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
@@ -2179,7 +2211,7 @@ fn deauthorize_with_a_project_given_no_runner_names_those_that_hold_an_authoriza
     assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
     let document = json_output(&refused);
     assert_eq!(document["outcome"], "runner_required", "{document}");
-    assert_eq!(document["connectionId"], INSTALLATION_ID, "{document}");
+    assert_eq!(document["integrationId"], INSTALLATION_ID, "{document}");
     let runners: Vec<_> = document["runners"]
         .as_array()
         .unwrap()

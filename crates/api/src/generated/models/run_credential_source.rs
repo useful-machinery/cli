@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 pub struct RunCredentialSource {
     #[serde(rename = "provider")]
     pub provider: String,
-    /// `host` for a credential the runner's host provides; `grant` for one of a member's grants; `org_connection`, for `github` alone, for the organization's GitHub App installation that a connection authorization issued to the run's runner.
+    /// `host` for a credential the runner's host provides; `credential` for a member's credential; `org_integration`, for `github` alone, for the organization's GitHub App installation that an integration authorization issued to the run's runner.
     #[serde(rename = "source")]
     pub source: Source,
-    /// The member whose grant a `grant` source is; null for `host`, for `org_connection` and for a grant Cloud recorded no member of.
+    /// The member who provided the `credential` source; null for `host`, for `org_integration` and when Cloud recorded no member for the credential.
     #[serde(rename = "principalId", deserialize_with = "Option::deserialize")]
     pub principal_id: Option<String>,
 }
@@ -40,15 +40,15 @@ impl RunCredentialSource {
         }
     }
 }
-/// `host` for a credential the runner's host provides; `grant` for one of a member's grants; `org_connection`, for `github` alone, for the organization's GitHub App installation that a connection authorization issued to the run's runner.
+/// `host` for a credential the runner's host provides; `credential` for a member's credential; `org_integration`, for `github` alone, for the organization's GitHub App installation that an integration authorization issued to the run's runner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Source {
     #[serde(rename = "host")]
     RunCredentialSourceHost,
-    #[serde(rename = "grant")]
-    RunCredentialSourceGrant,
-    #[serde(rename = "org_connection")]
-    RunCredentialSourceOrgConnection,
+    #[serde(rename = "credential")]
+    RunCredentialSourceCredential,
+    #[serde(rename = "org_integration")]
+    RunCredentialSourceOrgIntegration,
 }
 
 impl Default for Source {

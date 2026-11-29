@@ -399,7 +399,7 @@ fn connection_line(overview: &RunnerWatchOverview, width: usize, color: bool) ->
 /// One entry per provider, the ones that are not ready first, whole entries only on at most
 /// two rows, the rest counted.
 fn login_lines(logins: &[RunnerWatchLogin], width: usize, color: bool) -> Vec<Line<'static>> {
-    const LABEL: &str = "logins  ";
+    const LABEL: &str = "credentials  ";
     let available = width.saturating_sub(display_width(LABEL)).max(1);
     let mut entries = logins.iter().collect::<Vec<_>>();
     entries.sort_by_key(|login| login.ready);
@@ -407,18 +407,18 @@ fn login_lines(logins: &[RunnerWatchLogin], width: usize, color: bool) -> Vec<Li
         .into_iter()
         .map(|login| {
             let provider = visible_text(&login.provider);
-            if login.ready {
-                (format!("{provider} ✓"), Tone::Success)
+            let state = visible_text(&login.state);
+            let (mark, tone) = if login.ready {
+                ("✓", Tone::Success)
             } else {
-                let reason = login
-                    .reason
-                    .as_deref()
-                    .map_or_else(String::new, |reason| format!(" {}", visible_text(reason)));
-                (
-                    ellipsize(&format!("{provider} ✗{reason}"), available),
-                    Tone::Failure,
-                )
+                ("✗", Tone::Failure)
+            };
+            let mut entry = format!("{provider} {mark} {state}");
+            if let Some(reason) = &login.reason {
+                entry.push(' ');
+                entry.push_str(&visible_text(reason));
             }
+            (ellipsize(&entry, available), tone)
         })
         .collect::<Vec<_>>();
     if entries.is_empty() {
@@ -478,7 +478,7 @@ fn notice_lines(screen: &RunnerWatchScreen, width: usize, color: bool) -> Vec<Li
 fn operation_label(operation: RunnerWatchOperation) -> &'static str {
     match operation {
         RunnerWatchOperation::ReloadCredential => "reload credential",
-        RunnerWatchOperation::SetUpAgentLogins => "set up agent logins",
+        RunnerWatchOperation::SetUpAgentLogins => "set up credentials",
     }
 }
 
@@ -841,8 +841,16 @@ fn heading_line(
 /// The footer, with the two operation keys while none is in flight.
 fn render_runner_watch_footer(frame: &mut Frame<'_>, area: Rect, operations: bool, color: bool) {
     let options = [
-        ["up", "down", "open", "reload", "logins", "quit", "help"],
-        ["", "", "open", "reload", "logins", "quit", "help"],
+        [
+            "up",
+            "down",
+            "open",
+            "reload",
+            "credentials",
+            "quit",
+            "help",
+        ],
+        ["", "", "open", "reload", "credentials", "quit", "help"],
         [""; 7],
     ]
     .map(|descriptions| {
@@ -877,7 +885,7 @@ fn runner_watch_help_groups(operations: bool) -> Vec<HelpGroup> {
             title: "RUNNER",
             commands: vec![
                 help("C", "reload credential"),
-                help("L", "set up agent logins"),
+                help("L", "set up credentials"),
             ],
         });
     }

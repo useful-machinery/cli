@@ -1,4 +1,4 @@
-//! GitHub through `useful org integration`: the guided, verified setup `connect github` and
+//! GitHub through `useful org credential`: the guided, verified setup `connect github` and
 //! `reconnect` run, a setup session `show ghs_SESSION` reads, and the reads and removal of an
 //! installation binding.
 mod output;
@@ -288,7 +288,7 @@ pub(in crate::cli) fn with_api<T>(
                 transport_policy,
             )
             .map_err(|error| anyhow!(error))
-            .context("prepare GitHub connection networking")?;
+            .context("prepare GitHub integration networking")?;
             Ok(operation(&api))
         },
         GitHubFailure::credential_rejected,

@@ -9,12 +9,12 @@ use super::{github, gitlab};
 use crate::cli::context::OrgArgs;
 use crate::cli::{CommandResult, ConfirmationArgs};
 
-pub(super) const ABOUT: &str = "Manage the repositories a connection reaches";
-const ADD_ABOUT: &str = "Select GitLab repositories for a GitLab connection";
-const REMOVE_ABOUT: &str = "Remove GitLab repositories from a GitLab connection's selection";
-const SELECTION_AFTER_HELP: &str = "Providers:\n  Only a GitLab connection selects repositories; a GitHub installation's repositories are\n  chosen on GitHub.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
-const LIST_ABOUT: &str = "List the repositories a connection reaches";
-const LIST_AFTER_HELP: &str = "Providers:\n  For a GitHub binding the command lists every repository its installation grants, and takes\n  none of --limit, --cursor, --search, --repository-id or --selected. For a GitLab connection\n  it lists one page.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+pub(super) const ABOUT: &str = "Manage the repositories an integration reaches";
+const ADD_ABOUT: &str = "Select GitLab repositories for a GitLab integration";
+const REMOVE_ABOUT: &str = "Remove GitLab repositories from a GitLab integration's selection";
+const SELECTION_AFTER_HELP: &str = "Providers:\n  Only a GitLab integration selects repositories; a GitHub installation's repositories are\n  chosen on GitHub.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+const LIST_ABOUT: &str = "List the repositories an integration reaches";
+const LIST_AFTER_HELP: &str = "Providers:\n  For a GitHub binding the command lists every repository its installation grants, and takes\n  none of --limit, --cursor, --search, --repository-id or --selected. For a GitLab integration\n  it lists one page.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 /// The providers whose connections reach repositories.
 const PROVIDERS: [Provider; 2] = [Provider::Github, Provider::Gitlab];
 

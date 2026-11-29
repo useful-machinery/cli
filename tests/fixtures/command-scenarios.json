@@ -14,7 +14,7 @@
     "steps": [
       ["account", "signup"],
       ["org", "create", "--name", "Dunder Mifflin"],
-      ["org", "integration", "connect", "github"],
+      ["org", "credential", "connect", "github"],
       ["runner", "pool", "create", "builders"],
       ["project", "create", "paper", "--repository", "dunder-mifflin/paper", "--pool", "builders"],
       ["runner", "join-key", "issue", "--pool", "builders", "--expires-in", "1d", "--key-file", "builders.key"],
@@ -58,8 +58,8 @@
     "title": "Get a workflow's credentials ready on a runner",
     "steps": [
       ["workflow", "doctor", ".useful/engineering", "--runner", "scranton-1"],
-      ["account", "integration", "connect", "--workflow", ".useful/engineering", "--runner", "scranton-1"],
-      ["account", "integration", "authorize", "--all", "--runner", "scranton-1"],
+      ["account", "credential", "connect", "--workflow", ".useful/engineering", "--runner", "scranton-1"],
+      ["account", "credential", "authorize", "--all", "--runner", "scranton-1"],
       ["runner", "sync"],
       ["workflow", "doctor", ".useful/engineering", "--runner", "scranton-1"]
     ]
@@ -89,8 +89,8 @@
     "title": "Restore lost repository access",
     "steps": [
       ["project", "show", "paper"],
-      ["org", "integration", "list"],
-      ["org", "integration", "reconnect", "github"],
+      ["org", "credential", "list"],
+      ["org", "credential", "reconnect", "github"],
       ["project", "update", "paper", "--repository", "dunder-mifflin/paper-archive"]
     ]
   },

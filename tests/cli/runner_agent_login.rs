@@ -14,7 +14,7 @@ use super::runner_status::{
 };
 
 pub(super) const SYNC_REQUEST: &[u8] =
-    b"{\"schemaVersion\":1,\"operation\":\"sync_agent_logins\"}\n";
+    b"{\"schemaVersion\":1,\"operation\":\"sync_credentials\"}\n";
 
 /// The control socket's answer to a sync whose `codex` entry is `state`.
 pub(super) fn synced_response(codex: &str) -> Vec<u8> {
@@ -31,14 +31,14 @@ fn synced_with(providers: serde_json::Value) -> Vec<u8> {
     let mut response = serde_json::to_vec(&serde_json::json!({
         "schemaVersion": 1,
         "outcome": "synced",
-        "agentLogins": {"updatedAt": "2026-11-12T01:00:00Z", "providers": providers}
+        "credentials": {"updatedAt": "2026-11-12T01:00:00Z", "providers": providers}
     }))
     .unwrap();
     response.push(b'\n');
     response
 }
 
-pub(super) const READY_CODEX: &str = r#"{"provider":"codex","state":"ready","agentLoginId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","generation":3,"checkedAt":"2026-11-12T01:00:00Z","installedAt":"2026-11-12T00:55:00Z"}"#;
+pub(super) const READY_CODEX: &str = r#"{"provider":"codex","state":"delivered","credentialId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","generation":3,"checkedAt":"2026-11-12T01:00:00Z","installedAt":"2026-11-12T00:55:00Z"}"#;
 
 /// The sync command.
 pub(super) const SYNC: [&str; 2] = ["runner", "sync"];
@@ -49,7 +49,7 @@ const BUSY_RESPONSE: &[u8] =
 /// The answer of a runner that goes by `host`: its `codex`
 /// entry is `foreign_login` with no agent login.
 const SYNCED_IN_HOST: &[u8] = include_bytes!(
-    "../fixtures/runner-control/v1/valid/agent-logins-synced-credential-mode-response.json"
+    "../fixtures/runner-control/v1/valid/credentials-synced-credential-mode-response.json"
 );
 /// The `codex` entry of [`SYNCED_IN_HOST`].
 const FOREIGN_CODEX: &str =
@@ -59,7 +59,7 @@ const NOT_YET_CONNECTED: &[u8] =
     include_bytes!("../fixtures/runner-control/v1/valid/not-yet-connected-response.json");
 /// The answer of a runner that goes by no credential mode.
 const SYNCED_IN_NO_MODE: &[u8] =
-    include_bytes!("../fixtures/runner-control/v1/valid/agent-logins-synced-response.json");
+    include_bytes!("../fixtures/runner-control/v1/valid/credentials-synced-response.json");
 
 /// The value of each `credential mode:` line `stdout` prints: its first word.
 pub(super) fn printed_credential_modes(stdout: &str) -> Vec<&str> {
@@ -74,7 +74,7 @@ pub(super) fn printed_credential_modes(stdout: &str) -> Vec<&str> {
 pub(super) fn printed_step<'a>(stdout: &'a str, provider: &str, next_action: &str) -> &'a str {
     let line = stdout
         .lines()
-        .find(|line| line.starts_with(&format!("{provider} login:")))
+        .find(|line| line.starts_with(&format!("{provider} credential:")))
         .unwrap_or_else(|| panic!("{stdout}"));
     line.split_once(&format!("next action {next_action}: "))
         .unwrap_or_else(|| panic!("{line}"))
@@ -157,7 +157,7 @@ fn sync_asks_the_live_runner_and_prints_each_provider_readiness() {
     assert_provider_lines(
         &stdout,
         &[
-            ("codex", "ready", "unverified"),
+            ("codex", "delivered", "unverified"),
             ("github", "not_delivered", "not_delivered"),
             ("gitlab", "not_delivered", "not_delivered"),
             ("linear", "not_delivered", "not_delivered"),
@@ -195,21 +195,24 @@ fn the_earlier_sync_spellings_are_unknown_and_print_no_notice() {
 }
 
 /// Asserts that `stdout` has exactly one line per provider, in order, each
-/// naming the provider's state and availability.
+/// naming the provider's stored state and runner state.
 pub(super) fn assert_provider_lines(stdout: &str, providers: &[(&str, &str, &str)]) {
     let lines = stdout
         .lines()
-        .filter(|line| line.contains(" login:"))
+        .filter(|line| line.contains(" credential:"))
         .collect::<Vec<_>>();
     assert_eq!(lines.len(), providers.len(), "{stdout}");
-    for (line, (provider, state, availability)) in lines.iter().zip(providers) {
+    for (line, (provider, state, runner_state)) in lines.iter().zip(providers) {
         let words = line
             .split([' ', ',', ':'])
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>();
         assert_eq!(words.first(), Some(provider), "{line}");
-        assert!(words.contains(state), "{line}");
-        assert!(words.contains(availability), "{line}");
+        assert_eq!(words.get(2), Some(state), "{line}");
+        assert!(
+            line.contains(&format!("runner state {runner_state}")),
+            "{line}"
+        );
     }
 }
 
@@ -217,7 +220,7 @@ pub(super) fn assert_provider_lines(stdout: &str, providers: &[(&str, &str, &str
 fn provider_line<'a>(stdout: &'a str, provider: &str) -> &'a str {
     stdout
         .lines()
-        .find(|line| line.starts_with(&format!("{provider} login:")))
+        .find(|line| line.starts_with(&format!("{provider} credential:")))
         .unwrap_or_else(|| panic!("{stdout}"))
 }
 
@@ -232,19 +235,19 @@ pub(super) fn printed_source<'a>(stdout: &'a str, provider: &str) -> Option<&'a 
 const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
 
 #[test]
-fn sync_prints_org_connection_as_the_organizations_github_app_installation() {
-    let codex = READY_CODEX.replace(r#""installedAt""#, r#""source":"grant","installedAt""#);
+fn sync_prints_org_integration_as_the_organizations_github_app_installation() {
+    let codex = READY_CODEX.replace(r#""installedAt""#, r#""source":"credential","installedAt""#);
     let response = synced_with(serde_json::json!([
         serde_json::from_str::<serde_json::Value>(&codex).unwrap(),
         {
             "provider": "github",
-            "state": "ready",
-            "connectionAuthorizationId": CONNECTION_AUTHORIZATION_ID,
+            "state": "delivered",
+            "authorizationId": CONNECTION_AUTHORIZATION_ID,
             "generation": 1,
             "expiresAt": "2026-11-12T02:00:00Z",
             "checkedAt": "2026-11-12T01:00:00Z",
             "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abp",
-            "source": "org_connection",
+            "source": "org_integration",
         },
         {
             "provider": "gitlab",
@@ -260,23 +263,23 @@ fn sync_prints_org_connection_as_the_organizations_github_app_installation() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     for (provider, source) in [
-        ("codex", Some("grant")),
+        ("codex", Some("credential")),
         ("github", Some("the organization's GitHub App installation")),
         ("gitlab", Some("host")),
         ("linear", None),
     ] {
         assert_eq!(printed_source(&stdout, provider), source, "{stdout}");
     }
-    assert!(!stdout.contains("org_connection"), "{stdout}");
+    assert!(!stdout.contains("org_integration"), "{stdout}");
 
     let (output, _) = sync_against(SYNC, response, &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let github = &document["agentLogins"]["providers"][1];
+    let github = &document["credentials"]["providers"][1];
     assert_eq!(github["provider"], "github", "{document}");
-    assert_eq!(github["source"], "org_connection", "{document}");
+    assert_eq!(github["source"], "org_integration", "{document}");
     assert_eq!(
-        github["connectionAuthorizationId"], CONNECTION_AUTHORIZATION_ID,
+        github["authorizationId"], CONNECTION_AUTHORIZATION_ID,
         "{document}"
     );
 }
@@ -286,7 +289,7 @@ fn sync_names_the_installations_remedy_beside_the_grants_for_github_alone() {
     let reconnect = |provider: &str| {
         serde_json::json!({
             "provider": provider,
-            "state": "reconnect_required",
+            "state": "needs_attention",
             "checkedAt": "2026-11-12T01:00:00Z",
         })
     };
@@ -300,24 +303,24 @@ fn sync_names_the_installations_remedy_beside_the_grants_for_github_alone() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let github = provider_line(&stdout, "github");
     for command in [
-        "`useful account integration reconnect github`",
-        "`useful org integration connect github`",
+        "`useful account credential reconnect github`",
+        "`useful org credential connect github`",
     ] {
         assert!(github.contains(command), "{github}");
     }
     let gitlab = provider_line(&stdout, "gitlab");
     assert!(
-        gitlab.contains("`useful account integration reconnect gitlab.com`"),
+        gitlab.contains("`useful account credential reconnect gitlab.com`"),
         "{gitlab}"
     );
-    assert!(!gitlab.contains("org integration"), "{gitlab}");
+    assert!(!gitlab.contains("org credential"), "{gitlab}");
 }
 
 #[test]
 fn sync_prints_each_recorded_source_and_its_json_carries_it() {
-    let codex = READY_CODEX.replace(r#""installedAt""#, r#""source":"grant","installedAt""#);
+    let codex = READY_CODEX.replace(r#""installedAt""#, r#""source":"credential","installedAt""#);
     let mut response: serde_json::Value = serde_json::from_slice(&synced_response(&codex)).unwrap();
-    response["agentLogins"]["providers"][1] = serde_json::json!({
+    response["credentials"]["providers"][1] = serde_json::json!({
         "provider": "github",
         "state": "not_delivered",
         "checkedAt": "2026-11-12T01:00:00Z",
@@ -331,7 +334,7 @@ fn sync_prints_each_recorded_source_and_its_json_carries_it() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     for (provider, source) in [
-        ("codex", Some("grant")),
+        ("codex", Some("credential")),
         ("github", Some("host")),
         ("gitlab", None),
         ("linear", None),
@@ -342,7 +345,7 @@ fn sync_prints_each_recorded_source_and_its_json_carries_it() {
     let (output, _) = sync_against(SYNC, response, &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let sources = document["agentLogins"]["providers"]
+    let sources = document["credentials"]["providers"]
         .as_array()
         .unwrap()
         .iter()
@@ -351,7 +354,7 @@ fn sync_prints_each_recorded_source_and_its_json_carries_it() {
     assert_eq!(
         sources,
         [
-            ("codex".into(), Some("grant".into())),
+            ("codex".into(), Some("credential".into())),
             ("github".into(), Some("host".into())),
             ("gitlab".into(), None),
             ("linear".into(), None),
@@ -369,12 +372,12 @@ fn sync_json_prints_the_readiness_as_a_document() {
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["schemaVersion"], 1);
     assert_eq!(document["outcome"], "synced");
-    // The control socket's readiness, each provider with its availability and
+    // The control socket's readiness, each provider with its runner state and
     // next action.
     let mut expected = serde_json::from_slice::<serde_json::Value>(&synced_response(READY_CODEX))
-        .unwrap()["agentLogins"]
+        .unwrap()["credentials"]
         .clone();
-    for (entry, (availability, next_action)) in expected["providers"]
+    for (entry, (runner_state, next_action)) in expected["providers"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
@@ -385,43 +388,43 @@ fn sync_json_prints_the_readiness_as_a_document() {
             ("not_delivered", "none"),
         ])
     {
-        entry["availability"] = availability.into();
+        entry["runnerState"] = runner_state.into();
         entry["nextAction"] = next_action.into();
     }
-    assert_eq!(document["agentLogins"], expected);
+    assert_eq!(document["credentials"], expected);
 }
 
 #[test]
-fn sync_reports_each_providers_availability_and_fails_a_login_refused_at_its_last_use() {
+fn sync_reports_each_providers_runner_state_and_fails_a_login_refused_at_its_last_use() {
     let used = |last_use: &str| {
         READY_CODEX.replace(
             r#""installedAt""#,
             &format!(r#""selected":true,"lastUse":"{last_use}","installedAt""#),
         )
     };
-    for (codex, code, availability, next_action) in [
-        (used("refused"), 1, "reconnect_required", "reconnect"),
-        (used("accepted"), 0, "available", "none"),
+    for (codex, code, runner_state, next_action) in [
+        (used("refused"), 1, "refused", "reconnect"),
+        (used("accepted"), 0, "ready", "none"),
         (READY_CODEX.to_owned(), 0, "unverified", "none"),
         // An earlier serving process may still say the provider was selected,
         // which changes nothing.
         (
-            r#"{"provider":"codex","state":"not_authorized","agentLoginId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","checkedAt":"2026-11-12T01:00:00Z","selected":true}"#.to_owned(),
+            r#"{"provider":"codex","state":"not_authorized","credentialId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","checkedAt":"2026-11-12T01:00:00Z","selected":true}"#.to_owned(),
             0,
-            "not_connected",
+            "not_delivered",
             "none",
         ),
     ] {
         let (output, _) = sync_against(SYNC, synced_response(&codex), &["--json"]);
         assert_eq!(output.status.code(), Some(code), "{codex}");
         let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let providers = document["agentLogins"]["providers"].as_array().unwrap();
-        assert_eq!(providers[0]["availability"], availability, "{codex}");
+        let providers = document["credentials"]["providers"].as_array().unwrap();
+        assert_eq!(providers[0]["runnerState"], runner_state, "{codex}");
         assert_eq!(providers[0]["nextAction"], next_action, "{codex}");
         assert!(
             providers[1..]
                 .iter()
-                .all(|entry| entry["availability"] == "not_delivered"
+                .all(|entry| entry["runnerState"] == "not_delivered"
                     && entry["nextAction"] == "none"),
             "{document}"
         );
@@ -430,7 +433,7 @@ fn sync_reports_each_providers_availability_and_fails_a_login_refused_at_its_las
         assert_eq!(output.status.code(), Some(code), "{codex}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let codex_line = stdout.lines().next().unwrap();
-        assert!(codex_line.contains(availability), "{stdout}");
+        assert!(codex_line.contains(&format!("runner state {runner_state}")), "{stdout}");
         // A next action is printed only when there is one to take.
         assert_eq!(
             codex_line.contains(next_action),
@@ -452,7 +455,7 @@ fn sync_prints_a_logins_last_use_with_its_time_where_the_runner_states_one() {
     let (output, _) = sync_against(SYNC, synced_response(&timed), &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let codex = &document["agentLogins"]["providers"][0];
+    let codex = &document["credentials"]["providers"][0];
     assert_eq!(codex["lastUse"], "accepted", "{document}");
     assert_eq!(codex["lastUseAt"], LAST_USE_AT, "{document}");
 
@@ -460,7 +463,7 @@ fn sync_prints_a_logins_last_use_with_its_time_where_the_runner_states_one() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     let line = stdout.lines().next().unwrap();
-    assert!(line.starts_with("codex login:"), "{stdout}");
+    assert!(line.starts_with("codex credential:"), "{stdout}");
     assert!(line.contains("accepted"), "{line}");
     assert!(line.contains(LAST_USE_AT), "{line}");
 
@@ -474,7 +477,7 @@ fn sync_prints_a_logins_last_use_with_its_time_where_the_runner_states_one() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     let line = stdout.lines().next().unwrap();
-    assert!(line.starts_with("codex login:"), "{stdout}");
+    assert!(line.starts_with("codex credential:"), "{stdout}");
     assert!(line.contains("accepted"), "{line}");
     assert!(!line.contains("2026-"), "{line}");
 }
@@ -506,12 +509,8 @@ fn sync_names_each_login_whose_check_gave_no_answer_without_changing_its_exit_st
             &[
                 (
                     "codex",
-                    "ready",
-                    if code == 0 {
-                        "unverified"
-                    } else {
-                        "reconnect_required"
-                    },
+                    "delivered",
+                    if code == 0 { "unverified" } else { "refused" },
                 ),
                 ("github", "not_delivered", "not_delivered"),
                 ("gitlab", "not_delivered", "not_delivered"),
@@ -531,7 +530,7 @@ fn sync_names_each_login_whose_check_gave_no_answer_without_changing_its_exit_st
             document["unansweredChecks"],
             serde_json::json!([{"provider": "codex", "cause": "program_unavailable"}])
         );
-        assert_eq!(document["agentLogins"]["providers"][0]["provider"], "codex");
+        assert_eq!(document["credentials"]["providers"][0]["provider"], "codex");
     }
 
     // A sync whose checks all answered carries no list.
@@ -548,12 +547,12 @@ fn sync_exits_1_only_when_an_authorized_provider_is_not_ready() {
             0,
         ),
         (
-            r#"{"provider":"codex","state":"revoked","agentLoginId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","checkedAt":"2026-11-12T01:00:00Z"}"#,
+            r#"{"provider":"codex","state":"revoked","credentialId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","checkedAt":"2026-11-12T01:00:00Z"}"#,
             0,
         ),
         // The host's own login is in use: nothing fails.
         (
-            r#"{"provider":"codex","state":"foreign_login","agentLoginId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","checkedAt":"2026-11-12T01:00:00Z"}"#,
+            r#"{"provider":"codex","state":"foreign_login","credentialId":"agl_01k0z6r1w8f4jy2m7q9v3x5abc","checkedAt":"2026-11-12T01:00:00Z"}"#,
             0,
         ),
         (
@@ -616,7 +615,7 @@ fn sync_on_a_runner_that_goes_by_host_prints_the_mode_and_exits_0() {
     let lines = stdout.lines().collect::<Vec<_>>();
     let readiness_end = lines
         .iter()
-        .rposition(|line| line.contains(" login:"))
+        .rposition(|line| line.contains(" credential:"))
         .unwrap();
     let mode_line = lines
         .iter()
@@ -649,7 +648,7 @@ fn sync_on_a_runner_that_goes_by_host_prints_the_mode_and_exits_0() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["credentialMode"], "host", "{document}");
-    let codex = &document["agentLogins"]["providers"][0];
+    let codex = &document["credentials"]["providers"][0];
     assert_eq!(codex["provider"], "codex", "{document}");
     assert_eq!(codex["state"], "foreign_login", "{document}");
     assert_eq!(codex["nextAction"], "resolve_service_login", "{document}");
@@ -711,7 +710,7 @@ fn cloud_with_agent_logins(request: &[u8]) -> Vec<u8> {
         serde_json::json!({
             "provider": provider,
             "state": "authorized",
-            "agentLoginId": agent_login_id,
+            "credentialId": agent_login_id,
             "generation": 1,
             "recordSchemaVersion": 1
         })
@@ -720,24 +719,24 @@ fn cloud_with_agent_logins(request: &[u8]) -> Vec<u8> {
         private_json_answer(&serde_json::json!({
             "schemaVersion": 1,
             "provider": provider,
-            "agentLoginId": agent_login_id,
+            "credentialId": agent_login_id,
             "generation": 1,
             "recordSchemaVersion": 1,
             "material": base64::engine::general_purpose::STANDARD.encode(material)
         }))
     };
     let for_claude_code = String::from_utf8_lossy(request).contains(r#""provider":"claude_code""#);
-    if request.starts_with(b"POST /v1/runner/agent-logins/status ") {
+    if request.starts_with(b"POST /v1/runner/credentials/status ") {
         private_json_answer(&serde_json::json!({
             "schemaVersion": 1,
-            "logins": [
+            "credentials": [
                 authorized("codex", AGENT_LOGIN_ID),
                 authorized("claude_code", CLAUDE_CODE_LOGIN_ID)
             ]
         }))
-    } else if request.starts_with(b"POST /v1/runner/agent-logins/delivery ") && for_claude_code {
+    } else if request.starts_with(b"POST /v1/runner/credentials/delivery ") && for_claude_code {
         delivered("claude_code", CLAUDE_CODE_LOGIN_ID, CLAUDE_CODE_TOKEN)
-    } else if request.starts_with(b"POST /v1/runner/agent-logins/delivery ") {
+    } else if request.starts_with(b"POST /v1/runner/credentials/delivery ") {
         delivered("codex", AGENT_LOGIN_ID, CODEX_MATERIAL)
     } else {
         cloud_without_agent_logins(request)
@@ -799,7 +798,7 @@ fn welcome_naming(credential_mode: Option<&str>) -> Message {
 
 /// A live `useful runner serve` against a Cloud whose agent-login routes answer
 /// with `agent_logins`, asked once setup has run: `sync --json`, then
-/// `status` and the `credentials.agent-logins` doctor check.
+/// `status` and the `credentials.readiness` doctor check.
 struct ServedRunner {
     fixture: ServeStatusFixture,
     home: tempfile::TempDir,
@@ -854,7 +853,7 @@ impl ServedRunner {
             "runner",
             "doctor",
             "--check",
-            "credentials.agent-logins",
+            "credentials.readiness",
             "--json",
             "--config",
             &fixture.config,
@@ -889,7 +888,7 @@ fn a_runner_with_nothing_authorized_passes_against_a_cloud_without_the_routes() 
         String::from_utf8_lossy(&sync.stderr)
     );
     let synced: serde_json::Value = serde_json::from_slice(&sync.stdout).unwrap();
-    let providers = synced["agentLogins"]["providers"].as_array().unwrap();
+    let providers = synced["credentials"]["providers"].as_array().unwrap();
     assert!(
         providers
             .iter()
@@ -921,14 +920,14 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
         String::from_utf8_lossy(&sync.stderr)
     );
     let synced: serde_json::Value = serde_json::from_slice(&sync.stdout).unwrap();
-    assert_eq!(synced["agentLogins"]["providers"][0]["state"], "ready");
-    assert_eq!(synced["agentLogins"]["providers"][0]["generation"], 1);
+    assert_eq!(synced["credentials"]["providers"][0]["state"], "delivered");
+    assert_eq!(synced["credentials"]["providers"][0]["generation"], 1);
     assert_eq!(
-        synced["agentLogins"]["providers"][1]["provider"],
+        synced["credentials"]["providers"][1]["provider"],
         "claude_code"
     );
-    assert_eq!(synced["agentLogins"]["providers"][1]["state"], "ready");
-    assert_eq!(synced["agentLogins"]["providers"][1]["generation"], 1);
+    assert_eq!(synced["credentials"]["providers"][1]["state"], "delivered");
+    assert_eq!(synced["credentials"]["providers"][1]["generation"], 1);
     // The sync checked both logins; without their programs neither check
     // answered, which changes neither readiness nor the exit status.
     assert_eq!(
@@ -962,8 +961,8 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
     assert!(status.status.success());
     let status_text = String::from_utf8_lossy(&status.stdout);
-    assert!(status_text.contains("codex login:       ready"));
-    assert!(status_text.contains("claude_code login: ready (generation 1)"));
+    assert!(status_text.contains("codex credential:       delivered"));
+    assert!(status_text.contains("claude_code credential: delivered (generation 1)"));
     assert!(
         doctor.status.success(),
         "{}",
@@ -1013,12 +1012,12 @@ fn cloud_counting_credential_requests(request: &[u8]) -> Vec<u8> {
         .unwrap_or_default();
     let request_line = String::from_utf8_lossy(request_line);
     if [
-        "/v1/runner/agent-logins/status",
-        "/v1/runner/agent-logins/delivery",
-        "/v1/runner/grants/providers",
+        "/v1/runner/credentials/status",
+        "/v1/runner/credentials/delivery",
+        "/v1/runner/credentials/oauth-providers",
         "/v1/runner/credentials/providers",
-        "/v1/runner/integrations/providers",
-        "/v1/runner/grants/token",
+        "/v1/runner/credentials/token-providers",
+        "/v1/runner/credentials/access-token",
     ]
     .iter()
     .any(|route| request_line.contains(&format!(" {route} ")))
@@ -1028,7 +1027,7 @@ fn cloud_counting_credential_requests(request: &[u8]) -> Vec<u8> {
     cloud_with_agent_logins(request)
 }
 
-// SC-RUNNERGRANT-15: a runner Cloud welcomes in `host` asks Cloud
+// SC-RUNNERCRED-15: a runner Cloud welcomes in `host` asks Cloud
 // for no login although Cloud would authorize and deliver one; its sync says so and
 // exits 0, its status prints the mode, and no login reaches its directory.
 #[test]
@@ -1049,9 +1048,9 @@ fn a_runner_that_uses_only_its_host_asks_cloud_for_no_login() {
     );
     let synced: serde_json::Value = serde_json::from_slice(&sync.stdout).unwrap();
     assert_eq!(synced["credentialMode"], "host", "{synced}");
-    assert_eq!(synced["agentLogins"]["providers"][0]["provider"], "codex");
+    assert_eq!(synced["credentials"]["providers"][0]["provider"], "codex");
     assert_eq!(
-        synced["agentLogins"]["providers"][0]["state"], "foreign_login",
+        synced["credentials"]["providers"][0]["state"], "foreign_login",
         "{synced}"
     );
     assert!(status.status.success(), "{status:?}");
@@ -1104,7 +1103,7 @@ fn offer_and_prepare() -> (Message, Message) {
 /// Cloud's grant-token route, which issues the run's GitHub token and has
 /// no grant of the other providers for it. Any other route is answered 404.
 fn cloud_issuing_a_github_token(request: &[u8]) -> Vec<u8> {
-    if !request.starts_with(b"POST /v1/runner/grants/token ") {
+    if !request.starts_with(b"POST /v1/runner/credentials/access-token ") {
         return cloud_without_agent_logins(request);
     }
     let text = String::from_utf8_lossy(request);
@@ -1117,7 +1116,7 @@ fn cloud_issuing_a_github_token(request: &[u8]) -> Vec<u8> {
         private_json_answer(&serde_json::json!({
             "schemaVersion": 1,
             "provider": "github",
-            "grantId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "issuerId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
             "generation": 2,
             "accessToken": GRANT_TOKEN,
             "expiresAt": "2099-01-01T00:00:00.5Z",
@@ -1155,7 +1154,7 @@ const EXAMPLE_TOKEN_FILE: &str = "grant-tokens/example.token";
 /// gives it: it lists both and issues the token of each.
 fn cloud_listing_github_and_example(request: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(request);
-    if request.starts_with(b"POST /v1/runner/grants/providers ") {
+    if request.starts_with(b"POST /v1/runner/credentials/oauth-providers ") {
         assert!(
             text.contains(&format!(r#""assignmentId":"{GRANT_ASSIGNMENT}""#)),
             "{text}"
@@ -1176,13 +1175,13 @@ fn cloud_listing_github_and_example(request: &[u8]) -> Vec<u8> {
                 }
             ]
         }))
-    } else if request.starts_with(b"POST /v1/runner/grants/token ")
+    } else if request.starts_with(b"POST /v1/runner/credentials/access-token ")
         && text.contains(r#""provider":"example""#)
     {
         private_json_answer(&serde_json::json!({
             "schemaVersion": 1,
             "provider": "example",
-            "grantId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abd",
+            "issuerId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abd",
             "generation": 1,
             "accessToken": EXAMPLE_GRANT_TOKEN,
             "expiresAt": "2099-01-01T00:00:00.5Z",
@@ -1374,7 +1373,7 @@ fn an_admitted_assignment_keeps_its_grant_token_in_its_file_and_prints_it_nowher
             .cloned()
             .unwrap()
     };
-    assert_eq!(entry("github")["state"], "ready", "{readiness}");
+    assert_eq!(entry("github")["state"], "delivered", "{readiness}");
     assert_eq!(entry("github")["generation"], 2, "{readiness}");
     assert!(entry("github").get("selected").is_none(), "{readiness}");
     for provider in ["gitlab", "linear"] {
@@ -1485,30 +1484,30 @@ fn sync_shows_an_ended_assignments_grant_token_as_of_its_run_and_not_as_current(
     let stdout = String::from_utf8(sync.stdout).unwrap();
     let github = stdout
         .lines()
-        .find(|line| line.starts_with("github login:"))
+        .find(|line| line.starts_with("github credential:"))
         .unwrap_or_else(|| panic!("{stdout}"));
     let words = github
         .split([' ', ',', ':'])
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
-    assert!(words.contains(&"ready"), "{github}");
+    assert!(words.contains(&"delivered"), "{github}");
     assert!(github.contains("as of run"), "{github}");
     assert!(words.contains(&GRANT_RUN), "{github}");
     assert!(words.contains(&"unverified"), "{github}");
-    assert!(!github.contains("availability available"), "{github}");
+    assert!(!github.contains("runner state ready"), "{github}");
 
     assert_eq!(json.status.code(), Some(0));
     let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    let entry = document["agentLogins"]["providers"]
+    let entry = document["credentials"]["providers"]
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["provider"] == "github")
         .cloned()
         .unwrap();
-    assert_eq!(entry["state"], "ready", "{document}");
+    assert_eq!(entry["state"], "delivered", "{document}");
     assert_eq!(entry["runId"], GRANT_RUN, "{document}");
     assert!(entry["endedAt"].is_string(), "{document}");
-    assert_eq!(entry["availability"], "unverified", "{document}");
+    assert_eq!(entry["runnerState"], "unverified", "{document}");
     assert_eq!(entry["nextAction"], "none", "{document}");
 }

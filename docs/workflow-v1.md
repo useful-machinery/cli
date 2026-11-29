@@ -116,7 +116,7 @@ Execution inherits only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC
 `environmentPassthrough: [MY_TOKEN]`. Names are unique shell variables; missing ones
 are unset. `USEFUL_*`, `SCHERZO_*`, and Git, SSH, and GitHub credential/helper names cannot
 be passed, except `GH_TOKEN`, `USEFUL_LINEAR_ACCESS_TOKEN`, and `USEFUL_LINEAR_ACCESS_TOKEN_FILE`;
-a runner's own value wins over a grant's. The engine injects source revision metadata. A
+a runner's own value wins over a credential's. The engine injects source revision metadata. A
 step, finalizer, or recovery handler may list root names in `environmentPassthrough`
 (else `environment_passthrough_undeclared`) to get only those, `[]` for none; a handler
 without one gets its step's. Guard and recovery scratch use `TMPDIR` when set, else the
@@ -174,21 +174,22 @@ step, finalizer or handler give `invalid_workflow_structure`.
 - Recovery effects are at-least-once. Authors supply stable domain idempotency keys
   through existing explicit inputs or admitted environment, not Useful Machinery lifecycle IDs.
 
-## Provider tokens from grants
+## Provider tokens from credentials
 
 To call GitHub, GitLab.com, or Linear as the person who started the run, declare it under
 `requires.integrations` or pass its two variables (above) in the root
 `environmentPassthrough`; a step's own list must keep passed names. A runner that sets
 either name of a provider itself keeps both; the run acts as the host. Otherwise the token
-is the run's member's, issued only if they hold a grant and authorized the runner (`useful
-account integration connect`, then `authorize`); a run acting for nobody (a service
-principal's or a schedule's) gets none. For GitHub, where an owner's connection
+is the run's member's, issued only if they hold a credential and authorized the runner (`useful
+account credential connect`, then `authorize`); a run acting for nobody (a service
+principal's or a schedule's) gets none. For GitHub, where an owner's integration
 authorization covers the run (its app runs, or every run if the owner chose), the token is
 instead the organization's GitHub App installation's, for the run's one repository, and the
-run acts at GitHub as the App; never a fallback for a missing grant. `useful workflow run
-show` prints each source (`host`, `grant of` a member, `the organization's GitHub App
-installation`). A local run uses its environment. The
-variable is fixed when the runner takes the run; the file stays current. Tokens live about 8 hours
+run acts at GitHub as the App; never a fallback for a missing credential. `useful workflow run
+show` prints each source (`host`, `member credential of PRINCIPAL`, `member credential` when
+no member was recorded, or `the organization's GitHub App installation`). A local run uses
+its environment. The variable is fixed when the runner takes the run; the file stays current.
+Tokens live about 8 hours
 (GitHub), 2 (GitLab.com), or 24 (Linear) and are replaced a fifth of that before expiry,
 ending the old one, so a long step rereads the file; an installation token lives an hour, is
 replaced about twelve minutes before expiry, and works until its hour ends. For Git, with
@@ -200,7 +201,7 @@ git -c credential.helper= \
   clone https://github.com/OWNER/REPO.git
 ```
 
-A revoked grant or authorization, or one needing reconnection, removes the file when the
+A revoked credential or authorization, or one needing reconnection, removes the file when the
 runner next asks, as does a refused installation.
 
 ## Conditional steps and finalizers

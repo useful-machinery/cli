@@ -1,6 +1,6 @@
-//! The grants of a provider the member already holds, which `useful account integration connect`
+//! The grants of a provider the member already holds, which `useful account credential connect`
 //! never replaces: `create PROVIDER` refuses to start a sign-in while one is held, naming `useful
-//! account integration reconnect` for each, and `create --workflow` passes over a provider whose
+//! account credential reconnect` for each, and `create --workflow` passes over a provider whose
 //! every held grant needs reconnecting.
 
 use anyhow::anyhow;
@@ -11,12 +11,12 @@ use useful_api::{
     MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantKind,
     MemberGrantState,
 };
-use useful_support::Availability;
+use useful_support::RunnerCredentialState;
 
 use super::projection;
 
 /// The member's grants of the provider `provider` names, of `kind`, that keep `create` from a new
-/// sign-in: those that are `active` or `reconnect_required`, and for a native provider those of
+/// sign-in: those that are `active` or `needs_attention`, and for a native provider those of
 /// the organization `organization_id` names. A revoked grant is not held.
 pub(super) fn held(
     api: &MemberGrantApi,
@@ -38,33 +38,34 @@ pub(super) fn held(
 }
 
 /// Whether `grant` is one the member holds of the provider `provider` names: `active` or
-/// `reconnect_required`, and for `organization_id` when that is named. A revoked grant is not
+/// `needs_attention`, and for `organization_id` when that is named. A revoked grant is not
 /// held.
 pub(super) fn holds(grant: &MemberGrant, provider: &str, organization_id: Option<&str>) -> bool {
     grant.provider == provider
         && organization_id.is_none_or(|id| grant.organization_id.as_deref() == Some(id))
         && matches!(
             grant.state,
-            MemberGrantState::GrantStateActive | MemberGrantState::GrantStateReconnectRequired
+            MemberGrantState::CredentialStateActive
+                | MemberGrantState::CredentialStateNeedsAttention
         )
 }
 
 /// Whether `grant`, one the member holds, needs reconnecting: its state is
-/// `reconnect_required`, or its status on a runner it reaches, by that runner's own
+/// `needs_attention`, or its status on a runner it reaches, by that runner's own
 /// authorization or through the personal pool, is.
 pub(super) fn needs_reconnecting(grant: &MemberGrant) -> bool {
-    grant.state == MemberGrantState::GrantStateReconnectRequired
+    grant.state == MemberGrantState::CredentialStateNeedsAttention
         || projection::grant_runners(grant).values().any(|runner| {
             matches!(
-                runner.status(grant).availability,
-                Availability::ReconnectRequired
+                runner.status(grant).runner_state,
+                RunnerCredentialState::Refused
             )
         })
 }
 
-/// Refuses `useful account integration connect PROVIDER` when the member already holds grants
+/// Refuses `useful account credential connect PROVIDER` when the member already holds grants
 /// `held` of the provider `provider` names: `create` never replaces. Exit 2, naming each held grant
-/// with the `useful account integration reconnect` that signs in to it again; nothing held lets the
+/// with the `useful account credential reconnect` that signs in to it again; nothing held lets the
 /// command go on.
 pub(super) fn refuse_held(provider: &str, held: &[MemberGrant]) -> Result<(), CommandFailure> {
     let Some(first) = held.first() else {
@@ -77,18 +78,21 @@ pub(super) fn refuse_held(provider: &str, held: &[MemberGrant]) -> Result<(), Co
         .join(", ");
     let (diagnostic, remedy) = if held.len() == 1 {
         (
-            format!("you already hold a {provider} grant: {}", first.id),
+            format!("you already hold a {provider} credential: {}", first.id),
             "Sign in to it again, which keeps its ID and the runners it is authorized for:",
         )
     } else {
         (
-            format!("you already hold {} {provider} grants: {ids}", held.len()),
+            format!(
+                "you already hold {} {provider} credentials: {ids}",
+                held.len()
+            ),
             "Sign in to one of them again, which keeps its ID and the runners it is authorized for:",
         )
     };
     let commands = held
         .iter()
-        .map(|grant| format!("\n  useful account integration reconnect {}", grant.id))
+        .map(|grant| format!("\n  useful account credential reconnect {}", grant.id))
         .collect::<String>();
     Err(CommandFailure::with_exit_code(
         anyhow!("{diagnostic}\n\n{remedy}{commands}"),

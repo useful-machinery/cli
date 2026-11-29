@@ -1576,7 +1576,7 @@ mod tests {
         let definition = "def_01k0z6r1w8f4jy2m7q9v3x5abc";
         let evaluation = serde_json::json!({
             "id": "wev_01k0z6r1w8f4jy2m7q9v3x5abc", "definitionId": definition, "revision": 2,
-            "triggerName": "start-on-todo", "connectionId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "triggerName": "start-on-todo", "integrationId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
             "executionPrincipalId": "prn_01k0z6r1w8f4jy2m7q9v3x5xyz",
             "eventName": "issue.state_entered",
             "event": {
@@ -1653,7 +1653,7 @@ mod tests {
     fn evaluation_answer() -> serde_json::Value {
         serde_json::json!({
             "id": EVALUATION, "definitionId": DEFINITION, "revision": 2,
-            "triggerName": "start-on-todo", "connectionId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "triggerName": "start-on-todo", "integrationId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
             "executionPrincipalId": "prn_01k0z6r1w8f4jy2m7q9v3x5xyz",
             "eventName": "issue.state_entered",
             "event": {

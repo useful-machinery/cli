@@ -876,13 +876,13 @@ async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_
             vec![
                 reported(
                     AgentLoginProvider::Codex,
-                    CredentialSource::Grant,
+                    CredentialSource::Credential,
                     None,
                     Some(FAKE_AGENT_LOGIN_ID)
                 ),
                 reported(
                     AgentLoginProvider::Github,
-                    CredentialSource::Grant,
+                    CredentialSource::Credential,
                     Some(FAKE_GRANT_ID),
                     None
                 ),
@@ -893,7 +893,7 @@ async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_
     let github = fixture.grant(AgentLoginProvider::Github);
     assert_eq!(
         (github.state, github.source),
-        (AgentLoginState::Ready, Some(CredentialSource::Grant))
+        (AgentLoginState::Ready, Some(CredentialSource::Credential))
     );
 }
 
@@ -1017,7 +1017,7 @@ async fn an_offer_that_names_cloud_installs_the_login_a_foreign_login_record_sto
     let codex = fixture.codex();
     assert_eq!(
         (codex.state, codex.source),
-        (AgentLoginState::Ready, Some(CredentialSource::Grant))
+        (AgentLoginState::Ready, Some(CredentialSource::Credential))
     );
 }
 
@@ -1209,14 +1209,14 @@ async fn a_redelivered_offer_that_names_another_mode_is_the_same_assignment() {
     assert_eq!(accepted_variable(&manager, CODEX_HOME), Some(offered));
 }
 
-/// A readiness document as an earlier release left it for a runner that
-/// holds no login: each provider in `state` and recorded as selected.
+/// A readiness document for a runner that holds no login, with each
+/// provider in `state` and the legacy `selected` member set.
 fn record_selected(state_file: &Path, entries: &[(AgentLoginProvider, AgentLoginState)]) {
     let document = readiness_path(state_file);
     fs::write(
         &document,
         serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": entries
                 .iter()
@@ -1767,7 +1767,7 @@ fn asked_for(cloud: &FakeAgentLoginCloud) -> Vec<AgentLoginProvider> {
         .collect()
 }
 
-// SC-RUNNERGRANT-14
+// SC-RUNNERCRED-14
 #[tokio::test]
 async fn a_gh_token_the_service_sets_reaches_the_step_and_a_grant_fills_only_its_absence() {
     let issuing_every_grant = || {
@@ -1860,7 +1860,7 @@ async fn every_provider_the_host_provides_keeps_the_services_names_whatever_clou
 }
 
 #[tokio::test]
-async fn a_provider_an_earlier_release_recorded_as_selected_with_no_token_leaves_its_names_unset() {
+async fn a_provider_recorded_as_selected_with_no_token_leaves_its_names_unset() {
     let fixture = SettingUp::running(
         &workflow_checking(
             "GH_TOKEN, GH_TOKEN_FILE",
@@ -1868,17 +1868,17 @@ async fn a_provider_an_earlier_release_recorded_as_selected_with_no_token_leaves
         ),
         FakeAgentLoginCloud::new(Ok(Vec::new())),
     );
-    // An earlier release recorded `github` as selected: Cloud named a grant
+    // GitHub has the legacy `selected` member because Cloud named a grant
     // in force that could not issue a token.
     let document = readiness_path(&fixture.temporary.path().join("runner-state.json"));
     fs::write(
         &document,
         serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [{
                 "provider": "github",
-                "state": "reconnect_required",
+                "state": "needs_attention",
                 "checkedAt": "2026-11-12T01:00:00Z",
                 "selected": true,
                 "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abz",
@@ -1890,13 +1890,13 @@ async fn a_provider_an_earlier_release_recorded_as_selected_with_no_token_leaves
     fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
     fixture.cloud.answer_grant_token(
         AgentLoginProvider::Github,
-        refused(GrantTokenRefusal::ReconnectRequired),
+        refused(GrantTokenRefusal::NeedsAttention),
     );
 
     assert_succeeded(&fixture.run(&offer("bg")).await);
     assert_eq!(
         fixture.grant(AgentLoginProvider::Github).state,
-        AgentLoginState::ReconnectRequired
+        AgentLoginState::NeedsAttention
     );
 }
 
@@ -1926,7 +1926,7 @@ async fn an_agent_step_starts_with_a_grant_name_unset() {
     );
     fixture.cloud.answer_grant_token(
         AgentLoginProvider::Gitlab,
-        refused(GrantTokenRefusal::ReconnectRequired),
+        refused(GrantTokenRefusal::NeedsAttention),
     );
 
     assert_succeeded(&fixture.run(&offer("bg")).await);
@@ -2125,7 +2125,7 @@ fn reported_five() -> Vec<ReportedSource> {
     vec![
         reported(
             AgentLoginProvider::ClaudeCode,
-            CredentialSource::Grant,
+            CredentialSource::Credential,
             None,
             Some(FAKE_AGENT_LOGIN_ID),
         ),
@@ -2137,7 +2137,7 @@ fn reported_five() -> Vec<ReportedSource> {
         ),
         reported(
             AgentLoginProvider::Linear,
-            CredentialSource::Grant,
+            CredentialSource::Credential,
             Some(FAKE_GRANT_ID),
             None,
         ),
@@ -2218,7 +2218,7 @@ async fn an_admission_reports_githubs_org_connection_by_the_authorization_its_to
     let mut sources = reported_five();
     sources[1] = ReportedSource {
         provider: AgentLoginProvider::Github,
-        source: CredentialSource::OrgConnection,
+        source: CredentialSource::OrgIntegration,
         grant_id: None,
         connection_authorization_id: Some(FAKE_CONNECTION_AUTHORIZATION_ID.to_owned()),
         agent_login_id: None,

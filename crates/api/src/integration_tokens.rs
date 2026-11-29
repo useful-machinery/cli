@@ -16,10 +16,9 @@ use super::member_grants::{
 };
 use super::resource::{ProblemRow, classify_problem_error, confirmed_delete, serialize_body};
 
-pub type IntegrationToken = models::IntegrationToken;
-pub type IntegrationTokenList = models::IntegrationTokenList;
-pub type IntegrationTokenAuthorization = models::IntegrationTokenAuthorization;
-pub type IntegrationTokenSide = models::integration_token::Side;
+pub type IntegrationToken = models::TokenCredential;
+pub type IntegrationTokenList = models::TokenCredentialList;
+pub type IntegrationTokenAuthorization = models::TokenCredentialAuthorization;
 
 /// Whose integration tokens an operation acts on: the member's own, or the organization's that
 /// an ID or a slug names.
@@ -29,16 +28,15 @@ pub enum IntegrationTokenOwner<'a> {
     Organization(&'a str),
 }
 
-const TOKEN_INVALID: &str = "https://api.usefulmachinery.com/problems/integration-token-invalid";
-const TOKEN_EXISTS: &str = "https://api.usefulmachinery.com/problems/integration-token-exists";
-const TOKEN_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/integration-token-not-found";
+const TOKEN_INVALID: &str = "https://api.usefulmachinery.com/problems/credential-material-invalid";
+const TOKEN_EXISTS: &str = "https://api.usefulmachinery.com/problems/credential-exists";
+const TOKEN_NOT_FOUND: &str = "https://api.usefulmachinery.com/problems/credential-not-found";
 const TOKEN_RUNNER_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/integration-token-runner-not-found";
+    "https://api.usefulmachinery.com/problems/credential-runner-not-found";
 const TOKEN_ALREADY_AUTHORIZED: &str =
-    "https://api.usefulmachinery.com/problems/integration-token-already-authorized";
+    "https://api.usefulmachinery.com/problems/credential-already-authorized";
 const TOKEN_AUTHORIZATION_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/integration-token-authorization-not-found";
+    "https://api.usefulmachinery.com/problems/credential-authorization-not-found";
 
 /// The problems only the integration-token routes answer.
 static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
@@ -75,11 +73,11 @@ static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
 ];
 
 impl IntegrationTokenOwner<'_> {
-    /// The side a record of this owner's token states.
-    const fn side(self) -> IntegrationTokenSide {
+    /// The reported owner of this token.
+    const fn credential_owner(self) -> models::CredentialOwner {
         match self {
-            Self::Member => IntegrationTokenSide::IntegrationTokenSideMember,
-            Self::Organization(_) => IntegrationTokenSide::IntegrationTokenSideOrg,
+            Self::Member => models::CredentialOwner::CredentialOwnerMember,
+            Self::Organization(_) => models::CredentialOwner::CredentialOwnerOrganization,
         }
     }
 
@@ -161,7 +159,7 @@ fn token_service_id(name: &str) -> bool {
 
 impl MemberGrantApi {
     /// The providers and the token services this deployment serves, from one read of
-    /// `GET /v1/me/grant-providers`, or `None` from a deployment that predates the read. A
+    /// `GET /v1/me/credential-providers`, or `None` from a deployment that predates the read. A
     /// token service an answer also names as a provider is not one.
     pub fn served_integrations(&self) -> Result<Option<ServedIntegrations>, MemberGrantFailure> {
         let Some(body) = self.served_answer()? else {
@@ -188,7 +186,7 @@ impl MemberGrantApi {
             IntegrationTokenOwner::Member => vec!["me"],
             IntegrationTokenOwner::Organization(reference) => vec!["organizations", reference],
         };
-        path.push("integration-tokens");
+        path.push("token-credentials");
         path.extend_from_slice(segments);
         self.route(path)
     }
@@ -202,11 +200,11 @@ impl MemberGrantApi {
     ) -> Result<IntegrationTokenList, MemberGrantFailure> {
         let page = match owner {
             IntegrationTokenOwner::Member => {
-                apis::principals_api::list_integration_tokens(&self.configuration, limit, cursor)
+                apis::principals_api::list_token_credentials(&self.configuration, limit, cursor)
                     .map_err(|error| classify_problem_error(error, owner.problems()))
             }
             IntegrationTokenOwner::Organization(reference) => {
-                apis::organizations_api::list_organization_integration_tokens(
+                apis::organizations_api::list_organization_token_credentials(
                     &self.configuration,
                     reference,
                     limit,
@@ -234,7 +232,7 @@ impl MemberGrantApi {
     ) -> Result<IntegrationToken, MemberGrantFailure> {
         let token = std::str::from_utf8(token).map_err(|_| MemberGrantFailure::InvalidInput)?;
         let mut model =
-            models::StoreIntegrationTokenRequest::new(provider.to_owned(), token.to_owned());
+            models::StoreTokenCredentialRequest::new(provider.to_owned(), token.to_owned());
         model.replace = replace.then_some(true);
         let body = serialize_body(&model);
         model.token.zeroize();
@@ -259,7 +257,7 @@ impl MemberGrantApi {
         runner_id: &str,
         key: &str,
     ) -> Result<IntegrationTokenAuthorization, MemberGrantFailure> {
-        let body = serialize_body(&models::AuthorizeIntegrationTokenRunnerRequest::new(
+        let body = serialize_body(&models::AuthorizeTokenCredentialRunnerRequest::new(
             runner_id.to_owned(),
         ))?;
         let authorization: IntegrationTokenAuthorization = self.post(
@@ -353,12 +351,12 @@ impl MemberGrantApi {
 /// directory gives one, and the next page's cursor.
 type DirectoryPage = (Vec<(String, Option<String>)>, Option<String>);
 
-/// A token record of `owner`: its ID, a token service's name, the owner's side and organization,
+/// A token record of `owner`: its ID, a token service's name, its owner and organization,
 /// a version from 1, who stored it and when, and its authorizations.
 fn valid_token(token: &IntegrationToken, owner: IntegrationTokenOwner<'_>) -> bool {
     useful_support::valid_typed_id(&token.id, "itk_")
         && token_service_id(&token.provider)
-        && token.side == owner.side()
+        && token.owner == owner.credential_owner()
         && owner.names(token.organization_id.as_deref())
         && token.version >= 1
         && useful_support::valid_typed_id(&token.connected_by, "prn_")
@@ -446,7 +444,10 @@ mod tests {
         let mut record = serde_json::json!({
             "id": TOKEN_ID,
             "provider": "mergify",
-            "side": "member",
+            "owner": "member",
+            "state": "active",
+            "custody": "stored",
+            "audience": "owner_runs",
             "version": 1,
             "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
             "connectedAt": "2026-11-18T09:00:00Z",
@@ -460,7 +461,8 @@ mod tests {
             }]
         });
         if let IntegrationTokenOwner::Organization(_) = owner {
-            record["side"] = "org".into();
+            record["owner"] = "organization".into();
+            record["audience"] = "all_runs".into();
             record["organizationId"] = ORG_ID.into();
         }
         for (name, value) in members.as_object().unwrap() {
@@ -472,9 +474,9 @@ mod tests {
     /// The path, below the fixture's `/api`, of the owner's tokens.
     fn route(owner: IntegrationTokenOwner<'_>) -> String {
         match owner {
-            IntegrationTokenOwner::Member => "/api/v1/me/integration-tokens".to_owned(),
+            IntegrationTokenOwner::Member => "/api/v1/me/token-credentials".to_owned(),
             IntegrationTokenOwner::Organization(reference) => {
-                format!("/api/v1/organizations/{reference}/integration-tokens")
+                format!("/api/v1/organizations/{reference}/token-credentials")
             }
         }
     }
@@ -507,12 +509,12 @@ mod tests {
         let providers = vec![
             ServedGrantProvider {
                 name: "github".to_owned(),
-                kind: MemberGrantKind::GrantKindOAuth,
+                kind: MemberGrantKind::ProviderCredentialKindOAuth,
                 display_name: Some("GitHub".to_owned()),
             },
             ServedGrantProvider {
                 name: "codex".to_owned(),
-                kind: MemberGrantKind::GrantKindNative,
+                kind: MemberGrantKind::ProviderCredentialKindNative,
                 display_name: Some("Codex".to_owned()),
             },
         ];
@@ -535,7 +537,7 @@ mod tests {
             }))
         );
         assert!(
-            request.starts_with("GET /api/v1/me/grant-providers HTTP/1.1\r\n"),
+            request.starts_with("GET /api/v1/me/credential-providers HTTP/1.1\r\n"),
             "{request}"
         );
 
@@ -589,7 +591,7 @@ mod tests {
             (member, serde_json::json!({"provider": "buildkite"}), false),
             (
                 member,
-                serde_json::json!({"side": "org", "organizationId": ORG_ID}),
+                serde_json::json!({"owner": "organization", "organizationId": ORG_ID}),
                 false,
             ),
             (member, serde_json::json!({"organizationId": ORG_ID}), false),
@@ -599,7 +601,7 @@ mod tests {
                 false,
             ),
             (member, serde_json::json!({"version": 0}), false),
-            (by_slug, serde_json::json!({"side": "member"}), false),
+            (by_slug, serde_json::json!({"owner": "member"}), false),
             (by_slug, serde_json::json!({"organizationId": null}), false),
             (
                 by_slug,
@@ -723,35 +725,35 @@ mod tests {
         };
         for owner in [member, organization] {
             for (status, slug, want) in [
-                (400, "integration-token-invalid", F::IntegrationTokenInvalid),
-                (409, "integration-token-exists", F::IntegrationTokenExists),
                 (
-                    404,
-                    "integration-token-not-found",
-                    F::IntegrationTokenNotFound,
+                    400,
+                    "credential-material-invalid",
+                    F::IntegrationTokenInvalid,
                 ),
+                (409, "credential-exists", F::IntegrationTokenExists),
+                (404, "credential-not-found", F::IntegrationTokenNotFound),
                 (
                     404,
-                    "integration-token-runner-not-found",
+                    "credential-runner-not-found",
                     F::IntegrationTokenRunnerNotFound,
                 ),
                 (
                     409,
-                    "integration-token-already-authorized",
+                    "credential-already-authorized",
                     F::IntegrationTokenAlreadyAuthorized,
                 ),
                 (
                     404,
-                    "integration-token-authorization-not-found",
+                    "credential-authorization-not-found",
                     F::IntegrationTokenAuthorizationNotFound,
                 ),
                 (503, "provider-unavailable", F::ProviderUnavailable),
                 (403, "forbidden", F::Forbidden),
                 (409, "idempotency-conflict", F::IdempotencyConflict),
-                // A grant's refusal is outside the token routes' contract.
-                (404, "grant-not-found", invalid.clone()),
-                (409, "grant-already-authorized", invalid.clone()),
-                (404, "integration-token-exists", invalid.clone()),
+                // Provider-only refusals are outside the token credential routes' contract.
+                (404, "credential-runner-pool-not-found", invalid.clone()),
+                (409, "credential-kind-mismatch", invalid.clone()),
+                (404, "credential-exists", invalid.clone()),
             ] {
                 let status = StatusCode::from_u16(status).unwrap();
                 assert_eq!(

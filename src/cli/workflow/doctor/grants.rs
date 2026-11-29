@@ -1,5 +1,5 @@
 //! The grants read of `useful workflow doctor`: the signed-in member's own unrevoked grants,
-//! each requirement shown beside what the member holds of its provider, with the availability
+//! each requirement shown beside what the member holds of its provider, with the runner state
 //! and next action of the member's projection on each runner a grant is authorized for, or on
 //! the one `--runner` names. It lives in the command because `useful-runner` reaches neither the
 //! API nor the human session. Without `--runner` it changes no requirement's state or code; with
@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use useful_api::{MemberGrant, MemberGrantKind};
 use useful_runner::CredentialKind;
-use useful_support::Availability;
+use useful_support::{NextAction, RunnerCredentialState};
 
 use super::super::super::account::grant;
 use super::super::super::account::grant::projection::{
@@ -57,22 +57,22 @@ impl Held<'_> {
     /// provider, a token service.
     pub(super) fn of(&self, kind: CredentialKind) -> Option<ProviderView<'_>> {
         let provider = Provider::of_kind(kind)?;
-        let grants: Vec<_> = self
+        let credentials: Vec<_> = self
             .of_provider(provider)
             .map(|grant| GrantView::new(grant, self.runner))
             .collect();
         Some(ProviderView {
             provider: provider.name(),
-            status: grants.is_empty().then(|| provider.not_connected()),
-            grants,
+            status: credentials.is_empty().then(|| provider.not_connected()),
+            credentials,
         })
     }
 
     /// What the runner `--runner` names makes of the requirement of `kind`, or `None` when no
     /// runner is named. A coding agent the runner's host supplies itself, as `useful account
-    /// integration connect --workflow --runner` reads it, is the host's; this is tested first,
+    /// credential connect --workflow --runner` reads it, is the host's; this is tested first,
     /// since a host's own login projects as `not_delivered`. Otherwise a grant is usable there
-    /// when its availability is `available`, `unverified` or `pending`: a runner sets a login up
+    /// when its runner state is `ready`, `unverified` or `pending`: a runner sets a login up
     /// for each assignment it admits before offering anything. Of several grants the one nearest
     /// to usable is reported, one authorized for the runner before one that is not. A kind with no
     /// grant provider, a token service, has nothing to report.
@@ -95,24 +95,31 @@ impl Held<'_> {
                 );
                 (grant, authorized.is_some(), status)
             })
-            .min_by_key(|(_, authorized, status)| (!usable(status.availability), !authorized));
+            .min_by_key(|(_, authorized, status)| (!usable(status.runner_state), !authorized));
         let Some((grant, _, status)) = nearest else {
             return Some(OnRunner::Shortfall(Shortfall::new(
-                "grant_not_connected",
+                "credential_not_connected",
                 Failing::Missing,
                 &provider.not_connected(),
             )));
         };
-        let (code, failing) = match status.availability {
-            Availability::Available | Availability::Unverified | Availability::Pending => {
+        let (code, failing) = match status.runner_state {
+            RunnerCredentialState::Ready
+            | RunnerCredentialState::Unverified
+            | RunnerCredentialState::Pending => {
                 return Some(OnRunner::Grant);
             }
-            Availability::NotConnected => ("grant_not_authorized", Failing::Missing),
-            Availability::ReconnectRequired => {
-                ("grant_reconnect_required", Failing::ReconnectRequired)
+            RunnerCredentialState::Refused => {
+                ("credential_needs_attention", Failing::ReconnectRequired)
             }
-            Availability::DeliveryFailed | Availability::NotDelivered => {
-                ("grant_not_ready", Failing::Missing)
+            RunnerCredentialState::NotDelivered => {
+                let code = match status.next_action {
+                    NextAction::None | NextAction::AuthorizeRunner | NextAction::Connect => {
+                        "credential_not_authorized"
+                    }
+                    _ => "credential_not_ready",
+                };
+                (code, Failing::Missing)
             }
         };
         Some(OnRunner::Shortfall(Shortfall::new(
@@ -123,11 +130,13 @@ impl Held<'_> {
     }
 }
 
-/// Whether a grant with `availability` on a runner is in place for a run's step there.
-const fn usable(availability: Availability) -> bool {
+/// Whether a grant is usable by a run's step on the runner.
+const fn usable(runner_state: RunnerCredentialState) -> bool {
     matches!(
-        availability,
-        Availability::Available | Availability::Unverified | Availability::Pending
+        runner_state,
+        RunnerCredentialState::Ready
+            | RunnerCredentialState::Unverified
+            | RunnerCredentialState::Pending
     )
 }
 
@@ -142,7 +151,7 @@ impl Failing {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Missing => "missing",
-            Self::ReconnectRequired => "reconnect_required",
+            Self::ReconnectRequired => "needs_attention",
         }
     }
 }
@@ -170,12 +179,12 @@ impl Shortfall {
 #[derive(Serialize)]
 pub(super) struct ProviderView<'a> {
     provider: &'static str,
-    grants: Vec<GrantView<'a>>,
+    credentials: Vec<GrantView<'a>>,
     #[serde(flatten)]
     status: Option<MemberStatus>,
 }
 
-/// A grant as the doctor shows it: the fields of `useful account integration list`'s view that say
+/// A grant as the doctor shows it: the fields of `useful account credential list`'s view that say
 /// which grant it is and whose account, and its status on each runner reported.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,7 +197,7 @@ struct GrantView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     identity_id: Option<&'a str>,
     authorizations: Vec<RunnerView<'a>>,
-    // The grant's own availability and next action when no authorization is reported.
+    // The grant's own runner state and next action when no authorization is reported.
     #[serde(flatten)]
     status: Option<MemberStatus>,
 }
@@ -218,8 +227,10 @@ impl<'a> GrantView<'a> {
             })
             .collect();
         let (organization_id, identity_id) = match grant.kind {
-            MemberGrantKind::GrantKindOAuth => (None, grant.identity_id.as_deref()),
-            MemberGrantKind::GrantKindNative => (grant.organization_id.as_deref(), None),
+            MemberGrantKind::ProviderCredentialKindOAuth => (None, grant.identity_id.as_deref()),
+            MemberGrantKind::ProviderCredentialKindNative => {
+                (grant.organization_id.as_deref(), None)
+            }
         };
         Self {
             id: &grant.id,
@@ -236,17 +247,17 @@ impl<'a> GrantView<'a> {
 }
 
 impl ProviderView<'_> {
-    /// The grants beneath a requirement, each next action with the command it names.
+    /// The credentials beneath a requirement, each next action with the command it names.
     pub(super) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
-        writeln!(output, "  grants of {}:", self.provider)?;
+        writeln!(output, "  credentials of {}:", self.provider)?;
         if let Some(status) = &self.status {
             writeln!(output, "    none held")?;
             status.write_human(output, "    ")?;
         }
-        for grant in &self.grants {
+        for grant in &self.credentials {
             write!(
                 output,
-                "    grant {} · {} · generation {}",
+                "    credential {} · {} · generation {}",
                 grant.id, grant.state, grant.generation
             )?;
             match (grant.identity_id, grant.organization_id) {

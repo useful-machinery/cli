@@ -7,7 +7,7 @@
     { "$ref": "#/$defs/statusRequest" },
     { "$ref": "#/$defs/drainRequest" },
     { "$ref": "#/$defs/reloadRequest" },
-    { "$ref": "#/$defs/syncAgentLoginsRequest" },
+    { "$ref": "#/$defs/syncCredentialsRequest" },
     { "$ref": "#/$defs/overviewRequest" },
     { "$ref": "#/$defs/assignmentRequest" },
     { "$ref": "#/$defs/keptRequest" },
@@ -15,7 +15,7 @@
     { "$ref": "#/$defs/statusResponse" },
     { "$ref": "#/$defs/drainedResponse" },
     { "$ref": "#/$defs/reloadedResponse" },
-    { "$ref": "#/$defs/agentLoginsSyncedResponse" },
+    { "$ref": "#/$defs/credentialsSyncedResponse" },
     { "$ref": "#/$defs/overviewResponse" },
     { "$ref": "#/$defs/assignmentResponse" },
     { "$ref": "#/$defs/keptResponse" },
@@ -50,13 +50,13 @@
         "operation": { "const": "reload_credential" }
       }
     },
-    "syncAgentLoginsRequest": {
+    "syncCredentialsRequest": {
       "type": "object",
       "additionalProperties": false,
       "required": ["schemaVersion", "operation"],
       "properties": {
         "schemaVersion": { "const": 1 },
-        "operation": { "const": "sync_agent_logins" }
+        "operation": { "const": "sync_credentials" }
       }
     },
     "overviewRequest": {
@@ -166,7 +166,7 @@
         "pendingCredentialId": { "type": "string", "pattern": "^rrc_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
         "assignmentCounts": { "$ref": "#/$defs/assignmentCounts" },
         "lastConnectionFailure": { "enum": ["network", "rate_limited", "cloud_unavailable", "authentication", "protocol"] },
-        "agentLogins": { "$ref": "#/$defs/agentLoginReadiness" },
+        "credentials": { "$ref": "#/$defs/credentialReadiness" },
         "heldRuns": {
           "description": "Each run the runner holds that has not ended, the working ones first; absent when it holds none, and where a serving process that predates it answers.",
           "type": "array",
@@ -193,8 +193,8 @@
         "readAt": { "description": "When the read ended.", "type": "string", "format": "date-time" }
       }
     },
-    "agentLoginReadiness": {
-      "description": "Each provider's readiness as the runner last recorded it in runner-agent-logins-v1, without the path of an install.",
+    "credentialReadiness": {
+      "description": "Each provider's readiness as the runner last recorded it in runner-credentials-v2, without the path of an install.",
       "type": "object",
       "additionalProperties": false,
       "required": ["updatedAt", "providers"],
@@ -217,7 +217,7 @@
         "provider": { "enum": ["claude_code", "codex"] },
         "state": {
           "enum": [
-            "ready",
+            "delivered",
             "not_authorized",
             "revoked",
             "foreign_login",
@@ -227,7 +227,7 @@
             "install_failed"
           ]
         },
-        "agentLoginId": { "type": "string", "pattern": "^agl_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
+        "credentialId": { "type": "string", "pattern": "^agl_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
         "generation": { "type": "integer", "minimum": 1 },
         "checkedAt": { "type": "string", "format": "date-time" },
         "installedAt": { "type": "string", "format": "date-time" },
@@ -246,11 +246,11 @@
         },
         "source": {
           "description": "Where the coding agent's login comes from, as the readiness document records it; absent where it records none, and where a serving process that predates it answers.",
-          "enum": ["host", "grant"]
+          "enum": ["host", "credential"]
         }
       },
       "dependentRequired": {
-        "generation": ["agentLoginId", "installedAt"],
+        "generation": ["credentialId", "installedAt"],
         "installedAt": ["generation"],
         "lastUse": ["generation"],
         "lastUseAt": ["lastUse"]
@@ -266,22 +266,22 @@
         "state": {
           "enum": [
             "not_delivered",
-            "ready",
+            "delivered",
             "not_authorized",
             "revoked",
-            "reconnect_required",
+            "needs_attention",
             "unsupported_target",
             "cloud_unavailable",
             "install_failed"
           ]
         },
-        "grantId": {
-          "description": "The grant a ready token was issued from, as the readiness document records it.",
+        "credentialId": {
+          "description": "The credential a delivered token was issued from, as the readiness document records it.",
           "type": "string",
           "pattern": "^pgr_[0-7][0-9a-hjkmnp-tv-z]{25}$"
         },
-        "connectionAuthorizationId": {
-          "description": "The connection authorization a ready github token was issued under, in place of a grant, as the readiness document records it; absent where a serving process that predates it answers.",
+        "authorizationId": {
+          "description": "The integration authorization a delivered github token was issued under, in place of a credential ID, as the readiness document records it; absent where a serving process that predates it answers.",
           "type": "string",
           "pattern": "^cna_[0-7][0-9a-hjkmnp-tv-z]{25}$"
         },
@@ -303,8 +303,8 @@
           "format": "date-time"
         },
         "source": {
-          "description": "Where the provider's credential came from for that assignment, as the readiness document records it: host, grant, or on github's entry alone org_connection, the organization's GitHub App installation under a connection authorization; absent where it records none, and where a serving process that predates it answers.",
-          "enum": ["host", "grant", "org_connection"]
+          "description": "Where the provider's credential came from for that assignment, as the readiness document records it: host, credential, or on github's entry alone org_integration, the organization's GitHub App installation under an integration authorization; absent where it records none, and where a serving process that predates it answers.",
+          "enum": ["host", "credential", "org_integration"]
         }
       },
       "dependentRequired": {
@@ -314,15 +314,15 @@
       },
       "allOf": [
         {
-          "if": { "properties": { "state": { "const": "ready" } } },
+          "if": { "properties": { "state": { "const": "delivered" } } },
           "then": {
             "required": ["generation", "expiresAt"],
-            "oneOf": [{ "required": ["grantId"] }, { "required": ["connectionAuthorizationId"] }]
+            "oneOf": [{ "required": ["credentialId"] }, { "required": ["authorizationId"] }]
           },
           "else": {
             "properties": {
-              "grantId": false,
-              "connectionAuthorizationId": false,
+              "credentialId": false,
+              "authorizationId": false,
               "generation": false,
               "expiresAt": false
             }
@@ -332,8 +332,8 @@
           "if": { "properties": { "provider": { "const": "github" } } },
           "else": {
             "properties": {
-              "connectionAuthorizationId": false,
-              "source": { "enum": ["host", "grant"] }
+              "authorizationId": false,
+              "source": { "enum": ["host", "credential"] }
             }
           }
         }
@@ -368,14 +368,14 @@
         "credentialId": { "type": "string", "pattern": "^rrc_[0-7][0-9a-hjkmnp-tv-z]{25}$" }
       }
     },
-    "agentLoginsSyncedResponse": {
+    "credentialsSyncedResponse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schemaVersion", "outcome", "agentLogins"],
+      "required": ["schemaVersion", "outcome", "credentials"],
       "properties": {
         "schemaVersion": { "const": 1 },
         "outcome": { "const": "synced" },
-        "agentLogins": { "$ref": "#/$defs/agentLoginReadiness" },
+        "credentials": { "$ref": "#/$defs/credentialReadiness" },
         "unansweredChecks": {
           "description": "Each installed login whose check in the setup gave no answer, with why; absent when there is none.",
           "type": "array",
@@ -403,7 +403,7 @@
       "type": "object",
       "required": ["schemaVersion", "outcome", "overview"],
       "properties": {
-        "schemaVersion": { "const": 1 },
+        "schemaVersion": { "const": 2 },
         "outcome": { "const": "overview" },
         "overview": { "$ref": "#/$defs/overview" }
       }
@@ -417,7 +417,7 @@
         "connection": { "$ref": "#/$defs/overviewConnection" },
         "currentCredentialId": { "type": "string", "pattern": "^rrc_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
         "pendingCredentialId": { "type": "string", "pattern": "^rrc_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
-        "agentLogins": {
+        "credentials": {
           "description": "Each provider's readiness with the members status gives; an entry a reader cannot read as its own is kept as its provider and state.",
           "type": "object",
           "required": ["updatedAt", "providers"],

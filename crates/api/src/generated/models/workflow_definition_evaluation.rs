@@ -27,9 +27,9 @@ pub struct WorkflowDefinitionEvaluation {
     pub revision: i32,
     #[serde(rename = "triggerName")]
     pub trigger_name: String,
-    /// The Linear connection the event arrived on, or for a push evaluation the GitHub installation binding the push arrived on; null for a schedule evaluation and for a `run.ended` evaluation.
-    #[serde(rename = "connectionId", deserialize_with = "Option::deserialize")]
-    pub connection_id: Option<String>,
+    /// The Linear integration the event arrived on, or for a push evaluation the GitHub installation binding the push arrived on; null for a schedule evaluation and for a `run.ended` evaluation.
+    #[serde(rename = "integrationId", deserialize_with = "Option::deserialize")]
+    pub integration_id: Option<String>,
     #[serde(rename = "executionPrincipalId")]
     pub execution_principal_id: String,
     #[serde(rename = "eventName")]
@@ -75,7 +75,7 @@ impl WorkflowDefinitionEvaluation {
         definition_id: String,
         revision: i32,
         trigger_name: String,
-        connection_id: Option<String>,
+        integration_id: Option<String>,
         execution_principal_id: String,
         event_name: EventName,
         event: models::WorkflowDefinitionStartEvent,
@@ -98,7 +98,7 @@ impl WorkflowDefinitionEvaluation {
             definition_id,
             revision,
             trigger_name,
-            connection_id,
+            integration_id,
             execution_principal_id,
             event_name,
             event: Box::new(event),

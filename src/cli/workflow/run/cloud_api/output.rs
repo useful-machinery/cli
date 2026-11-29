@@ -507,12 +507,12 @@ pub(crate) fn write_route(out: &mut impl Write, run: &Run) -> io::Result<()> {
     Ok(())
 }
 
-/// How `useful workflow run show` names an `org_connection` credential or integration
+/// How `useful workflow run show` names an `org_integration` credential or integration
 /// source.
 const ORG_CONNECTION_WORDS: &str = "the organization's GitHub App installation";
 
 /// One line for each provider of a Cloud run's credential sources, where the runner took its
-/// credential: the host, a grant of a member, a grant Cloud recorded no member of or the
+/// credential: the host, a member credential with or without a recorded principal, or the
 /// organization's GitHub App installation. A run that records none prints no line.
 pub(super) fn write_credential_sources(out: &mut impl Write, run: &Run) -> anyhow::Result<()> {
     let Some(Some(sources)) = &run.credential_sources else {
@@ -522,12 +522,13 @@ pub(super) fn write_credential_sources(out: &mut impl Write, run: &Run) -> anyho
         let provider = visible_text(&super::enum_text(&entry.provider)?);
         let source = super::enum_text(&entry.source)?;
         match (source.as_str(), entry.principal_id.as_deref()) {
-            ("grant", Some(principal)) => writeln!(
+            ("credential", Some(principal)) => writeln!(
                 out,
-                "credential {provider}: grant of {}",
+                "credential {provider}: member credential of {}",
                 visible_text(principal)
             )?,
-            ("org_connection", _) => {
+            ("credential", None) => writeln!(out, "credential {provider}: member credential")?,
+            ("org_integration", _) => {
                 writeln!(out, "credential {provider}: {ORG_CONNECTION_WORDS}")?
             }
             _ => writeln!(out, "credential {provider}: {}", visible_text(&source))?,
@@ -553,15 +554,16 @@ pub(super) fn write_integration_sources(out: &mut impl Write, run: &Run) -> anyh
         let what = match (source.as_deref(), entry.connected_by.as_deref()) {
             (None, _) => "not provided".to_owned(),
             (Some("host"), _) => "host".to_owned(),
-            (Some("org_connection"), Some(principal)) => format!(
+            (Some("org_integration"), Some(principal)) => format!(
                 "{ORG_CONNECTION_WORDS}, authorized by {}",
                 visible_text(principal)
             ),
-            (Some("org_connection"), None) => ORG_CONNECTION_WORDS.to_owned(),
+            (Some("org_integration"), None) => ORG_CONNECTION_WORDS.to_owned(),
             (Some(_), Some(principal)) => format!("connected by {}", visible_text(principal)),
             (Some(source), None) => match acted_as.as_deref() {
                 Some("org") => "connected by the organization".to_owned(),
                 Some("member") => "connected by a member".to_owned(),
+                _ if source == "credential" => "member credential".to_owned(),
                 _ => visible_text(source),
             },
         };
@@ -646,10 +648,10 @@ pub(crate) fn write_rejection(out: &mut impl Write, run: &Run) -> io::Result<()>
         for provider in diagnostic.providers.iter().flatten() {
             let provider = visible_text(provider);
             writeln!(out, "  missing provider: {provider}")?;
-            writeln!(out, "    useful account integration connect {provider}")?;
+            writeln!(out, "    useful account credential connect {provider}")?;
             writeln!(
                 out,
-                "    useful account integration authorize {provider} --runner RUNNER --yes"
+                "    useful account credential authorize {provider} --runner RUNNER --yes"
             )?;
         }
     }

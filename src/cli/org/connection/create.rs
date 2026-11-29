@@ -1,4 +1,4 @@
-//! `useful org integration connect`: connects a provider to the organization, or stores the
+//! `useful org credential connect`: connects a provider to the organization, or stores the
 //! organization's token of a token service.
 use std::path::PathBuf;
 
@@ -16,10 +16,10 @@ use crate::cli::{CommandFailure, CommandResult, WaitTimeoutArgs, with_human_sess
 use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str =
-    "Connect a provider to the organization, or store its token of a token service";
+    "Connect a provider to the organization, or store a token credential for it";
 /// The help of `--from-file`, which `connect` and `reconnect` share.
 pub(super) const FROM_FILE_HELP: &str = "Read the organization's token of a token service from an owned mode-0600 file, or - for standard input";
-const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. Show the session:\n    useful org integration show SESSION\n  gitlab creates a connection, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org integration show SESSION\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
@@ -200,7 +200,7 @@ impl Command {
                 anyhow!(
                     "{option} does not apply to a token service\n\nThe organization's {service} \
                      token is read from --from-file PATH, from standard input or at a prompt:\n  \
-                     useful org integration connect {service}"
+                     useful org credential connect {service}"
                 ),
                 ExitCode::UsageError,
             ));
@@ -253,7 +253,7 @@ fn not_served(service: &str, served: &[ServedTokenService]) -> CommandFailure {
     CommandFailure::with_exit_code(
         anyhow!(
             "{}",
-            super::token::not_served(service, served, "useful org integration connect PROVIDER")
+            super::token::not_served(service, served, "useful org credential connect PROVIDER")
         ),
         ExitCode::UsageError,
     )

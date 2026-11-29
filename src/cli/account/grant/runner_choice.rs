@@ -1,7 +1,7 @@
-//! The runners `useful account integration authorize` and `useful account integration deauthorize`
+//! The runners `useful account credential authorize` and `useful account credential deauthorize`
 //! read for a grant or the member's token: those they name when given no `--runner`, in the order
 //! they name them, and the outcome when there is none to name; and the one runner `--runner` names,
-//! by its ID or by its exact name among them, as it names the runner of `useful account integration
+//! by its ID or by its exact name among them, as it names the runner of `useful account credential
 //! connect --workflow` and of `useful workflow doctor`. No grant command shows a list to choose
 //! from.
 
@@ -129,7 +129,7 @@ pub(in crate::cli) enum Offer {
     Unread(Unread),
 }
 
-/// The runners `authorize INTEGRATION` can name `--runner` among: those of the grant's or the
+/// The runners `authorize CREDENTIAL` can name `--runner` among: those of the grant's or the
 /// token's organization for a native grant and an organization's token, of every organization
 /// the member is an active member of for an OAuth grant and for the member's token, the
 /// runners it is authorized for already included.
@@ -148,7 +148,7 @@ pub(in crate::cli) fn authorizable(
     registered(deployment, policy, &organizations)
 }
 
-/// The runners `authorize INTEGRATION` given no `--runner` names: those [`authorizable`] reads,
+/// The runners `authorize CREDENTIAL` given no `--runner` names: those [`authorizable`] reads,
 /// less those the grant or token is authorized for already. A Codex grant with an authorization
 /// in force names none, and nothing is read.
 pub(in crate::cli) fn to_authorize(

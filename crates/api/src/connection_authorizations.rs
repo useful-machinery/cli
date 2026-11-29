@@ -15,10 +15,10 @@ use super::resource::{
     ProblemRow, classify_problem_error, confirmed_delete, organization, serialize_body,
 };
 
-pub type ConnectionAuthorization = models::ConnectionAuthorization;
-pub type ConnectionAuthorizationList = models::ConnectionAuthorizationList;
-pub type ConnectionAuthorizationScope = models::ConnectionAuthorizationScope;
-pub type ConnectionAuthorizationState = models::connection_authorization_scope::State;
+pub type ConnectionAuthorization = models::IntegrationAuthorization;
+pub type ConnectionAuthorizationList = models::IntegrationAuthorizationList;
+pub type ConnectionAuthorizationScope = models::IntegrationAuthorizationScope;
+pub type ConnectionAuthorizationState = models::integration_authorization_scope::State;
 pub type GitHubInstallationScope = models::GitHubInstallationScope;
 pub type GitHubRepositorySelection = models::git_hub_installation_scope::RepositorySelection;
 pub type GitHubInstallationPermission = models::GitHubInstallationPermission;
@@ -64,42 +64,42 @@ static AUTHORIZATION_PROBLEMS: [ProblemRow<MemberGrantFailure>; 8] = {
     [
         row(
             S::NOT_FOUND,
-            "https://api.usefulmachinery.com/problems/connection-authorization-project-not-found",
+            "https://api.usefulmachinery.com/problems/integration-authorization-project-not-found",
             R::ProjectNotFound,
         ),
         row(
             S::NOT_FOUND,
-            "https://api.usefulmachinery.com/problems/connection-authorization-runner-not-found",
+            "https://api.usefulmachinery.com/problems/integration-authorization-runner-not-found",
             R::RunnerNotFound,
         ),
         row(
             S::NOT_FOUND,
-            "https://api.usefulmachinery.com/problems/connection-authorization-connection-not-found",
+            "https://api.usefulmachinery.com/problems/integration-authorization-integration-not-found",
             R::ConnectionNotFound,
         ),
         row(
             S::NOT_FOUND,
-            "https://api.usefulmachinery.com/problems/connection-authorization-not-found",
+            "https://api.usefulmachinery.com/problems/integration-authorization-not-found",
             R::AuthorizationNotFound,
         ),
         row(
             S::CONFLICT,
-            "https://api.usefulmachinery.com/problems/connection-authorization-provider-ineligible",
+            "https://api.usefulmachinery.com/problems/integration-authorization-provider-ineligible",
             R::ProviderIneligible,
         ),
         row(
             S::CONFLICT,
-            "https://api.usefulmachinery.com/problems/connection-authorization-connection-inactive",
+            "https://api.usefulmachinery.com/problems/integration-authorization-integration-inactive",
             R::ConnectionInactive,
         ),
         row(
             S::CONFLICT,
-            "https://api.usefulmachinery.com/problems/connection-authorization-already-authorized",
+            "https://api.usefulmachinery.com/problems/integration-authorization-already-authorized",
             R::AlreadyAuthorized,
         ),
         row(
             S::CONFLICT,
-            "https://api.usefulmachinery.com/problems/connection-authorization-connection-unverified",
+            "https://api.usefulmachinery.com/problems/integration-authorization-integration-unverified",
             R::ConnectionUnverified,
         ),
     ]
@@ -130,7 +130,7 @@ impl ConnectionAuthorizationFilter<'_> {
         kept(self.project_id, &authorization.project_id)
             && kept(self.runner_id, &authorization.runner_id)
             && kept(self.provider, &authorization.provider)
-            && kept(self.connection_id, &authorization.connection_id)
+            && kept(self.connection_id, &authorization.integration_id)
     }
 }
 
@@ -154,20 +154,20 @@ impl ConnectionAuthorizationRuns {
     }
 
     /// The value as an answered authorization carries it.
-    pub const fn of(answered: models::connection_authorization::Runs) -> Self {
-        use models::connection_authorization::Runs as Answered;
+    pub const fn of(answered: models::integration_authorization::Runs) -> Self {
+        use models::integration_authorization::Runs as Answered;
         match answered {
-            Answered::ConnectionAuthorizationRunsApp => Self::App,
-            Answered::ConnectionAuthorizationRunsAll => Self::All,
+            Answered::IntegrationAuthorizationRunsApp => Self::App,
+            Answered::IntegrationAuthorizationRunsAll => Self::All,
         }
     }
 
     /// The value as the create request sends it.
-    const fn requested(self) -> models::create_connection_authorization_request::Runs {
-        use models::create_connection_authorization_request::Runs as Requested;
+    const fn requested(self) -> models::create_integration_authorization_request::Runs {
+        use models::create_integration_authorization_request::Runs as Requested;
         match self {
-            Self::App => Requested::CreateConnectionAuthorizationRequestRunsApp,
-            Self::All => Requested::CreateConnectionAuthorizationRequestRunsAll,
+            Self::App => Requested::CreateIntegrationAuthorizationRequestRunsApp,
+            Self::All => Requested::CreateIntegrationAuthorizationRequestRunsAll,
         }
     }
 }
@@ -192,7 +192,7 @@ impl MemberGrantApi {
         authorization: Option<&str>,
     ) -> String {
         self.route(
-            ["organizations", organization, "connection-authorizations"]
+            ["organizations", organization, "integration-authorizations"]
                 .into_iter()
                 .chain(authorization),
         )
@@ -207,7 +207,7 @@ impl MemberGrantApi {
         limit: Option<i32>,
         cursor: Option<&str>,
     ) -> Result<ConnectionAuthorizationList, MemberGrantFailure> {
-        let page = apis::organizations_api::list_connection_authorizations(
+        let page = apis::organizations_api::list_integration_authorizations(
             &self.configuration,
             organization,
             limit,
@@ -236,9 +236,9 @@ impl MemberGrantApi {
         request: &ConnectionAuthorizationRequest<'_>,
         key: &str,
     ) -> Result<ConnectionAuthorization, MemberGrantFailure> {
-        let body = serialize_body(&models::CreateConnectionAuthorizationRequest {
+        let body = serialize_body(&models::CreateIntegrationAuthorizationRequest {
             runs: Some(request.runs.requested()),
-            ..models::CreateConnectionAuthorizationRequest::new(
+            ..models::CreateIntegrationAuthorizationRequest::new(
                 request.project_id.to_owned(),
                 request.runner_id.to_owned(),
                 request.provider.to_owned(),
@@ -314,7 +314,7 @@ fn valid_authorization(authorization: &ConnectionAuthorization, reference: &str)
         && useful_support::valid_typed_id(&authorization.runner_id, "rnr_")
         && ["ghi_", "lcn_", "glc_"]
             .iter()
-            .any(|prefix| useful_support::valid_typed_id(&authorization.connection_id, prefix))
+            .any(|prefix| useful_support::valid_typed_id(&authorization.integration_id, prefix))
         && useful_support::valid_typed_id(&authorization.authorized_by, "prn_")
         && !authorization.created_at.is_empty()
         && authorization.scope.github.as_deref().is_none_or(|github| {
@@ -342,7 +342,7 @@ mod tests {
     const PROJECT_ID: &str = "prj_01k0z6r1w8f4jy2m7q9v3x5abc";
     const RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
     const CONNECTION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
-    const ROUTE: &str = "/api/v1/organizations/acme/connection-authorizations";
+    const ROUTE: &str = "/api/v1/organizations/acme/integration-authorizations";
 
     /// A response of `status` echoing the key where `key` is set, with `body` as JSON or none.
     fn answer(status: &str, key: bool, body: Option<&serde_json::Value>) -> Vec<u8> {
@@ -393,8 +393,8 @@ mod tests {
             "projectName": "website",
             "runnerId": RUNNER_ID,
             "runnerName": "build-host-1",
-            "connectionId": CONNECTION_ID,
-            "connectionAccount": "acme-labs",
+            "integrationId": CONNECTION_ID,
+            "integrationAccount": "acme-labs",
             "repository": "acme-labs/website",
             "runs": "app",
             "authorizedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
@@ -459,7 +459,7 @@ mod tests {
                 full,
                 format!(
                     "limit=200&cursor=authorizations-2&projectId={PROJECT_ID}&runnerId={RUNNER_ID}\
-                     &provider=github&connectionId={CONNECTION_ID}"
+                     &provider=github&integrationId={CONNECTION_ID}"
                 ),
             ),
         ] {
@@ -500,7 +500,7 @@ mod tests {
                 true,
             ),
             (
-                serde_json::json!({"connectionId": "lcn_01k0z6r1w8f4jy2m7q9v3x5abc"}),
+                serde_json::json!({"integrationId": "lcn_01k0z6r1w8f4jy2m7q9v3x5abc"}),
                 true,
             ),
             (serde_json::json!({"provider": "gitlab.com"}), true),
@@ -522,7 +522,7 @@ mod tests {
             ),
             (serde_json::json!({"createdAt": ""}), false),
             (
-                serde_json::json!({"connectionId": "itk_01k0z6r1w8f4jy2m7q9v3x5abc"}),
+                serde_json::json!({"integrationId": "itk_01k0z6r1w8f4jy2m7q9v3x5abc"}),
                 false,
             ),
             (serde_json::json!({"provider": "Bad_Name"}), false),
@@ -631,7 +631,7 @@ mod tests {
                     "projectId": PROJECT_ID,
                     "runnerId": RUNNER_ID,
                     "provider": "github",
-                    "connectionId": CONNECTION_ID,
+                    "integrationId": CONNECTION_ID,
                     "runs": wire
                 })
             );
@@ -648,7 +648,7 @@ mod tests {
             serde_json::json!({"projectId": "prj_01k0z6r1w8f4jy2m7q9v3x5xyz"}),
             serde_json::json!({"runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5xyz"}),
             serde_json::json!({"provider": "gitlab.com"}),
-            serde_json::json!({"connectionId": "ghi_01k0z6r1w8f4jy2m7q9v3x5xyz"}),
+            serde_json::json!({"integrationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5xyz"}),
             serde_json::json!({"runs": "all"}),
         ] {
             let (got, _) = exchange(
@@ -710,42 +710,42 @@ mod tests {
         for (status, slug, want) in [
             (
                 404,
-                "connection-authorization-project-not-found",
+                "integration-authorization-project-not-found",
                 refused(R::ProjectNotFound),
             ),
             (
                 404,
-                "connection-authorization-runner-not-found",
+                "integration-authorization-runner-not-found",
                 refused(R::RunnerNotFound),
             ),
             (
                 404,
-                "connection-authorization-connection-not-found",
+                "integration-authorization-integration-not-found",
                 refused(R::ConnectionNotFound),
             ),
             (
                 404,
-                "connection-authorization-not-found",
+                "integration-authorization-not-found",
                 refused(R::AuthorizationNotFound),
             ),
             (
                 409,
-                "connection-authorization-provider-ineligible",
+                "integration-authorization-provider-ineligible",
                 refused(R::ProviderIneligible),
             ),
             (
                 409,
-                "connection-authorization-connection-inactive",
+                "integration-authorization-integration-inactive",
                 refused(R::ConnectionInactive),
             ),
             (
                 409,
-                "connection-authorization-already-authorized",
+                "integration-authorization-already-authorized",
                 refused(R::AlreadyAuthorized),
             ),
             (
                 409,
-                "connection-authorization-connection-unverified",
+                "integration-authorization-integration-unverified",
                 refused(R::ConnectionUnverified),
             ),
             (403, "forbidden", F::Forbidden),
@@ -753,15 +753,15 @@ mod tests {
             (409, "idempotency-conflict", F::IdempotencyConflict),
             // A problem at another status than its contract's, or another route's, is outside
             // these routes' contract.
-            (409, "connection-authorization-not-found", INVALID),
+            (409, "integration-authorization-not-found", INVALID),
             (
                 404,
-                "connection-authorization-connection-unverified",
+                "integration-authorization-integration-unverified",
                 INVALID,
             ),
-            (404, "connection-authorization-already-authorized", INVALID),
-            (404, "integration-token-not-found", INVALID),
-            (409, "grant-already-authorized", INVALID),
+            (404, "integration-authorization-already-authorized", INVALID),
+            (404, "credential-not-found", INVALID),
+            (409, "credential-already-authorized", INVALID),
         ] {
             let status = StatusCode::from_u16(status).unwrap();
             assert_eq!(

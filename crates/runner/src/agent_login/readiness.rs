@@ -1,5 +1,5 @@
 //! The readiness document, `.runner-agent-logins.json` beside the runner state
-//! (`runner-agent-logins-v1`): each provider's readiness and the record of what the runner
+//! (`runner-credentials-v2`): each provider's readiness and the record of what the runner
 //! installed. It holds no login material. A missing document means the runner has installed
 //! nothing. An entry for a provider this build does not know, which a newer `useful` may have
 //! written, is kept as it was read. Beside an install, a coding agent's entry records how the
@@ -10,7 +10,7 @@
 //! before these entries lists all three. Whether a provider was selected, which an earlier
 //! `useful` wrote on its entry, is read and dropped: no provider is selected, and no entry this
 //! build writes, one it keeps as read included, carries it. Each entry may also record where the
-//! provider's credential comes from, `host` or `grant`, or for `github` `org_connection`: a coding
+//! provider's credential comes from, `host` or `credential`, or for `github` `org_integration`: a coding
 //! agent's as each pass settles it, an OAuth provider's as the admission of its run did, and only
 //! beside that run.
 
@@ -89,7 +89,7 @@ pub(crate) struct GrantReadiness {
     /// Any state but `foreign_login` and `stale_generation`.
     pub(crate) state: AgentLoginState,
     pub(crate) checked_at: Option<OffsetDateTime>,
-    /// What the token was issued under, exactly when `ready`.
+    /// What the token was issued under, exactly when `delivered`.
     pub(crate) issued: Option<IssuedGrant>,
     /// The `run_` ID of the assignment the entry was recorded for; `None`
     /// for one recorded before runs were. Only beside a check time.
@@ -102,7 +102,7 @@ pub(crate) struct GrantReadiness {
     pub(crate) source: Option<CredentialSource>,
 }
 
-/// What a `ready` OAuth provider's token was issued under: a grant, or for
+/// What a `delivered` OAuth provider's token was issued under: a grant, or for
 /// `github` a connection authorization, never an integration token, since a
 /// token service has no entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,9 +117,9 @@ pub(crate) struct IssuedGrant {
 
 impl GrantReadiness {
     /// Whether the entry is one the document holds: an OAuth provider, a
-    /// state its entry holds, what issued the token exactly when `ready`, a
+    /// state its entry holds, what issued the token exactly when `delivered`, a
     /// grant or, on `github`'s entry alone, a connection authorization,
-    /// `source` `org_connection` on `github`'s entry alone, and a run and an
+    /// `source` `org_integration` on `github`'s entry alone, and a run and an
     /// end only beside a check time. The source and the kind of the issuer
     /// are not tied: a switch during the run records the new issuer beside
     /// the admission's source.
@@ -143,7 +143,7 @@ impl GrantReadiness {
                 .is_none_or(|run_id| useful_support::valid_typed_id(run_id, "run_"))
             && (self.checked_at.is_some() || (self.run_id.is_none() && self.ended_at.is_none()))
             && (self.source.is_none() || self.run_id.is_some())
-            && (github || self.source != Some(CredentialSource::OrgConnection))
+            && (github || self.source != Some(CredentialSource::OrgIntegration))
     }
 
     /// Marks the entry ended at `at` when it has a check time and no
@@ -164,10 +164,10 @@ impl GrantReadiness {
         Some(WireEntry {
             provider: self.provider.as_str().to_owned(),
             state: EntryState::Login(self.state),
-            grant_id: issued
+            credential_id: issued
                 .and_then(|issued| issued.issuer.grant_id())
                 .map(str::to_owned),
-            connection_authorization_id: issued
+            authorization_id: issued
                 .and_then(|issued| issued.issuer.connection_authorization_id())
                 .map(str::to_owned),
             generation: issued.map(|issued| issued.generation),
@@ -192,8 +192,7 @@ impl GrantReadiness {
         let EntryState::Login(state) = entry.state else {
             return None;
         };
-        if entry.agent_login_id.is_some()
-            || entry.installed_at.is_some()
+        if entry.installed_at.is_some()
             || entry.installed_path.is_some()
             || entry.last_use.is_some()
             || entry.last_use_at.is_some()
@@ -201,7 +200,7 @@ impl GrantReadiness {
             return None;
         }
         // The member names the issuer's kind; `valid` checks its form.
-        let issuer = match (entry.grant_id, entry.connection_authorization_id) {
+        let issuer = match (entry.credential_id, entry.authorization_id) {
             (None, None) => None,
             (Some(grant_id), None) => Some(Issuer::Grant(grant_id)),
             (None, Some(authorization_id)) => {
@@ -309,7 +308,7 @@ pub(crate) enum ReadinessError {
     /// is not a private file of the effective user, `InvalidData` when it is
     /// over its size bound.
     Unreadable(io::ErrorKind),
-    /// The document is not a valid `runner-agent-logins-v1` document.
+    /// The document is not a valid `runner-credentials-v2` document.
     Invalid,
     /// The document could not be replaced durably: `PermissionDenied` when
     /// what is at its path is not a private file of the effective user,
@@ -378,16 +377,19 @@ impl ReadinessDocument {
     }
 
     /// Reads the document; `None` when there is none. An entry for a provider
-    /// this build does not know is kept in `unknown`.
+    /// this build does not know is kept in `unknown`. A version 1 document is
+    /// migrated in memory so the next write records it as version 2.
     pub(crate) fn load(path: &Path) -> Result<Option<Self>, ReadinessError> {
         let Some(bytes) = read_private_document(path, READINESS_LIMIT)
             .map_err(|failure| ReadinessError::Unreadable(io::Error::from(failure).kind()))?
         else {
             return Ok(None);
         };
-        let wire: WireDocument =
-            serde_json::from_slice(&bytes).map_err(|_| ReadinessError::Invalid)?;
-        Self::from_wire(wire)
+        let wire = match serde_json::from_slice::<WireDocument>(&bytes) {
+            Ok(wire) if wire.schema_version != 1 => Some(wire),
+            _ => migrate_version_one(&bytes),
+        };
+        wire.and_then(Self::from_wire)
             .map(Some)
             .ok_or(ReadinessError::Invalid)
     }
@@ -421,11 +423,11 @@ impl ReadinessDocument {
         let mut providers = Vec::with_capacity(self.unknown.len() + AgentLoginProvider::ALL.len());
         // Each entry stands in its own place: a login's for an installable
         // provider, a grant's for an OAuth one. A coding agent's source is
-        // `host` or `grant`.
+        // `host` or `credential`.
         if self.logins.iter().any(|login| {
             login.provider.is_brokered()
                 || !login.state.held_by_login()
-                || login.source == Some(CredentialSource::OrgConnection)
+                || login.source == Some(CredentialSource::OrgIntegration)
         }) || self.unknown.iter().any(|kept| match kept {
             KeptEntry::Grant(grant) => !grant.provider.is_brokered(),
             KeptEntry::Unknown(_) => false,
@@ -438,7 +440,7 @@ impl ReadinessDocument {
             let last_use = installation.and(login.last_use);
             providers.push(WireEntry {
                 state: EntryState::Login(login.state),
-                agent_login_id: login.login.as_ref().map(|recorded| match recorded {
+                credential_id: login.login.as_ref().map(|recorded| match recorded {
                     RecordedLogin::Installed(installation) => installation.agent_login_id.clone(),
                     RecordedLogin::Named(agent_login_id) => agent_login_id.clone(),
                 }),
@@ -478,14 +480,14 @@ impl ReadinessDocument {
             });
         }
         Some(WireDocument {
-            schema_version: 1,
+            schema_version: 2,
             updated_at: format_time(self.updated_at).ok()?,
             providers,
         })
     }
 
     fn from_wire(wire: WireDocument) -> Option<Self> {
-        if wire.schema_version != 1 {
+        if wire.schema_version != 2 {
             return None;
         }
         let mut logins: Vec<LoginReadiness> = Vec::new();
@@ -555,6 +557,57 @@ impl ReadinessDocument {
     }
 }
 
+/// Translate the old local vocabulary before decoding and validating it as
+/// current readiness. Reject duplicate JSON members before normalizing names.
+fn migrate_version_one(bytes: &[u8]) -> Option<WireDocument> {
+    let mut document = useful_support::strict_json_from_slice(bytes).ok()?;
+    if document["schemaVersion"].as_u64() != Some(1) {
+        return None;
+    }
+    for entry in document["providers"].as_array_mut()? {
+        let entry = entry.as_object_mut()?;
+        if entry.contains_key("credentialId") || entry.contains_key("authorizationId") {
+            return None;
+        }
+        let provider = entry
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .and_then(AgentLoginProvider::named);
+        let old_identity = if provider.is_some_and(AgentLoginProvider::is_brokered) {
+            "grantId"
+        } else {
+            "agentLoginId"
+        };
+        for (old, new) in [
+            (old_identity, "credentialId"),
+            ("connectionAuthorizationId", "authorizationId"),
+        ] {
+            if let Some(value) = entry.remove(old) {
+                entry.insert(new.to_owned(), value);
+            }
+        }
+        let state = entry.get_mut("state")?;
+        match state.as_str()? {
+            "ready" => *state = AgentLoginState::Ready.as_str().into(),
+            "reconnect_required" => *state = AgentLoginState::NeedsAttention.as_str().into(),
+            "delivered" | "needs_attention" if provider.is_some() => return None,
+            _ => {}
+        }
+        if let Some(source) = entry.get_mut("source") {
+            match source.as_str() {
+                Some("grant") => *source = CredentialSource::Credential.as_str().into(),
+                Some("org_connection") => {
+                    *source = CredentialSource::OrgIntegration.as_str().into()
+                }
+                Some("credential" | "org_integration") => return None,
+                _ => {}
+            }
+        }
+    }
+    document["schemaVersion"] = 2.into();
+    serde_json::from_value(document).ok()
+}
+
 /// Whether `name` is a provider or state name as the schema admits one
 /// (`^[a-z][a-z0-9_]{0,63}$`).
 fn wire_name(name: &str) -> bool {
@@ -573,15 +626,14 @@ struct Recorded {
 }
 
 /// An installable entry's check time, the agent login it records, only
-/// beside an install its last use, and its source, `host` or `grant`.
+/// beside an install its last use, and its source, `host` or `credential`.
 fn recorded_from_wire(entry: WireEntry) -> Option<Recorded> {
     if entry
-        .agent_login_id
+        .credential_id
         .as_deref()
         .is_some_and(|id| !useful_support::valid_typed_id(id, "agl_"))
-        || entry.grant_id.is_some()
-        || entry.connection_authorization_id.is_some()
-        || entry.source == Some(CredentialSource::OrgConnection)
+        || entry.authorization_id.is_some()
+        || entry.source == Some(CredentialSource::OrgIntegration)
         || entry.expires_at.is_some()
         || entry.run_id.is_some()
         || entry.ended_at.is_some()
@@ -589,7 +641,7 @@ fn recorded_from_wire(entry: WireEntry) -> Option<Recorded> {
         return None;
     }
     let login = match (
-        entry.agent_login_id,
+        entry.credential_id,
         entry.generation,
         entry.installed_at,
         entry.installed_path,
@@ -648,7 +700,7 @@ struct WireEntry {
     provider: String,
     state: EntryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent_login_id: Option<String>,
+    credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,9 +710,7 @@ struct WireEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installed_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    grant_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    connection_authorization_id: Option<String>,
+    authorization_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
     #[serde(default, skip_serializing)]
@@ -684,13 +734,12 @@ impl WireEntry {
         Self {
             provider: provider.as_str().to_owned(),
             state: EntryState::Login(AgentLoginState::NotDelivered),
-            agent_login_id: None,
+            credential_id: None,
             generation: None,
             checked_at: None,
             installed_at: None,
             installed_path: None,
-            grant_id: None,
-            connection_authorization_id: None,
+            authorization_id: None,
             expires_at: None,
             selected: EarlierSelection,
             last_use: None,
@@ -710,12 +759,11 @@ impl WireEntry {
                 EntryState::Login(state) => state,
                 EntryState::Other(_) => return None,
             },
-            agent_login_id: self.agent_login_id,
+            credential_id: self.credential_id,
             generation: self.generation,
             checked_at: self.checked_at,
             installed_at: self.installed_at,
-            grant_id: self.grant_id,
-            connection_authorization_id: self.connection_authorization_id,
+            authorization_id: self.authorization_id,
             expires_at: self.expires_at,
             earlier_selection: EarlierSelection,
             last_use: self.last_use,
@@ -729,7 +777,7 @@ impl WireEntry {
 
 /// An entry's state: one this build knows, or one it does not, which only
 /// an unknown provider's entry may hold. Only an OAuth provider's entry holds
-/// `not_delivered` or `reconnect_required`, and only an installable
+/// `not_delivered` or `needs_attention`, and only an installable
 /// provider's `foreign_login` or `stale_generation`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]

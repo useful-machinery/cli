@@ -1,4 +1,4 @@
-//! The provider's consent that makes an OAuth grant, which `useful account integration connect`
+//! The provider's consent that makes an OAuth grant, which `useful account credential connect`
 //! runs: it starts the session with one key, replayed once on a lost response, prints where to
 //! approve it, opens that URL when asked to, and polls the session until it settles.
 
@@ -94,7 +94,7 @@ impl Consent<'_> {
         let unavailable = Arc::new(AtomicBool::new(false));
         let answered_unavailable = Arc::clone(&unavailable);
         let key = useful_support::generate_idempotency_key()
-            .context("generate provider grant consent request key")?;
+            .context("generate OAuth credential consent request key")?;
         let timeout = (!self.no_wait).then(|| self.timeout.unwrap_or(CONSENT_TIMEOUT));
         let made = Arc::new(OnceLock::new());
         let consent = Running {
@@ -111,7 +111,7 @@ impl Consent<'_> {
         let signal_deployment = deployment.fingerprint().api_url().to_owned();
         let timeout_deployment = signal_deployment.clone();
         let code = super::super::super::execute_mutation_with_signals_and_deferred_timeout(
-            "provider grant consent",
+            "OAuth credential consent",
             Recovery { session: None },
             timeout,
             move |control, timeout_start| {

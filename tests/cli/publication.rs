@@ -109,7 +109,7 @@ fn gitlab_publication_body() -> serde_json::Value {
     body["providerActor"] = serde_json::Value::Null;
     body["providerAuthorityGeneration"] = serde_json::Value::Null;
     body["target"]["fullName"] = serde_json::json!("group/subgroup/repository");
-    body["target"]["gitlabConnectionId"] = serde_json::json!("glc_01k0z6r1w8f4jy2m7q9v3x5abc");
+    body["target"]["gitlabIntegrationId"] = serde_json::json!("glc_01k0z6r1w8f4jy2m7q9v3x5abc");
     body["target"]["instanceUrl"] = serde_json::json!("https://gitlab.com");
     let old = body
         .as_object_mut()

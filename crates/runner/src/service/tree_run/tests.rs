@@ -1235,7 +1235,7 @@ fn credential_check_fixture(
     (fixture, issued)
 }
 
-// SC-RUNNERGRANT-16: a `cloud` run whose tree forwards `GH_TOKEN`, which calls for
+// SC-RUNNERCRED-16: a `cloud` run whose tree forwards `GH_TOKEN`, which calls for
 // `github`, is started once Cloud issues the GitHub token, and `create` reads the issued token
 // and not the service's.
 #[tokio::test]
@@ -1266,7 +1266,7 @@ async fn a_cloud_run_whose_tree_calls_for_a_provider_it_holds_starts_with_what_c
         .unwrap();
     assert_eq!(
         source.source,
-        crate::control_protocol::CredentialSource::OrgConnection
+        crate::control_protocol::CredentialSource::OrgIntegration
     );
     assert_eq!(
         source.connection_authorization_id.as_deref(),
@@ -1307,7 +1307,7 @@ async fn cloud_mode_rejects_a_revoked_github_credential_even_when_the_host_has_a
     );
 }
 
-// SC-RUNNERGRANT-17: a `cloud` run whose tree also binds a `linear.team`, where
+// SC-RUNNERCRED-17: a `cloud` run whose tree also binds a `linear.team`, where
 // Cloud's provider list does not name `linear`, is rejected `grant_required` naming `linear`
 // alone, once the tree is published and before `create` starts.
 #[tokio::test]

@@ -38,8 +38,11 @@ pub struct PublicationTarget {
     pub provider_repository_id: String,
     #[serde(rename = "fullName")]
     pub full_name: String,
-    #[serde(rename = "gitlabConnectionId", skip_serializing_if = "Option::is_none")]
-    pub gitlab_connection_id: Option<String>,
+    #[serde(
+        rename = "gitlabIntegrationId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gitlab_integration_id: Option<String>,
     #[serde(rename = "instanceUrl", skip_serializing_if = "Option::is_none")]
     pub instance_url: Option<InstanceUrl>,
     #[serde(rename = "baseBranch")]
@@ -70,7 +73,7 @@ impl PublicationTarget {
             repository_connection_id,
             provider_repository_id,
             full_name,
-            gitlab_connection_id: None,
+            gitlab_integration_id: None,
             instance_url: None,
             base_branch,
             destination_branch,

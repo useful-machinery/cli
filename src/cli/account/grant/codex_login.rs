@@ -1,4 +1,4 @@
-//! A fresh Codex sign-in in a private temporary Codex home, which `useful account integration
+//! A fresh Codex sign-in in a private temporary Codex home, which `useful account credential
 //! connect codex` runs.
 //!
 //! Only the provider's documented names are used: `codex login`, its device-code form

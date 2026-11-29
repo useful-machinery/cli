@@ -3,22 +3,22 @@
 //! decode leniently into the generated models, which name no material.
 use super::generated::models;
 
-pub type AgentLoginReportState = models::agent_login_report::State;
+pub type AgentLoginReportState = models::credential_report::State;
 // Reached through a native grant's fields; a caller reads their states by `as_str`.
-type AgentLoginEndedAuthorization = models::AgentLoginEndedAuthorization;
-type AgentLoginRemoval = models::AgentLoginRemoval;
-type AgentLoginRemovalState = models::agent_login_removal::State;
-type AgentLoginReport = models::AgentLoginReport;
-type AgentLoginReportLastUse = models::agent_login_report::LastUse;
-type AgentLoginStop = models::AgentLoginStop;
+type AgentLoginEndedAuthorization = models::CredentialEndedAuthorization;
+type AgentLoginRemoval = models::CredentialRemoval;
+type AgentLoginRemovalState = models::credential_removal::State;
+type AgentLoginReport = models::CredentialReport;
+type AgentLoginReportLastUse = models::credential_report::LastUse;
+type AgentLoginStop = models::CredentialStop;
 
 impl AgentLoginRemovalState {
     /// The removal state's wire name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::AgentLoginRemovalStateNotDelivered => "not_delivered",
-            Self::AgentLoginRemovalStatePending => "pending",
-            Self::AgentLoginRemovalStateConfirmed => "confirmed",
+            Self::CredentialRemovalStateNotDelivered => "not_delivered",
+            Self::CredentialRemovalStatePending => "pending",
+            Self::CredentialRemovalStateConfirmed => "confirmed",
         }
     }
 }
@@ -27,8 +27,8 @@ impl AgentLoginReportLastUse {
     /// The last use's wire name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::AgentLoginReportLastUseAccepted => "accepted",
-            Self::AgentLoginReportLastUseRefused => "refused",
+            Self::CredentialReportLastUseAccepted => "accepted",
+            Self::CredentialReportLastUseRefused => "refused",
         }
     }
 }
@@ -63,7 +63,7 @@ pub(crate) fn valid_authorization_record(
     id: &str,
     runner_id: &str,
     created_at: &str,
-    delivery: Option<&models::AgentLoginDelivery>,
+    delivery: Option<&models::CredentialDelivery>,
     report: Option<&AgentLoginReport>,
 ) -> bool {
     useful_support::valid_typed_id(id, prefix)
@@ -85,8 +85,8 @@ pub(crate) fn valid_authorization_record(
 // A removal carries its confirmation time exactly when it is confirmed.
 fn valid_removal(value: &AgentLoginRemoval) -> bool {
     match (value.state, value.confirmed_at.as_deref()) {
-        (AgentLoginRemovalState::AgentLoginRemovalStateConfirmed, Some(time)) => !time.is_empty(),
-        (AgentLoginRemovalState::AgentLoginRemovalStateConfirmed, None) | (_, Some(_)) => false,
+        (AgentLoginRemovalState::CredentialRemovalStateConfirmed, Some(time)) => !time.is_empty(),
+        (AgentLoginRemovalState::CredentialRemovalStateConfirmed, None) | (_, Some(_)) => false,
         (_, None) => true,
     }
 }
@@ -111,7 +111,7 @@ mod tests {
             "createdAt": "2026-11-01T09:05:00Z",
             "endedAt": ended_at,
             "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"},
-            "report": {"state": "ready", "generation": 1, "lastUse": "refused", "reportedAt": "2026-11-01T09:07:00Z"},
+            "report": {"state": "delivered", "generation": 1, "lastUse": "refused", "reportedAt": "2026-11-01T09:07:00Z"},
             "removal": removal
         })
     }

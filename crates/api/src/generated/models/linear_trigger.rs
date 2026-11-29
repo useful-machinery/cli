@@ -42,8 +42,8 @@ pub struct LinearTrigger {
     pub publication: Option<Box<models::RunPublicationRequest>>,
     #[serde(rename = "linearLifecycle", skip_serializing_if = "Option::is_none")]
     pub linear_lifecycle: Option<Box<models::LinearLifecycle>>,
-    #[serde(rename = "grantId")]
-    pub grant_id: String,
+    #[serde(rename = "credentialId")]
+    pub credential_id: String,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     #[serde(rename = "updatedAt")]
@@ -64,7 +64,7 @@ impl LinearTrigger {
             String,
             models::LinearIntegrationContextSource,
         >,
-        grant_id: String,
+        credential_id: String,
         created_at: String,
         updated_at: String,
     ) -> LinearTrigger {
@@ -80,7 +80,7 @@ impl LinearTrigger {
             integration_context,
             publication: None,
             linear_lifecycle: None,
-            grant_id,
+            credential_id,
             created_at,
             updated_at,
         }

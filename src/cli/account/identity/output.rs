@@ -485,8 +485,15 @@ fn write_identity_fields(output: &mut impl Write, identity: &OidcIdentity) -> io
         "current: {}",
         if identity.current { "yes" } else { "no" }
     )?;
-    if let Some(grant) = &identity.grant {
-        writeln!(output, "grant: {} ({})", grant.state, grant.id)?;
+    if let Some(credential) = &identity.credential {
+        writeln!(
+            output,
+            "credential: {} ({})",
+            credential.state, credential.id
+        )?;
+        if let Some(reason) = credential.reason {
+            writeln!(output, "credential reason: {reason}")?;
+        }
     }
     writeln!(output, "issuer: {}", identity.issuer)?;
     writeln!(output, "subject: {}", identity.subject)?;

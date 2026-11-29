@@ -1870,16 +1870,19 @@ fn overview(boot_id: &str) -> RunnerWatchOverview {
             RunnerWatchLogin {
                 provider: "claude-code".to_owned(),
                 ready: true,
+                state: "ready".to_owned(),
                 reason: None,
             },
             RunnerWatchLogin {
                 provider: "linear".to_owned(),
                 ready: false,
+                state: "not_delivered".to_owned(),
                 reason: Some("not_authorized".to_owned()),
             },
             RunnerWatchLogin {
                 provider: "codex".to_owned(),
                 ready: true,
+                state: "unverified".to_owned(),
                 reason: None,
             },
         ],
@@ -1969,7 +1972,7 @@ fn overview(boot_id: &str) -> RunnerWatchOverview {
             ),
             event(
                 "2026-11-19T13:20:07Z",
-                "agent logins set up (schedule)",
+                "credentials set up (schedule)",
                 12,
                 RunnerWatchMark::Success,
             ),

@@ -15,7 +15,7 @@ fn cli_root() -> PathBuf {
 
 fn validator() -> jsonschema::Validator {
     let schema: serde_json::Value = serde_json::from_slice(
-        &fs::read(cli_root().join("schemas/runner-agent-logins-v1.schema.json")).unwrap(),
+        &fs::read(cli_root().join("schemas/runner-credentials-v2.schema.json")).unwrap(),
     )
     .unwrap();
     jsonschema::draft202012::new(&schema).unwrap()
@@ -78,8 +78,8 @@ fn the_document_records_an_install_without_its_material() {
         serde_json::json!([
             {
                 "provider": "codex",
-                "state": "ready",
-                "agentLoginId": AGENT_LOGIN_ID,
+                "state": "delivered",
+                "credentialId": AGENT_LOGIN_ID,
                 "generation": 3,
                 "checkedAt": "2026-11-12T01:00:00Z",
                 "installedAt": "2026-11-12T00:55:00Z",
@@ -211,8 +211,8 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
 
     let installed = serde_json::json!({
         "provider": "codex",
-        "state": "ready",
-        "agentLoginId": AGENT_LOGIN_ID,
+        "state": "delivered",
+        "credentialId": AGENT_LOGIN_ID,
         "generation": 2,
         "installedAt": "2026-11-12T00:55:00Z",
         "installedPath": "/var/lib/um-runner/.runner-agent-login/codex/auth.json",
@@ -229,8 +229,8 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
         // Without an install.
         serde_json::json!({
             "provider": "codex",
-            "state": "ready",
-            "agentLoginId": AGENT_LOGIN_ID,
+            "state": "delivered",
+            "credentialId": AGENT_LOGIN_ID,
             "lastUse": "refused",
             "lastUseAt": "2026-11-12T00:58:00Z",
         }),
@@ -247,7 +247,7 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
         ),
     ] {
         let written = serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [entry],
         });
@@ -270,14 +270,14 @@ fn an_entry_for_a_provider_this_build_does_not_know_survives_a_rewrite_verbatim(
     let gemini = serde_json::json!({
         "provider": "gemini",
         "state": "awaiting_consent",
-        "agentLoginId": AGENT_LOGIN_ID,
+        "credentialId": AGENT_LOGIN_ID,
         "generation": 2,
         "checkedAt": "2026-11-12T00:50:00Z",
         "installedAt": "2026-11-12T00:45:00Z",
         "installedPath": "/var/lib/um-runner/.runner-agent-login/gemini/oauth.json",
     });
     let written = serde_json::json!({
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "updatedAt": "2026-11-12T00:50:00Z",
         "providers": [
             {"provider": "codex", "state": "revoked"},
@@ -329,12 +329,12 @@ fn an_agent_login_entry_an_earlier_release_wrote_as_selected_loads_and_is_writte
     write_raw(
         &path,
         &serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [
                 {
                     "provider": "codex", "state": "not_authorized",
-                    "agentLoginId": AGENT_LOGIN_ID,
+                    "credentialId": AGENT_LOGIN_ID,
                     "checkedAt": "2026-11-12T01:00:00Z", "selected": true,
                 },
                 {
@@ -407,7 +407,7 @@ fn reading_rejects_a_bad_record() {
     };
 
     let issued = serde_json::json!({
-        "grantId": GRANT_ID,
+        "credentialId": GRANT_ID,
         "generation": 1,
         "expiresAt": "2026-11-12T09:00:00Z",
     });
@@ -425,23 +425,23 @@ fn reading_rejects_a_bad_record() {
             .as_object_mut()
             .unwrap()
             .extend(members.as_object().unwrap().clone());
-        entry["state"] = "ready".into();
+        entry["state"] = "delivered".into();
         github(entry)
     };
     for providers in [
         serde_json::json!([{"provider": "codex", "state": "not_delivered"}]),
-        serde_json::json!([{"provider": "codex", "state": "reconnect_required"}]),
-        serde_json::json!([{"provider": "codex", "state": "ready", "grantId": GRANT_ID}]),
-        serde_json::json!([{"provider": "gemini", "state": "ready", "expiresAt": "2026-11-12T09:00:00Z"}]),
+        serde_json::json!([{"provider": "codex", "state": "needs_attention"}]),
+        serde_json::json!([{"provider": "codex", "state": "delivered", "credentialId": GRANT_ID}]),
+        serde_json::json!([{"provider": "gemini", "state": "delivered", "expiresAt": "2026-11-12T09:00:00Z"}]),
         // A ready OAuth entry without what was issued, or another state
         // with it.
-        github(serde_json::json!({"state": "ready"})),
-        github(serde_json::json!({"state": "revoked", "grantId": GRANT_ID})),
+        github(serde_json::json!({"state": "delivered"})),
+        github(serde_json::json!({"state": "revoked", "credentialId": GRANT_ID})),
         github(serde_json::json!({"state": "not_authorized", "generation": 1})),
         // An installable provider's state, a malformed grant, a second entry.
         github(serde_json::json!({"state": "foreign_login"})),
         github(serde_json::json!({"state": "stale_generation"})),
-        ready_with(serde_json::json!({"grantId": AGENT_LOGIN_ID})),
+        ready_with(serde_json::json!({"credentialId": AGENT_LOGIN_ID})),
         ready_with(serde_json::json!({"generation": 0})),
         ready_with(serde_json::json!({"expiresAt": "tomorrow"})),
         serde_json::json!([
@@ -449,29 +449,29 @@ fn reading_rejects_a_bad_record() {
             {"provider": "linear", "state": "not_authorized"},
         ]),
         // An agent login's members, a path or a token.
-        github(serde_json::json!({"state": "revoked", "agentLoginId": AGENT_LOGIN_ID})),
+        github(serde_json::json!({"state": "revoked", "credentialId": AGENT_LOGIN_ID})),
         ready_with(serde_json::json!({"installedAt": "2026-11-12T00:55:00Z"})),
         ready_with(
             serde_json::json!({"installedPath": "/var/lib/um-runner/.runner-agent-login/github.token"}),
         ),
         ready_with(serde_json::json!({"accessToken": "synthetic-grant-access-token"})),
-        serde_json::json!([{"provider": "codex", "state": "ready", "generation": 1}]),
+        serde_json::json!([{"provider": "codex", "state": "delivered", "generation": 1}]),
         serde_json::json!([
-            {"provider": "codex", "state": "ready"},
+            {"provider": "codex", "state": "delivered"},
             {"provider": "codex", "state": "revoked"},
         ]),
-        serde_json::json!([{"provider": "codex", "state": "ready", "material": "x"}]),
+        serde_json::json!([{"provider": "codex", "state": "delivered", "material": "x"}]),
         serde_json::json!([{"provider": "codex", "state": "awaiting_consent"}]),
-        serde_json::json!([{"provider": "Gemini", "state": "ready"}]),
-        serde_json::json!([{"provider": "gemini", "state": "ready", "generation": 1}]),
-        serde_json::json!([{"provider": "gemini", "state": "ready", "material": "x"}]),
+        serde_json::json!([{"provider": "Gemini", "state": "delivered"}]),
+        serde_json::json!([{"provider": "gemini", "state": "delivered", "generation": 1}]),
+        serde_json::json!([{"provider": "gemini", "state": "delivered", "material": "x"}]),
         serde_json::json!([
-            {"provider": "gemini", "state": "ready"},
+            {"provider": "gemini", "state": "delivered"},
             {"provider": "gemini", "state": "revoked"},
         ]),
     ] {
         write(serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": providers,
         }));
@@ -543,8 +543,8 @@ fn an_oauth_providers_ready_entry_survives_a_write_and_a_load_unchanged() {
         serde_json::json!([
             {
                 "provider": "github",
-                "state": "ready",
-                "grantId": GRANT_ID,
+                "state": "delivered",
+                "credentialId": GRANT_ID,
                 "generation": 4,
                 "expiresAt": "2026-11-12T09:00:00Z",
                 "checkedAt": "2026-11-12T01:00:00Z",
@@ -565,8 +565,8 @@ fn an_oauth_providers_ready_entry_survives_a_write_and_a_load_unchanged() {
         reported["providers"][0],
         serde_json::json!({
             "provider": "github",
-            "state": "ready",
-            "grantId": GRANT_ID,
+            "state": "delivered",
+            "credentialId": GRANT_ID,
             "generation": 4,
             "expiresAt": "2026-11-12T09:00:00Z",
             "checkedAt": "2026-11-12T01:00:00Z",
@@ -628,7 +628,7 @@ fn each_entrys_source_survives_a_write_and_a_load_and_an_oauth_ones_only_beside_
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
     let mut document = with_grants([GrantReadiness {
-        source: Some(CredentialSource::Grant),
+        source: Some(CredentialSource::Credential),
         ..ended_github()
     }]);
     document.logins.push(LoginReadiness {
@@ -645,18 +645,21 @@ fn each_entrys_source_survives_a_write_and_a_load_and_an_oauth_ones_only_beside_
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(validator().is_valid(&value), "{value}");
     assert_eq!(value["providers"][0]["source"], "host", "{value}");
-    assert_eq!(value["providers"][1]["source"], "grant", "{value}");
+    assert_eq!(value["providers"][1]["source"], "credential", "{value}");
     assert!(value["providers"][2].get("source").is_none(), "{value}");
     assert_eq!(ReadinessDocument::load(&path), Ok(Some(document.clone())));
     // The control socket reports each beside its state.
     let reported = serde_json::to_value(document.reported().unwrap()).unwrap();
     assert_eq!(reported["providers"][0]["source"], "host", "{reported}");
-    assert_eq!(reported["providers"][1]["source"], "grant", "{reported}");
+    assert_eq!(
+        reported["providers"][1]["source"], "credential",
+        "{reported}"
+    );
 
     // An OAuth entry's source is its run's: without the run it is neither
     // read nor written.
     let unrun = serde_json::json!({
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "updatedAt": "2026-11-12T01:00:00Z",
         "providers": [{
             "provider": "linear", "state": "not_delivered",
@@ -679,10 +682,11 @@ fn each_entrys_source_survives_a_write_and_a_load_and_an_oauth_ones_only_beside_
 }
 
 #[test]
-fn a_document_written_before_runs_and_ends_were_recorded_still_loads() {
+fn a_credential_record_without_run_or_end_times_still_loads() {
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
-    let fixture = cli_root().join("tests/fixtures/runner-agent-logins/v1/valid/grant-tokens.json");
+    let fixture =
+        cli_root().join("tests/fixtures/runner-credentials/v2/valid/credential-tokens.json");
     write_raw(
         &path,
         &serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap(),
@@ -727,12 +731,12 @@ fn githubs_entry_under_a_connection_authorization_survives_a_write_and_a_load_wi
     // After a switch during the run, the entry holds the ID that issued the
     // token now beside the source the admission settled, either way round.
     let granted_after_authorization = GrantReadiness {
-        source: Some(CredentialSource::OrgConnection),
+        source: Some(CredentialSource::OrgIntegration),
         ..ended_github()
     };
     for github in [
-        github_under_authorization(CredentialSource::OrgConnection),
-        github_under_authorization(CredentialSource::Grant),
+        github_under_authorization(CredentialSource::OrgIntegration),
+        github_under_authorization(CredentialSource::Credential),
         granted_after_authorization,
     ] {
         let document = with_grants([github.clone()]);
@@ -745,7 +749,7 @@ fn githubs_entry_under_a_connection_authorization_survives_a_write_and_a_load_wi
         let entry = &value["providers"][0];
         let reported = serde_json::to_value(document.reported().unwrap()).unwrap();
         let reported = &reported["providers"][0];
-        for member in ["grantId", "connectionAuthorizationId", "source"] {
+        for member in ["credentialId", "authorizationId", "source"] {
             assert_eq!(entry.get(member), reported.get(member), "{member}");
         }
         assert_eq!(
@@ -754,12 +758,12 @@ fn githubs_entry_under_a_connection_authorization_survives_a_write_and_a_load_wi
         );
         match github.issued.map(|issued| issued.issuer) {
             Some(Issuer::ConnectionAuthorization(id)) => {
-                assert_eq!(entry["connectionAuthorizationId"], id.as_str(), "{entry}");
-                assert!(entry.get("grantId").is_none(), "{entry}");
+                assert_eq!(entry["authorizationId"], id.as_str(), "{entry}");
+                assert!(entry.get("credentialId").is_none(), "{entry}");
             }
             Some(Issuer::Grant(id)) => {
-                assert_eq!(entry["grantId"], id.as_str(), "{entry}");
-                assert!(entry.get("connectionAuthorizationId").is_none(), "{entry}");
+                assert_eq!(entry["credentialId"], id.as_str(), "{entry}");
+                assert!(entry.get("authorizationId").is_none(), "{entry}");
             }
             issuer => panic!("{issuer:?}"),
         }
@@ -771,7 +775,7 @@ fn the_pinned_document_of_githubs_entry_under_an_authorization_loads_as_it_reads
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
     let fixture = cli_root()
-        .join("tests/fixtures/runner-agent-logins/v1/valid/org-connection-grant-tokens.json");
+        .join("tests/fixtures/runner-credentials/v2/valid/org-integration-credential-tokens.json");
     write_raw(
         &path,
         &serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap(),
@@ -791,7 +795,7 @@ fn the_pinned_document_of_githubs_entry_under_an_authorization_loads_as_it_reads
             Some(&Issuer::ConnectionAuthorization(
                 CONNECTION_AUTHORIZATION_ID.to_owned()
             )),
-            Some(CredentialSource::OrgConnection),
+            Some(CredentialSource::OrgIntegration),
         )
     );
 }
@@ -808,16 +812,16 @@ fn only_githubs_entry_names_an_authorization_or_the_organizations_installation()
     for refused in [
         on(
             AgentLoginProvider::Gitlab,
-            github_under_authorization(CredentialSource::Grant),
+            github_under_authorization(CredentialSource::Credential),
         ),
         on(
             AgentLoginProvider::Linear,
-            github_under_authorization(CredentialSource::Grant),
+            github_under_authorization(CredentialSource::Credential),
         ),
         on(
             AgentLoginProvider::Linear,
             GrantReadiness {
-                source: Some(CredentialSource::OrgConnection),
+                source: Some(CredentialSource::OrgIntegration),
                 ..ended_github()
             },
         ),
@@ -838,7 +842,7 @@ fn only_githubs_entry_names_an_authorization_or_the_organizations_installation()
         checked_at: Some(time(1_794_445_200)),
         login: None,
         last_use: None,
-        source: Some(CredentialSource::OrgConnection),
+        source: Some(CredentialSource::OrgIntegration),
     });
     assert_eq!(
         codex.write(&path),
@@ -852,7 +856,7 @@ fn a_run_or_an_end_is_refused_without_a_check_time_or_beside_an_installable_entr
     let path = readiness_path(&state.path().join("state.json"));
     let document = |entry: serde_json::Value| {
         serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [entry],
         })
@@ -924,7 +928,7 @@ fn each_state_of_an_oauth_entry_round_trips() {
         AgentLoginState::NotDelivered,
         AgentLoginState::NotAuthorized,
         AgentLoginState::Revoked,
-        AgentLoginState::ReconnectRequired,
+        AgentLoginState::NeedsAttention,
         AgentLoginState::UnsupportedTarget,
         AgentLoginState::CloudUnavailable,
         AgentLoginState::InstallFailed,
@@ -963,11 +967,11 @@ fn an_oauth_entry_an_earlier_release_wrote_as_selected_loads_and_is_written_with
     write_raw(
         &path,
         &serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [
                 {
-                    "provider": "github", "state": "reconnect_required",
+                    "provider": "github", "state": "needs_attention",
                     "checkedAt": "2026-11-12T01:00:00Z", "selected": true, "runId": RUN_ID,
                 },
                 {"provider": "gitlab", "state": "not_delivered", "selected": false},
@@ -981,7 +985,7 @@ fn an_oauth_entry_an_earlier_release_wrote_as_selected_loads_and_is_written_with
         document.grant(AgentLoginProvider::Github),
         Some(&GrantReadiness {
             provider: AgentLoginProvider::Github,
-            state: AgentLoginState::ReconnectRequired,
+            state: AgentLoginState::NeedsAttention,
             checked_at: Some(time(1_794_445_200)),
             issued: None,
             run_id: Some(RUN_ID.to_owned()),
@@ -1004,10 +1008,91 @@ fn an_oauth_entry_an_earlier_release_wrote_as_selected_loads_and_is_written_with
 }
 
 #[test]
-fn a_document_written_before_oauth_entries_were_recorded_still_loads() {
+fn a_version_one_readiness_document_loads_and_is_written_as_version_two() {
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
-    let fixture = cli_root().join("tests/fixtures/runner-agent-logins/v1/valid/readiness.json");
+    let fixture = cli_root().join("tests/fixtures/runner-credentials/v1/readiness.json");
+    let legacy: serde_json::Value = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+    write_raw(&path, &legacy);
+
+    let document = ReadinessDocument::load(&path).unwrap().unwrap();
+    let still_on_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(still_on_disk, legacy);
+    document.write(&path).unwrap();
+
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let validator = validator();
+    assert!(!validator.is_valid(&legacy));
+    assert!(validator.is_valid(&written), "{written}");
+    assert_eq!(written["schemaVersion"], 2);
+    assert_eq!(written["updatedAt"], legacy["updatedAt"]);
+    let mut expected = legacy["providers"].clone();
+    for (index, old, new) in [
+        (0, "agentLoginId", "credentialId"),
+        (2, "agentLoginId", "credentialId"),
+        (3, "connectionAuthorizationId", "authorizationId"),
+        (4, "grantId", "credentialId"),
+    ] {
+        let entry = expected[index].as_object_mut().unwrap();
+        let value = entry.remove(old).unwrap();
+        entry.insert(new.to_owned(), value);
+    }
+    for index in [0, 3, 4] {
+        expected[index]["state"] = "delivered".into();
+    }
+    expected[5]["state"] = "needs_attention".into();
+    expected[0]["source"] = "credential".into();
+    expected[3]["source"] = "org_integration".into();
+    expected[4]["source"] = "credential".into();
+    expected[0].as_object_mut().unwrap().remove("selected");
+    assert_eq!(written["providers"], expected);
+    assert_eq!(ReadinessDocument::load(&path), Ok(Some(document)));
+}
+
+#[test]
+fn a_malformed_legacy_readiness_document_is_still_invalid() {
+    let state = state_directory();
+    let path = readiness_path(&state.path().join("state.json"));
+    let fixture = cli_root().join("tests/fixtures/runner-credentials/v1/readiness.json");
+    let legacy = fs::read_to_string(fixture).unwrap();
+
+    for (before, after) in [
+        (r#""schemaVersion": 1"#, r#""schemaVersion": 99"#),
+        (
+            r#""schemaVersion": 1"#,
+            r#""schemaVersion": 1, "schemaVersion": 1"#,
+        ),
+        (r#""schemaVersion": 1"#, r#""schemaVersion": 2"#),
+        (r#""generation": 3"#, r#""generation": 3, "generation": 3"#),
+        (r#""lastUse": "refused""#, r#""lastUse": "unknown""#),
+        (r#""agentLoginId":"#, r#""grantId":"#),
+        (
+            r#""agentLoginId":"#,
+            r#""credentialId": null, "agentLoginId":"#,
+        ),
+        (
+            r#""connectionAuthorizationId":"#,
+            r#""grantId": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc", "connectionAuthorizationId":"#,
+        ),
+    ] {
+        let malformed = legacy.replacen(before, after, 1);
+        assert_ne!(malformed, legacy);
+        fs::write(&path, malformed).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            ReadinessDocument::load(&path),
+            Err(ReadinessError::Invalid),
+            "{after}"
+        );
+    }
+}
+
+#[test]
+fn a_document_with_bare_oauth_entries_loads_and_writes_them_back() {
+    let state = state_directory();
+    let path = readiness_path(&state.path().join("state.json"));
+    let fixture = cli_root().join("tests/fixtures/runner-credentials/v2/valid/readiness.json");
     let written: serde_json::Value = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
     write_raw(&path, &written);
 
@@ -1055,7 +1140,7 @@ fn recording_an_oauth_entry_replaces_the_providers_last_and_keeps_the_rest() {
     write_raw(
         &path,
         &serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [gemini, {"provider": "linear", "state": "revoked"}],
         }),
@@ -1104,7 +1189,7 @@ fn canonical_schema_and_the_runner_accept_only_valid_readiness_fixtures() {
     let validator = validator();
     let state = state_directory();
     let document = readiness_path(&state.path().join("state.json"));
-    let fixtures = cli_root().join("tests/fixtures/runner-agent-logins/v1");
+    let fixtures = cli_root().join("tests/fixtures/runner-credentials/v2");
     for (kind, expected) in [("valid", true), ("invalid", false)] {
         for entry in fs::read_dir(fixtures.join(kind)).unwrap() {
             let path = entry.unwrap().path();

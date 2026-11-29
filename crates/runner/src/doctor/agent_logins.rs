@@ -56,7 +56,7 @@ pub(super) enum ConfigUnavailable {
     Invalid,
 }
 
-/// `credentials.agent-logins`: reads the readiness the serving runner
+/// `credentials.readiness`: reads the readiness the serving runner
 /// recorded beside its state. It takes no lock, contacts nothing and never
 /// reads the state file, so it never sees the runner credential; the
 /// readiness document holds no login material.
@@ -73,8 +73,8 @@ impl AgentLoginsCheck {
 impl DoctorCheck for AgentLoginsCheck {
     fn descriptor(&self) -> CheckDescriptor {
         CheckDescriptor {
-            id: "credentials.agent-logins",
-            title: "Agent logins",
+            id: "credentials.readiness",
+            title: "Credential readiness",
             default: false,
         }
     }
@@ -99,7 +99,7 @@ impl DoctorCheck for AgentLoginsCheck {
             Ok(None) => {
                 return Outcome::fail(
                     "readiness_unknown",
-                    "The runner has recorded no agent-login readiness; start `useful runner serve` or run `useful runner sync`.",
+                    "The runner has no credential readiness record; start `useful runner serve` or run `useful runner sync`.",
                     BTreeMap::new(),
                 );
             }
@@ -109,7 +109,7 @@ impl DoctorCheck for AgentLoginsCheck {
             Err(error) => {
                 return Outcome::fail(
                     "readiness_unknown",
-                    "The runner's agent-login readiness document cannot be read.",
+                    "The runner's credential readiness record cannot be read.",
                     BTreeMap::from([("cause".to_owned(), io_error_class(error.kind()).to_owned())]),
                 );
             }
@@ -120,7 +120,7 @@ impl DoctorCheck for AgentLoginsCheck {
         let Some(readiness) = document.reported() else {
             return Outcome::fail(
                 "readiness_unknown",
-                "The runner's agent-login readiness document cannot be read.",
+                "The runner's credential readiness record cannot be read.",
                 BTreeMap::from([(
                     "cause".to_owned(),
                     io_error_class(std::io::ErrorKind::InvalidData).to_owned(),
@@ -145,8 +145,8 @@ fn readiness_outcome(readiness: &AgentLoginReadiness) -> Outcome {
         }
         let status = entry.credential_status();
         details.insert(
-            format!("{provider}_availability"),
-            status.availability.as_str().to_owned(),
+            format!("{provider}_runner_state"),
+            status.runner_state.as_str().to_owned(),
         );
         details.insert(
             format!("{provider}_next_action"),
@@ -196,11 +196,11 @@ fn readiness_outcome(readiness: &AgentLoginReadiness) -> Outcome {
             .any(|entry| !entry.provider.is_brokered() && entry.state == state)
     };
     let message = if any_login(AgentLoginState::Ready) {
-        "Every agent login Cloud authorized for the runner is ready."
+        "Every login Cloud authorized for the runner is ready."
     } else if any_login(AgentLoginState::ForeignLogin) {
-        "The runner's service uses its own login, and no agent login Cloud authorized for the runner fails."
+        "The runner's service uses its own login, and no login Cloud authorized for the runner fails."
     } else {
-        "Cloud has authorized no agent login for the runner."
+        "Cloud has authorized no login for the runner."
     };
     Outcome {
         status: Status::Pass,
@@ -223,12 +223,11 @@ mod tests {
         ProviderReadiness {
             provider,
             state,
-            agent_login_id: None,
+            credential_id: None,
             generation: None,
             checked_at: Some("2026-11-12T01:00:00Z".to_owned()),
             installed_at: None,
-            grant_id: None,
-            connection_authorization_id: None,
+            authorization_id: None,
             expires_at: None,
             earlier_selection: EarlierSelection,
             last_use: None,
@@ -249,10 +248,7 @@ mod tests {
                     AgentLoginProvider::Github,
                     AgentLoginState::CloudUnavailable,
                 ),
-                entry(
-                    AgentLoginProvider::Gitlab,
-                    AgentLoginState::ReconnectRequired,
-                ),
+                entry(AgentLoginProvider::Gitlab, AgentLoginState::NeedsAttention),
                 entry(AgentLoginProvider::Linear, AgentLoginState::InstallFailed),
             ],
         };
@@ -261,22 +257,17 @@ mod tests {
 
         assert_eq!(outcome.status, Status::Pass, "{outcome:?}");
         assert_eq!(outcome.code, "ok");
-        // Each OAuth entry is reported with its state, availability and
+        // Each OAuth entry is reported with its stored state, runner state and
         // next action.
-        for (provider, state, availability, next_action) in [
+        for (provider, state, runner_state, next_action) in [
             (
                 "github",
                 "cloud_unavailable",
-                "delivery_failed",
+                "not_delivered",
                 "sync_runner",
             ),
-            (
-                "gitlab",
-                "reconnect_required",
-                "reconnect_required",
-                "reconnect",
-            ),
-            ("linear", "install_failed", "delivery_failed", "sync_runner"),
+            ("gitlab", "needs_attention", "refused", "reconnect"),
+            ("linear", "install_failed", "not_delivered", "sync_runner"),
         ] {
             let detail = |suffix: &str| {
                 outcome
@@ -285,7 +276,7 @@ mod tests {
                     .map(String::as_str)
             };
             assert_eq!(detail(""), Some(state), "{outcome:?}");
-            assert_eq!(detail("_availability"), Some(availability), "{outcome:?}");
+            assert_eq!(detail("_runner_state"), Some(runner_state), "{outcome:?}");
             assert_eq!(detail("_next_action"), Some(next_action), "{outcome:?}");
         }
 
@@ -324,7 +315,7 @@ mod tests {
         let detail = |key: &str| outcome.details.get(key).map(String::as_str);
         assert_eq!(detail("github_run_id"), Some(run_id), "{outcome:?}");
         assert_eq!(detail("github_ended_at"), Some(ended_at), "{outcome:?}");
-        assert_eq!(detail("github_availability"), Some("unverified"));
+        assert_eq!(detail("github_runner_state"), Some("unverified"));
         // An entry that records neither names neither.
         assert_eq!(detail("gitlab_run_id"), None, "{outcome:?}");
         assert_eq!(detail("gitlab_ended_at"), None, "{outcome:?}");

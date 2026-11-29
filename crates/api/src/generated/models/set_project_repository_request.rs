@@ -26,8 +26,11 @@ pub struct SetProjectRepositoryRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub installation_binding_id: Option<String>,
-    #[serde(rename = "gitlabConnectionId", skip_serializing_if = "Option::is_none")]
-    pub gitlab_connection_id: Option<String>,
+    #[serde(
+        rename = "gitlabIntegrationId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gitlab_integration_id: Option<String>,
     /// A canonical positive signed-64-bit provider identifier encoded as decimal text so browser clients preserve it exactly.
     #[serde(rename = "providerRepositoryId")]
     pub provider_repository_id: String,
@@ -47,7 +50,7 @@ impl SetProjectRepositoryRequest {
         SetProjectRepositoryRequest {
             provider_kind: None,
             installation_binding_id: None,
-            gitlab_connection_id: None,
+            gitlab_integration_id: None,
             provider_repository_id,
             default_branch: None,
             delegator_principal_id: None,

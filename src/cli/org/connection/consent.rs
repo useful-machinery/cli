@@ -336,12 +336,12 @@ fn lifecycle_stopped<P: Provider>(
         if json {
             emit(
                 &serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),
-                "organizationRef":org,"connectionId":id,"idempotencyKey":key,"outcome":"commitment_unknown"}),
+                "organizationRef":org,"integrationId":id,"idempotencyKey":key,"outcome":"commitment_unknown"}),
             )?;
         } else {
             writeln!(
                 io::stderr().lock(),
-                "error: {} connection operation interrupted\nconnection: {id}\nrequest key: {key}\n\nShow the connection before repeating this operation.",
+                "error: {} integration operation interrupted\nintegration: {id}\nrequest key: {key}\n\nShow the integration before repeating this operation.",
                 P::NAME
             )?;
         }
@@ -375,13 +375,13 @@ fn status_output<P: Provider>(
         }
         writeln!(
             err,
-            "\nIf a session is known, show it before starting another authorization. Otherwise, inspect existing connections with the initiating owner before retrying."
+            "\nIf a session is known, show it before starting another authorization. Otherwise, inspect existing integrations with the initiating owner before retrying."
         )?;
         Ok(())
     }
 }
 pub(super) fn emit(value: &impl Serialize) -> anyhow::Result<()> {
-    super::super::super::write_json_line(value).context("write JSON connection event")
+    super::super::super::write_json_line(value).context("write JSON integration event")
 }
 #[cfg(test)]
 mod tests {

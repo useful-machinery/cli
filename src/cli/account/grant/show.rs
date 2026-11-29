@@ -11,7 +11,8 @@ use useful_human_auth::Deployment;
 
 use super::{Found, GRANT_HELP, GrantArg, Options, Resolved, accounts, lookup, output};
 
-pub(super) const ABOUT: &str = "Show one of your grants with its runners and uses, or a token";
+pub(super) const ABOUT: &str =
+    "Show one of your credentials with its runners and uses, or a token credential";
 
 // The tokens issued from an OAuth grant that its detail shows unless `--uses` names another
 // number.
@@ -19,14 +20,14 @@ const USES_SHOWN: u16 = 20;
 
 #[derive(Debug, Args)]
 pub(super) struct Command {
-    #[arg(value_name = "INTEGRATION", value_parser = super::parse_grant, help = GRANT_HELP)]
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
     grant: GrantArg,
 
     #[arg(
         long = "uses",
         value_name = "N",
         value_parser = clap::value_parser!(u16).range(1..=200),
-        help = "Show the newest N tokens issued from an OAuth grant (1-200) [default: 20]"
+        help = "Show the newest N tokens issued from an OAuth credential (1-200) [default: 20]"
     )]
     uses: Option<u16>,
 
@@ -35,10 +36,10 @@ pub(super) struct Command {
 }
 
 impl Command {
-    /// Reads the one grant `INTEGRATION` names, and for an OAuth grant the newest tokens issued
+    /// Reads the one grant `CREDENTIAL` names, and for an OAuth grant the newest tokens issued
     /// from it, with no read of the providers the deployment serves; or, where a provider name
     /// names no grant, the member's token of the token service it names, read once the served
-    /// read names a token service. `--uses` is refused for a token, exit 2, once it is found.
+    /// read names a token service. `--uses` is refused for a token credential, exit 2, once it is found.
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
         let json = self.options.json;
         let read = super::with_api(deployment, &self.options, |api| {
@@ -59,7 +60,7 @@ impl Command {
                     api_url,
                     &provider,
                     &ids,
-                    |id| format!("useful account integration show {id}"),
+                    |id| format!("useful account credential show {id}"),
                     json,
                     false,
                 )?);
@@ -68,8 +69,8 @@ impl Command {
                 if self.uses.is_some() {
                     return Err(CommandFailure::with_exit_code(
                         anyhow!(
-                            "--uses does not apply to a token\n\nA token records no use. Show it \
-                             without --uses:\n  useful account integration show {}",
+                            "--uses does not apply to a token credential\n\nA token credential records no use. Show it \
+                             without --uses:\n  useful account credential show {}",
                             token.provider
                         ),
                         ExitCode::UsageError,
@@ -80,7 +81,7 @@ impl Command {
             Err(failure) => return Ok(output::failure(api_url, &failure, json)?),
         };
         // A native grant issues no token, so Cloud records no use of it.
-        let uses = if grant.kind == MemberGrantKind::GrantKindOAuth {
+        let uses = if grant.kind == MemberGrantKind::ProviderCredentialKindOAuth {
             let limit = self.uses.unwrap_or(USES_SHOWN);
             match read_uses(deployment, &self.options, &grant.id, limit)? {
                 Ok(page) => Some(page),

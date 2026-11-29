@@ -1,7 +1,7 @@
-//! Slack connection management over the generated source-connection client.
+//! Slack integration management over the generated integrations client.
 use reqwest::StatusCode;
 
-use super::generated::{apis, apis::source_connections_api, models};
+use super::generated::{apis, apis::integrations_api, models};
 use super::http_client::zeroize_generated_bearer_access_token;
 use super::resource::{
     ProblemFailure, ProblemRow, ProviderRecord, ResourceFailure, classify_problem_error,
@@ -10,8 +10,8 @@ use super::resource::{
 use super::{HttpTransportPolicy, UnreachableCategory, generated_api_request, problem};
 
 pub type SlackSession = models::SlackAuthorizationSession;
-pub type SlackConnection = models::SlackConnection;
-pub type SlackConnectionList = models::SlackConnectionList;
+pub type SlackConnection = models::SlackIntegration;
+pub type SlackConnectionList = models::SlackIntegrationList;
 pub type SlackChannelCheck = models::SlackChannelCheck;
 pub type SlackChannelCheckState = models::slack_channel_check::State;
 pub type SlackChannelCheckReason = models::slack_channel_check::Reason;
@@ -83,7 +83,7 @@ const PROBLEMS: &[ProblemRow<SlackFailure>] = &[
     ),
     (
         StatusCode::CONFLICT,
-        "https://api.usefulmachinery.com/problems/source-connection-conflict",
+        "https://api.usefulmachinery.com/problems/source-integration-conflict",
         SlackFailure::Resource(ResourceFailure::Conflict),
     ),
     (
@@ -113,9 +113,9 @@ impl SlackApi {
             token,
             policy,
             anyhow::anyhow!(
-                "invalid Slack connection API endpoint; check the deployment URL and HTTP policy"
+                "invalid Slack integration API endpoint; check the deployment URL and HTTP policy"
             ),
-            |error| anyhow::Error::new(error).context("prepare Slack connection networking"),
+            |error| anyhow::Error::new(error).context("prepare Slack integration networking"),
         )?;
         Ok(Self { configuration })
     }
@@ -133,9 +133,9 @@ impl SlackApi {
             } else {
                 Operation::Connect
             },
-            connection_id: connection_id.map(str::to_owned),
+            integration_id: connection_id.map(str::to_owned),
         };
-        let session = source_connections_api::create_slack_authorization_session(
+        let session = integrations_api::create_slack_authorization_session(
             &self.configuration,
             organization,
             key,
@@ -146,7 +146,7 @@ impl SlackApi {
         let reauthorize =
             session.operation == models::slack_authorization_session::Operation::Reauthorize;
         if reauthorize != connection_id.is_some()
-            || session.connection_id.as_deref() != connection_id
+            || session.integration_id.as_deref() != connection_id
         {
             return Err(invalid().into());
         }
@@ -155,7 +155,7 @@ impl SlackApi {
 
     pub fn session(&self, organization: &str, id: &str) -> Result<SlackSession, SlackFailure> {
         let endpoint = format!(
-            "{}/v1/organizations/{}/connections/slack/authorization-sessions/{}",
+            "{}/v1/organizations/{}/integrations/slack/authorization-sessions/{}",
             self.configuration.base_path.trim_end_matches('/'),
             apis::urlencode(organization),
             apis::urlencode(id)
@@ -175,7 +175,7 @@ impl SlackApi {
         id: &str,
     ) -> Result<SlackConnection, SlackFailure> {
         let connection =
-            source_connections_api::get_slack_connection(&self.configuration, organization, id)
+            integrations_api::get_slack_integration(&self.configuration, organization, id)
                 .map_err(failure)?;
         validate_connection(&connection, Some(id))?;
         Ok(connection)
@@ -187,7 +187,7 @@ impl SlackApi {
         connection: &str,
         channel: &str,
     ) -> Result<SlackChannelCheck, SlackFailure> {
-        let check = source_connections_api::check_slack_channel(
+        let check = integrations_api::check_slack_channel(
             &self.configuration,
             organization,
             connection,
@@ -210,7 +210,7 @@ impl SlackApi {
         limit: Option<i32>,
         cursor: Option<&str>,
     ) -> Result<SlackConnectionList, SlackFailure> {
-        let page = source_connections_api::list_slack_connections(
+        let page = integrations_api::list_slack_integrations(
             &self.configuration,
             organization,
             limit,
@@ -229,7 +229,7 @@ impl SlackApi {
         id: &str,
         key: &str,
     ) -> Result<SlackConnection, SlackFailure> {
-        let connection = source_connections_api::disconnect_slack_connection(
+        let connection = integrations_api::disconnect_slack_integration(
             &self.configuration,
             organization,
             id,
@@ -269,7 +269,7 @@ fn validate_session(value: &SlackSession, id: Option<&str>) -> Result<(), Resour
         value.status == SlackSessionStatus::SlackSessionPending,
         value.authorization_url.as_deref(),
     )?;
-    if let Some(connection) = value.result_connection.as_deref() {
+    if let Some(connection) = value.result_integration.as_deref() {
         validate_connection(connection, None)?;
     }
     Ok(())
@@ -309,7 +309,7 @@ mod tests {
             let result = api.check_channel("example", "scn_01k0z6r1w8f4jy2m7q9v3x5abc", "#runs");
             let request = server.finish_one();
             assert!(request.starts_with(
-                "GET /api/v1/organizations/example/connections/slack/scn_01k0z6r1w8f4jy2m7q9v3x5abc/channel-check?channel=%23runs "
+                "GET /api/v1/organizations/example/integrations/slack/scn_01k0z6r1w8f4jy2m7q9v3x5abc/channel-check?channel=%23runs "
             ));
             assert_eq!(
                 result,
@@ -347,7 +347,7 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
-                "source-connection-conflict",
+                "source-integration-conflict",
                 SlackFailure::Resource(Conflict),
             ),
             (

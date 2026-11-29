@@ -1,4 +1,4 @@
-//! The credential status vocabulary: the one availability and the one next action
+//! The credential status vocabulary: one runner state and one next action
 //! every surface reports for a credential. Each side maps its own facts to it:
 //! `useful-runner` a provider's readiness, the `useful` binary what Cloud's API
 //! returns for an agent login's authorization and for a provider grant. The
@@ -6,68 +6,56 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Whether a credential can be used now.
+/// The state of a credential on a runner.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Availability {
-    /// In place and accepted at its last use, or a grant that is `active`.
-    Available,
-    /// In place and not yet used at this generation.
-    Unverified,
-    /// Refused at its last use, or a grant that needs a new consent.
-    ReconnectRequired,
+pub enum RunnerCredentialState {
     /// Cloud holds what the runner has not reported installing.
     Pending,
-    /// The runner could not install what Cloud authorized.
-    DeliveryFailed,
-    /// Not delivered to the runner: a service login of its own is in use, or
-    /// the runner is issued no token for the provider.
+    /// In place and accepted at its last use, or an active OAuth grant.
+    Ready,
+    /// In place and not yet used at this generation.
+    Unverified,
+    /// Refused at its last use, or an OAuth grant that needs a new consent.
+    Refused,
+    /// No delivery, for example because installation failed or no authorization is in force.
     NotDelivered,
-    /// No authorization in force, a revoked credential, or none.
-    NotConnected,
 }
 
-impl Availability {
-    /// Every availability, in declaration order.
-    pub const ALL: [Self; 7] = [
-        Self::Available,
-        Self::Unverified,
-        Self::ReconnectRequired,
+impl RunnerCredentialState {
+    /// Every runner credential state, in declaration order.
+    pub const ALL: [Self; 5] = [
         Self::Pending,
-        Self::DeliveryFailed,
+        Self::Ready,
+        Self::Unverified,
+        Self::Refused,
         Self::NotDelivered,
-        Self::NotConnected,
     ];
 
-    /// The availability's name on the wire.
+    /// The runner state's name on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Available => "available",
-            Self::Unverified => "unverified",
-            Self::ReconnectRequired => "reconnect_required",
             Self::Pending => "pending",
-            Self::DeliveryFailed => "delivery_failed",
+            Self::Ready => "ready",
+            Self::Unverified => "unverified",
+            Self::Refused => "refused",
             Self::NotDelivered => "not_delivered",
-            Self::NotConnected => "not_connected",
         }
     }
 
-    /// The next action this availability fixes, where it fixes one; `None`
-    /// where the next action depends on the facts it was mapped from:
-    /// `delivery_failed` (`sync_runner` or `check_target`), `not_delivered`
-    /// (`none`, `resolve_service_login` or `resolve_runner_conflict`) and `not_connected` (`none`,
-    /// `authorize_runner` or `connect`).
+    /// The next action fixed by this runner state, if there is one.
+    /// For `not_delivered` the next action depends on the reason delivery did not occur.
     pub const fn fixed_next_action(self) -> Option<NextAction> {
         match self {
-            Self::Available | Self::Unverified => Some(NextAction::None),
-            Self::ReconnectRequired => Some(NextAction::Reconnect),
+            Self::Ready | Self::Unverified => Some(NextAction::None),
+            Self::Refused => Some(NextAction::Reconnect),
             Self::Pending => Some(NextAction::WaitForRunner),
-            Self::DeliveryFailed | Self::NotDelivered | Self::NotConnected => None,
+            Self::NotDelivered => None,
         }
     }
 }
 
-/// What to do about a credential's availability.
+/// What to do about a credential's state on a runner.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NextAction {
@@ -122,30 +110,30 @@ impl NextAction {
     }
 }
 
-/// A credential's availability with its next action, serialized as
-/// `{availability, nextAction}`.
+/// A credential's runner state with its next action, serialized as
+/// `{runnerState, nextAction}`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CredentialStatus {
-    pub availability: Availability,
+    pub runner_state: RunnerCredentialState,
     pub next_action: NextAction,
 }
 
 impl CredentialStatus {
-    /// The status as one line of text: the availability and, unless it is
+    /// The status as one line of text: the runner state and, unless it is
     /// `none`, the next action with the command or step it names.
     pub fn text(self, step: Option<&str>) -> String {
-        let availability = self.availability.as_str();
+        let runner_state = self.runner_state.as_str();
         match (self.next_action, step) {
-            (NextAction::None, _) => format!("availability {availability}"),
+            (NextAction::None, _) => format!("runner state {runner_state}"),
             (next_action, None) => {
                 format!(
-                    "availability {availability}, next action {}",
+                    "runner state {runner_state}, next action {}",
                     next_action.as_str()
                 )
             }
             (next_action, Some(step)) => format!(
-                "availability {availability}, next action {}: {step}",
+                "runner state {runner_state}, next action {}: {step}",
                 next_action.as_str()
             ),
         }
@@ -158,14 +146,14 @@ impl CredentialStatus {
     reason = "credential status unit tests use Rust assertions"
 )]
 mod tests {
-    use super::{Availability, NextAction};
+    use super::{NextAction, RunnerCredentialState};
 
     #[test]
     fn wire_names_are_the_serialized_names() {
-        for availability in Availability::ALL {
+        for runner_state in RunnerCredentialState::ALL {
             assert_eq!(
-                crate::wire_name(availability).as_deref(),
-                Some(availability.as_str())
+                crate::wire_name(runner_state).as_deref(),
+                Some(runner_state.as_str())
             );
         }
         for next_action in NextAction::ALL {

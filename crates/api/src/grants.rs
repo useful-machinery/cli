@@ -1,4 +1,4 @@
-//! The OAuth grant operations `useful account integration` makes for the signed-in member over the
+//! The OAuth grant operations `useful account credential` makes for the signed-in member over the
 //! generated principals client: a provider's consent and a grant's uses.
 //!
 //! Responses decode leniently: an added server member never breaks the CLI, and nothing
@@ -16,13 +16,13 @@ use super::resource::{
 };
 use super::{HttpTransportPolicy, UnreachableCategory, problem};
 
-pub type Grant = models::ProviderGrant;
-pub type GrantUse = models::ProviderGrantUse;
-pub type GrantUseList = models::ProviderGrantUseList;
-pub type GrantSession = models::ProviderGrantSession;
-pub type GrantState = models::provider_grant::State;
-pub type GrantSessionStatus = models::provider_grant_session::Status;
-pub type GrantSessionReason = models::provider_grant_session::ReasonCode;
+pub type Grant = models::OAuthCredential;
+pub type GrantUse = models::ProviderCredentialUse;
+pub type GrantUseList = models::ProviderCredentialUseList;
+pub type GrantSession = models::ProviderCredentialSession;
+pub type GrantState = models::CredentialState;
+pub type GrantSessionStatus = models::provider_credential_session::Status;
+pub type GrantSessionReason = models::provider_credential_session::ReasonCode;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GrantFailure {
@@ -160,10 +160,10 @@ impl GrantApi {
     /// Starts a consent that creates the identity link and the grant together at the provider
     /// its wire name names.
     pub fn start(&self, provider: &str, key: &str) -> Result<GrantSession, GrantFailure> {
-        let session = apis::principals_api::create_grant_session(
+        let session = apis::principals_api::create_provider_credential_session(
             &self.configuration,
             key,
-            models::CreateGrantSessionRequest::new(provider.to_owned()),
+            models::CreateProviderCredentialSessionRequest::new(provider.to_owned()),
             Some(PROVIDER_VOCABULARY),
         )
         .map_err(classify_error)?;
@@ -178,7 +178,7 @@ impl GrantApi {
     // model through its configured client so Retry-After survives rate-limited polling.
     pub fn session(&self, id: &str) -> Result<GrantSession, GrantFailure> {
         let endpoint = format!(
-            "{}/v1/me/grant-sessions/{}",
+            "{}/v1/me/provider-credential-sessions/{}",
             self.configuration.base_path.trim_end_matches('/'),
             apis::urlencode(id)
         );
@@ -201,7 +201,7 @@ impl GrantApi {
         limit: Option<i32>,
         cursor: Option<&str>,
     ) -> Result<GrantUseList, GrantFailure> {
-        let page = apis::principals_api::list_grant_uses(
+        let page = apis::principals_api::list_provider_credential_uses(
             &self.configuration,
             grant_id,
             limit,
@@ -238,7 +238,7 @@ fn valid_grant(value: &Grant) -> bool {
 
 fn valid_use(value: &GrantUse, grant_id: &str) -> bool {
     useful_support::valid_typed_id(&value.id, "pgu_")
-        && value.grant_id == grant_id
+        && value.credential_id == grant_id
         && oauth_provider(&value.provider)
         && !value.run_id.is_empty()
         && !value.assignment_id.is_empty()
@@ -247,21 +247,21 @@ fn valid_use(value: &GrantUse, grant_id: &str) -> bool {
 }
 
 fn validate_session(value: GrantSession, id: Option<&str>) -> Result<GrantSession, GrantFailure> {
-    let pending = value.status == GrantSessionStatus::ProviderGrantSessionStatusPending;
-    let completed = value.status == GrantSessionStatus::ProviderGrantSessionStatusCompleted;
+    let pending = value.status == GrantSessionStatus::ProviderCredentialSessionStatusPending;
+    let completed = value.status == GrantSessionStatus::ProviderCredentialSessionStatusCompleted;
     if !useful_support::valid_typed_id(&value.id, "pgs_")
         || id.is_some_and(|id| value.id != id)
         || !oauth_provider(&value.provider)
         || value.created_at.is_empty()
         || value.expires_at.is_empty()
         || (!pending && value.authorization_url.is_some())
-        || (!completed && value.result_grant.is_some())
+        || (!completed && value.result_credential.is_some())
         || value
             .authorization_url
             .as_deref()
             .is_some_and(|url| !valid_authorization_url(url))
         || value
-            .result_grant
+            .result_credential
             .as_deref()
             .is_some_and(|grant| !valid_grant(grant))
     {
@@ -281,9 +281,9 @@ impl fmt::Display for GrantApiError {
         match self {
             Self::InvalidEndpoint => write!(
                 f,
-                "invalid provider grant API endpoint; check the deployment URL and HTTP policy"
+                "invalid OAuth credential API endpoint; check the deployment URL and HTTP policy"
             ),
-            Self::BuildClient(error) => write!(f, "prepare provider grant networking: {error}"),
+            Self::BuildClient(error) => write!(f, "prepare OAuth credential networking: {error}"),
         }
     }
 }
@@ -314,7 +314,7 @@ mod tests {
         let request = server.finish_one();
         assert!(
             request.starts_with(
-                "GET /api/v1/me/grant-sessions/pgs_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 "
+                "GET /api/v1/me/provider-credential-sessions/pgs_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 "
             ),
             "{request}"
         );

@@ -18,23 +18,23 @@ use super::{
 };
 
 pub(super) const ABOUT: &str =
-    "Authorize your personal pool for a grant, or a runner for one or all grants and tokens";
+    "Authorize your personal pool for a credential, or a runner for one or all credentials";
 
-/// The remedy for a Codex grant authorized for another runner, which `useful account integration
+/// The remedy for a Codex grant authorized for another runner, which `useful account credential
 /// authorize` reports: a Codex grant serves one runner, and another sign-in cannot make a second
 /// grant for another runner, since a held grant is refused or replaced in place.
-pub(in crate::cli) const MOVE_CODEX_GRANT: &str = "A Codex grant serves one runner at a time. To move it to this runner, end its authorization for the other, which `useful account integration show INTEGRATION` names, then authorize this one:\n  useful account integration deauthorize INTEGRATION --runner RUNNER --yes";
+pub(in crate::cli) const MOVE_CODEX_GRANT: &str = "A Codex credential serves one runner at a time. To move it to this runner, end its authorization for the other, which `useful account credential show CREDENTIAL` names, then authorize this one:\n  useful account credential deauthorize CREDENTIAL --runner RUNNER --yes";
 
 /// Select one grant and a runner or personal pool. With `--all`, authorize only a runner.
 #[derive(Debug, Args)]
 #[group(id = "target", args = ["grant", "all"], required = true, multiple = false)]
 pub(in crate::cli) struct Command {
-    #[arg(value_name = "INTEGRATION", value_parser = super::parse_grant, help = GRANT_HELP)]
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
     grant: Option<GrantArg>,
 
     #[arg(
         long,
-        help = "Authorize the runner for every grant and token of yours that can serve it, in place of INTEGRATION"
+        help = "Authorize the runner for every credential of yours that can serve it, in place of CREDENTIAL"
     )]
     all: bool,
 
@@ -60,17 +60,17 @@ pub(in crate::cli) struct Command {
 /// is issued to the runs whose actor is the member and whose workflow declares the service as
 /// the member's.
 impl Stated for Command {
-    const COMMAND: &'static str = "useful account integration authorize";
+    const COMMAND: &'static str = "useful account credential authorize";
     const STATEMENT: Statement = Statement(&[
         (
-            Kind::Grant(MemberGrantKind::GrantKindOAuth),
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindOAuth),
             &[
-                "every run on the runner that you start can be issued tokens from the grant",
+                "every run on the runner that you start can be issued tokens from the credential",
                 "every step of such a run can read the token the runner is issued for it",
             ],
         ),
         (
-            Kind::Grant(MemberGrantKind::GrantKindNative),
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindNative),
             NATIVE_AUTHORIZE,
         ),
         (
@@ -117,7 +117,7 @@ pub(in crate::cli) enum Outcome {
 
 impl Outcome {
     /// Whether Cloud found the runner where the grant can serve it, so that another native
-    /// grant's `grant-runner-not-found` means another organization.
+    /// grant's `credential-runner-not-found` means another organization.
     const fn found_runner(&self) -> bool {
         matches!(
             self,
@@ -176,7 +176,7 @@ impl Command {
             Err(exit) => return Ok(exit),
         };
         let key = useful_support::generate_idempotency_key()
-            .context("generate grant authorization request key")?;
+            .context("generate credential authorization request key")?;
         let runner_id = target.runner.id.as_str();
         state_then_act::<Self, _>(
             deployment,
@@ -198,7 +198,7 @@ impl Command {
         let name = self
             .grant
             .as_ref()
-            .context("personal pool authorization requires a grant")?;
+            .context("personal pool authorization requires a credential")?;
         let options = &self.options;
         let selection = match super::PoolSelection::read::<Self>(
             action,
@@ -220,14 +220,14 @@ impl Command {
         if let Err(exit) = selection.confirm::<Self>(
             action,
             format_args!(
-                "Authorizing your personal pool {pool} for grant {}:",
+                "Authorizing your personal pool {pool} for credential {}:",
                 grant.id
             ),
         )? {
             return Ok(exit);
         }
         let key = useful_support::generate_idempotency_key()
-            .context("generate grant authorization request key")?;
+            .context("generate credential authorization request key")?;
         let api_url = deployment.fingerprint().api_url();
         let answer = super::with_api(deployment, options, |api| {
             replayed(|| {
@@ -402,7 +402,7 @@ pub(in crate::cli) fn authorize_every(
     if found_runner {
         for (subject, outcome) in subjects.iter().zip(&mut outcomes) {
             if let Subject::Grant(grant) = subject
-                && grant.kind == MemberGrantKind::GrantKindNative
+                && grant.kind == MemberGrantKind::ProviderCredentialKindNative
                 && matches!(
                     outcome,
                     Outcome::Refused(MemberGrantFailure::RunnerNotFound)
@@ -424,7 +424,7 @@ pub(in crate::cli) fn authorize_every(
 
 /// What `authorize --all` authorizes the runner for, as its statement and its list of runners
 /// name it.
-const EVERY: &str = "every grant and token of yours that can serve it";
+const EVERY: &str = "every credential of yours that can serve it";
 
 /// Authorizes `runner_id` for `subject` under `key`, once more when the answer was lost: a
 /// token through the routes of its owner, `owner`.
@@ -483,8 +483,8 @@ fn authorize_one(
         // holds is another runner's; an OAuth grant's is this runner's, made since the list.
         (Err(MemberGrantFailure::AlreadyAuthorized), Subject::Grant(grant)) => {
             Ok(match grant.kind {
-                MemberGrantKind::GrantKindNative => Outcome::AuthorizedElsewhere,
-                MemberGrantKind::GrantKindOAuth => Outcome::AlreadyAuthorized,
+                MemberGrantKind::ProviderCredentialKindNative => Outcome::AuthorizedElsewhere,
+                MemberGrantKind::ProviderCredentialKindOAuth => Outcome::AlreadyAuthorized,
             })
         }
         // A token is authorized for any number of runners: this one, since the list.

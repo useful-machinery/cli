@@ -15,21 +15,21 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CreateSlackAuthorizationSessionRequest : Connect omits connectionId; reauthorize requires it.
+/// CreateSlackAuthorizationSessionRequest : Connect omits integrationId. Reauthorize requires it.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSlackAuthorizationSessionRequest {
     #[serde(rename = "operation")]
     pub operation: Operation,
-    #[serde(rename = "connectionId", skip_serializing_if = "Option::is_none")]
-    pub connection_id: Option<String>,
+    #[serde(rename = "integrationId", skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<String>,
 }
 
 impl CreateSlackAuthorizationSessionRequest {
-    /// Connect omits connectionId; reauthorize requires it.
+    /// Connect omits integrationId. Reauthorize requires it.
     pub fn new(operation: Operation) -> CreateSlackAuthorizationSessionRequest {
         CreateSlackAuthorizationSessionRequest {
             operation,
-            connection_id: None,
+            integration_id: None,
         }
     }
 }

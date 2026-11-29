@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// GitHubInstallationScope : Present only for a `current` scope of a `github` connection: the slug of the App the installation acts as, the installation's repository selection and every permission it grants with its access as GitHub reports them, in order of name, including any beyond what Cloud's App requests.
+/// GitHubInstallationScope : Present only for a `current` scope of a `github` integration: the slug of the App the installation acts as, the installation's repository selection and every permission it grants with its access as GitHub reports them, in order of name, including any beyond what Cloud's App requests.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GitHubInstallationScope {
     /// The name of Cloud's GitHub App at GitHub, as the same read of the installation reports it.
@@ -30,7 +30,7 @@ pub struct GitHubInstallationScope {
 }
 
 impl GitHubInstallationScope {
-    /// Present only for a `current` scope of a `github` connection: the slug of the App the installation acts as, the installation's repository selection and every permission it grants with its access as GitHub reports them, in order of name, including any beyond what Cloud's App requests.
+    /// Present only for a `current` scope of a `github` integration: the slug of the App the installation acts as, the installation's repository selection and every permission it grants with its access as GitHub reports them, in order of name, including any beyond what Cloud's App requests.
     pub fn new(
         app_slug: String,
         repository_selection: RepositorySelection,

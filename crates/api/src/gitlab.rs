@@ -1,4 +1,4 @@
-//! GitLab connection operations backed by the generated source-connections client.
+//! GitLab connection operations backed by the generated integrations client.
 use std::io::{self, Read};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::generated::{
-    apis::{self, source_connections_api as source},
+    apis::{self, integrations_api as source},
     models,
 };
 use super::http_client::{generated_configuration, zeroize_generated_bearer_access_token};
@@ -118,9 +118,9 @@ fn classify<E>(error: apis::Error<E>) -> GitLabFailure {
                 (
                     StatusCode::CONFLICT,
                     "https://api.usefulmachinery.com/problems/candidate-conflict"
-                    | "https://api.usefulmachinery.com/problems/connection-version-conflict"
-                    | "https://api.usefulmachinery.com/problems/connection-limit-reached"
-                    | "https://api.usefulmachinery.com/problems/connection-conflict"
+                    | "https://api.usefulmachinery.com/problems/integration-version-conflict"
+                    | "https://api.usefulmachinery.com/problems/integration-limit-reached"
+                    | "https://api.usefulmachinery.com/problems/integration-conflict"
                     | "https://api.usefulmachinery.com/problems/cursor-stale"
                     | "https://api.usefulmachinery.com/problems/repository-unavailable"
                     | "https://api.usefulmachinery.com/problems/repository-limit-reached"
@@ -167,10 +167,10 @@ impl GitLabApi {
         instance: &str,
         delegator: Option<&str>,
     ) -> Result<Value, GitLabFailure> {
-        let mut body = models::CreateGitLabConnectionRequest::new(instance.to_owned());
+        let mut body = models::CreateGitLabIntegrationRequest::new(instance.to_owned());
         body.delegator_principal_id = delegator.map(str::to_owned);
         document(
-            source::create_git_lab_connection(&self.configuration, org, key, body)
+            source::create_git_lab_integration(&self.configuration, org, key, body)
                 .map_err(classify)?,
         )
     }
@@ -181,13 +181,13 @@ impl GitLabApi {
         cursor: Option<&str>,
     ) -> Result<Value, GitLabFailure> {
         document(
-            source::list_git_lab_connections(&self.configuration, org, limit, cursor)
+            source::list_git_lab_integrations(&self.configuration, org, limit, cursor)
                 .map_err(classify)?,
         )
     }
     pub fn show(&self, org: &str, id: &str) -> Result<Value, GitLabFailure> {
         subject(
-            source::get_git_lab_connection(&self.configuration, org, id).map_err(classify)?,
+            source::get_git_lab_integration(&self.configuration, org, id).map_err(classify)?,
             &[("id", id)],
         )
     }
@@ -239,10 +239,10 @@ impl GitLabApi {
         version: i64,
         delegator: Option<&str>,
     ) -> Result<Value, GitLabFailure> {
-        let mut body = models::DisconnectGitLabConnectionRequest::new(version);
+        let mut body = models::DisconnectGitLabIntegrationRequest::new(version);
         body.delegator_principal_id = delegator.map(str::to_owned);
         subject(
-            source::disconnect_git_lab_connection(&self.configuration, org, id, key, body)
+            source::disconnect_git_lab_integration(&self.configuration, org, id, key, body)
                 .map_err(classify)?,
             &[("id", id)],
         )
@@ -264,13 +264,13 @@ impl GitLabApi {
         // The generated client consumes the request. Keep the input in zeroizing storage and
         // never format a generated error, whose response may contain untrusted provider text.
         let result = source::submit_git_lab_candidate(&self.configuration, org, id, key, body);
-        subject(result.map_err(classify)?, &[("connectionId", id)])
+        subject(result.map_err(classify)?, &[("integrationId", id)])
     }
     pub fn candidate(&self, org: &str, id: &str, candidate: &str) -> Result<Value, GitLabFailure> {
         subject(
             source::get_git_lab_candidate(&self.configuration, org, id, candidate)
                 .map_err(classify)?,
-            &[("id", candidate), ("connectionId", id)],
+            &[("id", candidate), ("integrationId", id)],
         )
     }
     pub fn activate(
@@ -305,7 +305,7 @@ impl GitLabApi {
             .map_err(classify)?;
         // 204 acknowledges the request even for an already-terminal candidate. In
         // particular, cancellation cannot undo an activated credential.
-        Ok(serde_json::json!({"id":candidate,"connectionId":id}))
+        Ok(serde_json::json!({"id":candidate,"integrationId":id}))
     }
 }
 impl Drop for GitLabApi {

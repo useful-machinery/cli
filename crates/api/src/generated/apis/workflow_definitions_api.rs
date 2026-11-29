@@ -675,7 +675,7 @@ pub fn disable_workflow_definition(
     }
 }
 
-/// Owner only. The execution principal, every bound connection and each trigger of the current revision are checked; a failing check is 409 `definition-not-startable` naming it in `workflow.startCheck`. In a project with no repository, a refused start trigger on a GitHub installation carries `reason` `project-repository-not-bound`. An archived definition is 409 `definition-archived`. While the project is archived the change is 409 `project-archived` with `reason` `project-archived` and changes nothing; a completed request repeated with its key returns its recorded result.
+/// Owner only. The execution principal, every bound integration and each trigger of the current revision are checked; a failing check is 409 `definition-not-startable` naming it in `workflow.startCheck`. In a project with no repository, a refused start trigger on a GitHub installation carries `reason` `project-repository-not-bound`. An archived definition is 409 `definition-archived`. While the project is archived the change is 409 `project-archived` with `reason` `project-archived` and changes nothing; a completed request repeated with its key returns its recorded result.
 pub fn enable_workflow_definition(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -1728,7 +1728,7 @@ pub fn resume_workflow_definition_schedule(
     }
 }
 
-/// Owner only. The evaluation keeps its revision, trigger, event, connection, execution principal and `expiresAt`. Only a `failed` evaluation without a run and with a reason other than `event_invalid`, `export_unavailable` or `export_too_large` is retried, while its definition is active with automatic starts, its connection (when it has one; a schedule or `run.ended` evaluation has none) active and its principal an active member; otherwise 409 `evaluation-not-retryable`. While the project is archived a retry opens no cycle and is answered 409 `project-archived` with `reason` `project-archived`. An exact key replay returns the cycle it accepted while the evaluation is retained, even while the project is archived; another key starts a cycle only once that one fails. An evaluation of an event outside the requested `vocabulary` is answered 404, a key's replay included, as an evaluation that does not exist is.
+/// Owner only. The evaluation keeps its revision, trigger, event, integration, execution principal and `expiresAt`. Only a `failed` evaluation without a run and with a reason other than `event_invalid`, `export_unavailable` or `export_too_large` is retried, while its definition is active with automatic starts, its integration (when it has one; a schedule or `run.ended` evaluation has none) active and its principal an active member; otherwise 409 `evaluation-not-retryable`. While the project is archived a retry opens no cycle and is answered 409 `project-archived` with `reason` `project-archived`. An exact key replay returns the cycle it accepted while the evaluation is retained, even while the project is archived; another key starts a cycle only once that one fails. An evaluation of an event outside the requested `vocabulary` is answered 404, a key's replay included, as an evaluation that does not exist is.
 pub fn retry_workflow_definition_evaluation(
     configuration: &configuration::Configuration,
     organization_ref: &str,

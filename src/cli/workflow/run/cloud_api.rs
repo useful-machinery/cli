@@ -1139,7 +1139,7 @@ fn write_linear_lifecycle_view(
         "{indent}configuration version: {}",
         view.configuration_version
     )?;
-    writeln!(out, "{indent}connection: {}", view.connection_id)?;
+    writeln!(out, "{indent}integration: {}", view.integration_id)?;
     writeln!(
         out,
         "{indent}workspace: {}",

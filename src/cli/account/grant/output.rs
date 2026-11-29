@@ -5,7 +5,7 @@ use anyhow::Context;
 use serde::Serialize;
 
 use super::super::super::ApiFailureReport;
-use super::super::super::integration_token::{self, Tokens};
+use super::super::super::integration_token::Tokens;
 use super::Subject;
 use super::authorization::{
     AuthorizationTargetView, EndedAuthorizationView, Holder, MadeView, ended_authorization_views,
@@ -17,7 +17,10 @@ use super::projection::{
 };
 use super::runner_choice::{Nothing, Runner};
 use crate::exit_code::{ExitCode, OutcomeClass};
-use useful_api::{GrantUse, MemberGrant, MemberGrantFailure, MemberGrantKind, RunnerFailure};
+use useful_api::{
+    CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
+    GrantUse, MemberGrant, MemberGrantFailure, MemberGrantKind, RunnerFailure,
+};
 
 /// The names the member's other reads give a grant's account: each linked identity's, and
 /// each organization's slug, by ID.
@@ -39,12 +42,12 @@ struct AccountView<'a> {
 impl<'a> AccountView<'a> {
     fn new(grant: &'a MemberGrant, accounts: &'a Accounts) -> Self {
         let (kind, id, names) = match grant.kind {
-            MemberGrantKind::GrantKindOAuth => (
+            MemberGrantKind::ProviderCredentialKindOAuth => (
                 "identity",
                 grant.identity_id.as_deref(),
                 &accounts.identities,
             ),
-            MemberGrantKind::GrantKindNative => (
+            MemberGrantKind::ProviderCredentialKindNative => (
                 "organization",
                 grant.organization_id.as_deref(),
                 &accounts.organizations,
@@ -67,11 +70,7 @@ impl<'a> AccountView<'a> {
     }
 }
 
-/// The side every grant states, whose integration it is: a grant is always the member's own, as
-/// the member's token is.
-const MEMBER_SIDE: &str = "member";
-
-/// A grant as `useful account integration list` presents it: the model's named fields only, enums
+/// A grant as `useful account credential list` presents it: the model's named fields only, enums
 /// as their wire strings, so nothing a response adds beyond the model reaches output. The members
 /// after `status` are those `show` adds.
 #[derive(Serialize)]
@@ -80,22 +79,26 @@ struct GrantView<'a> {
     id: &'a str,
     provider: &'a str,
     kind: &'static str,
-    side: &'static str,
+    owner: CredentialOwner,
     account: AccountView<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
-    state: &'static str,
+    state: CredentialState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<CredentialReason>,
+    custody: CredentialCustody,
+    audience: CredentialAudience,
     generation: i64,
     created_at: &'a str,
     authorizations: Vec<AuthorizationTargetView<'a>>,
-    // The grant's own availability and next action when no runner is authorized for it.
+    // The grant's runner state and next action when no runner is authorized for it.
     #[serde(flatten)]
     status: Option<MemberStatus>,
     #[serde(flatten)]
     detail: Option<DetailView<'a>>,
 }
 
-/// What `useful account integration show` adds for each kind: an OAuth grant's scopes, last use,
+/// What `useful account credential show` adds for each kind: an OAuth grant's scopes, last use,
 /// expiries and the tokens issued from it; a native grant's record, import and ended
 /// authorizations.
 #[derive(Serialize)]
@@ -200,7 +203,7 @@ impl<'a> GrantView<'a> {
         let subject = grant_subject(grant);
         // A native grant's exchange with each runner is part of its detail; an OAuth grant
         // has none.
-        let exchange = detail && grant.kind == MemberGrantKind::GrantKindNative;
+        let exchange = detail && grant.kind == MemberGrantKind::ProviderCredentialKindNative;
         let runners = grant_runners(grant);
         let authorizations: Vec<_> = grant
             .authorizations
@@ -213,10 +216,13 @@ impl<'a> GrantView<'a> {
             id: &grant.id,
             provider: grant.provider.as_str(),
             kind: grant.kind.as_str(),
-            side: MEMBER_SIDE,
+            owner: grant.owner,
             account: AccountView::new(grant, accounts),
             label: grant.label.as_deref(),
-            state: grant.state.as_str(),
+            state: grant.state,
+            reason: grant.reason,
+            custody: grant.custody,
+            audience: grant.audience,
             generation: grant.generation,
             created_at: &grant.created_at,
             status: authorizations
@@ -228,15 +234,20 @@ impl<'a> GrantView<'a> {
     }
 
     fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
-        writeln!(output, "grant: {}", self.id)?;
+        writeln!(output, "credential: {}", self.id)?;
         writeln!(output, "provider: {}", self.provider)?;
         writeln!(output, "kind: {}", self.kind)?;
-        writeln!(output, "side: {}", self.side)?;
         self.account.write_human(output)?;
         if let Some(label) = self.label {
             writeln!(output, "label: {label}")?;
         }
         writeln!(output, "state: {}", self.state)?;
+        if let Some(reason) = self.reason {
+            writeln!(output, "reason: {reason}")?;
+        }
+        writeln!(output, "owner: {}", self.owner)?;
+        writeln!(output, "custody: {}", self.custody)?;
+        writeln!(output, "audience: {}", self.audience)?;
         writeln!(output, "generation: {}", self.generation)?;
         writeln!(output, "created: {}", self.created_at)?;
         if let Some(detail) = &self.detail {
@@ -297,7 +308,9 @@ struct ListResult<'a> {
     schema_version: u8,
     deployment: &'a str,
     outcome: &'static str,
+    #[serde(rename = "providerCredentials")]
     grants: &'a [GrantView<'a>],
+    #[serde(rename = "tokenCredentials")]
     tokens: &'a Tokens,
     not_connected: &'a [NotConnectedView<'a>],
 }
@@ -340,11 +353,11 @@ pub(super) fn write_list(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Grants listed.")?;
+    writeln!(stdout, "✓ Credentials listed.")?;
     writeln!(stdout, "deployment: {deployment}")?;
     writeln!(stdout, "count: {}", views.len())?;
     for view in &views {
-        writeln!(stdout, "\n── grant ──")?;
+        writeln!(stdout, "\n── credential ──")?;
         view.write_human(&mut stdout)?;
     }
     tokens.write_human(&mut stdout)?;
@@ -365,6 +378,7 @@ struct GrantResult<'a> {
     schema_version: u8,
     deployment: &'a str,
     outcome: &'static str,
+    #[serde(rename = "credential")]
     grant: GrantView<'a>,
 }
 
@@ -391,7 +405,7 @@ pub(super) fn write_grant(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Grant shown.")?;
+    writeln!(stdout, "✓ Credential shown.")?;
     view.write_human(&mut stdout)?;
     writeln!(stdout, "deployment: {deployment}")?;
     stdout.flush()?;
@@ -405,6 +419,7 @@ struct AmbiguousResult<'a> {
     deployment: &'a str,
     outcome: &'static str,
     provider: &'a str,
+    #[serde(rename = "credentialIds")]
     grant_ids: &'a [String],
 }
 
@@ -423,7 +438,7 @@ pub(super) fn write_ambiguous(
         let result = AmbiguousResult {
             schema_version: 1,
             deployment,
-            outcome: "grant_ambiguous",
+            outcome: "credential_ambiguous",
             provider,
             grant_ids: ids,
         };
@@ -436,10 +451,10 @@ pub(super) fn write_ambiguous(
         let mut stderr = io::stderr().lock();
         writeln!(
             stderr,
-            "error: you hold {} grants of {provider}: {}\n\nName one by its ID, for example:\n  {}",
+            "error: you hold {} credentials of {provider}: {}\n\nName one by its ID, for example:\n  {}",
             ids.len(),
             ids.join(", "),
-            example(ids.first().map_or("INTEGRATION", String::as_str)),
+            example(ids.first().map_or("CREDENTIAL", String::as_str)),
         )?;
     }
     Ok(ExitCode::UsageError)
@@ -513,7 +528,7 @@ pub(super) fn write_runner_required(
 
 const RUNNER_REQUIRED: &str = "runner_required";
 
-/// Refuses `useful account integration connect --workflow --runner NAME` for a name several runners
+/// Refuses `useful account credential connect --workflow --runner NAME` for a name several runners
 /// have, as [`write_runner_required`] refuses it, but under `--json` as the summary event that ends
 /// the command's stream, naming the runners.
 pub(super) fn write_create_runner_required(
@@ -550,7 +565,7 @@ fn write_runner_lines(
 }
 
 /// How a command prints a refusal: as the one document of a grant leaf, or as the summary event
-/// that ends the stream of `useful account integration connect`.
+/// that ends the stream of `useful account credential connect`.
 #[derive(Clone, Copy)]
 pub(in crate::cli) enum Family {
     Document,
@@ -572,7 +587,7 @@ impl Family {
     }
 }
 
-/// A failed read of the runner registrations `useful account integration connect --workflow --runner`
+/// A failed read of the runner registrations `useful account credential connect --workflow --runner`
 /// looks a name up among, as the summary event of its stream reports it; the grant leaves print
 /// the runner commands' own document instead.
 pub(super) fn runner_report(deployment: &str, failure: &RunnerFailure) -> ApiFailureReport {
@@ -621,7 +636,7 @@ pub(super) fn write_nothing_offered(
     let refused = |outcome, summary: String, remedy: String| {
         ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
     };
-    let noun = holder.map_or("grant", Holder::noun);
+    let noun = holder.map_or("credential", Holder::noun);
     // A connection is authorized in one project, which the command names.
     let project = match holder {
         Some(Holder::Connection(_)) => " --project PROJECT",
@@ -636,14 +651,14 @@ pub(super) fn write_nothing_offered(
         Nothing::AlreadyAuthorized => refused(
             "already_authorized",
             format!("error: this {noun} is already authorized for every runner it can serve"),
-            format!("Show the {noun}'s authorizations:\n  {group} show INTEGRATION"),
+            format!("Show the {noun}'s authorizations:\n  {group} show CREDENTIAL"),
         ),
         Nothing::AuthorizedElsewhere => authorized_elsewhere(),
         Nothing::AuthorizationNotFound => refused(
             "authorization_not_found",
             format!("error: this {noun} is authorized for no runner"),
             format!(
-                "Authorize a runner for it first:\n  {group} authorize INTEGRATION --runner \
+                "Authorize a runner for it first:\n  {group} authorize CREDENTIAL --runner \
                  RUNNER{project} --yes"
             ),
         ),
@@ -657,6 +672,7 @@ struct RevokeResult<'a> {
     schema_version: u8,
     deployment: &'a str,
     outcome: &'static str,
+    #[serde(rename = "credentialId")]
     grant_id: &'a str,
     provider: &'a str,
     kind: &'static str,
@@ -691,8 +707,8 @@ pub(super) fn write_revoke(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Grant revoked.")?;
-    writeln!(stdout, "grant: {}", grant.id)?;
+    writeln!(stdout, "✓ Credential revoked.")?;
+    writeln!(stdout, "credential: {}", grant.id)?;
     writeln!(stdout, "provider: {}", grant.provider.as_str())?;
     writeln!(stdout, "kind: {}", grant.kind.as_str())?;
     writeln!(stdout, "deployment: {deployment}")?;
@@ -701,7 +717,7 @@ pub(super) fn write_revoke(
             Some(ended) if !ended.is_empty() => write_revoked_runners(&mut stdout, ended)?,
             None if after.is_none() => writeln!(
                 stdout,
-                "\nTo see which runners have confirmed removing it:\n  useful account integration show {}",
+                "\nTo see which runners have confirmed removing it:\n  useful account credential show {}",
                 grant.id
             )?,
             _ => {}
@@ -716,6 +732,7 @@ pub(super) fn write_revoke(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizedGrantView<'a> {
+    #[serde(rename = "credentialId")]
     grant_id: &'a str,
     provider: &'a str,
     kind: &'static str,
@@ -728,9 +745,10 @@ struct AuthorizedGrantView<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizedTokenView<'a> {
+    #[serde(rename = "credentialId")]
     integration_token_id: &'a str,
     service: &'a str,
-    side: &'static str,
+    owner: CredentialOwner,
     #[serde(skip_serializing_if = "Option::is_none")]
     organization_id: Option<&'a str>,
     outcome: &'static str,
@@ -745,8 +763,10 @@ struct AuthorizeAllResult<'a> {
     deployment: &'a str,
     outcome: &'static str,
     runner_id: &'a str,
+    #[serde(rename = "providerCredentials")]
     grants: &'a [AuthorizedGrantView<'a>],
     // Present whatever it holds.
+    #[serde(rename = "tokenCredentials")]
     tokens: &'a [AuthorizedTokenView<'a>],
 }
 
@@ -800,7 +820,7 @@ pub(in crate::cli) fn write_authorize_all(
             Subject::Token(token) => token_views.push(AuthorizedTokenView {
                 integration_token_id: &token.id,
                 service: &token.provider,
-                side: integration_token::side(token),
+                owner: token.owner,
                 organization_id: token.organization_id.as_deref(),
                 outcome: named(outcome),
                 authorization: made(outcome)?,
@@ -828,28 +848,18 @@ pub(in crate::cli) fn write_authorize_all(
         }
         return Ok(exit);
     }
-    // What the runner was authorized for: grants, or the member's integrations where a token
-    // was among them.
-    let (every, one) = if subjects
-        .iter()
-        .any(|subject| matches!(subject, Subject::Token(_)))
-    {
-        ("integrations", "integration")
-    } else {
-        ("grants", "grant")
-    };
     let mut stdout = io::stdout().lock();
     if ended.is_some() {
         writeln!(
             stdout,
-            "Runner not authorized for every {one}: a failure ended the command."
+            "Runner not authorized for every credential: a failure ended the command."
         )?;
     } else if refusals.is_empty() {
-        writeln!(stdout, "✓ Runner authorized for your {every}.")?;
+        writeln!(stdout, "✓ Runner authorized for your credentials.")?;
     } else {
         writeln!(
             stdout,
-            "Runner not authorized for every {one}: some refused it."
+            "Runner not authorized for every credential: some refused it."
         )?;
     }
     writeln!(stdout, "runner: {runner_id}")?;
@@ -870,7 +880,7 @@ pub(in crate::cli) fn write_authorize_all(
             Outcome::OtherOrganization => {
                 writeln!(
                     stdout,
-                    " (a grant of an organization other than the runner's)"
+                    " (a credential of an organization other than the runner's)"
                 )?;
             }
             Outcome::AlreadyAuthorized | Outcome::AuthorizedElsewhere | Outcome::Refused(_) => {
@@ -894,7 +904,7 @@ pub(in crate::cli) fn write_authorize_all(
 fn authorized_elsewhere() -> ApiFailureReport {
     ApiFailureReport::new(
         "authorized_elsewhere",
-        "error: this Codex grant is authorized for another runner",
+        "error: this Codex credential is authorized for another runner",
         MOVE_CODEX_GRANT,
         OutcomeClass::GeneralFailure,
     )
@@ -930,7 +940,7 @@ pub(super) fn pool_report(deployment: &str, failure: &MemberGrantFailure) -> Api
 }
 
 fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> ApiFailureReport {
-    const SUBJECT: &str = "grant";
+    const SUBJECT: &str = "credential";
     let refused = |outcome, summary: &str, remedy: &str| {
         ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
     };
@@ -939,19 +949,19 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         MemberGrantFailure::Forbidden => ApiFailureReport::forbidden(SUBJECT),
         MemberGrantFailure::InvalidInput => refused(
             "invalid_input",
-            "error: grant request rejected by the deployment",
-            "Check the grant and runner IDs.",
+            "error: credential request rejected by the deployment",
+            "Check the credential and runner IDs.",
         ),
         MemberGrantFailure::IdempotencyConflict => ApiFailureReport::idempotency_conflict(SUBJECT),
         MemberGrantFailure::ProviderUnavailable => refused(
             "provider_unavailable",
-            "error: this deployment does not serve grants of that provider",
-            "Ask the deployment operator which providers it serves grants for.",
+            "error: this deployment does not serve credentials of that provider",
+            "Ask the deployment operator which providers it serves credentials for.",
         ),
         MemberGrantFailure::GrantNotFound => refused(
-            "grant_not_found",
-            "error: grant not found among your unrevoked grants",
-            "List your grants:\n  useful account integration list",
+            "credential_not_found",
+            "error: credential not found among your unrevoked credentials",
+            "List your credentials:\n  useful account credential list",
         ),
         MemberGrantFailure::OrganizationNotFound => refused(
             "organization_not_found",
@@ -965,83 +975,83 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         ),
         MemberGrantFailure::LimitReached => refused(
             "limit_reached",
-            "error: you hold the most grants of coding agents this organization allows",
-            "Revoke one you no longer use:\n  useful account integration disconnect INTEGRATION --yes",
+            "error: you hold the most credentials of coding agents this organization allows",
+            "Revoke one you no longer use:\n  useful account credential disconnect CREDENTIAL --yes",
         ),
         MemberGrantFailure::RunnerNotFound => refused(
             "runner_not_found",
-            "error: runner not found in an organization this grant can serve",
+            "error: runner not found in an organization this credential can serve",
             "List the organization's runners and use a runner ID:\n  useful runner list --org ORG",
         ),
         MemberGrantFailure::RunnerPoolNotFound => refused(
             "runner_pool_not_found",
-            "error: personal pool not found in the grant's organization",
+            "error: personal pool not found in the credential's organization",
             "List the organization's pools:\n  useful runner pool list --org ORG",
         ),
         MemberGrantFailure::RunnerPoolUnavailable => refused(
             "runner_pool_unavailable",
             "error: a Codex login serves one runner at a time",
-            "Authorize one runner for it:\n  useful account integration authorize codex --runner RUNNER --yes",
+            "Authorize one runner for it:\n  useful account credential authorize codex --runner RUNNER --yes",
         ),
         MemberGrantFailure::RunnerHoldsLogin if pool => refused(
             "runner_holds_login",
             "error: the pool already holds another login for this coding agent",
-            "End the other login's pool authorization first:\n  useful account integration deauthorize INTEGRATION --personal-pool --yes",
+            "End the other login's pool authorization first:\n  useful account credential deauthorize CREDENTIAL --personal-pool --yes",
         ),
         MemberGrantFailure::AlreadyAuthorized if pool => refused(
             "already_authorized",
-            "error: this grant is already authorized for the pool",
-            "Show the grant's authorizations:\n  useful account integration show INTEGRATION",
+            "error: this credential is already authorized for the pool",
+            "Show the credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
         MemberGrantFailure::AuthorizationNotFound if pool => refused(
             "authorization_not_found",
-            "error: the personal pool holds no authorization of this grant",
-            "Show the grant's authorizations:\n  useful account integration show INTEGRATION",
+            "error: the personal pool holds no authorization of this credential",
+            "Show the credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
         MemberGrantFailure::RunnerHoldsLogin => refused(
             "runner_holds_login",
             "error: that runner already holds a login of this coding agent",
-            "The owner of the login that runner holds must end its authorization first, for the runner or for the personal pool that holds it:\n  useful account integration deauthorize INTEGRATION --runner RUNNER --yes\n  useful account integration deauthorize INTEGRATION --personal-pool --yes",
+            "The owner of the login that runner holds must end its authorization first, for the runner or for the personal pool that holds it:\n  useful account credential deauthorize CREDENTIAL --runner RUNNER --yes\n  useful account credential deauthorize CREDENTIAL --personal-pool --yes",
         ),
         MemberGrantFailure::AlreadyAuthorized => refused(
             "already_authorized",
-            "error: this grant is already authorized for that runner, or, for a Codex grant, for another runner",
+            "error: this credential is already authorized for that runner, or, for a Codex credential, for another runner",
             MOVE_CODEX_GRANT,
         ),
         MemberGrantFailure::AuthorizationNotFound => refused(
             "authorization_not_found",
-            "error: that runner holds no authorization of this grant",
-            "Show the grant's authorizations:\n  useful account integration show INTEGRATION",
+            "error: that runner holds no authorization of this credential",
+            "Show the credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
         MemberGrantFailure::IntegrationTokenInvalid => refused(
-            "token_invalid",
+            "credential_invalid",
             "error: the deployment did not accept the token",
             "Give the token the service issued, unchanged: 1 to 4096 printable characters with no space.",
         ),
         MemberGrantFailure::IntegrationTokenExists => refused(
-            "token_exists",
-            "error: a token of this service is already connected",
-            "Store its next version instead:\n  useful account integration reconnect INTEGRATION",
+            "credential_exists",
+            "error: a token credential for this service is already connected",
+            "Store its next version instead:\n  useful account credential reconnect CREDENTIAL",
         ),
         MemberGrantFailure::IntegrationTokenNotFound => refused(
-            "token_not_found",
-            "error: integration token not found",
-            "List your integrations:\n  useful account integration list",
+            "credential_not_found",
+            "error: token credential not found",
+            "List your credentials:\n  useful account credential list",
         ),
         MemberGrantFailure::IntegrationTokenRunnerNotFound => refused(
             "runner_not_found",
-            "error: runner not found in an organization this token can serve",
+            "error: runner not found in an organization this token credential can serve",
             "List the organization's runners and use a runner ID:\n  useful runner list --org ORG",
         ),
         MemberGrantFailure::IntegrationTokenAlreadyAuthorized => refused(
             "already_authorized",
-            "error: this token is already authorized for that runner",
-            "Show the token's authorizations:\n  useful account integration show INTEGRATION",
+            "error: this token credential is already authorized for that runner",
+            "Show the token credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
         MemberGrantFailure::IntegrationTokenAuthorizationNotFound => refused(
             "authorization_not_found",
-            "error: that runner holds no authorization of this token",
-            "Show the token's authorizations:\n  useful account integration show INTEGRATION",
+            "error: that runner holds no authorization of this token credential",
+            "Show the token credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
         MemberGrantFailure::RateLimited { retry_after } => {
             ApiFailureReport::rate_limited(SUBJECT, *retry_after)
@@ -1065,13 +1075,13 @@ pub(super) fn token_report(
     service: &str,
 ) -> ApiFailureReport {
     match failure {
-        MemberGrantFailure::Forbidden => ApiFailureReport::forbidden("integration"),
+        MemberGrantFailure::Forbidden => ApiFailureReport::forbidden("credential"),
         MemberGrantFailure::IntegrationTokenExists => ApiFailureReport::new(
-            "token_exists",
-            format!("error: a {service} token was connected while this command ran"),
+            "credential_exists",
+            format!("error: a {service} token credential was connected while this command ran"),
             format!(
-                "Store your token as its next version instead:\n  \
-                 useful account integration reconnect {service}"
+                "Store the next version of your token credential instead:\n  \
+                 useful account credential reconnect {service}"
             ),
             OutcomeClass::GeneralFailure,
         ),
@@ -1089,7 +1099,7 @@ pub(in crate::cli) fn failure(
     report(deployment, failure).write(deployment, json)
 }
 
-/// The one event `useful account integration connect` and `reconnect` print for a coding agent's login:
+/// The one event `useful account credential connect` and `reconnect` print for a coding agent's login:
 /// the grant it imported or replaced, or the refusal that stored nothing.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1099,6 +1109,7 @@ struct ImportEvent<'a> {
     deployment: &'a str,
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "credential")]
     grant: Option<GrantView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
@@ -1120,8 +1131,8 @@ impl<'a> ImportEvent<'a> {
     }
 }
 
-/// Writes the native grant `useful account integration connect` imported, or the one `useful
-/// account integration reconnect` stored the next generation of, `replaced`, naming its
+/// Writes the native grant `useful account credential connect` imported, or the one `useful
+/// account credential reconnect` stored the next generation of, `replaced`, naming its
 /// organization by `slug` when that is known.
 pub(super) fn write_imported(
     deployment: &str,
@@ -1149,7 +1160,7 @@ pub(super) fn write_imported(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Grant {outcome}.")?;
+    writeln!(stdout, "✓ Credential {outcome}.")?;
     view.write_human(&mut stdout)?;
     writeln!(stdout, "deployment: {deployment}")?;
     stdout.flush()?;
@@ -1176,13 +1187,13 @@ pub(super) fn write_import_refusal(
     Ok(report.class.exit_code())
 }
 
-/// The outcome of a coding agent `useful account integration connect` without `PROVIDER` passes
+/// The outcome of a coding agent `useful account credential connect` without `PROVIDER` passes
 /// over because no organization was resolved for its grant.
 pub(super) const ORGANIZATION_REQUIRED: &str = "organization_required";
 
-/// The outcome of a provider `useful account integration connect --workflow` passes over because
+/// The outcome of a provider `useful account credential connect --workflow` passes over because
 /// every grant the member holds of it needs reconnecting.
-pub(super) const RECONNECT_REQUIRED: &str = "reconnect_required";
+pub(super) const NEEDS_ATTENTION: &str = "needs_attention";
 
 /// Reports a coding agent passed over for want of an organization: as its `import_result`
 /// event, or on standard error with the `refusal` that says why and names how to name
@@ -1201,7 +1212,7 @@ pub(super) fn write_organization_required(
     Ok(())
 }
 
-/// Names on standard error the provider whose sign-in `useful account integration connect` runs
+/// Names on standard error the provider whose sign-in `useful account credential connect` runs
 /// next, so the member knows whose prompt follows, and in a report parts it from the one `after`
 /// another provider's sign-in printed.
 pub(super) fn write_provider_heading(
@@ -1220,14 +1231,14 @@ pub(super) fn write_provider_heading(
     Ok(())
 }
 
-/// One provider's entry in the summary of `useful account integration connect` without a provider.
+/// One provider's entry in the summary of `useful account credential connect` without a provider.
 #[derive(Serialize)]
 struct CreateOutcome<'a> {
     provider: &'a str,
     outcome: &'static str,
 }
 
-/// The event that ends `useful account integration connect` without a provider: how the command ended and
+/// The event that ends `useful account credential connect` without a provider: how the command ended and
 /// one outcome per provider it signed in to, or the refusal that started none.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1261,7 +1272,7 @@ impl<'a> CreateSummary<'a> {
     }
 }
 
-/// The providers `useful account integration connect` without `PROVIDER` chose among, and the command that
+/// The providers `useful account credential connect` without `PROVIDER` chose among, and the command that
 /// ran the choice, as its report names them.
 #[derive(Clone, Copy)]
 pub(in crate::cli) enum Scope {
@@ -1274,47 +1285,47 @@ pub(in crate::cli) enum Scope {
 impl Scope {
     const fn all_held(self) -> &'static str {
         match self {
-            Self::Every => "✓ You already hold a grant of each provider.",
+            Self::Every => "✓ You already hold a credential of each provider.",
             Self::Workflows => {
-                "✓ You hold a grant of each provider the workflows call for, or the runner's host supplies it."
+                "✓ You hold a credential of each provider the workflows call for, or the runner's host supplies it."
             }
         }
     }
 
     const fn again(self) -> &'static str {
         match self {
-            Self::Every => "useful account integration connect --all",
-            Self::Workflows => "useful account integration connect --workflow FILE",
+            Self::Every => "useful account credential connect --all",
+            Self::Workflows => "useful account credential connect --workflow FILE",
         }
     }
 
     pub(super) const fn organization(self) -> &'static str {
         match self {
-            Self::Every => "useful account integration connect --all --org ORG",
-            Self::Workflows => "useful account integration connect --workflow FILE --org ORG",
+            Self::Every => "useful account credential connect --all --org ORG",
+            Self::Workflows => "useful account credential connect --workflow FILE --org ORG",
         }
     }
 }
 
-pub(super) const CLAUDE_TOKEN_FILE_REMEDY: &str = "Run claude setup-token and import the token it prints:\n  useful account integration connect claude_code --token-file -";
+pub(super) const CLAUDE_TOKEN_FILE_REMEDY: &str = "Run claude setup-token and import the token it prints:\n  useful account credential connect claude_code --token-file -";
 
 /// What the member can do to connect a coding agent after a failed attempt.
 fn native_remedy(provider: &str) -> Option<&'static str> {
     match provider {
         "codex" => Some(
-            "When codex is not on your PATH, install Codex so that it is, or import an auth.json:\n  useful account integration connect codex --from-file PATH",
+            "When codex is not on your PATH, install Codex so that it is, or import an auth.json:\n  useful account credential connect codex --from-file PATH",
         ),
         "claude_code" => Some(CLAUDE_TOKEN_FILE_REMEDY),
         _ => None,
     }
 }
 
-/// Prints one outcome per provider `useful account integration connect` signed in to or passed
+/// Prints one outcome per provider `useful account credential connect` signed in to or passed
 /// over, after their own output, as the last JSON event or a report on standard output; `code` is
 /// the command's exit status. The report's verdict claims each grant made only when every provider
 /// ended with one, and its remedies name what each other outcome present leaves to do: `useful
-/// account integration reconnect INTEGRATION` for each grant of `reconnect`, the grants of the
-/// providers passed over as `reconnect_required`.
+/// account credential reconnect CREDENTIAL` for each grant of `reconnect`, the grants of the
+/// providers passed over as `needs_attention`.
 pub(super) fn write_create_summary(
     deployment: &str,
     outcomes: &[(&str, &'static str)],
@@ -1355,15 +1366,15 @@ pub(super) fn write_create_summary(
     let started = with("started");
     let unavailable = with("provider_unavailable");
     let organization = with(ORGANIZATION_REQUIRED);
-    let reconnect = with(RECONNECT_REQUIRED);
+    let reconnect = with(NEEDS_ATTENTION);
     let failed = with("failed");
     let made = |kinds: &[&str]| outcomes.iter().all(|(_, outcome)| kinds.contains(outcome));
     let verdict = match outcome {
         "completed" if made(&["created"]) => "✓ Signed in to each provider you lacked.",
-        "completed" => "! Not every provider you lacked has a grant yet.",
+        "completed" => "! Not every provider you lacked has a credential yet.",
         "interrupted" | "terminated" => "✗ Stopped before each sign-in ended.",
-        _ if failed.is_empty() => "✗ No grant made: each provider was passed over.",
-        _ => "✗ Not every sign-in ended with a grant.",
+        _ if failed.is_empty() => "✗ No credential made: each provider was passed over.",
+        _ => "✗ Not every sign-in ended with a credential.",
     };
     writeln!(stdout, "\n{verdict}")?;
     for (provider, outcome) in outcomes {
@@ -1373,21 +1384,21 @@ pub(super) fn write_create_summary(
     if !started.is_empty() {
         writeln!(
             stdout,
-            "\nStarted, not yet approved: {}. Approve each at the URL printed for it to make its grant, then see your grants:\n  useful account integration list",
+            "\nStarted, not yet approved: {}. Approve each at the URL printed for it to make its credential, then see your credentials:\n  useful account credential list",
             started.join(", ")
         )?;
     }
     if !unavailable.is_empty() {
         writeln!(
             stdout,
-            "\nThis deployment does not serve grants of {}. Ask the deployment operator which providers it serves grants for.",
+            "\nThis deployment does not serve credentials of {}. Ask the deployment operator which providers it serves credentials for.",
             unavailable.join(", ")
         )?;
     }
     if !organization.is_empty() {
         writeln!(
             stdout,
-            "\nNo organization was resolved for the grants of {}. Name the organization:\n  {}",
+            "\nNo organization was resolved for the credentials of {}. Name the organization:\n  {}",
             organization.join(", "),
             scope.organization()
         )?;
@@ -1395,11 +1406,11 @@ pub(super) fn write_create_summary(
     if !reconnect.is_empty() {
         writeln!(
             stdout,
-            "\nYour grants of {} need reconnecting, which this command does not do. Sign in to each again:",
+            "\nYour credentials of {} need reconnecting, which this command does not do. Sign in to each again:",
             reconnect.join(", ")
         )?;
         for grant in reconnect_grants {
-            writeln!(stdout, "  useful account integration reconnect {grant}")?;
+            writeln!(stdout, "  useful account credential reconnect {grant}")?;
         }
     }
     for remedy in failed.iter().filter_map(|provider| native_remedy(provider)) {
@@ -1422,7 +1433,7 @@ pub(super) fn write_create_summary(
     Ok(())
 }
 
-/// Reports a failure that ended `useful account integration connect` without a provider before any
+/// Reports a failure that ended `useful account credential connect` without a provider before any
 /// sign-in: as its summary event, or on standard error with its remedy.
 pub(super) fn write_create_refusal(
     deployment: &str,
@@ -1443,9 +1454,9 @@ pub(super) fn write_create_refusal(
 }
 
 fn write_json(value: &impl Serialize) -> anyhow::Result<()> {
-    super::super::super::write_pretty_json(value).context("write JSON grant result")
+    super::super::super::write_pretty_json(value).context("write JSON credential result")
 }
 
 fn write_json_line(value: &impl Serialize) -> anyhow::Result<()> {
-    super::super::super::write_json_line(value).context("write JSON grant event")
+    super::super::super::write_json_line(value).context("write JSON credential event")
 }

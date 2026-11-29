@@ -14,6 +14,7 @@
         "payload": {
           "cloudWaits": 1,
           "credentialMode": 1,
+          "credentialRoutes": 1,
           "holdsWaitingRuns": 1,
           "registrationMode": 1,
           "runnerVersion": "«ver»",

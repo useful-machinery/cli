@@ -83,6 +83,8 @@ pub struct RunnerWatchConnection {
 pub struct RunnerWatchLogin {
     pub provider: String,
     pub ready: bool,
+    /// The credential state on the runner, or the state word of an unfamiliar entry.
+    pub state: String,
     /// Why a login that is not ready is not, as a code or state word.
     pub reason: Option<String>,
 }

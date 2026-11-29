@@ -47,7 +47,7 @@ pub(super) fn with_api<F: JsonOutputKind, T>(
 impl consent::Provider for SlackApi {
     const NAME: &'static str = "Slack";
     const AUTHORIZATION_CONTEXT: &'static str = "Slack authorization";
-    const LIFECYCLE_CONTEXT: &'static str = "Slack connection lifecycle";
+    const LIFECYCLE_CONTEXT: &'static str = "Slack integration lifecycle";
 
     type Session = SlackSession;
     type Failure = SlackFailure;
@@ -111,12 +111,12 @@ impl consent::Provider for SlackApi {
             SlackSessionCompleted => ("completed", ExitCode::Success),
             SlackSessionExpired => ("expired", ExitCode::GeneralFailure),
             SlackSessionFailed => ("failed", ExitCode::GeneralFailure),
-            SlackSessionRecoveryRequired => ("recovery_required", ExitCode::GeneralFailure),
+            SlackSessionNeedsAttention => ("needs_attention", ExitCode::GeneralFailure),
         };
         if json {
-            let session = json!({"id":s.id,"operation":s.operation,"status":s.status,"connectionId":s.connection_id,
+            let session = json!({"id":s.id,"operation":s.operation,"status":s.status,"integrationId":s.integration_id,
                 "reasonCode":s.reason_code,"authorizationUrl":s.authorization_url,"expiresAt":s.expires_at,
-                "resultConnection":s.result_connection.as_deref().map(connection_view)});
+                "resultIntegration":s.result_integration.as_deref().map(connection_view)});
             emit(
                 &json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,"outcome":outcome,"session":session}),
             )?;
@@ -129,10 +129,10 @@ impl consent::Provider for SlackApi {
                 s.id,
                 s.expires_at
             )?;
-            if let Some(c) = s.result_connection.as_deref() {
+            if let Some(c) = s.result_integration.as_deref() {
                 writeln!(
                     out,
-                    "connection: {} ({})\nworkspace: {} ({})",
+                    "integration: {} ({})\nworkspace: {} ({})",
                     c.id,
                     status(c.status),
                     c.workspace_name,
@@ -224,16 +224,16 @@ pub(super) fn reconnect(
         Err(exit) => return Ok(exit),
     };
     if c.status == Status::Disconnected {
-        let remedy = "Connect the workspace again with useful org integration connect slack.";
+        let remedy = "Connect the workspace again with useful org credential connect slack.";
         if options.json {
             emit(
                 &json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,
-                "connectionId":c.id,"outcome":"conflict","remedy":remedy}),
+                "integrationId":c.id,"outcome":"conflict","remedy":remedy}),
             )?;
         } else {
             writeln!(
                 io::stderr().lock(),
-                "error: Slack connection {} was disconnected\n\n{remedy}",
+                "error: Slack integration {} was disconnected\n\n{remedy}",
                 c.id
             )
             .context("write Slack reconnect refusal")?;
@@ -274,13 +274,13 @@ pub(super) fn disconnect<F: JsonOutputKind + Send + 'static>(
 pub(super) const fn status(state: Status) -> &'static str {
     match state {
         Status::Active => "active",
-        Status::RecoveryRequired => "recovery_required",
+        Status::NeedsAttention => "needs_attention",
         Status::Disconnected => "disconnected",
     }
 }
 
 pub(super) fn connection_view(c: &SlackConnection) -> Value {
-    json!({"id":c.id,"status":c.status,"workspaceId":c.workspace_id,"workspaceName":c.workspace_name,
+    json!({"id":c.id,"status":c.status,"credential":c.credential,"workspaceId":c.workspace_id,"workspaceName":c.workspace_name,
         "grantedScopes":c.granted_scopes,"lifecycleGeneration":c.lifecycle_generation,"lastError":c.last_error,"disconnectedAt":c.disconnected_at})
 }
 
@@ -294,15 +294,20 @@ fn connection_output(
     if json {
         emit(
             &json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,
-            "outcome":outcome,"connectionId":c.id,"connection":connection_view(c)}),
+            "outcome":outcome,"integrationId":c.id,"integration":connection_view(c)}),
         )?;
     } else {
         let mut out = io::stdout().lock();
         writeln!(
             out,
-            "Slack connection: {outcome}\nconnection: {}\nstatus: {}\nworkspace: {} ({})\ngranted scopes: {}\ngeneration: {}",
+            "Slack integration: {outcome}\nintegration: {}\nstatus: {}",
             c.id,
-            status(c.status),
+            status(c.status)
+        )?;
+        super::write_credential(&mut out, &c.credential)?;
+        writeln!(
+            out,
+            "workspace: {} ({})\ngranted scopes: {}\ngeneration: {}",
             c.workspace_name,
             c.workspace_id,
             c.granted_scopes.join(", "),
@@ -361,12 +366,12 @@ pub(super) fn failure_output(
             Conflict => (
                 "conflict",
                 ExitCode::GeneralFailure,
-                "Inspect existing Slack connections and sessions before trying again.",
+                "Inspect existing Slack integrations and sessions before trying again.",
             ),
             InvalidInput { .. } => (
                 "invalid_input",
                 ExitCode::GeneralFailure,
-                "Check the organization and connection identifiers.",
+                "Check the organization and integration identifiers.",
             ),
             InvalidResponse { .. } => {
                 uncertain_key = key;
@@ -401,7 +406,11 @@ pub(super) fn failure_output(
         )?;
     } else {
         let mut err = io::stderr().lock();
-        writeln!(err, "error: Slack connection {}", outcome.replace('_', " "))?;
+        writeln!(
+            err,
+            "error: Slack integration {}",
+            outcome.replace('_', " ")
+        )?;
         if let Some(id) = session {
             writeln!(err, "session: {id}")?;
         }

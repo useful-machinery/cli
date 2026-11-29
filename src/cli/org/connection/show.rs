@@ -1,4 +1,4 @@
-//! `useful org integration show`: one connection with the runners' authorizations in force for
+//! `useful org credential show`: one connection with the runners' authorizations in force for
 //! it, a Linear or Slack authorization session, a GitHub setup session, or the organization's token of
 //! a token service.
 use clap::Args;
@@ -13,13 +13,13 @@ use crate::cli::CommandResult;
 use crate::cli::context::{self, OrgArgs};
 use crate::exit_code::ExitCode;
 
-pub(super) const ABOUT: &str = "Show one of the organization's connections or tokens";
-const AFTER_HELP: &str = "INTEGRATION may also be the ID of a Linear or Slack authorization session or a GitHub setup session that connecting or reconnecting printed; only the owner who started that session can read it.";
+pub(super) const ABOUT: &str = "Show one of the organization's integrations or token credentials";
+const AFTER_HELP: &str = "CREDENTIAL may also be the ID of a Linear or Slack authorization session or a GitHub setup session that connecting or reconnecting printed; only the owner who started that session can read it.";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
 pub(super) struct Command {
-    #[arg(value_name = target::VALUE_NAME, value_parser = parse, help = Integration::HELP)]
+    #[arg(value_name = Integration::VALUE_NAME, value_parser = parse, help = Integration::HELP)]
     connection: Shown,
 
     #[command(flatten)]
@@ -54,7 +54,7 @@ fn parse(value: &str) -> Result<Shown, String> {
         Ok(Integration::Connection(target)) => Ok(Shown::Connection(target)),
         Ok(Integration::Token(service)) => Ok(Shown::Token(service)),
         Err(_) => Err(
-            "integration must be an exact ghi_, glc_, lcn_, scn_, las_, sas_ or ghs_ identifier, github, \
+            "credential must be an exact ghi_, glc_, lcn_, scn_, las_, sas_ or ghs_ identifier, github, \
              gitlab, linear or slack, or a token service's name"
                 .to_owned(),
         ),

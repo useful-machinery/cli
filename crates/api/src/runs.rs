@@ -2343,13 +2343,13 @@ const LINEAR_LIFECYCLE_REASON_STATES: [(LifecycleReason, LifecycleState); 18] = 
     (LifecycleReason::TriggerDeleted, LifecycleState::Stopped),
     (LifecycleReason::GrantReplaced, LifecycleState::Stopped),
     (
-        LifecycleReason::ConnectionDisconnected,
+        LifecycleReason::IntegrationDisconnected,
         LifecycleState::Stopped,
     ),
-    (LifecycleReason::ConnectionDeleted, LifecycleState::Stopped),
-    (LifecycleReason::ConnectionRevoked, LifecycleState::Stopped),
+    (LifecycleReason::IntegrationDeleted, LifecycleState::Stopped),
+    (LifecycleReason::IntegrationRevoked, LifecycleState::Stopped),
     (
-        LifecycleReason::ConnectionRecoveryRequired,
+        LifecycleReason::IntegrationNeedsAttention,
         LifecycleState::Stopped,
     ),
     (
@@ -2392,10 +2392,10 @@ const LINEAR_LIFECYCLE_UPDATE_REASON_STATES: [(&str, &[&str]); 27] = [
     ("trigger_disabled", &["stopped"]),
     ("trigger_deleted", &["stopped"]),
     ("grant_replaced", &["stopped"]),
-    ("connection_disconnected", &["stopped"]),
-    ("connection_deleted", &["stopped"]),
-    ("connection_revoked", &["stopped"]),
-    ("connection_recovery_required", &["stopped"]),
+    ("integration_disconnected", &["stopped"]),
+    ("integration_deleted", &["stopped"]),
+    ("integration_revoked", &["stopped"]),
+    ("integration_needs_attention", &["stopped"]),
     ("write_permission_lost", &["stopped"]),
     ("team_access_lost", &["stopped"]),
     ("principal_unavailable", &["stopped"]),
@@ -2516,7 +2516,7 @@ fn validate_linear_lifecycle(view: &RunLinearLifecycle) -> bool {
     };
     useful_support::valid_typed_id(&view.trigger_id, "trg_")
         && view.configuration_version >= 1
-        && useful_support::valid_typed_id(&view.connection_id, "lcn_")
+        && useful_support::valid_typed_id(&view.integration_id, "lcn_")
         && !view.workspace_id.is_empty()
         && !view.issue_id.is_empty()
         && valid_linear_lifecycle_reason(view.ownership_state, view.reason_code)
@@ -2863,7 +2863,7 @@ mod run_client_tests {
             "recordedAt": "2026-11-17T11:00:00Z",
             "sources": [
                 {"provider": "github", "source": "host", "principalId": null},
-                {"provider": "claude_code", "source": "grant",
+                {"provider": "claude_code", "source": "credential",
                  "principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abd"},
             ],
         });
@@ -2900,13 +2900,13 @@ mod run_client_tests {
 
         let integrations = serde_json::json!([
             {"integration": "claude_code", "actedAs": "member", "connectedBy": null,
-             "source": "grant", "tokenVersion": null},
+             "source": "credential", "tokenVersion": null},
             {"integration": "codex", "actedAs": null, "connectedBy": null,
              "source": null, "tokenVersion": null},
             {"integration": "github", "actedAs": null, "connectedBy": null,
              "source": "host", "tokenVersion": null},
             {"integration": "linear", "actedAs": "member",
-             "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "source": "grant",
+             "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "source": "credential",
              "tokenVersion": null},
             {"integration": "mergify", "actedAs": "org", "connectedBy": null,
              "source": "token", "tokenVersion": 2},
@@ -3347,7 +3347,7 @@ mod run_client_tests {
         let delivery = serde_json::json!({
             "id": "wtd_01k0z6r1w8f4jy2m7q9v3x5abc", "definitionId": "def_01k0z6r1w8f4jy2m7q9v3x5abc",
             "revision": 3, "triggerName": "withdraw-on-hold",
-            "connectionId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "integrationId": "lnc_01k0z6r1w8f4jy2m7q9v3x5abc",
             "eventName": "issue.state_entered",
             "event": {
                 "issue": {"id": "issue-7", "identifier": "AUTO-7"},
@@ -3886,10 +3886,10 @@ mod linear_lifecycle_tests {
         ("trigger_disabled", "stopped"),
         ("trigger_deleted", "stopped"),
         ("grant_replaced", "stopped"),
-        ("connection_disconnected", "stopped"),
-        ("connection_deleted", "stopped"),
-        ("connection_revoked", "stopped"),
-        ("connection_recovery_required", "stopped"),
+        ("integration_disconnected", "stopped"),
+        ("integration_deleted", "stopped"),
+        ("integration_revoked", "stopped"),
+        ("integration_needs_attention", "stopped"),
         ("write_permission_lost", "stopped"),
         ("team_access_lost", "stopped"),
         ("principal_unavailable", "stopped"),
@@ -3902,7 +3902,7 @@ mod linear_lifecycle_tests {
         let mut view = serde_json::json!({
             "triggerId": "trg_01k0z6r1w8f4jy2m7q9v3x5abc",
             "configurationVersion": 1,
-            "connectionId": "lcn_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "integrationId": "lcn_01k0z6r1w8f4jy2m7q9v3x5abc",
             "workspaceId": "a3b2c1d0-1111-4222-8333-944455556666",
             "issueId": "b4c3d2e1-2222-4333-8444-955566667777",
             "ownershipState": state,
@@ -3980,7 +3980,7 @@ mod linear_lifecycle_tests {
         for (member, value) in [
             ("triggerId", serde_json::json!("trigger-1")),
             (
-                "connectionId",
+                "integrationId",
                 serde_json::json!("rpc_01k0z6r1w8f4jy2m7q9v3x5abc"),
             ),
             ("configurationVersion", serde_json::json!(0)),
@@ -4014,10 +4014,10 @@ mod linear_lifecycle_tests {
         ("trigger_disabled", &["stopped"]),
         ("trigger_deleted", &["stopped"]),
         ("grant_replaced", &["stopped"]),
-        ("connection_disconnected", &["stopped"]),
-        ("connection_deleted", &["stopped"]),
-        ("connection_revoked", &["stopped"]),
-        ("connection_recovery_required", &["stopped"]),
+        ("integration_disconnected", &["stopped"]),
+        ("integration_deleted", &["stopped"]),
+        ("integration_revoked", &["stopped"]),
+        ("integration_needs_attention", &["stopped"]),
         ("write_permission_lost", &["stopped"]),
         ("team_access_lost", &["stopped"]),
         ("principal_unavailable", &["stopped"]),

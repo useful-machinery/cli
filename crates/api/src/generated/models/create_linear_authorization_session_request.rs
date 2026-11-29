@@ -15,24 +15,24 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CreateLinearAuthorizationSessionRequest : Connect omits connectionId; reauthorize requires it.
+/// CreateLinearAuthorizationSessionRequest : Connect omits integrationId. Reauthorize requires it.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateLinearAuthorizationSessionRequest {
     #[serde(rename = "operation")]
     pub operation: Operation,
-    #[serde(rename = "connectionId", skip_serializing_if = "Option::is_none")]
-    pub connection_id: Option<String>,
+    #[serde(rename = "integrationId", skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<String>,
     /// Add write on connect or reauthorize; omission on reauthorize preserves confirmed consent.
     #[serde(rename = "enableStateUpdates", skip_serializing_if = "Option::is_none")]
     pub enable_state_updates: Option<bool>,
 }
 
 impl CreateLinearAuthorizationSessionRequest {
-    /// Connect omits connectionId; reauthorize requires it.
+    /// Connect omits integrationId. Reauthorize requires it.
     pub fn new(operation: Operation) -> CreateLinearAuthorizationSessionRequest {
         CreateLinearAuthorizationSessionRequest {
             operation,
-            connection_id: None,
+            integration_id: None,
             enable_state_updates: None,
         }
     }

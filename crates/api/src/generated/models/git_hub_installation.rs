@@ -32,6 +32,8 @@ pub struct GitHubInstallation {
     pub provider_account_type: ProviderAccountType,
     #[serde(rename = "state")]
     pub state: State,
+    #[serde(rename = "credential")]
+    pub credential: Box<models::IntegrationCredential>,
     #[serde(rename = "createdAt")]
     pub created_at: String,
     #[serde(rename = "updatedAt")]
@@ -52,6 +54,7 @@ impl GitHubInstallation {
         provider_account_login: String,
         provider_account_type: ProviderAccountType,
         state: State,
+        credential: models::IntegrationCredential,
         created_at: String,
         updated_at: String,
         authority_verified_at: Option<String>,
@@ -63,6 +66,7 @@ impl GitHubInstallation {
             provider_account_login,
             provider_account_type,
             state,
+            credential: Box::new(credential),
             created_at,
             updated_at,
             authority_verified_at,

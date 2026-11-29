@@ -42,10 +42,12 @@ enum OrganizationCommand {
     Audit(audit::Command),
     #[command(about = create::ABOUT)]
     Create(create::Command),
+    #[command(about = connection::ABOUT)]
+    Credential(connection::Command),
     #[command(about = delete::ABOUT, after_help = delete::AFTER_HELP)]
     Delete(delete::Command),
-    #[command(about = connection::ABOUT)]
-    Integration(connection::Command),
+    #[command(about = connection::INTEGRATION_ABOUT)]
+    Integration(connection::IntegrationCommand),
     #[command(about = invitation::ABOUT)]
     Invitation(invitation::Command),
     #[command(about = leave::ABOUT)]
@@ -153,6 +155,7 @@ impl Command {
         match self.command {
             None => super::print_help(&[NAME]),
             Some(OrganizationCommand::Audit(command)) => command.execute(),
+            Some(OrganizationCommand::Credential(command)) => command.execute(),
             Some(OrganizationCommand::Integration(command)) => command.execute(),
             Some(OrganizationCommand::Create(command)) => {
                 execute_leaf(command, create::Command::execute)

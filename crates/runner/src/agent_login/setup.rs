@@ -76,7 +76,7 @@ const PASS_BOUND: Duration = Duration::from_secs(
     runner_http::REQUEST_TIMEOUT.as_secs() * (2 + AgentLoginProvider::INSTALLABLE.len() as u64),
 );
 
-/// How long `sync_agent_logins` waits for its setup: a pass already
+/// How long `sync_credentials` waits for its setup: a pass already
 /// running, the setup's pass, one check per installable provider and the
 /// second pass that records what they found.
 pub(crate) const SYNC_BOUND: Duration = Duration::from_secs(

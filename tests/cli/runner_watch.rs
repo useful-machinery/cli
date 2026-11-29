@@ -420,6 +420,11 @@ mod terminal {
 
         assert_eq!(status, Some(0), "{transcript:?}");
         assert!(transcript.contains("0.83.0"), "{transcript:?}");
+        let screen = last_screen(&transcript);
+        assert!(
+            screen.iter().any(|row| row.contains("codex ✓ unverified")),
+            "{screen:#?}"
+        );
         let requests = server.stop();
         assert!(requests.len() >= 2);
         assert!(

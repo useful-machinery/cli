@@ -23,11 +23,11 @@ use super::{FailureCause, OperatingSystem};
 use crate::control_protocol::{AgentLoginProvider, AgentLoginState, CredentialSource};
 use crate::runner_http::{self, SensitiveString, ServingTarget};
 
-const STATUS_PATH: &str = "/v1/runner/agent-logins/status";
-const DELIVERY_PATH: &str = "/v1/runner/agent-logins/delivery";
-const GRANT_TOKEN_PATH: &str = "/v1/runner/grants/token";
-const GRANT_PROVIDERS_PATH: &str = "/v1/runner/grants/providers";
-const TOKEN_SERVICES_PATH: &str = "/v1/runner/integrations/providers";
+const STATUS_PATH: &str = "/v1/runner/credentials/status";
+const DELIVERY_PATH: &str = "/v1/runner/credentials/delivery";
+const GRANT_TOKEN_PATH: &str = "/v1/runner/credentials/access-token";
+const GRANT_PROVIDERS_PATH: &str = "/v1/runner/credentials/oauth-providers";
+const TOKEN_SERVICES_PATH: &str = "/v1/runner/credentials/token-providers";
 const CREDENTIAL_PROVIDERS_PATH: &str = "/v1/runner/credentials/providers";
 const CREDENTIAL_SOURCES_PATH: &str = "/v1/runner/credential-sources";
 /// Cloud accepts no larger material for any provider.
@@ -136,6 +136,7 @@ impl ProviderReport {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstalledLogin {
+    #[serde(rename = "credentialId")]
     pub(crate) agent_login_id: String,
     pub(crate) generation: u64,
 }
@@ -533,7 +534,7 @@ impl std::fmt::Debug for GrantAccessToken {
 pub(crate) enum GrantTokenRefusal {
     Unauthorized,
     Revoked,
-    ReconnectRequired,
+    NeedsAttention,
     ProviderUnavailable,
     AssignmentNotCurrent,
 }
@@ -584,8 +585,8 @@ pub(crate) enum TokenServiceSource {
     Token { integration_token_id: String },
 }
 
-/// One provider's source as the runner reports it: an OAuth grant names the
-/// grant its token was issued from, `github`'s `org_connection` the
+/// One provider's source as the runner reports it: an OAuth `credential` names the
+/// credential its token was issued from, `github`'s `org_integration` the
 /// connection authorization its token was issued under, and a coding
 /// agent's grant the agent login the runner's record names, where it names
 /// one; a host source names none.
@@ -950,10 +951,11 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
                         .grant_provider()
                         .unwrap_or(entry.provider.as_str()),
                     source: entry.source.as_str(),
-                    grant_id: entry.grant_id.as_deref(),
-                    connection_authorization_id: entry.connection_authorization_id.as_deref(),
-                    agent_login_id: entry.agent_login_id.as_deref(),
-                    integration_token_id: None,
+                    credential_id: entry
+                        .grant_id
+                        .as_deref()
+                        .or(entry.agent_login_id.as_deref()),
+                    authorization_id: entry.connection_authorization_id.as_deref(),
                 })
                 // A token service's entry follows the providers', by the id
                 // Cloud listed it by, and names no grant, authorization or agent login.
@@ -967,10 +969,8 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
                     CredentialSourceBody {
                         provider: &entry.provider,
                         source,
-                        grant_id: None,
-                        connection_authorization_id: None,
-                        agent_login_id: None,
-                        integration_token_id,
+                        credential_id: integration_token_id,
+                        authorization_id: None,
                     }
                 }))
                 .collect(),
@@ -1034,6 +1034,7 @@ fn serialize_rfc3339<S: Serializer>(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StatusAnswer {
     schema_version: u64,
+    #[serde(rename = "credentials")]
     logins: Vec<StatusEntry>,
 }
 
@@ -1045,6 +1046,7 @@ struct StatusAnswer {
 struct StatusEntry {
     provider: String,
     state: String,
+    #[serde(rename = "credentialId")]
     agent_login_id: String,
     generation: Option<u64>,
     record_schema_version: Option<u32>,
@@ -1056,6 +1058,7 @@ struct DeliveryRequestBody<'a> {
     schema_version: u32,
     os: OperatingSystem,
     provider: AgentLoginProvider,
+    #[serde(rename = "credentialId")]
     agent_login_id: &'a str,
     generation: u64,
 }
@@ -1065,6 +1068,7 @@ struct DeliveryRequestBody<'a> {
 struct DeliveryAnswer {
     schema_version: u64,
     provider: String,
+    #[serde(rename = "credentialId")]
     agent_login_id: String,
     generation: u64,
     record_schema_version: u32,
@@ -1142,13 +1146,9 @@ struct CredentialSourceBody<'a> {
     provider: &'a str,
     source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    grant_id: Option<&'a str>,
+    credential_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    connection_authorization_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_login_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    integration_token_id: Option<&'a str>,
+    authorization_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1156,7 @@ struct CredentialSourceBody<'a> {
 struct IssuedTokenAnswer {
     schema_version: u64,
     provider: String,
+    #[serde(rename = "issuerId")]
     grant_id: String,
     generation: u64,
     access_token: SensitiveString,

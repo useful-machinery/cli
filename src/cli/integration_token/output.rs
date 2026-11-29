@@ -11,7 +11,10 @@ use serde::{Serialize, Serializer};
 
 use super::super::ApiFailureReport;
 use crate::exit_code::ExitCode;
-use useful_api::{IntegrationToken, IntegrationTokenAuthorization, IntegrationTokenSide};
+use useful_api::{
+    CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
+    IntegrationToken, IntegrationTokenAuthorization,
+};
 use useful_execution::visible_text;
 
 /// The organization whose token it is: its ID, which a token always states, and its slug where
@@ -34,31 +37,36 @@ impl<'a> OrganizationView<'a> {
     }
 }
 
-/// Writes the line that states a token's side and, for an organization's, the organization,
+/// Writes the line that states a token's owner and, for an organization's, the organization,
 /// whose slug is another party's text and is printed visibly.
-fn write_side(
+fn write_owner(
     output: &mut impl Write,
-    side: &str,
+    owner: CredentialOwner,
     organization: Option<&OrganizationView<'_>>,
 ) -> io::Result<()> {
     match organization.map(|organization| (organization.id, organization.slug)) {
         Some((Some(id), Some(slug))) => {
-            writeln!(output, "side: {side} · {} ({id})", visible_text(slug))
+            writeln!(output, "owner: {owner} · {} ({id})", visible_text(slug))
         }
-        Some((Some(id), None)) => writeln!(output, "side: {side} · {id}"),
-        Some((None, Some(slug))) => writeln!(output, "side: {side} · {}", visible_text(slug)),
-        Some((None, None)) | None => writeln!(output, "side: {side}"),
+        Some((Some(id), None)) => writeln!(output, "owner: {owner} · {id}"),
+        Some((None, Some(slug))) => writeln!(output, "owner: {owner} · {}", visible_text(slug)),
+        Some((None, None)) | None => writeln!(output, "owner: {owner}"),
     }
 }
 
-/// A token's record as a command prints it: its ID, service, side and organization, version,
+/// A token's record as a command prints it: its ID, service, owner, state and organization, version,
 /// who connected it and when, and the runners it is authorized for.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<CredentialReason>,
     id: &'a str,
     service: &'a str,
-    side: &'static str,
+    owner: CredentialOwner,
+    state: CredentialState,
+    custody: CredentialCustody,
+    audience: CredentialAudience,
     #[serde(skip_serializing_if = "Option::is_none")]
     organization: Option<OrganizationView<'a>>,
     version: i64,
@@ -93,14 +101,6 @@ impl<'a> TokenAuthorizationView<'a> {
     }
 }
 
-/// The side a token states: `member` for the member's own, `org` for an organization's.
-pub(in crate::cli) const fn side(token: &IntegrationToken) -> &'static str {
-    match token.side {
-        IntegrationTokenSide::IntegrationTokenSideMember => "member",
-        IntegrationTokenSide::IntegrationTokenSideOrg => "org",
-    }
-}
-
 impl<'a> TokenView<'a> {
     /// The view of `token`; for an organization's token `slug` is its slug where that is known,
     /// and `connected_by_name` the name the organization's directory gives who connected it.
@@ -109,9 +109,9 @@ impl<'a> TokenView<'a> {
         slug: Option<&'a str>,
         connected_by_name: Option<&'a str>,
     ) -> Self {
-        let organization = match token.side {
-            IntegrationTokenSide::IntegrationTokenSideMember => None,
-            IntegrationTokenSide::IntegrationTokenSideOrg => token
+        let organization = match token.owner {
+            CredentialOwner::CredentialOwnerMember => None,
+            CredentialOwner::CredentialOwnerOrganization => token
                 .organization_id
                 .as_deref()
                 .map(|id| OrganizationView::new(Some(id), slug)),
@@ -119,7 +119,11 @@ impl<'a> TokenView<'a> {
         Self {
             id: &token.id,
             service: &token.provider,
-            side: side(token),
+            owner: token.owner,
+            state: token.state,
+            reason: token.reason,
+            custody: token.custody,
+            audience: token.audience,
             organization,
             version: token.version,
             connected_by: &token.connected_by,
@@ -134,19 +138,25 @@ impl<'a> TokenView<'a> {
         }
     }
 
-    /// Writes the line that states the token's side and, for an organization's, the
+    /// Writes the line that states the token's owner and, for an organization's, the
     /// organization.
-    fn write_side(&self, output: &mut impl Write) -> io::Result<()> {
-        write_side(output, self.side, self.organization.as_ref())
+    fn write_owner(&self, output: &mut impl Write) -> io::Result<()> {
+        write_owner(output, self.owner, self.organization.as_ref())
     }
 
     /// Writes the view's lines of a human report. What Cloud names, a slug, a person and a
     /// runner, is another party's text and is printed visibly; the member's own token is said to
     /// be theirs.
     fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
-        writeln!(output, "token: {}", self.id)?;
+        writeln!(output, "credential: {}", self.id)?;
         writeln!(output, "service: {}", self.service)?;
-        self.write_side(output)?;
+        writeln!(output, "state: {}", self.state)?;
+        if let Some(reason) = self.reason {
+            writeln!(output, "reason: {reason}")?;
+        }
+        self.write_owner(output)?;
+        writeln!(output, "custody: {}", self.custody)?;
+        writeln!(output, "audience: {}", self.audience)?;
         writeln!(output, "version: {}", self.version)?;
         let by = self.connected_by;
         match (self.organization.is_some(), self.connected_by_name) {
@@ -210,7 +220,7 @@ impl ListedToken {
         )
     }
 
-    /// Reports the one token `show INTEGRATION` names, as the one document or a
+    /// Reports the one token `show CREDENTIAL` names, as the one document or a
     /// report.
     pub(in crate::cli) fn write_shown(
         &self,
@@ -226,7 +236,7 @@ impl ListedToken {
             return Ok(ExitCode::Success);
         }
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "✓ Token shown.")?;
+        writeln!(stdout, "✓ Token credential shown.")?;
         view.write_human(&mut stdout)?;
         writeln!(stdout, "deployment: {deployment}")?;
         stdout.flush()?;
@@ -262,7 +272,7 @@ impl Tokens {
     /// Writes each token's section of a human report.
     pub(in crate::cli) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         for token in &self.0 {
-            writeln!(output, "\n── token ──")?;
+            writeln!(output, "\n── token credential ──")?;
             token.view().write_human(output)?;
         }
         Ok(())
@@ -285,6 +295,7 @@ struct TokenResult<'a> {
     deployment: &'a str,
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "credential")]
     token: Option<TokenView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
@@ -296,7 +307,7 @@ impl<'a> TokenResult<'a> {
     const fn new(deployment: &'a str, outcome: &'static str) -> Self {
         Self {
             schema_version: 1,
-            event: "token_result",
+            event: "credential_result",
             deployment,
             outcome,
             token: None,
@@ -325,13 +336,13 @@ pub(super) fn write_connected(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Token {outcome}.")?;
+    writeln!(stdout, "✓ Token credential {outcome}.")?;
     view.write_human(&mut stdout)?;
     writeln!(stdout, "deployment: {deployment}")?;
     if replaced {
         writeln!(
             stdout,
-            "\nA runner authorized for this token takes the new version at its next request, \
+            "\nA runner authorized for this token credential takes the new version at its next request, \
              within five minutes on a running assignment."
         )?;
     }
@@ -370,9 +381,13 @@ struct RevokedResult<'a> {
     schema_version: u8,
     deployment: &'a str,
     outcome: &'static str,
+    #[serde(rename = "credentialId")]
     integration_token_id: &'a str,
     service: &'a str,
-    side: &'static str,
+    owner: CredentialOwner,
+    state: CredentialState,
+    custody: CredentialCustody,
+    audience: CredentialAudience,
     #[serde(skip_serializing_if = "Option::is_none")]
     organization: Option<OrganizationView<'a>>,
 }
@@ -393,16 +408,22 @@ pub(in crate::cli) fn write_revoked(
             outcome: "revoked",
             integration_token_id: view.id,
             service: view.service,
-            side: view.side,
+            owner: view.owner,
+            state: CredentialState::CredentialStateRevoked,
+            custody: view.custody,
+            audience: view.audience,
             organization: view.organization,
         })?;
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Token revoked.")?;
-    writeln!(stdout, "token: {}", view.id)?;
+    writeln!(stdout, "✓ Token credential revoked.")?;
+    writeln!(stdout, "credential: {}", view.id)?;
     writeln!(stdout, "service: {}", view.service)?;
-    view.write_side(&mut stdout)?;
+    writeln!(stdout, "state: revoked")?;
+    view.write_owner(&mut stdout)?;
+    writeln!(stdout, "custody: {}", view.custody)?;
+    writeln!(stdout, "audience: {}", view.audience)?;
     writeln!(stdout, "deployment: {deployment}")?;
     writeln!(
         stdout,
@@ -414,10 +435,10 @@ pub(in crate::cli) fn write_revoked(
 
 /// Writes one indented document, as a token's list, show and revocation print it.
 fn write_json(value: &impl Serialize) -> anyhow::Result<()> {
-    super::super::write_pretty_json(value).context("write JSON integration token result")
+    super::super::write_pretty_json(value).context("write JSON token credential result")
 }
 
 /// Writes one compact event line, as `connect` and `reconnect` print theirs.
 fn write_json_line(value: &impl Serialize) -> anyhow::Result<()> {
-    super::super::write_json_line(value).context("write JSON integration token event")
+    super::super::write_json_line(value).context("write JSON token credential event")
 }

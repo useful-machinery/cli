@@ -1,4 +1,4 @@
-//! Linear through `useful org integration`: the authorization sessions `create linear` and
+//! Linear through `useful org credential`: the authorization sessions `create linear` and
 //! `reconnect` start and observe, and the reads and removals of a Linear connection.
 use super::authorization::InForce;
 use super::consent::{self, emit};
@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
-    HttpClient, LinearApi, LinearConnection, LinearFailure, LinearSession, LinearSessionStatus,
-    linear_authorization_session::Operation,
+    HttpClient, LinearApi, LinearConnection, LinearConnectionError, LinearFailure, LinearSession,
+    LinearSessionStatus, linear_authorization_session::Operation,
 };
 use useful_human_auth::Deployment;
 
@@ -76,7 +76,7 @@ pub(in crate::cli) fn with_api<F: JsonOutputKind, T>(
         |token| {
             let api = LinearApi::new(deployment.fingerprint().api_url(), token, policy)
                 .map_err(|error| anyhow!(error))
-                .context("prepare Linear connection networking")?;
+                .context("prepare Linear integration networking")?;
             Ok(f(&api))
         },
         LinearFailure::credential_rejected,
@@ -88,7 +88,7 @@ pub(in crate::cli) fn with_api<F: JsonOutputKind, T>(
 impl consent::Provider for LinearApi {
     const NAME: &'static str = "Linear";
     const AUTHORIZATION_CONTEXT: &'static str = "Linear authorization";
-    const LIFECYCLE_CONTEXT: &'static str = "Linear connection lifecycle";
+    const LIFECYCLE_CONTEXT: &'static str = "Linear integration lifecycle";
     type Session = LinearSession;
     type Failure = LinearFailure;
     type StartOptions = bool;
@@ -216,7 +216,7 @@ pub(super) fn show<F: JsonOutputKind>(
         ),
     }
 }
-/// What `useful org integration disconnect` does to a Linear connection.
+/// What `useful org credential disconnect` does to a Linear connection.
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     /// Disconnects it and keeps its workspace held.
@@ -275,7 +275,7 @@ pub(super) fn list_teams<F: JsonOutputKind>(
     discovered(d, options, organization, read, |page| {
         if options.json {
             return emit(
-                &serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":organization,"connectionId":connection,"outcome":"listed","items":page.items,"nextCursor":page.next_cursor}),
+                &serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":organization,"integrationId":connection,"outcome":"listed","items":page.items,"nextCursor":page.next_cursor}),
             );
         }
         let mut out = io::stdout().lock();
@@ -310,7 +310,7 @@ pub(super) fn list_states<F: JsonOutputKind>(
     discovered(d, options, organization, read, |page| {
         if options.json {
             return emit(
-                &serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":organization,"connectionId":connection,"teamId":team,"outcome":"listed","items":page.items,"presetSuggestions":page.preset_suggestions,"nextCursor":page.next_cursor}),
+                &serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":organization,"integrationId":connection,"teamId":team,"outcome":"listed","items":page.items,"presetSuggestions":page.preset_suggestions,"nextCursor":page.next_cursor}),
             );
         }
         let mut out = io::stdout().lock();
@@ -359,11 +359,13 @@ struct SessionView<'a> {
     id: &'a str,
     operation: &'a Operation,
     status: &'a LinearSessionStatus,
+    #[serde(rename = "integrationId")]
     connection_id: Option<&'a str>,
     reason_code: Option<&'a useful_api::linear_authorization_session::ReasonCode>,
     authorization_url: Option<&'a str>,
     expires_at: &'a str,
     requested_scopes: Option<Vec<&'static str>>,
+    #[serde(rename = "resultIntegration")]
     result_connection: Option<ConnectionView<'a>>,
 }
 #[derive(Serialize)]
@@ -371,6 +373,7 @@ struct SessionView<'a> {
 pub(in crate::cli) struct ConnectionView<'a> {
     id: &'a str,
     status: &'a useful_api::linear_connection::Status,
+    credential: &'a useful_api::IntegrationCredential,
     workspace_id: Option<&'a str>,
     workspace_name: Option<&'a str>,
     app_user_id: Option<&'a str>,
@@ -379,12 +382,13 @@ pub(in crate::cli) struct ConnectionView<'a> {
     state_updates_consented: bool,
     lifecycle_generation: i64,
     activation_cutoff: Option<&'a str>,
-    last_error: Option<&'a useful_api::linear_connection_error::LinearConnectionError>,
+    last_error: Option<&'a LinearConnectionError>,
 }
 pub(in crate::cli) fn connection_view(c: &LinearConnection) -> ConnectionView<'_> {
     ConnectionView {
         id: &c.id,
         status: &c.status,
+        credential: &c.credential,
         workspace_id: c.workspace_id.as_deref(),
         workspace_name: c.workspace_name.as_deref(),
         app_user_id: c.app_user_id.as_deref(),
@@ -401,7 +405,7 @@ fn session_view(s: &LinearSession) -> SessionView<'_> {
         id: &s.id,
         operation: &s.operation,
         status: &s.status,
-        connection_id: s.connection_id.as_deref(),
+        connection_id: s.integration_id.as_deref(),
         reason_code: s.reason_code.as_ref(),
         authorization_url: s.authorization_url.as_deref(),
         expires_at: &s.expires_at,
@@ -416,7 +420,7 @@ fn session_view(s: &LinearSession) -> SessionView<'_> {
             values.sort_unstable();
             values
         }),
-        result_connection: s.result_connection.as_deref().map(connection_view),
+        result_connection: s.result_integration.as_deref().map(connection_view),
     }
 }
 pub(in crate::cli) fn status(s: &useful_api::linear_connection::Status) -> &'static str {
@@ -424,7 +428,7 @@ pub(in crate::cli) fn status(s: &useful_api::linear_connection::Status) -> &'sta
     match s {
         Active => "active",
         Disconnected => "disconnected",
-        RecoveryRequired => "recovery_required",
+        NeedsAttention => "needs_attention",
         Deleted => "deleted",
     }
 }
@@ -439,7 +443,7 @@ fn session_output(
         LinearSessionStatus::LinearSessionCompleted => "completed",
         LinearSessionStatus::LinearSessionFailed => "failed",
         LinearSessionStatus::LinearSessionExpired => "expired",
-        LinearSessionStatus::LinearSessionRecoveryRequired => "recovery_required",
+        LinearSessionStatus::LinearSessionNeedsAttention => "needs_attention",
     };
     if json {
         emit(
@@ -457,10 +461,10 @@ fn session_output(
         if let Some(scopes) = session_view(s).requested_scopes {
             writeln!(out, "requested scopes: {}", scopes.join(", "))?;
         }
-        if let Some(connection) = &s.result_connection {
+        if let Some(connection) = &s.result_integration {
             writeln!(
                 out,
-                "connection: {} ({})",
+                "integration: {} ({})",
                 connection.id,
                 status(&connection.status)
             )?;
@@ -475,23 +479,23 @@ fn session_output(
         writeln!(out, "deployment: {}", d.fingerprint().api_url())?;
         if let Some(url) = &s.authorization_url {
             writeln!(out, "\nOpen this URL to approve the workspace:\n  {url}")?;
-        } else if s.status == LinearSessionStatus::LinearSessionRecoveryRequired {
+        } else if s.status == LinearSessionStatus::LinearSessionNeedsAttention {
             writeln!(
                 out,
-                "\nShow the connection and deliberately reauthorize it if needed."
+                "\nShow the integration and deliberately reauthorize it if needed."
             )?;
         } else if matches!(
             s.status,
             LinearSessionStatus::LinearSessionFailed | LinearSessionStatus::LinearSessionExpired
         ) {
-            match (&s.operation, &s.connection_id) {
+            match (&s.operation, &s.integration_id) {
                 (Operation::Reauthorize, Some(connection)) => writeln!(
                     out,
-                    "\nReauthorize the connection again:\n  useful org integration reconnect {connection}"
+                    "\nReauthorize the integration again:\n  useful org credential reconnect {connection}"
                 )?,
                 _ => writeln!(
                     out,
-                    "\nConnect the workspace again:\n  useful org integration connect linear"
+                    "\nConnect the workspace again:\n  useful org credential connect linear"
                 )?,
             }
         }
@@ -501,7 +505,7 @@ fn session_output(
             s.status,
             LinearSessionStatus::LinearSessionFailed
                 | LinearSessionStatus::LinearSessionExpired
-                | LinearSessionStatus::LinearSessionRecoveryRequired
+                | LinearSessionStatus::LinearSessionNeedsAttention
         ) {
             ExitCode::GeneralFailure
         } else {
@@ -520,7 +524,7 @@ fn connection_output(
     json: bool,
 ) -> anyhow::Result<ExitCode> {
     if json {
-        let mut document = serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,"outcome":outcome,"connectionId":id,"connection":connection.map(connection_view)});
+        let mut document = serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,"outcome":outcome,"integrationId":id,"integration":connection.map(connection_view)});
         if let Some(authorizations) = authorizations {
             document["authorizations"] =
                 serde_json::to_value(authorizations).context("serialize the authorizations")?;
@@ -528,12 +532,13 @@ fn connection_output(
         emit(&document)?;
     } else {
         let mut out = io::stdout().lock();
-        writeln!(out, "Linear connection: {outcome}\nconnection: {id}")?;
+        writeln!(out, "Linear integration: {outcome}\nintegration: {id}")?;
         if let Some(c) = connection {
+            writeln!(out, "status: {}", status(&c.status))?;
+            super::write_credential(&mut out, &c.credential)?;
             writeln!(
                 out,
-                "status: {}\nworkspace: {} ({})\nrequired scopes: read\ngranted scopes: {}\nstate updates consented: {}\ngeneration: {}",
-                status(&c.status),
+                "workspace: {} ({})\nrequired scopes: read\ngranted scopes: {}\nstate updates consented: {}\ngeneration: {}",
                 c.workspace_name.as_deref().unwrap_or("(none)"),
                 c.workspace_id.as_deref().unwrap_or("(none)"),
                 c.granted_scopes.join(", "),
@@ -579,12 +584,12 @@ pub(in crate::cli) fn failure_output(
         LinearFailure::Forbidden => (
             "forbidden",
             OutcomeClass::Forbidden,
-            "Ask an active organization owner to inspect this connection or session.",
+            "Ask an active organization owner to inspect this integration or session.",
         ),
         LinearFailure::InvalidInput { .. } => (
             "invalid_input",
             OutcomeClass::GeneralFailure,
-            "Check the organization and connection identifiers.",
+            "Check the organization and integration identifiers.",
         ),
         LinearFailure::NotFound => (
             "not_found",
@@ -594,7 +599,7 @@ pub(in crate::cli) fn failure_output(
         LinearFailure::Conflict => (
             "conflict",
             OutcomeClass::GeneralFailure,
-            "Inspect existing connections and sessions before starting another authorization.",
+            "Inspect existing integrations and sessions before starting another authorization.",
         ),
         LinearFailure::Unreachable { category } => (
             "unreachable",
@@ -626,7 +631,7 @@ pub(in crate::cli) fn failure_output(
         let mut err = io::stderr().lock();
         writeln!(
             err,
-            "error: Linear connection {}",
+            "error: Linear integration {}",
             outcome.replace('_', " ")
         )?;
         if let Some(id) = id {

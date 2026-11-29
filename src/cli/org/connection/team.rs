@@ -9,10 +9,10 @@ use super::target::{self, Target};
 use crate::cli::context::OrgArgs;
 use crate::cli::{CommandResult, PaginationArgs};
 
-pub(super) const ABOUT: &str = "Work with the Linear teams a connection reaches";
-const LIST_ABOUT: &str = "List the Linear teams a connection reaches";
+pub(super) const ABOUT: &str = "Work with the Linear teams an integration reaches";
+const LIST_ABOUT: &str = "List the Linear teams an integration reaches";
 const SHOW_ABOUT: &str = "Show a Linear team's workflow states";
-const AUTHORIZATION: &str = "Authorization:\n  Only an organization owner can read a connection's teams and their workflow states.";
+const AUTHORIZATION: &str = "Authorization:\n  Only an organization owner can read an integration's teams and their workflow states.";
 
 #[derive(Debug, Args)]
 pub(super) struct Command {

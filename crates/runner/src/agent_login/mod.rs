@@ -298,18 +298,18 @@ pub(crate) fn credential_source(
     match provider {
         AgentLoginProvider::Codex => directory
             .filter(|directory| codex::offered_home(service, directory).is_some())
-            .map(|_| CredentialSource::Grant),
+            .map(|_| CredentialSource::Credential),
         AgentLoginProvider::ClaudeCode => directory
             .filter(|directory| claude_code::offered_token(service, directory).is_some())
-            .map(|_| CredentialSource::Grant),
+            .map(|_| CredentialSource::Credential),
         AgentLoginProvider::Github | AgentLoginProvider::Gitlab | AgentLoginProvider::Linear => {
             grant_tokens
                 .filter(|tokens| tokens.holds(provider))
                 .and_then(|tokens| tokens.issuer(provider))
                 .map(|issuer| match issuer {
-                    cloud::Issuer::ConnectionAuthorization(_) => CredentialSource::OrgConnection,
+                    cloud::Issuer::ConnectionAuthorization(_) => CredentialSource::OrgIntegration,
                     cloud::Issuer::Grant(_) | cloud::Issuer::IntegrationToken(_) => {
-                        CredentialSource::Grant
+                        CredentialSource::Credential
                     }
                 })
         }
@@ -671,7 +671,7 @@ pub(crate) struct ReportedSources {
 
 /// What an admission reports to Cloud of `offer`'s sources: each provider
 /// that has one, an OAuth grant by the ID of the grant its token in
-/// `grant_tokens` was issued from, `github`'s `org_connection` by the ID of
+/// `grant_tokens` was issued from, `github`'s `org_integration` by the ID of
 /// the connection authorization it was issued under, and a coding agent's
 /// grant by the agent login the offer's `offered` records for it, absent when
 /// the readiness document records no install; then each token service the
@@ -691,15 +691,15 @@ pub(crate) fn reported_sources(
             let issuer = || grant_tokens?.issuer(provider);
             let (grant_id, connection_authorization_id, agent_login_id) = match source {
                 CredentialSource::Host => (None, None, None),
-                CredentialSource::OrgConnection => (
+                CredentialSource::OrgIntegration => (
                     None,
                     Some(issuer()?.connection_authorization_id()?.to_owned()),
                     None,
                 ),
-                CredentialSource::Grant if provider.is_brokered() => {
+                CredentialSource::Credential if provider.is_brokered() => {
                     (Some(issuer()?.grant_id()?.to_owned()), None, None)
                 }
-                CredentialSource::Grant => (
+                CredentialSource::Credential => (
                     None,
                     None,
                     offered

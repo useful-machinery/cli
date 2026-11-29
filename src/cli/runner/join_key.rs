@@ -19,7 +19,7 @@ use useful_support::generate_idempotency_key;
 
 pub(super) const ABOUT: &str = "Manage runner join keys and single-runner keys";
 const COMMAND_PATH: &[&str] = &["runner", "join-key"];
-// The same help as the `account integration` and `runner credential` leaves' `--runner`, one help
+// The same help as the `account credential` and `runner credential` leaves' `--runner`, one help
 // class.
 const RUNNER_HELP: &str = "Runner ID or exact name";
 

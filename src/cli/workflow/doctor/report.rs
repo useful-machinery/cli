@@ -58,16 +58,16 @@ impl MetBy {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Host => "host",
-            Self::Grant => "grant",
-            Self::Connection => "connection",
+            Self::Grant => "credential",
+            Self::Connection => "integration",
         }
     }
 
     const fn code(self) -> &'static str {
         match self {
             Self::Host => "host_login",
-            Self::Grant => "grant_usable",
-            Self::Connection => "connection_ready",
+            Self::Grant => "credential_usable",
+            Self::Connection => "integration_ready",
         }
     }
 }
@@ -165,14 +165,14 @@ impl<'a> Report<'a> {
                 return met(
                     MetBy::Host,
                     format!(
-                        "The host of runner {runner_name} supplies its own {title} login, which the runner uses before a grant."
+                        "The host of runner {runner_name} supplies its own {title} login, which the runner uses before a credential."
                     ),
                 );
             }
             Some(OnRunner::Grant) => {
                 return met(
                     MetBy::Grant,
-                    format!("A {title} grant of yours is in place on runner {runner_name}."),
+                    format!("A {title} credential of yours is in place on runner {runner_name}."),
                 );
             }
             Some(OnRunner::Shortfall(shortfall)) => Some(shortfall),
@@ -216,8 +216,7 @@ impl<'a> Report<'a> {
             let count = match self.verdict(requirement).state {
                 MET => &mut summary.met,
                 "missing" => &mut summary.missing,
-                "reconnect_required" => &mut summary.reconnect_required,
-                "insufficient_permission" => &mut summary.insufficient_permission,
+                "needs_attention" => &mut summary.needs_attention,
                 _ => &mut summary.unverified,
             };
             *count += 1;
@@ -225,8 +224,7 @@ impl<'a> Report<'a> {
         summary
     }
 
-    /// Whether a requirement reads `missing`, `reconnect_required` or
-    /// `insufficient_permission`.
+    /// Whether a requirement reads `missing` or `needs_attention`.
     fn fails(&self) -> bool {
         self.credentials
             .requirements
@@ -257,8 +255,7 @@ impl<'a> Report<'a> {
 struct Summary {
     met: usize,
     missing: usize,
-    reconnect_required: usize,
-    insufficient_permission: usize,
+    needs_attention: usize,
     unverified: usize,
     unknown: usize,
 }
@@ -329,12 +326,7 @@ fn write_human_report_to(output: &mut impl Write, report: &Report<'_>) -> io::Re
     writeln!(output, "── summary ──")?;
     writeln!(output, "met: {}", summary.met)?;
     writeln!(output, "missing: {}", summary.missing)?;
-    writeln!(output, "reconnect required: {}", summary.reconnect_required)?;
-    writeln!(
-        output,
-        "insufficient permission: {}",
-        summary.insufficient_permission
-    )?;
+    writeln!(output, "needs attention: {}", summary.needs_attention)?;
     writeln!(output, "unverified: {}", summary.unverified)?;
     writeln!(output, "unknown: {}", summary.unknown)?;
     if let Some(differences) = &report.differences {
@@ -517,8 +509,7 @@ impl<'a> JsonReport<'a> {
             summary: JsonSummary {
                 met: summary.met,
                 missing: summary.missing,
-                reconnect_required: summary.reconnect_required,
-                insufficient_permission: summary.insufficient_permission,
+                needs_attention: summary.needs_attention,
                 unverified: summary.unverified,
                 unknown: summary.unknown,
                 differences: report.differences.as_ref().map(Vec::len),
@@ -543,12 +534,14 @@ struct JsonRequirement<'a> {
     origins: Vec<JsonDeclaration<'a>>,
     /// On `github`, where it was read, the connection authorization in force, or `null` where
     /// none is.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "integrationAuthorization",
+        skip_serializing_if = "Option::is_none"
+    )]
     connection_authorization: Option<Option<&'a InForce>>,
-    /// What the member holds of the kind's provider, when the grants were
-    /// read.
+    /// What the member holds of the kind's provider, when the credentials were read.
     #[serde(skip_serializing_if = "Option::is_none")]
-    grant: Option<ProviderView<'a>>,
+    credential: Option<ProviderView<'a>>,
 }
 
 impl<'a> JsonRequirement<'a> {
@@ -569,7 +562,7 @@ impl<'a> JsonRequirement<'a> {
             connection_authorization: report
                 .authorization(requirement)
                 .map(Authorization::in_force),
-            grant: report
+            credential: report
                 .grants
                 .as_ref()
                 .and_then(|held| held.of(requirement.kind)),
@@ -651,11 +644,56 @@ impl<'a> JsonNode<'a> {
 struct JsonSummary {
     met: usize,
     missing: usize,
-    reconnect_required: usize,
-    insufficient_permission: usize,
+    needs_attention: usize,
     unverified: usize,
     unknown: usize,
     /// Present when a named file declares its integrations.
     #[serde(skip_serializing_if = "Option::is_none")]
     differences: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        CredentialKind, CredentialRequirement, DerivedCredentials, JsonReport, ReadinessCode,
+        Report, WorkflowCredentials,
+    };
+
+    #[test]
+    fn the_report_counts_expired_credentials_and_missing_scopes_together() {
+        let credentials = WorkflowCredentials {
+            workflows: Vec::new(),
+            requirements: vec![
+                CredentialRequirement {
+                    kind: CredentialKind::Gitlab,
+                    code: ReadinessCode::CredentialExpired,
+                    origins: Vec::new(),
+                },
+                CredentialRequirement {
+                    kind: CredentialKind::Linear,
+                    code: ReadinessCode::ScopeMissing,
+                    origins: Vec::new(),
+                },
+            ],
+            unknown: Vec::new(),
+        };
+        let report = Report::unread(
+            DerivedCredentials {
+                inferred: credentials.clone(),
+                reported: credentials,
+                differences: None,
+                slack: Vec::new(),
+            },
+            &super::Bindings::new(),
+        );
+        let json =
+            serde_json::to_value(JsonReport::from_report(&report)).expect("serialize report");
+        assert_eq!(
+            json["summary"],
+            json!({"met": 0, "missing": 0, "needsAttention": 2, "unverified": 0, "unknown": 0})
+        );
+        assert!(report.fails());
+    }
 }

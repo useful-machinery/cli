@@ -46,16 +46,18 @@ pub struct OidcIdentity {
     pub created_at: String,
     pub current: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub grant: Option<IdentityGrant>,
+    pub credential: Option<IdentityCredential>,
 }
 
-/// The provider grant bound to a listed identity, with its wire provider and state names.
+/// The provider credential bound to a listed identity, with its wire provider and state names.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IdentityGrant {
+pub struct IdentityCredential {
     pub id: String,
     pub provider: String,
-    pub state: String,
+    pub state: generated_models::CredentialState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<generated_models::CredentialReason>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -704,7 +706,7 @@ fn optional_identity_field_is_null(value: &serde_json::Value) -> bool {
         .and_then(serde_json::Value::as_array)
         .is_some_and(|items| {
             items.iter().any(|item| {
-                ["assertedEmail", "emailVerified", "grant"]
+                ["assertedEmail", "emailVerified", "credential"]
                     .into_iter()
                     .any(|field| item.get(field).is_some_and(serde_json::Value::is_null))
             })
@@ -719,7 +721,7 @@ fn decode_identity(
     let value: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_| {
         IdentityApiError::protocol(operation, "the identity response body is invalid", false)
     })?;
-    if ["assertedEmail", "emailVerified", "grant"]
+    if ["assertedEmail", "emailVerified", "credential"]
         .into_iter()
         .any(|field| value.get(field).is_some_and(serde_json::Value::is_null))
     {
@@ -757,9 +759,9 @@ impl TryFrom<generated_models::OidcIdentityLink> for OidcIdentity {
             generated_models::oidc_identity_link::Kind::Oidc => IdentityKind::Oidc,
             generated_models::oidc_identity_link::Kind::WorkloadOidc => IdentityKind::WorkloadOidc,
         };
-        let grant = value
-            .grant
-            .map(|grant| IdentityGrant::try_from(*grant))
+        let credential = value
+            .credential
+            .map(|credential| IdentityCredential::try_from(*credential))
             .transpose()?;
         Ok(Self {
             id: value.id,
@@ -770,32 +772,26 @@ impl TryFrom<generated_models::OidcIdentityLink> for OidcIdentity {
             email_verified: value.email_verified,
             created_at: value.created_at,
             current: value.current,
-            grant,
+            credential,
         })
     }
 }
 
-impl TryFrom<generated_models::OidcIdentityLinkGrant> for IdentityGrant {
+impl TryFrom<generated_models::OidcIdentityLinkCredential> for IdentityCredential {
     type Error = &'static str;
 
-    fn try_from(value: generated_models::OidcIdentityLinkGrant) -> Result<Self, Self::Error> {
-        use generated_models::oidc_identity_link_grant::State;
-
+    fn try_from(value: generated_models::OidcIdentityLinkCredential) -> Result<Self, Self::Error> {
         if !valid_typed_id(&value.id, "pgr_") {
-            return Err("the identity grant ID is invalid");
+            return Err("the identity credential ID is invalid");
         }
         if !super::member_grants::oauth_provider(&value.provider) {
-            return Err("the identity grant provider is not an OAuth provider id");
+            return Err("the identity credential provider is not an OAuth provider id");
         }
-        let state = match value.state {
-            State::OIDCIdentityLinkGrantStateActive => "active",
-            State::OIDCIdentityLinkGrantStateReconnectRequired => "reconnect_required",
-            State::OIDCIdentityLinkGrantStateRevoked => "revoked",
-        };
         Ok(Self {
             id: value.id,
             provider: value.provider,
-            state: state.to_owned(),
+            state: value.state,
+            reason: value.reason,
         })
     }
 }

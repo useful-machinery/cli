@@ -70,6 +70,8 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
+        /// Advertises `credentialRoutes: 1`: this runner uses the renamed credential routes.
+        credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
         registration_mode: bool,
     },
@@ -1779,6 +1781,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             cloud_waits,
             holds_waiting_runs,
             credential_mode,
+            credential_routes,
             registration_mode,
         } => {
             let mut payload = json!({ "runnerVersion": runner_version });
@@ -1808,6 +1811,9 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             }
             if *credential_mode {
                 payload["credentialMode"] = json!(1);
+            }
+            if *credential_routes {
+                payload["credentialRoutes"] = json!(1);
             }
             if *registration_mode {
                 payload["registrationMode"] = json!(1);
@@ -3710,6 +3716,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "cloudWaits",
             "holdsWaitingRuns",
             "credentialMode",
+            "credentialRoutes",
             "registrationMode",
         ],
         "execution_transition" => &["diagnostic"],
@@ -4094,6 +4101,10 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/hello-credential-mode.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/hello-credential-routes.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4496,6 +4507,10 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/hello-credential-routes-wrong-version.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-welcome-registration-mode-unknown.json"
         )),
         include_bytes!(concat!(
@@ -4725,6 +4740,7 @@ mod tests {
             cloud_waits: false,
             holds_waiting_runs: false,
             credential_mode: false,
+            credential_routes: true,
             registration_mode: false,
         };
 
@@ -4746,6 +4762,7 @@ mod tests {
             cloud_waits: false,
             holds_waiting_runs: false,
             credential_mode: false,
+            credential_routes: true,
             registration_mode: false,
         };
         let encoded = encode_runner_frame(&continuing).unwrap();
@@ -4766,6 +4783,7 @@ mod tests {
             cloud_waits: false,
             holds_waiting_runs: false,
             credential_mode: false,
+            credential_routes: true,
             registration_mode: false,
         };
         let encoded = encode_runner_frame(&withdrawing).unwrap();
@@ -4789,6 +4807,7 @@ mod tests {
             cloud_waits: false,
             holds_waiting_runs: false,
             credential_mode: false,
+            credential_routes: true,
             registration_mode: false,
         };
         let encoded = encode_runner_frame(&integrating).unwrap();
@@ -4811,6 +4830,7 @@ mod tests {
             cloud_waits: false,
             holds_waiting_runs: true,
             credential_mode: false,
+            credential_routes: true,
             registration_mode: false,
         };
         let encoded = encode_runner_frame(&holding).unwrap();
@@ -4831,6 +4851,7 @@ mod tests {
             cloud_waits: false,
             holds_waiting_runs: true,
             credential_mode: true,
+            credential_routes: true,
             registration_mode: false,
         };
         let encoded = encode_runner_frame(&crediting).unwrap();
@@ -6881,6 +6902,7 @@ mod tests {
                 cloud_waits: false,
                 holds_waiting_runs: false,
                 credential_mode: false,
+                credential_routes: true,
                 registration_mode,
             };
             let value: Value =

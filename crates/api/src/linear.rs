@@ -12,8 +12,8 @@ use super::resource::{
 use super::{HttpTransportPolicy, problem};
 
 pub type LinearSession = models::LinearAuthorizationSession;
-pub type LinearConnection = models::LinearConnection;
-pub type LinearConnectionList = models::LinearConnectionList;
+pub type LinearConnection = models::LinearIntegration;
+pub type LinearConnectionList = models::LinearIntegrationList;
 pub type LinearTeamList = models::LinearTeamList;
 pub type LinearTeamStateList = models::LinearTeamStateList;
 pub type LinearSessionStatus = models::linear_authorization_session::Status;
@@ -28,7 +28,7 @@ const LINEAR: ProblemVocabulary = ProblemVocabulary {
     bad_request: &[problem::BAD_REQUEST],
     unprocessable: &["https://api.usefulmachinery.com/problems/workflow-source-invalid"],
     conflict: &[
-        "https://api.usefulmachinery.com/problems/source-connection-conflict",
+        "https://api.usefulmachinery.com/problems/source-integration-conflict",
         problem::IDEMPOTENCY_CONFLICT,
         problem::QUANTITY_LIMIT_REACHED,
         "https://api.usefulmachinery.com/problems/workflow-source-unavailable",
@@ -65,11 +65,11 @@ impl LinearApi {
                 }
                 None => models::create_linear_authorization_session_request::Operation::Connect,
             });
-        request.connection_id = connection_id.map(str::to_owned);
+        request.integration_id = connection_id.map(str::to_owned);
         if enable_state_updates {
             request.enable_state_updates = Some(true);
         }
-        let session = apis::source_connections_api::create_linear_authorization_session(
+        let session = apis::integrations_api::create_linear_authorization_session(
             &self.configuration,
             organization,
             key,
@@ -80,11 +80,11 @@ impl LinearApi {
         let matches_operation = match connection_id {
             Some(id) => {
                 session.operation == models::linear_authorization_session::Operation::Reauthorize
-                    && session.connection_id.as_deref() == Some(id)
+                    && session.integration_id.as_deref() == Some(id)
             }
             None => {
                 session.operation == models::linear_authorization_session::Operation::Connect
-                    && session.connection_id.is_none()
+                    && session.integration_id.is_none()
             }
         };
         if !matches_operation {
@@ -97,7 +97,7 @@ impl LinearApi {
     // model using its configured client so Retry-After survives rate-limited polling.
     pub fn session(&self, organization: &str, id: &str) -> Result<LinearSession, LinearFailure> {
         let endpoint = format!(
-            "{}/v1/organizations/{}/connections/linear/authorization-sessions/{}",
+            "{}/v1/organizations/{}/integrations/linear/authorization-sessions/{}",
             self.configuration.base_path.trim_end_matches('/'),
             apis::urlencode(organization),
             apis::urlencode(id)
@@ -116,12 +116,9 @@ impl LinearApi {
         organization: &str,
         id: &str,
     ) -> Result<LinearConnection, LinearFailure> {
-        let connection = apis::source_connections_api::get_linear_connection(
-            &self.configuration,
-            organization,
-            id,
-        )
-        .map_err(|error| classify_error(error, &LINEAR))?;
+        let connection =
+            apis::integrations_api::get_linear_integration(&self.configuration, organization, id)
+                .map_err(|error| classify_error(error, &LINEAR))?;
         validate_connection(connection, organization, Some(id))
     }
 
@@ -131,7 +128,7 @@ impl LinearApi {
         limit: Option<i32>,
         cursor: Option<&str>,
     ) -> Result<LinearConnectionList, LinearFailure> {
-        let page = apis::source_connections_api::list_linear_connections(
+        let page = apis::integrations_api::list_linear_integrations(
             &self.configuration,
             organization,
             limit,
@@ -211,7 +208,7 @@ impl LinearApi {
         cursor: Option<&str>,
     ) -> Result<String, LinearFailure> {
         let mut endpoint = format!(
-            "{}/v1/organizations/{}/connections/linear/{}/teams",
+            "{}/v1/organizations/{}/integrations/linear/{}/teams",
             self.configuration.base_path.trim_end_matches('/'),
             apis::urlencode(organization),
             apis::urlencode(connection),
@@ -240,7 +237,7 @@ impl LinearApi {
         id: &str,
         key: &str,
     ) -> Result<LinearConnection, LinearFailure> {
-        let connection = apis::source_connections_api::disconnect_linear_connection(
+        let connection = apis::integrations_api::disconnect_linear_integration(
             &self.configuration,
             organization,
             id,
@@ -251,7 +248,7 @@ impl LinearApi {
     }
 
     pub fn delete(&self, organization: &str, id: &str, key: &str) -> Result<(), LinearFailure> {
-        apis::source_connections_api::delete_linear_connection(
+        apis::integrations_api::delete_linear_integration(
             &self.configuration,
             organization,
             id,
@@ -298,7 +295,7 @@ fn validate_session(
         value.status == LinearSessionStatus::LinearSessionPending,
         value.authorization_url.as_deref(),
     )?;
-    if let Some(connection) = &value.result_connection {
+    if let Some(connection) = &value.result_integration {
         validate_connection((**connection).clone(), organization, None)?;
     }
     Ok(value)
@@ -314,9 +311,9 @@ impl fmt::Display for LinearApiError {
         match self {
             Self::InvalidEndpoint => write!(
                 f,
-                "invalid Linear connection API endpoint; check the deployment URL and HTTP policy"
+                "invalid Linear integration API endpoint; check the deployment URL and HTTP policy"
             ),
-            Self::BuildClient(error) => write!(f, "prepare Linear connection networking: {error}"),
+            Self::BuildClient(error) => write!(f, "prepare Linear integration networking: {error}"),
         }
     }
 }
@@ -341,7 +338,7 @@ mod tests {
     #[test]
     fn linear_conflicts_classify_with_the_linear_vocabulary() {
         for kind in [
-            "source-connection-conflict",
+            "source-integration-conflict",
             "idempotency-conflict",
             "quantity-limit-reached",
             "workflow-source-unavailable",

@@ -209,7 +209,7 @@ async fn an_install_made_before_an_assignment_starts_is_recorded_at_once() {
     assert_eq!(fixture.service_entries(), 0);
     let records = fixture.setup_records();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["um.agent_login.codex.state"], "ready");
+    assert_eq!(records[0]["um.agent_login.codex.state"], "delivered");
     assert!(records[0].get("um.agent_login.claude_code.state").is_none());
 
     // Codex refreshes the login during the assignment. Once the runner is
@@ -258,6 +258,59 @@ async fn an_install_made_before_an_assignment_starts_is_recorded_at_once() {
 fn write_private(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test]
+async fn setup_preserves_a_refreshed_codex_login_when_upgrading_readiness() {
+    let fixture = Fixture::new(fake_codex_authorized(3));
+    fixture.pass().await;
+    assert_eq!(fixture.cloud.deliveries(), 1);
+
+    let auth_path = fixture.auth_path();
+    let refreshed = b"{\"refreshed\":true}\n";
+    fs::write(&auth_path, refreshed).unwrap();
+    let path = readiness_path(&fixture.root.path().join("state/runner-state.json"));
+    let legacy = serde_json::json!({
+        "schemaVersion": 1,
+        "updatedAt": "2026-11-12T01:00:00Z",
+        "providers": [{
+            "provider": "codex",
+            "state": "ready",
+            "agentLoginId": FAKE_AGENT_LOGIN_ID,
+            "generation": 3,
+            "checkedAt": "2026-11-12T01:00:00Z",
+            "installedAt": "2026-11-12T00:55:00Z",
+            "installedPath": auth_path,
+            "lastUse": "refused",
+            "lastUseAt": "2026-11-12T00:58:00Z",
+        }],
+    });
+    write_private(&path, &serde_json::to_vec(&legacy).unwrap());
+
+    let document = fixture.pass().await;
+
+    assert_eq!(fixture.cloud.deliveries(), 1);
+    assert_eq!(fs::read(&auth_path).unwrap(), refreshed);
+    assert_eq!(
+        state_of(&document, AgentLoginProvider::Codex),
+        AgentLoginState::Ready
+    );
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["schemaVersion"], 2);
+    let codex = &written["providers"][0];
+    assert_eq!(codex["provider"], "codex");
+    assert_eq!(codex["state"], "delivered");
+    assert_eq!(codex["credentialId"], FAKE_AGENT_LOGIN_ID);
+    for field in [
+        "generation",
+        "installedPath",
+        "installedAt",
+        "lastUse",
+        "lastUseAt",
+    ] {
+        assert_eq!(codex[field], legacy["providers"][0][field], "{field}");
+    }
+    assert!(codex.get("agentLoginId").is_none());
 }
 
 #[tokio::test]
@@ -654,8 +707,8 @@ async fn a_pass_governed_by_cloud_installs_what_cloud_authorizes_beside_the_serv
     assert_eq!(
         fixture.sources(&document),
         [
-            (AgentLoginState::Ready, Some(CredentialSource::Grant)),
-            (AgentLoginState::Ready, Some(CredentialSource::Grant)),
+            (AgentLoginState::Ready, Some(CredentialSource::Credential)),
+            (AgentLoginState::Ready, Some(CredentialSource::Credential)),
         ]
     );
     assert_eq!(
@@ -706,7 +759,7 @@ async fn a_foreign_login_record_is_installed_under_cloud_and_removed_again_under
         let codex = document.login(AgentLoginProvider::Codex).unwrap();
         assert_eq!(
             (codex.state, codex.source),
-            (AgentLoginState::Ready, Some(CredentialSource::Grant)),
+            (AgentLoginState::Ready, Some(CredentialSource::Credential)),
             "{host}"
         );
         assert_eq!(
@@ -792,7 +845,7 @@ async fn a_pass_that_installs_a_login_the_service_lacks_records_the_grant_as_its
     assert_eq!(
         fixture.sources(&document),
         [
-            (AgentLoginState::Ready, Some(CredentialSource::Grant)),
+            (AgentLoginState::Ready, Some(CredentialSource::Credential)),
             (AgentLoginState::NotAuthorized, None),
         ]
     );
@@ -807,7 +860,7 @@ async fn a_pass_that_installs_a_login_the_service_lacks_records_the_grant_as_its
         offered.sources,
         [ProviderSource {
             provider: AgentLoginProvider::Codex,
-            source: CredentialSource::Grant,
+            source: CredentialSource::Credential,
         }]
     );
 
@@ -1331,20 +1384,20 @@ async fn a_pass_over_a_record_it_cannot_load_proceeds_as_if_nothing_were_recorde
             .collect())
     };
     let valid = serde_json::to_vec(&serde_json::json!({
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "updatedAt": "2026-11-12T01:00:00Z",
-        "providers": [{"provider": "codex", "state": "ready"}],
+        "providers": [{"provider": "codex", "state": "delivered"}],
     }))
     .unwrap();
     let newer = serde_json::to_vec(&serde_json::json!({
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "updatedAt": "2026-11-12T01:00:00Z",
         "providers": [],
     }))
     .unwrap();
     for (mode, contents, cause) in [
         (0o644, valid, "permission_denied"),
-        (0o600, b"{\"schemaVersion\": 1,".to_vec(), "invalid_data"),
+        (0o600, b"{\"schemaVersion\": 2,".to_vec(), "invalid_data"),
         (0o600, newer, "invalid_data"),
     ] {
         // The runner holds both logins; its record of them cannot be loaded.
@@ -1388,13 +1441,13 @@ async fn a_pass_keeps_the_entry_of_a_provider_this_build_does_not_know() {
     let fixture = Fixture::new(fake_codex_authorized(1));
     let gemini = serde_json::json!({
         "provider": "gemini",
-        "state": "ready",
-        "agentLoginId": FAKE_AGENT_LOGIN_ID,
+        "state": "delivered",
+        "credentialId": FAKE_AGENT_LOGIN_ID,
     });
     write_private(
         &fixture.readiness_path(),
         &serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [gemini],
         }))
@@ -1829,7 +1882,7 @@ fn assert_reported(
     );
 }
 
-// SC-RUNNERGRANT-1
+// SC-RUNNERCRED-1
 #[tokio::test]
 async fn a_pass_reports_the_readiness_it_changed_before_it_ends() {
     let fixture = Fixture::new(naming(FAKE_AGENT_LOGIN_ID, 1));
@@ -1891,7 +1944,10 @@ async fn a_report_cloud_does_not_take_changes_nothing_the_pass_recorded() {
         // The pass's one record names the report's failure beside the
         // state it recorded.
         fixture.assert_failure(AgentLoginProvider::Codex, "status", cause, status);
-        assert_eq!(fixture.only_record()["um.agent_login.codex.state"], "ready");
+        assert_eq!(
+            fixture.only_record()["um.agent_login.codex.state"],
+            "delivered"
+        );
     }
 }
 
@@ -2724,7 +2780,7 @@ async fn a_sync_checks_each_ready_login_and_records_an_accepted_check_as_its_las
 }
 
 #[tokio::test]
-async fn a_refused_check_is_recorded_and_the_login_reads_reconnect_required() {
+async fn a_refused_check_is_recorded_and_the_login_fails_readiness_as_refused() {
     let fixture = Fixture::holding_claude_code().await;
     fixture.check.answer(
         AgentLoginProvider::ClaudeCode,
@@ -2746,7 +2802,7 @@ async fn a_refused_check_is_recorded_and_the_login_reads_reconnect_required() {
         .iter()
         .find(|entry| entry.provider == AgentLoginProvider::ClaudeCode)
         .unwrap();
-    assert_eq!(entry.failure_code(), Some("reconnect_required"));
+    assert_eq!(entry.failure_code(), Some("refused"));
 }
 
 #[tokio::test]
@@ -2945,7 +3001,7 @@ async fn a_check_with_no_answer_is_recorded_with_its_stage_and_cause() {
         let new = &fixture.setup_records()[records..];
         assert_eq!(new.len(), 1, "{new:?}");
         let record = &new[0];
-        assert_eq!(record["um.agent_login.claude_code.state"], "ready");
+        assert_eq!(record["um.agent_login.claude_code.state"], "delivered");
         assert_eq!(record["um.agent_login.claude_code.failure_stage"], "check");
         assert_eq!(record["um.agent_login.claude_code.failure_cause"], name);
         assert!(
@@ -2991,7 +3047,7 @@ async fn a_step_that_failed_in_the_setup_is_named_before_its_unanswered_check() 
     let new = &fixture.setup_records()[records..];
     assert_eq!(new.len(), 1, "{new:?}");
     let record = &new[0];
-    assert_eq!(record["um.agent_login.codex.state"], "ready");
+    assert_eq!(record["um.agent_login.codex.state"], "delivered");
     assert_eq!(record["um.agent_login.codex.failure_stage"], "status");
     assert_eq!(record["um.agent_login.codex.failure_cause"], "transport");
 }
@@ -3015,7 +3071,7 @@ fn a_credential_source_report_cloud_does_not_take_is_recorded_unless_cloud_lacks
         assignment_id: ASSIGNMENT.to_owned(),
         sources: vec![ReportedSource {
             provider: AgentLoginProvider::Linear,
-            source: CredentialSource::Grant,
+            source: CredentialSource::Credential,
             grant_id: Some(crate::service::FAKE_GRANT_ID.to_owned()),
             connection_authorization_id: None,
             agent_login_id: None,

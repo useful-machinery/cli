@@ -13,7 +13,7 @@ mod tls;
 mod wire;
 mod workflow_contract;
 
-pub use credential_status::{Availability, CredentialStatus, NextAction};
+pub use credential_status::{CredentialStatus, NextAction, RunnerCredentialState};
 pub use git_remote::{RemoteAddress, remote_address};
 pub use idempotency::generate_idempotency_key;
 pub use public_id::{

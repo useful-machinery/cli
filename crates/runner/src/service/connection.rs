@@ -3101,6 +3101,7 @@ pub(crate) fn opening_hello(
         // It applies the credential mode Cloud names where the service has its agent-login
         // setup, which every enrolled service has.
         credential_mode,
+        credential_routes: true,
         registration_mode: true,
     })
     .map_err(|_| {

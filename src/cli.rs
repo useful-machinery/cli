@@ -308,10 +308,10 @@ macro_rules! json_family {
 }
 
 json_family!(AccountJson, "account");
-json_family!(ConnectionJson, "connection");
+json_family!(ConnectionJson, "integration");
 json_family!(DelegationJson, "delegation");
 json_family!(DeletionJson, "deletion");
-json_family!(GrantJson, "grant");
+json_family!(GrantJson, "credential");
 json_family!(IdentityJson, "identity");
 json_family!(InvitationJson, "invitation");
 json_family!(OrganizationJson, "organization");
@@ -703,8 +703,8 @@ impl ApiFailureReport {
         }
     }
 
-    // The failures every member API reports alike, worded for its `subject`: "grant" or
-    // "provider grant".
+    // The failures every member API reports alike, worded for its `subject`: "credential" or
+    // "runner".
     fn unauthenticated(subject: &str) -> Self {
         Self::new(
             "unauthenticated",
@@ -2667,7 +2667,7 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!((commands.len(), expected.len() - commands.len()), (153, 34));
+        assert_eq!((commands.len(), expected.len() - commands.len()), (153, 35));
         let root = Cli::command();
         let visible = commands
             .iter()
@@ -2704,24 +2704,36 @@ mod tests {
                 clap::error::ErrorKind::InvalidSubcommand,
             ),
             (
+                &["useful", "account", "integration", "list"][..],
+                clap::error::ErrorKind::InvalidSubcommand,
+            ),
+            (
+                &["useful", "org", "integration", "list"][..],
+                clap::error::ErrorKind::InvalidSubcommand,
+            ),
+            (
+                &["useful", "org", "integration", "connect", "github"][..],
+                clap::error::ErrorKind::InvalidSubcommand,
+            ),
+            (
                 &[
                     "useful",
                     "account",
-                    "integration",
+                    "credential",
                     "list",
                     "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
                 ][..],
                 clap::error::ErrorKind::UnknownArgument,
             ),
             (
-                &["useful", "account", "integration", "list", "--uses", "20"][..],
+                &["useful", "account", "credential", "list", "--uses", "20"][..],
                 clap::error::ErrorKind::UnknownArgument,
             ),
             (
                 &[
                     "useful",
                     "account",
-                    "integration",
+                    "credential",
                     "connect",
                     "github",
                     "--replace",
@@ -2732,7 +2744,7 @@ mod tests {
                 &[
                     "useful",
                     "account",
-                    "integration",
+                    "credential",
                     "connect",
                     "codex",
                     "--organization",
@@ -3005,7 +3017,7 @@ mod tests {
         let error = parse([
             "useful",
             "org",
-            "integration",
+            "credential",
             "connect",
             "linear",
             "--enable-state-updates",
@@ -3015,7 +3027,7 @@ mod tests {
         let error = parse([
             "useful",
             "org",
-            "integration",
+            "credential",
             "connect",
             "github",
             "--provider-installation-id",

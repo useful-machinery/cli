@@ -101,14 +101,14 @@ fn answer_delivery(status: &str, headers: &str, body: &str) -> Result<Delivery, 
 fn delivery_answer() -> String {
     let material = base64::engine::general_purpose::STANDARD.encode(MATERIAL);
     format!(
-        r#"{{"schemaVersion":1,"provider":"codex","agentLoginId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1,"material":"{material}"}}"#
+        r#"{{"schemaVersion":1,"provider":"codex","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1,"material":"{material}"}}"#
     )
 }
 
 #[test]
 fn status_posts_the_runner_report_with_its_bearer_and_reads_each_provider() {
     let answer = format!(
-        r#"{{"schemaVersion":1,"logins":[{{"provider":"codex","state":"authorized","agentLoginId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}]}}"#
+        r#"{{"schemaVersion":1,"credentials":[{{"provider":"codex","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}]}}"#
     );
     let (endpoint, request, server) =
         test_server::respond_once("200 OK", &test_server::broker_headers("", &answer), &answer);
@@ -120,7 +120,7 @@ fn status_posts_the_runner_report_with_its_bearer_and_reads_each_provider() {
     assert!(
         request
             .head
-            .starts_with("POST /v1/runner/agent-logins/status HTTP/1.1\r\n")
+            .starts_with("POST /v1/runner/credentials/status HTTP/1.1\r\n")
     );
     assert_eq!(
         header(&request, "authorization"),
@@ -135,8 +135,8 @@ fn status_posts_the_runner_report_with_its_bearer_and_reads_each_provider() {
             "providers": [{
                 "provider": "codex",
                 "recordSchemaVersions": [1],
-                "installed": {"agentLoginId": AGENT_LOGIN, "generation": 2},
-                "state": "ready",
+                "installed": {"credentialId": AGENT_LOGIN, "generation": 2},
+                "state": "delivered",
             }],
         })
     );
@@ -158,7 +158,7 @@ fn status_omits_what_the_runner_has_not_got_and_derives_the_https_base() {
     let (endpoint, request, server) = test_server::respond_once(
         "200 OK",
         &test_server::broker_headers("", "{}"),
-        r#"{"schemaVersion":1,"logins":[]}"#,
+        r#"{"schemaVersion":1,"credentials":[]}"#,
     );
     let mut report = status_request();
     report.os = OperatingSystem::Macos;
@@ -181,11 +181,11 @@ fn status_omits_what_the_runner_has_not_got_and_derives_the_https_base() {
     let secure = secure.target.current();
     assert_eq!(
         secure.url(STATUS_PATH).as_str(),
-        "https://cloud.example/v1/runner/agent-logins/status"
+        "https://cloud.example/v1/runner/credentials/status"
     );
     assert_eq!(
         secure.url(DELIVERY_PATH).as_str(),
-        "https://cloud.example/v1/runner/agent-logins/delivery"
+        "https://cloud.example/v1/runner/credentials/delivery"
     );
 }
 
@@ -194,7 +194,7 @@ fn status_names_claude_code_with_the_record_schema_versions_this_build_installs(
     let (endpoint, request, server) = test_server::respond_once(
         "200 OK",
         &test_server::broker_headers("", "{}"),
-        r#"{"schemaVersion":1,"logins":[]}"#,
+        r#"{"schemaVersion":1,"credentials":[]}"#,
     );
     let mut report = status_request();
     report.providers.push(ProviderReport {
@@ -264,7 +264,7 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
         let (endpoint, request, server) = test_server::respond_once(
             "200 OK",
             &test_server::broker_headers("", "{}"),
-            r#"{"schemaVersion":1,"logins":[]}"#,
+            r#"{"schemaVersion":1,"credentials":[]}"#,
         );
         let report = StatusRequest {
             os: OperatingSystem::Linux,
@@ -303,7 +303,7 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
 #[test]
 fn status_drops_a_provider_this_build_does_not_know_and_reads_each_refusal_state() {
     let answer = format!(
-        r#"{{"schemaVersion":1,"logins":[{{"provider":"future_agent","state":"authorized","agentLoginId":"{AGENT_LOGIN}","generation":1,"recordSchemaVersion":1}},{{"provider":"claude_code","state":"authorized","agentLoginId":"{AGENT_LOGIN}","generation":2,"recordSchemaVersion":1}},{{"provider":"codex","state":"revoked","agentLoginId":"{AGENT_LOGIN}"}}]}}"#
+        r#"{{"schemaVersion":1,"credentials":[{{"provider":"future_agent","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":1,"recordSchemaVersion":1}},{{"provider":"claude_code","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":2,"recordSchemaVersion":1}},{{"provider":"codex","state":"revoked","credentialId":"{AGENT_LOGIN}"}}]}}"#
     );
     assert_eq!(
         answer_status("200 OK", &test_server::broker_headers("", &answer), &answer),
@@ -328,7 +328,7 @@ fn status_drops_a_provider_this_build_does_not_know_and_reads_each_refusal_state
         ("unsupported_target", LoginStatus::UnsupportedTarget),
     ] {
         let answer = format!(
-            r#"{{"schemaVersion":1,"logins":[{{"provider":"codex","state":"{state}","agentLoginId":"{AGENT_LOGIN}"}}]}}"#
+            r#"{{"schemaVersion":1,"credentials":[{{"provider":"codex","state":"{state}","credentialId":"{AGENT_LOGIN}"}}]}}"#
         );
         let logins =
             answer_status("200 OK", &test_server::broker_headers("", &answer), &answer).unwrap();
@@ -339,9 +339,9 @@ fn status_drops_a_provider_this_build_does_not_know_and_reads_each_refusal_state
 #[test]
 fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
     let entry = format!(
-        r#"{{"provider":"codex","state":"authorized","agentLoginId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}"#
+        r#"{{"provider":"codex","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}"#
     );
-    let valid = format!(r#"{{"schemaVersion":1,"logins":[{entry}]}}"#);
+    let valid = format!(r#"{{"schemaVersion":1,"credentials":[{entry}]}}"#);
     let cases = [
         (
             "Content-Type: application/json\r\n".to_owned(),
@@ -349,7 +349,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
         ),
         (
             test_server::broker_headers("", "{}"),
-            format!(r#"{{"schemaVersion":1,"logins":[{entry}],"next":null}}"#),
+            format!(r#"{{"schemaVersion":1,"credentials":[{entry}],"next":null}}"#),
         ),
         (
             test_server::broker_headers("", "{}"),
@@ -360,7 +360,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
         ),
         (
             test_server::broker_headers("", "{}"),
-            format!(r#"{{"schemaVersion":2,"logins":[{entry}]}}"#),
+            format!(r#"{{"schemaVersion":2,"credentials":[{entry}]}}"#),
         ),
         (
             test_server::broker_headers("", "{}"),
@@ -368,7 +368,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
         ),
         (
             test_server::broker_headers("", "{}"),
-            format!(r#"{{"schemaVersion":1,"logins":[{entry},{entry}]}}"#),
+            format!(r#"{{"schemaVersion":1,"credentials":[{entry},{entry}]}}"#),
         ),
     ];
     for (headers, body) in cases {
@@ -393,7 +393,7 @@ fn delivery_posts_the_generation_asked_for_and_yields_the_decoded_material() {
     assert!(
         request
             .head
-            .starts_with("POST /v1/runner/agent-logins/delivery HTTP/1.1\r\n")
+            .starts_with("POST /v1/runner/credentials/delivery HTTP/1.1\r\n")
     );
     assert_eq!(
         header(&request, "authorization"),
@@ -405,7 +405,7 @@ fn delivery_posts_the_generation_asked_for_and_yields_the_decoded_material() {
             "schemaVersion": 1,
             "os": "macos",
             "provider": "codex",
-            "agentLoginId": AGENT_LOGIN,
+            "credentialId": AGENT_LOGIN,
             "generation": 3,
         })
     );
@@ -447,10 +447,10 @@ fn delivery_refusal_yields_exactly_the_reason_cloud_names() {
     );
 }
 
-/// The pinned grant-token wire of `cli/tests/fixtures/runner-grant-token/v1/`.
+/// The pinned grant-token wire of `cli/tests/fixtures/runner-credential-token/v1/`.
 fn grant_token_fixture(name: &str) -> String {
     let path = format!(
-        "{}/../../tests/fixtures/runner-grant-token/v1/{name}",
+        "{}/../../tests/fixtures/runner-credential-token/v1/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(path).unwrap()
@@ -492,7 +492,7 @@ fn a_grant_token_request_posts_the_pinned_body_and_reads_the_issued_token() {
     assert!(
         request
             .head
-            .starts_with("POST /v1/runner/grants/token HTTP/1.1\r\n")
+            .starts_with("POST /v1/runner/credentials/access-token HTTP/1.1\r\n")
     );
     assert_eq!(
         header(&request, "authorization"),
@@ -538,12 +538,12 @@ fn a_grant_token_refusal_yields_exactly_the_reason_cloud_names() {
             &pinned
         )
         .unwrap_err(),
-        GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)
+        GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)
     );
     for (reason, refusal) in [
         ("unauthorized", GrantTokenRefusal::Unauthorized),
         ("revoked", GrantTokenRefusal::Revoked),
-        ("reconnect_required", GrantTokenRefusal::ReconnectRequired),
+        ("needs_attention", GrantTokenRefusal::NeedsAttention),
         (
             "provider_unavailable",
             GrantTokenRefusal::ProviderUnavailable,
@@ -564,7 +564,7 @@ fn a_grant_token_refusal_yields_exactly_the_reason_cloud_names() {
             GrantTokenFailure::Refused(refusal)
         );
     }
-    let unknown = r#"{"schemaVersion":1,"reason":"stale_generation"}"#;
+    let unknown = r#"{"schemaVersion":1,"reason":"reconnect_required"}"#;
     assert_eq!(
         answer_grant_token(
             "409 Conflict",
@@ -638,10 +638,10 @@ fn a_grant_token_answer_of_another_shape_or_an_unusable_token_is_invalid() {
 }
 
 /// The pinned provider-list wire of
-/// `cli/tests/fixtures/runner-grant-providers/v1/`.
+/// `cli/tests/fixtures/runner-credential-providers/v1/`.
 fn grant_providers_fixture(name: &str) -> String {
     let path = format!(
-        "{}/../../tests/fixtures/runner-grant-providers/v1/{name}",
+        "{}/../../tests/fixtures/runner-credential-providers/v1/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(path).unwrap()
@@ -704,7 +704,7 @@ fn a_provider_list_request_posts_the_pinned_body_and_reads_each_listed_provider(
     assert!(
         request
             .head
-            .starts_with("POST /v1/runner/grants/providers HTTP/1.1\r\n")
+            .starts_with("POST /v1/runner/credentials/oauth-providers HTTP/1.1\r\n")
     );
     assert_eq!(
         header(&request, "authorization"),
@@ -938,7 +938,7 @@ fn a_token_service_list_request_posts_the_pinned_body_and_reads_each_token_servi
     assert!(
         request
             .head
-            .starts_with("POST /v1/runner/integrations/providers HTTP/1.1\r\n")
+            .starts_with("POST /v1/runner/credentials/token-providers HTTP/1.1\r\n")
     );
     assert_eq!(
         header(&request, "authorization"),
@@ -1345,13 +1345,13 @@ fn credential_sources_request() -> CredentialSourcesRequest {
         sources: vec![
             entry(
                 AgentLoginProvider::ClaudeCode,
-                CredentialSource::Grant,
+                CredentialSource::Credential,
                 None,
                 Some(AGENT_LOGIN),
             ),
             entry(
                 AgentLoginProvider::Codex,
-                CredentialSource::Grant,
+                CredentialSource::Credential,
                 None,
                 None,
             ),
@@ -1363,7 +1363,7 @@ fn credential_sources_request() -> CredentialSourcesRequest {
             ),
             entry(
                 AgentLoginProvider::Gitlab,
-                CredentialSource::Grant,
+                CredentialSource::Credential,
                 Some(GRANT_ID),
                 None,
             ),
@@ -1409,10 +1409,10 @@ fn a_credential_source_report_posts_the_closed_body_and_a_204_records_it() {
             "bootId": BOOT,
             "assignmentId": ASSIGNMENT,
             "sources": [
-                {"provider": "claude_code", "source": "grant", "agentLoginId": AGENT_LOGIN},
-                {"provider": "codex", "source": "grant"},
+                {"provider": "claude_code", "source": "credential", "credentialId": AGENT_LOGIN},
+                {"provider": "codex", "source": "credential"},
                 {"provider": "github", "source": "host"},
-                {"provider": "gitlab.com", "source": "grant", "grantId": GRANT_ID},
+                {"provider": "gitlab.com", "source": "credential", "credentialId": GRANT_ID},
             ],
         })
     );
@@ -1452,11 +1452,11 @@ fn a_credential_source_report_names_each_token_service_after_the_providers_by_it
             "bootId": BOOT,
             "assignmentId": ASSIGNMENT,
             "sources": [
-                {"provider": "claude_code", "source": "grant", "agentLoginId": AGENT_LOGIN},
-                {"provider": "codex", "source": "grant"},
+                {"provider": "claude_code", "source": "credential", "credentialId": AGENT_LOGIN},
+                {"provider": "codex", "source": "credential"},
                 {"provider": "github", "source": "host"},
-                {"provider": "gitlab.com", "source": "grant", "grantId": GRANT_ID},
-                {"provider": "mergify", "source": "token", "integrationTokenId": INTEGRATION_TOKEN_ID},
+                {"provider": "gitlab.com", "source": "credential", "credentialId": GRANT_ID},
+                {"provider": "mergify", "source": "token", "credentialId": INTEGRATION_TOKEN_ID},
                 {"provider": "buildkite", "source": "host"},
             ],
         })
@@ -1464,13 +1464,13 @@ fn a_credential_source_report_names_each_token_service_after_the_providers_by_it
 }
 
 #[test]
-fn a_credential_source_report_names_githubs_org_connection_by_its_connection_authorization() {
+fn a_credential_source_report_names_githubs_org_integration_by_its_connection_authorization() {
     let (endpoint, request, server) =
         test_server::respond_once("204 No Content", "Cache-Control: private, no-store\r\n", "");
     let mut report = credential_sources_request();
     report.sources[2] = ReportedSource {
         provider: AgentLoginProvider::Github,
-        source: CredentialSource::OrgConnection,
+        source: CredentialSource::OrgIntegration,
         grant_id: None,
         connection_authorization_id: Some(CONNECTION_AUTHORIZATION_ID.to_owned()),
         agent_login_id: None,
@@ -1485,14 +1485,14 @@ fn a_credential_source_report_names_githubs_org_connection_by_its_connection_aut
         body["sources"][2],
         serde_json::json!({
             "provider": "github",
-            "source": "org_connection",
-            "connectionAuthorizationId": CONNECTION_AUTHORIZATION_ID,
+            "source": "org_integration",
+            "authorizationId": CONNECTION_AUTHORIZATION_ID,
         })
     );
     // Every other entry is as it is without one.
     assert_eq!(
         body["sources"][3],
-        serde_json::json!({"provider": "gitlab.com", "source": "grant", "grantId": GRANT_ID})
+        serde_json::json!({"provider": "gitlab.com", "source": "credential", "credentialId": GRANT_ID})
     );
 }
 
@@ -1556,10 +1556,10 @@ fn delivery_refuses_an_answer_for_another_generation_or_with_unusable_material()
             r#""recordSchemaVersion":1,"extra":1"#,
         ),
         format!(
-            r#"{{"schemaVersion":1,"provider":"codex","agentLoginId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1,"material":"not base64!"}}"#
+            r#"{{"schemaVersion":1,"provider":"codex","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1,"material":"not base64!"}}"#
         ),
         format!(
-            r#"{{"schemaVersion":1,"provider":"codex","agentLoginId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1,"material":""}}"#
+            r#"{{"schemaVersion":1,"provider":"codex","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1,"material":""}}"#
         ),
     ] {
         assert_eq!(

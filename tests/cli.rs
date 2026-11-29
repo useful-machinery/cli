@@ -2223,7 +2223,7 @@ const RUNNER_DOCTOR_OPT_IN_CHECKS: [&str; 5] = [
     "execution.harness.pi-json-v1",
     "execution.harness.claude-code-stream-json-v1",
     "execution.harness.codex-app-server-v1",
-    "credentials.agent-logins",
+    "credentials.readiness",
     "environment.disk-space",
 ];
 
@@ -2372,7 +2372,7 @@ fn runner_doctor_reports_schema_one_json() {
                     "id": "execution.harness.codex-app-server-v1",
                     "title": "CodexAppServerV1 installation"
                 },
-                {"id": "credentials.agent-logins", "title": "Agent logins"},
+                {"id": "credentials.readiness", "title": "Credential readiness"},
                 {"id": "environment.disk-space", "title": "Disk space"}
             ],
             "summary": {
@@ -2452,7 +2452,7 @@ fn record_codex_readiness(directory: &Path, state: &str) {
     fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [
                 {"provider": "codex", "state": state},
@@ -2474,7 +2474,7 @@ fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
         &runner_directory,
         "https://not-a-websocket.example.test/v1/runner/connect",
     );
-    let check = ["runner", "doctor", "--check", "credentials.agent-logins"];
+    let check = ["runner", "doctor", "--check", "credentials.readiness"];
 
     let with_config = [check.as_slice(), &["--config", &config_path]].concat();
     let unknown = run(&with_config);
@@ -2486,12 +2486,12 @@ fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
     assert_eq!(failed.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&failed.stdout);
     assert!(stdout.contains("code: unsupported_target"), "{stdout}");
-    // Each provider's availability and next action.
+    // Each provider's runner state and next action.
     let codex = stdout
         .lines()
-        .find(|line| line.trim_start().starts_with("codex login:"))
+        .find(|line| line.trim_start().starts_with("codex credential:"))
         .unwrap_or_else(|| panic!("{stdout}"));
-    assert!(codex.contains("delivery_failed"), "{stdout}");
+    assert!(codex.contains("runner state not_delivered"), "{stdout}");
     assert!(codex.contains("check_target"), "{stdout}");
     assert!(failed.stderr.is_empty());
 
@@ -2499,13 +2499,13 @@ fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
     assert_eq!(json.status.code(), Some(1));
     let report: serde_json::Value =
         serde_json::from_slice(&json.stdout).expect("runner doctor report should be JSON");
-    assert_eq!(report["checks"][0]["id"], "credentials.agent-logins");
+    assert_eq!(report["checks"][0]["id"], "credentials.readiness");
     assert_eq!(report["checks"][0]["status"], "fail");
     assert_eq!(report["checks"][0]["code"], "unsupported_target");
     assert_eq!(report["checks"][0]["details"]["provider"], "codex");
     assert_eq!(
-        report["checks"][0]["details"]["codex_availability"],
-        "delivery_failed"
+        report["checks"][0]["details"]["codex_runner_state"],
+        "not_delivered"
     );
     assert_eq!(
         report["checks"][0]["details"]["codex_next_action"],
@@ -2524,7 +2524,7 @@ fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
         serde_json::from_slice(&json.stdout).expect("runner doctor report should be JSON");
     assert_eq!(report["checks"][0]["code"], "ok");
     assert_eq!(
-        report["checks"][0]["details"]["codex_availability"],
+        report["checks"][0]["details"]["codex_runner_state"],
         "not_delivered"
     );
     assert_eq!(
@@ -2532,7 +2532,7 @@ fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
         "resolve_service_login"
     );
 
-    record_codex_readiness(runner_directory.path(), "ready");
+    record_codex_readiness(runner_directory.path(), "delivered");
     let passed = run(&with_config);
     assert!(passed.status.success());
     // The check never reads the runner state, so its credential cannot reach the report.

@@ -165,8 +165,8 @@ fn write_project_human(deployment: &str, heading: &str, project: &Project) -> an
             if let Some(installation) = &repository.installation_binding_id {
                 writeln!(stdout, "installation: {installation}")?;
             }
-            if let Some(connection) = &repository.gitlab_connection_id {
-                writeln!(stdout, "GitLab connection: {connection}")?;
+            if let Some(connection) = &repository.gitlab_integration_id {
+                writeln!(stdout, "GitLab integration: {connection}")?;
             }
             if let Some(instance_url) = &repository.instance_url {
                 writeln!(stdout, "GitLab instance: {instance_url}")?;
@@ -380,7 +380,7 @@ impl Failure {
         ProjectFailure::RepositoryUnavailable => (
             "repository_unavailable",
             None,
-            "error: selected GitLab repository or branch is unavailable\n\nCheck the GitLab connection, selection, and branch before retrying.".to_owned(),
+            "error: selected GitLab repository or branch is unavailable\n\nCheck the GitLab integration, selection, and branch before retrying.".to_owned(),
             OutcomeClass::GeneralFailure,
         ),
         ProjectFailure::ProjectArchived => (

@@ -219,10 +219,11 @@ fn list_passes_through_an_identity_grant_and_prints_its_state_and_id() {
     let grant = serde_json::json!({
         "id": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
         "provider": "github",
-        "state": "active"
+        "state": "needs_attention",
+        "reason": "refused"
     });
     let mut granted = identity(CURRENT_IDENTITY_ID, "https://github.com", "12345", true);
-    granted["grant"] = grant.clone();
+    granted["credential"] = grant.clone();
     let ungranted = identity(
         LINKED_IDENTITY_ID,
         "https://work.example/",
@@ -248,17 +249,24 @@ fn list_passes_through_an_identity_grant_and_prints_its_state_and_id() {
         assert!(output.stderr.is_empty());
         if json {
             let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(result["items"][0]["grant"], grant);
-            assert!(result["items"][1].get("grant").is_none());
+            assert_eq!(result["items"][0]["credential"], grant);
+            assert!(result["items"][1].get("credential").is_none());
         } else {
             let text = String::from_utf8(output.stdout).unwrap();
             let lines = text
                 .lines()
-                .filter(|line| line.starts_with("grant:"))
+                .filter(|line| line.starts_with("credential:"))
                 .collect::<Vec<_>>();
-            assert_eq!(lines, ["grant: active (pgr_01k0z6r1w8f4jy2m7q9v3x5abc)"]);
+            assert_eq!(
+                lines,
+                ["credential: needs_attention (pgr_01k0z6r1w8f4jy2m7q9v3x5abc)"]
+            );
             let first_block = text.split("── identity ──").nth(1).unwrap();
-            assert!(first_block.contains("grant: active (pgr_01k0z6r1w8f4jy2m7q9v3x5abc)"));
+            assert!(
+                first_block
+                    .contains("credential: needs_attention (pgr_01k0z6r1w8f4jy2m7q9v3x5abc)")
+            );
+            assert!(first_block.contains("credential reason: refused"));
         }
         server.finish();
     }
@@ -272,7 +280,7 @@ fn list_passes_through_an_identity_grant_of_any_provider() {
         "state": "active"
     });
     let mut granted = identity(CURRENT_IDENTITY_ID, "https://example.test", "12345", true);
-    granted["grant"] = grant.clone();
+    granted["credential"] = grant.clone();
     let (server, _directory, path) =
         prepared_identity_command(vec![identity_page(serde_json::json!([granted]), None)]);
     let environment =
@@ -294,7 +302,7 @@ fn list_passes_through_an_identity_grant_of_any_provider() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["items"][0]["grant"], grant);
+    assert_eq!(result["items"][0]["credential"], grant);
     let request = server.finish().pop().unwrap();
     assert!(
         request.starts_with("GET /api/v1/me/identities?vocabulary=2 HTTP/1.1\r\n"),

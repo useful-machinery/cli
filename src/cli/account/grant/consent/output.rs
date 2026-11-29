@@ -12,7 +12,8 @@ use super::super::github_app_alternative;
 use super::super::projection::grant_provider;
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
-    Grant, GrantFailure, GrantSession, GrantSessionReason, GrantSessionStatus, GrantState,
+    CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, Grant, GrantFailure,
+    GrantSession, GrantSessionReason, GrantSessionStatus, GrantState,
 };
 
 /// A grant as the CLI presents it: the model's named fields only, enums as their wire
@@ -24,7 +25,12 @@ pub(in crate::cli) struct GrantView<'a> {
     identity_id: &'a str,
     provider: &'a str,
     scopes: &'a [String],
-    state: &'static str,
+    state: GrantState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<CredentialReason>,
+    owner: CredentialOwner,
+    custody: CredentialCustody,
+    audience: CredentialAudience,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_used_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,11 +47,11 @@ impl<'a> GrantView<'a> {
             identity_id: &grant.identity_id,
             provider: grant_provider(grant),
             scopes: &grant.scopes,
-            state: match grant.state {
-                GrantState::ProviderGrantStateActive => "active",
-                GrantState::ProviderGrantStateReconnectRequired => "reconnect_required",
-                GrantState::ProviderGrantStateRevoked => "revoked",
-            },
+            state: grant.state,
+            reason: grant.reason,
+            owner: grant.owner,
+            custody: grant.custody,
+            audience: grant.audience,
             last_used_at: grant.last_used_at.as_deref(),
             access_expires_at: grant.access_expires_at.as_deref(),
             refresh_expires_at: grant.refresh_expires_at.as_deref(),
@@ -54,7 +60,7 @@ impl<'a> GrantView<'a> {
     }
 
     pub(in crate::cli) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
-        writeln!(output, "grant: {}", self.id)?;
+        writeln!(output, "credential: {}", self.id)?;
         writeln!(output, "identity: {}", self.identity_id)?;
         writeln!(output, "provider: {}", self.provider)?;
         if self.scopes.is_empty() {
@@ -63,6 +69,12 @@ impl<'a> GrantView<'a> {
             writeln!(output, "scopes: {}", self.scopes.join(", "))?;
         }
         writeln!(output, "state: {}", self.state)?;
+        if let Some(reason) = self.reason {
+            writeln!(output, "reason: {reason}")?;
+        }
+        writeln!(output, "owner: {}", self.owner)?;
+        writeln!(output, "custody: {}", self.custody)?;
+        writeln!(output, "audience: {}", self.audience)?;
         for (key, value) in [
             ("last used", self.last_used_at),
             ("access expires", self.access_expires_at),
@@ -78,33 +90,33 @@ impl<'a> GrantView<'a> {
 
 /// A grant operation's failure as the member reads it.
 pub(in crate::cli) fn report(deployment: &str, failure: &GrantFailure) -> ApiFailureReport {
-    const SUBJECT: &str = "provider grant";
+    const SUBJECT: &str = "OAuth credential";
     match failure {
         GrantFailure::Unauthenticated => ApiFailureReport::unauthenticated(SUBJECT),
         GrantFailure::Forbidden => ApiFailureReport::forbidden(SUBJECT),
         GrantFailure::InvalidInput => ApiFailureReport::new(
             "invalid_input",
-            "error: provider grant request rejected by the deployment",
-            "Check the grant ID, --limit and --cursor values.",
+            "error: OAuth credential request rejected by the deployment",
+            "Check the credential ID, --limit and --cursor values.",
             OutcomeClass::GeneralFailure,
         ),
         GrantFailure::NotFound => ApiFailureReport::new(
             "not_found",
-            "error: provider grant not found",
-            "List your grants:\n  useful account integration list",
+            "error: OAuth credential not found",
+            "List your credentials:\n  useful account credential list",
             OutcomeClass::GeneralFailure,
         ),
         GrantFailure::IdempotencyConflict => ApiFailureReport::idempotency_conflict(SUBJECT),
         GrantFailure::ConsentInProgress => ApiFailureReport::new(
             "consent_in_progress",
             "error: a consent for this provider is already in progress",
-            "Finish that consent or wait for it to expire, then list your grants:\n  useful account integration list",
+            "Finish that consent or wait for it to expire, then list your credentials:\n  useful account credential list",
             OutcomeClass::GeneralFailure,
         ),
         GrantFailure::ProviderUnavailable => ApiFailureReport::new(
             "provider_unavailable",
-            "error: this deployment does not serve grants for that provider",
-            "Ask the deployment operator which providers it serves grants for.",
+            "error: this deployment does not serve credentials for that provider",
+            "Ask the deployment operator which providers it serves credentials for.",
             OutcomeClass::Unreachable,
         ),
         GrantFailure::RateLimited { retry_after } => {
@@ -118,7 +130,7 @@ pub(in crate::cli) fn report(deployment: &str, failure: &GrantFailure) -> ApiFai
 }
 
 /// The provider a consent asks: as its wire name, which a start request names, and as its name in
-/// prose; and the grant `useful account integration reconnect` named, when that command started the
+/// prose; and the grant `useful account credential reconnect` named, when that command started the
 /// consent, which the remedy of a consent that did not complete names.
 #[derive(Clone, Copy)]
 pub(in crate::cli) struct ConsentProvider<'a> {
@@ -149,8 +161,8 @@ impl<'a> ConsentProvider<'a> {
     /// `create` of the provider, which `create` makes when the member holds none.
     fn command(self) -> String {
         match self.reconnects {
-            Some(grant) => format!("useful account integration reconnect {grant}"),
-            None => format!("useful account integration connect {}", self.name),
+            Some(grant) => format!("useful account credential reconnect {grant}"),
+            None => format!("useful account credential connect {}", self.name),
         }
     }
 
@@ -196,8 +208,10 @@ struct ConsentEvent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "credential")]
     grant: Option<&'a GrantView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "credentialId")]
     grant_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
@@ -257,7 +271,7 @@ impl<'a> SessionView<'a> {
             authorization_url: session.authorization_url.as_deref(),
             expires_at: &session.expires_at,
             reason: session.reason_code,
-            grant: session.result_grant.as_deref().map(GrantView::new),
+            grant: session.result_credential.as_deref().map(GrantView::new),
         }
     }
 
@@ -267,7 +281,7 @@ impl<'a> SessionView<'a> {
     }
 
     pub(super) fn is_pending(&self) -> bool {
-        self.status == GrantSessionStatus::ProviderGrantSessionStatusPending
+        self.status == GrantSessionStatus::ProviderCredentialSessionStatusPending
     }
 
     /// Where the member approves a pending consent.
@@ -289,7 +303,7 @@ impl<'a> SessionView<'a> {
             return Ok(ExitCode::Success);
         }
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "! Provider grant consent awaits your approval.")?;
+        writeln!(stdout, "! OAuth credential consent awaits your approval.")?;
         self.write_fields(&mut stdout, deployment)?;
         if let Some(url) = self.authorization_url {
             writeln!(
@@ -310,14 +324,16 @@ impl<'a> SessionView<'a> {
         json: bool,
     ) -> anyhow::Result<ExitCode> {
         let (outcome, verdict) = match self.status {
-            GrantSessionStatus::ProviderGrantSessionStatusPending => {
+            GrantSessionStatus::ProviderCredentialSessionStatusPending => {
                 return self.write_pending(deployment, json);
             }
-            GrantSessionStatus::ProviderGrantSessionStatusCompleted => ("completed", None),
-            GrantSessionStatus::ProviderGrantSessionStatusFailed => ("failed", Some("failed")),
-            GrantSessionStatus::ProviderGrantSessionStatusExpired => ("expired", Some("expired")),
-            GrantSessionStatus::ProviderGrantSessionStatusRecoveryRequired => {
-                ("recovery_required", Some("needs recovery"))
+            GrantSessionStatus::ProviderCredentialSessionStatusCompleted => ("completed", None),
+            GrantSessionStatus::ProviderCredentialSessionStatusFailed => ("failed", Some("failed")),
+            GrantSessionStatus::ProviderCredentialSessionStatusExpired => {
+                ("expired", Some("expired"))
+            }
+            GrantSessionStatus::ProviderCredentialSessionStatusNeedsAttention => {
+                ("needs_attention", Some("needs attention"))
             }
         };
         let code = if verdict.is_some() {
@@ -341,22 +357,22 @@ impl<'a> SessionView<'a> {
         }
         match (verdict, &self.grant) {
             (None, Some(grant)) => {
-                writeln!(stdout, "✓ Provider grant created.")?;
+                writeln!(stdout, "✓ OAuth credential created.")?;
                 grant.write_human(&mut stdout)?;
                 writeln!(stdout, "deployment: {deployment}")?;
             }
             (None, None) => {
-                writeln!(stdout, "✓ Provider grant consent completed.")?;
+                writeln!(stdout, "✓ OAuth credential consent completed.")?;
                 self.write_fields(&mut stdout, deployment)?;
             }
             (Some(verdict), _) => {
                 match self.reason {
                     Some(reason) => writeln!(
                         stdout,
-                        "✗ Provider grant consent {verdict}: {}.",
+                        "✗ OAuth credential consent {verdict}: {}.",
                         self.reason_words(reason)
                     )?,
-                    None => writeln!(stdout, "✗ Provider grant consent {verdict}.")?,
+                    None => writeln!(stdout, "✗ OAuth credential consent {verdict}.")?,
                 }
                 self.write_fields(&mut stdout, deployment)?;
                 writeln!(stdout, "\n{}", self.remedy())?;
@@ -387,7 +403,7 @@ impl<'a> SessionView<'a> {
     fn remedy(&self) -> String {
         let ConsentProvider { name, title, .. } = self.provider;
         match self.reason {
-            Some(GrantSessionReason::ProviderGrantSessionReasonCodeSubjectMismatch) => {
+            Some(GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch) => {
                 let cannot = format!("Consenting again as that {title} user cannot succeed.");
                 if github_app_alternative(name).is_some() {
                     cannot
@@ -405,27 +421,27 @@ impl<'a> SessionView<'a> {
     fn reason_words(&self, reason: GrantSessionReason) -> String {
         let provider = self.provider.title;
         match reason {
-            GrantSessionReason::ProviderGrantSessionReasonCodeConsentDenied => {
+            GrantSessionReason::ProviderCredentialSessionReasonCodeConsentDenied => {
                 format!("access was denied at {provider}")
             }
-            GrantSessionReason::ProviderGrantSessionReasonCodeSessionExpired => {
+            GrantSessionReason::ProviderCredentialSessionReasonCodeSessionExpired => {
                 "the consent expired before it was approved".to_owned()
             }
-            GrantSessionReason::ProviderGrantSessionReasonCodeOwnerAuthorityLost => {
+            GrantSessionReason::ProviderCredentialSessionReasonCodeOwnerAuthorityLost => {
                 "your account can no longer complete it".to_owned()
             }
-            GrantSessionReason::ProviderGrantSessionReasonCodeSubjectMismatch => {
+            GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch => {
                 format!(
                     "the {provider} user you approved as is linked to another Useful Machinery account"
                 )
             }
-            GrantSessionReason::ProviderGrantSessionReasonCodeExchangeFailed => {
-                format!("{provider} did not issue the grant")
+            GrantSessionReason::ProviderCredentialSessionReasonCodeExchangeFailed => {
+                format!("{provider} did not issue the credential")
             }
-            GrantSessionReason::ProviderGrantSessionReasonCodeExchangeAmbiguous => {
+            GrantSessionReason::ProviderCredentialSessionReasonCodeExchangeAmbiguous => {
                 format!("the answer from {provider} could not be confirmed")
             }
-            GrantSessionReason::ProviderGrantSessionReasonCodeLinkLimitReached => {
+            GrantSessionReason::ProviderCredentialSessionReasonCodeLinkLimitReached => {
                 "your account has reached its limit of linked identities".to_owned()
             }
         }
@@ -434,15 +450,21 @@ impl<'a> SessionView<'a> {
 
 const fn reason_code(reason: GrantSessionReason) -> &'static str {
     match reason {
-        GrantSessionReason::ProviderGrantSessionReasonCodeConsentDenied => "consent_denied",
-        GrantSessionReason::ProviderGrantSessionReasonCodeSessionExpired => "session_expired",
-        GrantSessionReason::ProviderGrantSessionReasonCodeOwnerAuthorityLost => {
+        GrantSessionReason::ProviderCredentialSessionReasonCodeConsentDenied => "consent_denied",
+        GrantSessionReason::ProviderCredentialSessionReasonCodeSessionExpired => "session_expired",
+        GrantSessionReason::ProviderCredentialSessionReasonCodeOwnerAuthorityLost => {
             "owner_authority_lost"
         }
-        GrantSessionReason::ProviderGrantSessionReasonCodeSubjectMismatch => "subject_mismatch",
-        GrantSessionReason::ProviderGrantSessionReasonCodeExchangeFailed => "exchange_failed",
-        GrantSessionReason::ProviderGrantSessionReasonCodeExchangeAmbiguous => "exchange_ambiguous",
-        GrantSessionReason::ProviderGrantSessionReasonCodeLinkLimitReached => "link_limit_reached",
+        GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch => {
+            "subject_mismatch"
+        }
+        GrantSessionReason::ProviderCredentialSessionReasonCodeExchangeFailed => "exchange_failed",
+        GrantSessionReason::ProviderCredentialSessionReasonCodeExchangeAmbiguous => {
+            "exchange_ambiguous"
+        }
+        GrantSessionReason::ProviderCredentialSessionReasonCodeLinkLimitReached => {
+            "link_limit_reached"
+        }
     }
 }
 
@@ -463,13 +485,13 @@ pub(super) fn write_consent_failure(
                 .clone_into(&mut report.remedy);
         }
         (GrantFailure::NotFound, Some(_)) => {
-            report.summary = "error: provider grant consent not found".to_owned();
+            report.summary = "error: OAuth credential consent not found".to_owned();
             report.remedy = provider.remedy();
         }
         (GrantFailure::InvalidInput, _) => "Check the provider.".clone_into(&mut report.remedy),
         (GrantFailure::ProviderUnavailable, _) => {
             report.summary = format!(
-                "error: this deployment does not serve grants for {} yet",
+                "error: this deployment does not serve credentials for {} yet",
                 provider.title
             );
             alternative = github_app_alternative(provider.name);
@@ -531,7 +553,7 @@ fn write_alternative(output: &mut impl Write, alternative: Option<&str>) -> io::
     }
 }
 
-/// Reports, after the consent's own result, that the consent `useful account integration reconnect`
+/// Reports, after the consent's own result, that the consent `useful account credential reconnect`
 /// ran was given as another account than the one the grant `named` is linked to: the consent made
 /// or renewed the grant `made`, and `named` is as it was. Under `--json` it is one more event, with
 /// outcome `not_reconnected` and the named grant's ID; the consent's result before it carries the
@@ -554,10 +576,10 @@ pub(in crate::cli) fn write_not_reconnected(
         let mut stderr = io::stderr().lock();
         writeln!(
             stderr,
-            "error: grant {named} was not reconnected: the consent was given as another {} account\n\
-             grant made: {made}\n\n\
-             Consent as the account integration {named} is linked to:\n  \
-             useful account integration reconnect {named}",
+            "error: credential {named} was not reconnected: the consent was given as another {} account\n\
+             credential made: {made}\n\n\
+             Consent as the account credential {named} is linked to:\n  \
+             useful account credential reconnect {named}",
             provider.title
         )?;
     }
@@ -580,7 +602,7 @@ pub(super) fn write_consent_stopped(
     let mut stderr = io::stderr().lock();
     writeln!(
         stderr,
-        "error: provider grant consent {}",
+        "error: OAuth credential consent {}",
         outcome.replace('_', " ")
     )?;
     if let Some(id) = session_id {
@@ -588,11 +610,11 @@ pub(super) fn write_consent_stopped(
     }
     writeln!(
         stderr,
-        "\nList your grants before starting another consent:\n  useful account integration list"
+        "\nList your credentials before starting another consent:\n  useful account credential list"
     )?;
     Ok(())
 }
 
 fn write_json_line(value: &impl Serialize) -> anyhow::Result<()> {
-    super::super::super::super::write_json_line(value).context("write JSON provider grant event")
+    super::super::super::super::write_json_line(value).context("write JSON OAuth credential event")
 }

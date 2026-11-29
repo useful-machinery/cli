@@ -22,7 +22,7 @@ pub struct WorkflowProblemDetail {
     pub current_revision: Option<i32>,
     #[serde(rename = "bindingKey", skip_serializing_if = "Option::is_none")]
     pub binding_key: Option<String>,
-    /// The integration a `binding-missing` or `binding-unresolved` refusal is about; with `bindingKey` naming the binding under it, alone when the integration itself is at fault. A `definition-not-startable` refusal whose `startCheck` is `connection` names here the integration whose account is not active, with no `bindingKey`.
+    /// The integration a `binding-missing` or `binding-unresolved` refusal is about; with `bindingKey` naming the binding under it, alone when the integration itself is at fault. A `definition-not-startable` refusal whose `startCheck` is `integration` names here the integration whose account is not active, with no `bindingKey`.
     #[serde(rename = "integration", skip_serializing_if = "Option::is_none")]
     pub integration: Option<String>,
     #[serde(rename = "startCheck", skip_serializing_if = "Option::is_none")]
@@ -68,8 +68,8 @@ impl WorkflowProblemDetail {
 pub enum StartCheck {
     #[serde(rename = "execution-principal")]
     WorkflowStartCheckExecutionPrincipal,
-    #[serde(rename = "connection")]
-    WorkflowStartCheckConnection,
+    #[serde(rename = "integration")]
+    WorkflowStartCheckIntegration,
     #[serde(rename = "trigger")]
     WorkflowStartCheckTrigger,
 }

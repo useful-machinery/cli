@@ -23,10 +23,10 @@ pub struct LinearEvaluation {
     pub trigger_id: String,
     #[serde(rename = "configurationVersion")]
     pub configuration_version: i32,
-    #[serde(rename = "connectionId")]
-    pub connection_id: String,
-    #[serde(rename = "grantId")]
-    pub grant_id: String,
+    #[serde(rename = "integrationId")]
+    pub integration_id: String,
+    #[serde(rename = "credentialId")]
+    pub credential_id: String,
     #[serde(rename = "acceptedAt")]
     pub accepted_at: String,
     #[serde(rename = "expiresAt")]
@@ -62,8 +62,8 @@ impl LinearEvaluation {
         id: String,
         trigger_id: String,
         configuration_version: i32,
-        connection_id: String,
-        grant_id: String,
+        integration_id: String,
+        credential_id: String,
         accepted_at: String,
         expires_at: String,
         state: State,
@@ -77,8 +77,8 @@ impl LinearEvaluation {
             id,
             trigger_id,
             configuration_version,
-            connection_id,
-            grant_id,
+            integration_id,
+            credential_id,
             accepted_at,
             expires_at,
             state,

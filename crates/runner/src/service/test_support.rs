@@ -3229,7 +3229,7 @@ esac
         cloud.answer_grant_token(
             AgentLoginProvider::Gitlab,
             FakeGrantToken::Fail(GrantTokenFailure::Refused(
-                GrantTokenRefusal::ReconnectRequired,
+                GrantTokenRefusal::NeedsAttention,
             )),
         );
         let (recorder, capture) = crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");

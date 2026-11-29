@@ -1,4 +1,4 @@
-//! The member's grants of both kinds under `/v1/me/grants`, over the generated principals
+//! The member's grants of both kinds under `/v1/me/provider-credentials`, over the generated principals
 //! client.
 //!
 //! Responses decode leniently into the generated models, which name no material, so nothing
@@ -22,22 +22,22 @@ use super::resource::{
 };
 use super::{HttpTransportPolicy, UnreachableCategory, problem};
 
-pub type MemberGrant = models::Grant;
-pub type MemberGrantList = models::GrantList;
-pub type MemberGrantAuthorization = models::GrantAuthorization;
-pub type MemberGrantKind = models::grant::Kind;
-pub type MemberGrantState = models::grant::State;
+pub type MemberGrant = models::ProviderCredential;
+pub type MemberGrantList = models::ProviderCredentialList;
+pub type MemberGrantAuthorization = models::ProviderCredentialAuthorization;
+pub type MemberGrantKind = models::provider_credential::Kind;
+pub type MemberGrantState = models::CredentialState;
 // A native grant's exchange with a runner and its ended authorizations are the agent-login
 // models the grant carries unchanged.
-pub type GrantReport = models::AgentLoginReport;
-pub type GrantEndedAuthorization = models::AgentLoginEndedAuthorization;
+pub type GrantReport = models::CredentialReport;
+pub type GrantEndedAuthorization = models::CredentialEndedAuthorization;
 
 impl MemberGrantKind {
     /// The kind's wire name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::GrantKindOAuth => "oauth",
-            Self::GrantKindNative => "native",
+            Self::ProviderCredentialKindOAuth => "oauth",
+            Self::ProviderCredentialKindNative => "native",
         }
     }
 }
@@ -85,9 +85,9 @@ impl MemberGrantProvider {
         match self {
             Self::GrantProviderGithub
             | Self::GrantProviderGitlabCom
-            | Self::GrantProviderLinear => MemberGrantKind::GrantKindOAuth,
+            | Self::GrantProviderLinear => MemberGrantKind::ProviderCredentialKindOAuth,
             Self::GrantProviderClaudeCode | Self::GrantProviderCodex => {
-                MemberGrantKind::GrantKindNative
+                MemberGrantKind::ProviderCredentialKindNative
             }
         }
     }
@@ -97,25 +97,27 @@ impl MemberGrantState {
     /// The state's wire name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::GrantStateActive => "active",
-            Self::GrantStateReconnectRequired => "reconnect_required",
-            Self::GrantStateRevoked => "revoked",
+            Self::CredentialStateActive => "active",
+            Self::CredentialStateNeedsAttention => "needs_attention",
+            Self::CredentialStateRevoked => "revoked",
         }
     }
 }
 
-const MATERIAL_INVALID: &str = "https://api.usefulmachinery.com/problems/grant-material-invalid";
-const RUNNER_NOT_FOUND: &str = "https://api.usefulmachinery.com/problems/grant-runner-not-found";
+const MATERIAL_INVALID: &str =
+    "https://api.usefulmachinery.com/problems/credential-material-invalid";
+const RUNNER_NOT_FOUND: &str =
+    "https://api.usefulmachinery.com/problems/credential-runner-not-found";
 const RUNNER_POOL_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/grant-runner-pool-not-found";
+    "https://api.usefulmachinery.com/problems/credential-runner-pool-not-found";
 const RUNNER_POOL_UNAVAILABLE: &str =
-    "https://api.usefulmachinery.com/problems/grant-runner-pool-unavailable";
-const RUNNER_CONFLICT: &str = "https://api.usefulmachinery.com/problems/grant-runner-conflict";
+    "https://api.usefulmachinery.com/problems/credential-runner-pool-unavailable";
+const RUNNER_CONFLICT: &str = "https://api.usefulmachinery.com/problems/credential-runner-conflict";
 const ALREADY_AUTHORIZED: &str =
-    "https://api.usefulmachinery.com/problems/grant-already-authorized";
+    "https://api.usefulmachinery.com/problems/credential-already-authorized";
 const AUTHORIZATION_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/grant-authorization-not-found";
-const KIND_MISMATCH: &str = "https://api.usefulmachinery.com/problems/grant-kind-mismatch";
+    "https://api.usefulmachinery.com/problems/credential-authorization-not-found";
+const KIND_MISMATCH: &str = "https://api.usefulmachinery.com/problems/credential-kind-mismatch";
 
 /// The one runner or personal pool a member authorizes for a grant.
 #[derive(Clone, Copy, Debug)]
@@ -333,7 +335,7 @@ pub fn valid_provider_id(name: &str) -> bool {
 pub(crate) fn oauth_provider(name: &str) -> bool {
     valid_provider_id(name)
         && MemberGrantProvider::from_wire(name)
-            .is_none_or(|provider| provider.kind() == MemberGrantKind::GrantKindOAuth)
+            .is_none_or(|provider| provider.kind() == MemberGrantKind::ProviderCredentialKindOAuth)
 }
 
 /// The member's active organizations on one page, each as its ID and slug, and the cursor of
@@ -380,7 +382,11 @@ impl MemberGrantApi {
     }
 
     fn endpoint(&self, segments: &[&str]) -> String {
-        self.route(["me", "grants"].into_iter().chain(segments.iter().copied()))
+        self.route(
+            ["me", "provider-credentials"]
+                .into_iter()
+                .chain(segments.iter().copied()),
+        )
     }
 
     /// One page of the member's grants of `kind`, or of both kinds, OAuth grants first, when
@@ -392,7 +398,7 @@ impl MemberGrantApi {
         cursor: Option<&str>,
     ) -> Result<MemberGrantList, MemberGrantFailure> {
         let filter = kind.map_or("all", MemberGrantKind::as_str);
-        let page = apis::principals_api::list_grants(
+        let page = apis::principals_api::list_provider_credentials(
             &self.configuration,
             Some(filter),
             limit,
@@ -421,7 +427,7 @@ impl MemberGrantApi {
 
     /// The body of the served-providers answer, or `None` where the deployment predates the read.
     pub(crate) fn served_answer(&self) -> Result<Option<Vec<u8>>, MemberGrantFailure> {
-        let endpoint = self.route(["me", "grant-providers"]);
+        let endpoint = self.route(["me", "credential-providers"]);
         let response = receive_raw(super::generated_api_request(
             &self.configuration,
             reqwest::Method::GET,
@@ -437,7 +443,7 @@ impl MemberGrantApi {
 
     /// One of the member's grants of either kind, by its ID.
     pub fn get(&self, grant_id: &str) -> Result<MemberGrant, MemberGrantFailure> {
-        let grant = apis::principals_api::get_grant(
+        let grant = apis::principals_api::get_provider_credential(
             &self.configuration,
             grant_id,
             Some(PROVIDER_VOCABULARY),
@@ -536,7 +542,7 @@ impl MemberGrantApi {
             GrantAuthorizationTarget::Runner(id) => (Some(id), None),
             GrantAuthorizationTarget::PersonalPool(id) => (None, Some(id)),
         };
-        let body = serialize_body(&models::AuthorizeGrantRunnerRequest {
+        let body = serialize_body(&models::AuthorizeProviderCredentialRunnerRequest {
             runner_id: runner.map(str::to_owned),
             runner_pool_id: pool.map(str::to_owned),
         })?;
@@ -592,16 +598,18 @@ impl MemberGrantApi {
         material: &[u8],
         key: &str,
     ) -> Result<MemberGrant, MemberGrantFailure> {
-        use models::import_grant_request::Provider;
+        use models::import_provider_credential_request::Provider;
         let wire = match provider {
             MemberGrantProvider::GrantProviderClaudeCode => {
-                Provider::ImportGrantRequestProviderClaudeCode
+                Provider::ImportProviderCredentialRequestProviderClaudeCode
             }
-            MemberGrantProvider::GrantProviderCodex => Provider::ImportGrantRequestProviderCodex,
+            MemberGrantProvider::GrantProviderCodex => {
+                Provider::ImportProviderCredentialRequestProviderCodex
+            }
             _ => return Err(MemberGrantFailure::InvalidInput),
         };
         let material = encode_material(material);
-        let mut model = models::ImportGrantRequest::new(
+        let mut model = models::ImportProviderCredentialRequest::new(
             organization.to_owned(),
             wire,
             RECORD_SCHEMA_VERSION,
@@ -610,7 +618,7 @@ impl MemberGrantApi {
         let body = serialize_body(&model);
         model.material.zeroize();
         let endpoint = format!(
-            "{}/v1/me/grant-imports",
+            "{}/v1/me/provider-credential-imports",
             self.configuration.base_path.trim_end_matches('/')
         );
         let grant: MemberGrant = self.post(
@@ -638,8 +646,10 @@ impl MemberGrantApi {
         key: &str,
     ) -> Result<MemberGrant, MemberGrantFailure> {
         let material = encode_material(material);
-        let mut model =
-            models::ReplaceGrantMaterialRequest::new(RECORD_SCHEMA_VERSION, material.to_string());
+        let mut model = models::ReplaceProviderCredentialMaterialRequest::new(
+            RECORD_SCHEMA_VERSION,
+            material.to_string(),
+        );
         let body = serialize_body(&model);
         model.material.zeroize();
         let grant: MemberGrant = self.post(
@@ -759,8 +769,8 @@ pub(crate) fn served(body: &[u8]) -> Result<Vec<ServedGrantProvider>, MemberGran
     let mut served: Vec<ServedGrantProvider> = Vec::with_capacity(list.items.len());
     for item in list.items {
         let kind = match item.kind.as_str() {
-            "oauth" => MemberGrantKind::GrantKindOAuth,
-            "native" => MemberGrantKind::GrantKindNative,
+            "oauth" => MemberGrantKind::ProviderCredentialKindOAuth,
+            "native" => MemberGrantKind::ProviderCredentialKindNative,
             _ => continue,
         };
         let built_in = MemberGrantProvider::from_wire(&item.provider);
@@ -768,8 +778,8 @@ pub(crate) fn served(body: &[u8]) -> Result<Vec<ServedGrantProvider>, MemberGran
             return Err(invalid());
         }
         let usable = match kind {
-            MemberGrantKind::GrantKindOAuth => oauth_provider(&item.provider),
-            MemberGrantKind::GrantKindNative => built_in.is_some(),
+            MemberGrantKind::ProviderCredentialKindOAuth => oauth_provider(&item.provider),
+            MemberGrantKind::ProviderCredentialKindNative => built_in.is_some(),
         };
         if !usable {
             continue;
@@ -790,16 +800,16 @@ pub(crate) fn served(body: &[u8]) -> Result<Vec<ServedGrantProvider>, MemberGran
 /// grant's provider is a coding agent, and an OAuth grant's any other provider id.
 fn valid_grant(value: &MemberGrant) -> bool {
     let kind_members = match value.kind {
-        MemberGrantKind::GrantKindOAuth => value
+        MemberGrantKind::ProviderCredentialKindOAuth => value
             .identity_id
             .as_deref()
             .is_some_and(|id| useful_support::valid_typed_id(id, "idn_")),
-        MemberGrantKind::GrantKindNative => {
+        MemberGrantKind::ProviderCredentialKindNative => {
             value
                 .organization_id
                 .as_deref()
                 .is_some_and(|id| useful_support::valid_typed_id(id, "org_"))
-                && value.state != MemberGrantState::GrantStateReconnectRequired
+                && value.state != MemberGrantState::CredentialStateNeedsAttention
                 && value
                     .ended_authorizations
                     .iter()
@@ -808,13 +818,16 @@ fn valid_grant(value: &MemberGrant) -> bool {
         }
     };
     let authorization_kind = match value.kind {
-        MemberGrantKind::GrantKindOAuth => "pga_",
-        MemberGrantKind::GrantKindNative => "aga_",
+        MemberGrantKind::ProviderCredentialKindOAuth => "pga_",
+        MemberGrantKind::ProviderCredentialKindNative => "aga_",
     };
     let provider = match value.kind {
-        MemberGrantKind::GrantKindOAuth => oauth_provider(&value.provider),
-        MemberGrantKind::GrantKindNative => MemberGrantProvider::from_wire(&value.provider)
-            .is_some_and(|provider| provider.kind() == MemberGrantKind::GrantKindNative),
+        MemberGrantKind::ProviderCredentialKindOAuth => oauth_provider(&value.provider),
+        MemberGrantKind::ProviderCredentialKindNative => {
+            MemberGrantProvider::from_wire(&value.provider).is_some_and(|provider| {
+                provider.kind() == MemberGrantKind::ProviderCredentialKindNative
+            })
+        }
     };
     authorization_prefix(&value.id) == Some(authorization_kind)
         && provider
@@ -892,9 +905,9 @@ impl fmt::Display for MemberGrantApiError {
         match self {
             Self::InvalidEndpoint => write!(
                 f,
-                "invalid grant API endpoint; check the deployment URL and HTTP policy"
+                "invalid credential API endpoint; check the deployment URL and HTTP policy"
             ),
-            Self::BuildClient(error) => write!(f, "prepare grant networking: {error}"),
+            Self::BuildClient(error) => write!(f, "prepare credential networking: {error}"),
         }
     }
 }
@@ -922,42 +935,47 @@ mod tests {
                 &grant[..],
                 F::ProviderUnavailable,
             ),
-            (404, "grant-not-found", &grant[..], F::GrantNotFound),
+            (404, "credential-not-found", &grant[..], F::GrantNotFound),
             (
                 400,
-                "grant-material-invalid",
+                "credential-material-invalid",
                 &grant[..],
                 F::MaterialInvalid,
             ),
             (409, "quantity-limit-reached", &grant[..], F::LimitReached),
-            (404, "grant-runner-not-found", &grant[..], F::RunnerNotFound),
             (
                 404,
-                "grant-runner-pool-not-found",
+                "credential-runner-not-found",
+                &grant[..],
+                F::RunnerNotFound,
+            ),
+            (
+                404,
+                "credential-runner-pool-not-found",
                 &grant[..],
                 F::RunnerPoolNotFound,
             ),
             (
                 409,
-                "grant-runner-pool-unavailable",
+                "credential-runner-pool-unavailable",
                 &grant[..],
                 F::RunnerPoolUnavailable,
             ),
             (
                 409,
-                "grant-runner-conflict",
+                "credential-runner-conflict",
                 &grant[..],
                 F::RunnerHoldsLogin,
             ),
             (
                 409,
-                "grant-already-authorized",
+                "credential-already-authorized",
                 &grant[..],
                 F::AlreadyAuthorized,
             ),
             (
                 404,
-                "grant-authorization-not-found",
+                "credential-authorization-not-found",
                 &grant[..],
                 F::AuthorizationNotFound,
             ),
@@ -967,7 +985,7 @@ mod tests {
                 &grant[..],
                 F::IdempotencyConflict,
             ),
-            (409, "grant-kind-mismatch", &grant[..], F::InvalidInput),
+            (409, "credential-kind-mismatch", &grant[..], F::InvalidInput),
             (404, "not-found", &grant[..], invalid()),
             (
                 404,
@@ -975,7 +993,7 @@ mod tests {
                 &ORGANIZATION_PROBLEMS[..],
                 F::OrganizationNotFound,
             ),
-            (409, "grant-not-found", &grant[..], invalid()),
+            (409, "credential-not-found", &grant[..], invalid()),
         ] {
             let status = StatusCode::from_u16(status).unwrap();
             assert_eq!(
@@ -997,6 +1015,9 @@ mod tests {
             "kind": "oauth",
             "provider": "github",
             "state": "active",
+            "owner": "member",
+            "custody": "brokered",
+            "audience": "owner_runs",
             "generation": 1,
             "createdAt": "2026-11-01T09:00:00Z",
             "authorizations": [],
@@ -1013,6 +1034,8 @@ mod tests {
             "id": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
             "kind": "native",
             "provider": "codex",
+            "custody": "stored",
+            "audience": "all_runs",
             "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
             "identityId": null
         });
@@ -1061,7 +1084,7 @@ mod tests {
             (native(serde_json::json!({})), true),
             (native(serde_json::json!({"organizationId": null})), false),
             (
-                native(serde_json::json!({"state": "reconnect_required"})),
+                native(serde_json::json!({"state": "needs_attention", "reason": "refused"})),
                 false,
             ),
             (native(ended(pending.clone(), RUN)), true),
@@ -1130,12 +1153,17 @@ mod tests {
                 "kind": kind,
                 "provider": provider,
                 "state": "active",
+            "owner": "member",
+            "custody": "brokered",
+            "audience": "owner_runs",
                 "generation": 1,
                 "createdAt": "2026-11-01T09:00:00Z",
                 "authorizations": [],
                 "identityId": "idn_01k0z6r1w8f4jy2m7q9v3x5abc"
             });
             if kind == "native" {
+                grant["custody"] = "stored".into();
+                grant["audience"] = "all_runs".into();
                 grant["identityId"] = serde_json::Value::Null;
                 grant["organizationId"] = "org_01k0z6r1w8f4jy2m7q9v3x5abc".into();
             }
@@ -1147,14 +1175,16 @@ mod tests {
             assert_eq!(listed, want, "list {kind} {provider}");
             assert!(
                 request.starts_with(
-                    "GET /api/v1/me/grants?kind=all&limit=200&cursor=grants-2&vocabulary=2 "
+                    "GET /api/v1/me/provider-credentials?kind=all&limit=200&cursor=grants-2&vocabulary=2 "
                 ),
                 "{request}"
             );
             let (got, request) = read(&grant, |api| api.get(id).map(|_| ()));
             assert_eq!(got, want, "get {kind} {provider}");
             assert!(
-                request.starts_with(&format!("GET /api/v1/me/grants/{id}?vocabulary=2 ")),
+                request.starts_with(&format!(
+                    "GET /api/v1/me/provider-credentials/{id}?vocabulary=2 "
+                )),
                 "{request}"
             );
         }
@@ -1249,7 +1279,7 @@ mod tests {
     fn pool_runner_state_is_specific_to_native_grants() {
         let runner = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
         let delivery = serde_json::json!({"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"});
-        let report = serde_json::json!({"state": "ready", "generation": 1, "reportedAt": "2026-11-01T09:07:00Z"});
+        let report = serde_json::json!({"state": "delivered", "generation": 1, "reportedAt": "2026-11-01T09:07:00Z"});
         for (mut state, native_ok) in [
             (
                 serde_json::json!({"conflict": false, "delivery": delivery}),
@@ -1310,7 +1340,7 @@ mod tests {
             "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
             "createdAt": "2026-11-01T09:05:00Z",
             "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"},
-            "report": {"state": "ready", "generation": 1, "lastUse": "accepted", "lastUseAt": "2026-11-01T09:06:30Z", "reportedAt": "2026-11-01T09:07:00Z"}
+            "report": {"state": "delivered", "generation": 1, "lastUse": "accepted", "lastUseAt": "2026-11-01T09:06:30Z", "reportedAt": "2026-11-01T09:07:00Z"}
         });
         let mut ended = ended(
             serde_json::json!({"state": "pending"}),
@@ -1360,7 +1390,7 @@ mod tests {
     fn served_oauth(name: &str, display_name: Option<&str>) -> ServedGrantProvider {
         ServedGrantProvider {
             name: name.to_owned(),
-            kind: MemberGrantKind::GrantKindOAuth,
+            kind: MemberGrantKind::ProviderCredentialKindOAuth,
             display_name: display_name.map(str::to_owned),
         }
     }
@@ -1388,7 +1418,7 @@ mod tests {
                 served_oauth("acme-2.example", None),
                 ServedGrantProvider {
                     name: "codex".to_owned(),
-                    kind: MemberGrantKind::GrantKindNative,
+                    kind: MemberGrantKind::ProviderCredentialKindNative,
                     display_name: Some("Codex".to_owned()),
                 },
             ])

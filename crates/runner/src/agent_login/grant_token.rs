@@ -1558,8 +1558,8 @@ impl Asking<'_> {
                 | GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized),
             ) => AgentLoginState::NotAuthorized,
             Err(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)) => AgentLoginState::Revoked,
-            Err(GrantTokenFailure::Refused(GrantTokenRefusal::ReconnectRequired)) => {
-                AgentLoginState::ReconnectRequired
+            Err(GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)) => {
+                AgentLoginState::NeedsAttention
             }
             Err(GrantTokenFailure::Refused(GrantTokenRefusal::ProviderUnavailable)) => {
                 AgentLoginState::UnsupportedTarget

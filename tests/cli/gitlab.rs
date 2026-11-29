@@ -8,8 +8,9 @@ const SESSION: &str = "human-session-fixture";
 
 fn connection() -> serde_json::Value {
     serde_json::json!({"id":CONNECTION,"organizationId":"org_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "instanceUrl":"https://gitlab.com", "state":"credential_required", "credentialReason":"not-configured",
-        "version":3,"providerUser":null,"credential":null,"selectedRepositoryIds":[],
+        "instanceUrl":"https://gitlab.com", "state":"needs_attention",
+        "credential":super::connection::integration_credential("needs_attention", Some("unverified_authority"), "stored", "platform"),
+        "version":3,"providerUser":null,"token":null,"selectedRepositoryIds":[],
         "support":{"state":"unverified","observedVersion":null},
         "createdAt":"2026-09-05T12:00:00Z","updatedAt":"2026-09-05T12:01:00Z"})
 }
@@ -22,10 +23,11 @@ fn initial_connection() -> serde_json::Value {
 pub(super) fn active_connection() -> serde_json::Value {
     let mut value = connection();
     value["state"] = "active".into();
-    value["credentialReason"] = serde_json::Value::Null;
+    value["credential"] =
+        super::connection::integration_credential("active", None, "stored", "platform");
     value["version"] = 4.into();
     value["providerUser"] = serde_json::json!({"id":"42","username":"automation-bot"});
-    value["credential"] = serde_json::json!({"providerTokenId":"77","kind":"personal_access_token",
+    value["token"] = serde_json::json!({"providerTokenId":"77","kind":"personal_access_token",
         "accountUse":"dedicated_user","permissionProfile":"api","expiresAt":"2027-09-05T00:00:00Z",
         "validatedAt":"2026-09-05T12:02:00Z","expiryNotice":"none"});
     value
@@ -33,7 +35,8 @@ pub(super) fn active_connection() -> serde_json::Value {
 fn disconnected_connection() -> serde_json::Value {
     let mut value = connection();
     value["state"] = "disconnected".into();
-    value["credentialReason"] = serde_json::Value::Null;
+    value["credential"] =
+        super::connection::integration_credential("revoked", None, "stored", "platform");
     value["version"] = 4.into();
     value
 }
@@ -44,9 +47,9 @@ fn group_pending() -> serde_json::Value {
     value
 }
 fn candidate(state: &str) -> serde_json::Value {
-    serde_json::json!({"id":CANDIDATE,"connectionId":CONNECTION,"organizationId":"org_01k0z6r1w8f4jy2m7q9v3x5abc",
+    serde_json::json!({"id":CANDIDATE,"integrationId":CONNECTION,"organizationId":"org_01k0z6r1w8f4jy2m7q9v3x5abc",
         "instanceUrl":"https://gitlab.com","initiatorId":"prn_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "connectionVersion":3,"authorityGeneration":1,"generation":1,"kind":"personal_access_token",
+        "integrationVersion":3,"authorityGeneration":1,"generation":1,"kind":"personal_access_token",
         "accountUse":"dedicated_user","state":state,"failureCode":null,"providerUserId":if state == "verified" {Some("42")} else {None},
         "providerUsername":if state == "verified" {Some("automation-bot")} else {None},
         "previousProviderUserId":null,"previousProviderUsername":null,
@@ -76,7 +79,7 @@ const CONFIRM: [&str; 3] = [
     "42",
     "--dedicated-automation",
 ];
-/// `useful org integration connect gitlab` of the group access token in `token`, confirmed as
+/// `useful org credential connect gitlab` of the group access token in `token`, confirmed as
 /// `42`, with `args`.
 fn create_gitlab(server: &ScriptedServer, credential: &str, token: &str, args: &[&str]) -> Output {
     let create = [
@@ -89,7 +92,7 @@ fn create_gitlab(server: &ScriptedServer, credential: &str, token: &str, args: &
     ];
     run_org(server, credential, &[&create[..], &CONFIRM, args].concat())
 }
-/// `useful org integration reconnect` of `INTEGRATION` at version 3 with the group access token in
+/// `useful org credential reconnect` of `CREDENTIAL` at version 3 with the group access token in
 /// `token`, confirmed as `42`, with `args`.
 fn reconnect_gitlab(
     server: &ScriptedServer,
@@ -113,11 +116,11 @@ fn reconnect_gitlab(
         &[&reconnect[..], &CONFIRM, args].concat(),
     )
 }
-/// `useful org integration list` of GitLab's connections alone, for the organization `ORG`.
+/// `useful org credential list` of GitLab's connections alone, for the organization `ORG`.
 fn list_gitlab(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
     let list = [
         "org",
-        "integration",
+        "credential",
         "list",
         "--provider",
         "gitlab",
@@ -126,9 +129,9 @@ fn list_gitlab(server: &ScriptedServer, credential: &str, args: &[&str]) -> Outp
     ];
     run_json(server, credential, &[&list[..], args].concat())
 }
-/// `useful org integration show` of the GitLab connection `INTEGRATION` in the organization `ORG`.
+/// `useful org credential show` of the GitLab connection `CREDENTIAL` in the organization `ORG`.
 fn show_gitlab(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
-    let show = ["org", "integration", "show", CONNECTION, "--org", ORG];
+    let show = ["org", "credential", "show", CONNECTION, "--org", ORG];
     run_json(server, credential, &[&show[..], args].concat())
 }
 /// `useful org integration repository list` of the GitLab connection `INTEGRATION` in `ORG`.
@@ -144,12 +147,17 @@ const LIST_REPOSITORIES: [&str; 7] = [
 fn list_repositories(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
     run_json(server, credential, &[&LIST_REPOSITORIES[..], args].concat())
 }
-/// `useful org integration` with `args`, in the organization `ORG`.
+/// A GitLab credential or repository operation in the organization `ORG`.
 fn run_org(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
+    let group = if args.starts_with(&["repository"]) {
+        "integration"
+    } else {
+        "credential"
+    };
     run_json(
         server,
         credential,
-        &[&["org", "integration"][..], args, &["--org", ORG]].concat(),
+        &[&["org", group][..], args, &["--org", ORG]].concat(),
     )
 }
 fn run_json(server: &ScriptedServer, credential: &str, args: &[&str]) -> Output {
@@ -241,7 +249,7 @@ fn request(
 ) {
     assert!(
         request.starts_with(&format!(
-            "{method} /api/v1/organizations/{ORG}/connections/gitlab{suffix} "
+            "{method} /api/v1/organizations/{ORG}/integrations/gitlab{suffix} "
         )),
         "{request}"
     );
@@ -380,7 +388,7 @@ fn a_candidate_that_fails_verification_ends_the_command_without_cancelling_it() 
     );
     let ending = &documents[2];
     assert_eq!(ending["failureCode"], "identity-rejected");
-    assert_eq!(ending["connectionId"], CONNECTION);
+    assert_eq!(ending["integrationId"], CONNECTION);
     assert_eq!(ending["candidateId"], CANDIDATE);
     assert!(ending.get("cancellation").is_none(), "{ending}");
     let requests = server.finish();
@@ -423,7 +431,7 @@ fn an_identity_other_than_the_confirmed_one_cancels_the_candidate() {
             ["created", "submitted", "identity_mismatch"]
         );
         let ending = &documents[2];
-        assert_eq!(ending["connectionId"], CONNECTION);
+        assert_eq!(ending["integrationId"], CONNECTION);
         assert_eq!(ending["candidateId"], CANDIDATE);
         assert_eq!(ending["cancellation"], cancellation);
         assert_eq!(ending["idempotencyKey"], "mismatch-key");
@@ -450,7 +458,7 @@ fn a_wait_that_times_out_cancels_the_candidate() {
     let output = reconnect_gitlab(&server, &credential, &token, &["--timeout", "1ms"]);
     let documents = steps(&output, 1);
     assert_eq!(outcomes(&documents), ["submitted", "timed_out"]);
-    assert_eq!(documents[1]["connectionId"], CONNECTION);
+    assert_eq!(documents[1]["integrationId"], CONNECTION);
     assert_eq!(documents[1]["cancellation"], "acknowledged");
     let requests = server.finish();
     request(&requests[2], "DELETE", &candidate_path(), None, None);
@@ -469,7 +477,7 @@ fn a_signal_while_the_candidate_is_pending_cancels_it() {
         let token = token_file(&dir);
         let mut command = Command::new(crate::executable());
         command
-            .args(["org", "integration", "reconnect", CONNECTION])
+            .args(["org", "credential", "reconnect", CONNECTION])
             .args(["--expected-version", "3", "--kind", "group-access-token"])
             .args(["--token-file", &token, "--idempotency-key", "signal-key"])
             .args(CONFIRM)
@@ -500,7 +508,7 @@ fn a_signal_while_the_candidate_is_pending_cancels_it() {
         let documents = steps(&output, code);
         assert_eq!(outcomes(&documents), ["submitted", "interrupted"]);
         let ending = &documents[1];
-        assert_eq!(ending["connectionId"], CONNECTION);
+        assert_eq!(ending["integrationId"], CONNECTION);
         assert_eq!(ending["candidateId"], CANDIDATE);
         assert_eq!(ending["cancellation"], "acknowledged");
         assert_eq!(ending["idempotencyKey"], "signal-key");
@@ -542,7 +550,7 @@ fn a_confirmation_that_cannot_be_asked_is_refused_before_any_request() {
             "import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
             crate::executable().to_str().unwrap(),
             "org",
-            "integration",
+            "credential",
             "connect",
             "gitlab",
         ])
@@ -961,7 +969,7 @@ fn an_omitted_expected_version_is_read_from_the_connection_and_a_given_one_is_se
 fn active_connection_rendering_uses_only_nonsecret_metadata() {
     let mut active = active_connection();
     // A malformed upstream extension cannot turn an unknown field into CLI output.
-    active["token"] = SECRET.into();
+    active["token"]["material"] = SECRET.into();
     let (server, _dir, credential) = prepared(vec![
         super::connection::no_authorizations(),
         json_http_response("200 OK", active),
@@ -969,7 +977,7 @@ fn active_connection_rendering_uses_only_nonsecret_metadata() {
     let output = run_with_env(
         &[
             "org",
-            "integration",
+            "credential",
             "show",
             CONNECTION,
             "--org",
@@ -978,7 +986,7 @@ fn active_connection_rendering_uses_only_nonsecret_metadata() {
         ],
         &deployment_environment(&server.api_url, &credential),
     );
-    assert!(output.status.success());
+    assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
     for value in [
         "automation-bot",
@@ -1002,7 +1010,7 @@ fn human_candidate_review_shows_verified_identity_and_expiry_without_secret() {
     let token = token_file(&dir);
     let reconnect = [
         "org",
-        "integration",
+        "credential",
         "reconnect",
         CONNECTION,
         "--expected-version",
@@ -1089,7 +1097,7 @@ fn terminal_review_requires_exact_identity_and_dedication_before_activation() {
         command.args(["-c", "import os,sys; os.setsid(); fd=os.open(sys.argv[1], os.O_RDWR); os.dup2(fd, 0); os.write(1, b'R'); os.execv(sys.argv[2], sys.argv[2:])"])
             .arg(peer.to_str().unwrap())
             .arg(crate::executable())
-            .args(["org", "integration", "reconnect", CONNECTION, "--expected-version", "3",
+            .args(["org", "credential", "reconnect", CONNECTION, "--expected-version", "3",
                 "--token-file", &token, "--kind", "group-access-token", "--org", ORG,
                 "--allow-insecure-http"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1155,7 +1163,7 @@ fn terminal_review_requires_exact_identity_and_dedication_before_activation() {
 #[test]
 fn mismatched_resource_response_cannot_authorize_identity_review() {
     let mut wrong = candidate("verified");
-    wrong["connectionId"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abd".into();
+    wrong["integrationId"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abd".into();
     let (server, dir, credential) = prepared(vec![
         json_http_response("201 Created", group_pending()),
         json_http_response("200 OK", wrong),
@@ -1172,8 +1180,8 @@ fn mismatched_resource_response_cannot_authorize_identity_review() {
 #[test]
 fn help_links_public_setup_and_requires_explicit_activation_flags() {
     for args in [
-        vec!["org", "integration", "connect", "--help"],
-        vec!["org", "integration", "reconnect", "--help"],
+        vec!["org", "credential", "connect", "--help"],
+        vec!["org", "credential", "reconnect", "--help"],
         vec!["org", "integration", "repository", "list", "--help"],
         vec!["org", "integration", "repository", "add", "--help"],
         vec!["project", "create", "--help"],
@@ -1189,7 +1197,7 @@ fn help_links_public_setup_and_requires_explicit_activation_flags() {
     }
     let output = run(&[
         "org",
-        "integration",
+        "credential",
         "connect",
         "gitlab",
         "--token-file",
@@ -1580,7 +1588,7 @@ fn candidate_submission_and_activation_conflicts_do_not_retry() {
         json_http_response("200 OK", candidate("verified")),
         conflict("candidate-conflict"),
         cancelled(),
-        conflict("connection-version-conflict"),
+        conflict("integration-version-conflict"),
     ]);
     let token = token_file(&dir);
     let output = reconnect_gitlab(&server, &credential, &token, &[]);
@@ -1608,7 +1616,7 @@ fn token_stdin_is_exclusive_and_never_printed() {
     let args = [
         &[
             "org",
-            "integration",
+            "credential",
             "reconnect",
             CONNECTION,
             "--expected-version",

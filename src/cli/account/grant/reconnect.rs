@@ -1,4 +1,4 @@
-//! `useful account integration reconnect INTEGRATION`: signs in again to a grant the member holds,
+//! `useful account credential reconnect CREDENTIAL`: signs in again to a grant the member holds,
 //! which keeps its ID and the runners it is authorized for, or stores the next version of the
 //! member's token of a token service, which keeps its ID and authorizations too. Naming the grant
 //! or the token is the decision, so it asks nothing. A coding agent's login is read or signed in
@@ -26,7 +26,7 @@ use super::consent::{ConsentProvider, Options, write_not_reconnected, write_refu
 use super::create::{self, Flow, Login, ProviderArg, Store, first_given};
 use super::{GRANT_HELP, GrantArg, Resolved, material, output};
 
-pub(super) const ABOUT: &str = "Sign in again to a grant you hold, or store your token's next version, keeping its ID and the runners it is authorized for";
+pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential, keeping its ID and the runners it is authorized for";
 
 /// What `reconnect` acts on: the member's unrevoked grant, or the member's token with the token
 /// service the deployment serves it as.
@@ -44,7 +44,7 @@ enum Read {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("source").multiple(false)))]
 pub(super) struct Command {
-    #[arg(value_name = "INTEGRATION", value_parser = super::parse_grant, help = GRANT_HELP)]
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
     grant: GrantArg,
 
     #[arg(long, group = "source", help = create::LOGIN_HELP)]
@@ -88,8 +88,10 @@ impl Command {
         };
         match found {
             Reconnecting::Grant(grant) => match grant.kind {
-                MemberGrantKind::GrantKindOAuth => self.reconsent(deployment, &grant),
-                MemberGrantKind::GrantKindNative => self.renew(deployment, &grant, read),
+                MemberGrantKind::ProviderCredentialKindOAuth => self.reconsent(deployment, &grant),
+                MemberGrantKind::ProviderCredentialKindNative => {
+                    self.renew(deployment, &grant, read)
+                }
             },
             Reconnecting::Token(token, service) => self.replace_token(deployment, &token, &service),
         }
@@ -119,10 +121,10 @@ impl Command {
             .map_err(|error| CommandFailure::with_exit_code(error, ExitCode::UsageError))
     }
 
-    /// The unrevoked grant `INTEGRATION` names, or where a provider name names none the member's
+    /// The unrevoked grant `CREDENTIAL` names, or where a provider name names none the member's
     /// token of the token service it names, read once the served read names a token service; or
     /// the exit status of the refusal reported in its place: a revoked grant is
-    /// `grant_not_found`, and a provider that names several grants is refused with exit 2,
+    /// `credential_not_found`, and a provider that names several grants is refused with exit 2,
     /// naming them. Before the grant is read its kind is known from its name alone, so a refusal
     /// is reported as the event of a grant of that kind.
     fn read_grant(
@@ -171,7 +173,7 @@ impl Command {
                 api_url,
                 &provider,
                 &ids,
-                |id| format!("useful account integration reconnect {id}"),
+                |id| format!("useful account credential reconnect {id}"),
                 json,
                 true,
             )?),
@@ -180,8 +182,8 @@ impl Command {
                 Err(integration_token::write_refusal(
                     api_url,
                     &integration_token::not_held(
-                        &format!("you hold no {service} token"),
-                        &format!("useful account integration connect {service}"),
+                        &format!("you hold no {service} token credential"),
+                        &format!("useful account credential connect {service}"),
                     ),
                     json,
                 )?)
@@ -204,7 +206,7 @@ impl Command {
         options: [(bool, &'static str); N],
         remedy: impl FnOnce() -> String,
     ) -> Result<(), CommandFailure> {
-        Self::refuse_unsuited_to("grant", name, options, remedy)
+        Self::refuse_unsuited_to("credential", name, options, remedy)
     }
 
     /// Refuses with exit 2 the first option given of `options`, which do not apply to a `what`,
@@ -236,7 +238,7 @@ impl Command {
     ) -> CommandResult {
         let name = token.provider.as_str();
         Self::refuse_unsuited_to(
-            "token",
+            "token credential",
             name,
             [
                 (self.login, "--login"),
@@ -247,8 +249,8 @@ impl Command {
             ],
             || {
                 format!(
-                    "A {name} token's next version is read from --from-file PATH, from standard \
-                     input or at a prompt:\n  useful account integration reconnect {name}"
+                    "The next version of a {name} token credential is read from --from-file PATH, from standard \
+                     input or at a prompt:\n  useful account credential reconnect {name}"
                 )
             },
         )?;
@@ -281,8 +283,8 @@ impl Command {
             ],
             || {
                 format!(
-                    "A {name} grant is signed in to again by the provider's consent:\n  \
-                     useful account integration reconnect {}",
+                    "A {name} credential is signed in to again by the provider's consent:\n  \
+                     useful account credential reconnect {}",
                     grant.id
                 )
             },
@@ -333,7 +335,7 @@ impl Command {
             let report = output::report(api_url, &MemberGrantFailure::ProviderUnavailable);
             return Ok(output::write_import_refusal(api_url, &report, json)?);
         };
-        let again = || format!("useful account integration reconnect {}", grant.id);
+        let again = || format!("useful account credential reconnect {}", grant.id);
         let claude_token_remedy = || {
             format!(
                 "Run claude setup-token and import the token it prints:\n  {} --token-file -",
@@ -351,7 +353,7 @@ impl Command {
                     return claude_token_remedy();
                 }
                 format!(
-                    "A {name} grant is signed in to again by the coding agent's own sign-in, \
+                    "A {name} credential is signed in to again by the coding agent's own sign-in, \
                      which has no consent to wait for:\n  {}",
                     again()
                 )

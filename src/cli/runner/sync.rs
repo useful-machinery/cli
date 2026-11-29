@@ -14,7 +14,7 @@ use useful_support::{CredentialStatus, NextAction};
 
 use super::super::{CommandFailure, CommandResult, JsonArgs, RunnerJson};
 
-pub(super) const ABOUT: &str = "Ask Runner Serve to set up grants now";
+pub(super) const ABOUT: &str = "Ask Runner Serve to set up credentials now";
 
 #[derive(Debug, Args)]
 pub(super) struct Command {
@@ -33,7 +33,7 @@ pub(super) struct Command {
 struct SyncOutput<'a, Check: Serialize> {
     schema_version: u8,
     outcome: &'static str,
-    agent_logins: ReadinessView<'a>,
+    credentials: ReadinessView<'a>,
     /// Each login whose check in the setup gave no answer, with why, as the
     /// control socket names them; absent when there is none.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -44,7 +44,7 @@ struct SyncOutput<'a, Check: Serialize> {
 }
 
 /// The readiness the control socket returned, each provider with its
-/// availability and next action; the control socket carries only the facts.
+/// runner state and next action; the control socket carries only the facts.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadinessView<'a> {
@@ -109,13 +109,13 @@ impl Command {
                 &SyncOutput {
                     schema_version: 1,
                     outcome: "synced",
-                    agent_logins: ReadinessView::of(readiness),
+                    credentials: ReadinessView::of(readiness),
                     unanswered_checks: &synced.unanswered_checks,
                     credential_mode: synced.credential_mode,
                 },
             )
-            .context("write agent-login readiness")?;
-            writeln!(stdout).context("write agent-login readiness")?;
+            .context("write credential readiness")?;
+            writeln!(stdout).context("write credential readiness")?;
         } else {
             write_readiness(&mut stdout, readiness, synced.credential_mode)
                 .and_then(|()| {
@@ -128,7 +128,7 @@ impl Command {
                     )
                 })
                 .and_then(|()| write_credential_mode(&mut stdout, synced.credential_mode))
-                .context("write agent-login readiness")?;
+                .context("write credential readiness")?;
         }
         Ok(
             if readiness
@@ -148,23 +148,23 @@ fn control_failure(error: ControlError) -> CommandFailure {
     match error {
         ControlError::RunnerBusy => CommandFailure::with_exit_code(
             anyhow!(
-                "Runner Serve did not finish agent-login setup because a run it holds is working (runner_busy); retry once every run it holds is waiting or has ended"
+                "Runner Serve did not finish credential setup because a run it holds is working (runner_busy); retry once every run it holds is waiting or has ended"
             ),
             ExitCode::Unavailable,
         ),
         ControlError::NotYetConnected => CommandFailure::with_exit_code(
             anyhow!(
-                "agent-login setup not started: Runner Serve has not connected to Cloud since it started\n\ncode: not_yet_connected\n\nRetry once `useful runner show` reports the connection as connected:\n  useful runner sync"
+                "credential setup not started: Runner Serve has not connected to Cloud since it started\n\ncode: not_yet_connected\n\nRetry once `useful runner show` reports the connection as connected:\n  useful runner sync"
             ),
             ExitCode::Unavailable,
         ),
         // Only a serving process older than this release refuses the
         // well-formed request this command sends.
         ControlError::InvalidRequest => CommandFailure::new(anyhow!(
-            "Runner Serve does not offer agent-login setup (invalid_request); restart the running `useful runner serve` on this release"
+            "Runner Serve does not offer credential setup (invalid_request); restart the running `useful runner serve` on this release"
         )),
         error => CommandFailure::new(anyhow!(
-            "Runner Serve could not set up agent logins ({})",
+            "Runner Serve could not set up credentials ({})",
             super::show::enum_json(error).unwrap_or_else(|_| "unknown".to_owned())
         )),
     }
@@ -174,7 +174,7 @@ fn control_failure(error: ControlError) -> CommandFailure {
 /// provider's entry of an ended assignment the run and the check time it is
 /// as of, the run left out where the entry names none, for a login the
 /// runner installed or a token it was issued the generation, its
-/// availability with the next action and the step it names, for a login with
+/// runner state with the next action and the step it names, for a login with
 /// one, its last use and when, the time left out where the serving process
 /// states none, and, where the entry records one, where the provider's
 /// credential comes from in [`source_words`].
@@ -184,7 +184,7 @@ pub(super) fn write_readiness(
     mode: Option<CredentialMode>,
 ) -> io::Result<()> {
     for entry in &readiness.providers {
-        let label = format!("{} login:", super::show::enum_json(entry.provider)?);
+        let label = format!("{} credential:", super::show::enum_json(entry.provider)?);
         let state = super::show::enum_json(entry.state)?;
         let as_of = as_of(entry);
         let generation = entry
@@ -201,7 +201,7 @@ pub(super) fn write_readiness(
         } else {
             let login = Login {
                 provider: &super::show::enum_json(entry.provider)?,
-                id: entry.agent_login_id.as_deref(),
+                id: entry.credential_id.as_deref(),
             };
             runner_step(status, Some(login))
         };
@@ -221,7 +221,7 @@ pub(super) fn write_readiness(
         };
         writeln!(
             output,
-            "{label:<19}{state}{as_of}{generation}, {}{last_use}{source}",
+            "{label:23} {state}{as_of}{generation}, {}{last_use}{source}",
             status.text(step.as_deref())
         )?;
     }
@@ -240,7 +240,7 @@ fn write_credential_mode(output: &mut impl Write, mode: Option<CredentialMode>) 
         None => Ok(()),
         Some(CredentialMode::Host) => writeln!(
             output,
-            "{:<19}host · Cloud was asked for no agent login, list or token",
+            "{:<19}host · Cloud was asked for no credential, list or token",
             "credential mode:"
         ),
         Some(mode @ CredentialMode::Cloud) => {
@@ -249,13 +249,13 @@ fn write_credential_mode(output: &mut impl Write, mode: Option<CredentialMode>) 
     }
 }
 
-/// The words a readiness line prints for a recorded source: `org_connection`
+/// The words a readiness line prints for a recorded source: `org_integration`
 /// as the installation it names, every other source by its wire name, which
 /// `--json` and the doctor check carry for all of them.
 fn source_words(source: CredentialSource) -> &'static str {
     match source {
-        CredentialSource::OrgConnection => "the organization's GitHub App installation",
-        CredentialSource::Host | CredentialSource::Grant => source.as_str(),
+        CredentialSource::OrgIntegration => "the organization's GitHub App installation",
+        CredentialSource::Host | CredentialSource::Credential => source.as_str(),
     }
 }
 
@@ -301,7 +301,7 @@ fn write_unanswered_checks<Provider: Serialize, Cause: Serialize>(
 /// grant's.
 fn grant_step(status: CredentialStatus, provider: AgentLoginProvider) -> Option<String> {
     let installation = if provider == AgentLoginProvider::Github {
-        ", or an owner of the organization verifies its GitHub App installation with `useful org integration connect github`"
+        ", or an owner of the organization verifies its GitHub App installation with `useful org credential connect github`"
     } else {
         ""
     };
@@ -315,7 +315,7 @@ fn grant_step(status: CredentialStatus, provider: AgentLoginProvider) -> Option<
                 .to_owned(),
         ),
         NextAction::Reconnect => Some(format!(
-            "the owner of the grant consents again with `useful account integration reconnect {provider}`{installation}; only they can"
+            "the owner of the credential consents again with `useful account credential reconnect {provider}`{installation}; only they can"
         )),
         _ => runner_step(status, None),
     }
@@ -328,32 +328,32 @@ pub(super) struct Login<'a> {
     pub(super) id: Option<&'a str>,
 }
 
-/// The command or step a runner's next action names, each command a `useful account integration`
+/// The command or step a runner's next action names, each command a `useful account credential`
 /// one or `useful runner sync`. Reconnecting a login is the agent login's owner's to do, not the
 /// runner operator's, so that names the agent login.
 pub(super) fn runner_step(status: CredentialStatus, login: Option<Login<'_>>) -> Option<String> {
     let id = login.as_ref().and_then(|login| login.id);
-    let agent_login = id.map_or_else(
-        || "the agent login".to_owned(),
-        |id| format!("agent login {id}"),
+    let credential = id.map_or_else(
+        || "the credential".to_owned(),
+        |id| format!("credential {id}"),
     );
     match status.next_action {
         // The owner names the grant by the agent login's ID, which is the grant's, when the
         // runner reports it, and otherwise by its provider.
         NextAction::Reconnect => Some(format!(
-            "the owner of {agent_login} signs in again with `useful account integration reconnect {}`; only they can",
+            "the owner of {credential} signs in again with `useful account credential reconnect {}`; only they can",
             id.or(login.as_ref().map(|login| login.provider))
-                .unwrap_or("INTEGRATION")
+                .unwrap_or("CREDENTIAL")
         )),
         NextAction::SyncRunner => {
-            Some("set grants up again with `useful runner sync`".to_owned())
+            Some("set credentials up again with `useful runner sync`".to_owned())
         }
         NextAction::CheckTarget => Some(
             "the deployment does not serve this provider for the runner's operating system"
                 .to_owned(),
         ),
         NextAction::ResolveServiceLogin => Some(
-            "the service's own login is in use; remove it from the service's environment or home to use the agent login"
+            "the service's own login is in use; remove it from the service's environment or home to use the credential"
                 .to_owned(),
         ),
         NextAction::None

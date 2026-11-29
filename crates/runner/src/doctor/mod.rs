@@ -599,8 +599,8 @@ mod tests {
                     default: false,
                 },
                 CheckDescriptor {
-                    id: "credentials.agent-logins",
-                    title: "Agent logins",
+                    id: "credentials.readiness",
+                    title: "Credential readiness",
                     default: false,
                 },
                 CheckDescriptor {
@@ -647,12 +647,12 @@ mod tests {
             self.record_codex_entry(serde_json::json!({"provider": "codex", "state": state}));
         }
 
-        /// Records a `ready` `codex` install whose last use was `last_use`.
+        /// Records a `delivered` `codex` install whose last use was `last_use`.
         fn record_ready_codex(&self, last_use: Option<&str>) {
             let mut entry = serde_json::json!({
                 "provider": "codex",
-                "state": "ready",
-                "agentLoginId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "state": "delivered",
+                "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "generation": 2,
                 "installedAt": "2026-11-12T00:55:00Z",
                 "installedPath": self.root.path().join("state/.runner-agent-login/codex/auth.json"),
@@ -678,7 +678,7 @@ mod tests {
             use std::os::unix::fs::OpenOptionsExt as _;
 
             let document = serde_json::json!({
-                "schemaVersion": 1,
+                "schemaVersion": 2,
                 "updatedAt": "2026-11-12T01:00:00Z",
                 "providers": [
                     codex,
@@ -709,7 +709,7 @@ mod tests {
     fn run_agent_logins(config: Option<OperatorConfigSource>) -> Outcome {
         let report = built_in_registry(config)
             .unwrap()
-            .run(&["credentials.agent-logins".to_owned()])
+            .run(&["credentials.readiness".to_owned()])
             .unwrap();
         let [result] = <[_; 1]>::try_from(report.results).unwrap();
         result.outcome
@@ -718,14 +718,14 @@ mod tests {
     #[test]
     fn agent_logins_check_passes_when_every_authorized_provider_is_ready() {
         let host = AgentLoginHost::new();
-        host.record_codex("ready");
+        host.record_codex("delivered");
 
         let outcome = host.run();
 
         assert_eq!((outcome.status, outcome.code), (Status::Pass, "ok"));
         assert_eq!(
             outcome.details.get("codex").map(String::as_str),
-            Some("ready")
+            Some("delivered")
         );
     }
 
@@ -765,7 +765,7 @@ mod tests {
         host.record_codex_entry(serde_json::json!({
             "provider": "codex",
             "state": "not_authorized",
-            "agentLoginId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
             "checkedAt": "2026-11-12T01:00:00Z",
             "selected": true,
         }));
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn agent_logins_check_fails_a_ready_login_refused_at_its_last_use() {
         for (last_use, status, code) in [
-            (Some("refused"), Status::Fail, "reconnect_required"),
+            (Some("refused"), Status::Fail, "refused"),
             (Some("accepted"), Status::Pass, "ok"),
             (None, Status::Pass, "ok"),
         ] {
@@ -794,27 +794,27 @@ mod tests {
             );
             assert_eq!(
                 outcome.details.get("codex").map(String::as_str),
-                Some("ready")
+                Some("delivered")
             );
         }
     }
 
     #[test]
-    fn agent_logins_check_names_every_providers_availability_and_next_action() {
-        for (record, availability, next_action) in [
-            (Some("refused"), "reconnect_required", "reconnect"),
-            (Some("accepted"), "available", "none"),
+    fn agent_logins_check_names_every_providers_runner_state_and_next_action() {
+        for (record, runner_state, next_action) in [
+            (Some("refused"), "refused", "reconnect"),
+            (Some("accepted"), "ready", "none"),
             (None, "unverified", "none"),
         ] {
             let host = AgentLoginHost::new();
             host.record_ready_codex(record);
             let outcome = host.run();
             let detail = |key: &str| outcome.details.get(key).map(String::as_str);
-            assert_eq!(detail("codex_availability"), Some(availability));
+            assert_eq!(detail("codex_runner_state"), Some(runner_state));
             assert_eq!(detail("codex_next_action"), Some(next_action));
             for brokered in ["github", "gitlab", "linear"] {
                 assert_eq!(
-                    detail(&format!("{brokered}_availability")),
+                    detail(&format!("{brokered}_runner_state")),
                     Some("not_delivered")
                 );
                 assert_eq!(detail(&format!("{brokered}_next_action")), Some("none"));
@@ -832,9 +832,9 @@ mod tests {
         assert_eq!(
             outcome
                 .details
-                .get("codex_availability")
+                .get("codex_runner_state")
                 .map(String::as_str),
-            Some("delivery_failed")
+            Some("not_delivered")
         );
         assert_eq!(
             outcome.details.get("codex_next_action").map(String::as_str),
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn agent_logins_check_names_each_recorded_source() {
-        for (source, state) in [("host", "foreign_login"), ("grant", "ready")] {
+        for (source, state) in [("host", "foreign_login"), ("credential", "delivered")] {
             let host = AgentLoginHost::new();
             let mut codex = serde_json::json!({
                 "provider": "codex",
@@ -852,8 +852,8 @@ mod tests {
                 "checkedAt": "2026-11-12T01:00:00Z",
                 "source": source,
             });
-            if state == "ready" {
-                codex["agentLoginId"] = "agl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+            if state == "delivered" {
+                codex["credentialId"] = "agl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
                 codex["generation"] = 2.into();
                 codex["installedAt"] = "2026-11-12T00:55:00Z".into();
                 codex["installedPath"] = host
@@ -884,19 +884,19 @@ mod tests {
     }
 
     #[test]
-    fn agent_logins_check_names_githubs_org_connection_source() {
+    fn agent_logins_check_names_githubs_org_integration_source() {
         let host = AgentLoginHost::new();
         host.record_entries(
             serde_json::json!({"provider": "codex", "state": "not_authorized"}),
             serde_json::json!({
                 "provider": "github",
-                "state": "ready",
-                "connectionAuthorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "state": "delivered",
+                "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "generation": 1,
                 "expiresAt": "2026-11-12T02:00:00Z",
                 "checkedAt": "2026-11-12T01:00:00Z",
                 "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "source": "org_connection",
+                "source": "org_integration",
             }),
         );
 
@@ -904,10 +904,10 @@ mod tests {
 
         assert_eq!((outcome.status, outcome.code), (Status::Pass, "ok"));
         let detail = |key: &str| outcome.details.get(key).map(String::as_str);
-        assert_eq!(detail("github"), Some("ready"), "{outcome:?}");
+        assert_eq!(detail("github"), Some("delivered"), "{outcome:?}");
         assert_eq!(
             detail("github_source"),
-            Some("org_connection"),
+            Some("org_integration"),
             "{outcome:?}"
         );
     }
@@ -922,7 +922,7 @@ mod tests {
         );
 
         // A document the check cannot load says why, as a closed class.
-        host.record_codex("ready");
+        host.record_codex("delivered");
         let document = host.root.path().join("state/.runner-agent-logins.json");
         std::fs::set_permissions(
             &document,

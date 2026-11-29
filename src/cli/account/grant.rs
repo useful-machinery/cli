@@ -1,4 +1,4 @@
-//! `useful account integration`: what Useful Machinery may do as the member at other providers, a
+//! `useful account credential`: what Useful Machinery may do as the member at other providers, a
 //! grant of either kind over the grants resource, and the member's token of a token service,
 //! which a leaf reaches through `integration_token`. The resources admit only active humans, so
 //! every leaf takes a human session only.
@@ -36,7 +36,7 @@ use clap::{Args, Subcommand};
 use super::super::integration_token;
 use crate::exit_code::ExitCode;
 use useful_api::{
-    GrantApi, GrantFailure, IntegrationToken, IntegrationTokenOwner, IntegrationTokenSide,
+    CredentialOwner, GrantApi, GrantFailure, IntegrationToken, IntegrationTokenOwner,
     MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantKind,
     MemberGrantProvider, MemberGrantState,
 };
@@ -54,7 +54,7 @@ pub(super) const ABOUT: &str = "Manage what Useful Machinery may do as you at ot
 /// `connect` and `reconnect` steps of `github` name wherever the member's own GitHub sign-in is
 /// missing, failed or cannot be made. Nothing takes it for the member.
 const ACT_AS_GITHUB_APP: &str =
-    "useful org integration authorize github --runner RUNNER --project PROJECT --runs all";
+    "useful org credential authorize github --runner RUNNER --project PROJECT --runs all";
 
 /// [`ACT_AS_GITHUB_APP`] where `provider` is `github`, and nothing for any other provider.
 fn github_app_alternative(provider: &str) -> Option<&'static str> {
@@ -93,8 +93,8 @@ impl Command {
     pub(super) fn execute(self) -> super::super::CommandResult {
         super::super::execute_deployment_command(
             self.command,
-            &["account", "integration"],
-            "configure Useful Machinery grant access",
+            &["account", "credential"],
+            "configure Useful Machinery credential access",
             |command, deployment| match command {
                 GrantCommand::Authorize(command) => command.run(deployment),
                 GrantCommand::Connect(command) => command.run(deployment),
@@ -170,10 +170,9 @@ fn with_api<T, F: super::super::JsonOutputKind>(
 }
 
 /// The command group of the member's integrations, which a remedy names.
-const GROUP: &str = "useful account integration";
+const GROUP: &str = "useful account credential";
 
-const GRANT_HELP: &str =
-    "Provider you hold one grant of, a grant's ID, or a token service you hold a token of";
+const GRANT_HELP: &str = "Provider you hold one credential of, a credential's ID, or a token service you hold a credential for";
 // As the `useful runner` commands word a runner they take by ID or name.
 pub(in crate::cli) const RUNNER_HELP: &str = "Runner ID or exact name";
 
@@ -201,8 +200,11 @@ impl GrantArg {
     fn native(&self) -> bool {
         match self {
             Self::Id(id) => id.starts_with("agl_"),
-            Self::Provider(provider) => MemberGrantProvider::from_wire(provider)
-                .is_some_and(|provider| provider.kind() == MemberGrantKind::GrantKindNative),
+            Self::Provider(provider) => {
+                MemberGrantProvider::from_wire(provider).is_some_and(|provider| {
+                    provider.kind() == MemberGrantKind::ProviderCredentialKindNative
+                })
+            }
         }
     }
 }
@@ -219,7 +221,7 @@ fn parse_grant(value: &str) -> Result<GrantArg, String> {
         return Ok(GrantArg::Provider(value.to_owned()));
     }
     Err(
-        "grant must be an exact pgr_ or agl_ identifier, as useful account integration list prints it, or a \
+        "credential must be an exact pgr_ or agl_ identifier, as useful account credential list prints it, or a \
          provider name: claude_code, or a lowercase letter followed by at most 62 lowercase \
          letters, digits, dots and hyphens, such as github"
             .to_owned(),
@@ -234,7 +236,7 @@ enum Resolved {
 }
 
 /// Reads the grant `grant` names: by its ID, or among the member's unrevoked grants of the
-/// provider it names, `grant_not_found` when there is none.
+/// provider it names, `credential_not_found` when there is none.
 fn resolve(api: &MemberGrantApi, grant: &GrantArg) -> Result<Resolved, MemberGrantFailure> {
     let provider = match grant {
         GrantArg::Id(id) => return api.get(id).map(|grant| Resolved::Grant(Box::new(grant))),
@@ -254,7 +256,7 @@ fn resolve(api: &MemberGrantApi, grant: &GrantArg) -> Result<Resolved, MemberGra
     }
 }
 
-/// The signed-in member's unrevoked grants of both kinds, read as `useful account integration list`
+/// The signed-in member's unrevoked grants of both kinds, read as `useful account credential list`
 /// reads them with the human session alone; with `organization`, an ID or a slug, only that
 /// organization's among the coding agents' grants.
 pub(in crate::cli) fn held(
@@ -270,7 +272,7 @@ pub(in crate::cli) fn held(
             .into_iter()
             .filter(|grant| {
                 unrevoked(grant)
-                    && (grant.kind == MemberGrantKind::GrantKindOAuth
+                    && (grant.kind == MemberGrantKind::ProviderCredentialKindOAuth
                         || organization.as_ref().is_none_or(|organization| {
                             grant.organization_id.as_deref() == Some(organization.id.as_str())
                         }))
@@ -280,7 +282,7 @@ pub(in crate::cli) fn held(
 }
 
 fn unrevoked(grant: &MemberGrant) -> bool {
-    grant.state != MemberGrantState::GrantStateRevoked
+    grant.state != MemberGrantState::CredentialStateRevoked
 }
 
 /// Every grant of the member, of both kinds, OAuth grants first.
@@ -304,7 +306,7 @@ enum Found {
 /// Finds what `name` names: among the member's grants first, so a name that names a grant sends
 /// what it sent before tokens were in reach, and a name that names none and can name a token
 /// service among the member's tokens, once the served read names a token service, so that
-/// against a deployment that serves none no token list is read. Not found is `grant_not_found`.
+/// against a deployment that serves none no token list is read. Not found is `credential_not_found`.
 fn lookup(api: &MemberGrantApi, name: &GrantArg) -> Result<Found, MemberGrantFailure> {
     match (resolve(api, name), name.token_service()) {
         (Err(MemberGrantFailure::GrantNotFound), Some(service)) => {
@@ -320,7 +322,7 @@ fn lookup(api: &MemberGrantApi, name: &GrantArg) -> Result<Found, MemberGrantFai
 }
 
 /// Sends a mutation, and once more under the same key when its answer was lost: the first may
-/// have taken effect. A grant's and an integration token's mutations are sent this way.
+/// have taken effect. Provider and token credential mutations are sent this way.
 pub(in crate::cli) fn replayed<T>(
     mut send: impl FnMut() -> Result<T, MemberGrantFailure>,
 ) -> Result<T, MemberGrantFailure> {
@@ -365,9 +367,9 @@ impl Subject {
     pub(in crate::cli) const fn kind(&self) -> confirmation::Kind {
         match self {
             Self::Grant(grant) => confirmation::Kind::Grant(grant.kind),
-            Self::Token(token) => match token.side {
-                IntegrationTokenSide::IntegrationTokenSideMember => confirmation::Kind::Token,
-                IntegrationTokenSide::IntegrationTokenSideOrg => confirmation::Kind::OrgToken,
+            Self::Token(token) => match token.owner {
+                CredentialOwner::CredentialOwnerMember => confirmation::Kind::Token,
+                CredentialOwner::CredentialOwnerOrganization => confirmation::Kind::OrgToken,
             },
         }
     }
@@ -411,9 +413,9 @@ impl Subject {
     /// member of, which an OAuth grant and the member's token serve.
     fn serving(&self) -> Option<BTreeSet<String>> {
         match self {
-            Self::Grant(grant) => (grant.kind == MemberGrantKind::GrantKindNative)
+            Self::Grant(grant) => (grant.kind == MemberGrantKind::ProviderCredentialKindNative)
                 .then(|| grant.organization_id.iter().cloned().collect()),
-            Self::Token(token) => (token.side == IntegrationTokenSide::IntegrationTokenSideOrg)
+            Self::Token(token) => (token.owner == CredentialOwner::CredentialOwnerOrganization)
                 .then(|| token.organization_id.iter().cloned().collect()),
         }
     }
@@ -421,8 +423,8 @@ impl Subject {
     /// How a statement's heading names it: a grant by its ID, a token by its service and ID.
     pub(in crate::cli) fn named(&self) -> String {
         match self {
-            Self::Grant(grant) => format!("grant {}", grant.id),
-            Self::Token(token) => format!("{} token {}", token.provider, token.id),
+            Self::Grant(grant) => format!("credential {}", grant.id),
+            Self::Token(token) => format!("{} token credential {}", token.provider, token.id),
         }
     }
 
@@ -544,7 +546,7 @@ impl PoolSelection {
             Ok(Subject::Token(_)) => {
                 return Err(CommandFailure::with_exit_code(
                     anyhow::anyhow!(
-                        "a token is authorized for a runner, not for a personal pool; use --runner RUNNER"
+                        "a token credential is authorized for a runner, not for a personal pool; use --runner RUNNER"
                     ),
                     ExitCode::UsageError,
                 ));
@@ -552,11 +554,11 @@ impl PoolSelection {
             Err(exit) => return Ok(Err(exit)),
         };
         let organization = match grant.kind {
-            MemberGrantKind::GrantKindNative => grant
+            MemberGrantKind::ProviderCredentialKindNative => grant
                 .organization_id
                 .clone()
-                .context("native grant omitted organizationId")?,
-            MemberGrantKind::GrantKindOAuth => {
+                .context("native credential omitted organizationId")?,
+            MemberGrantKind::ProviderCredentialKindOAuth => {
                 let named = org.named_in_process()?;
                 match organization::resolve(
                     deployment,
@@ -619,7 +621,7 @@ struct RunnerArgs<'a> {
     yes: bool,
 }
 
-/// What `authorize INTEGRATION` and `deauthorize INTEGRATION` act on: the grant or token, the
+/// What `authorize CREDENTIAL` and `deauthorize CREDENTIAL` act on: the grant or token, the
 /// runner, and whether to ask before acting.
 struct Target {
     subject: Subject,

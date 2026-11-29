@@ -1,5 +1,5 @@
-//! `INTEGRATION`: the connection a `useful org integration` leaf acts on, named by its ID or by
-//! its provider.
+//! Parse a connection named by its ID or provider, or a credential that can also name a token
+//! service.
 use std::io::{self, Write};
 
 use clap::ValueEnum;
@@ -14,7 +14,7 @@ use crate::cli::{
 use crate::exit_code::ExitCode;
 
 pub(in crate::cli) const VALUE_NAME: &str = "INTEGRATION";
-pub(super) const HELP: &str = "Connection ID (ghi_, glc_, lcn_ or scn_), or github, gitlab, linear or slack for the organization's connection to it";
+pub(super) const HELP: &str = "Integration ID (ghi_, glc_, lcn_ or scn_), or github, gitlab, linear or slack for the organization's integration with that provider";
 
 /// A connection as the command line names it, parsed with no request.
 #[derive(Clone, Debug)]
@@ -35,7 +35,7 @@ impl Target {
             .find(|provider| useful_support::valid_typed_id(value, prefix(*provider)))
             .map(|provider| Self::Id(provider, value.to_owned()))
             .ok_or_else(|| {
-                "connection must be an exact ghi_, glc_, lcn_ or scn_ identifier, or github, gitlab, linear or \
+                "integration must be an exact ghi_, glc_, lcn_ or scn_ identifier, or github, gitlab, linear or \
                  slack"
                     .to_owned()
             })
@@ -49,7 +49,7 @@ impl Target {
     }
 }
 
-/// What `INTEGRATION` names on a leaf that also acts on the organization's token of a token
+/// What `CREDENTIAL` names on a leaf that also acts on the organization's token of a token
 /// service: a connection, or a token by its service, any provider id that is neither a built-in
 /// provider's nor `github`, `gitlab`, `linear` or `slack`.
 #[derive(Clone, Debug)]
@@ -59,7 +59,8 @@ pub(in crate::cli) enum Integration {
 }
 
 impl Integration {
-    pub(super) const HELP: &'static str = "Connection ID (ghi_, glc_, lcn_ or scn_), github, gitlab, linear or slack for the organization's connection to it, or a token service for the organization's token of it";
+    pub(super) const VALUE_NAME: &'static str = "CREDENTIAL";
+    pub(super) const HELP: &'static str = "Integration ID (ghi_, glc_, lcn_ or scn_), github, gitlab, linear or slack for the organization's integration with that provider, or a token service for the organization's token credential for it";
 
     pub(super) fn parse(value: &str) -> Result<Self, String> {
         Target::parse(value).map(Self::Connection).or_else(|_| {
@@ -67,7 +68,7 @@ impl Integration {
                 && useful_api::MemberGrantProvider::from_wire(value).is_none())
             .then(|| Self::Token(value.to_owned()))
             .ok_or_else(|| {
-                "integration must be an exact ghi_, glc_, lcn_ or scn_ identifier, github, gitlab, linear or \
+                "credential must be an exact ghi_, glc_, lcn_ or scn_ identifier, github, gitlab, linear or \
                  slack, or a token service's name"
                     .to_owned()
             })
@@ -79,9 +80,9 @@ impl Integration {
 const fn noun(provider: Provider) -> &'static str {
     match provider {
         Provider::Github => "a GitHub binding",
-        Provider::Gitlab => "a GitLab connection",
-        Provider::Linear => "a Linear connection",
-        Provider::Slack => "a Slack connection",
+        Provider::Gitlab => "a GitLab integration",
+        Provider::Linear => "a Linear integration",
+        Provider::Slack => "a Slack integration",
     }
 }
 
@@ -127,7 +128,7 @@ pub(super) fn refuse_options(
 }
 
 /// The remedy of a command refused a connection of another provider.
-pub(in crate::cli) const NAME_ANOTHER: &str = "Name the connection by its ID or its provider. List the organization's connections:\n  useful org integration list";
+pub(in crate::cli) const NAME_ANOTHER: &str = "Name the integration by its ID or its provider. List the organization's integrations:\n  useful org credential list";
 
 /// Runs `run` in the organization in effect. A failure `run` ends with keeps its exit code.
 pub(super) fn execute_in<F: JsonOutputKind, E: Into<CommandFailure>>(
@@ -228,7 +229,7 @@ pub(in crate::cli) fn resolve<F: JsonOutputKind>(
             };
             writeln!(
                 io::stderr().lock(),
-                "error: the organization has no {name} connection\n\nCreate one:\n  useful org integration connect {name}{required}"
+                "error: the organization has no {name} integration\n\nCreate one:\n  useful org credential connect {name}{required}"
             )?;
             Ok(Err(ExitCode::GeneralFailure))
         }
@@ -237,7 +238,7 @@ pub(in crate::cli) fn resolve<F: JsonOutputKind>(
             let mut error = io::stderr().lock();
             writeln!(
                 error,
-                "error: {} names more than one connection\n\nName the connection by its ID:",
+                "error: {} names more than one integration\n\nName the integration by its ID:",
                 provider.as_str()
             )?;
             for record in &named {
@@ -257,17 +258,17 @@ pub(in crate::cli) fn in_use(record: &Record) -> bool {
         Record::Gitlab(connection) => {
             matches!(
                 connection["state"].as_str(),
-                Some("active" | "credential_required")
+                Some("active" | "needs_attention")
             )
         }
         Record::Slack(connection) => matches!(
             connection.status,
             useful_api::slack_connection::Status::Active
-                | useful_api::slack_connection::Status::RecoveryRequired
+                | useful_api::slack_connection::Status::NeedsAttention
         ),
         Record::Linear(connection) => matches!(
             connection.status,
-            LinearStatus::Active | LinearStatus::RecoveryRequired
+            LinearStatus::Active | LinearStatus::NeedsAttention
         ),
     }
 }

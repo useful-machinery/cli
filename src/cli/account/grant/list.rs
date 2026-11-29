@@ -7,7 +7,7 @@ use useful_human_auth::Deployment;
 
 use super::{Options, accounts, every_grant, output, projection, unrevoked};
 
-pub(super) const ABOUT: &str = "List your grants and tokens with where each may run";
+pub(super) const ABOUT: &str = "List your provider and token credentials with where each may run";
 
 #[derive(Debug, Args)]
 pub(super) struct Command {
@@ -27,7 +27,7 @@ impl Command {
         let read = super::with_api(deployment, &self.options, |api| {
             let mut grants: Vec<_> = every_grant(api)?.into_iter().filter(unrevoked).collect();
             // Cloud lists OAuth grants first; the order is kept whatever it sends.
-            grants.sort_by_key(|grant| grant.kind != MemberGrantKind::GrantKindOAuth);
+            grants.sort_by_key(|grant| grant.kind != MemberGrantKind::ProviderCredentialKindOAuth);
             // One read names both the providers and the token services served.
             let served = api.served_integrations()?;
             let tokens = match &served {

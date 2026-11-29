@@ -1,4 +1,4 @@
-//! `useful org integration list`: the organization's connections to every provider in one
+//! `useful org credential list`: the organization's connections to every provider in one
 //! list, each with the runners' authorizations in force for it, then the organization's
 //! tokens.
 use std::io::{self, Write};
@@ -27,7 +27,7 @@ use crate::cli::{
 use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str =
-    "List the organization's connections with their authorizations, and its tokens";
+    "List the organization's integrations with their authorizations, and its token credentials";
 /// The page size the paginated connection routes serve.
 const PAGE: i32 = 100;
 
@@ -39,7 +39,7 @@ pub(super) struct Command {
         long,
         value_enum,
         value_name = "PROVIDER",
-        help = "List only this provider's connections"
+        help = "List only this provider's integrations"
     )]
     provider: Option<Provider>,
 
@@ -89,6 +89,7 @@ struct Item {
     id: String,
     state: String,
     name: Option<String>,
+    #[serde(rename = "integration")]
     connection: Value,
     // When a GitHub installation's authority was verified, or that it was not, which the report
     // prints on its row; `connection` carries `authorityVerifiedAt`.
@@ -116,6 +117,7 @@ struct Listed<'a> {
     outcome: &'static str,
     items: &'a [Item],
     unlisted: &'a [Unlisted],
+    #[serde(rename = "tokenCredentials")]
     tokens: &'a Tokens,
 }
 
@@ -369,7 +371,7 @@ impl Record {
             Self::Gitlab(connection) => connection.clone(),
             Self::Slack(connection) => slack::connection_view(connection),
             Self::Linear(connection) => serde_json::to_value(linear::connection_view(connection))
-                .context("serialize Linear connection")?,
+                .context("serialize Linear integration")?,
         };
         Ok(Item {
             provider: self.provider().as_str(),
@@ -475,10 +477,10 @@ fn write_list(
             unlisted,
             tokens,
         })
-        .context("write connection list");
+        .context("write integration list");
     }
     let mut output = io::stdout().lock();
-    writeln!(output, "✓ Connections listed.")?;
+    writeln!(output, "✓ Integrations listed.")?;
     for item in items {
         let row = row(&item.id, item.provider, &item.state, item.name.as_deref());
         match &item.authority {
