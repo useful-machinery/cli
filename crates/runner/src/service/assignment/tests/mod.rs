@@ -6596,6 +6596,64 @@ async fn an_ended_assignment_is_listed_as_recent_once_it_is_held_no_longer() {
 }
 
 #[tokio::test]
+async fn a_run_acknowledged_before_it_settles_is_listed_as_recent_with_its_subject() {
+    let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
+    let offered = offer("bg");
+    install_running_renewal_fixture(&mut manager, offered.clone());
+    let run_event = manager
+        .running(&offered.assignment_id)
+        .unwrap()
+        .run_event
+        .clone();
+    manager
+        .run_events
+        .insert(offered.assignment_id.clone(), run_event);
+    give_loop_read(
+        &mut manager,
+        &offered,
+        loop_read("AUTO-700", "merge", false),
+    );
+
+    let report = enqueue_finished(&manager, &AssignmentIdentity::from_offer(&offered));
+    manager.acknowledge_observation(report);
+    let deadline = manager
+        .lease_clock
+        .now()
+        .unwrap()
+        .checked_add(Duration::from_secs(5))
+        .unwrap();
+    for event in [
+        ManagerEvent::Finished {
+            assignment_id: offered.assignment_id.clone(),
+            final_observation_id: Some(report),
+            final_delivery_deadline: Some(deadline),
+            lease_clock_failed: false,
+            fenced: false,
+            retained_root: None,
+            quiescence: ProcessQuiescence::Proven,
+            quiescence_failure: None,
+            workspace_disposition: WorkspaceDisposition::Remove,
+        },
+        ManagerEvent::FinalGraceElapsed {
+            assignment_id: offered.assignment_id.clone(),
+            final_observation_id: report,
+            continue_reporting: false,
+        },
+    ] {
+        manager.event_sender.send(event).unwrap();
+        manager.drain_events();
+    }
+
+    let overview = manager.overview_assignments();
+    assert!(overview.assignments.is_empty());
+    let [entry] = overview.recent_assignments.as_slice() else {
+        panic!("one recent assignment: {:#?}", overview.recent_assignments);
+    };
+    assert_eq!(entry.assignment_id, offered.assignment_id);
+    assert_eq!(entry.subject.as_deref(), Some("AUTO-700"));
+}
+
+#[tokio::test]
 async fn causal_acceptance_basis() {
     let workflow =
         "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";

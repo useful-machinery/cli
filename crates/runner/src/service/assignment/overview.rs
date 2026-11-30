@@ -90,11 +90,7 @@ impl AssignmentManager {
     /// Keeps, beside its offer's facts as `running`'s run settles, the subject of its last
     /// read and when it settled.
     pub(super) fn keep_settled_run(&mut self, running: &RunningAssignment) {
-        let subject = running
-            .activity
-            .as_ref()
-            .and_then(|activity| activity.last_read())
-            .and_then(|read| read.subject);
+        let subject = last_read_subject(running);
         let settled_at = (self.sleeper.now(), self.sleeper.utc_now());
         if let Some(facts) = self.offer_facts.get_mut(&running.identity.assignment_id) {
             facts.subject = subject;
@@ -114,11 +110,16 @@ impl AssignmentManager {
         let Ok(ended_at) = settled_at.format(&time::format_description::well_known::Rfc3339) else {
             return;
         };
+        // Cloud can acknowledge the terminal report before the run settles.
+        let subject = facts
+            .subject
+            .clone()
+            .or_else(|| self.running(assignment_id).and_then(last_read_subject));
         self.recent_assignments.push(OverviewRecentAssignment {
             assignment_id: assignment_id.to_owned(),
             run_id: facts.run_id.clone(),
             workflow_path: facts.workflow_path.clone(),
-            subject: kept_text(facts.subject.clone()),
+            subject: kept_text(subject),
             result: run_result(end.result),
             chosen_outcome: kept_text(end.chosen_outcome),
             failure_code: kept_text(end.failure_code),
@@ -266,6 +267,14 @@ impl AssignmentManager {
             now: self.sleeper.utc_now(),
         })
     }
+}
+
+fn last_read_subject(running: &RunningAssignment) -> Option<String> {
+    running
+        .activity
+        .as_ref()
+        .and_then(|activity| activity.last_read())
+        .and_then(|read| read.subject)
 }
 
 /// One assignment as the manager's read gives it.
