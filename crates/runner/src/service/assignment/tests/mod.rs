@@ -5053,7 +5053,7 @@ async fn delayed_start_authority_gates_first_workflow_git_fetch() {
 }
 
 #[tokio::test]
-async fn shutdown_while_waiting_for_start_authority_never_activates_workflow_git() {
+async fn shutdown_while_waiting_for_start_authority_reports_interruption_without_running_steps() {
     let workflow =
         "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
     let (_temporary, mut manager) = manager_fixture(workflow);
@@ -5062,9 +5062,49 @@ async fn shutdown_while_waiting_for_start_authority_never_activates_workflow_git
     let workflow_git = start_execution_waiting_for_authority(&mut manager, &offered).await;
 
     manager.begin_shutdown().unwrap();
-    wait_for_execution_finalization(&mut manager).await;
+    let reports = with_watchdog(wait_for_terminal(&mut manager))
+        .await
+        .expect("shutdown did not report an interruption");
     assert!(!workflow_git.is_active());
-    assert_no_executed_workflow_reports(&mut manager);
+    let open = json!({ "state": "executing", "gate": "open" });
+    let cancelling =
+        json!({ "state": "executing", "gate": "cancelling", "reason": "runner_shutdown" });
+    let cancelled =
+        json!({ "state": "cancelled", "reason": "runner_shutdown", "forceAbort": null });
+    assert!(
+        matches!(
+            reports.as_slice(),
+            [
+                ExecutionReport::Started,
+                ExecutionReport::Transition {
+                    execution_event_sequence: 1,
+                    workflow_event: first,
+                    ..
+                },
+                ExecutionReport::Transition {
+                    execution_event_sequence: 2,
+                    workflow_event: second,
+                    ..
+                },
+                ExecutionReport::Interrupted {
+                    final_execution_event_sequence: 2,
+                    reason,
+                    lease_loss: None,
+                    terminal_outcome,
+                    ..
+                },
+            ] if first["eventType"] == "workflow_state_changed"
+                && first["from"] == open
+                && first["to"] == cancelling
+                && second["eventType"] == "workflow_state_changed"
+                && second["from"] == cancelling
+                && second["to"] == cancelled
+                && reason == "graceful_shutdown"
+                && terminal_outcome["outcome"] == "cancelled"
+                && terminal_outcome["reason"] == "runner_shutdown"
+        ),
+        "unexpected reports: {reports:#?}"
+    );
 }
 
 #[tokio::test]

@@ -1081,32 +1081,15 @@ impl ExecutionJob {
                 PhaseEnd::Cancelled
             }
         });
-        let mut last_sequence = 0;
-        for event in transitions {
-            let sequence = last_sequence + 1;
-            let report = ExecutionReport::Transition {
-                execution_event_sequence: sequence,
-                workflow_event: event,
-                diagnostic: None,
+        let last_sequence =
+            match self.enqueue_gate_transitions(assignment_id, attempt_id, transitions) {
+                Ok(sequence) => sequence,
+                Err(completion) => return *completion,
             };
-            if self.enqueue(assignment_id, attempt_id, report).is_none() {
-                return self.abort_retained(
-                    assignment_id,
-                    attempt_id,
-                    last_sequence,
-                    "runner_internal_failure",
-                );
-            }
-            last_sequence = sequence;
-        }
         // A tree run delivers no result set: the required field reads `failed` at
         // `preparation` for every finish, a succeeded one included, and means only that no set
         // was delivered. The runner keeps the run-scoped home on success.
-        let artifact_delivery = json!({
-            "outcome": "failed",
-            "phase": "preparation",
-            "code": "delivery_internal_failure",
-        });
+        let artifact_delivery = artifact_delivery_result(&internal_delivery_failure("preparation"));
         let (report, disposition) = match result {
             TransportResult::Released => (
                 ExecutionReport::Released {
@@ -1175,7 +1158,34 @@ impl ExecutionJob {
         ExecutionCompletion::containment_gated(report, disposition)
     }
 
-    fn interruption_report(
+    pub(super) fn enqueue_gate_transitions(
+        &self,
+        assignment_id: &str,
+        attempt_id: &str,
+        transitions: Vec<Value>,
+    ) -> Result<u64, Box<ExecutionCompletion>> {
+        let mut last_sequence = 0;
+        for workflow_event in transitions {
+            let sequence = last_sequence + 1;
+            let report = ExecutionReport::Transition {
+                execution_event_sequence: sequence,
+                workflow_event,
+                diagnostic: None,
+            };
+            if self.enqueue(assignment_id, attempt_id, report).is_none() {
+                return Err(Box::new(self.abort_retained(
+                    assignment_id,
+                    attempt_id,
+                    last_sequence,
+                    "runner_internal_failure",
+                )));
+            }
+            last_sequence = sequence;
+        }
+        Ok(last_sequence)
+    }
+
+    pub(super) fn interruption_report(
         &self,
         final_execution_event_sequence: u64,
         interruption: InfrastructureInterruption,

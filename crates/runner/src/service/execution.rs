@@ -364,18 +364,6 @@ impl GuardProcessControl for FixtureGuardProcessControl {
     }
 }
 
-fn cancellation_before_start_completion(reason: CancellationReason) -> ExecutionCompletion {
-    match reason {
-        CancellationReason::UserRequest | CancellationReason::ForceAbort => {
-            ExecutionCompletion::retained(None, RetentionReason::Cancelled)
-        }
-        CancellationReason::TerminationRequest
-        | CancellationReason::CallerOutputFailure
-        | CancellationReason::RunnerShutdown
-        | CancellationReason::ExecutionLeaseExpired => ExecutionCompletion::fenced(None),
-    }
-}
-
 pub(super) fn cloud_execution_capacity(admitted: &AdmittedWorkflow) -> CloudExecutionCapacityV1 {
     let capacity = admitted.capacity();
     let requirements = capacity.resolved.requirements;

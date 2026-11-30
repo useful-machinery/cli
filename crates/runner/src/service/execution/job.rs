@@ -855,14 +855,14 @@ impl ExecutionJob {
         assignment_id: &str,
         attempt_id: &str,
     ) -> Result<(), ExecutionCompletion> {
-        loop {
+        let reason = loop {
             if *self.start_authority.borrow() {
                 return self
                     .ensure_execution_authority(post_stop_fence, assignment_id, attempt_id)
                     .await;
             }
             if let Some(reason) = cancellation.cancellation_reason() {
-                return Err(cancellation_before_start_completion(reason));
+                break reason;
             }
             self.ensure_execution_authority(post_stop_fence, assignment_id, attempt_id)
                 .await?;
@@ -870,7 +870,7 @@ impl ExecutionJob {
             tokio::select! {
                 biased;
                 reason = cancellation.wait_for_cancellation() => {
-                    return Err(cancellation_before_start_completion(reason));
+                    break reason;
                 }
                 changed = self.start_authority.changed() => {
                     if changed.is_err() {
@@ -902,7 +902,51 @@ impl ExecutionJob {
                     return Err(ExecutionCompletion::fenced(None));
                 }
             }
-        }
+        };
+        Err(match reason {
+            CancellationReason::RunnerShutdown => {
+                self.ensure_execution_authority(post_stop_fence, assignment_id, attempt_id)
+                    .await?;
+                self.shutdown_before_start(assignment_id, attempt_id)
+            }
+            CancellationReason::UserRequest | CancellationReason::ForceAbort => {
+                ExecutionCompletion::retained(None, RetentionReason::Cancelled)
+            }
+            CancellationReason::TerminationRequest
+            | CancellationReason::CallerOutputFailure
+            | CancellationReason::ExecutionLeaseExpired => ExecutionCompletion::fenced(None),
+        })
+    }
+
+    fn shutdown_before_start(&self, assignment_id: &str, attempt_id: &str) -> ExecutionCompletion {
+        let result = TransportResult::Interrupted {
+            reason: CancellationReason::RunnerShutdown,
+        };
+        let last_sequence = match self.enqueue_gate_transitions(
+            assignment_id,
+            attempt_id,
+            result.gate_transitions(),
+        ) {
+            Ok(sequence) => sequence,
+            Err(completion) => return *completion,
+        };
+        let Some(report) = self.interruption_report(
+            last_sequence,
+            InfrastructureInterruption::RunnerShutdown,
+            result.outcome(),
+            artifact_delivery_result(&internal_delivery_failure("preparation")),
+        ) else {
+            return self.abort_retained(
+                assignment_id,
+                attempt_id,
+                last_sequence,
+                "runner_internal_failure",
+            );
+        };
+        ExecutionCompletion::containment_gated(
+            report,
+            WorkspaceDisposition::Retain(RetentionReason::Interrupted),
+        )
     }
 
     pub(super) async fn ensure_execution_authority(

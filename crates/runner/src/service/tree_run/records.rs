@@ -362,6 +362,41 @@ impl TransportResult {
             }),
         }
     }
+
+    /// The root's workflow-state transitions from the open gate to the terminal state the
+    /// result names, numbered from 1; a tree run reports no step transition.
+    pub(in crate::service) fn gate_transitions(&self) -> Vec<Value> {
+        let open = json!({ "state": "executing", "gate": "open" });
+        let states = match self {
+            Self::Released => return Vec::new(),
+            Self::Succeeded => {
+                vec![open, json!({ "state": "succeeded", "forceAbort": null })]
+            }
+            Self::Failed { primary_issue, .. } => vec![
+                open,
+                json!({ "state": "executing", "gate": "failure_stopped", "primaryIssue": primary_issue }),
+                json!({ "state": "failed", "primaryIssue": primary_issue, "forceAbort": null }),
+            ],
+            Self::Cancelled { reason } | Self::Interrupted { reason } => vec![
+                open,
+                json!({ "state": "executing", "gate": "cancelling", "reason": reason.as_str() }),
+                json!({ "state": "cancelled", "reason": reason.as_str(), "forceAbort": null }),
+            ],
+        };
+        states
+            .windows(2)
+            .zip(1_u64..)
+            .map(|(pair, sequence)| {
+                json!({
+                    "eventVersion": 1,
+                    "eventType": "workflow_state_changed",
+                    "transitionSequence": sequence,
+                    "from": pair[0],
+                    "to": pair[1],
+                })
+            })
+            .collect()
+    }
 }
 
 /// The engine's published result for the attempt that exited the run, as the runner read
@@ -489,7 +524,7 @@ pub(in crate::service) fn conclude(
                 ) => {
                     let result = TransportResult::Interrupted { reason };
                     TreeConclusion::Terminal {
-                        transitions: gate_transitions(&result),
+                        transitions: result.gate_transitions(),
                         exit: unchanged_exit(),
                         result,
                     }
@@ -526,7 +561,7 @@ pub(in crate::service) fn conclude(
         }
     };
     TreeConclusion::Terminal {
-        transitions: gate_transitions(&result),
+        transitions: result.gate_transitions(),
         exit: recorded_exit(record),
         result,
     }
@@ -704,43 +739,8 @@ pub(in crate::service) fn conclude_classified(end: &ClassifiedEnd) -> TreeConclu
         }
     };
     TreeConclusion::Terminal {
-        transitions: gate_transitions(&result),
+        transitions: result.gate_transitions(),
         exit,
         result,
     }
-}
-
-/// The root's workflow-state transitions from the open gate to the terminal state the
-/// result names, numbered from 1; a tree run reports no step transition.
-fn gate_transitions(result: &TransportResult) -> Vec<Value> {
-    let open = json!({ "state": "executing", "gate": "open" });
-    let states = match result {
-        TransportResult::Released => return Vec::new(),
-        TransportResult::Succeeded => {
-            vec![open, json!({ "state": "succeeded", "forceAbort": null })]
-        }
-        TransportResult::Failed { primary_issue, .. } => vec![
-            open,
-            json!({ "state": "executing", "gate": "failure_stopped", "primaryIssue": primary_issue }),
-            json!({ "state": "failed", "primaryIssue": primary_issue, "forceAbort": null }),
-        ],
-        TransportResult::Cancelled { reason } | TransportResult::Interrupted { reason } => vec![
-            open,
-            json!({ "state": "executing", "gate": "cancelling", "reason": reason.as_str() }),
-            json!({ "state": "cancelled", "reason": reason.as_str(), "forceAbort": null }),
-        ],
-    };
-    states
-        .windows(2)
-        .zip(1_u64..)
-        .map(|(pair, sequence)| {
-            json!({
-                "eventVersion": 1,
-                "eventType": "workflow_state_changed",
-                "transitionSequence": sequence,
-                "from": pair[0],
-                "to": pair[1],
-            })
-        })
-        .collect()
 }
