@@ -42,7 +42,7 @@ jobs:
   check_macos:
     name: macOS compile
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,6 +72,13 @@ jobs:
           cargo check --locked --workspace --all-targets --all-features \
             --target aarch64-apple-darwin
           cargo check --locked --manifest-path tests/Cargo.toml --all-targets --all-features \
+            --target aarch64-apple-darwin
+      - name: Exercise descriptor-bound command cwd
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/run-named-test useful-execution \
+            workflow::step_runtime::tests::command_uses_contained_cwd_literal_argv_and_isolates_parent_environment \
             --target aarch64-apple-darwin
 
   verify_release:
@@ -243,17 +250,6 @@ jobs:
             --version "$VERSION"
           mkdir -p dist
           cp "$archive" dist/
-      - name: Exercise descriptor-bound command cwd
-        if: matrix.target == 'aarch64-apple-darwin'
-        shell: bash
-        env:
-          USEFUL_RELEASE_COMMIT: ${{ needs.verify_release.outputs.candidate_mirror }}
-          USEFUL_VERSION: ${{ needs.verify_release.outputs.version }}
-        run: |
-          set -euo pipefail
-          ./scripts/run-named-test useful-execution \
-            workflow::step_runtime::tests::command_uses_contained_cwd_literal_argv_and_isolates_parent_environment \
-            --release --target "${{ matrix.target }}"
       - name: Upload release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
