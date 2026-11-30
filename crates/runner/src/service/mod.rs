@@ -5851,7 +5851,15 @@ mod tests {
                     || event["um.connection.attempt"] == 1
             })
             .collect();
-        assert_eq!(events.len(), expected_event_count);
+        assert_eq!(
+            events.len(),
+            expected_event_count,
+            "captured event names: {:?}",
+            events
+                .iter()
+                .map(|event| &event["event.name"])
+                .collect::<Vec<_>>()
+        );
         let effect = events
             .iter()
             .find(|event| {
@@ -6498,6 +6506,11 @@ mod tests {
             .await
             .expect("runner did not record the timed-out connection");
         abort_service(service).await;
+        // A kept-run pass on the blocking pool can delay the schedule task
+        // from seeing the stop and dropping the assignment manager past this join.
+        with_watchdog(capture.wait_for_event("runner.run"))
+            .await
+            .expect("the aborted service did not record its offered run");
 
         let connection =
             assert_attempt_event_pair(&capture, "timeout", Some("gateway_liveness_timeout"), 1, 3);

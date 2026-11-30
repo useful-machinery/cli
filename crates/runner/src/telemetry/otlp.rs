@@ -264,12 +264,12 @@ fn selected_value(
     fallback: &str,
 ) -> Result<Option<(String, bool)>, ()> {
     match unicode_value(lookup, preferred) {
-        EnvValue::Present(value) if !value.is_empty() => return Ok(Some((value, true))),
+        EnvValue::Present(value) if !value.trim().is_empty() => return Ok(Some((value, true))),
         EnvValue::Invalid => return Err(()),
         EnvValue::Absent | EnvValue::Present(_) => {}
     }
     match unicode_value(lookup, fallback) {
-        EnvValue::Present(value) if !value.is_empty() => Ok(Some((value, false))),
+        EnvValue::Present(value) if !value.trim().is_empty() => Ok(Some((value, false))),
         EnvValue::Absent | EnvValue::Present(_) => Ok(None),
         EnvValue::Invalid => Err(()),
     }
@@ -704,6 +704,23 @@ mod tests {
             HeaderValue::from_static("Bearer fixture")
         );
         assert_eq!(settings.timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn blank_trace_endpoints_fall_back_or_disable_export() {
+        let settings = enabled(&[
+            (TRACES_ENDPOINT, "  "),
+            (ENDPOINT, "https://collector.example.test"),
+        ]);
+
+        assert_eq!(
+            settings.endpoint.as_str(),
+            "https://collector.example.test/v1/traces"
+        );
+        assert!(matches!(
+            outcome(&[(TRACES_ENDPOINT, " "), (ENDPOINT, "\t")]),
+            SettingsOutcome::Disabled
+        ));
     }
 
     #[test]

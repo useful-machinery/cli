@@ -404,12 +404,11 @@ enum NotReady {
     Unverified,
 }
 
-/// Why `authorize github` sends no authorization for the project: what it read of the project
-/// and the organization's installations, judged in this order.
+/// Why `authorize github` sends no authorization for the project, based on the project and
+/// the organization's listed installations.
 enum Unreached {
-    /// The project has no repository, or one that is not GitHub's or not `active`, or
-    /// `CREDENTIAL` names another installation than the one that holds it; the reason, as the
-    /// refusal states it.
+    /// The project's repository cannot be used for the named credential, with the reason
+    /// the refusal reports.
     RepositoryNotConnected(&'static str),
     /// The installation the project's repository names is not among those listed, by its ID.
     ConnectionNotFound(String),
@@ -461,20 +460,30 @@ impl Unreached {
                 ));
             }
         };
-        if useful_support::wire_name(repository.availability).as_deref() != Some(ACTIVE) {
+        let names_another_installation = named.is_some_and(|named| named != binding);
+        let installation = records.into_iter().find_map(|record| match record {
+            Record::Github(installation) if installation.id == binding => Some(installation),
+            _ => None,
+        });
+        // Cloud reads the repository unavailable while the installation that holds it is
+        // disconnected, which a setup undoes. A revoked installation is never set up again.
+        let disconnected_installation_holds_it = !names_another_installation
+            && installation.as_ref().is_some_and(|installation| {
+                installation.state == GitHubInstallationState::Disconnected
+            });
+        if !disconnected_installation_holds_it
+            && useful_support::wire_name(repository.availability).as_deref() != Some(ACTIVE)
+        {
             return Err(Self::RepositoryNotConnected(
                 "has a repository that is not active",
             ));
         }
-        if named.is_some_and(|named| named != binding) {
+        if names_another_installation {
             return Err(Self::RepositoryNotConnected(
                 "has a repository that another installation than the one named holds",
             ));
         }
-        let Some(installation) = records.into_iter().find_map(|record| match record {
-            Record::Github(installation) if installation.id == binding => Some(installation),
-            _ => None,
-        }) else {
+        let Some(installation) = installation else {
             return Err(Self::ConnectionNotFound(binding));
         };
         Unready::of(installation, repository.full_name).map_err(Self::Unready)

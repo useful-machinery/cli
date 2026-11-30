@@ -1406,7 +1406,7 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
     // The project read, the installations read, the integration named, the outcome and the
     // command the report names.
     type Case<'a> = (Vec<u8>, Vec<u8>, &'a str, &'a str, Option<&'a str>);
-    let cases: [Case<'_>; 7] = [
+    let cases: [Case<'_>; 8] = [
         // The project has no repository.
         (
             project_holding(None),
@@ -1453,11 +1453,27 @@ fn authorize_with_a_project_refuses_before_sending_unless_an_active_verified_ins
         ),
         // It is disconnected.
         (
-            project_of(INSTALLATION_ID),
+            project_holding(Some(github_repository(
+                INSTALLATION_ID,
+                "acme/website",
+                "unavailable",
+            ))),
             installations_in(&["disconnected"]),
             "github",
             "integration_inactive",
             Some(connect),
+        ),
+        // GitHub revoked it, which no setup undoes.
+        (
+            project_holding(Some(github_repository(
+                INSTALLATION_ID,
+                "acme/website",
+                "unavailable",
+            ))),
+            installations_in(&["revoked"]),
+            "github",
+            "repository_not_connected",
+            Some(project_show.as_str()),
         ),
         // It is active, and its authority was never verified.
         (
@@ -1546,11 +1562,16 @@ fn with_globex(state: &str, proven: bool) -> Vec<u8> {
 /// The reads `authorize github` makes of a project whose repository `globex/website` the
 /// installation on `globex` holds, as [`globex_installation`] has it.
 fn unready_reads(state: &str, proven: bool) -> Vec<Vec<u8>> {
+    let availability = if state == "active" {
+        "active"
+    } else {
+        "unavailable"
+    };
     vec![
         project_holding(Some(github_repository(
             OTHER_INSTALLATION_ID,
             "globex/website",
-            "active",
+            availability,
         ))),
         with_globex(state, proven),
     ]
