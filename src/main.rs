@@ -38,6 +38,10 @@ fn main() -> ExitCode {
             ExitCode::GeneralFailure
         };
     }
+    if let Err(error) = useful_execution::arm_owner_liveness_watch() {
+        let failure = anyhow::Error::new(error).context("watch the serving runner");
+        return error::render(&failure, ExitCode::GeneralFailure);
+    }
 
     match cli::parse(env::args_os()) {
         Ok(command) => match command.execute() {

@@ -14,6 +14,7 @@ mod codex;
 mod disk_space;
 mod harness_installation;
 mod owned_tree;
+mod owner_liveness;
 mod pi;
 mod process;
 mod workflow;
@@ -369,6 +370,7 @@ pub use workflow::{
 
 pub use claude_code::ClaudeCodeStreamJsonV1Capabilities;
 pub use codex::CodexAppServerV1Capabilities;
+pub use owner_liveness::{arm_owner_liveness_watch, mark_owner_liveness_pipe};
 pub use pi::PiJsonV1Capabilities;
 pub use process::{
     CommandOutput, CommandProbeError, CommandRequest, CommandRunner, ManagedProcessGroup,

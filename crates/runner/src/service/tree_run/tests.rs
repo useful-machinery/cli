@@ -4,11 +4,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustix::process::{Signal, getpgid, kill_process_group};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -39,10 +42,12 @@ use crate::service::source::{
     CommitAvailability, CredentialBrokerFailure, ProviderCredential, SourceCredentialBroker,
     WorkflowGitRevocation, WorkflowGitRevocationOutcome,
 };
-use crate::service::test_support::run_fixture_git;
 use crate::service::test_support::tree_fixture::{
     Fixture, OfferedTree, TREE_DIGEST, TREE_FILES, TreeFile, built_useful, fixture_sourced,
     injected_useful, issue_github_token, other_id, other_offer, per_run_log, tree_offer,
+};
+use crate::service::test_support::{
+    fixture_sleeper, guarded_processes, process_exists, run_fixture_git,
 };
 use useful_execution::{
     CancellationReason, CaptureCancellation, EnvironmentSnapshot, ResolvedAttachment, ResolvedFile,
@@ -58,6 +63,114 @@ use useful_runner_protocol::{
 };
 
 const RUN_URL: &str = "https://usefulmachinery.com/acme/runs/run_01k0z6r1w8f4jy2m7q9v3x5abp";
+
+const TREE_SERVING_OWNER_FIXTURE: &str = "service::tree_run::tests::tree_serving_owner_fixture";
+const TREE_SERVING_OWNER_RECORD: &str = "USEFUL_TEST_TREE_SERVING_OWNER_RECORD";
+
+const OWNER_DEATH_TREE_FILES: &[TreeFile] = &[TreeFile {
+    path: "workflow.yaml",
+    bytes: br#"schemaVersion: 1
+name: ownerDeath
+environmentPassthrough: [RECORD]
+steps:
+  hold:
+    kind: cmd
+    command:
+      argv: [sh, -c, 'sleep 300 & printf "%s %s\n" "$$" "$!" > "$RECORD"; wait']
+"#,
+    executable: false,
+}];
+
+#[tokio::test]
+#[ignore = "launched only as the serving process that the tree-run owner-death test kills"]
+async fn tree_serving_owner_fixture() {
+    let record = std::env::var(TREE_SERVING_OWNER_RECORD).expect("guarded step record path");
+    let mut fixture = fixture_sourced(
+        TREE_DIGEST,
+        "exited",
+        "null",
+        &[("RECORD", &record)],
+        None,
+        tuned(super::command::SHORT_COMMAND_BOUND),
+        fixture_source_broker,
+        OfferedTree {
+            files: OWNER_DEATH_TREE_FILES,
+            useful: |_| built_useful(),
+        },
+    );
+    let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+    tree.digest = validated_digest(&built_useful(), OWNER_DEATH_TREE_FILES);
+    tree.bindings = json!({});
+    tree.resolution = json!({});
+    tree.stop_before = None;
+
+    let reports = execute(&mut fixture).await;
+    panic!("tree run finished before its serving process was killed: {reports:?}");
+}
+
+#[tokio::test]
+async fn abrupt_serving_owner_death_stops_a_tree_runs_guarded_step() {
+    use crate::service::test_support::with_watchdog;
+
+    let temporary = tempfile::tempdir().expect("create tree-run owner-death fixture root");
+    let record = temporary.path().join("guarded-processes");
+    let mut owner = tokio::process::Command::new(
+        std::env::current_exe().expect("locate the runner test executable"),
+    )
+    .args([
+        "--ignored",
+        "--exact",
+        TREE_SERVING_OWNER_FIXTURE,
+        "--nocapture",
+    ])
+    .env("TMPDIR", temporary.path())
+    .env(TREE_SERVING_OWNER_RECORD, &record)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+    .expect("launch the tree-run serving fixture");
+
+    let sleeper = fixture_sleeper();
+    let (leader, descendant) = with_watchdog(async {
+        tokio::select! {
+            processes = async {
+                loop {
+                    if let Some(processes) = guarded_processes(&record) {
+                        break processes;
+                    }
+                    sleeper.sleep(Duration::from_millis(10)).await;
+                }
+            } => processes,
+            status = owner.wait() => panic!("tree-run serving fixture exited early: {status:?}"),
+        }
+    })
+    .await
+    .expect("tree run's guarded step did not hold");
+    for member in [leader, descendant] {
+        assert_eq!(getpgid(Some(member)), Ok(leader));
+    }
+
+    owner
+        .start_kill()
+        .expect("kill the tree-run serving process");
+    let status = owner
+        .wait()
+        .await
+        .expect("reap the tree-run serving process");
+    assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+
+    let quiesced = with_watchdog(async {
+        while [leader, descendant].into_iter().any(process_exists) {
+            sleeper.sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if let Err(expired) = quiesced {
+        let _ = kill_process_group(leader, Signal::KILL);
+        panic!("tree run's guarded processes outlived their serving owner: {expired}");
+    }
+}
 
 /// `TREE_FILES` whose root binds `verify` to a workflow definition and starts on a run of that
 /// definition ending `broken`, binding its one optional input from the run's event. Its
@@ -9562,9 +9675,8 @@ async fn a_succeeded_tree_run_reports_and_keeps_its_workspace_and_home() {
             if outcome["outcome"] == "succeeded"),
         "{reports:#?}"
     );
-    let assignment = fixture
-        ._temporary
-        .path()
+    let assignment = fs::canonicalize(fixture._temporary.path())
+        .unwrap()
         .join("work")
         .join(BOOT)
         .join(&fixture.offer.assignment_id);

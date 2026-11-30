@@ -10,7 +10,7 @@
 //! name.
 //!
 //! Each starts a new session with its own process group, killed when the runner abandons the
-//! command. Its stderr, with the stdout the runner reads back, goes to the run's log, which
+//! command or dies. Its stderr, with the stdout the runner reads back, goes to the run's log, which
 //! keeps at most `MAXIMUM_LOG_BYTES` and then ends with one `LOG_TRUNCATED` line. Every command but
 //! `create`, `resume` and `retry`, which run the workflow, is short: it is abandoned once
 //! `SHORT_COMMAND_BOUND` passes, an `event` or a control command also at the assignment's
@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::AsyncReadExt as _;
-use tokio::process::ChildStderr;
+use tokio::process::{ChildStderr, ChildStdin};
 
 use super::super::Sleeper;
 use super::super::command_fence::{CommandFence, FenceEntry};
@@ -43,7 +43,7 @@ use useful_execution::{
     CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_HAND_BACK, CONTROL_LIFT, CONTROL_RETRY,
     CancellationReason, CancellationSource, CaptureCancellation, ControlEvent,
     LocalRunDirectoryError, RUNNER_DISK_GATE_ENVIRONMENT, RUNNER_STEP_FENCE_ENVIRONMENT,
-    WITHDRAWN_OUTCOME, start_in_new_session, wait_identity,
+    WITHDRAWN_OUTCOME, mark_owner_liveness_pipe, start_in_new_session, wait_identity,
 };
 use useful_runner_protocol::{
     RunControlAction, RunControlAnswer, RunControlOutcome, RunWaitEvent, RunWaitEventOutcome,
@@ -172,12 +172,17 @@ impl UsefulCommand {
         };
         command
             .env("USEFUL_HOME", &self.home)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(stdout)
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        mark_owner_liveness_pipe(command.as_std_mut());
         start_in_new_session(command.as_std_mut());
         let mut child = command.spawn()?;
+        let owner_liveness = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("tree-run owner pipe was not created"))?;
         let pump = LogPump::start(child.stderr.take(), self.log.clone());
         let group = child
             .id()
@@ -187,6 +192,7 @@ impl UsefulCommand {
             SupervisedChild {
                 child,
                 group,
+                _owner_liveness: owner_liveness,
                 _in_flight: in_flight,
                 _entry: entry,
             },
@@ -571,6 +577,8 @@ impl CommandFailure {
 struct SupervisedChild {
     child: tokio::process::Child,
     group: Option<Pid>,
+    /// Keeps the command's owner pipe open across `Child::wait`, which closes its own stdin.
+    _owner_liveness: ChildStdin,
     /// Counts the command in flight in its run's activity while the child is held.
     _in_flight: CommandInFlight,
     /// Keeps the command in the runner's command fence while the child is
