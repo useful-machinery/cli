@@ -815,8 +815,7 @@ impl CodexAppServerV1Parser {
             Some(NativeTerminal::Completed) => {}
             None => return failed(AgentFailureCause::HarnessProtocolFailed),
         }
-        // Codex keeps native terminal/exit precedence and no-response semantics local;
-        // sharing this final match would couple independent harness protocol authority.
+        // The native terminal status and process exit take precedence over the requested value.
         if !exit_success {
             return failed(AgentFailureCause::HarnessFailed {
                 detail: AgentHarnessFailureDetail::UnsuccessfulExit,
@@ -825,7 +824,7 @@ impl CodexAppServerV1Parser {
         match self.value_kind {
             AgentValueKind::None => AgentOutcome::Completed(CompletedAgentInvocation::NoValue),
             AgentValueKind::Response => self.selected_response.take().map_or_else(
-                || AgentOutcome::Completed(CompletedAgentInvocation::NoResponse),
+                || failed(AgentFailureCause::MissingResponse),
                 |response| {
                     AgentOutcome::Completed(CompletedAgentInvocation::Response(
                         BoundedAgentResponse::from_bounded(response),

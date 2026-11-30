@@ -4722,7 +4722,7 @@ fn admit_fixture_with_inputs(
 }
 
 #[test]
-fn absent_agent_response_remains_a_successful_empty_capture() {
+fn absent_declared_agent_response_refuses_capture() {
     let temporary = tempfile::tempdir().unwrap();
     let execution_root = temporary.path().join("execution");
     fs::create_dir(&execution_root).unwrap();
@@ -4782,19 +4782,16 @@ steps:
         occurrences,
         work: Arc::new(Mutex::new(CaptureWorkRegistry::new())),
     };
-    let values = completed_agent_outputs(
-        Some("response".to_owned()),
-        CompletedAgentInvocation::NoResponse,
-    )
-    .unwrap();
-    let value_names = values.keys().cloned().collect();
-    let Ok(candidates) =
-        worker.capture_outputs_blocking("respond", &value_names, &CaptureCancellation::default())
-    else {
-        panic!("an absent optional response must remain a successful empty capture");
-    };
-
-    assert!(candidates.outputs().is_empty());
+    assert!(matches!(
+        worker.capture_outputs_blocking(
+            "respond",
+            &BTreeSet::new(),
+            &CaptureCancellation::default()
+        ),
+        Err(CaptureWorkerFailure::Failed(
+            OutputCaptureFailure::UnsupportedOutput
+        ))
+    ));
 }
 
 #[test]

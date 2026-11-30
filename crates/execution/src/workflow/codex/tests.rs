@@ -1150,7 +1150,7 @@ fn partial_answers_have_no_response_or_result_authority() {
                 }
                 (AgentValueKind::Response, false) => assert_eq!(
                     parser.finish(true),
-                    AgentOutcome::Completed(CompletedAgentInvocation::NoResponse),
+                    AgentOutcome::Failed(AgentFailureCause::MissingResponse.into()),
                 ),
                 (AgentValueKind::Result, true) => {
                     assert_eq!(parser.take_result_candidate().unwrap().as_ref(), &json!(7));
@@ -1186,7 +1186,7 @@ fn partial_answers_have_no_response_or_result_authority() {
     .unwrap();
     assert_eq!(
         mismatched.finish(true),
-        AgentOutcome::Completed(CompletedAgentInvocation::NoResponse)
+        AgentOutcome::Failed(AgentFailureCause::MissingResponse.into())
     );
 }
 
@@ -1259,7 +1259,7 @@ fn async_delivery_is_observable_but_has_no_response_or_result_authority() {
     .unwrap();
     assert_eq!(
         response.finish(true),
-        AgentOutcome::Completed(CompletedAgentInvocation::NoResponse)
+        AgentOutcome::Failed(AgentFailureCause::MissingResponse.into())
     );
 
     let mut later_final = running_parser(AgentValueKind::Response, 5);
@@ -1464,7 +1464,7 @@ fn async_delivery_invalidates_earlier_value_candidates() {
     assert_eq!(
         (parser.finish(true), result.take_result_candidate()),
         (
-            AgentOutcome::Completed(CompletedAgentInvocation::NoResponse),
+            AgentOutcome::Failed(AgentFailureCause::MissingResponse.into()),
             None,
         )
     );
@@ -2067,7 +2067,7 @@ fn absent_empty_oversized_delta_only_and_failed_outputs_never_commit() {
         feed(&mut parser, turn_completed(messages, "completed")).unwrap();
         assert_eq!(
             parser.finish(true),
-            AgentOutcome::Completed(CompletedAgentInvocation::NoResponse)
+            AgentOutcome::Failed(AgentFailureCause::MissingResponse.into())
         );
     }
 
@@ -2095,7 +2095,7 @@ fn absent_empty_oversized_delta_only_and_failed_outputs_never_commit() {
     feed(&mut delta_only, turn_completed(vec![], "completed")).unwrap();
     assert_eq!(
         delta_only.finish(true),
-        AgentOutcome::Completed(CompletedAgentInvocation::NoResponse)
+        AgentOutcome::Failed(AgentFailureCause::MissingResponse.into())
     );
 
     for status in ["failed", "interrupted"] {

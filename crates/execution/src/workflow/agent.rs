@@ -885,7 +885,6 @@ impl BoundedAgentResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompletedAgentInvocation {
     NoValue,
-    NoResponse,
     Response(BoundedAgentResponse),
     Result(CapturedJson),
 }

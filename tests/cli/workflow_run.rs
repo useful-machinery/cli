@@ -3232,21 +3232,32 @@ fn run_codex_scenario(
     destination: &Path,
     scenario: &str,
 ) -> Output {
+    codex_scenario_command(bundle, fixture, destination, scenario)
+        .output()
+        .unwrap()
+}
+
+fn codex_scenario_command(
+    bundle: &RunBundle,
+    fixture: &CodexFixture,
+    destination: &Path,
+    scenario: &str,
+) -> Command {
     let mut args = bundle.args(destination);
     args.insert(args.len() - 1, "--json".to_owned());
     let codex_home = bundle.initial_cwd().join(format!("codex-home-{scenario}"));
     fs::create_dir(&codex_home).unwrap();
     let codex_home = fs::canonicalize(codex_home).unwrap();
-    isolated_command(&args)
+    let mut command = isolated_command(&args);
+    command
         .env(
             "PATH",
             fixture_path_with_host_tools(&[fixture.path_directory()]),
         )
         .env("CODEX_HOME", codex_home)
         .env("CODEX_FIXTURE_HELPER", std::env::current_exe().unwrap())
-        .env("CODEX_LOCAL_SCENARIO", scenario)
-        .output()
-        .unwrap()
+        .env("CODEX_LOCAL_SCENARIO", scenario);
+    command
 }
 
 #[test]
@@ -3409,6 +3420,46 @@ fn codex_native_failure_is_attributed_without_value_publication_or_fallback() {
         status["state"]["attempts"][0]["progress"]["steps"][0]["diagnostic"],
         *diagnostic
     );
+}
+
+#[tokio::test]
+async fn codex_partial_answer_fails_without_publishing_a_response() {
+    let fixture = CodexFixture::with_execution("0.147.0");
+    let bundle = RunBundle::new(response_codex_agent_source());
+    bundle.write_source("system.md", "system");
+    bundle.write_source("message.md", "prompt");
+    let destination = bundle.result("codex-partial-only");
+    let command = codex_scenario_command(&bundle, &fixture, &destination, "partial-only");
+    let mut child = tokio::process::Command::from(command)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let status = match useful_test_support::watchdog::host_scaled_timeout(
+        "Codex workflow with only a partial answer",
+        std::time::Duration::from_secs(20),
+        child.wait(),
+    )
+    .await
+    {
+        Ok(status) => status.unwrap(),
+        Err(expiry) => {
+            child.kill().await.unwrap();
+            panic!("{expiry}");
+        }
+    };
+
+    assert_eq!(status.code(), Some(1));
+    let result = result_json(&destination);
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["steps"][0]["detail"]["code"], "missing_response");
+    assert_eq!(result["steps"][0]["detail"]["phase"], "execution");
+    assert_eq!(
+        result["exports"]["response"],
+        serde_json::json!({"state": "unavailable", "reason": "source_failed"})
+    );
+    assert!(!attempt_result(&destination).join("exports/0001").exists());
 }
 
 // An interrupted Codex step quiesces before the result publishes, failed
@@ -6609,6 +6660,7 @@ fn send_codex_item(
     turn_id: &str,
     item_id: &str,
     text: &str,
+    phase: &str,
 ) -> serde_json::Value {
     write_codex_server_frame(
         output,
@@ -6625,7 +6677,7 @@ fn send_codex_item(
         "id": item_id,
         "type": "agentMessage",
         "text": text,
-        "phase": "final_answer",
+        "phase": phase,
     });
     write_codex_server_frame(
         output,
@@ -6818,8 +6870,20 @@ fn codex_app_server_fixture() {
                 CODEX_TURN_ID,
                 "response-message",
                 "codex response",
+                "final_answer",
             );
             send_codex_turn_completed(&mut output, CODEX_TURN_ID, "completed", vec![item], None);
+        }
+        "partial-only" => {
+            let item = send_codex_item(
+                &mut output,
+                CODEX_TURN_ID,
+                "partial-message",
+                "codex partial answer",
+                "partial_answer",
+            );
+            send_codex_turn_completed(&mut output, CODEX_TURN_ID, "completed", vec![item], None);
+            return;
         }
         "no-value" => {
             send_codex_turn_completed(&mut output, CODEX_TURN_ID, "completed", Vec::new(), None);
@@ -6857,6 +6921,7 @@ fn codex_app_server_fixture() {
                 CODEX_TURN_ID,
                 "invalid-result",
                 r#"{"result":"-1"}"#,
+                "final_answer",
             );
             send_codex_turn_completed(&mut output, CODEX_TURN_ID, "completed", vec![invalid], None);
             let correction = read_codex_client_frame(&mut input);
@@ -6894,6 +6959,7 @@ fn codex_app_server_fixture() {
                 CODEX_CORRECTION_TURN_ID,
                 "valid-result",
                 r#"{"result":"7"}"#,
+                "final_answer",
             );
             send_codex_turn_completed(
                 &mut output,

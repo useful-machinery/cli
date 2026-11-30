@@ -1899,9 +1899,7 @@ where
                     .map_err(RecoveryHandlerFailure::AgentResultInvalid)
             }
             AgentOutcome::Completed(
-                CompletedAgentInvocation::NoValue
-                | CompletedAgentInvocation::NoResponse
-                | CompletedAgentInvocation::Response(_),
+                CompletedAgentInvocation::NoValue | CompletedAgentInvocation::Response(_),
             ) => Err(RecoveryHandlerFailure::AgentResultMissing),
             AgentOutcome::Failed(_) | AgentOutcome::Cancelled { .. } => {
                 Err(RecoveryHandlerFailure::AgentFailed)
@@ -3259,14 +3257,19 @@ impl CaptureWorker {
             })
             .map(|(output_identity, _)| output_identity.clone())
             .collect::<BTreeSet<_>>();
-        let required_results = common
+        let required_agent_values = common
             .outputs
             .iter()
-            .filter(|(_, output)| matches!(output.definition, Output::JsonAgentResult { .. }))
+            .filter(|(_, output)| {
+                matches!(
+                    output.definition,
+                    Output::TextAgentResponse | Output::JsonAgentResult { .. }
+                )
+            })
             .map(|(output_identity, _)| output_identity.clone())
             .collect::<BTreeSet<_>>();
         if !provisional_values.is_subset(&declared_values)
-            || !required_results.is_subset(provisional_values)
+            || !required_agent_values.is_subset(provisional_values)
         {
             return Err(CaptureWorkerFailure::Failed(
                 OutputCaptureFailure::UnsupportedOutput,
@@ -4723,20 +4726,14 @@ fn completed_agent_outputs(
     completed: CompletedAgentInvocation,
 ) -> Result<BTreeMap<String, CapturedValue>, AgentFailureCause> {
     let output = match (output, completed) {
-        (None, CompletedAgentInvocation::NoValue)
-        | (Some(_), CompletedAgentInvocation::NoResponse) => return Ok(BTreeMap::new()),
+        (None, CompletedAgentInvocation::NoValue) => return Ok(BTreeMap::new()),
         (Some(output), CompletedAgentInvocation::Response(response)) => {
             (output, CapturedValue::text(response.into_text()))
         }
         (Some(output), CompletedAgentInvocation::Result(result)) => {
             (output, CapturedValue::json(result))
         }
-        (
-            None,
-            CompletedAgentInvocation::NoResponse
-            | CompletedAgentInvocation::Response(_)
-            | CompletedAgentInvocation::Result(_),
-        )
+        (None, CompletedAgentInvocation::Response(_) | CompletedAgentInvocation::Result(_))
         | (Some(_), CompletedAgentInvocation::NoValue) => {
             return Err(AgentFailureCause::HarnessProtocolFailed);
         }

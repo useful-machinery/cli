@@ -4584,7 +4584,7 @@ pub(super) mod response_authority {
             assert!(started);
             assert_eq!(
                 outcome,
-                AgentOutcome::Completed(CompletedAgentInvocation::NoResponse),
+                AgentOutcome::Failed(AgentFailureCause::MissingResponse.into()),
                 "{scenario}"
             );
         }
@@ -5231,12 +5231,12 @@ pub(super) mod adversarial_lifecycle {
     #[tokio::test]
     async fn transient_sqlite_home_uses_an_ordinary_staging_path_and_is_removed() {
         with_watchdog(async {
-            let fixture = ProcessFixture::new("absent", response_mode(), 1024);
+            let fixture = ProcessFixture::new("absent", AgentValueMode::None, 1024);
             let (fixture, outcome, started) = run_fixture(fixture).await;
             assert!(started, "outcome: {outcome:?}");
             assert_eq!(
                 outcome,
-                AgentOutcome::Completed(CompletedAgentInvocation::NoResponse)
+                AgentOutcome::Completed(CompletedAgentInvocation::NoValue)
             );
             let sqlite_home = fixture.sqlite_home().unwrap();
             assert!(sqlite_home.is_absolute());
