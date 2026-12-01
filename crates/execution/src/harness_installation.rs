@@ -21,8 +21,7 @@ pub(crate) enum ExecutableValidationFailure {
     Unexecutable,
 }
 
-/// Whether an admitted installation is in its harness's qualified range or newer than the
-/// qualification release.
+/// How the harness profile classifies an admitted installation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HarnessQualification {
     SupportedRange,
@@ -93,7 +92,7 @@ impl fmt::Display for UntestedHarnessAdvisory {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{} {} is newer than its qualification release {} and is untested with {}",
+            "{} {} is untested (qualification release {}) with {}",
             self.harness,
             self.version,
             self.qualification_version,
@@ -118,6 +117,9 @@ pub(crate) trait HarnessInstallationProfile {
     fn probe_isolation(search_path: &OsStr) -> Result<ProbeIsolation, Self::Failure>;
     fn parse_version_output(output: &CommandOutput) -> Result<Self::Version, Self::Failure>;
     fn compatibility_profile(version: &Self::Version) -> Option<Self::CompatibilityProfile>;
+    fn qualification(version: &Self::Version) -> HarnessQualification {
+        HarnessQualification::of(version.borrow(), Self::QUALIFICATION_VERSION)
+    }
     fn unsupported_version(version: &Self::Version) -> Self::Failure;
     fn validate_capability_output(
         output: &CommandOutput,
@@ -211,8 +213,7 @@ pub(crate) fn validate_installation_with<Profile: HarnessInstallationProfile>(
         let version = Profile::parse_version_output(&version_output)?;
         let profile = Profile::compatibility_profile(&version)
             .ok_or_else(|| Profile::unsupported_version(&version))?;
-        let qualification =
-            HarnessQualification::of(version.borrow(), Profile::QUALIFICATION_VERSION);
+        let qualification = Profile::qualification(&version);
         let capability_output = isolation
             .run(
                 runner,

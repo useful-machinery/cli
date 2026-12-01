@@ -1,8 +1,16 @@
 {
   "properties": {
+    "approvalPolicy": {},
+    "approvalsReviewer": {},
+    "sandbox": {},
     "thread": { "$ref": "#/definitions/Thread" }
   },
   "definitions": {
+    "SandboxPolicy": {
+      "oneOf": [
+        { "properties": { "type": { "enum": ["workspaceWrite"] } } }
+      ]
+    },
     "Thread": {
       "properties": {
         "cliVersion": { "type": "string" },

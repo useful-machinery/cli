@@ -15,11 +15,13 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const PI_JSON_V1_SUPPORTED_RANGE: &str = ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0";
-pub const PI_JSON_V1_QUALIFICATION_VERSION: &str = "1.3.0";
+pub const PI_JSON_V1_SUPPORTED_RANGE: &str =
+    ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1";
+pub const PI_JSON_V1_QUALIFICATION_VERSION: &str = "1.6.1";
 const PI_JSON_V1_MINIMUM_VERSION: (u64, u64, u64) = (0, 84, 2);
 const PI_JSON_V1_MAXIMUM_VERSION: (u64, u64, u64) = (0, 88, 0);
-const PI_JSON_V1_EXACT_VERSIONS: [(u64, u64, u64); 3] = [(0, 99, 1), (1, 2, 0), (1, 3, 0)];
+const PI_JSON_V1_EXACT_VERSIONS: [(u64, u64, u64); 4] =
+    [(0, 99, 1), (1, 2, 0), (1, 3, 0), (1, 6, 1)];
 const CAPABILITY_PROBE_ARGUMENTS: [&str; 7] = [
     "--no-approve",
     "--no-extensions",
@@ -109,10 +111,7 @@ impl ValidatedPiInstallation {
         let version = PiVersion::fixture(major, minor, patch, observed);
         Self {
             executable,
-            qualification: HarnessQualification::of(
-                &version,
-                PiInstallationProfile::QUALIFICATION_VERSION,
-            ),
+            qualification: PiInstallationProfile::qualification(&version),
             version,
             capabilities: PiJsonV1Capabilities {
                 required: REQUIRED_CAPABILITIES,
@@ -234,7 +233,7 @@ impl HarnessInstallationProfile for PiInstallationProfile {
     type Failure = PiInstallationFailure;
 
     const EXECUTABLE_NAME: &'static str = "pi";
-    const QUALIFICATION_VERSION: (u64, u64, u64) = (1, 3, 0);
+    const QUALIFICATION_VERSION: (u64, u64, u64) = (1, 6, 1);
     const CAPABILITY_PROBE_ARGUMENTS: &'static [&'static str] = &CAPABILITY_PROBE_ARGUMENTS;
 
     fn probe_isolation(search_path: &OsStr) -> Result<ProbeIsolation, Self::Failure> {
@@ -254,6 +253,14 @@ impl HarnessInstallationProfile for PiInstallationProfile {
 
     fn compatibility_profile(version: &Self::Version) -> Option<Self::CompatibilityProfile> {
         compatibility_profile(version)
+    }
+
+    fn qualification(version: &PiVersion) -> HarnessQualification {
+        if in_qualified_range(version) {
+            HarnessQualification::SupportedRange
+        } else {
+            HarnessQualification::Untested
+        }
     }
 
     fn unsupported_version(version: &Self::Version) -> Self::Failure {
@@ -344,12 +351,15 @@ fn parse_version_output(output: &CommandOutput) -> Result<PiVersion, PiInstallat
     PiVersion::parse(version).ok_or_else(malformed)
 }
 
-fn compatibility_profile(version: &PiVersion) -> Option<AgentCompatibilityProfile> {
-    ((version.numeric() >= PI_JSON_V1_MINIMUM_VERSION
-        && version.numeric() < PI_JSON_V1_MAXIMUM_VERSION)
+fn in_qualified_range(version: &PiVersion) -> bool {
+    (PI_JSON_V1_MINIMUM_VERSION..PI_JSON_V1_MAXIMUM_VERSION).contains(&version.numeric())
         || PI_JSON_V1_EXACT_VERSIONS.contains(&version.numeric())
-        || version.is_newer_than(PiInstallationProfile::QUALIFICATION_VERSION))
-    .then_some(AgentCompatibilityProfile::PiJsonV1)
+}
+
+fn compatibility_profile(version: &PiVersion) -> Option<AgentCompatibilityProfile> {
+    // Preserve admission above the first 1.3.0 anchor as later releases are qualified.
+    (in_qualified_range(version) || version.is_newer_than((1, 3, 0)))
+        .then_some(AgentCompatibilityProfile::PiJsonV1)
 }
 
 pub(crate) fn compatibility_profile_for_version(

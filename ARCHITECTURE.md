@@ -106,16 +106,16 @@ executable's native version and help probes. The isolated probes retain inherite
 only so an environment-based launcher can resolve its interpreter; they never use it to
 select another harness candidate.
 
-Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, or `1.3.0` into
-`ValidatedPiInstallation`; the repository separately qualifies exact release `1.3.0`.
+Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, or `1.6.1` into
+`ValidatedPiInstallation`; the repository separately qualifies exact release `1.6.1`.
 Claude Code maps canonical stable versions in
 `>=2.1.234 <2.2.0` into `ValidatedClaudeCodeInstallation`; the repository separately
-qualifies exact release `2.1.321`. Codex maps stable `>=0.147.0 <0.172.0`
+qualifies exact release `2.1.332`. Codex maps stable `>=0.147.0 <0.173.0`
 installations with the maintained App Server schema capabilities into
 `ValidatedCodexInstallation`; the repository separately qualifies exact release
-`0.171.0`. Each harness also maps a capability-compatible stable release strictly newer
-than its qualification release into the same validated type as untested; the shared
-validator computes that qualification (`supported_range` or `untested`) from the anchor,
+`0.172.0`. Each harness also maps a capability-compatible stable release strictly newer
+than its qualification release into the same validated type as untested; Pi also keeps intervening releases above 1.3.0 untested.
+The profile supplies the qualification (`supported_range` or `untested`),
 and the version probe still gates the capability probe. Each immutable value carries the
 absolute path, exact observed version, closed profile, qualification, and closed
 capability set. Local and runner admission

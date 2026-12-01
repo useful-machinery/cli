@@ -337,7 +337,11 @@ fn connect_github_waits_for_the_proof_and_completes_the_installation_it_can() {
             bound("717"),
         ]
     };
-    for place in [Place::Desktop, Place::Headless] {
+    for (place, opens_browser) in [
+        (Place::Desktop, true),
+        (Place::Remote, false),
+        (Place::Headless, !cfg!(target_os = "linux")),
+    ] {
         let opener = Opener::new(0);
         let (output, requests) = guided(answers(), &opener, place, &["--json"]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -371,9 +375,10 @@ fn connect_github_waits_for_the_proof_and_completes_the_installation_it_can() {
             "717"
         );
         // The authorization URL is opened where this machine has a browser, and only there.
-        match place {
-            Place::Desktop => assert_eq!(opener.opened(1), [format!("1 {}", authorization_url())]),
-            _ => assert!(opener.opened(0).is_empty()),
+        if opens_browser {
+            assert_eq!(opener.opened(1), [format!("1 {}", authorization_url())]);
+        } else {
+            assert!(opener.opened(0).is_empty(), "{place:?}");
         }
         for request in &requests {
             // The member's session, which `guided` prepares.

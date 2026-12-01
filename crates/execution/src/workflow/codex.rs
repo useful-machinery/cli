@@ -331,6 +331,9 @@ enum CodexErrorKind {
     ContextWindowExceeded,
     SessionBudgetExceeded,
     UsageLimitExceeded,
+    ApiKeySpendLimitExceeded,
+    ProjectSpendLimitExceeded,
+    OrganizationSpendLimitExceeded,
     RateLimitExceeded,
     FlexUnavailable,
     ServerOverloaded,
@@ -371,7 +374,10 @@ impl CodexErrorInfo {
     fn failure_detail(self, truncated: bool) -> AgentHarnessFailureDetail {
         let code = match self.kind {
             CodexErrorKind::ContextWindowExceeded => "contextWindowExceeded",
-            CodexErrorKind::UsageLimitExceeded => "usageLimitExceeded",
+            CodexErrorKind::UsageLimitExceeded
+            | CodexErrorKind::ApiKeySpendLimitExceeded
+            | CodexErrorKind::ProjectSpendLimitExceeded
+            | CodexErrorKind::OrganizationSpendLimitExceeded => "usageLimitExceeded",
             CodexErrorKind::RateLimitExceeded => "rateLimitExceeded",
             CodexErrorKind::Unauthorized => "unauthorized",
             CodexErrorKind::HttpConnectionFailed if self.http_status_code == Some(401) => {
@@ -945,8 +951,9 @@ impl CodexAppServerV1Parser {
                 let mut params = json!({
                     "model": self.model.as_ref(),
                     "cwd": self.expected_cwd.as_ref(),
-                    "approvalPolicy": "never",
-                    "sandbox": "danger-full-access",
+                    "approvalPolicy": "on-request",
+                    "approvalsReviewer": "auto_review",
+                    "sandbox": "workspace-write",
                     "developerInstructions": developer_instructions,
                     "ephemeral": true,
                     "config": {
@@ -1129,19 +1136,55 @@ impl CodexAppServerV1Parser {
         if required_string(result, "model") != Some(self.model.as_ref())
             || required_string(result, "modelProvider") != self.effective_model_provider.as_deref()
             || required_string(result, "cwd") != Some(self.expected_cwd.as_ref())
-            || required_string(result, "approvalPolicy") != Some("never")
-            || required_object(result, "sandbox")
-                .and_then(|sandbox| required_string(sandbox, "type"))
-                != Some("dangerFullAccess")
         {
             return Err(self.failure_for_current_phase());
         }
+        self.validate_thread_policy(result)?;
         if self.thread_id.is_none() {
             self.thread_id = Some(self.retain_thread_id(raw_thread_id)?);
         }
         self.observations
             .push(lifecycle(AgentLifecycleMilestone::SessionEstablished));
+        self.observations
+            .push(started_sandbox_observation(&result["sandbox"]));
         Ok(())
+    }
+
+    fn validate_thread_policy(&self, result: &Map<String, Value>) -> Result<(), AgentFailureCause> {
+        let approval = if required_object(result, "approvalPolicy")
+            .and_then(|policy| required_object(policy, "granular"))
+            .is_some()
+        {
+            "granular"
+        } else {
+            known_policy_label(
+                required_string(result, "approvalPolicy"),
+                &["on-request", "untrusted", "never"],
+            )
+        };
+        let reviewer = known_policy_label(
+            required_string(result, "approvalsReviewer"),
+            &["auto_review", "user", "guardian_subagent"],
+        );
+        let sandbox = known_policy_label(
+            required_object(result, "sandbox").and_then(|sandbox| required_string(sandbox, "type")),
+            &[
+                "workspaceWrite",
+                "dangerFullAccess",
+                "externalSandbox",
+                "readOnly",
+            ],
+        );
+        if (approval, reviewer, sandbox) == ("on-request", "auto_review", "workspaceWrite") {
+            return Ok(());
+        }
+        self.record_rejection(CodexAppServerV1RejectionReason::ThreadStartResponseInvalid);
+        Err(AgentFailureCause::HarnessSetupRejected {
+            stage: AgentHarnessSetupStage::ThreadStart,
+            message: format!(
+                "Codex reported approvalPolicy={approval}, approvalsReviewer={reviewer}, sandbox={sandbox}"
+            ),
+        })
     }
 
     fn parse_turn_start_response(
@@ -1370,7 +1413,7 @@ impl CodexAppServerV1Parser {
         let turn = optional_string(params, "turnId")?;
         if matches!(
             method,
-            "warning" | "configWarning" | "mcpServer/startupStatus/updated"
+            "warning" | "guardianWarning" | "configWarning" | "mcpServer/startupStatus/updated"
         ) {
             if let Some(turn) = turn {
                 if thread.is_none() || !self.is_open_turn(turn) {
@@ -1381,7 +1424,9 @@ impl CodexAppServerV1Parser {
             }
             return match method {
                 "mcpServer/startupStatus/updated" => self.observe_mcp_status(params),
-                "warning" => self.observe_warning(required_nonempty_string(params, "message")?),
+                "warning" | "guardianWarning" => {
+                    self.observe_warning(required_nonempty_string(params, "message")?)
+                }
                 _ => self.observe_warning(required_nonempty_string(params, "summary")?),
             };
         }
@@ -1902,6 +1947,9 @@ impl CodexAppServerV1Parser {
                 "contextWindowExceeded" => CodexErrorKind::ContextWindowExceeded,
                 "sessionBudgetExceeded" => CodexErrorKind::SessionBudgetExceeded,
                 "usageLimitExceeded" => CodexErrorKind::UsageLimitExceeded,
+                "apiKeySpendLimitExceeded" => CodexErrorKind::ApiKeySpendLimitExceeded,
+                "projectSpendLimitExceeded" => CodexErrorKind::ProjectSpendLimitExceeded,
+                "organizationSpendLimitExceeded" => CodexErrorKind::OrganizationSpendLimitExceeded,
                 "rateLimitExceeded" => CodexErrorKind::RateLimitExceeded,
                 "flexUnavailable" => CodexErrorKind::FlexUnavailable,
                 "serverOverloaded" => CodexErrorKind::ServerOverloaded,
@@ -2102,11 +2150,6 @@ impl CodexAppServerV1Parser {
             "threadId": thread_id.0.as_ref(),
             "input": input,
             "cwd": self.expected_cwd.as_ref(),
-            "approvalPolicy": "never",
-            "sandboxPolicy": {
-                "type": "externalSandbox",
-                "networkAccess": "enabled",
-            },
             "model": self.model.as_ref(),
             "effort": self.effort.as_ref(),
         });
@@ -2235,6 +2278,31 @@ enum ItemDeltaKind {
     Reasoning,
 }
 
+fn started_sandbox_observation(sandbox: &Value) -> AgentObservation {
+    let network = match sandbox.get("networkAccess") {
+        None | Some(Value::Bool(false)) => "false",
+        Some(Value::Bool(true)) => "true",
+        _ => "unknown",
+    };
+    let roots = match sandbox.get("writableRoots") {
+        None => Some(0),
+        Some(value) => value.as_array().map(Vec::len),
+    };
+    let level = if network == "false" && roots == Some(0) {
+        AgentDiagnosticLevel::Information
+    } else {
+        AgentDiagnosticLevel::Warning
+    };
+    let roots = roots.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    AgentObservation::Diagnostic {
+        level,
+        message: format!(
+            "Codex started workspace-write with networkAccess={network}, writableRoots={roots}, approvalsReviewer=auto_review"
+        )
+        .into(),
+    }
+}
+
 fn content_safe_diagnostic(message: &str, maximum_bytes: usize) -> (String, bool) {
     let mut safe = String::with_capacity(message.len().min(maximum_bytes));
     for character in message.chars() {
@@ -2345,6 +2413,14 @@ fn framed_json(value: &Value) -> Result<Vec<u8>, AgentFailureCause> {
 
 // App Server's admitted field shapes remain in its private parser rather than coupling
 // native schema evolution to the Pi or Claude transport parsers.
+fn known_policy_label(value: Option<&str>, labels: &[&'static str]) -> &'static str {
+    labels
+        .iter()
+        .copied()
+        .find(|&label| Some(label) == value)
+        .unwrap_or("other")
+}
+
 fn required_object<'a>(
     object: &'a Map<String, Value>,
     key: &str,

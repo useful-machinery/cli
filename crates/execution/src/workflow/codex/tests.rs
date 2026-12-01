@@ -162,8 +162,10 @@ fn thread_start_response(provider: &str) -> Value {
             "model": "scherzo-loopback",
             "modelProvider": provider,
             "cwd": "/synthetic/project",
-            "approvalPolicy": "never",
-            "sandbox": {"type": "dangerFullAccess"},
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "auto_review",
+            "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": false,
+                        "excludeTmpdirEnvVar": false, "excludeSlashTmp": false},
         }
     })
 }
@@ -190,11 +192,7 @@ fn thread_response(parser: &mut CodexAppServerV1Parser, provider: &str) {
     assert_eq!(turn["id"], 4);
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["threadId"], THREAD_ID);
-    assert_eq!(turn["params"]["approvalPolicy"], "never");
-    assert_eq!(
-        turn["params"]["sandboxPolicy"],
-        json!({"type": "externalSandbox", "networkAccess": "enabled"})
-    );
+    assert_inherits_thread_policy(&turn);
     assert_eq!(turn["params"]["model"], "scherzo-loopback");
     assert_eq!(turn["params"]["effort"], "high");
     if parser.value_kind == AgentValueKind::Result {
@@ -293,6 +291,87 @@ fn turn_completed_with_items_view(items: Vec<Value>, status: &str, items_view: &
     completed
 }
 
+fn assert_inherits_thread_policy(turn: &Value) {
+    for key in ["approvalPolicy", "sandboxPolicy", "approvalsReviewer"] {
+        assert!(turn["params"].get(key).is_none(), "turn overrides {key}");
+    }
+}
+
+#[test]
+fn thread_policy_is_requested_once_and_inherited_by_the_correction_turn() {
+    let mut parser = parser(AgentValueKind::Result, 1024, None);
+    initialize(&mut parser);
+    let thread = effective_config(&mut parser, "native-provider");
+    assert_eq!(thread["method"], "thread/start");
+    assert_eq!(thread["params"]["approvalPolicy"], "on-request");
+    assert_eq!(thread["params"]["approvalsReviewer"], "auto_review");
+    assert_eq!(thread["params"]["sandbox"], "workspace-write");
+    thread_response(&mut parser, "native-provider");
+    turn_response(&mut parser);
+    start(&mut parser);
+
+    feed(&mut parser, item_started("result", "agentMessage")).unwrap();
+    let invalid = item_completed("result", "malformed result", json!("final_answer"));
+    let item = invalid["params"]["item"].clone();
+    feed(&mut parser, invalid).unwrap();
+    feed(&mut parser, turn_completed(vec![item], "completed")).unwrap();
+    let correction = take_json(&mut parser);
+    assert_eq!(correction["method"], "turn/start");
+    assert_inherits_thread_policy(&correction);
+}
+
+#[test]
+fn thread_policy_mismatch_refuses_the_turn_but_configured_workspace_access_is_allowed() {
+    for (key, value, label) in [
+        ("approvalPolicy", Some(json!("never")), "never"),
+        ("approvalsReviewer", Some(json!("user")), "user"),
+        ("approvalsReviewer", None, "other"),
+        (
+            "sandbox",
+            Some(json!({"type": "dangerFullAccess"})),
+            "dangerFullAccess",
+        ),
+        (
+            "sandbox",
+            Some(json!({"type": "externalSandbox"})),
+            "externalSandbox",
+        ),
+        ("sandbox", Some(json!({"type": "readOnly"})), "readOnly"),
+        ("sandbox", Some(json!({"type": "sensitive value"})), "other"),
+    ] {
+        let mut parser = parser(AgentValueKind::None, 1024, None);
+        initialize(&mut parser);
+        effective_config(&mut parser, "native-provider");
+        let mut response = thread_start_response("native-provider");
+        let result = response["result"].as_object_mut().unwrap();
+        if let Some(value) = value {
+            result.insert(key.to_owned(), value);
+        } else {
+            result.remove(key);
+        }
+        let AgentFailureCause::HarnessSetupRejected {
+            stage: AgentHarnessSetupStage::ThreadStart,
+            message,
+        } = feed(&mut parser, response).unwrap_err()
+        else {
+            panic!("expected policy mismatch at thread start for {key}={label}");
+        };
+        assert!(message.contains(label));
+        assert!(!message.contains("sensitive value"));
+        assert_eq!(rejection_reason(&parser), "thread_start_response_invalid");
+        assert!(parser.take_outbound().is_none());
+    }
+
+    let mut parser = parser(AgentValueKind::None, 1024, None);
+    initialize(&mut parser);
+    effective_config(&mut parser, "native-provider");
+    let mut response = thread_start_response("native-provider");
+    response["result"]["sandbox"]["networkAccess"] = json!(true);
+    response["result"]["sandbox"]["writableRoots"] = json!(["/another/root"]);
+    feed(&mut parser, response).unwrap();
+    assert_eq!(take_json(&mut parser)["method"], "turn/start");
+}
+
 #[test]
 fn setup_requests_preserve_native_resources_and_only_fixtures_select_a_provider() {
     let mut production = parser(AgentValueKind::None, 1024, None);
@@ -362,30 +441,8 @@ fn admitted_text_attachment_fits_the_initial_native_turn() {
     initialize(&mut parser);
     let _ = effective_config(&mut parser, "native-provider");
 
-    feed(
-        &mut parser,
-        json!({
-            "id": 3,
-            "result": {
-                "thread": {
-                    "id": "thread-1",
-                    "sessionId": "thread-1",
-                    "ephemeral": true,
-                    "path": null,
-                    "cliVersion": "0.147.0",
-                    "turns": [],
-                    "cwd": "/synthetic/project",
-                    "modelProvider": "native-provider",
-                },
-                "model": "scherzo-loopback",
-                "modelProvider": "native-provider",
-                "cwd": "/synthetic/project",
-                "approvalPolicy": "never",
-                "sandbox": {"type": "dangerFullAccess"},
-            }
-        }),
-    )
-    .expect("an attachment below the admitted 256-MiB limit must reach Codex");
+    feed(&mut parser, thread_start_response("native-provider"))
+        .expect("an attachment below the admitted 256-MiB limit must reach Codex");
 }
 
 #[test]
@@ -542,6 +599,55 @@ fn thread_start_requires_a_fresh_unassigned_root_and_accepts_nullable_metadata()
             "{field}",
         );
     }
+}
+
+#[test]
+fn activity_reports_the_started_sandbox_and_warns_on_each_widening() {
+    for (network_access, writable_roots, expected_level) in [
+        (false, vec![], AgentDiagnosticLevel::Information),
+        (true, vec![], AgentDiagnosticLevel::Warning),
+        (false, vec!["/private/root"], AgentDiagnosticLevel::Warning),
+        (true, vec!["/private/root"], AgentDiagnosticLevel::Warning),
+    ] {
+        let mut parser = parser(AgentValueKind::None, 1024, None);
+        initialize(&mut parser);
+        effective_config(&mut parser, "native-provider");
+        let mut response = thread_start_response("native-provider");
+        let sandbox = &mut response["result"]["sandbox"];
+        sandbox["networkAccess"] = json!(network_access);
+        sandbox["writableRoots"] = json!(writable_roots);
+        let (_, observations) = feed(&mut parser, response).unwrap();
+        let network = format!("networkAccess={network_access}");
+        let roots = format!("writableRoots={}", writable_roots.len());
+        assert!(observations.iter().any(|observation| matches!(
+            observation, AgentObservation::Diagnostic { level, message }
+                if *level == expected_level && message.contains("workspace-write")
+                && message.contains("auto_review") && message.contains(&network)
+                && message.contains(&roots) && !message.contains("/private/root")
+        )));
+    }
+}
+
+#[test]
+fn activity_reports_guardian_review_without_settling_the_turn() {
+    let mut parser = running_parser(AgentValueKind::None, 1024);
+    let decision = "Automatic approval review denied (risk: high, authorization: unknown): fixture";
+    let (progress, observations) = feed(
+        &mut parser,
+        json!({"method": "guardianWarning", "params": {"threadId": "thread-1", "message": decision}}),
+    )
+    .unwrap();
+    assert_eq!(progress, ParserProgress::default());
+    assert!(matches!(
+        observations.as_slice(),
+        [AgentObservation::Diagnostic { level: AgentDiagnosticLevel::Warning, message }]
+            if message.as_ref() == decision
+    ));
+    feed(&mut parser, turn_completed(vec![], "completed")).unwrap();
+    assert_eq!(
+        parser.finish(true),
+        AgentOutcome::Completed(CompletedAgentInvocation::NoValue)
+    );
 }
 
 #[test]
@@ -1644,10 +1750,6 @@ fn candidate_additive_events_are_bounded_nonsettling_observations() {
             "params": {"threadId": "thread-1", "turnId": "turn-1"},
         }),
         json!({
-            "method": "guardianWarning",
-            "params": {"threadId": "thread-1", "message": "fixture warning"},
-        }),
-        json!({
             "method": "model/rerouted",
             "params": {"threadId": "thread-1", "turnId": "turn-1",
                 "fromModel": "selected", "toModel": "daybreak", "reason": "fixture"},
@@ -2410,26 +2512,7 @@ fn malformed_oversized_truncated_and_correlation_inputs_are_bounded_by_phase() {
     assert_eq!(
         feed(
             &mut correlation_limited,
-            json!({
-                "id": 3,
-                "result": {
-                    "thread": {
-                        "id": "thread-1",
-                        "sessionId": "thread-1",
-                        "ephemeral": true,
-                        "path": null,
-                        "cliVersion": "0.147.0",
-                        "turns": [],
-                        "cwd": "/synthetic/project",
-                        "modelProvider": "native-provider",
-                    },
-                    "model": "scherzo-loopback",
-                    "modelProvider": "native-provider",
-                    "cwd": "/synthetic/project",
-                    "approvalPolicy": "never",
-                    "sandbox": {"type": "dangerFullAccess"},
-                }
-            })
+            thread_start_response("native-provider")
         )
         .unwrap_err(),
         AgentFailureCause::HarnessSetupFailed {
@@ -2705,6 +2788,18 @@ fn structured_codex_failures_project_safe_runner_diagnostics() {
         ),
         (
             json!("usageLimitExceeded"),
+            json!({"harnessError": "usage_limit_exceeded", "harnessFailure": "model_error"}),
+        ),
+        (
+            json!("apiKeySpendLimitExceeded"),
+            json!({"harnessError": "usage_limit_exceeded", "harnessFailure": "model_error"}),
+        ),
+        (
+            json!("projectSpendLimitExceeded"),
+            json!({"harnessError": "usage_limit_exceeded", "harnessFailure": "model_error"}),
+        ),
+        (
+            json!("organizationSpendLimitExceeded"),
             json!({"harnessError": "usage_limit_exceeded", "harnessFailure": "model_error"}),
         ),
         (

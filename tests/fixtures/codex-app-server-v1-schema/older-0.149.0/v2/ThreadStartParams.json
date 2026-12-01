@@ -1,6 +1,7 @@
 {
   "properties": {
     "approvalPolicy": {},
+    "approvalsReviewer": {},
     "config": {},
     "cwd": {},
     "developerInstructions": {},
@@ -10,8 +11,14 @@
     "sandbox": {}
   },
   "definitions": {
+    "ApprovalsReviewer": {
+      "enum": ["user", "auto_review", "guardian_subagent"]
+    },
+    "AskForApproval": {
+      "oneOf": [{ "type": "string", "enum": ["untrusted", "on-request", "never"] }]
+    },
     "SandboxMode": {
-      "enum": ["read-only", "danger-full-access"]
+      "enum": ["read-only", "workspace-write", "danger-full-access"]
     }
   }
 }

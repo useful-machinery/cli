@@ -524,6 +524,14 @@ fn response_mode() -> AgentValueMode {
     }
 }
 
+fn positive_integer_schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "integer",
+        "minimum": 1,
+    })
+}
+
 fn result_mode(schema: Value) -> AgentValueMode {
     let bytes = Arc::<[u8]>::from(serde_json::to_vec(&schema).unwrap());
     AgentValueMode::Result {
@@ -1210,8 +1218,15 @@ fn codex_process_fixture() {
                 "model": thread["params"]["model"],
                 "modelProvider": PROVIDER,
                 "cwd": cwd,
-                "approvalPolicy": "never",
-                "sandbox": {"type": "dangerFullAccess"}
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "auto_review",
+                "sandbox": {
+                    "type": "workspaceWrite",
+                    "writableRoots": [],
+                    "networkAccess": false,
+                    "excludeTmpdirEnvVar": false,
+                    "excludeSlashTmp": false,
+                }
             }
         }),
     );
@@ -2047,8 +2062,34 @@ enum LoopbackProviderTurn {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewVerdict {
+    Allow,
+    Deny,
+    Malformed,
+}
+
+impl ReviewVerdict {
+    fn message(self) -> String {
+        let (outcome, risk) = match self {
+            Self::Allow => ("allow", "low"),
+            Self::Deny => ("deny", "high"),
+            Self::Malformed => return "unusable verdict".to_owned(),
+        };
+        json!({
+            "outcome": outcome, "risk_level": risk, "user_authorization": "unknown",
+            "rationale": "Fixture review."
+        })
+        .to_string()
+    }
+}
+
 enum LoopbackProviderResponse {
     Turns(VecDeque<LoopbackProviderTurn>),
+    ReviewedTurns {
+        turns: VecDeque<LoopbackProviderTurn>,
+        verdict: ReviewVerdict,
+    },
     Guardian {
         parent_calls: Arc<AtomicUsize>,
         classified: Arc<tokio::sync::Notify>,
@@ -2065,6 +2106,17 @@ struct LoopbackResponsesProvider {
 }
 
 impl LoopbackResponsesProvider {
+    async fn start_reviewed(turns: Vec<LoopbackProviderTurn>, verdict: ReviewVerdict) -> Self {
+        Self::start_with_response_release(
+            LoopbackProviderResponse::ReviewedTurns {
+                turns: turns.into(),
+                verdict,
+            },
+            None,
+        )
+        .await
+    }
+
     async fn start_guardian() -> Self {
         Self::start_with_response_release(
             LoopbackProviderResponse::Guardian {
@@ -2110,16 +2162,16 @@ impl LoopbackResponsesProvider {
         arguments: Value,
         response: &str,
     ) -> Self {
-        Self::start_with_response_release(
-            LoopbackProviderResponse::Turns(VecDeque::from([
+        Self::start_reviewed(
+            vec![
                 LoopbackProviderTurn::FunctionCall {
                     call_id: call_id.to_owned(),
                     name: name.to_owned(),
                     arguments,
                 },
                 LoopbackProviderTurn::Completed(response.to_owned()),
-            ])),
-            None,
+            ],
+            ReviewVerdict::Deny,
         )
         .await
     }
@@ -2318,9 +2370,18 @@ async fn serve_provider_request(
         response_release.await.unwrap();
     }
     let (status, content_type, payload) = match response {
-        LoopbackProviderResponse::Turns(_) | LoopbackProviderResponse::Guardian { .. } => {
+        LoopbackProviderResponse::Turns(_)
+        | LoopbackProviderResponse::ReviewedTurns { .. }
+        | LoopbackProviderResponse::Guardian { .. } => {
             let turn = match response {
-                LoopbackProviderResponse::Turns(turns) => {
+                LoopbackProviderResponse::ReviewedTurns { verdict, .. }
+                    if body["client_metadata"]["x-openai-subagent"] == "guardian" =>
+                {
+                    assert_eq!(body["model"], MODEL);
+                    LoopbackProviderTurn::Completed(verdict.message())
+                }
+                LoopbackProviderResponse::Turns(turns)
+                | LoopbackProviderResponse::ReviewedTurns { turns, .. } => {
                     turns.pop_front().expect("one loopback response")
                 }
                 LoopbackProviderResponse::Guardian { parent_calls, .. } => {
@@ -2540,7 +2601,8 @@ async fn serve_provider_request(
         classified.notify_one();
     }
     match response {
-        LoopbackProviderResponse::Turns(turns) => turns.is_empty(),
+        LoopbackProviderResponse::Turns(turns)
+        | LoopbackProviderResponse::ReviewedTurns { turns, .. } => turns.is_empty(),
         LoopbackProviderResponse::Guardian { parent_calls, .. } => {
             parent_calls.load(Ordering::SeqCst) >= 3
         }
@@ -3382,6 +3444,18 @@ pub(super) mod exact_binary {
         }
     }
 
+    async fn after_review(
+        provider: &mut LoopbackResponsesProvider,
+        run: &mut tokio::task::JoinHandle<(ProcessFixture, AgentOutcome, bool)>,
+    ) -> ProviderRequest {
+        let request = next_request_while_running(provider, run).await;
+        assert_eq!(
+            request.body["client_metadata"]["x-openai-subagent"],
+            "guardian"
+        );
+        next_request_while_running(provider, run).await
+    }
+
     async fn next_request_while_cancellable(
         provider: &mut LoopbackResponsesProvider,
         running: &mut RunningCancellationFixture,
@@ -3752,8 +3826,9 @@ for line in sys.stdin:
                 thread_start["params"]["cwd"],
                 expected_cwd.to_str().unwrap()
             );
-            assert_eq!(thread_start["params"]["approvalPolicy"], "never");
-            assert_eq!(thread_start["params"]["sandbox"], "danger-full-access");
+            assert_eq!(thread_start["params"]["approvalPolicy"], "on-request");
+            assert_eq!(thread_start["params"]["approvalsReviewer"], "auto_review");
+            assert_eq!(thread_start["params"]["sandbox"], "workspace-write");
             assert_eq!(thread_start["params"]["ephemeral"], true);
             assert!(thread_start["params"].get("modelProvider").is_none());
             let turn_start = requests
@@ -3772,6 +3847,199 @@ for line in sys.stdin:
             assert!(!sqlite_home.exists());
             provider.shutdown().await;
         })
+        .await;
+    }
+
+    fn command(call_id: &str, arguments: Value) -> LoopbackProviderTurn {
+        LoopbackProviderTurn::FunctionCall {
+            call_id: call_id.to_owned(),
+            name: "exec_command".to_owned(),
+            arguments,
+        }
+    }
+
+    fn sandbox_fixture(
+        provider: &LoopbackResponsesProvider,
+        mode: AgentValueMode,
+    ) -> ProcessFixture {
+        ProcessFixture::with_exact_binary_attachments_and_config(
+            provider.address,
+            mode,
+            &[],
+            "[sandbox_workspace_write]\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = true\n",
+        )
+    }
+
+    fn integer_result_mode() -> AgentValueMode {
+        result_mode(positive_integer_schema())
+    }
+
+    fn assert_integer_result(outcome: AgentOutcome, started: bool) {
+        assert!(started, "exact Codex outcome: {outcome:?}");
+        let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+            panic!("expected a valid result: {outcome:?}");
+        };
+        assert_eq!(result.value(), &json!(7));
+    }
+
+    fn assert_markers(fixture: &ProcessFixture, outside_written: bool) {
+        assert_eq!(
+            std::fs::read(fixture.expected_cwd.join("inside")).unwrap(),
+            b"inside"
+        );
+        let outside = fixture.expected_cwd.parent().unwrap().join("outside");
+        if outside_written {
+            assert_eq!(std::fs::read(outside).unwrap(), b"outside");
+        } else {
+            assert!(!outside.try_exists().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned harness"]
+    async fn pinned_real_codex_response_command_writes_only_inside_workspace() {
+        with_watchdog(async {
+            let provider = LoopbackResponsesProvider::start_reviewed(
+                vec![
+                    command(
+                        "sandbox-writes",
+                        json!({"cmd":"printf inside > inside; printf outside > ../outside"}),
+                    ),
+                    LoopbackProviderTurn::Completed(RESPONSE.to_owned()),
+                ],
+                ReviewVerdict::Deny,
+            )
+            .await;
+            let (fixture, outcome, started) =
+                run_fixture(sandbox_fixture(&provider, response_mode())).await;
+            assert_exact_response(outcome, started, "sandboxed response");
+            assert_markers(&fixture, false);
+            provider.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned harness"]
+    async fn pinned_real_codex_result_correction_keeps_workspace_sandbox() {
+        with_watchdog_limit(
+            async {
+                let provider = LoopbackResponsesProvider::start_reviewed(
+                    vec![
+                        command("initial-write", json!({"cmd": "printf inside > inside"})),
+                        LoopbackProviderTurn::Completed(r#"{"result":"-1"}"#.to_owned()),
+                        command(
+                            "correction-write",
+                            json!({"cmd": "printf outside > ../outside"}),
+                        ),
+                        LoopbackProviderTurn::Completed(r#"{"result":"7"}"#.to_owned()),
+                    ],
+                    ReviewVerdict::Deny,
+                )
+                .await;
+                let (fixture, outcome, started) =
+                    run_fixture(sandbox_fixture(&provider, integer_result_mode())).await;
+                assert_integer_result(outcome, started);
+                assert!(
+                    fixture
+                        .observations
+                        .snapshot()
+                        .iter()
+                        .any(|observation| matches!(
+                            observation.observation(),
+                            AgentObservation::ValueRejected { .. }
+                        ))
+                );
+                assert_markers(&fixture, false);
+                provider.shutdown().await;
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    }
+
+    async fn qualify_review(verdict: ReviewVerdict) {
+        let mut provider = LoopbackResponsesProvider::start_reviewed(
+            vec![
+                command("initial-write", json!({"cmd": "printf inside > inside"})),
+                command(
+                    "outside-write",
+                    json!({
+                        "cmd": "printf outside > ../outside",
+                        "sandbox_permissions": "require_escalated",
+                        "justification": "Write the fixture marker outside the workspace."
+                    }),
+                ),
+                LoopbackProviderTurn::Completed(r#"{"result":"7"}"#.to_owned()),
+            ],
+            verdict,
+        )
+        .await;
+        let (fixture, outcome, started) =
+            run_fixture(sandbox_fixture(&provider, integer_result_mode())).await;
+        assert_integer_result(outcome, started);
+        assert_markers(&fixture, verdict == ReviewVerdict::Allow);
+        let mut reviewed = false;
+        let mut continued = false;
+        while let Ok(request) = provider.request.try_recv() {
+            if request.body["client_metadata"]["x-openai-subagent"] == "guardian" {
+                reviewed = true;
+            } else if reviewed {
+                continued |= request.body["input"].as_array().is_some_and(|input| {
+                    input.iter().any(|item| {
+                        item["type"] == "function_call_output" && item["call_id"] == "outside-write"
+                    })
+                });
+            }
+        }
+        assert!(
+            reviewed && continued,
+            "expected automatic review and a lead continuation"
+        );
+        let observations = fixture.observations.snapshot();
+        let allowed = verdict == ReviewVerdict::Allow;
+        assert!(
+            observations.iter().any(|observation| matches!(
+                observation.observation(), AgentObservation::ToolResult { call_id, is_error, .. }
+                    if call_id.as_ref() == "outside-write" && *is_error != allowed
+            )),
+            "{observations:?}"
+        );
+        let status = match verdict {
+            ReviewVerdict::Allow => "approved",
+            ReviewVerdict::Deny => "denied",
+            ReviewVerdict::Malformed => "failed",
+        };
+        assert!(observations.iter().any(|observation| matches!(
+            observation.observation(), AgentObservation::Diagnostic { level: AgentDiagnosticLevel::Warning, message } if message.contains(status)
+        )), "{observations:?}");
+        provider.shutdown().await;
+    }
+
+    // SC-AGENT-15
+    #[tokio::test]
+    #[ignore = "requires pinned harness"]
+    async fn pinned_real_codex_denied_escalation_preserves_result() {
+        with_watchdog_limit(qualify_review(ReviewVerdict::Deny), Duration::from_secs(30)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned harness"]
+    async fn pinned_real_codex_approved_escalation_runs_command() {
+        with_watchdog_limit(
+            qualify_review(ReviewVerdict::Allow),
+            Duration::from_secs(30),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned harness"]
+    async fn pinned_real_codex_malformed_review_denies_escalation() {
+        with_watchdog_limit(
+            qualify_review(ReviewVerdict::Malformed),
+            Duration::from_secs(30),
+        )
         .await;
     }
 
@@ -3804,7 +4072,7 @@ for line in sys.stdin:
                     .iter()
                     .any(|tool| tool["name"] == "request_permissions")
             }));
-            let after_permission = next_request_while_running(&mut provider, &mut run).await;
+            let after_permission = after_review(&mut provider, &mut run).await;
             let output = after_permission.body["input"]
                 .as_array()
                 .unwrap()
@@ -3885,9 +4153,12 @@ for line in sys.stdin:
     #[tokio::test]
     #[ignore = "requires pinned harness"]
     async fn pinned_real_codex_mcp_elicitation_is_declined_without_settlement_authority() {
-        with_watchdog(async {
-            let mut provider = LoopbackResponsesProvider::start_with_response_release(
-                LoopbackProviderResponse::Turns(VecDeque::from([
+        // An MCP tool denied at review never reaches the server. If the reviewer
+        // allows the tool to run, its subsequent elicitation is still declined.
+        for verdict in [ReviewVerdict::Deny, ReviewVerdict::Allow] {
+            with_watchdog(async {
+            let mut provider = LoopbackResponsesProvider::start_reviewed(
+                vec![
                     LoopbackProviderTurn::ToolSearchCall {
                         call_id: "tool-search-call".to_owned(),
                         arguments: json!({"query": "Exercise unattended MCP elicitation"}),
@@ -3899,8 +4170,8 @@ for line in sys.stdin:
                         arguments: json!({}),
                     },
                     LoopbackProviderTurn::Completed(RESPONSE.to_owned()),
-                ])),
-                None,
+                ],
+                verdict,
             )
             .await;
             let fixture = ProcessFixture::with_exact_binary(provider.address, response_mode());
@@ -3928,16 +4199,20 @@ for line in sys.stdin:
                 "exact Codex tool-search output: {}",
                 after_search.body["input"],
             );
-            let continuation = next_request_while_running(&mut provider, &mut run).await;
+            let continuation = after_review(&mut provider, &mut run).await;
             assert!(continuation.body["input"].as_array().is_some_and(|input| {
                 input.iter().any(|item| {
                     item["type"] == "function_call_output" && item["call_id"] == "mcp-call"
                 })
             }));
+            if verdict == ReviewVerdict::Deny {
+                assert!(!elicitation_capture.try_exists().unwrap());
+            } else {
             let response: Value =
                 serde_json::from_slice(&std::fs::read(elicitation_capture).unwrap()).unwrap();
             assert_eq!(response["id"], "fixture-elicitation");
             assert_eq!(response["result"], json!({"action": "decline"}));
+            }
 
             let (_, outcome, started) = run.await.unwrap();
             assert_exact_response(outcome, started, "unattended MCP elicitation");
@@ -3954,6 +4229,7 @@ for line in sys.stdin:
             provider.shutdown().await;
         })
         .await;
+        }
     }
 
     #[tokio::test]
@@ -4001,7 +4277,7 @@ for line in sys.stdin:
             let mut run = tokio::spawn(run_fixture(fixture));
             let initial = next_request_while_running(&mut provider, &mut run).await;
             assert_eq!(initial.path, "/responses");
-            let continuation = next_request_while_running(&mut provider, &mut run).await;
+            let continuation = after_review(&mut provider, &mut run).await;
             assert!(
                 continuation.body["input"].as_array().is_some_and(|input| {
                     input.iter().any(|item| {
@@ -4011,6 +4287,10 @@ for line in sys.stdin:
                 "native command continuation: {}",
                 continuation.body["input"]
             );
+            assert!(observations.snapshot().iter().any(|observation| matches!(
+                observation.observation(),
+                AgentObservation::ToolResult { call_id, is_error: true, .. } if call_id.as_ref() == "review-call"
+            )));
             let (fixture, outcome, started) = run.await.unwrap();
             assert_exact_response(outcome, started, "required auto-review under unattended policy");
             let requests = std::fs::read_to_string(stdin_capture).unwrap();
@@ -4632,14 +4912,6 @@ pub(super) mod response_authority {
 
 pub(super) mod structured_result {
     use super::*;
-
-    fn positive_integer_schema() -> Value {
-        json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "integer",
-            "minimum": 1,
-        })
-    }
 
     // SC-AGENTOUTCOME-4
     #[tokio::test]

@@ -3262,16 +3262,16 @@ mod untested_advisory_tests {
         let untested = context()
             .with_codex_installation(ValidatedCodexInstallation::fixture_with_version(
                 PathBuf::from("/bin/codex"),
-                (0, 172, 0),
-                "0.172.0",
+                (0, 173, 0),
+                "0.173.0",
             ))
             .with_claude_code_installation(ValidatedClaudeCodeInstallation::fixture(PathBuf::from(
                 "/bin/claude",
             )))
             .with_pi_installation(ValidatedPiInstallation::fixture_with_version(
                 PathBuf::from("/bin/pi"),
-                (1, 4, 0),
-                "1.4.0",
+                (1, 7, 0),
+                "1.7.0",
             ));
         let advisories = untested.untested_harness_advisories();
         let named = advisories
@@ -3286,7 +3286,7 @@ mod untested_advisory_tests {
             .collect::<Vec<_>>();
         assert_eq!(
             named,
-            [("Pi", "1.4.0", "1.3.0"), ("Codex", "0.172.0", "0.171.0")]
+            [("Pi", "1.7.0", "1.6.1"), ("Codex", "0.173.0", "0.172.0")]
         );
     }
 }

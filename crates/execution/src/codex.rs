@@ -17,10 +17,10 @@ use super::harness_installation::{
 use crate::process::CommandRunner;
 use crate::process::{CommandOutput, SystemCommandRunner};
 
-pub const CODEX_APP_SERVER_V1_SUPPORTED_RANGE: &str = ">=0.147.0 <0.172.0";
-pub const CODEX_APP_SERVER_V1_QUALIFICATION_VERSION: &str = "0.171.0";
+pub const CODEX_APP_SERVER_V1_SUPPORTED_RANGE: &str = ">=0.147.0 <0.173.0";
+pub const CODEX_APP_SERVER_V1_QUALIFICATION_VERSION: &str = "0.172.0";
 const CODEX_APP_SERVER_V1_MINIMUM_VERSION: (u64, u64, u64) = (0, 147, 0);
-const CODEX_APP_SERVER_V1_MAXIMUM_VERSION: (u64, u64, u64) = (0, 172, 0);
+const CODEX_APP_SERVER_V1_MAXIMUM_VERSION: (u64, u64, u64) = (0, 173, 0);
 const CAPABILITY_PROBE_ARGUMENTS: [&str; 4] =
     ["app-server", "generate-json-schema", "--out", "../schemas"];
 const MAXIMUM_SCHEMA_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -62,8 +62,9 @@ const SERVER_NOTIFICATION_METHODS: [&str; 11] = [
     "turn/started",
     "warning",
 ];
-const THREAD_START_PROPERTIES: [&str; 8] = [
+const THREAD_START_PROPERTIES: [&str; 9] = [
     "approvalPolicy",
+    "approvalsReviewer",
     "config",
     "cwd",
     "developerInstructions",
@@ -72,14 +73,12 @@ const THREAD_START_PROPERTIES: [&str; 8] = [
     "modelProvider",
     "sandbox",
 ];
-const TURN_START_PROPERTIES: [&str; 8] = [
-    "approvalPolicy",
+const TURN_START_PROPERTIES: [&str; 6] = [
     "cwd",
     "effort",
     "input",
     "model",
     "outputSchema",
-    "sandboxPolicy",
     "threadId",
 ];
 
@@ -335,7 +334,7 @@ impl HarnessInstallationProfile for CodexInstallationProfile {
     type Failure = CodexInstallationFailure;
 
     const EXECUTABLE_NAME: &'static str = "codex";
-    const QUALIFICATION_VERSION: (u64, u64, u64) = (0, 171, 0);
+    const QUALIFICATION_VERSION: (u64, u64, u64) = (0, 172, 0);
     const CAPABILITY_PROBE_ARGUMENTS: &'static [&'static str] = &CAPABILITY_PROBE_ARGUMENTS;
 
     // Codex owns its isolated native-state directories independently of Pi's trust policy.
@@ -504,13 +503,18 @@ fn validate_schema_directory(directory: &Path) -> Result<(), CodexInstallationFa
             .iter()
             .all(|method| has_method(server_notification, method))
         && has_properties(thread_start, &THREAD_START_PROPERTIES)
-        && has_ephemeral_thread_contract(thread_start_response)
         && schema_allows_literal(
             thread_start.pointer("/definitions/SandboxMode"),
-            "danger-full-access",
+            "workspace-write",
         )
+        && schema_allows_literal(
+            thread_start.pointer("/definitions/ApprovalsReviewer"),
+            "auto_review",
+        )
+        && one_of_variants(thread_start, "/definitions/AskForApproval/oneOf")
+            .any(|variant| schema_allows_literal(Some(variant), "on-request"))
+        && has_thread_start_response_contract(thread_start_response)
         && has_properties(turn_start, &TURN_START_PROPERTIES)
-        && has_external_sandbox_policy(turn_start)
         && ["text", "localImage", "mention"]
             .iter()
             .all(|input_type| has_input_type(turn_start, input_type))
@@ -524,8 +528,12 @@ fn validate_schema_directory(directory: &Path) -> Result<(), CodexInstallationFa
         })
 }
 
-fn has_ephemeral_thread_contract(thread_start_response: &Value) -> bool {
-    has_properties(thread_start_response, &["thread"])
+fn has_thread_start_response_contract(thread_start_response: &Value) -> bool {
+    has_properties(
+        thread_start_response,
+        &["thread", "approvalPolicy", "approvalsReviewer", "sandbox"],
+    ) && one_of_variants(thread_start_response, "/definitions/SandboxPolicy/oneOf")
+        .any(|variant| schema_allows_literal(variant.pointer("/properties/type"), "workspaceWrite"))
         && thread_start_response
             .pointer("/definitions/Thread")
             .is_some_and(|thread| {
@@ -603,21 +611,12 @@ fn has_properties(schema: &Value, required: &[&str]) -> bool {
         .is_some_and(|properties| required.iter().all(|name| properties.contains_key(*name)))
 }
 
-fn has_external_sandbox_policy(turn_start: &Value) -> bool {
-    turn_start
-        .pointer("/definitions/SandboxPolicy/oneOf")
+fn one_of_variants<'a>(schema: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> {
+    schema
+        .pointer(pointer)
         .and_then(Value::as_array)
-        .is_some_and(|variants| {
-            variants.iter().any(|variant| {
-                variant
-                    .pointer("/properties/type")
-                    .is_some_and(|kind| schema_allows_literal(Some(kind), "externalSandbox"))
-                    && variant
-                        .get("properties")
-                        .and_then(Value::as_object)
-                        .is_some_and(|properties| properties.contains_key("networkAccess"))
-            })
-        })
+        .into_iter()
+        .flatten()
 }
 
 fn is_nonempty_reasoning_effort(turn_start: &Value) -> bool {
@@ -803,6 +802,8 @@ mod tests {
             "0.170.999",
             "0.171.0",
             "0.171.999",
+            "0.172.0",
+            "0.172.999",
         ] {
             let runner = compatible_runner(version);
             let installation = validate_codex_installation_with(
@@ -843,7 +844,7 @@ mod tests {
             installation.version().as_str(),
             CODEX_APP_SERVER_V1_QUALIFICATION_VERSION
         );
-        assert_eq!(installation.version().numeric(), (0, 171, 0));
+        assert_eq!(installation.version().numeric(), (0, 172, 0));
     }
 
     #[test]
@@ -900,10 +901,10 @@ mod tests {
             CAPABILITY_PROBE_ARGUMENTS.map(str::to_owned).to_vec(),
         ];
         for (version, expected) in [
-            ("0.171.1", HarnessQualification::Untested),
-            ("0.172.0", HarnessQualification::Untested),
+            ("0.172.1", HarnessQualification::Untested),
+            ("0.173.0", HarnessQualification::Untested),
             ("1.0.0", HarnessQualification::Untested),
-            ("0.171.0", HarnessQualification::SupportedRange),
+            ("0.172.0", HarnessQualification::SupportedRange),
         ] {
             let runner = compatible_runner(version);
             let installation = validate_codex_installation_with(
@@ -925,7 +926,7 @@ mod tests {
                 let advisory = advisory.unwrap();
                 assert_eq!(advisory.harness(), "Codex");
                 assert_eq!(advisory.version(), version);
-                assert_eq!(advisory.qualification_version(), "0.171.0");
+                assert_eq!(advisory.qualification_version(), "0.172.0");
             } else {
                 assert_eq!(advisory, None);
             }
@@ -933,7 +934,7 @@ mod tests {
 
         let incompatible = FakeRunner {
             schema_compatible: false,
-            ..compatible_runner("0.172.0")
+            ..compatible_runner("0.173.0")
         };
         assert!(matches!(
             validate_codex_installation_with(
@@ -960,6 +961,63 @@ mod tests {
             let schemas = root.path().join("schemas");
             copy_named_schema_fixture(&schemas, fixture);
             validate_schema_directory(&schemas).unwrap();
+        }
+    }
+
+    #[test]
+    fn sandbox_and_review_capabilities_are_required_for_admission() {
+        let params = "v2/ThreadStartParams.json";
+        let response = "v2/ThreadStartResponse.json";
+        let cases = [
+            (params, "/definitions/SandboxMode/enum", "workspace-write"),
+            (
+                params,
+                "/definitions/AskForApproval/oneOf/0/enum",
+                "on-request",
+            ),
+            (params, "/definitions/ApprovalsReviewer/enum", "auto_review"),
+            (params, "/properties", "approvalsReviewer"),
+            (response, "/properties", "approvalsReviewer"),
+            (
+                response,
+                "/definitions/SandboxPolicy/oneOf",
+                "workspaceWrite",
+            ),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("v1")).unwrap();
+        fs::create_dir(root.path().join("v2")).unwrap();
+        for (file, pointer, missing) in cases {
+            copy_schema_fixture(root.path());
+            let mut schema = read_schema(root.path(), file).unwrap();
+            match schema.pointer_mut(pointer).unwrap() {
+                Value::Object(properties) => {
+                    properties.remove(missing).unwrap();
+                }
+                Value::Array(variants) => {
+                    let index = variants
+                        .iter()
+                        .position(|v| {
+                            v == missing
+                                || v.pointer("/properties/type/enum/0").and_then(Value::as_str)
+                                    == Some(missing)
+                        })
+                        .unwrap();
+                    variants.remove(index);
+                }
+                _ => panic!("unexpected fixture at {file}#{pointer}"),
+            }
+            fs::write(root.path().join(file), serde_json::to_vec(&schema).unwrap()).unwrap();
+            assert_eq!(
+                validate_schema_directory(root.path()),
+                Err(CodexInstallationFailure::Unsupported {
+                    incompatibility: CodexIncompatibility::Capability(
+                        CodexCapability::AppServerSchemaV1
+                    ),
+                    identity: None,
+                }),
+                "{file} without {missing}"
+            );
         }
     }
 
