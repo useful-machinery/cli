@@ -949,9 +949,6 @@ fn create_arguments(
     if let Some(source) = super::assignment::source_revision(execution_spec) {
         let mut names = vec![("commit", source.commit_oid())];
         names.extend(source.branch().map(|branch| ("branch", branch)));
-        if let Some((branch, commit_oid)) = source.definition() {
-            names.extend([("workflowBranch", branch), ("workflowCommit", commit_oid)]);
-        }
         for (name, value) in names {
             arguments.extend(["--source-revision".into(), format!("{name}={value}").into()]);
         }

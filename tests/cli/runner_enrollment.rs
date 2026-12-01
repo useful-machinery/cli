@@ -887,6 +887,23 @@ fn serve_joins_with_a_key_file_on_a_host_without_state_and_connects_with_its_own
 }
 
 #[test]
+fn a_host_that_joined_on_this_start_exits_one_when_its_credential_is_refused() {
+    let rejecting = ConnectionWitness::rejecting();
+    let server = api_test_support::ScriptedHttpServer::respond(join_response(0, &rejecting.url));
+    let host = JoinHost::new(&join_key_artifact(&join_base(&server), &future_expiry()));
+
+    let mut serve = host.serve_with_key_file();
+    let connection = rejecting.next_connection(&mut serve);
+    let (exit, stderr) = serve.wait_for_exit();
+
+    assert!(connection.is_some() || !rejecting.settled().is_empty());
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    let secret = assert_joined_state(&host, 0, &rejecting.url);
+    assert!(!stderr.contains(JOIN_SECRET), "{stderr}");
+    assert_join_request(&server.finish_one(), &secret);
+}
+
+#[test]
 fn serve_joins_with_the_key_in_the_environment() {
     let witness = ConnectionWitness::new();
     let server = api_test_support::ScriptedHttpServer::respond(join_response(0, &witness.url));
@@ -2131,6 +2148,22 @@ fn assert_enrolled_state(host: &JoinHost) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+#[test]
+fn a_host_enrolled_by_activation_on_this_start_stays_running_when_its_credential_is_refused() {
+    let rejecting = ConnectionWitness::rejecting();
+    let server = api_test_support::ScriptedHttpServer::respond(enrolled_answer(&rejecting.url));
+    let host = single_runner_host(&activation_artifact(&join_base(&server), ACTIVATION_ID));
+
+    let mut serve = host.serve_with_key_file();
+    assert!(rejecting.next_connection(&mut serve).is_some());
+    wait_past_a_resend_delay();
+
+    assert!(serve.exited().is_none());
+    serve.stop();
+    let secret = assert_enrolled_state(&host);
+    assert_activation_request(&server.finish_one(), ACTIVATION_ID, &secret);
 }
 
 pub(super) fn assert_silent(cloud: &TcpListener) {

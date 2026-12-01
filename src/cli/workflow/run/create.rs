@@ -5213,6 +5213,19 @@ fn build_run_result(
                 force_abort: summary.force_abort,
             })
         }
+        (false, None) if execution.outcome.is_waiting_or_continued() => {
+            // The engine settles unselected finalizers without starting the phase.
+            for id in &workflow.definition.finalizer_presentation_order {
+                if !matches!(
+                    states.remove(id),
+                    Some(useful_execution::StepState::NotRun { .. })
+                ) || !matches!(recoveries.remove(id), Some(None))
+                {
+                    return Err(invalid_terminal_result_error());
+                }
+            }
+            None
+        }
         (true, Some(_)) | (false, None) => return Err(invalid_terminal_result_error()),
     };
     if !states.is_empty() || !recoveries.is_empty() {

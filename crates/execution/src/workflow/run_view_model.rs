@@ -1232,13 +1232,21 @@ fn validate_terminal_result(
     run: &WorkflowRunResult,
 ) -> Result<(), WorkflowRunViewModelError> {
     let nodes = run_nodes(run).collect::<Vec<_>>();
+    let (steps, expects_finalization) = if run.finalization.is_none()
+        && run.outcome.is_waiting_or_continued()
+        && let Some(first_finalizer) = state.finalization_start
+    {
+        (&state.steps[..first_finalizer], false)
+    } else {
+        (state.steps.as_slice(), state.finalization_start.is_some())
+    };
     if run.workflow_path != state.workflow_path
-        || nodes.len() != state.steps.len()
-        || run.finalization.is_some() != state.finalization_start.is_some()
+        || nodes.len() != steps.len()
+        || run.finalization.is_some() != expects_finalization
     {
         return Err(WorkflowRunViewModelError::InvalidTerminalResult);
     }
-    for (view, terminal) in state.steps.iter().zip(nodes) {
+    for (view, terminal) in steps.iter().zip(nodes) {
         if view.id != terminal.id
             || view.role != terminal.role
             || terminal.failure_policy != view.definition.failure_policy()

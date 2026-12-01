@@ -2657,31 +2657,23 @@ fn capacity_binding_invalid() -> AssignmentDecline {
     AssignmentDecline::ExecutionSpecInvalid(ExecutionSpecInvalidReason::WorkflowAdmissionInvalid)
 }
 
-/// The pinned source a Cloud run's steps see, for the engine's context and a tree run's
-/// `create` alike: the workspace commit, and on a schema-2 spec the source branch as its
-/// branch; on a schema-3 spec the workspace branch when one is selected and the definition
-/// pin as the source branch and definition commit.
+/// The pinned workspace revision a Cloud run's steps see, for the engine's context and a
+/// tree run's `create` alike. Schema 3 uses the selected workspace branch, when present.
+/// Other schemas use the source branch.
 pub(super) fn source_revision(
     execution_spec: &ExecutionSpecV1RunnerProjection,
 ) -> Option<SourceRevisionProvenance> {
     let source = execution_spec.source.as_ref()?;
-    let commit_oid = source.primary_workspace_source.commit_oid.as_str();
-    Some(if execution_spec.schema_version == 3 {
-        SourceRevisionProvenance::from_parts(
-            commit_oid,
-            execution_spec.workspace_branch.as_deref(),
-            Some((
-                source.source_branch.as_str(),
-                source.workflow_definition_source.commit_oid.as_str(),
-            )),
-        )
+    let branch = if execution_spec.schema_version == 3 {
+        execution_spec.workspace_branch.as_deref()
     } else {
-        SourceRevisionProvenance::from_parts(
-            commit_oid,
-            Some(source.source_branch.as_str()),
-            None::<(&str, &str)>,
-        )
-    })
+        Some(source.source_branch.as_str())
+    };
+    Some(SourceRevisionProvenance::from_parts(
+        source.primary_workspace_source.commit_oid.as_str(),
+        branch,
+        None::<(&str, &str)>,
+    ))
 }
 
 fn build_execution_context(

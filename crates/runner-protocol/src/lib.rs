@@ -2417,14 +2417,6 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
             &frame.direction,
             frame.sent_at,
         ),
-        // The schema keeps these frames for published runners; this runner neither sends
-        // nor accepts them. `validate_closed_shape` refuses their type first, so this arm
-        // exists for the exhaustive match.
-        generated::RunnerProtocolVersion1::RunnerWorkspaceInventory(_)
-        | generated::RunnerProtocolVersion1::RunnerWorkspaceInventoryComplete(_)
-        | generated::RunnerProtocolVersion1::CloudWorkspaceRegistrationRejected(_) => {
-            Err(DecodeError::InvalidFrame("type"))
-        }
         generated::RunnerProtocolVersion1::RunnerWorkspaceRetentionReport(frame) => {
             validated_runner_frame!(frame)
         }
@@ -4196,6 +4188,14 @@ mod tests {
     const INVALID_FIXTURES: &[&[u8]] = &[
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-recovery-hello.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-workspace-inventory.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/unknown-type.json"
         )),
         include_bytes!(concat!(
@@ -4562,34 +4562,6 @@ mod tests {
                 decode_frame(fixture).is_ok(),
                 "validation rejected valid fixture {index}"
             );
-        }
-    }
-
-    #[test]
-    fn runner_codec_refuses_the_recovery_frames_the_schema_keeps_for_published_runners() {
-        assert!(decode_cloud_frame(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/cloud-workspace-registration-rejected.json"
-        )))
-        .is_err());
-        for fixture in [
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/runner-protocol/v1/valid/runner-recovery-hello.json"
-            ))
-            .as_slice(),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/runner-protocol/v1/valid/runner-workspace-inventory-present.json"
-            ))
-            .as_slice(),
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/runner-protocol/v1/valid/runner-workspace-inventory-complete.json"
-            ))
-            .as_slice(),
-        ] {
-            assert!(decode_frame(fixture).is_err());
         }
     }
 

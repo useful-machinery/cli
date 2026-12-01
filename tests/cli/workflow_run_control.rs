@@ -3772,6 +3772,109 @@ exports:
     bundle
 }
 
+fn finalizing_stage_tree(failed_edge: &str, route_command: &str) -> TreeBundle {
+    let bundle = TreeBundle::new(&format!(
+        "schemaVersion: 1
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on:
+      planned: exit.landed
+      failed: {failed_edge}
+finalizers:
+  cleanup:
+    kind: cmd
+    command:
+      argv: [sh, -c, 'printf cleaned >> cleanup.txt']
+"
+    ));
+    bundle.write_source(
+        "design.yaml",
+        &format!(
+            "schemaVersion: 1
+outcomes: [planned, failed]
+outcome:
+  from: outputs.route.verdict
+  onFailure: failed
+steps:
+  route:
+    kind: cmd
+    command:
+      argv: [sh, -c, '{route_command}']
+    outputs:
+      verdict:
+        kind: text
+        from: path
+        path: verdict.txt
+"
+        ),
+    );
+    bundle
+}
+
+#[test]
+fn a_repair_wait_of_a_workflow_with_finalizers_publishes_no_finalization_and_runs_no_cleanup() {
+    let bundle = finalizing_stage_tree(
+        "{wait: repair, then: design}",
+        "test -f repaired && printf planned > verdict.txt",
+    );
+    let marker = bundle.execution_root().join("cleanup.txt");
+    let destination = bundle.result("wait-before-finalization");
+    let output = isolated_command(&bundle.args(&destination))
+        .output()
+        .unwrap();
+    let waiting = completed(&output);
+    assert_eq!(waiting["outcome"], "waiting", "{waiting}");
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    let result = &waiting["result"];
+    assert!(result.get("finalization").is_none(), "{result}");
+    assert_eq!(step_states(result), states(&[("design", "succeeded")]));
+    let run = fs::canonicalize(&destination).unwrap();
+    let published = attempt_result(&run, 1);
+    assert!(published.get("finalization").is_none(), "{published}");
+    assert!(!marker.exists());
+
+    let mut plain_args = bundle.args(&bundle.result("plain-wait-before-finalization"));
+    let format = plain_args.iter_mut().find(|arg| *arg == "--json").unwrap();
+    *format = "--plain".to_owned();
+    let plain = isolated_command(&plain_args).output().unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    let summary = String::from_utf8(plain.stdout).unwrap();
+    assert!(summary.contains("ordinary phase"), "{summary}");
+    assert!(!summary.contains("finalization phase"), "{summary}");
+    assert!(!marker.exists());
+
+    fs::write(bundle.execution_root().join("repaired"), "").unwrap();
+    let finished = last_document(&run_control(None, "retry", &run, &[]));
+    assert_eq!(finished["outcome"], "succeeded", "{finished}");
+    assert_eq!(finished["result"]["finalization"]["trigger"], "succeeded");
+    assert_eq!(fs::read_to_string(marker).unwrap(), "cleaned");
+}
+
+#[test]
+fn a_continued_attempt_of_a_workflow_with_finalizers_publishes_no_finalization() {
+    let bundle = finalizing_stage_tree("{then: design, limit: 1, else: exit.failed}", "exit 1");
+    let destination = bundle.result("continue-before-finalization");
+    let output = isolated_command(&bundle.args(&destination))
+        .output()
+        .unwrap();
+    let documents = chained(&output);
+    assert_eq!(documents.len(), 2, "{documents:?}");
+    assert_eq!(documents[0]["outcome"], "continued");
+    assert!(documents[0]["result"].get("finalization").is_none());
+    assert_eq!(documents[1]["attemptNumber"], 2);
+    assert_eq!(
+        documents[1]["result"]["finalization"]["trigger"],
+        "succeeded"
+    );
+    assert_eq!(
+        fs::read_to_string(bundle.execution_root().join("cleanup.txt")).unwrap(),
+        "cleaned"
+    );
+}
+
 /// How often each of `read`, `plan` and `route` ran in `root`.
 fn stage_counts(root: &Path) -> [u32; 3] {
     ["read", "plan", "route"].map(|step| {
@@ -4495,18 +4598,13 @@ fn run_view_counts_the_outputs_a_stage_committed() {
     );
 }
 
-// The terminal interface finishes a run whose stage committed its outcome and left its
-// declared export unavailable: the result is published, the run is released and `q` ends the
-// command with 0 and the plain summary.
+/// Runs the terminal interface until the run is released, then quits and reads its summary.
 #[cfg(target_os = "linux")]
-#[test]
-fn terminal_interface_finishes_a_run_whose_stage_left_an_export_uncommitted() {
+fn terminal_attempt_summary(bundle: &TreeBundle, destination: &Path) -> String {
     use std::io::Write as _;
 
-    let bundle = unexported_stage_tree();
-    let destination = bundle.result("unexported-stage-tui");
     let args = bundle
-        .args(&destination)
+        .args(destination)
         .into_iter()
         .filter(|arg| arg != "--json")
         .collect::<Vec<_>>();
@@ -4555,13 +4653,41 @@ fn terminal_interface_finishes_a_run_whose_stage_left_an_export_uncommitted() {
     let restored = transcript
         .rfind("\u{1b}[?1049l")
         .expect("the interface must leave the alternate screen");
-    let row = summary_row(transcript[restored..].as_bytes(), "design");
+    transcript[restored..].to_owned()
+}
+
+// The terminal interface finishes a run whose stage committed its outcome and left its
+// declared export unavailable: the result is published, the run is released and `q` ends the
+// command with 0 and the plain summary.
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_interface_finishes_a_run_whose_stage_left_an_export_uncommitted() {
+    let bundle = unexported_stage_tree();
+    let destination = bundle.result("unexported-stage-tui");
+    let summary = terminal_attempt_summary(&bundle, &destination);
+    let row = summary_row(summary.as_bytes(), "design");
     assert_eq!(row.get(2).map(String::as_str), Some("failed"), "{row:?}");
     assert!(
         destination
             .join("attempts/000001/result/result.json")
             .is_file()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_interface_finishes_a_repair_wait_of_a_workflow_with_finalizers() {
+    let bundle = finalizing_stage_tree(
+        "{wait: repair, then: design}",
+        "test -f repaired && printf planned > verdict.txt",
+    );
+    let destination = bundle.result("wait-before-finalization-tui");
+    let summary = terminal_attempt_summary(&bundle, &destination);
+    let row = summary_row(summary.as_bytes(), "design");
+    assert_eq!(row.get(2).map(String::as_str), Some("failed"), "{row:?}");
+    assert!(!bundle.execution_root().join("cleanup.txt").exists());
+    let published = attempt_result(&destination, 1);
+    assert!(published.get("finalization").is_none(), "{published}");
 }
 
 // Each fan-out element's child steps reach the parent's progress stream scoped by the

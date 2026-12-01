@@ -238,10 +238,7 @@ impl Command {
                     // its lock, and fail the start as the load does.
                     let state_failure = |error| {
                         discover();
-                        anyhow::Error::new(error).context(format!(
-                            "load runner operator configuration {}",
-                            config_path.display()
-                        ))
+                        config_load_error(&config_path, error)
                     };
                     let join_key =
                         enrolled_join_key_mode(&config_path, &config, join_key, state_failure)?;
@@ -260,6 +257,7 @@ impl Command {
                     if let Err(error) = Config::validate_before_join(&config_path) {
                         return Err(configuration_failure(error).into());
                     }
+                    let key_from_file = matches!(join_key, JoinKeySource::File(_));
                     let key = join_key.read()?;
                     let installations = discover();
                     match key {
@@ -269,7 +267,16 @@ impl Command {
                                 .map_err(enrollment_failure)?,
                         )?,
                     }
-                    (load_config(&config_path)?, installations, JoinKeyMode::None)
+                    let config = load_config(&config_path)?;
+                    let join_key = if key_from_file
+                        && useful_runner::enrolled_with_join_key(&config_path)
+                            .map_err(|error| config_load_error(&config_path, error))?
+                    {
+                        JoinKeyMode::Spent
+                    } else {
+                        JoinKeyMode::None
+                    };
+                    (config, installations, join_key)
                 }
                 // A signed-in registration checks the host the same way before
                 // it reads the sign-in, so a host that cannot serve registers
@@ -531,8 +538,8 @@ fn load_config(config_path: &Path) -> anyhow::Result<Config> {
     Config::load(config_path).map_err(|error| config_load_error(config_path, error))
 }
 
-fn config_load_error(config_path: &Path, error: useful_runner::ConfigError) -> anyhow::Error {
-    anyhow::Error::new(error).context(format!(
+fn config_load_error(config_path: &Path, error: impl Into<anyhow::Error>) -> anyhow::Error {
+    error.into().context(format!(
         "load runner operator configuration {}",
         config_path.display()
     ))

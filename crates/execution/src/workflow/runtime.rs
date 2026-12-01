@@ -1516,6 +1516,11 @@ pub enum RunOutcome {
 }
 
 impl RunOutcome {
+    /// Whether the attempt ended on a wait or a continuing edge before finalization.
+    pub fn is_waiting_or_continued(&self) -> bool {
+        matches!(self, Self::Waiting { .. } | Self::Continued { .. })
+    }
+
     /// The interruption that failed the attempt: a `Failed` outcome whose primary issue is a
     /// step that failed `interrupted`, with the reason the result records as its
     /// cancellation. A child run reports it to its parent's step.

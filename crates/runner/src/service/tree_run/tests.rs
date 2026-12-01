@@ -475,9 +475,8 @@ async fn tree_run_with_no_source_starts_in_an_empty_workspace_without_git_access
 /// A definition commit of the schema-3 offers, distinct from the workspace commit.
 const DEFINITION_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
-/// The fixture's offer as Cloud admits a schema-3 run: the workflow pinned at
-/// `DEFINITION_COMMIT` of the source branch, the workspace at the fixture commit, selected
-/// as `workspace_branch` when one is given.
+/// A schema-3 offer that carries a distinct definition commit alongside the fixture's
+/// workspace commit and the optional selected workspace branch.
 fn schema_3_offer(fixture: &mut Fixture, workspace_branch: Option<&str>) {
     let spec = &mut fixture.offer.execution_spec;
     spec.schema_version = 3;
@@ -562,12 +561,7 @@ async fn create_names_the_pinned_source_of_each_spec_schema() {
         .commit_oid;
     assert_eq!(
         source_revision_arguments(&on_a_branch.log),
-        [
-            format!("commit={commit}"),
-            "branch=feature/x".to_owned(),
-            "workflowBranch=main".to_owned(),
-            format!("workflowCommit={DEFINITION_COMMIT}"),
-        ]
+        [format!("commit={commit}"), "branch=feature/x".to_owned()]
     );
 
     let mut without_a_branch = fixture(TREE_DIGEST, "exited", "\"planned\"");
@@ -583,11 +577,7 @@ async fn create_names_the_pinned_source_of_each_spec_schema() {
         .commit_oid;
     assert_eq!(
         source_revision_arguments(&without_a_branch.log),
-        [
-            format!("commit={commit}"),
-            "workflowBranch=main".to_owned(),
-            format!("workflowCommit={DEFINITION_COMMIT}"),
-        ]
+        [format!("commit={commit}")]
     );
 }
 

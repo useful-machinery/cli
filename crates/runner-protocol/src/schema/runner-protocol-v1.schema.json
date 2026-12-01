@@ -10,8 +10,6 @@
     {
       "$ref": "#/$defs/RunnerWorkspaceRetentionReport"
     },
-    { "$ref": "#/$defs/RunnerWorkspaceInventory" },
-    { "$ref": "#/$defs/RunnerWorkspaceInventoryComplete" },
     {
       "$ref": "#/$defs/RunnerEffectAcknowledged"
     },
@@ -82,7 +80,6 @@
     {
       "$ref": "#/$defs/CloudObservationAck"
     },
-    { "$ref": "#/$defs/CloudWorkspaceRegistrationRejected" },
     {
       "$ref": "#/$defs/CloudArtifactCarrierRegistration"
     },
@@ -121,12 +118,8 @@
     { "$ref": "#/$defs/CloudRunControl" }
   ],
   "$defs": {
-    "workRootId": {"type": "string", "pattern": "^rwr_[0-7][0-9a-hjkmnp-tv-z]{25}$"},
-    "workspaceId": {"type": "string", "pattern": "^rws_[0-7][0-9a-hjkmnp-tv-z]{25}$"},
-    "claimGeneration": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
     "RunnerRegistrationMode": {"type": "string", "enum": ["enabled", "draining"]},
     "RunnerCredentialMode": {"type": "string", "enum": ["cloud", "host"]},
-    "RecoveryReason": {"enum": ["workspace_not_found", "recovery_record_unsupported", "recovery_not_established", "recovery_record_invalid", "workspace_identity_mismatch", "host_identity_mismatch", "root_identity_unavailable", "host_identity_unavailable", "prior_owner_unproven", "process_journal_invalid", "claim_generation_stale", "claim_generation_exhausted", "recovery_evidence_unavailable"]},
     "runnerId": {
       "type": "string",
       "pattern": "^rnr_[0-7][0-9a-hjkmnp-tv-z]{25}$"
@@ -1181,7 +1174,6 @@
                   "minLength": 1,
                   "maxLength": 128
                 },
-                "workspaceRecoveryVersion": {"const": 1},
                 "treeExecution": {"const": 1},
                 "treeContinuation": {"const": 1},
                 "treeWithdraw": {"const": 1},
@@ -1192,28 +1184,11 @@
                 "holdsWaitingRuns": {"const": 1},
                 "credentialMode": {"const": 1},
                 "credentialRoutes": {"const": 2},
-                "registrationMode": {"const": 1},
-                "workspaceRecoveryRoot": {
-                  "type": "object", "additionalProperties": false,
-                  "properties": {
-                    "bindingState": {"enum": ["verified", "unavailable"]},
-                    "workRootId": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/workRootId"}]},
-                    "recoveryReason": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/RecoveryReason"}]},
-                    "diagnostic": {"$ref": "#/$defs/RunnerDiagnostic"}
-                  },
-                  "required": ["bindingState", "workRootId", "recoveryReason"],
-                  "if": {"properties": {"bindingState": {"const": "verified"}}, "required": ["bindingState"]},
-                  "then": {"properties": {"workRootId": {"$ref": "#/$defs/workRootId"}, "recoveryReason": {"type": "null"}}},
-                  "else": {"properties": {"recoveryReason": {"$ref": "#/$defs/RecoveryReason"}}}
-                }
+                "registrationMode": {"const": 1}
               },
               "required": [
                 "runnerVersion"
-              ],
-              "dependentRequired": {
-                "workspaceRecoveryVersion": ["workspaceRecoveryRoot"],
-                "workspaceRecoveryRoot": ["workspaceRecoveryVersion"]
-              }
+              ]
             }
           }
         }
@@ -1257,57 +1232,6 @@
         }
       ],
       "unevaluatedProperties": false
-    },
-    "WorkspaceClaim": {
-      "type": "object", "additionalProperties": false,
-      "properties": {
-        "claimGeneration": {"$ref": "#/$defs/claimGeneration"},
-        "attemptId": {"$ref": "#/$defs/attemptId"},
-        "assignmentId": {"$ref": "#/$defs/assignmentId"},
-        "runnerBootId": {"$ref": "#/$defs/bootId"}
-      },
-      "required": ["claimGeneration", "attemptId", "assignmentId", "runnerBootId"]
-    },
-    "RunnerWorkspaceInventory": {
-      "allOf": [{"$ref": "#/$defs/RunnerEnvelope"}, {"properties": {
-        "type": {"const": "workspace_inventory"},
-        "payload": {
-          "type": "object", "additionalProperties": false,
-          "properties": {
-            "schemaVersion": {"const": 1},
-            "discovery": {"const": true},
-            "workRootId": {"$ref": "#/$defs/workRootId"},
-            "workspaceId": {"$ref": "#/$defs/workspaceId"},
-            "runId": {"$ref": "#/$defs/runId"},
-            "priorAttemptId": {"$ref": "#/$defs/attemptId"},
-            "priorAssignmentId": {"$ref": "#/$defs/assignmentId"},
-            "originRunnerBootId": {"$ref": "#/$defs/bootId"},
-            "originAssignmentId": {"$ref": "#/$defs/assignmentId"},
-            "originAttemptId": {"$ref": "#/$defs/attemptId"},
-            "executionRoot": {"type": "string", "pattern": "^/", "maxLength": 4096},
-            "observedClaim": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/WorkspaceClaim"}]},
-            "lastClaimGeneration": {"oneOf": [{"type": "null"}, {"type": "integer", "minimum": 0, "maximum": 9007199254740991}]},
-            "presence": {"enum": ["present", "unavailable"]},
-            "recoveryReason": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/RecoveryReason"}]},
-            "diagnostic": {"$ref": "#/$defs/RunnerDiagnostic"}
-          },
-          "required": ["schemaVersion", "workRootId", "workspaceId", "runId", "priorAttemptId", "priorAssignmentId", "originRunnerBootId", "originAssignmentId", "originAttemptId", "executionRoot", "observedClaim", "lastClaimGeneration", "presence", "recoveryReason"],
-          "if": {"properties": {"presence": {"const": "present"}}, "required": ["presence"]},
-          "then": {"properties": {"lastClaimGeneration": {"type": "integer"}, "recoveryReason": {"type": "null"}}},
-          "else": {"properties": {"recoveryReason": {"$ref": "#/$defs/RecoveryReason"}}}
-        }
-      }}], "unevaluatedProperties": false
-    },
-    "RunnerWorkspaceInventoryComplete": {
-      "allOf": [{"$ref": "#/$defs/RunnerEnvelope"}, {"properties": {
-        "type": {"const": "workspace_inventory_complete"},
-        "payload": {"type": "object", "additionalProperties": false,
-          "properties": {
-            "schemaVersion": {"const": 1},
-            "workRootId": {"$ref": "#/$defs/workRootId"},
-            "inventoryThroughSequence": {"$ref": "#/$defs/nonnegativeSequence"}
-          }, "required": ["schemaVersion", "workRootId", "inventoryThroughSequence"]}
-      }}], "unevaluatedProperties": false
     },
     "RunnerEffectAcknowledged": {
       "allOf": [
@@ -1985,20 +1909,6 @@
         }
       ],
       "unevaluatedProperties": false
-    },
-    "CloudWorkspaceRegistrationRejected": {
-      "allOf": [{"$ref": "#/$defs/CloudEnvelope"}, {"properties": {
-        "type": {"const": "workspace_registration_rejected"},
-        "payload": {"type": "object", "additionalProperties": false,
-          "properties": {
-            "schemaVersion": {"const": 1},
-            "acknowledgedMessageId": {"$ref": "#/$defs/runnerMessageId"},
-            "acknowledgedSequence": {"$ref": "#/$defs/sequence"},
-            "workRootId": {"$ref": "#/$defs/workRootId"},
-            "workspaceId": {"$ref": "#/$defs/workspaceId"},
-            "reason": {"enum": ["origin_not_eligible", "evidence_rejected", "registration_unavailable"]}
-          }, "required": ["schemaVersion", "acknowledgedMessageId", "acknowledgedSequence", "workRootId", "workspaceId", "reason"]}
-      }}], "unevaluatedProperties": false
     },
     "CloudObservationAck": {
       "allOf": [

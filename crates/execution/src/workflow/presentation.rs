@@ -2427,8 +2427,19 @@ where
         let steps = run_nodes
             .map(|step| (step.id.as_str(), step))
             .collect::<BTreeMap<_, _>>();
-        if steps.len() != self.feed.definition().steps.len()
-            || steps.len() != self.definition.steps.len()
+        let definition = self.feed.definition();
+        let finalization_start = definition.finalization_start;
+        let mut order = definition.presentation_order.clone();
+        let all_node_count = order.len();
+        if run.finalization.is_none()
+            && run.outcome.is_waiting_or_continued()
+            && let Some(first_finalizer) = finalization_start
+        {
+            order.truncate(first_finalizer);
+        }
+        if steps.len() != order.len()
+            || all_node_count != definition.steps.len()
+            || all_node_count != self.definition.steps.len()
             || steps.len()
                 != run.steps.len()
                     + run
@@ -2446,7 +2457,6 @@ where
         );
         self.write_line_bytes(format!("\n{divider}\n\n").as_bytes())?;
         let mut rows = Vec::with_capacity(steps.len());
-        let order = self.feed.definition().presentation_order.clone();
         for id in order {
             let Some(step) = steps.get(id.as_str()) else {
                 return Err(PresentationFailure::operation(
@@ -2523,7 +2533,6 @@ where
             )
             .as_bytes(),
         )?;
-        let finalization_start = self.feed.definition().finalization_start;
         for (index, row) in rows.into_iter().enumerate() {
             if finalization_start == Some(index) {
                 let trigger = run.finalization.as_ref().map_or("unknown", |finalization| {
