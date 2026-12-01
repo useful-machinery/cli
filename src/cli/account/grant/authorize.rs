@@ -57,8 +57,8 @@ pub(in crate::cli) struct Command {
 /// Who can use the grant or token once the runner is authorized for it: an OAuth grant's tokens
 /// are issued only to the runs its owner started, and every step of such a run can read the
 /// token, while a native grant's login is the runner's to every run and step. The member's token
-/// can be issued to runs whose actor is the member when a workflow requires the service with
-/// side `member` or `any`.
+/// can be issued to runs whose actor is the member when a workflow declares the service or,
+/// for a coding agent's API key, the coding agent, with side `member` or `any`.
 impl Stated for Command {
     const COMMAND: &'static str = "useful account credential authorize";
     const STATEMENT: Statement = Statement(&[
@@ -77,8 +77,10 @@ impl Stated for Command {
             Kind::Token,
             &[
                 "an eligible run on the runner whose actor is you can be issued the token when \
-                 a workflow declares the service with side member or any",
-                "only steps in a workflow requiring the service receive your token",
+                 a workflow declares, with side member or any, the service or, for a coding \
+                 agent's API key, the coding agent",
+                "only steps in a workflow that declares the matching service or coding agent \
+                 receive your token",
             ],
         ),
     ]);

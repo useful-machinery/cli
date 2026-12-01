@@ -21,9 +21,9 @@ use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderValue, header};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 use useful_execution::{
-    FailurePolicy, IntegrationAs, ObservedExecutions, ObservedStepTransition, SettledExecution,
-    StartedExecution, StepStateKind, TransitionEvent, TransitionObservation, TransitionSequence,
-    WorkflowNodeRole,
+    ClaudeCodeCloudProvider, FailurePolicy, IntegrationAs, ObservedExecutions,
+    ObservedStepTransition, SettledExecution, StartedExecution, StepStateKind, TransitionEvent,
+    TransitionObservation, TransitionSequence, WorkflowNodeRole,
 };
 use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, WatchdogExpired, host_scaled_timeout};
 
@@ -33,8 +33,9 @@ use crate::agent_login::cloud::{
     AgentLoginCloud, CloudFailure, CredentialPicksFailure, CredentialPicksRequest, Delivery,
     DeliveryFailure, DeliveryRefusal, DeliveryRequest, GrantAccessToken, GrantProvider,
     GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
-    GrantTokenRequest, IssuedToken, IssuedTokenSide, Issuer, ListedProvider, LoginMaterial,
-    LoginStatus, ProviderLogin, StatusRequest,
+    GrantTokenRequest, HostDeclaration, HostDeclarationReport, IssuedToken, IssuedTokenSide,
+    Issuer, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin, StatusRequest,
+    TokenFailureReportFailure, TokenFailureRequest,
 };
 use crate::agent_login::readiness::Installation;
 use crate::agent_login::setup::{AssignmentGate, SetupDependencies};
@@ -1280,6 +1281,10 @@ pub(crate) struct FakeAgentLoginCloud {
     credential_picks_answer: Mutex<Result<(), CredentialPicksFailure>>,
     credential_pick_reports: Mutex<Vec<CredentialPicksRequest>>,
     credential_pick_reported: Notify,
+    token_failure_answer: Mutex<Result<(), TokenFailureReportFailure>>,
+    token_failure_reports: Mutex<Vec<TokenFailureRequest>>,
+    declaration_answer: Mutex<Result<Vec<HostDeclaration>, CloudFailure>>,
+    declaration_reports: Mutex<Vec<HostDeclarationReport>>,
 }
 
 impl FakeAgentLoginCloud {
@@ -1303,7 +1308,39 @@ impl FakeAgentLoginCloud {
             credential_picks_answer: Mutex::new(Err(CredentialPicksFailure::NoRoute)),
             credential_pick_reports: Mutex::new(Vec::new()),
             credential_pick_reported: Notify::new(),
+            token_failure_answer: Mutex::new(Err(TokenFailureReportFailure::NoRoute)),
+            token_failure_reports: Mutex::new(Vec::new()),
+            declaration_answer: Mutex::new(Ok(Vec::new())),
+            declaration_reports: Mutex::default(),
         })
+    }
+
+    pub(crate) fn answer_token_failure(&self, answer: Result<(), TokenFailureReportFailure>) {
+        *self
+            .token_failure_answer
+            .lock()
+            .expect("fake Cloud mutex poisoned") = answer;
+    }
+
+    pub(crate) fn token_failure_reports(&self) -> Vec<TokenFailureRequest> {
+        self.token_failure_reports
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+            .clone()
+    }
+
+    pub(crate) fn answer_declarations(&self, answer: Result<Vec<HostDeclaration>, CloudFailure>) {
+        *self
+            .declaration_answer
+            .lock()
+            .expect("fake Cloud mutex poisoned") = answer;
+    }
+
+    pub(crate) fn declaration_reports(&self) -> Vec<HostDeclarationReport> {
+        self.declaration_reports
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+            .clone()
     }
 
     /// What later credential pick reports answer; until a test sets one,
@@ -1765,6 +1802,34 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .lock()
             .expect("fake Cloud mutex poisoned")
     }
+
+    fn token_failure(
+        &self,
+        request: &TokenFailureRequest,
+    ) -> Result<(), TokenFailureReportFailure> {
+        self.token_failure_reports
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+            .push(request.clone());
+        *self
+            .token_failure_answer
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+    }
+
+    fn host_declarations(
+        &self,
+        report: &HostDeclarationReport,
+    ) -> Result<Vec<HostDeclaration>, CloudFailure> {
+        self.declaration_reports
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+            .push(report.clone());
+        self.declaration_answer
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+            .clone()
+    }
 }
 
 /// An assignment gate that lets setup act for a number of calls, at either
@@ -1824,6 +1889,8 @@ pub(crate) struct FakeLoginCheck {
     answers: Mutex<Vec<(AgentLoginProvider, LoginCheckOutcome)>>,
     checked: Mutex<Vec<(AgentLoginProvider, u64)>>,
     modes: Mutex<Vec<Option<CredentialMode>>>,
+    declaration_answer: Mutex<LoginCheckOutcome>,
+    checked_declarations: Mutex<Vec<ClaudeCodeCloudProvider>>,
 }
 
 impl FakeLoginCheck {
@@ -1832,6 +1899,10 @@ impl FakeLoginCheck {
             answers: Mutex::new(Vec::new()),
             checked: Mutex::new(Vec::new()),
             modes: Mutex::new(Vec::new()),
+            declaration_answer: Mutex::new(LoginCheckOutcome::NoAnswer(
+                AgentLoginCheckCause::ProgramUnavailable,
+            )),
+            checked_declarations: Mutex::default(),
         })
     }
 
@@ -1853,6 +1924,20 @@ impl FakeLoginCheck {
     /// The credential mode each check so far was asked under, in order.
     pub(crate) fn checked_modes(&self) -> Vec<Option<CredentialMode>> {
         self.modes
+            .lock()
+            .expect("fake check mutex poisoned")
+            .clone()
+    }
+
+    pub(crate) fn answer_declaration_check(&self, outcome: LoginCheckOutcome) {
+        *self
+            .declaration_answer
+            .lock()
+            .expect("fake check mutex poisoned") = outcome;
+    }
+
+    pub(crate) fn checked_declarations(&self) -> Vec<ClaudeCodeCloudProvider> {
+        self.checked_declarations
             .lock()
             .expect("fake check mutex poisoned")
             .clone()
@@ -1883,6 +1968,17 @@ impl LoginCheck for FakeLoginCheck {
                 LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::ProgramUnavailable),
                 |(_, outcome)| *outcome,
             )
+    }
+
+    fn check_declaration(&self, provider: ClaudeCodeCloudProvider) -> LoginCheckOutcome {
+        self.checked_declarations
+            .lock()
+            .expect("fake check mutex poisoned")
+            .push(provider);
+        *self
+            .declaration_answer
+            .lock()
+            .expect("fake check mutex poisoned")
     }
 }
 

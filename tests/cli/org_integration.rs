@@ -103,15 +103,15 @@ fn one_document(output: &Output) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// The answer of a deployment that serves GitHub and the token services `mergify` and
-/// `buildkite`.
+/// The answer of a deployment that serves GitHub and three token services.
 fn serving_tokens() -> Vec<u8> {
     json_http_response(
         "200 OK",
         serde_json::json!({"items": [
             {"provider": "github", "kind": "oauth"},
             {"provider": "mergify", "kind": "token", "displayName": "Mergify"},
-            {"provider": "buildkite", "kind": "token", "displayName": "Buildkite"}
+            {"provider": "buildkite", "kind": "token", "displayName": "Buildkite"},
+            {"provider": "anthropic", "kind": "token", "displayName": "Anthropic"}
         ]}),
     )
 }
@@ -161,6 +161,14 @@ fn acme_buildkite() -> serde_json::Value {
     })
 }
 
+fn refused_anthropic() -> serde_json::Value {
+    let mut token = acme_mergify(1);
+    token["provider"] = serde_json::json!("anthropic");
+    token["state"] = serde_json::json!("needs_attention");
+    token["reason"] = serde_json::json!("refused");
+    token
+}
+
 fn tokens(items: &[serde_json::Value]) -> Vec<u8> {
     json_http_response("200 OK", serde_json::json!({"items": items}))
 }
@@ -206,6 +214,176 @@ fn token_authorized(runner_id: &str) -> Vec<u8> {
         }))
         .unwrap(),
     )
+}
+
+const HOST_CREDENTIAL_ID: &str = "hcd_01k0z6r1w8f4jy2m7q9v3x5abc";
+const OTHER_HOST_CREDENTIAL_ID: &str = "hcd_01k0z6r1w8f4jy2m7q9v3x5abd";
+const LIST_ACME_HOST_CREDENTIALS: &str =
+    "GET /api/v1/organizations/acme/host-credentials?limit=200 HTTP/1.1";
+const DECLARE_ACME_HOST_CREDENTIAL: &str =
+    "POST /api/v1/organizations/acme/host-credentials HTTP/1.1";
+const END_ACME_HOST_CREDENTIAL: &str =
+    "DELETE /api/v1/organizations/acme/host-credentials/hcd_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+
+fn host_credential(id: &str, runner_id: &str, runner_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "codingAgent": "claude_code",
+        "cloudProvider": "bedrock",
+        "runnerId": runner_id,
+        "runnerName": runner_name,
+        "organizationId": ORGANIZATION_ID,
+        "state": "active",
+        "owner": "organization",
+        "custody": "facilitated",
+        "audience": "all_runs",
+        "declaredBy": PRINCIPAL_ID,
+        "declaredAt": "2026-11-18T09:00:00Z",
+        "createdAt": "2026-11-18T09:00:00Z"
+    })
+}
+
+fn host_credentials(items: &[serde_json::Value]) -> Vec<u8> {
+    json_http_response("200 OK", serde_json::json!({"items": items}))
+}
+
+fn build_1_registration() -> Vec<u8> {
+    registrations(&[registration(
+        (RUNNER_ID, ORGANIZATION_ID, "build-1"),
+        "online",
+        "enabled",
+    )])
+}
+
+#[test]
+fn declare_states_the_audience_and_prints_the_organizations_host_credential() {
+    let record = host_credential(HOST_CREDENTIAL_ID, RUNNER_ID, "build-1");
+    let (server, _directory, credential) = prepared(vec![
+        build_1_registration(),
+        http_response_with_headers(
+            "201 Created",
+            Some("application/json"),
+            &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+            &serde_json::to_vec(&record).unwrap(),
+        ),
+    ]);
+    let output = org(
+        &server,
+        &credential,
+        &["declare", "bedrock", "--runner", "build-1", "--yes"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests = server.finish();
+    assert_eq!(requests[0].lines().next().unwrap(), LIST_RUNNERS_OF_ACME);
+    assert_eq!(
+        requests[1].lines().next().unwrap(),
+        DECLARE_ACME_HOST_CREDENTIAL
+    );
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        body(&requests[1]),
+        serde_json::json!({"codingAgent": "claude_code", "cloudProvider": "bedrock", "runnerId": RUNNER_ID})
+    );
+    let statement = stderr(&output);
+    for term in ["build-1", "claude_code", "org or any"] {
+        assert!(statement.contains(term), "{statement}");
+    }
+    let text = String::from_utf8(output.stdout).unwrap();
+    for term in [
+        HOST_CREDENTIAL_ID,
+        "build-1",
+        "bedrock",
+        "facilitated",
+        "all_runs",
+    ] {
+        assert!(text.contains(term), "{text}");
+    }
+}
+
+#[test]
+fn only_an_owner_can_declare_a_host_credential_and_connect_names_declare() {
+    let (server, _directory, credential) = prepared(vec![
+        build_1_registration(),
+        problem("403 Forbidden", 403, "forbidden"),
+    ]);
+    let refused = org(
+        &server,
+        &credential,
+        &[
+            "declare", "bedrock", "--runner", "build-1", "--yes", "--json",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    let document = json_output(&refused);
+    assert_eq!(document["outcome"], "forbidden", "{document}");
+    assert_eq!(
+        sent(server),
+        [LIST_RUNNERS_OF_ACME, DECLARE_ACME_HOST_CREDENTIAL]
+    );
+
+    let (server, _directory, credential) = prepared(Vec::new());
+    for provider in ["bedrock", "vertex", "foundry"] {
+        let usage = org(&server, &credential, &["connect", provider]);
+        assert_eq!(usage.status.code(), Some(2), "{}", stderr(&usage));
+        assert!(stderr(&usage).contains(&format!("useful org credential declare {provider}")));
+    }
+    assert!(sent(server).is_empty());
+}
+
+#[test]
+fn show_reads_each_runners_declaration_and_disconnect_ends_the_named_runners() {
+    let first = host_credential(HOST_CREDENTIAL_ID, RUNNER_ID, "build-1");
+    let second = host_credential(OTHER_HOST_CREDENTIAL_ID, NEW_RUNNER_ID, "build-2");
+    let mut vertex = host_credential(
+        "hcd_01k0z6r1w8f4jy2m7q9v3x5abe",
+        "rnr_01k0z6r1w8f4jy2m7q9v3x5abf",
+        "build-3",
+    );
+    vertex["cloudProvider"] = "vertex".into();
+    let (server, _directory, credential) = prepared(vec![
+        json_http_response(
+            "200 OK",
+            serde_json::json!({"items": [first, vertex], "nextCursor": "next-page"}),
+        ),
+        host_credentials(std::slice::from_ref(&second)),
+        build_1_registration(),
+        host_credentials(&[second, first]),
+        deleted(),
+    ]);
+    let shown = org(&server, &credential, &["show", "bedrock"]);
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+    let text = String::from_utf8(shown.stdout).unwrap();
+    for term in [
+        HOST_CREDENTIAL_ID,
+        OTHER_HOST_CREDENTIAL_ID,
+        "build-1",
+        "build-2",
+    ] {
+        assert!(text.contains(term), "{text}");
+    }
+    assert!(!text.contains("vertex"), "{text}");
+
+    let ended = org(
+        &server,
+        &credential,
+        &["disconnect", "bedrock", "--runner", "build-1", "--yes"],
+    );
+    assert_eq!(ended.status.code(), Some(0), "{}", stderr(&ended));
+    assert!(
+        String::from_utf8(ended.stdout)
+            .unwrap()
+            .contains(HOST_CREDENTIAL_ID)
+    );
+    assert_eq!(
+        sent(server),
+        [
+            LIST_ACME_HOST_CREDENTIALS,
+            "GET /api/v1/organizations/acme/host-credentials?limit=200&cursor=next-page HTTP/1.1",
+            LIST_RUNNERS_OF_ACME,
+            LIST_ACME_HOST_CREDENTIALS,
+            END_ACME_HOST_CREDENTIAL,
+        ]
+    );
 }
 
 #[test]
@@ -855,8 +1033,15 @@ fn in_project(leaf: &str, server: &ScriptedServer, credential: &Path, args: &[&s
 }
 
 #[test]
-fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens() {
+fn list_prints_connections_with_authorizations_then_tokens_and_host_credentials() {
     let answers = || {
+        let mut declared = host_credential(HOST_CREDENTIAL_ID, RUNNER_ID, "build-1");
+        declared["runnerReport"] = serde_json::json!({
+            "state": "found",
+            "lastUse": "refused",
+            "lastUseAt": "2026-11-18T09:05:00Z",
+            "reportedAt": "2026-11-18T09:10:00Z"
+        });
         vec![
             installations_in(&["active"]),
             json_http_response(
@@ -867,8 +1052,9 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
             json_http_response("200 OK", serde_json::json!({"items": []})),
             project_authorizations(RUNNER_ID),
             serving_tokens(),
-            tokens(&[acme_buildkite()]),
+            tokens(&[acme_buildkite(), refused_anthropic()]),
             directory(),
+            host_credentials(&[declared]),
         ]
     };
     let (server, _directory, credential) = prepared([answers(), answers()].concat());
@@ -883,6 +1069,7 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
         READ_SERVED,
         LIST_ACME_TOKENS,
         READ_ACME_DIRECTORY,
+        LIST_ACME_HOST_CREDENTIALS,
     ];
     assert_eq!(sent(server), [expected, expected].concat());
 
@@ -912,6 +1099,17 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
     assert_eq!(token["owner"], "organization", "{document}");
     assert_eq!(token["connectedByName"], OTHER_PRINCIPAL_NAME, "{document}");
     assert_eq!(token["organization"]["slug"], "acme", "{document}");
+    assert!(token.get("nextAction").is_none(), "{token}");
+    let refused = &document["tokenCredentials"][1];
+    assert_eq!(refused["service"], "anthropic", "{refused}");
+    assert_eq!(refused["state"], "needs_attention", "{refused}");
+    assert_eq!(refused["reason"], "refused", "{refused}");
+    assert_eq!(refused["nextAction"], "reconnect", "{refused}");
+    let declared = &document["hostCredentials"][0];
+    assert_eq!(declared["id"], HOST_CREDENTIAL_ID, "{declared}");
+    assert_eq!(declared["runnerName"], "build-1", "{declared}");
+    assert_eq!(declared["runnerReport"]["state"], "found", "{declared}");
+    assert_eq!(declared["runnerReport"]["lastUse"], "refused", "{declared}");
 
     // The report prints the authorization under its connection and then the token.
     assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
@@ -929,7 +1127,24 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
         at(CONNECTION_AUTHORIZATION_ID) < at(BUILDKITE_TOKEN_ID),
         "{text}"
     );
+    assert!(at(BUILDKITE_TOKEN_ID) < at(HOST_CREDENTIAL_ID), "{text}");
+    assert!(text.contains("runner report: found"), "{text}");
+    assert!(text.contains("last use: refused"), "{text}");
     assert!(text.contains(&format!("{OTHER_PRINCIPAL_NAME} ({OTHER_PRINCIPAL_ID})")));
+    assert!(
+        text.lines().any(|line| line == "state: needs_attention"),
+        "{text}"
+    );
+    assert!(text.lines().any(|line| line == "reason: refused"), "{text}");
+    let actions: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("next action:"))
+        .collect();
+    assert_eq!(actions.len(), 1, "{text}");
+    assert!(
+        actions[0].contains("useful org credential reconnect anthropic --org acme"),
+        "{text}"
+    );
     for field in ["acme/website", "useful-machinery"] {
         assert_eq!(
             text.lines().filter(|line| line.contains(field)).count(),
@@ -957,6 +1172,7 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
         problem("403 Forbidden", 403, "forbidden"),
         serving_tokens(),
         tokens(&[]),
+        host_credentials(&[]),
     ]);
     let passed_over = org(&server, &credential, &["list", "--json"]);
     server.finish();
@@ -972,6 +1188,43 @@ fn list_prints_each_connections_authorizations_and_then_the_organizations_tokens
         "{document}"
     );
     assert_eq!(document["tokenCredentials"], serde_json::json!([]));
+}
+
+#[test]
+fn show_names_reconnect_for_the_organizations_refused_anthropic_key() {
+    let answers = || {
+        vec![
+            serving_tokens(),
+            tokens(&[refused_anthropic()]),
+            directory(),
+        ]
+    };
+    let (server, _directory, credential) = prepared([answers(), answers()].concat());
+    let human = org(&server, &credential, &["show", "anthropic"]);
+    let json = org(&server, &credential, &["show", "anthropic", "--json"]);
+    let expected = [READ_SERVED, LIST_ACME_TOKENS, READ_ACME_DIRECTORY];
+    assert_eq!(sent(server), [expected, expected].concat());
+
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        text.lines().any(|line| line == "state: needs_attention"),
+        "{text}"
+    );
+    assert!(text.lines().any(|line| line == "reason: refused"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("next action: reconnect:")
+                && line.contains("useful org credential reconnect anthropic --org acme")),
+        "{text}"
+    );
+
+    assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
+    let document = json_output(&json);
+    assert_eq!(
+        document["credential"]["nextAction"], "reconnect",
+        "{document}"
+    );
 }
 
 #[test]

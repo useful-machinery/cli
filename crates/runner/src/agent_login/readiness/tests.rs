@@ -64,6 +64,7 @@ fn the_document_records_an_install_without_its_material() {
             source: None,
         }],
         unknown: Vec::new(),
+        declarations: Vec::new(),
     };
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
@@ -146,6 +147,7 @@ fn every_readiness_state_round_trips_and_a_missing_document_is_none() {
                 source: None,
             }],
             unknown: Vec::new(),
+            declarations: Vec::new(),
         };
         document.write(&path).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -185,6 +187,7 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
                 source: None,
             }],
             unknown: Vec::new(),
+            declarations: Vec::new(),
         };
         document.write(&path).unwrap();
 
@@ -500,6 +503,7 @@ fn with_grants(grants: impl IntoIterator<Item = GrantReadiness>) -> ReadinessDoc
         updated_at: time(1_794_445_200),
         logins: Vec::new(),
         unknown: Vec::new(),
+        declarations: Vec::new(),
     };
     for grant in grants {
         document.record_grant(grant);

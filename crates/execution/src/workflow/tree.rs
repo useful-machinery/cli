@@ -20,7 +20,9 @@ use super::document::{
 };
 use super::mirror::{MirrorBlock, MirrorGuard, MirrorGuardError, Template, hook_variables};
 use super::presentation_feed::normalize_terminal_scalar;
-use super::rejection::{RejectionDiagnostic, RejectionLocation, human_resolution_remedy};
+use super::rejection::{
+    RejectionDiagnostic, RejectionLocation, SourceRootName, human_resolution_remedy,
+};
 use super::resolution::{
     ContentDigestAlgorithm, ResolutionFailure, ResolvedWorkflow, WorkflowContentDigest,
     resolve_workflow_file,
@@ -154,7 +156,7 @@ impl TreeDiagnostic {
 
     fn resolution(path: &str, failure: ResolutionFailure) -> Self {
         Self {
-            code: RejectionDiagnostic::from_resolution(&failure).code,
+            code: RejectionDiagnostic::from_resolution(&failure, SourceRootName::Unnamed).code,
             location: TreeLocation::new("workflow").path(path),
             resolution: Some(failure),
         }
@@ -162,9 +164,9 @@ impl TreeDiagnostic {
 
     /// Where inside the workflow file a per-file resolution failure sits.
     pub fn workflow_location(&self) -> Option<RejectionLocation<'_>> {
-        self.resolution
-            .as_ref()
-            .map(|failure| RejectionDiagnostic::from_resolution(failure).location)
+        self.resolution.as_ref().map(|failure| {
+            RejectionDiagnostic::from_resolution(failure, SourceRootName::Unnamed).location
+        })
     }
 
     /// The remedy for a per-file resolution failure or a command named by path.
@@ -174,7 +176,10 @@ impl TreeDiagnostic {
                 "Name the program bare; the root's `programs` directories lead the step PATH."
                     .to_owned(),
             ),
-            _ => self.resolution.as_ref().map(human_resolution_remedy),
+            _ => self
+                .resolution
+                .as_ref()
+                .map(|failure| human_resolution_remedy(failure, SourceRootName::Unnamed)),
         }
     }
 }

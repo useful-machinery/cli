@@ -4,7 +4,9 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::admission::{CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE};
+use super::admission::{
+    CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
+};
 use super::condition::TerminalDisposition;
 use super::mirror::MirrorBlock;
 use super::slack::SlackBlock;
@@ -130,13 +132,13 @@ impl IntegrationProvider {
 
     /// The environment names a run delivers to every step for a declared integration: the
     /// token and its file a runner offers an OAuth provider's grant token under, the
-    /// variable a runner offers a coding agent's login as, and the token and its file a
+    /// names a runner offers a coding agent's sign-in or key under, and the token and its file a
     /// runner offers a token service's token under, the names Cloud lists for a reviewed
     /// token row. None is a name admission strips as runner-private.
     pub fn environment_names(self) -> &'static [&'static str] {
         match self {
             Self::Buildkite => &["BUILDKITE_API_TOKEN", "BUILDKITE_API_TOKEN_FILE"],
-            Self::ClaudeCode => &[CLAUDE_CODE_LOGIN_VARIABLE],
+            Self::ClaudeCode => CLAUDE_CODE_CREDENTIAL_NAMES.split_at(2).0,
             Self::Cloudflare => &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN_FILE"],
             Self::Codex => &[CODEX_LOGIN_VARIABLE],
             Self::Github => &["GH_TOKEN", "GH_TOKEN_FILE"],
@@ -147,6 +149,104 @@ impl IntegrationProvider {
             ],
             Self::Mergify => &["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"],
         }
+    }
+
+    /// The names a step asks its credential resolver for, which then reach the step only
+    /// from the resolver's answer: the provider's environment names and, for Claude Code,
+    /// its cloud provider selectors. A declaration delivers no selector from the launching
+    /// environment, so without a resolver one reaches a step only by `environmentPassthrough`.
+    pub fn step_credential_names(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeCode => CLAUDE_CODE_CREDENTIAL_NAMES,
+            _ => self.environment_names(),
+        }
+    }
+}
+
+const BEDROCK_SELECTOR: &str = "CLAUDE_CODE_USE_BEDROCK";
+const MANTLE_SELECTOR: &str = "CLAUDE_CODE_USE_MANTLE";
+const VERTEX_SELECTOR: &str = "CLAUDE_CODE_USE_VERTEX";
+const FOUNDRY_SELECTOR: &str = "CLAUDE_CODE_USE_FOUNDRY";
+
+const CLAUDE_CODE_CREDENTIAL_NAMES: &[&str] = &[
+    CLAUDE_CODE_LOGIN_VARIABLE,
+    CLAUDE_CODE_API_KEY_VARIABLE,
+    BEDROCK_SELECTOR,
+    MANTLE_SELECTOR,
+    VERTEX_SELECTOR,
+    FOUNDRY_SELECTOR,
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// All the environment names that can select a Claude Code cloud provider.
+pub const CLAUDE_CODE_CLOUD_SELECTORS: &[&str] = CLAUDE_CODE_CREDENTIAL_NAMES.split_at(2).1;
+
+/// A Claude Code cloud provider an organization can declare on a runner.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeCodeCloudProvider {
+    Bedrock,
+    Vertex,
+    Foundry,
+}
+
+impl ClaudeCodeCloudProvider {
+    pub const ALL: [Self; 3] = [Self::Bedrock, Self::Vertex, Self::Foundry];
+
+    /// The selectors a declaration of this provider can supply.
+    pub const fn selectors(self) -> &'static [&'static str] {
+        match self {
+            Self::Bedrock => &[BEDROCK_SELECTOR, MANTLE_SELECTOR],
+            Self::Vertex => &[VERTEX_SELECTOR],
+            Self::Foundry => &[FOUNDRY_SELECTOR],
+        }
+    }
+
+    /// Whether a name supplies configuration for this provider.
+    pub fn configures(self, name: &str) -> bool {
+        let provider_names: &[&str] = match self {
+            Self::Bedrock => &[
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_PROFILE",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_SHARED_CREDENTIALS_FILE",
+                "AWS_CONFIG_FILE",
+                "ANTHROPIC_BEDROCK_BASE_URL",
+                "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+                "ANTHROPIC_BEDROCK_REGION_PREFIX",
+                "ANTHROPIC_BEDROCK_SERVICE_TIER",
+                "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
+                "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+                "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+            ],
+            Self::Vertex => &[
+                "CLOUD_ML_REGION",
+                "ANTHROPIC_VERTEX_PROJECT_ID",
+                "ANTHROPIC_VERTEX_BASE_URL",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+            ],
+            Self::Foundry => &[
+                "ANTHROPIC_FOUNDRY_RESOURCE",
+                "ANTHROPIC_FOUNDRY_BASE_URL",
+                "ANTHROPIC_FOUNDRY_API_KEY",
+                "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+                "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+            ],
+        };
+        provider_names.contains(&name)
+            || (self == Self::Vertex && name.starts_with("VERTEX_REGION_CLAUDE_"))
+            || matches!(
+                name,
+                "ANTHROPIC_DEFAULT_OPUS_MODEL"
+                    | "ANTHROPIC_DEFAULT_SONNET_MODEL"
+                    | "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+            )
     }
 }
 

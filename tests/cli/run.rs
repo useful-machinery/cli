@@ -1946,34 +1946,43 @@ fn run_show_reports_credential_picks_in_answer_order() {
         {
             "workflowPath": null, "integration": "linear", "requirement": null, "step": null,
             "source": "host", "side": null, "principalId": null, "connectedBy": null,
-            "tokenVersion": null, "reason": null, "recordedAt": recorded_at
+            "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "build.yaml", "integration": "github", "requirement": "any",
             "step": null, "source": "org_integration", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": null, "reason": null, "recordedAt": recorded_at
+            "connectedBy": principal, "tokenVersion": null, "cloudProvider": null,
+            "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "build.yaml", "integration": "github", "requirement": "any",
             "step": "write", "source": "credential", "side": "member", "principalId": principal,
-            "connectedBy": null, "tokenVersion": null, "reason": "preferred_credential_available",
+            "connectedBy": null, "tokenVersion": null, "cloudProvider": null,
+            "reason": "preferred_credential_available",
             "recordedAt": "2026-11-17T11:01:00Z"
         },
         {
             "workflowPath": "release.yaml", "integration": "mergify", "requirement": "any",
             "step": null, "source": "token", "side": "member", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 1, "reason": null, "recordedAt": recorded_at
+            "connectedBy": principal, "tokenVersion": 1, "cloudProvider": null,
+            "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "release.yaml", "integration": "mergify", "requirement": "any",
             "step": "publish", "source": "token", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 2, "reason": "revoked",
+            "connectedBy": principal, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
             "recordedAt": "2026-11-17T11:02:00Z"
         },
         {
             "workflowPath": "release.yaml", "integration": "slack", "requirement": "any",
             "step": null, "source": "none", "side": null, "principalId": null, "connectedBy": null,
-            "tokenVersion": null, "reason": null, "recordedAt": recorded_at
+            "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "deploy.yaml", "integration": "claude_code", "requirement": "org",
+            "step": null, "source": "declared_host", "side": "org", "principalId": null,
+            "connectedBy": principal, "tokenVersion": null, "cloudProvider": "bedrock",
+            "reason": null, "recordedAt": recorded_at
         },
     ]);
     for (value, expected) in [
@@ -1994,6 +2003,9 @@ fn run_show_reports_credential_picks_in_answer_order() {
                     "credential release.yaml mergify any: at step publish, the organization's token, connected by {principal}, token v2 (revoked)"
                 ),
                 "credential release.yaml slack any: not provided".to_owned(),
+                format!(
+                    "credential deploy.yaml claude_code org: the organization's declared host credential (bedrock), declared by {principal}"
+                ),
             ],
         ),
         (None, vec![]),

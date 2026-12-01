@@ -604,7 +604,7 @@ fn rejection_json_is_one_pretty_document_without_stderr_prose() {
         stdout.clone(),
         stderr.clone(),
     )
-    .render_resolution_rejection(&failure);
+    .render_resolution_rejection(&failure, SourceRootName::Unnamed);
 
     assert_eq!(
         result,
@@ -628,7 +628,7 @@ fn rejection_json_is_one_pretty_document_without_stderr_prose() {
         human_stdout.clone(),
         human_stderr.clone(),
     )
-    .render_resolution_rejection(&failure);
+    .render_resolution_rejection(&failure, SourceRootName::Unnamed);
     let WorkflowRunPresentationResult::Rejected {
         human_diagnostic: Some(diagnostic),
     } = result
@@ -657,7 +657,7 @@ fn rejection_json_writer_failure_is_returned_without_local_rendering() {
         stdout,
         stderr.clone(),
     )
-    .render_resolution_rejection(&failure);
+    .render_resolution_rejection(&failure, SourceRootName::Unnamed);
 
     let WorkflowRunPresentationResult::Failed(failure) = result else {
         panic!("JSON rejection writer failure must be typed");

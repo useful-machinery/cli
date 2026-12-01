@@ -43,6 +43,7 @@ org credential
 org credential authorize
 org credential connect
 org credential deauthorize
+org credential declare
 org credential disconnect
 org credential list
 org credential reconnect

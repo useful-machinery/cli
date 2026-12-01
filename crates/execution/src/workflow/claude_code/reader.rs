@@ -2000,6 +2000,7 @@ mod tests {
                 Some(403),
             ),
             ("invalid_request", "bad_request", None, Some(400), Some(400)),
+            ("billing_error", "billing_error", None, None, None),
         ] {
             let (_, reader) = read(
                 &framed(&[

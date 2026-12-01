@@ -2,18 +2,20 @@
 //! it, a Linear or Slack authorization session, a GitHub setup session, or the organization's token of
 //! a token service.
 use clap::Args;
+use useful_api::HostCredentialCloudProvider;
 use useful_human_auth::Deployment;
 
 use super::authorization::{self, InForce};
 use super::list::{Options, Provider, Record};
 use super::target::{self, Integration, Resolved, Target};
 use super::token::{OrgTokens, member_session};
-use super::{github, gitlab, linear, slack};
+use super::{github, gitlab, host_credential, linear, slack};
 use crate::cli::CommandResult;
 use crate::cli::context::{self, OrgArgs};
 use crate::exit_code::ExitCode;
 
-pub(super) const ABOUT: &str = "Show one of the organization's integrations or token credentials";
+pub(super) const ABOUT: &str =
+    "Show an organization integration, token credential or host credential declaration";
 const AFTER_HELP: &str = "CREDENTIAL may also be the ID of a Linear or Slack authorization session or a GitHub setup session that connecting or reconnecting printed; only the owner who started that session can read it.";
 
 #[derive(Debug, Args)]
@@ -30,7 +32,7 @@ pub(super) struct Command {
 }
 
 /// What `show` reads: a connection, a Linear or Slack authorization session or a GitHub setup session by
-/// its ID, or the organization's token of a token service.
+/// its ID, the organization's token of a token service, or declarations of a cloud provider.
 #[derive(Clone, Debug)]
 enum Shown {
     Connection(Target),
@@ -38,6 +40,7 @@ enum Shown {
     SlackSession(String),
     SetupSession(String),
     Token(String),
+    HostCredential(HostCredentialCloudProvider),
 }
 
 fn parse(value: &str) -> Result<Shown, String> {
@@ -53,9 +56,10 @@ fn parse(value: &str) -> Result<Shown, String> {
     match Integration::parse(value) {
         Ok(Integration::Connection(target)) => Ok(Shown::Connection(target)),
         Ok(Integration::Token(service)) => Ok(Shown::Token(service)),
+        Ok(Integration::HostCredential(provider)) => Ok(Shown::HostCredential(provider)),
         Err(_) => Err(
             "credential must be an exact ghi_, glc_, lcn_, scn_, las_, sas_ or ghs_ identifier, github, \
-             gitlab, linear or slack, or a token service's name"
+             gitlab, linear, slack, bedrock, vertex, foundry or a token service's name"
                 .to_owned(),
         ),
     }
@@ -75,6 +79,9 @@ impl Command {
                     "{service}, which is not github, gitlab, linear or slack and so can only name a token service"
                 ),
             )?;
+        }
+        if matches!(connection, Shown::HostCredential(_)) {
+            host_credential::member_session(&options.authentication)?;
         }
         context::execute_in(
             org,
@@ -101,6 +108,10 @@ impl Command {
                     organization,
                 }
                 .show(&service),
+                Shown::HostCredential(provider) => {
+                    host_credential::HostCredentials::new(deployment, &options, organization)
+                        .show(provider)
+                }
                 Shown::Connection(target) => {
                     let resolved =
                         match target::resolve(target, deployment, &options, organization)? {

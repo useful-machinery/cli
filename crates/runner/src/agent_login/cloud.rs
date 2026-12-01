@@ -5,7 +5,8 @@
 //! a grant token of, the names of every row of Cloud's
 //! provider table and the token of one of them, which name
 //! both; and its report of where an assignment's credentials
-//! come from, which names both too. Each is a POST on the
+//! come from and whether a provider refused or limited a key it issued,
+//! which name both too. Each is a POST on the
 //! HTTP base of the runner's endpoint, authenticated by the enrolled runner
 //! credential.
 
@@ -16,7 +17,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use useful_execution::IntegrationAs;
+use useful_execution::{ClaudeCodeCloudProvider, IntegrationAs};
 use zeroize::Zeroizing;
 
 use super::readiness::{LastUse, UseOutcome};
@@ -31,6 +32,8 @@ const GRANT_PROVIDERS_PATH: &str = "/v1/runner/credentials/oauth-providers";
 const TOKEN_SERVICES_PATH: &str = "/v1/runner/credentials/token-providers";
 const CREDENTIAL_PROVIDERS_PATH: &str = "/v1/runner/credentials/providers";
 const CREDENTIAL_SOURCES_PATH: &str = "/v1/runner/credential-sources";
+const TOKEN_FAILURE_PATH: &str = "/v1/runner/credentials/token-failure";
+const HOST_DECLARATIONS_PATH: &str = "/v1/runner/credentials/host-declarations";
 /// Cloud accepts no larger material for any provider.
 const MAXIMUM_MATERIAL_BYTES: usize = 32 * 1024;
 /// Cloud lists no more providers for an assignment.
@@ -94,6 +97,37 @@ pub(crate) trait AgentLoginCloud: Send + Sync {
         &self,
         request: &CredentialPicksRequest,
     ) -> Result<(), CredentialPicksFailure>;
+
+    /// Reports an observed failure of an API key issued to the assignment.
+    fn token_failure(&self, request: &TokenFailureRequest)
+    -> Result<(), TokenFailureReportFailure>;
+
+    /// Reports the host's selections and last checks, and learns the runner's declarations.
+    fn host_declarations(
+        &self,
+        report: &HostDeclarationReport,
+    ) -> Result<Vec<HostDeclaration>, CloudFailure>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HostDeclarationReport {
+    pub(crate) selected: Vec<ClaudeCodeCloudProvider>,
+    pub(crate) checks: Vec<HostDeclarationCheck>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostDeclarationCheck {
+    pub(crate) cloud_provider: ClaudeCodeCloudProvider,
+    pub(crate) outcome: UseOutcome,
+    #[serde(serialize_with = "serialize_check_time")]
+    pub(crate) checked_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HostDeclaration {
+    pub(crate) id: String,
+    pub(crate) cloud_provider: ClaudeCodeCloudProvider,
 }
 
 /// What the runner tells Cloud when it asks for its status.
@@ -659,6 +693,9 @@ pub(crate) enum CredentialPickSource {
     Token {
         credential_id: String,
     },
+    DeclaredHost {
+        credential_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -681,6 +718,42 @@ pub(crate) enum CredentialPicksFailure {
 }
 
 impl From<CloudFailure> for CredentialPicksFailure {
+    fn from(failure: CloudFailure) -> Self {
+        Self::Cloud(failure)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TokenFailureRequest {
+    pub(crate) boot_id: String,
+    pub(crate) assignment_id: String,
+    pub(crate) token_id: String,
+    pub(crate) version: u64,
+    pub(crate) outcome: TokenFailureOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TokenFailureOutcome {
+    Refused,
+    Exhausted { resets_at: Option<u64> },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TokenFailureRefusal {
+    CredentialUnknown,
+    AssignmentNotCurrent,
+}
+
+/// Cloud did not record this report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TokenFailureReportFailure {
+    NoRoute,
+    Refused(TokenFailureRefusal),
+    Cloud(CloudFailure),
+}
+
+impl From<CloudFailure> for TokenFailureReportFailure {
     fn from(failure: CloudFailure) -> Self {
         Self::Cloud(failure)
     }
@@ -1025,6 +1098,115 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
             status => Err(CloudFailure::Status(status.as_u16()).into()),
         }
     }
+
+    fn token_failure(
+        &self,
+        request: &TokenFailureRequest,
+    ) -> Result<(), TokenFailureReportFailure> {
+        let (outcome, resets_at) = match request.outcome {
+            TokenFailureOutcome::Refused => ("refused", None),
+            TokenFailureOutcome::Exhausted { resets_at } => {
+                let reset = resets_at
+                    .and_then(|seconds| i64::try_from(seconds).ok())
+                    .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+                    .and_then(|time| time.format(&Rfc3339).ok());
+                ("exhausted", reset)
+            }
+        };
+        let body = TokenFailureRequestBody {
+            schema_version: 1,
+            boot_id: &request.boot_id,
+            assignment_id: &request.assignment_id,
+            token_id: &request.token_id,
+            version: request.version,
+            outcome,
+            resets_at,
+        };
+        let response = self.post(TOKEN_FAILURE_PATH, &body, &[StatusCode::CONFLICT])?;
+        match response.status {
+            StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::NOT_FOUND => Err(TokenFailureReportFailure::NoRoute),
+            StatusCode::CONFLICT => {
+                let refusal: TokenFailureRefusalAnswer = serde_json::from_slice(&response.body)
+                    .map_err(|_| CloudFailure::InvalidResponse)?;
+                if refusal.schema_version != 1 {
+                    return Err(CloudFailure::InvalidResponse.into());
+                }
+                Err(TokenFailureReportFailure::Refused(refusal.reason))
+            }
+            status => Err(CloudFailure::Status(status.as_u16()).into()),
+        }
+    }
+
+    fn host_declarations(
+        &self,
+        report: &HostDeclarationReport,
+    ) -> Result<Vec<HostDeclaration>, CloudFailure> {
+        let body = HostDeclarationRequestBody {
+            schema_version: 1,
+            selected: &report.selected,
+            checks: &report.checks,
+        };
+        let response = self.post(HOST_DECLARATIONS_PATH, &body, &[StatusCode::OK])?;
+        match response.status {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok(Vec::new()),
+            status => return Err(CloudFailure::Status(status.as_u16())),
+        }
+        let answer: HostDeclarationAnswer =
+            serde_json::from_slice(&response.body).map_err(|_| CloudFailure::InvalidResponse)?;
+        if answer.schema_version != 1
+            || answer.declarations.len() > ClaudeCodeCloudProvider::ALL.len()
+        {
+            return Err(CloudFailure::InvalidResponse);
+        }
+        let mut declarations: Vec<HostDeclaration> = Vec::with_capacity(answer.declarations.len());
+        for entry in answer.declarations {
+            if entry.coding_agent != AgentLoginProvider::ClaudeCode
+                || !useful_support::valid_typed_id(&entry.id, "hcd_")
+                || declarations.iter().any(|known| {
+                    known.id == entry.id || known.cloud_provider == entry.cloud_provider
+                })
+            {
+                return Err(CloudFailure::InvalidResponse);
+            }
+            declarations.push(HostDeclaration {
+                id: entry.id,
+                cloud_provider: entry.cloud_provider,
+            });
+        }
+        Ok(declarations)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostDeclarationRequestBody<'a> {
+    schema_version: u32,
+    selected: &'a [ClaudeCodeCloudProvider],
+    checks: &'a [HostDeclarationCheck],
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostDeclarationAnswer {
+    schema_version: u32,
+    declarations: Vec<HostDeclarationAnswerEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostDeclarationAnswerEntry {
+    id: String,
+    coding_agent: AgentLoginProvider,
+    cloud_provider: ClaudeCodeCloudProvider,
+}
+
+fn serialize_check_time<S: Serializer>(
+    value: &OffsetDateTime,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_rfc3339(&Some(value.to_offset(time::UtcOffset::UTC)), serializer)
 }
 
 #[derive(Serialize)]
@@ -1180,6 +1362,25 @@ struct CredentialPicksRequestBody<'a> {
     boot_id: &'a str,
     assignment_id: &'a str,
     picks: &'a [CredentialPick],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenFailureRequestBody<'a> {
+    schema_version: u32,
+    boot_id: &'a str,
+    assignment_id: &'a str,
+    token_id: &'a str,
+    version: u64,
+    outcome: &'static str,
+    resets_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TokenFailureRefusalAnswer {
+    schema_version: u64,
+    reason: TokenFailureRefusal,
 }
 
 #[derive(Deserialize)]

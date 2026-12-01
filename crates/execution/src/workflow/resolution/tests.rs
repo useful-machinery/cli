@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::workflow::pi::{PiConfig, Thinking};
+use crate::workflow::rejection::{RejectionDiagnostic, SourceRootName, human_resolution_remedy};
 use crate::workflow::validated::{
     ValidatedHarness, ValidatedMessageSource, ValidatedRecoveryHandler, ValidatedStep,
     WorkflowValueType,
@@ -1175,9 +1176,10 @@ fn json_input_defaults_are_confined_strict_and_checked_against_the_input_schema(
     };
     let assert_rejected = |default: &str, code: &str| {
         let failure = with_default(default).unwrap_err();
-        let diagnostic = serde_json::to_value(
-            crate::workflow::rejection::RejectionDiagnostic::from_resolution(&failure),
-        )
+        let diagnostic = serde_json::to_value(RejectionDiagnostic::from_resolution(
+            &failure,
+            SourceRootName::Unnamed,
+        ))
         .unwrap();
         assert_eq!(diagnostic["code"], code, "{default}");
         assert_eq!(
@@ -1425,7 +1427,7 @@ fn a_child_workflow_outside_the_tree_missing_or_invalid_fails_at_its_step() {
         ResolutionFailureKind::InvalidWorkflowDefinition(ValidationFailureKind::UnknownInput)
     );
     assert_eq!(child.workflow_path(), Some("design.yaml"));
-    let remedy = crate::workflow::rejection::human_resolution_remedy(&failure);
+    let remedy = human_resolution_remedy(&failure, SourceRootName::Unnamed);
     assert!(remedy.contains("unknown_input"), "{remedy}");
     assert!(remedy.contains("design.yaml"), "{remedy}");
 }
@@ -1654,7 +1656,7 @@ fn a_nested_workflow_holding_a_refused_shape_fails_at_the_parents_step() {
                 shape,
             })
         );
-        let remedy = crate::workflow::rejection::human_resolution_remedy(&failure);
+        let remedy = human_resolution_remedy(&failure, SourceRootName::Unnamed);
         assert!(remedy.contains("draft"), "{remedy}");
     }
 

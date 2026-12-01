@@ -9,7 +9,7 @@ use useful_human_auth::Deployment;
 
 use super::list::Provider;
 use super::token::{OrgTokens, member_session};
-use super::{github, gitlab, linear, slack, target};
+use super::{github, gitlab, host_credential, linear, slack, target};
 use crate::cli::context::OrgArgs;
 use crate::cli::integration_token;
 use crate::cli::{CommandFailure, CommandResult, WaitTimeoutArgs, with_human_session_api};
@@ -72,6 +72,12 @@ impl Connected {
     fn parse(value: &str) -> Result<Self, String> {
         if let Ok(provider) = Provider::from_str(value, false) {
             return Ok(Self::Provider(provider));
+        }
+        if let Ok(provider) = host_credential::parse(value) {
+            return Err(format!(
+                "{provider} is a host credential provider. Declare it on a runner with:\n  {}",
+                host_credential::declare_remedy(provider)
+            ));
         }
         if useful_api::valid_provider_id(value)
             && useful_api::MemberGrantProvider::from_wire(value).is_none()

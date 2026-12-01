@@ -8,11 +8,14 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::Context as _;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::net::UnixListener;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
-use useful_execution::{StepCredentialEnvironment, StepCredentialRequest, StepCredentialResolver};
+use useful_execution::{
+    StepCredentialEnvironment, StepCredentialObservation, StepCredentialOutcome,
+    StepCredentialRequest, StepCredentialResolver,
+};
 use zeroize::Zeroizing;
 
 use super::workflow_git::{
@@ -27,6 +30,25 @@ const MAXIMUM_ANSWER_BYTES: usize = 1024 * 1024;
 
 type CredentialPairs = Vec<(OsString, OsString)>;
 
+#[derive(Deserialize, Serialize)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "kind",
+    content = "request",
+    deny_unknown_fields
+)]
+enum SocketRequest {
+    Resolve(StepCredentialRequest),
+    Observe(StepCredentialObservation),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SocketAnswer {
+    Resolution(Option<CredentialPairs>),
+    Observation(bool),
+}
+
 pub(super) fn from_environment() -> Option<Arc<dyn StepCredentialResolver>> {
     let socket = std::env::var_os(SOCKET_ENVIRONMENT)?;
     Some(Arc::new(SocketResolver(socket.into())))
@@ -36,22 +58,37 @@ struct SocketResolver(PathBuf);
 
 impl StepCredentialResolver for SocketResolver {
     fn resolve(&self, request: StepCredentialRequest) -> io::Result<StepCredentialEnvironment> {
+        let answer: Option<CredentialPairs> = self.exchange(&SocketRequest::Resolve(request))?;
+        answer
+            .map(|pairs| pairs.into_iter().collect())
+            .ok_or_else(|| io::Error::other("step credential resolver refused the request"))
+    }
+
+    fn observe(&self, observation: StepCredentialObservation) -> bool {
+        match observation.outcome {
+            StepCredentialOutcome::Refused | StepCredentialOutcome::Exhausted { .. } => self
+                .exchange(&SocketRequest::Observe(observation))
+                .unwrap_or(false),
+            StepCredentialOutcome::Accepted | StepCredentialOutcome::Other => false,
+        }
+    }
+}
+
+impl SocketResolver {
+    fn exchange<T: DeserializeOwned>(&self, request: &SocketRequest) -> io::Result<T> {
         let mut stream = at(
             UnixStream::connect(&self.0),
             "connect step credential socket",
         )?;
         at(bound_helper_io(&stream), "bound step credential socket I/O")?;
         at(
-            write_json_line(&mut stream, &request, MAXIMUM_REQUEST_BYTES),
+            write_json_line(&mut stream, request, MAXIMUM_REQUEST_BYTES),
             "send step credential request",
         )?;
-        let answer: Option<CredentialPairs> = at(
+        at(
             read_json_line(&mut stream, MAXIMUM_ANSWER_BYTES),
             "read step credential answer",
-        )?;
-        answer
-            .map(|pairs| pairs.into_iter().collect())
-            .ok_or_else(|| io::Error::other("step credential resolver refused the request"))
+        )
     }
 }
 
@@ -172,10 +209,17 @@ fn serve(
         if *stop.borrow() {
             break;
         }
-        let answer = resolver
-            .resolve(request)
-            .ok()
-            .map(|environment| environment.into_iter().collect::<CredentialPairs>());
+        let answer = match request {
+            SocketRequest::Resolve(request) => SocketAnswer::Resolution(
+                resolver
+                    .resolve(request)
+                    .ok()
+                    .map(|environment| environment.into_iter().collect()),
+            ),
+            SocketRequest::Observe(observation) => {
+                SocketAnswer::Observation(resolver.observe(observation))
+            }
+        };
         if *stop.borrow() {
             break;
         }

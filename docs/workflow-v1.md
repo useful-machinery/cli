@@ -95,8 +95,9 @@ Each file gives steps, finalizers, and recovery handlers its integration variabl
 Dropped providers' names stay unset in that subtree despite `environmentPassthrough`.
 Missing values stay unset. Names are `GH_TOKEN`,
 `GITLAB_TOKEN`, `USEFUL_LINEAR_ACCESS_TOKEN`, `MERGIFY_TOKEN`, `BUILDKITE_API_TOKEN`, and
-`CLOUDFLARE_API_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CODE_OAUTH_TOKEN` and
-`CODEX_HOME`. By default Cloud credentials take precedence over host values and logins.
+`CLOUDFLARE_API_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_API_KEY`, and `CODEX_HOME`. By default Cloud credentials take precedence over
+host values and logins.
 Mode `host` uses only host credentials. Mode `cloud` offers only Cloud credentials.
 Cloud issues tokens by `as`, trying the member
 first and then the org if refused for `any`.

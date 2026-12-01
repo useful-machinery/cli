@@ -33,7 +33,7 @@ use crate::agent_login::OfferedLogin;
 use crate::agent_login::cloud::{CredentialPick, CredentialPicksRequest};
 use crate::agent_login::grant_token::AssignmentGrantTokens;
 use crate::agent_login::mode::CredentialModeCell;
-use crate::agent_login::readiness::ReadinessDocument;
+use crate::agent_login::readiness::{HostDeclarationReadiness, ReadinessDocument};
 use crate::agent_login::setup::{
     AgentLoginSetup, AssignmentGate, SYNC_BOUND, SetupAnswer, SetupCaller, SetupOutcome,
 };
@@ -209,9 +209,9 @@ impl AdmissionAgentLogins {
     /// whatever the gate answers, and publishes what each recorded. It
     /// blocks, on the admission's preparation task, for the bounded requests
     /// of each; what it fails at or the gate stops is the setup's own record
-    /// and never the admission's. It answers what the admission holds of its
-    /// assignment's grant tokens, which removes their files when it is
-    /// dropped; `None` when the setup is gone. Both go by `mode`, the
+    /// and never the admission's. It answers the assignment's grant-token hold,
+    /// which removes its files when it is dropped, and the declarations it learned.
+    /// It answers `None` when the setup is gone. Both go by `mode`, the
     /// credential mode the assignment's offer named.
     pub(super) fn set_up(
         &self,
@@ -219,7 +219,7 @@ impl AdmissionAgentLogins {
         mode: Option<CredentialMode>,
         run_id: &str,
         assignment_id: &str,
-    ) -> Option<AssignmentGrantTokens> {
+    ) -> Option<(AssignmentGrantTokens, Vec<HostDeclarationReadiness>)> {
         let setup = self.setup.upgrade()?;
         let admitted = setup.set_up_admission_beside(
             beside,
@@ -231,10 +231,14 @@ impl AdmissionAgentLogins {
         if let Some(outcome) = admitted.agent_logins {
             let _ = publish_pass(AgentLoginSetupCause::Admission, outcome, &self.status);
         }
-        if let Some(document) = admitted.grants {
+        let declarations = if let Some(document) = admitted.grants {
+            let declarations = document.declarations.clone();
             let _ = publish(SetupOutcome::Recorded(document), &self.status);
-        }
-        Some(admitted.tokens)
+            declarations
+        } else {
+            Vec::new()
+        };
+        Some((admitted.tokens, declarations))
     }
 
     /// Reports to Cloud the whole-run `picks` of the assignment

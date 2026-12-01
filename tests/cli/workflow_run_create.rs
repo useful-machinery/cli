@@ -616,6 +616,49 @@ fn a_malformed_source_revision_is_a_usage_error_that_creates_no_run() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
+#[test]
+fn a_path_run_rejected_at_its_source_directory_names_the_path_option() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("file");
+    fs::write(&file, "").unwrap();
+    let run_directory = scratch.path().join("run");
+
+    for (source, code) in [
+        (scratch.path().join("missing"), "source_root_unavailable"),
+        (file, "source_root_not_directory"),
+    ] {
+        let args = [
+            "workflow",
+            "run",
+            "create",
+            "--path",
+            source.to_str().unwrap(),
+            "--run-dir",
+            run_directory.to_str().unwrap(),
+            "--workflow=main.yaml",
+        ]
+        .map(str::to_owned);
+
+        let mut json_args = args.to_vec();
+        json_args.push("--json".to_owned());
+        let rejection = tree_rejection(&super::workflow_run::run(&json_args));
+        assert_eq!(rejection["phase"], "resolution", "{rejection}");
+        let diagnostic = &rejection["diagnostics"][0];
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        let message = diagnostic["message"].as_str().unwrap();
+        assert!(message.contains("--path"), "{message}");
+        assert!(!message.contains("--source-root"), "{message}");
+
+        let mut plain_args = args.to_vec();
+        plain_args.push("--plain".to_owned());
+        let output = super::workflow_run::run(&plain_args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--path"), "{stderr}");
+        assert!(!stderr.contains("--source-root"), "{stderr}");
+    }
+}
+
 /// `useful workflow run create DEFINITION --on personal|project` against a scripted Cloud, in the
 /// organization and project in effect.
 mod cloud {

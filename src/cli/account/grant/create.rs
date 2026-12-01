@@ -17,7 +17,7 @@ use useful_api::{
     MemberGrantKind, MemberGrantProvider, ServedGrantProvider, ServedTokenService,
 };
 use useful_human_auth::Deployment;
-use useful_runner::{CredentialKind, WorkflowCredentials};
+use useful_runner::{CredentialKind, DerivedCredentials};
 
 use super::super::super::secret_file::FileMode;
 use super::consent::{Consent, ConsentProvider, Ended, Options, write_refusal};
@@ -26,6 +26,7 @@ use super::program::Stop;
 use super::projection::{self, Provider};
 use super::{
     browser, codex_login, material, organization, output, replacement, replayed, runner_choice,
+    runner_supply,
 };
 
 pub(super) const ABOUT: &str =
@@ -84,8 +85,7 @@ pub(super) struct Command {
     )]
     source_root: Option<PathBuf>,
 
-    // The runner whose host's own coding agent sign-ins the workflows' sign-ins pass
-    // over.
+    // The runner to check for credentials that already serve the workflow's agents.
     #[arg(
         long,
         value_name = "RUNNER",
@@ -153,8 +153,7 @@ pub(in crate::cli) struct Flow<'a> {
     pub(in crate::cli) no_wait: bool,
     /// How long a consent is waited for, when not its default.
     pub(in crate::cli) timeout: Option<Duration>,
-    /// The `rnr_` ID of the runner `--runner` named, whose host's own sign-in of a coding agent
-    /// the flow over workflow files passes over.
+    /// The `rnr_` ID of the runner to check for credentials that serve the workflow's agents.
     pub(in crate::cli) runner: Option<&'a str>,
 }
 
@@ -286,17 +285,29 @@ enum Wanted<'a> {
     /// Every provider of the [`order`], the deployment's other OAuth providers among
     /// them.
     Every,
-    /// Only these of the five, as workflows call for them.
-    Only(&'a [ProviderArg]),
+    /// Only these of the five, as workflows call for them, and those of them every workflow
+    /// that calls for it declares under `requires.integrations`.
+    Only {
+        providers: &'a [ProviderArg],
+        declared: &'a [ProviderArg],
+    },
 }
 
 impl Wanted<'_> {
     fn wants(self, provider: &Ordered) -> bool {
         match (self, provider) {
             (Self::Every, _) => true,
-            (Self::Only(wanted), Ordered::BuiltIn(provider)) => wanted.contains(provider),
-            (Self::Only(_), Ordered::Served(_)) => false,
+            (Self::Only { providers, .. }, Ordered::BuiltIn(provider)) => {
+                providers.contains(provider)
+            }
+            (Self::Only { .. }, Ordered::Served(_)) => false,
         }
+    }
+
+    /// Whether an API key or a host declaration can serve `provider` on a runner, which uses
+    /// either only for a workflow that declares the coding agent.
+    fn declares(self, provider: ProviderArg) -> bool {
+        matches!(self, Self::Only { declared, .. } if declared.contains(&provider))
     }
 }
 
@@ -337,7 +348,15 @@ impl ProviderArg {
     }
 
     pub(super) const fn native(self) -> bool {
-        self.consent().is_none()
+        self.coding_agent().is_some()
+    }
+
+    const fn coding_agent(self) -> Option<CredentialKind> {
+        match self {
+            Self::ClaudeCode => Some(CredentialKind::ClaudeCode),
+            Self::Codex => Some(CredentialKind::Codex),
+            Self::Github | Self::GitlabCom | Self::Linear => None,
+        }
     }
 
     /// The provider whose grant a kind a workflow calls for names; `gitlab` is
@@ -390,6 +409,8 @@ struct Selection {
     /// The coding agents the host of the runner [`Flow::runner`] names supplies, which get no
     /// step.
     host: Vec<ProviderArg>,
+    /// The coding agents an API key or declaration serves on that runner, which get no step.
+    served: Vec<ProviderArg>,
 }
 
 /// The coding agents a [`Selection`] takes, in [`order`].
@@ -424,6 +445,7 @@ impl Selection {
         unavailable: Vec::new(),
         reconnects: Vec::new(),
         host: Vec::new(),
+        served: Vec::new(),
     };
 
     /// The step that signs in to or passes over `provider`, or none when it is held.
@@ -468,6 +490,9 @@ impl Selection {
     fn planned(&self, provider: ProviderArg) -> workflow::State {
         if self.host.contains(&provider) {
             return workflow::State::Host;
+        }
+        if self.served.contains(&provider) {
+            return workflow::State::Served;
         }
         match self.step(&Ordered::BuiltIn(provider)) {
             None => workflow::State::Held,
@@ -961,8 +986,9 @@ impl Command {
             runner: runner.as_deref(),
             ..*flow
         };
-        // The sign-ins select by the inference, not by a declared block.
-        flow.run_workflows(deployment, &derived.inferred, output::Scope::Workflows)
+        // The sign-ins select by the inference, not by a declared block, which says only where
+        // a key or a declaration can serve.
+        flow.run_workflows(deployment, &derived, output::Scope::Workflows)
     }
 }
 
@@ -979,24 +1005,38 @@ impl Flow<'_> {
 
     /// Selects the missing providers inferred from the workflow files, passing over providers
     /// whose every held grant needs reconnecting and, with [`Flow::runner`], each coding agent
-    /// that runner's host supplies. A tree that calls for no provider is not taken to Cloud.
+    /// a host sign-in serves on that runner, or an API key or declaration where the workflows
+    /// declare the agent. A tree that calls for no provider is not taken to Cloud.
     /// Once the grants are read, the plan is printed and the selection runs as for `--all`,
     /// with a summary naming the command of `scope` to run again. Returns its status.
     pub(in crate::cli) fn run_workflows(
         &self,
         deployment: &Deployment,
-        credentials: &WorkflowCredentials,
+        derived: &DerivedCredentials,
         scope: output::Scope,
     ) -> Result<ExitCode, CommandFailure> {
+        let credentials = &derived.inferred;
         let wanted: Vec<_> = credentials
             .requirements
             .iter()
             .filter_map(|requirement| ProviderArg::of_kind(requirement.kind))
             .collect();
+        // What the workflows declare is in the reported requirements, not the inference.
+        let declared: Vec<_> = derived
+            .reported
+            .requirements
+            .iter()
+            .filter(|requirement| requirement.declared())
+            .filter_map(|requirement| ProviderArg::of_kind(requirement.kind))
+            .collect();
         let selection = if wanted.is_empty() {
             Selection::NONE
         } else {
-            match self.select(deployment, Wanted::Only(&wanted), scope, true)? {
+            let wanted = Wanted::Only {
+                providers: &wanted,
+                declared: &declared,
+            };
+            match self.select(deployment, wanted, scope, true)? {
                 Ok(selection) => selection,
                 Err(code) => return Ok(code),
             }
@@ -1041,7 +1081,9 @@ impl Flow<'_> {
     /// coding agent the deployment serves only, with the IDs of those grants. With
     /// [`Flow::runner`], a coding agent wanted that the runner's host supplies ([`supplied_on`]) is
     /// set apart before all of this, as if not wanted: no organization or served provider is read
-    /// for it. The inner error is the exit status of a reported failure.
+    /// for it. Once the organization is resolved, a usable API key or declaration on that runner
+    /// can serve a coding agent the member lacks and the workflows declare ([`Wanted::declares`]).
+    /// The inner error is the exit status of a reported failure.
     fn select(
         &self,
         deployment: &Deployment,
@@ -1067,7 +1109,7 @@ impl Flow<'_> {
             // providers too, so it is read every time, right after the grants.
             let every = match wanted {
                 Wanted::Every => Some(api.served_providers()?),
-                Wanted::Only(_) => None,
+                Wanted::Only { .. } => None,
             };
             Ok((grants, every))
         })?;
@@ -1134,15 +1176,51 @@ impl Flow<'_> {
         let (natives, unserved): (Vec<_>, Vec<_>) = natives.iter().copied().partition(serves);
         let unheld: Vec<_> = unheld.into_iter().filter(serves).collect();
         let mut resolved = None;
+        let mut runner_served = Vec::new();
         let selected_natives = if signs_in(&natives, &unheld) {
             match self.resolve_organization(deployment)? {
                 Ok(Ok(organization)) => {
                     resolved = Some(organization.id.clone());
-                    let lacked = natives
+                    let mut lacked = natives
                         .iter()
                         .copied()
                         .filter(|provider| !held(*provider, Some(&organization.id)))
                         .collect::<Vec<_>>();
+                    let keyed: Vec<_> = lacked
+                        .iter()
+                        .copied()
+                        .filter(|provider| wanted.declares(*provider))
+                        .collect();
+                    if let Some(runner) = self.runner
+                        && !keyed.is_empty()
+                    {
+                        let http = HttpOptions {
+                            allow_insecure_http: self.allow_insecure_http,
+                        };
+                        let reference = organization.slug.as_deref().unwrap_or(&organization.id);
+                        let include_declarations = keyed.contains(&ProviderArg::ClaudeCode);
+                        let supply = match runner_supply::read(
+                            deployment,
+                            http.transport_policy(),
+                            reference,
+                            include_declarations,
+                        )? {
+                            Ok(supply) => supply,
+                            Err(failure) => return refused(failure),
+                        };
+                        lacked.retain(|provider| {
+                            let provision = provider
+                                .coding_agent()
+                                .filter(|_| keyed.contains(provider))
+                                .and_then(|kind| supply.on_runner(kind, runner));
+                            if matches!(provision, Some(runner_supply::Provision::Usable(_))) {
+                                runner_served.push(*provider);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
                     (!lacked.is_empty()).then_some(Natives::For(organization, lacked))
                 }
                 Ok(Err(organizations)) => Some(Natives::Unresolved(
@@ -1190,6 +1268,7 @@ impl Flow<'_> {
             unavailable,
             reconnects: selected,
             host,
+            served: runner_served,
         }))
     }
 

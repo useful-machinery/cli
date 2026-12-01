@@ -30,7 +30,7 @@ pub struct RunCredentialPick {
     /// The step at which a pick changed, or null for the first pick.
     #[serde(rename = "step", deserialize_with = "Option::deserialize")]
     pub step: Option<String>,
-    /// The credential came from the runner host, a member's credential, the organization's GitHub App installation, or a stored token. Cloud sends `none` if nothing was provided.
+    /// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a stored token, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
     #[serde(rename = "source")]
     pub source: Source,
     /// The member or organization side that answered, or null where neither answered.
@@ -39,12 +39,15 @@ pub struct RunCredentialPick {
     /// The member whose credential was picked, when recorded.
     #[serde(rename = "principalId", deserialize_with = "Option::deserialize")]
     pub principal_id: Option<String>,
-    /// The member who made the installation authorization or stored the issued token version, when recorded.
+    /// The member who made the installation authorization, stored the issued token version, or declared the host credential, when recorded.
     #[serde(rename = "connectedBy", deserialize_with = "Option::deserialize")]
     pub connected_by: Option<String>,
     /// The newest version of the token issued to the assignment when the pick was recorded.
     #[serde(rename = "tokenVersion", deserialize_with = "Option::deserialize")]
     pub token_version: Option<i64>,
+    /// The declared host credential's cloud provider, or null for other picks.
+    #[serde(rename = "cloudProvider", deserialize_with = "Option::deserialize")]
+    pub cloud_provider: Option<CloudProvider>,
     /// The reason a pick changed, or null for a first pick.
     #[serde(rename = "reason", deserialize_with = "Option::deserialize")]
     pub reason: Option<Reason>,
@@ -65,6 +68,7 @@ impl RunCredentialPick {
         principal_id: Option<String>,
         connected_by: Option<String>,
         token_version: Option<i64>,
+        cloud_provider: Option<CloudProvider>,
         reason: Option<Reason>,
         recorded_at: String,
     ) -> RunCredentialPick {
@@ -78,6 +82,7 @@ impl RunCredentialPick {
             principal_id,
             connected_by,
             token_version,
+            cloud_provider,
             reason,
             recorded_at,
         }
@@ -99,7 +104,7 @@ impl Default for Requirement {
         Self::RunCredentialPickRequirementMember
     }
 }
-/// The credential came from the runner host, a member's credential, the organization's GitHub App installation, or a stored token. Cloud sends `none` if nothing was provided.
+/// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a stored token, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Source {
     #[serde(rename = "host")]
@@ -112,6 +117,8 @@ pub enum Source {
     RunCredentialPickToken,
     #[serde(rename = "none")]
     RunCredentialPickNone,
+    #[serde(rename = "declared_host")]
+    RunCredentialPickDeclaredHost,
 }
 
 impl Default for Source {
@@ -131,6 +138,22 @@ pub enum Side {
 impl Default for Side {
     fn default() -> Side {
         Self::RunCredentialPickSideMember
+    }
+}
+/// The declared host credential's cloud provider, or null for other picks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum CloudProvider {
+    #[serde(rename = "bedrock")]
+    RunCredentialPickCloudProviderBedrock,
+    #[serde(rename = "vertex")]
+    RunCredentialPickCloudProviderVertex,
+    #[serde(rename = "foundry")]
+    RunCredentialPickCloudProviderFoundry,
+}
+
+impl Default for CloudProvider {
+    fn default() -> CloudProvider {
+        Self::RunCredentialPickCloudProviderBedrock
     }
 }
 /// The reason a pick changed, or null for a first pick.

@@ -112,6 +112,11 @@ impl CredentialKind {
         self.integration().as_str()
     }
 
+    /// The token service that supplies an API key to this coding agent.
+    pub fn key_service(self) -> Option<&'static str> {
+        crate::agent_login::grant_token::key_service(self.integration())
+    }
+
     /// The provider id that declares this kind, the inverse of `of_integration`.
     const fn integration(self) -> IntegrationProvider {
         match self {
@@ -321,6 +326,17 @@ impl CredentialRequirement {
         self.code.state()
     }
 
+    /// Whether every named workflow that calls for the kind declares it under
+    /// `requires.integrations`. A runner asks for a coding agent's API key, and uses a declared
+    /// host credential, only for a workflow that does.
+    pub fn declared(&self) -> bool {
+        !self.origins.is_empty()
+            && self
+                .origins
+                .iter()
+                .all(|origin| origin.declaration == OriginDeclaration::Integration)
+    }
+
     /// What Cloud showed of the organization's connections for a kind it holds, and `None` for
     /// a harness: `not_checked` without a read, `ready` for a connection it holds ready, and
     /// otherwise the state, which is `unverified` for a refused read or a closed provider
@@ -387,8 +403,11 @@ impl CredentialRequirement {
                 );
             }
             CredentialKind::ClaudeCode | CredentialKind::Codex => {
+                let key_action = self.kind.key_service().map_or_else(String::new, |service| {
+                    format!(" A workflow that declares {} under requires.integrations can also use an API key: connect one with useful account credential connect {service} and authorize it with useful account credential authorize {service} --runner RUNNER --yes.", self.kind.as_str())
+                });
                 return format!(
-                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect {} and useful account credential authorize CREDENTIAL --runner RUNNER --yes; name the runner with --runner RUNNER to check it.",
+                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect {} and useful account credential authorize CREDENTIAL --runner RUNNER --yes.{key_action} Name the runner with --runner RUNNER to check it.",
                     self.kind.as_str()
                 );
             }
@@ -1992,6 +2011,48 @@ slack:
                 "{next_action}"
             );
             assert!(!next_action.contains("useful grant"), "{next_action}");
+        }
+    }
+
+    #[test]
+    fn a_coding_agents_next_action_names_its_key_service() {
+        for (kind, service) in [
+            (CredentialKind::ClaudeCode, "anthropic"),
+            (CredentialKind::Codex, "openai"),
+        ] {
+            let next_action = CredentialRequirement {
+                kind,
+                code: ReadinessCode::RunnerUnverified,
+                origins: Vec::new(),
+            }
+            .next_action(Some("acme"), None);
+            let command = format!("useful account credential connect {service}");
+            assert!(next_action.contains(&command), "{next_action}");
+        }
+    }
+
+    // A second named workflow that only runs the agent gets no key, so it undoes the first's
+    // declaration.
+    #[test]
+    fn a_requirement_is_declared_only_when_every_workflow_calling_for_it_declares_it() {
+        let inferred = Declaration {
+            workflow: Some("other.yaml".to_owned()),
+            declaration: OriginDeclaration::AgentProfile,
+            node: None,
+            name: Some("writing".to_owned()),
+        };
+        let declaring = integration("main.yaml", "claude_code");
+        for (origins, declared) in [
+            (vec![declaring.clone()], true),
+            (vec![declaring, inferred.clone()], false),
+            (vec![inferred], false),
+        ] {
+            let requirement = CredentialRequirement {
+                kind: CredentialKind::ClaudeCode,
+                code: ReadinessCode::RunnerUnverified,
+                origins,
+            };
+            assert_eq!(requirement.declared(), declared, "{requirement:?}");
         }
     }
 

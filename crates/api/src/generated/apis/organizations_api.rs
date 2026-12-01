@@ -90,6 +90,19 @@ pub enum CreateOrganizationError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`declare_organization_host_credential`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DeclareOrganizationHostCredentialError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`decline_invitation`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -100,6 +113,19 @@ pub enum DeclineInvitationError {
     Status409(models::Problem),
     Status413(models::Problem),
     Status415(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`end_organization_host_credential`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EndOrganizationHostCredentialError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -175,6 +201,18 @@ pub enum ListIntegrationAuthorizationsError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ListOrganizationAuditRecordsError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`list_organization_host_credentials`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ListOrganizationHostCredentialsError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -708,6 +746,74 @@ pub fn create_organization(
     }
 }
 
+/// An active human owner may declare a Claude Code cloud provider credential on an active runner of the organization. The organization holds the declaration and the host holds the credential. A second declaration for the same runner and coding agent conflicts while the first is active.  Idempotency-Key is scoped to the acting identity, the organization and this operation. An exact replay returns the original declaration record. Reusing the key for a different request conflicts.  Problem types: 404 `credential-runner-not-found`; 409 `credential-exists`.
+pub fn declare_organization_host_credential(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    idempotency_key: &str,
+    declare_host_credential_request: models::DeclareHostCredentialRequest,
+) -> Result<models::HostCredential, Error<DeclareOrganizationHostCredentialError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_header_idempotency_key = idempotency_key;
+    let p_body_declare_host_credential_request = declare_host_credential_request;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/host-credentials",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_declare_host_credential_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::HostCredential`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::HostCredential`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<DeclareOrganizationHostCredentialError> =
+            serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
 /// The invited principal, or for an email invitation a signed-in human presenting its capability, declines an outstanding invitation. Missing, wrong, expired, terminal, and inaccessible invitations share one unavailable response.  Problem types: 409 `invitation-unavailable`.
 pub fn decline_invitation(
     configuration: &configuration::Configuration,
@@ -748,6 +854,55 @@ pub fn decline_invitation(
     } else {
         let content = resp.text()?;
         let entity: Option<DeclineInvitationError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// An active human owner may end a declaration of this organization. An ended declaration no longer appears in the listing. Ending it again succeeds.  Idempotency-Key is scoped to the acting identity, the organization and this operation. Reusing it for a different declaration conflicts.  Problem types: 404 `credential-not-found`.
+pub fn end_organization_host_credential(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    host_credential_id: &str,
+    idempotency_key: &str,
+) -> Result<(), Error<EndOrganizationHostCredentialError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_path_host_credential_id = host_credential_id;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/host-credentials/{hostCredentialId}",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
+        hostCredentialId = crate::generated::apis::urlencode(p_path_host_credential_id)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::DELETE, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+
+    if !status.is_client_error() && !status.is_server_error() {
+        Ok(())
+    } else {
+        let content = resp.text()?;
+        let entity: Option<EndOrganizationHostCredentialError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1131,6 +1286,76 @@ pub fn list_organization_audit_records(
     } else {
         let content = resp.text()?;
         let entity: Option<ListOrganizationAuditRecordsError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Returns one page of active declarations to any active member of the organization, oldest first by creation time and opaque declaration ID. The cursor is opaque and may be used only with this operation.
+pub fn list_organization_host_credentials(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    limit: Option<i32>,
+    cursor: Option<&str>,
+) -> Result<models::HostCredentialList, Error<ListOrganizationHostCredentialsError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_query_limit = limit;
+    let p_query_cursor = cursor;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/host-credentials",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
+    );
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    if let Some(ref param_value) = p_query_limit {
+        req_builder = req_builder.query(&[("limit", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_cursor {
+        req_builder = req_builder.query(&[("cursor", &param_value.to_string())]);
+    }
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::HostCredentialList`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::HostCredentialList`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<ListOrganizationHostCredentialsError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

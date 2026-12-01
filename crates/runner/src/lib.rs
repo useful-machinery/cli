@@ -43,6 +43,7 @@ pub use control_protocol::{
     PruneScope, PrunedCache, PrunedDirectory, PrunedOutcome, Response, RunResult, RunnerEventKind,
     StatusDisk, StatusSnapshot, StepPathPart,
 };
+pub use control_protocol::{DeclarationReadiness, DeclarationState};
 pub use doctor::{
     CheckDescriptor, CheckResult, CredentialKind, CredentialOrigin, CredentialRequirement,
     Declaration, DeclarationKind, DerivedCredentials, Difference, IntegrationDifference, Node,

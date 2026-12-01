@@ -59,6 +59,14 @@ impl Fixture {
     /// Setup for a service that sets `CODEX_HOME` to `service-codex` under
     /// the root when `codex_home` holds.
     fn serving(answer: Result<Vec<ProviderLogin>, CloudFailure>, codex_home: bool) -> Self {
+        Self::with_environment(answer, codex_home, [])
+    }
+
+    fn with_environment(
+        answer: Result<Vec<ProviderLogin>, CloudFailure>,
+        codex_home: bool,
+        variables: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         for directory in ["home", "service-codex", "state"] {
             fs::create_dir(root.path().join(directory)).unwrap();
@@ -75,7 +83,12 @@ impl Fixture {
         let service_codex = OsString::from(root.path().join("service-codex"));
         let environment = ServiceEnvironment::from_variables(
             std::iter::once((OsString::from("HOME"), home))
-                .chain(codex_home.then(|| (OsString::from("CODEX_HOME"), service_codex))),
+                .chain(codex_home.then(|| (OsString::from("CODEX_HOME"), service_codex)))
+                .chain(
+                    variables
+                        .into_iter()
+                        .map(|(name, value)| (name.into(), value.into())),
+                ),
         );
         let mode = Arc::new(CredentialModeCell::default());
         let setup = Arc::new(AgentLoginSetup::new(
@@ -156,6 +169,128 @@ impl Fixture {
             .filter(|event| event["event.name"] == SETUP_EVENT)
             .collect()
     }
+}
+
+#[tokio::test]
+async fn a_runner_reports_its_raw_host_selection_and_records_declaration_readiness() {
+    let bedrock = ClaudeCodeCloudProvider::Bedrock;
+    for (value, state) in [
+        ("1", DeclarationState::Found),
+        ("", DeclarationState::NotFound),
+    ] {
+        let fixture =
+            Fixture::with_environment(Ok(vec![]), false, [("CLAUDE_CODE_USE_BEDROCK", value)]);
+        fixture.learn_cloud();
+        let id = "hcd_00000000000000000000000001";
+        fixture.cloud.answer_declarations(Ok(vec![HostDeclaration {
+            id: id.to_owned(),
+            cloud_provider: bedrock,
+        }]));
+
+        fixture.pass().await;
+        let recorded = fixture.recorded().unwrap();
+        assert_eq!(recorded.declarations.len(), 1);
+        let declaration = &recorded.declarations[0];
+        assert_eq!(declaration.id, id);
+        assert_eq!(declaration.cloud_provider, bedrock);
+        assert_eq!(declaration.state, state);
+        let reports = fixture.cloud.declaration_reports();
+        assert_eq!(
+            reports[0].selected,
+            if value.is_empty() {
+                vec![]
+            } else {
+                vec![bedrock]
+            }
+        );
+
+        fixture
+            .cloud
+            .answer_declarations(Err(CloudFailure::Transport));
+        fixture.pass().await;
+        assert_eq!(
+            fixture.recorded().unwrap().declarations,
+            recorded.declarations
+        );
+
+        let reports = fixture.cloud.declaration_reports();
+        fixture.learn_host();
+        fixture.pass().await;
+        assert_eq!(fixture.cloud.declaration_reports(), reports);
+        assert!(fixture.recorded().unwrap().declarations.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn checks_a_newly_found_declaration_on_schedule_and_every_found_declaration_on_sync() {
+    let bedrock = ClaudeCodeCloudProvider::Bedrock;
+    let fixture = Fixture::with_environment(Ok(vec![]), false, [("CLAUDE_CODE_USE_MANTLE", "1")]);
+    fixture.cloud.answer_declarations(Ok(vec![HostDeclaration {
+        id: "hcd_00000000000000000000000001".to_owned(),
+        cloud_provider: bedrock,
+    }]));
+    fixture
+        .check
+        .answer_declaration_check(LoginCheckOutcome::Answered(UseOutcome::Accepted));
+
+    let document = fixture.pass().await;
+    assert_eq!(fixture.check.checked_declarations(), [bedrock]);
+    assert_eq!(
+        document.declarations[0].last_use.unwrap().outcome,
+        UseOutcome::Accepted
+    );
+    assert_eq!(
+        fixture.cloud.declaration_reports().last().unwrap().checks,
+        [HostDeclarationCheck {
+            cloud_provider: bedrock,
+            outcome: UseOutcome::Accepted,
+            checked_at: now(),
+        }]
+    );
+
+    fixture.pass().await;
+    assert_eq!(fixture.check.checked_declarations(), [bedrock]);
+
+    fixture.clock.store(60, Ordering::SeqCst);
+    fixture
+        .check
+        .answer_declaration_check(LoginCheckOutcome::Answered(UseOutcome::Refused));
+    let answer = fixture.setup.set_up(SetupCaller::Sync).await;
+    assert_eq!(fixture.check.checked_declarations(), [bedrock, bedrock]);
+    let checked_at = now() + time::Duration::seconds(60);
+    assert_eq!(
+        recorded_by(&answer).declarations[0].last_use,
+        Some(LastUse {
+            outcome: UseOutcome::Refused,
+            at: checked_at,
+        })
+    );
+    assert_eq!(
+        fixture.cloud.declaration_reports().last().unwrap().checks,
+        [HostDeclarationCheck {
+            cloud_provider: bedrock,
+            outcome: UseOutcome::Refused,
+            checked_at,
+        }]
+    );
+}
+
+#[test]
+fn an_unnamed_admission_learns_declarations_even_when_it_needs_no_native_install() {
+    let bedrock = ClaudeCodeCloudProvider::Bedrock;
+    let fixture = Fixture::with_environment(Ok(vec![]), false, [("CLAUDE_CODE_USE_BEDROCK", "1")]);
+    fixture.cloud.answer_declarations(Ok(vec![HostDeclaration {
+        id: "hcd_00000000000000000000000001".to_owned(),
+        cloud_provider: bedrock,
+    }]));
+    let admission = fixture.setup.set_up_admission(None, BOOT, RUN, ASSIGNMENT);
+    assert!(admission.agent_logins.is_none());
+    assert_eq!(fixture.cloud.status_requests(), 0);
+    assert_eq!(
+        admission.grants.unwrap().declarations[0].state,
+        DeclarationState::Found
+    );
+    assert_eq!(fixture.cloud.declaration_reports().len(), 1);
 }
 
 fn authorized(provider: AgentLoginProvider, generation: u64) -> ProviderLogin {
@@ -977,6 +1112,7 @@ async fn a_cloud_admission_asks_cloud_whatever_the_record_names_and_installs_wha
                 &process,
                 Some(&fixture.directory()),
                 Some(&admitted.tokens),
+                Vec::new(),
                 mode,
             )
             .environment
@@ -1195,6 +1331,7 @@ impl Fixture {
             updated_at: now() - time::Duration::minutes(5),
             logins,
             unknown: Vec::new(),
+            declarations: Vec::new(),
         }
         .write(&self.readiness_path())
         .unwrap();
@@ -1659,6 +1796,20 @@ impl AgentLoginCloud for ObservingCloud {
         request: &CredentialPicksRequest,
     ) -> Result<(), CredentialPicksFailure> {
         self.inner.credential_picks(request)
+    }
+
+    fn token_failure(
+        &self,
+        request: &TokenFailureRequest,
+    ) -> Result<(), TokenFailureReportFailure> {
+        self.inner.token_failure(request)
+    }
+
+    fn host_declarations(
+        &self,
+        report: &HostDeclarationReport,
+    ) -> Result<Vec<HostDeclaration>, CloudFailure> {
+        self.inner.host_declarations(report)
     }
 }
 
@@ -3172,4 +3323,53 @@ fn a_credential_source_report_cloud_does_not_take_is_recorded_unless_cloud_lacks
             "{written}"
         );
     }
+}
+
+#[test]
+fn a_token_failure_report_records_only_the_assignment_and_closed_cause() {
+    use crate::agent_login::cloud::{TokenFailureOutcome, TokenFailureRefusal};
+
+    let fixture = Fixture::new(Ok(Vec::new()));
+    let request = TokenFailureRequest {
+        boot_id: BOOT.to_owned(),
+        assignment_id: ASSIGNMENT.to_owned(),
+        token_id: "itk_00000000000000000000000001".to_owned(),
+        version: 3,
+        outcome: TokenFailureOutcome::Refused,
+    };
+    let events = || {
+        fixture
+            .capture
+            .events()
+            .into_iter()
+            .filter(|event| event["event.name"] == TOKEN_FAILURE_REPORT_EVENT)
+            .collect::<Vec<_>>()
+    };
+    fixture.cloud.answer_token_failure(Ok(()));
+    assert!(fixture.setup.report_token_failure(&request));
+    for settled in [
+        TokenFailureReportFailure::NoRoute,
+        TokenFailureReportFailure::Refused(TokenFailureRefusal::CredentialUnknown),
+        TokenFailureReportFailure::Refused(TokenFailureRefusal::AssignmentNotCurrent),
+    ] {
+        fixture.cloud.answer_token_failure(Err(settled));
+        assert!(!fixture.setup.report_token_failure(&request));
+    }
+    assert!(events().is_empty());
+
+    fixture
+        .cloud
+        .answer_token_failure(Err(TokenFailureReportFailure::Cloud(
+            CloudFailure::Transport,
+        )));
+    assert!(!fixture.setup.report_token_failure(&request));
+    let events = events();
+    assert_eq!(events.len(), 1);
+    let record = &events[0];
+    assert_eq!(record["um.assignment.id"], ASSIGNMENT);
+    assert_eq!(record["error.type"], "transport");
+    assert_eq!(record["um.outcome"], "failure");
+    let written = serde_json::to_string(record).unwrap();
+    assert!(!written.contains(&request.token_id));
+    assert!(!written.contains("refused"));
 }

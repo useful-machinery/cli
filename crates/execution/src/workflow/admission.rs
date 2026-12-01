@@ -20,7 +20,7 @@ use super::claude_code::ClaudeCodeStreamJsonV1ProtocolLimits;
 use super::codex::CodexAppServerV1ProtocolLimits;
 use super::codex::CodexConfig;
 use super::document::{
-    IntegrationAs, IntegrationProvider, IntegrationRequirement, WaitRule,
+    ClaudeCodeCloudProvider, IntegrationAs, IntegrationProvider, IntegrationRequirement, WaitRule,
     effective_integration_requirement,
 };
 use super::execution_root::{AdmittedExecutionRoot, ExecutionRootAdmissionFailure};
@@ -794,6 +794,7 @@ impl CancellationPolicy {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EnvironmentSnapshot {
     variables: Arc<BTreeMap<OsString, OsString>>,
+    step_credential_request: Option<Arc<StepCredentialRequest>>,
 }
 
 impl EnvironmentSnapshot {
@@ -810,6 +811,7 @@ impl EnvironmentSnapshot {
                     .map(|(name, value)| (name.into(), value.into()))
                     .collect(),
             ),
+            step_credential_request: None,
         }
     }
 
@@ -821,11 +823,16 @@ impl EnvironmentSnapshot {
         self.variables.get(name).map(OsString::as_os_str)
     }
 
+    pub(super) fn step_credential_request(&self) -> Option<&Arc<StepCredentialRequest>> {
+        self.step_credential_request.as_ref()
+    }
+
     pub(super) fn with_variable(&self, name: OsString, value: OsString) -> Self {
         let mut variables = self.variables.as_ref().clone();
         variables.insert(name, value);
         Self {
             variables: Arc::new(variables),
+            step_credential_request: self.step_credential_request.clone(),
         }
     }
 
@@ -899,6 +906,7 @@ impl EnvironmentSnapshot {
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect(),
             ),
+            step_credential_request: None,
         }
     }
 }
@@ -1212,6 +1220,9 @@ pub const CODEX_LOGIN_VARIABLE: &str = "CODEX_HOME";
 /// The variable that carries a Claude Code login to its harness.
 pub const CLAUDE_CODE_LOGIN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+/// The variable that carries an Anthropic API key to Claude Code.
+pub const CLAUDE_CODE_API_KEY_VARIABLE: &str = "ANTHROPIC_API_KEY";
+
 /// The variable a runner sets to `cloud` in the environment of each `useful` command it
 /// starts for an assignment admitted in `cloud` mode, and removes from every other: such a
 /// command makes its own provider calls with the names the runner offered alone. It is a `USEFUL_` name, so no step receives it and no workflow can
@@ -1246,23 +1257,62 @@ impl fmt::Debug for SharedHarnessLoginObserver {
     }
 }
 
-/// The workflow file, node ID, and provider sides of one step about to start.
+/// One provider the step can receive, including the names that reach it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepCredentialRequirement {
+    pub provider: IntegrationProvider,
+    pub side: IntegrationAs,
+    pub declared: bool,
+    pub names: Vec<String>,
+}
+
+/// The workflow file, node ID, and provider requirements of one step about to start.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepCredentialRequest {
     pub workflow_path: String,
     pub step: String,
-    pub requirements: Vec<(IntegrationProvider, IntegrationAs)>,
+    pub requirements: Vec<StepCredentialRequirement>,
+}
+
+/// How one agent invocation fared with the credential requested for its harness.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepCredentialObservation {
+    pub workflow_path: String,
+    pub step: String,
+    pub provider: IntegrationProvider,
+    pub outcome: StepCredentialOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum StepCredentialOutcome {
+    Accepted,
+    Refused,
+    Exhausted {
+        /// The provider's reported reset time in Unix seconds.
+        resets_at: Option<u64>,
+    },
+    Other,
 }
 
 /// The integration variable names and values offered to a step.
 pub type StepCredentialEnvironment = BTreeMap<OsString, OsString>;
 
-/// The host's credential resolver, called on a blocking worker before each step starts.
-/// On failure the step receives none of the requested providers' variables.
+/// The host's credential resolver. Calls run on blocking workers.
 pub trait StepCredentialResolver: Send + Sync {
+    /// Called before a step starts. On failure the step receives none of the requested
+    /// providers' variables.
     fn resolve(&self, request: StepCredentialRequest)
     -> std::io::Result<StepCredentialEnvironment>;
+
+    /// Called on a blocking worker when the harness settles. Returns whether this
+    /// resolver supplied an API key to that harness.
+    fn observe(&self, _observation: StepCredentialObservation) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -1579,6 +1629,19 @@ impl AdmittedExecutionContext {
         self.harness_login_observer
             .as_ref()
             .map(|observer| observer.0.as_ref())
+    }
+
+    pub(super) async fn observe_step_credentials(
+        &self,
+        observation: StepCredentialObservation,
+    ) -> bool {
+        let Some(resolver) = &self.step_credentials else {
+            return false;
+        };
+        let resolver = Arc::clone(&resolver.0);
+        tokio::task::spawn_blocking(move || resolver.observe(observation))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -1899,19 +1962,28 @@ impl AdmittedWorkflow {
         };
         // A forwarded provider is offered under the names the step's list keeps, no others.
         let passthrough = kept.unwrap_or(&self.workflow.definition.environment_passthrough);
-        let mut requirements = self.execution.integration_requirement().clone();
-        let mut names = self.execution.integration_environment_names.clone();
+        let declared = self.execution.integration_requirement();
+        let mut requirements = Vec::new();
+        let mut names = BTreeSet::new();
         for provider in IntegrationProvider::ALL {
-            if requirements.contains_key(&provider) {
-                continue;
+            let side = declared.get(&provider).copied();
+            let mut requirement = StepCredentialRequirement {
+                provider,
+                side: side.unwrap_or(IntegrationAs::Any),
+                declared: side.is_some(),
+                names: Vec::new(),
+            };
+            for &name in provider.step_credential_names() {
+                if requirement.declared
+                    || (passthrough.contains(name)
+                        && self.execution.forwarded_integration_names.contains(name))
+                {
+                    names.insert(name);
+                    requirement.names.push(name.to_owned());
+                }
             }
-            let offered = names.len();
-            names.extend(provider.environment_names().iter().copied().filter(|name| {
-                passthrough.contains(*name)
-                    && self.execution.forwarded_integration_names.contains(name)
-            }));
-            if names.len() > offered {
-                requirements.insert(provider, IntegrationAs::Any);
+            if !requirement.names.is_empty() {
+                requirements.push(requirement);
             }
         }
         if requirements.is_empty() {
@@ -1925,15 +1997,25 @@ impl AdmittedWorkflow {
         let request = StepCredentialRequest {
             workflow_path: self.workflow.source.workflow_path.clone(),
             step: step.to_owned(),
-            requirements: requirements.into_iter().collect(),
+            requirements,
         };
-        if let Ok(answer) = resolver.0.resolve(request) {
-            variables.extend(
-                answer
-                    .into_iter()
-                    .filter(|(name, _)| is_requested_name(name)),
-            );
+        if let Ok(answer) = resolver.0.resolve(request.clone()) {
+            if names.contains(CODEX_LOGIN_VARIABLE)
+                && answer.contains_key(OsStr::new(CODEX_LOGIN_VARIABLE))
+            {
+                variables.remove(OsStr::new("OPENAI_API_KEY"));
+            }
+            variables.extend(answer.into_iter().filter(|(name, _)| {
+                is_requested_name(name)
+                    || (declared.contains_key(&IntegrationProvider::ClaudeCode)
+                        && name.to_str().is_some_and(|name| {
+                            ClaudeCodeCloudProvider::ALL
+                                .into_iter()
+                                .any(|provider| provider.configures(name))
+                        }))
+            }));
         }
+        environment.step_credential_request = Some(Arc::new(request));
         environment
     }
 
@@ -2692,11 +2774,12 @@ fn admit_workflow_for(
     );
     let mut dropped_integration_environment_names = BTreeSet::new();
     if let (Some(tree), Some(_)) = (&context.tree, &context.parent_integration_requirement) {
-        let root_names = declared_integration_environment_names(Some(tree), &workflow);
-        dropped_integration_environment_names = root_names
-            .difference(&integration_environment_names)
-            .copied()
-            .collect();
+        dropped_integration_environment_names =
+            run_integration_requirement(Some(tree), None, &workflow)
+                .into_keys()
+                .filter(|provider| !integration_requirement.contains_key(provider))
+                .flat_map(|provider| provider.step_credential_names().iter().copied())
+                .collect();
         environment = environment.without_variables_matching(|name| {
             name.to_str()
                 .is_some_and(|name| dropped_integration_environment_names.contains(name))
@@ -2706,7 +2789,7 @@ fn admit_workflow_for(
     // did not forward cannot reach it, whatever its own list says.
     let forwarded_integration_names = IntegrationProvider::ALL
         .into_iter()
-        .flat_map(|provider| provider.environment_names().iter().copied())
+        .flat_map(|provider| provider.step_credential_names().iter().copied())
         .filter(|name| {
             workflow.definition.environment_passthrough.contains(*name)
                 && !dropped_integration_environment_names.contains(name)

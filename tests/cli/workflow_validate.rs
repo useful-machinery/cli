@@ -1211,6 +1211,21 @@ fn a_step_workspace_validates_and_an_ambiguous_one_names_its_step() {
 }
 
 #[test]
+fn a_tree_rejection_names_no_source_root_option() {
+    let scratch = tempfile::tempdir().unwrap();
+    let tree = scratch.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(scratch.path().join("outside.yaml"), "").unwrap();
+    std::os::unix::fs::symlink("../outside.yaml", tree.join("workflow.yaml")).unwrap();
+
+    let output = run(&["workflow", "validate", tree.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("symbolic_link_escape"), "{stdout}");
+    assert!(!stdout.contains("--source-root"), "{stdout}");
+}
+
+#[test]
 fn tree_validation_reports_the_step_and_transition_of_an_invalid_slack_message() {
     let tree = tempfile::tempdir().unwrap();
     let workflow = tree.path().join("workflow.yaml");

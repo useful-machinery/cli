@@ -20,11 +20,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use useful_execution::ClaudeCodeCloudProvider;
 
 use super::cloud::Issuer;
 use crate::control_protocol::{
-    AgentLoginProvider, AgentLoginReadiness, AgentLoginState, CredentialSource, EarlierSelection,
-    ProviderReadiness,
+    AgentLoginProvider, AgentLoginReadiness, AgentLoginState, CredentialSource,
+    DeclarationReadiness, DeclarationState, EarlierSelection, ProviderReadiness,
+    valid_declaration_readiness,
 };
 use crate::enrollment::{parse_rfc3339, read_private_document, write_private_json};
 
@@ -64,6 +66,48 @@ pub(crate) struct ReadinessDocument {
     /// know, as they were read, kept for the build that wrote them, then each
     /// OAuth provider's, which `grant` reads and `record_grant` replaces.
     pub(crate) unknown: Vec<KeptEntry>,
+    pub(crate) declarations: Vec<HostDeclarationReadiness>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HostDeclarationReadiness {
+    pub(crate) id: String,
+    pub(crate) cloud_provider: ClaudeCodeCloudProvider,
+    pub(crate) state: DeclarationState,
+    pub(crate) last_use: Option<LastUse>,
+}
+
+impl HostDeclarationReadiness {
+    fn to_wire(&self) -> Option<DeclarationReadiness> {
+        Some(DeclarationReadiness {
+            id: self.id.clone(),
+            cloud_provider: self.cloud_provider,
+            state: self.state,
+            last_use: self.last_use.map(|last_use| last_use.outcome),
+            last_use_at: self
+                .last_use
+                .map(|last_use| format_time(last_use.at))
+                .transpose()
+                .ok()?,
+        })
+    }
+
+    fn from_wire(entry: DeclarationReadiness) -> Option<Self> {
+        let last_use = match (entry.last_use, entry.last_use_at) {
+            (None, None) => None,
+            (Some(outcome), Some(at)) => Some(LastUse {
+                outcome,
+                at: parse_rfc3339(&at)?,
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            id: entry.id,
+            cloud_provider: entry.cloud_provider,
+            state: entry.state,
+            last_use,
+        })
+    }
 }
 
 /// An entry the agent-login setup carries without reading it.
@@ -416,6 +460,7 @@ impl ReadinessDocument {
                 .into_iter()
                 .filter_map(WireEntry::reported)
                 .collect(),
+            declarations: wire.declarations,
         })
     }
 
@@ -483,11 +528,16 @@ impl ReadinessDocument {
             schema_version: 2,
             updated_at: format_time(self.updated_at).ok()?,
             providers,
+            declarations: self
+                .declarations
+                .iter()
+                .map(HostDeclarationReadiness::to_wire)
+                .collect::<Option<_>>()?,
         })
     }
 
     fn from_wire(wire: WireDocument) -> Option<Self> {
-        if wire.schema_version != 2 {
+        if wire.schema_version != 2 || !valid_declaration_readiness(&wire.declarations) {
             return None;
         }
         let mut logins: Vec<LoginReadiness> = Vec::new();
@@ -549,6 +599,11 @@ impl ReadinessDocument {
             updated_at: parse_rfc3339(&wire.updated_at)?,
             logins,
             unknown: unknown.into_iter().map(KeptEntry::Unknown).collect(),
+            declarations: wire
+                .declarations
+                .into_iter()
+                .map(HostDeclarationReadiness::from_wire)
+                .collect::<Option<_>>()?,
         };
         for grant in grants {
             document.record_grant(grant);
@@ -692,6 +747,8 @@ struct WireDocument {
     schema_version: u8,
     updated_at: String,
     providers: Vec<WireEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    declarations: Vec<DeclarationReadiness>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

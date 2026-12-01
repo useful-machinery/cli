@@ -31,8 +31,9 @@ pub(super) const GROUP: &str = "useful org credential";
 /// Who can use the organization's token once a runner is authorized for it.
 pub(super) const ORG_TOKEN_AUTHORIZE: &[&str] = &[
     "an eligible run of the organization on the runner can be issued the token when a workflow \
-     declares the service with side org or any",
-    "only steps in a workflow requiring the service receive the organization's token",
+     declares, with side org or any, the service or, for a coding agent's API key, the coding agent",
+    "only steps in a workflow that declares the matching service or coding agent receive the \
+     organization's token",
 ];
 
 /// Refuses a service API key for what only a member's session reaches: the organization's

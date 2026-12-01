@@ -549,6 +549,17 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
                 visible_text(principal)
             ),
             ("org_integration", _, None) => ORG_CONNECTION_WORDS.to_owned(),
+            ("declared_host", _, declarer) => {
+                let mut label = "the organization's declared host credential".to_owned();
+                if let Some(provider) = &pick.cloud_provider {
+                    let provider = super::enum_text(provider)?;
+                    label.push_str(&format!(" ({})", visible_text(&provider)));
+                }
+                if let Some(principal) = declarer {
+                    label.push_str(&format!(", declared by {}", visible_text(principal)));
+                }
+                label
+            }
             // A token service has a token on each side, so the line says whose answered.
             ("token", _, connected_by) => {
                 let side = pick.side.as_ref().map(super::enum_text).transpose()?;

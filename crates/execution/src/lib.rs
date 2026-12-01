@@ -46,16 +46,18 @@ pub use workflow::MAXIMUM_RETAINED_BYTES_PER_STREAM;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use workflow::admission::admit_workflow;
 pub use workflow::admission::{
-    AdmissionFailure, AdmissionFailureKind, AdmittedWorkflow, CLAUDE_CODE_LOGIN_VARIABLE,
-    CODEX_LOGIN_VARIABLE, CancellationPolicy, CancellationReason, CancellationSource,
-    EnvironmentSnapshot, ExecutionContext, HarnessLoginObserver, HarnessLoginOutcome,
-    OrdinaryCancellationRequestResult, ResolvedAttachment, ResolvedFile, ResolvedInput,
-    ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance, StepCredentialEnvironment,
-    StepCredentialRequest, StepCredentialResolver, USEFUL_RUNNER_CREDENTIAL_MODE,
-    WorkflowCapacityBudget, admit_local_continuation_workflow, admit_local_workflow,
-    admit_runner_workflow, completed_inputs_match, default_execution_policy_limits,
-    grant_token_environment_names, is_declared_only_environment_name,
-    local_continuation_input_failures, untested_harness_advisories,
+    AdmissionFailure, AdmissionFailureKind, AdmittedWorkflow, CLAUDE_CODE_API_KEY_VARIABLE,
+    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, CancellationPolicy, CancellationReason,
+    CancellationSource, EnvironmentSnapshot, ExecutionContext, HarnessLoginObserver,
+    HarnessLoginOutcome, OrdinaryCancellationRequestResult, ResolvedAttachment, ResolvedFile,
+    ResolvedInput, ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance,
+    StepCredentialEnvironment, StepCredentialObservation, StepCredentialOutcome,
+    StepCredentialRequest, StepCredentialRequirement, StepCredentialResolver,
+    USEFUL_RUNNER_CREDENTIAL_MODE, WorkflowCapacityBudget, admit_local_continuation_workflow,
+    admit_local_workflow, admit_runner_workflow, completed_inputs_match,
+    default_execution_policy_limits, grant_token_environment_names,
+    is_declared_only_environment_name, local_continuation_input_failures,
+    untested_harness_advisories,
 };
 pub use workflow::agent::WorkflowRunId;
 pub use workflow::agent::dispatch::{ProductionAgentDispatcher, production_agent_dispatcher};
@@ -106,8 +108,8 @@ pub use workflow::document::FailurePolicy;
 pub use workflow::document::FinalizationTrigger;
 pub use workflow::document::RootBlocks;
 pub use workflow::document::{
-    BindingKey, Integration, IntegrationAs, IntegrationBinding, IntegrationProvider,
-    IntegrationRequirement,
+    BindingKey, CLAUDE_CODE_CLOUD_SELECTORS, ClaudeCodeCloudProvider, Integration, IntegrationAs,
+    IntegrationBinding, IntegrationProvider, IntegrationRequirement,
 };
 pub use workflow::document::{
     BusyBehavior, OwnerDeclaration, OwnerSource, StopBefore, TriggerControlAction,
@@ -191,7 +193,7 @@ pub use workflow::publication::{
     command_output_v1, prepare_attempt_result_destination, prepare_cloud_workflow_result,
     publish_prepared_workflow_result, step_recovery_summary_v1, summary_disposition_matches,
 };
-pub use workflow::rejection::{RejectionDiagnostic, human_resolution_remedy};
+pub use workflow::rejection::{RejectionDiagnostic, SourceRootName, human_resolution_remedy};
 pub use workflow::resolution::{
     ResolutionFailure, ResolvedWorkflow, resolve, resolve_with_agent_profiles,
     resolve_workflow_file, resolve_workflow_file_with_agent_profiles,

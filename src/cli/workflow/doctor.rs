@@ -2,8 +2,9 @@
 //! meets each need. It derives the requirements, then, when a workflow calls for a kind, reads
 //! the organization and the project in effect, the organization's connections, with `--runner`
 //! and a project the GitHub connection authorization in force for them and, with a human
-//! session, the member's grants, and judges each requirement on them. It sends reads alone: the
-//! grant flow is `useful account credential connect --workflow`'s.
+//! session, the member's grants. When those grants leave a coding agent the workflows declare
+//! unserved on the runner, it also reads API keys and host declarations before judging the
+//! requirements. The grant flow is `useful account credential connect --workflow`'s.
 
 mod authorizations;
 mod grants;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, anyhow};
 use clap::Args;
 
-use crate::cli::account::grant::{self, output, runner_choice};
+use crate::cli::account::grant::{self, output, runner_choice, runner_supply};
 use crate::cli::context::{self, Context, NoProject, OrgArgs, ProjectArgs, Unresolved};
 use crate::cli::{
     CommandFailure, CommandResult, CommonArgs, HttpOptions, NoAuthenticationArgs,
@@ -30,7 +31,7 @@ use useful_human_auth::Deployment;
 use useful_runner::{CredentialKind, DerivedCredentials, RepositorySource, UnknownDeclaration};
 
 use super::definition::parse_binding;
-use grants::Held;
+use grants::{Held, OnRunner};
 use readiness::{Ending, Readiness};
 use report::Report;
 use roots::Roots;
@@ -315,6 +316,31 @@ impl Command {
         } else {
             None
         };
+        // A runner uses a key or a declaration only for a workflow that declares the agent.
+        let needs_supply = |kind| {
+            reported
+                .reported
+                .requirements
+                .iter()
+                .any(|requirement| requirement.kind == kind && requirement.declared())
+                && held.as_ref().is_some_and(|held| {
+                    matches!(held.on_runner(kind), Some(OnRunner::Shortfall(_)))
+                })
+        };
+        let needs_declarations = needs_supply(CredentialKind::ClaudeCode);
+        let supply = if needs_declarations || needs_supply(CredentialKind::Codex) {
+            match runner_supply::read(deployment, policy, &organization, needs_declarations)? {
+                Ok(supply) => Some(supply),
+                Err(MemberGrantFailure::Unauthenticated) => {
+                    return signed_out.end(derived, bindings).map_err(Into::into);
+                }
+                Err(failure) => {
+                    return output::failure(api_url, &failure, json).map_err(Into::into);
+                }
+            }
+        } else {
+            None
+        };
         Report {
             credentials: reported.reported,
             differences: reported.differences,
@@ -323,6 +349,7 @@ impl Command {
             project: project.as_deref(),
             authorization,
             grants: held,
+            supply,
             deployment: Some(api_url),
         }
         .write(json)

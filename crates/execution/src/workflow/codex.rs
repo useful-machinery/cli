@@ -374,6 +374,9 @@ impl CodexErrorInfo {
             CodexErrorKind::UsageLimitExceeded => "usageLimitExceeded",
             CodexErrorKind::RateLimitExceeded => "rateLimitExceeded",
             CodexErrorKind::Unauthorized => "unauthorized",
+            CodexErrorKind::HttpConnectionFailed if self.http_status_code == Some(401) => {
+                "unauthorized"
+            }
             CodexErrorKind::ServerOverloaded => "serverOverloaded",
             CodexErrorKind::BadRequest | CodexErrorKind::ModelNotFound => "badRequest",
             CodexErrorKind::InternalServerError => "internalServerError",

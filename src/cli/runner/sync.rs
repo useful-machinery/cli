@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_runner::{
     AgentLoginProvider, AgentLoginReadiness, ControlError, CredentialMode, CredentialSource,
-    Operation, ProviderReadiness, RequestFailure, Response,
+    DeclarationReadiness, Operation, ProviderReadiness, RequestFailure, Response,
 };
 use useful_support::{CredentialStatus, NextAction};
 
@@ -50,6 +50,8 @@ struct SyncOutput<'a, Check: Serialize> {
 struct ReadinessView<'a> {
     updated_at: &'a str,
     providers: Vec<ProviderView<'a>>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    declarations: &'a [DeclarationReadiness],
 }
 
 #[derive(Serialize)]
@@ -72,6 +74,7 @@ impl<'a> ReadinessView<'a> {
                     status: entry.credential_status(),
                 })
                 .collect(),
+            declarations: &readiness.declarations,
         }
     }
 }
@@ -135,6 +138,10 @@ impl Command {
                 .providers
                 .iter()
                 .any(ProviderReadiness::fails_readiness)
+                || readiness
+                    .declarations
+                    .iter()
+                    .any(DeclarationReadiness::fails_readiness)
             {
                 ExitCode::GeneralFailure
             } else {
@@ -224,6 +231,25 @@ pub(super) fn write_readiness(
             "{label:23} {state}{as_of}{generation}, {}{last_use}{source}",
             status.text(step.as_deref())
         )?;
+    }
+    for declaration in &readiness.declarations {
+        let label = format!(
+            "{} declaration:",
+            super::show::enum_json(declaration.cloud_provider)?
+        );
+        let state = super::show::enum_json(declaration.state)?;
+        write!(output, "{label:23} {state} ({})", declaration.id)?;
+        if let (Some(last_use), Some(at)) =
+            (declaration.last_use, declaration.last_use_at.as_deref())
+        {
+            writeln!(
+                output,
+                " · last check: {} at {at}",
+                super::show::enum_json(last_use)?
+            )?;
+        } else {
+            writeln!(output)?;
+        }
     }
     Ok(())
 }

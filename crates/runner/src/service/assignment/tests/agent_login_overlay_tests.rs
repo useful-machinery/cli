@@ -460,6 +460,7 @@ impl SettingUp {
                 source: Some(CredentialSource::Host),
             }],
             unknown: Vec::new(),
+            declarations: Vec::new(),
         }
         .write(&readiness_path(
             &self.temporary.path().join("runner-state.json"),
@@ -906,6 +907,33 @@ async fn an_offer_that_names_cloud_leaves_a_blocked_name_unset_where_the_runner_
     }
     assert!(fixture.cloud.credential_pick_reports().is_empty());
     assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
+}
+
+#[tokio::test]
+async fn a_cloud_step_does_not_receive_the_services_openai_api_key() {
+    let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+    answer_every_route(&cloud);
+    let fixture = SettingUp::running_serving(
+        r#"schemaVersion: 1
+requires:
+  integrations:
+    github: {}
+environmentPassthrough: [OPENAI_API_KEY]
+steps:
+  check:
+    kind: cmd
+    command:
+      argv: [sh, -c, 'test -z "${OPENAI_API_KEY+x}"']
+"#,
+        cloud,
+        &[("OPENAI_API_KEY", "service-openai-api-key")],
+    );
+
+    assert_succeeded(
+        &fixture
+            .run(&offer_in("bg", Some(CredentialMode::Cloud)))
+            .await,
+    );
 }
 
 #[tokio::test]

@@ -37,7 +37,7 @@ use super::presentation_feed::{
 use super::publication::{
     LocalPublicationError, WorkflowRunResult, WorkflowRunStep, WorkflowRunTerminalResultV1,
 };
-use super::rejection::{RejectionDiagnostic, human_resolution_remedy};
+use super::rejection::{RejectionDiagnostic, SourceRootName, human_resolution_remedy};
 use super::resolution::{ResolutionFailure, ResolutionFailureKind, ResolvedWorkflow};
 use super::run_timing::{ObservationClock, ObservationTime};
 #[cfg(test)]
@@ -435,8 +435,9 @@ where
     pub fn render_resolution_rejection(
         self,
         failure: &ResolutionFailure,
+        source_root: SourceRootName,
     ) -> WorkflowRunPresentationResult {
-        let diagnostic = RejectionDiagnostic::from_resolution(failure);
+        let diagnostic = RejectionDiagnostic::from_resolution(failure, source_root);
         let human_subject = match (failure.kind(), failure.source_path()) {
             (ResolutionFailureKind::SourceUnavailable, Some(_)) => {
                 Some("workflow source unavailable")
@@ -450,7 +451,7 @@ where
             format!(
                 "{subject} at {}\n\n{}",
                 diagnostic.location,
-                human_resolution_remedy(failure)
+                human_resolution_remedy(failure, source_root)
             )
         });
         self.write_workflow_rejection(
@@ -896,9 +897,10 @@ where
         prior_attempt_number: u64,
         failure: &ResolutionFailure,
     ) -> WorkflowRunPresentationResult {
-        let Ok(mut diagnostic) =
-            serde_json::to_value(RejectionDiagnostic::from_resolution(failure))
-        else {
+        let Ok(mut diagnostic) = serde_json::to_value(RejectionDiagnostic::from_resolution(
+            failure,
+            SourceRootName::Unnamed,
+        )) else {
             return WorkflowRunPresentationResult::Failed(PresentationFailure::operation(
                 PresentationFailureOperation::InvalidTerminalResult,
             ));

@@ -1996,8 +1996,8 @@ fn node_narrowing_drops_only_root_names_the_node_omits() {
     );
 }
 
-/// The twelve environment names of the seven declarable integrations.
-const INTEGRATION_ENVIRONMENT: [(&str, &str); 12] = [
+/// Launching environment names used by the integration fixtures.
+const INTEGRATION_ENVIRONMENT: [(&str, &str); 13] = [
     ("GH_TOKEN", "launching-gh-token"),
     ("GH_TOKEN_FILE", "/launching/gh-token"),
     ("GITLAB_TOKEN", "launching-gitlab-token"),
@@ -2005,6 +2005,7 @@ const INTEGRATION_ENVIRONMENT: [(&str, &str); 12] = [
     ("USEFUL_LINEAR_ACCESS_TOKEN", "launching-linear-token"),
     ("USEFUL_LINEAR_ACCESS_TOKEN_FILE", "/launching/linear-token"),
     ("CLAUDE_CODE_OAUTH_TOKEN", "launching-claude-token"),
+    ("ANTHROPIC_API_KEY", "launching-anthropic-key"),
     ("CODEX_HOME", "/launching/codex"),
     ("MERGIFY_TOKEN", "launching-mergify-token"),
     ("MERGIFY_TOKEN_FILE", "/launching/mergify-token"),
@@ -2018,6 +2019,9 @@ fn integration_launching_environment() -> EnvironmentSnapshot {
             ("PATH", "/bin"),
             ("HIDDEN", "private"),
             ("GITHUB_TOKEN", "launching-github-token"),
+            // A declaration delivers no cloud provider selector from the launching
+            // environment: one reaches a step by passthrough or a resolver's answer.
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
         ]
         .into_iter()
         .chain(INTEGRATION_ENVIRONMENT),
@@ -2114,7 +2118,10 @@ fn admission_keeps_the_environment_names_of_each_declared_integration() {
                 "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
             ][..],
         ),
-        ("claude_code", &["CLAUDE_CODE_OAUTH_TOKEN"][..]),
+        (
+            "claude_code",
+            &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"][..],
+        ),
         ("codex", &["CODEX_HOME"][..]),
         ("mergify", &["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"][..]),
         (
@@ -2247,6 +2254,8 @@ steps:
 struct RecordingStepCredentials {
     requests: Mutex<Vec<StepCredentialRequest>>,
     refuse: bool,
+    codex_home: Option<&'static str>,
+    claude_environment: Option<&'static [(&'static str, &'static str)]>,
 }
 
 impl StepCredentialResolver for RecordingStepCredentials {
@@ -2260,7 +2269,7 @@ impl StepCredentialResolver for RecordingStepCredentials {
             return Err(std::io::Error::other("step credentials unavailable"));
         }
         let call = requests.len();
-        Ok([
+        let mut answer: StepCredentialEnvironment = [
             ("GH_TOKEN", format!("github-{call}")),
             ("GH_TOKEN_FILE", format!("/github-{call}")),
             ("USEFUL_LINEAR_ACCESS_TOKEN", format!("linear-{call}")),
@@ -2271,8 +2280,22 @@ impl StepCredentialResolver for RecordingStepCredentials {
             ("OTHER", "outside the provider names".to_owned()),
         ]
         .into_iter()
+        .chain(self.codex_home.map(|home| ("CODEX_HOME", home.to_owned())))
         .map(|(name, value)| (name.into(), value.into()))
-        .collect())
+        .collect();
+        if let Some(environment) = self.claude_environment {
+            answer.extend(
+                environment
+                    .iter()
+                    .map(|&(name, value)| (name.into(), value.into())),
+            );
+        } else {
+            answer.insert(
+                CLAUDE_CODE_LOGIN_VARIABLE.into(),
+                format!("claude-{call}").into(),
+            );
+        }
+        Ok(answer)
     }
 }
 
@@ -2311,6 +2334,20 @@ fn step_credentials_context(
     )
     .with_tree(validated_tree(&fixture.source_root))
     .with_step_credentials(resolver)
+}
+
+fn credential_requirement(
+    provider: IntegrationProvider,
+    side: IntegrationAs,
+    declared: bool,
+    names: &[&str],
+) -> StepCredentialRequirement {
+    StepCredentialRequirement {
+        provider,
+        side,
+        declared,
+        names: names.iter().copied().map(str::to_owned).collect(),
+    }
 }
 
 #[test]
@@ -2366,17 +2403,233 @@ fn each_step_start_resolves_its_requirements_and_passthrough_providers() {
         assert_eq!(request.step, "check");
     }
     let required = [
-        (IntegrationProvider::Github, IntegrationAs::Any),
-        (IntegrationProvider::Linear, IntegrationAs::Member),
+        credential_requirement(
+            IntegrationProvider::Github,
+            IntegrationAs::Any,
+            true,
+            &["GH_TOKEN", "GH_TOKEN_FILE"],
+        ),
+        credential_requirement(
+            IntegrationProvider::Linear,
+            IntegrationAs::Member,
+            true,
+            &[
+                "USEFUL_LINEAR_ACCESS_TOKEN",
+                "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
+            ],
+        ),
     ];
     let includes_gitlab = vec![
-        required[0],
-        (IntegrationProvider::GitlabCom, IntegrationAs::Any),
-        required[1],
+        required[0].clone(),
+        credential_requirement(
+            IntegrationProvider::GitlabCom,
+            IntegrationAs::Any,
+            false,
+            &["GITLAB_TOKEN"],
+        ),
+        required[1].clone(),
     ];
     assert_eq!(requests[0].requirements, includes_gitlab);
     assert_eq!(requests[1].requirements, includes_gitlab);
     assert_eq!(requests[2].requirements, required);
+}
+
+#[test]
+fn a_declared_claude_code_step_replaces_the_launching_key_with_the_resolved_sign_in() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {integrations: {claude_code: {}}}\n",
+    ));
+    let resolver = Arc::new(RecordingStepCredentials::default());
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        step_credentials_context(&fixture, resolver.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        admitted
+            .execution()
+            .environment()
+            .variable(OsStr::new("ANTHROPIC_API_KEY")),
+        Some(OsStr::new("launching-anthropic-key"))
+    );
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [("CLAUDE_CODE_OAUTH_TOKEN", "claude-1"), ("PATH", "/bin")]
+    );
+    let requests = resolver.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one step credential request, got {requests:?}");
+    };
+    assert_eq!(
+        request.requirements,
+        [credential_requirement(
+            IntegrationProvider::ClaudeCode,
+            IntegrationAs::Any,
+            true,
+            IntegrationProvider::ClaudeCode.step_credential_names(),
+        )]
+    );
+}
+
+#[test]
+fn a_resolved_claude_code_key_withholds_a_forwarded_provider_selector_but_keeps_configuration() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {integrations: {claude_code: {}}}\nenvironmentPassthrough: [CLAUDE_CODE_USE_BEDROCK, AWS_REGION]\n",
+    ));
+    let resolver = Arc::new(RecordingStepCredentials {
+        claude_environment: Some(&[("ANTHROPIC_API_KEY", "resolved-key")]),
+        ..Default::default()
+    });
+    let context = integration_context(
+        &fixture,
+        EnvironmentSnapshot::new([
+            ("PATH", "/bin"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("AWS_REGION", "us-west-2"),
+        ]),
+    )
+    .with_tree(validated_tree(&fixture.source_root))
+    .with_step_credentials(resolver);
+    let admitted =
+        admit_local_workflow(fixture.resolve(), ResolvedInputs::default(), context).unwrap();
+
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [
+            ("ANTHROPIC_API_KEY", "resolved-key"),
+            ("AWS_REGION", "us-west-2"),
+            ("PATH", "/bin"),
+        ]
+    );
+}
+
+#[test]
+fn forwarding_only_the_claude_code_key_cannot_receive_a_resolved_sign_in() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "environmentPassthrough: [ANTHROPIC_API_KEY]\n",
+    ));
+    let resolver = Arc::new(RecordingStepCredentials::default());
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        step_credentials_context(&fixture, resolver.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [("PATH", "/bin")]
+    );
+    let requests = resolver.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one step credential request, got {requests:?}");
+    };
+    assert_eq!(
+        request.requirements,
+        [credential_requirement(
+            IntegrationProvider::ClaudeCode,
+            IntegrationAs::Any,
+            false,
+            &["ANTHROPIC_API_KEY"],
+        )]
+    );
+}
+
+#[test]
+fn only_a_declared_claude_code_requirement_can_receive_resolved_provider_configuration() {
+    let selector = "CLAUDE_CODE_USE_BEDROCK";
+    for declared in [false, true] {
+        let requires = if declared {
+            "requires: {integrations: {claude_code: {}}}\n"
+        } else {
+            ""
+        };
+        let fixture = WorkflowFixture::new(&declaring_workflow(&format!(
+            "{requires}environmentPassthrough: [{selector}]\n"
+        )));
+        let resolver = Arc::new(RecordingStepCredentials {
+            claude_environment: Some(&[
+                ("CLAUDE_CODE_USE_BEDROCK", "resolved-selector"),
+                ("AWS_REGION", "us-west-2"),
+            ]),
+            ..Default::default()
+        });
+        let context = integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([(selector, "launching-selector")]),
+        )
+        .with_tree(validated_tree(&fixture.source_root))
+        .with_step_credentials(resolver);
+        let admitted =
+            admit_local_workflow(fixture.resolve(), ResolvedInputs::default(), context).unwrap();
+        let environment = admitted.node_environment("check");
+
+        assert_eq!(
+            environment.variable(OsStr::new(selector)),
+            Some(OsStr::new("resolved-selector"))
+        );
+        assert_eq!(
+            environment.variable(OsStr::new("AWS_REGION")),
+            declared.then_some(OsStr::new("us-west-2"))
+        );
+    }
+}
+
+#[test]
+fn forwarding_the_openai_key_keeps_it_only_without_a_resolved_codex_home() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {integrations: {codex: {}}}\nenvironmentPassthrough: [OPENAI_API_KEY]\n",
+    ));
+    let context = || {
+        integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([("PATH", "/bin"), ("OPENAI_API_KEY", "launching-key")]),
+        )
+        .with_tree(validated_tree(&fixture.source_root))
+    };
+    let host_values = [("OPENAI_API_KEY", "launching-key"), ("PATH", "/bin")];
+    for (codex_home, expected) in [
+        (
+            Some("/resolved/codex"),
+            [("CODEX_HOME", "/resolved/codex"), ("PATH", "/bin")],
+        ),
+        (None, host_values),
+    ] {
+        let resolver = Arc::new(RecordingStepCredentials {
+            codex_home,
+            ..Default::default()
+        });
+        let admitted = admit_local_workflow(
+            fixture.resolve(),
+            ResolvedInputs::default(),
+            context().with_step_credentials(resolver.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(named_values(&admitted.node_environment("check")), expected);
+        let requests = resolver.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one step credential request, got {requests:?}");
+        };
+        assert_eq!(
+            request.requirements,
+            [credential_requirement(
+                IntegrationProvider::Codex,
+                IntegrationAs::Any,
+                true,
+                &["CODEX_HOME"],
+            )]
+        );
+    }
+
+    let admitted =
+        admit_local_workflow(fixture.resolve(), ResolvedInputs::default(), context()).unwrap();
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        host_values
+    );
 }
 
 #[test]
@@ -2431,8 +2684,18 @@ fn a_nested_stage_resolves_at_its_side_and_cannot_restore_a_dropped_provider() {
     assert_eq!(
         request.requirements,
         [
-            (IntegrationProvider::Github, IntegrationAs::Org),
-            (IntegrationProvider::GitlabCom, IntegrationAs::Any),
+            credential_requirement(
+                IntegrationProvider::Github,
+                IntegrationAs::Org,
+                true,
+                &["GH_TOKEN", "GH_TOKEN_FILE"],
+            ),
+            credential_requirement(
+                IntegrationProvider::GitlabCom,
+                IntegrationAs::Any,
+                false,
+                &["GITLAB_TOKEN"],
+            ),
         ]
     );
 }

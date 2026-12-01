@@ -2235,6 +2235,234 @@ fn assert_only_reads(deployment: Deployment) {
     }
 }
 
+const KEY_READS: [&str; 2] = [
+    "GET /api/v1/me/token-credentials?limit=200 HTTP/1.1",
+    "GET /api/v1/organizations/acme/token-credentials?limit=200 HTTP/1.1",
+];
+const DECLARATION_READ: &str = "GET /api/v1/organizations/acme/host-credentials?limit=200 HTTP/1.1";
+
+fn assert_read_paths(deployment: Deployment, expected: &[&str]) {
+    let requests = deployment.requests();
+    assert_eq!(requests.len(), expected.len(), "{requests:?}");
+    for (request, expected) in requests.iter().zip(expected) {
+        assert!(request.starts_with(expected), "{request}");
+    }
+}
+
+fn anthropic_key(owner: &str, runner_id: &str) -> Value {
+    let mut key = json!({
+        "id": "itk_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "provider": "anthropic",
+        "owner": owner,
+        "state": "active",
+        "custody": "stored",
+        "audience": "owner_runs",
+        "version": 1,
+        "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "connectedAt": "2026-11-18T09:00:00Z",
+        "createdAt": "2026-11-18T09:00:00Z",
+        "authorizations": [{
+            "id": "ita_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "runnerId": runner_id,
+            "runnerName": "build-1",
+            "organizationId": ORGANIZATION_ID,
+            "createdAt": "2026-11-18T09:05:00Z"
+        }]
+    });
+    if owner == "organization" {
+        key["organizationId"] = ORGANIZATION_ID.into();
+        key["audience"] = "all_runs".into();
+    }
+    key
+}
+
+fn declared_bedrock(state: Option<&str>) -> Value {
+    let mut declaration = json!({
+        "id": "hcd_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "codingAgent": "claude_code",
+        "cloudProvider": "bedrock",
+        "runnerId": RUNNER_ID,
+        "runnerName": "build-1",
+        "organizationId": ORGANIZATION_ID,
+        "state": "active",
+        "owner": "organization",
+        "custody": "facilitated",
+        "audience": "all_runs",
+        "declaredBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "declaredAt": "2026-11-18T09:00:00Z",
+        "createdAt": "2026-11-18T09:00:00Z"
+    });
+    if let Some(state) = state {
+        declaration["runnerReport"] = json!({
+            "state": state,
+            "reportedAt": "2026-11-18T09:10:00Z"
+        });
+    }
+    declaration
+}
+
+// SC-CREDREADY-8
+#[test]
+fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
+    let inferring = LINEAR_WORKFLOW.replace("environmentPassthrough: [LINEAR_API_KEY]\n", "");
+    let tree = single_file_tree(&declaring(&inferring, &["claude_code"]));
+    let mut refused_key = anthropic_key("organization", RUNNER_ID);
+    refused_key["state"] = "needs_attention".into();
+    refused_key["reason"] = "refused".into();
+    let mut refused_declaration = declared_bedrock(Some("found"));
+    refused_declaration["runnerReport"]["lastUse"] = "refused".into();
+    let empty = || page(&[], None);
+    let cases = [
+        (
+            [
+                empty(),
+                page(&[anthropic_key("organization", RUNNER_ID)], None),
+                empty(),
+            ],
+            (
+                "met",
+                "organization_key_usable",
+                Some("organization"),
+                0,
+                None,
+            ),
+        ),
+        (
+            [
+                page(&[anthropic_key("member", RUNNER_ID)], None),
+                empty(),
+                empty(),
+            ],
+            ("met", "credential_usable", Some("credential"), 0, None),
+        ),
+        (
+            [empty(), page(&[refused_key], None), empty()],
+            (
+                "needs_attention",
+                "credential_needs_attention",
+                None,
+                1,
+                Some("useful org credential reconnect anthropic"),
+            ),
+        ),
+        (
+            [
+                empty(),
+                empty(),
+                page(&[declared_bedrock(Some("found"))], None),
+            ],
+            ("met", "declared_host_ready", Some("organization"), 0, None),
+        ),
+        (
+            [empty(), empty(), page(&[declared_bedrock(None)], None)],
+            ("met", "declared_host_ready", Some("organization"), 0, None),
+        ),
+        (
+            [
+                empty(),
+                empty(),
+                page(&[declared_bedrock(Some("not_found"))], None),
+            ],
+            (
+                "needs_attention",
+                "declared_host_not_ready",
+                None,
+                1,
+                Some("useful runner sync"),
+            ),
+        ),
+        (
+            [empty(), empty(), page(&[refused_declaration], None)],
+            (
+                "needs_attention",
+                "declared_host_not_ready",
+                None,
+                1,
+                Some("CLAUDE_CODE_USE_BEDROCK"),
+            ),
+        ),
+        (
+            [
+                empty(),
+                page(&[anthropic_key("organization", ENDED_RUNNER_ID)], None),
+                empty(),
+            ],
+            (
+                "missing",
+                "credential_not_authorized",
+                None,
+                1,
+                Some("useful org credential authorize anthropic --runner"),
+            ),
+        ),
+    ];
+
+    for (reads, (state, code, met_by, exit, command)) in cases {
+        let mut responses = with_no_grants(Vec::new());
+        responses.extend(reads);
+        let deployment = Deployment::signed_in(responses);
+
+        let output = deployment.doctor_on(&tree, true, RUNNER_ID);
+
+        assert_eq!(output.status.code(), Some(exit), "{code}: {output:?}");
+        let report = json_report(&output);
+        assert_judged(&report, "claude_code", state, code, met_by);
+        if let Some(command) = command {
+            let action = next_action(requirement(&report, "claude_code"));
+            assert!(action.contains(command), "{code}: {action}");
+        }
+        assert_read_paths(
+            deployment,
+            &[
+                READ_ACME,
+                LIST_FIRST_PAGE,
+                KEY_READS[0],
+                KEY_READS[1],
+                DECLARATION_READ,
+            ],
+        );
+    }
+
+    let deployment =
+        Deployment::signed_in(grants_read(page(&[claude_code_grant(None)], None)).to_vec());
+
+    let output = deployment.doctor_on(&tree, true, RUNNER_ID);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_judged(
+        &json_report(&output),
+        "claude_code",
+        "met",
+        "credential_usable",
+        Some("credential"),
+    );
+    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE]);
+
+    // A runner asks for a key only where the workflow declares the coding agent, so the same
+    // steps without the declaration read no key or declaration, whatever Acme holds.
+    let deployment = Deployment::signed_in(with_no_grants(Vec::new()));
+
+    let output = deployment.doctor_on(&single_file_tree(&inferring), true, RUNNER_ID);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_report(&output);
+    assert_judged(
+        &report,
+        "claude_code",
+        "missing",
+        "credential_not_connected",
+        None,
+    );
+    let action = next_action(requirement(&report, "claude_code"));
+    for named in [
+        "requires.integrations",
+        "useful account credential connect anthropic",
+    ] {
+        assert!(action.contains(named), "{named}: {action}");
+    }
+    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE]);
+}
+
 #[test]
 fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     // Linear, Claude Code and Codex.

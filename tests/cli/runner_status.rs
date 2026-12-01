@@ -916,6 +916,30 @@ fn runner_status_prints_each_provider_readiness_once_the_runner_has_set_up() {
 }
 
 #[test]
+fn runner_status_prints_each_cloud_provider_declaration() {
+    let output = run_status_with_response(br#"{"schemaVersion":1,"outcome":"ok","status":{"processState":"running","bootId":"rbt_01k0z6r1w8f4jy2m7q9v3x5abc","uptimeMilliseconds":10000,"connectionState":"connected","assignmentCounts":{"preparing":0,"accepted":0,"running":0,"finishing":0,"reporting":0},"credentials":{"updatedAt":"2026-11-12T01:00:00Z","providers":[],"declarations":[{"id":"hcd_00000000000000000000000001","cloudProvider":"bedrock","state":"found","lastUse":"accepted","lastUseAt":"2026-11-12T00:55:00Z"},{"id":"hcd_00000000000000000000000002","cloudProvider":"vertex","state":"not_found"}]}}}
+"#);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let bedrock = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("bedrock declaration:"))
+        .unwrap();
+    assert!(
+        bedrock.split_whitespace().next() == Some("found")
+            && bedrock.contains("accepted at 2026-11-12T00:55:00Z"),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("vertex declaration:"))
+            .any(|line| line.split_whitespace().next() == Some("not_found")),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn runner_status_prints_each_recorded_source_beside_its_provider() {
     let output = run_status_with_response(
         b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"codex\",\"state\":\"delivered\",\"credentialId\":\"agl_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":3,\"checkedAt\":\"2026-11-12T01:00:00Z\",\"installedAt\":\"2026-11-12T00:55:00Z\",\"source\":\"credential\"},{\"provider\":\"claude_code\",\"state\":\"not_authorized\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"source\":\"host\"},{\"provider\":\"github\",\"state\":\"not_delivered\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\",\"source\":\"host\"},{\"provider\":\"gitlab\",\"state\":\"not_authorized\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\"},{\"provider\":\"linear\",\"state\":\"not_delivered\"}]}}}\n",

@@ -3,9 +3,12 @@
 use std::io::{self, Write};
 
 use clap::ValueEnum;
-use useful_api::{GitHubInstallationState, linear_connection::Status as LinearStatus};
+use useful_api::{
+    GitHubInstallationState, HostCredentialCloudProvider, linear_connection::Status as LinearStatus,
+};
 use useful_human_auth::Deployment;
 
+use super::host_credential;
 use super::list::{self, Provider, Record};
 use crate::cli::context::{self, OrgArgs};
 use crate::cli::{
@@ -55,21 +58,25 @@ impl Target {
 #[derive(Clone, Debug)]
 pub(in crate::cli) enum Integration {
     Connection(Target),
+    HostCredential(HostCredentialCloudProvider),
     Token(String),
 }
 
 impl Integration {
     pub(super) const VALUE_NAME: &'static str = "CREDENTIAL";
-    pub(super) const HELP: &'static str = "Integration ID (ghi_, glc_, lcn_ or scn_), github, gitlab, linear or slack for the organization's integration with that provider, or a token service for the organization's token credential for it";
+    pub(super) const HELP: &'static str = "Integration ID (ghi_, glc_, lcn_ or scn_), github, gitlab, linear or slack, bedrock, vertex or foundry for a host credential, or a token service";
 
     pub(super) fn parse(value: &str) -> Result<Self, String> {
+        if let Ok(provider) = host_credential::parse(value) {
+            return Ok(Self::HostCredential(provider));
+        }
         Target::parse(value).map(Self::Connection).or_else(|_| {
             (useful_api::valid_provider_id(value)
                 && useful_api::MemberGrantProvider::from_wire(value).is_none())
             .then(|| Self::Token(value.to_owned()))
             .ok_or_else(|| {
-                "credential must be an exact ghi_, glc_, lcn_ or scn_ identifier, github, gitlab, linear or \
-                 slack, or a token service's name"
+                "credential must be an exact ghi_, glc_, lcn_ or scn_ identifier, github, gitlab, linear, \
+                 slack, bedrock, vertex, foundry or a token service's name"
                     .to_owned()
             })
         })

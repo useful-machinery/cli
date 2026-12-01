@@ -1,8 +1,8 @@
 //! The report of `useful workflow doctor`: the credentials a workflow tree declares, each judged
 //! met, failing or unverified on what Cloud showed of the organization's connections and, with
-//! `--runner`, of the member's grants on that runner, with what the member holds of each provider
-//! beside it and where a declaring file's integrations and the inference differ, printed as a
-//! checklist or a JSON document.
+//! `--runner`, of grants, keys and host declarations on that runner, with what the member holds
+//! of each provider beside it and where a declaring file's integrations and the inference differ,
+//! printed as a checklist or a JSON document.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::Serialize;
 
+use crate::cli::account::grant::runner_supply::{Key, Provision, RunnerSupply, Source};
 use crate::exit_code::ExitCode;
+use useful_api::{CredentialOwner, HostCredentialCloudProvider};
+use useful_execution::ClaudeCodeCloudProvider;
 use useful_runner::{
     CredentialKind, CredentialRequirement, Declaration, DeclarationKind, DerivedCredentials,
     Difference, IntegrationDifference, Node, NodeKind, OriginDeclaration, ReadinessCode,
@@ -18,7 +21,7 @@ use useful_runner::{
 };
 
 use super::authorizations::{Authorization, InForce};
-use super::grants::{Held, OnRunner, ProviderView};
+use super::grants::{Failing, Held, OnRunner, ProviderView, Shortfall};
 use super::slack::{self, Bindings, ReadFailure, SlackFinding};
 
 /// The credentials the tree under `source_root` needs, or `None` once the first file that does
@@ -45,12 +48,12 @@ pub(super) fn derive(
 
 const MET: &str = "met";
 
-/// What meets a requirement: the runner's host, a grant the runner can use, or a connection Cloud
-/// holds ready, named in that order when several do.
+/// What meets a requirement, in the order the doctor considers them.
 #[derive(Clone, Copy)]
 enum MetBy {
     Host,
-    Grant,
+    Credential,
+    Organization,
     Connection,
 }
 
@@ -58,16 +61,9 @@ impl MetBy {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Host => "host",
-            Self::Grant => "credential",
+            Self::Credential => "credential",
+            Self::Organization => "organization",
             Self::Connection => "integration",
-        }
-    }
-
-    const fn code(self) -> &'static str {
-        match self {
-            Self::Host => "host_login",
-            Self::Grant => "credential_usable",
-            Self::Connection => "integration_ready",
         }
     }
 }
@@ -82,6 +78,15 @@ struct Verdict {
 }
 
 impl Verdict {
+    fn met(met_by: MetBy, code: &'static str, next_action: String) -> Self {
+        Self {
+            state: MET,
+            code,
+            met_by: Some(met_by),
+            next_action,
+        }
+    }
+
     /// Whether the requirement fails the report.
     fn fails(&self) -> bool {
         !matches!(self.state, MET | "unverified")
@@ -106,6 +111,8 @@ pub(super) struct Report<'a> {
     pub(super) authorization: Option<Authorization<'a>>,
     /// The member's grants, when they were read.
     pub(super) grants: Option<Held<'a>>,
+    /// API keys and declarations read for an unserved coding agent, when needed.
+    pub(super) supply: Option<RunnerSupply>,
     /// The deployment asked, when a read was made.
     pub(super) deployment: Option<&'a str>,
 }
@@ -129,6 +136,7 @@ impl<'a> Report<'a> {
             project: None,
             authorization: None,
             grants: None,
+            supply: None,
             deployment: None,
         }
     }
@@ -141,11 +149,9 @@ impl<'a> Report<'a> {
             .filter(|_| requirement.kind == CredentialKind::Github)
     }
 
-    /// What the report makes of `requirement`. With a runner named, its host and then a grant it
-    /// can use meet a requirement; then a connection Cloud holds ready does. A requirement
-    /// nothing meets keeps the failing state its connection read gave it; else, with a runner
-    /// named and a read that could be made, it takes the state of the member's grants on that
-    /// runner; else it stays as its read left it.
+    /// With a runner named, the host's login and usable sign-in grants take precedence.
+    /// A coding agent may also be served by an API key or a host declaration; an integration
+    /// takes the state of its Cloud read before falling back to the member's grant status.
     fn verdict(&self, requirement: &CredentialRequirement) -> Verdict {
         let runner = self.grants.as_ref().and_then(Held::runner);
         let on_runner = self
@@ -153,25 +159,21 @@ impl<'a> Report<'a> {
             .as_ref()
             .and_then(|held| held.on_runner(requirement.kind));
         let title = requirement.kind.title();
-        let met = |met_by: MetBy, next_action: String| Verdict {
-            state: MET,
-            code: met_by.code(),
-            met_by: Some(met_by),
-            next_action,
-        };
         let runner_name = runner.unwrap_or("RUNNER");
         let shortfall = match on_runner {
             Some(OnRunner::Host) => {
-                return met(
+                return Verdict::met(
                     MetBy::Host,
+                    "host_login",
                     format!(
                         "The host of runner {runner_name} supplies its own {title} login, which the runner uses before a credential."
                     ),
                 );
             }
             Some(OnRunner::Grant) => {
-                return met(
-                    MetBy::Grant,
+                return Verdict::met(
+                    MetBy::Credential,
+                    "credential_usable",
                     format!("A {title} credential of yours is in place on runner {runner_name}."),
                 );
             }
@@ -180,7 +182,7 @@ impl<'a> Report<'a> {
         };
         let read = || requirement.next_action(self.organization, self.project);
         if requirement.code == ReadinessCode::RunnerUnverified && requirement.cloud().is_some() {
-            return met(MetBy::Connection, read());
+            return Verdict::met(MetBy::Connection, "integration_ready", read());
         }
         match shortfall {
             Some(shortfall)
@@ -190,12 +192,7 @@ impl<'a> Report<'a> {
                         ReadinessCode::NotPermitted | ReadinessCode::ProviderUnavailable
                     ) =>
             {
-                Verdict {
-                    state: shortfall.state.as_str(),
-                    code: shortfall.code,
-                    met_by: None,
-                    next_action: shortfall.next_action,
-                }
+                self.runner_verdict(requirement, runner_name, shortfall)
             }
             _ => Verdict {
                 state: requirement.state(),
@@ -203,6 +200,115 @@ impl<'a> Report<'a> {
                 met_by: None,
                 next_action: read(),
             },
+        }
+    }
+
+    /// What an API key or a host declaration makes of a coding agent no sign-in serves on the
+    /// runner. Neither counts for a requirement some named workflow leaves undeclared, since a
+    /// runner uses them only for a workflow that declares the agent.
+    fn runner_verdict(
+        &self,
+        requirement: &CredentialRequirement,
+        runner: &str,
+        mut shortfall: Shortfall,
+    ) -> Verdict {
+        let kind = requirement.kind;
+        let supply = self
+            .supply
+            .as_ref()
+            .filter(|_| requirement.declared())
+            .and_then(|supply| supply.on_runner(kind, runner));
+        match supply {
+            Some(Provision::Usable(source)) => {
+                let (met_by, code, description) = match source {
+                    Source::Key(Key {
+                        owner: CredentialOwner::CredentialOwnerMember,
+                        service,
+                    }) => (
+                        MetBy::Credential,
+                        "credential_usable",
+                        format!("Your {service} API key is authorized"),
+                    ),
+                    Source::Key(key) => (
+                        MetBy::Organization,
+                        "organization_key_usable",
+                        format!("The organization's {} API key is authorized", key.service),
+                    ),
+                    Source::Declaration(provider) => (
+                        MetBy::Organization,
+                        "declared_host_ready",
+                        format!("The organization's {provider} credential is declared"),
+                    ),
+                };
+                return Verdict::met(met_by, code, format!("{description} on runner {runner}."));
+            }
+            Some(Provision::NeedsAttention(source))
+                if shortfall.state != Failing::ReconnectRequired =>
+            {
+                (shortfall.code, shortfall.next_action) = match source {
+                    Source::Key(key) => (
+                        "credential_needs_attention",
+                        format!(
+                            "Reconnect the API key with `{}`.",
+                            self.key_command(key, "reconnect", "")
+                        ),
+                    ),
+                    Source::Declaration(provider) => {
+                        let cloud = match provider {
+                            HostCredentialCloudProvider::Bedrock => {
+                                ClaudeCodeCloudProvider::Bedrock
+                            }
+                            HostCredentialCloudProvider::Vertex => ClaudeCodeCloudProvider::Vertex,
+                            HostCredentialCloudProvider::Foundry => {
+                                ClaudeCodeCloudProvider::Foundry
+                            }
+                        };
+                        let selectors = cloud.selectors().join("` or `");
+                        (
+                            "declared_host_not_ready",
+                            format!(
+                                "Check the {provider} credential and `{selectors}` in the runner service's environment, then run `useful runner sync` on the host."
+                            ),
+                        )
+                    }
+                };
+                shortfall.state = Failing::ReconnectRequired;
+            }
+            Some(Provision::Unauthorized(key)) if shortfall.code == "credential_not_connected" => {
+                shortfall.code = "credential_not_authorized";
+                let command = self.key_command(key, "authorize", &format!(" --runner {runner}"));
+                shortfall.next_action = format!("Authorize the API key with `{command} --yes`.");
+            }
+            _ if shortfall.code == "credential_not_connected" => {
+                if let Some(service) = kind.key_service() {
+                    shortfall.next_action.push_str(&format!(
+                        ". A workflow that declares `{}` under `requires.integrations` can also use an API key: connect one with `useful account credential connect {service}` and authorize it with `useful account credential authorize {service} --runner {runner} --yes`.",
+                        kind.as_str()
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Verdict {
+            state: shortfall.state.as_str(),
+            code: shortfall.code,
+            met_by: None,
+            next_action: shortfall.next_action,
+        }
+    }
+
+    fn key_command(&self, key: Key, action: &str, options: &str) -> String {
+        let service = key.service;
+        match key.owner {
+            CredentialOwner::CredentialOwnerMember => {
+                format!("useful account credential {action} {service}{options}")
+            }
+            CredentialOwner::CredentialOwnerOrganization => {
+                let organization = self
+                    .organization
+                    .map_or_else(String::new, |named| format!(" --org {named}"));
+                format!("useful org credential {action} {service}{options}{organization}")
+            }
         }
     }
 

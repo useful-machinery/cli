@@ -241,6 +241,7 @@ mod tests {
     #[test]
     fn the_check_passes_with_an_oauth_entry_cloud_did_not_answer() {
         let readiness = AgentLoginReadiness {
+            declarations: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
             providers: vec![
                 entry(AgentLoginProvider::Codex, AgentLoginState::NotAuthorized),
@@ -297,6 +298,7 @@ mod tests {
         let run_id = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
         let ended_at = "2026-11-12T02:00:00Z";
         let readiness = AgentLoginReadiness {
+            declarations: Vec::new(),
             updated_at: ended_at.to_owned(),
             providers: vec![
                 ProviderReadiness {

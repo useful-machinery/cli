@@ -13,37 +13,37 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 use useful_execution::{
-    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, EnvironmentSnapshot,
-    is_declared_only_environment_name,
+    CLAUDE_CODE_CLOUD_SELECTORS, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
+    EnvironmentSnapshot, is_declared_only_environment_name,
 };
 
 use super::cloud::GrantProvidersFailure;
 use super::grant_token::{self, AssignmentGrantTokens};
 use crate::control_protocol::CredentialMode;
 
-/// The fixed names that are neither a name the runner offers a grant token
-/// under nor one it offers an agent login as: the aliases a program reads a
-/// provider's token from in their place, and the two names Claude Code reads
-/// a key or a configuration directory of the host's from.
-const ALIASES_AND_CLAUDE_CODE_EXTRAS: [&str; 7] = [
+/// Provider token aliases and the names coding agents use for the host's
+/// API keys and Claude Code configuration directory.
+const ALIASES_AND_AGENT_HOST_NAMES: [&str; 8] = [
     "GITHUB_TOKEN",
     "LINEAR_API_KEY",
     "GITHUB_PUBLISH_TOKEN_FILE",
     "UM_LINEAR_ACCESS_TOKEN",
     "UM_LINEAR_ACCESS_TOKEN_FILE",
     "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
     "CLAUDE_CONFIG_DIR",
 ];
 
 /// Every name a `cloud` admission blocks whatever it holds: both names of
-/// `github`, `gitlab.com` and `linear`, the two agent-login variables, and
-/// the aliases and Claude Code's extras.
+/// `github`, `gitlab.com` and `linear`, the two agent-login variables,
+/// the provider aliases, and the coding agents' host credential names.
 fn fixed_names() -> impl Iterator<Item = &'static str> {
     grant_token::OFFERED_VARIABLES
         .into_iter()
         .flat_map(|(_, variable, file_variable)| [variable, file_variable])
         .chain([CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE])
-        .chain(ALIASES_AND_CLAUDE_CODE_EXTRAS)
+        .chain(ALIASES_AND_AGENT_HOST_NAMES)
+        .chain(CLAUDE_CODE_CLOUD_SELECTORS.iter().copied())
 }
 
 /// Both names of every row of Cloud's provider table the admission of

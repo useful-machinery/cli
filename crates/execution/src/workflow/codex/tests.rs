@@ -2724,6 +2724,14 @@ fn structured_codex_failures_project_safe_runner_diagnostics() {
             json!({"harnessError": "unauthorized", "harnessFailure": "model_error"}),
         ),
         (
+            json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
+            json!({"harnessError": "unauthorized", "harnessFailure": "model_error", "httpStatus": 401}),
+        ),
+        (
+            json!({"httpConnectionFailed": {"httpStatusCode": 429}}),
+            json!({"harnessError": "other", "harnessFailure": "model_error", "httpStatus": 429}),
+        ),
+        (
             json!("serverOverloaded"),
             json!({"harnessError": "overloaded", "harnessFailure": "model_error"}),
         ),

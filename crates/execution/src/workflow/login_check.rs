@@ -36,6 +36,7 @@ use super::codex::{
 };
 use super::coordinator::CoordinatorClock;
 use super::diagnostic::StepDiagnosticLog;
+use super::document::ClaudeCodeCloudProvider;
 use super::execution_root::AdmittedExecutionRoot;
 use super::observation::NoopExecutionObserver;
 use super::private_staging::open_directory_path;
@@ -109,32 +110,42 @@ pub enum HarnessLoginCheckStage {
 }
 
 /// Checks the Claude Code login that `environment` carries in
-/// `CLAUDE_CODE_OAUTH_TOKEN`. It runs the installation once through its adapter with a
+/// `CLAUDE_CODE_OAUTH_TOKEN`, or the declared provider when `cloud_provider` is set.
+/// It runs the installation once through its adapter with a
 /// fixed prompt, in an empty directory of its own that it removes. At `bound` after the
 /// invocation begins it stops the program, allowing it the shortest step cancellation
 /// grace to exit before forcing it, and answers `TimedOut`.
 pub async fn check_claude_code_login<Clock>(
     installation: &ValidatedClaudeCodeInstallation,
     environment: EnvironmentSnapshot,
+    cloud_provider: Option<ClaudeCodeCloudProvider>,
     bound: Duration,
     clock: Clock,
 ) -> HarnessLoginCheck
 where
     Clock: CoordinatorClock,
 {
+    let (login_variables, model) = match cloud_provider {
+        // The provider maps the Sonnet alias to its model, including a host's model pin.
+        Some(provider) => (provider.selectors(), "sonnet"),
+        None => (
+            &[CLAUDE_CODE_LOGIN_VARIABLE][..],
+            CLAUDE_CODE_LOGIN_CHECK_MODEL,
+        ),
+    };
     let adapter = AdmittedAgentAdapter::new(
         AgentCompatibilityProfile::ClaudeCodeStreamJsonV1,
         installation.executable().to_owned(),
         Arc::from(installation.version().as_str()),
         ClaudeCodeConfig {
-            model: CLAUDE_CODE_LOGIN_CHECK_MODEL.to_owned(),
+            model: model.to_owned(),
             effort: CLAUDE_CODE_LOGIN_CHECK_EFFORT,
         },
     );
     let launch = CheckLaunch {
         adapter,
         limits: claude_code_stream_json_v1_limits(),
-        login_variable: CLAUDE_CODE_LOGIN_VARIABLE,
+        login_variables,
         environment,
     };
     check_login(launch, bound, clock, "").await
@@ -165,7 +176,7 @@ where
     let launch = CheckLaunch {
         adapter,
         limits: codex_app_server_v1_limits(),
-        login_variable: CODEX_LOGIN_VARIABLE,
+        login_variables: &[CODEX_LOGIN_VARIABLE],
         environment,
     };
     check_login(launch, bound, clock, client_version).await
@@ -174,7 +185,7 @@ where
 struct CheckLaunch<Configuration, Limits> {
     adapter: AdmittedAgentAdapter<Configuration>,
     limits: AgentInvocationLimits<Limits>,
-    login_variable: &'static str,
+    login_variables: &'static [&'static str],
     environment: EnvironmentSnapshot,
 }
 
@@ -189,24 +200,22 @@ where
     Configuration: IntoNativeHarness<Limits> + Send + 'static,
     Limits: Send + 'static,
 {
-    // Without its variable the program would fall back to a login of the host's own.
-    match launch
-        .environment
-        .variable(OsStr::new(launch.login_variable))
-    {
-        None => {
-            return no_answer_preparing(
-                HarnessLoginCheckStage::LoginVariable,
-                io::ErrorKind::NotFound,
-            );
-        }
-        Some(value) if value.is_empty() => {
-            return no_answer_preparing(
-                HarnessLoginCheckStage::LoginVariable,
-                io::ErrorKind::InvalidInput,
-            );
-        }
-        Some(_) => {}
+    // Without an applicable variable the program could fall back to another login.
+    let mut variables = launch
+        .login_variables
+        .iter()
+        .filter_map(|name| launch.environment.variable(OsStr::new(name)))
+        .peekable();
+    let missing = variables.peek().is_none();
+    if !variables.any(|value| !value.is_empty()) {
+        return no_answer_preparing(
+            HarnessLoginCheckStage::LoginVariable,
+            if missing {
+                io::ErrorKind::NotFound
+            } else {
+                io::ErrorKind::InvalidInput
+            },
+        );
     }
     let dispatcher = match production_agent_dispatcher(
         StepDiagnosticLog::default(),

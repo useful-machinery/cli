@@ -252,6 +252,15 @@ fn run<C: Stated>(leaf: Leaf, arguments: Arguments, deployment: &Deployment) -> 
         );
     }
     let acting = match (target, project) {
+        (Some(Integration::HostCredential(provider)), _) => {
+            let command = match leaf {
+                Leaf::Authorize => super::host_credential::declare_remedy(provider),
+                Leaf::Deauthorize => format!("{GROUP} disconnect {provider} --runner RUNNER --yes"),
+            };
+            return usage(format!(
+                "{name} applies to integrations and token credentials. For a host credential declaration, run:\n  {command}"
+            ));
+        }
         (Some(Integration::Token(service)), Some(_)) => {
             return usage(format!(
                 "--project does not apply to a token credential\n\nA runner is authorized for the \

@@ -569,6 +569,66 @@ fn sync_exits_1_only_when_an_authorized_provider_is_not_ready() {
 }
 
 #[test]
+fn sync_prints_each_declaration_and_fails_for_a_missing_or_refused_credential() {
+    let mut declarations = serde_json::json!([
+        {
+            "id": "hcd_00000000000000000000000001",
+            "cloudProvider": "bedrock",
+            "state": "found",
+            "lastUse": "accepted",
+            "lastUseAt": "2026-11-12T00:55:00Z"
+        },
+        {
+            "id": "hcd_00000000000000000000000002",
+            "cloudProvider": "vertex",
+            "state": "not_found"
+        }
+    ]);
+    for (state, last_use, code) in [
+        ("not_found", None, 1),
+        ("found", Some("refused"), 1),
+        ("found", Some("accepted"), 0),
+    ] {
+        declarations[1]["state"] = state.into();
+        if let Some(last_use) = last_use {
+            declarations[1]["lastUse"] = last_use.into();
+            declarations[1]["lastUseAt"] = "2026-11-12T00:55:00Z".into();
+        }
+        let mut response: serde_json::Value =
+            serde_json::from_slice(&synced_response(READY_CODEX)).unwrap();
+        response["credentials"]["declarations"] = declarations.clone();
+        let mut response = serde_json::to_vec(&response).unwrap();
+        response.push(b'\n');
+
+        let (output, _) = sync_against(SYNC, response.clone(), &[]);
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let bedrock = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("bedrock declaration:"))
+            .unwrap();
+        assert!(
+            bedrock.split_whitespace().next() == Some("found")
+                && bedrock.contains("accepted at 2026-11-12T00:55:00Z"),
+            "{stdout}"
+        );
+        let vertex = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("vertex declaration:"))
+            .unwrap();
+        assert_eq!(vertex.split_whitespace().next(), Some(state), "{stdout}");
+        if let Some(last_use) = last_use {
+            assert!(vertex.contains(last_use), "{stdout}");
+        }
+
+        let (output, _) = sync_against(SYNC, response, &["--json"]);
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["credentials"]["declarations"], declarations);
+    }
+}
+
+#[test]
 fn sync_exits_4_when_no_runner_is_live_or_a_run_it_holds_is_working() {
     let directory = private_credential_directory();
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
@@ -1017,6 +1077,7 @@ fn cloud_counting_credential_requests(request: &[u8]) -> Vec<u8> {
         "/v1/runner/credentials/providers",
         "/v1/runner/credentials/token-providers",
         "/v1/runner/credentials/access-token",
+        "/v1/runner/credentials/host-declarations",
     ]
     .iter()
     .any(|route| request_line.contains(&format!(" {route} ")))

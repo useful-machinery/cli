@@ -6,12 +6,14 @@ use useful_human_auth::Deployment;
 use super::list::{Options, Provider};
 use super::target::{self, Integration};
 use super::token::{OrgTokens, member_session};
-use super::{github, gitlab, linear, slack};
+use super::{github, gitlab, host_credential, linear, slack};
+use crate::cli::account::grant::RUNNER_HELP;
 use crate::cli::context::OrgArgs;
-use crate::cli::{CommandResult, ConfirmationArgs};
+use crate::cli::{CommandFailure, CommandResult, ConfirmationArgs};
+use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str =
-    "Remove one of the organization's integrations, or erase its token credential for a service";
+    "Remove an organization integration, erase a token or end a host credential declaration";
 const AFTER_HELP: &str = "Providers:\n  A GitHub binding or a GitLab integration is disconnected. A Linear integration is disconnected\n  and keeps its workspace held, or with --release-workspace is deleted and releases it. Disconnecting a Slack integration releases its workspace.\n  --expected-version, --idempotency-key and --delegator-principal-id belong to a GitLab\n  integration; without --expected-version the command reads the integration's current version.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
@@ -19,6 +21,9 @@ const AFTER_HELP: &str = "Providers:\n  A GitHub binding or a GitLab integration
 pub(super) struct Command {
     #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
     connection: Integration,
+
+    #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
+    runner: Option<String>,
 
     #[arg(
         long,
@@ -43,14 +48,40 @@ impl Command {
     pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
         let Self {
             connection,
+            runner,
             release_workspace,
             mutation,
             confirmation: _,
             org,
             options,
         } = self;
+        if runner.is_some() && !matches!(connection, Integration::HostCredential(_)) {
+            return Err(usage(
+                "--runner applies only to host credential declarations",
+            ));
+        }
         let connection = match connection {
             Integration::Connection(connection) => connection,
+            Integration::HostCredential(provider) => {
+                if let Some(option) = release_workspace
+                    .then_some("--release-workspace")
+                    .or_else(|| mutation.given())
+                {
+                    return Err(usage(format!(
+                        "{option} does not apply to a host credential declaration"
+                    )));
+                }
+                let Some(runner) = runner else {
+                    return Err(usage(format!(
+                        "name the runner whose {provider} declaration to end:\n  useful org credential disconnect {provider} --runner RUNNER --yes"
+                    )));
+                };
+                host_credential::member_session(&options.authentication)?;
+                return target::execute_in(org, options, deployment, |options, organization| {
+                    host_credential::HostCredentials::new(deployment, &options, organization)
+                        .end(provider, &runner)
+                });
+            }
             Integration::Token(service) => {
                 let unsuited = release_workspace
                     .then_some("--release-workspace")
@@ -156,4 +187,8 @@ impl Command {
             }
         }
     }
+}
+
+fn usage(message: impl Into<String>) -> CommandFailure {
+    CommandFailure::with_exit_code(anyhow::anyhow!(message.into()), ExitCode::UsageError)
 }

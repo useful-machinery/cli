@@ -7874,6 +7874,118 @@ fn create_workflow_runner_refuses_a_name_no_runner_or_several_have_before_the_pl
     );
 }
 
+const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/token-credentials?limit=200 HTTP/1.1";
+const LIST_ACME_TOKENS: &str =
+    "GET /api/v1/organizations/acme/token-credentials?limit=200 HTTP/1.1";
+const RUNNER_SUPPLY_READS: [&str; 3] = [
+    LIST_MEMBER_TOKENS,
+    LIST_ACME_TOKENS,
+    "GET /api/v1/organizations/acme/host-credentials?limit=200 HTTP/1.1",
+];
+
+#[test]
+fn create_workflow_runner_passes_over_a_coding_agent_an_authorized_key_serves() {
+    let tree_of = |workflow: &str| {
+        Tree::new(
+            &[
+                ("workflow.yaml", workflow),
+                ("prompts/system.md", "System prompt."),
+                ("prompts/message.md", "Message."),
+            ],
+            true,
+        )
+    };
+    let declaring = tree_of(&format!(
+        "{CHILD_WORKFLOW}requires:\n  integrations:\n    claude_code: {{}}\n"
+    ));
+    // A runner asks for a key only where the workflow declares the coding agent, so the same
+    // steps without the declaration read no key and still sign in.
+    let inferring = tree_of(CHILD_WORKFLOW);
+    let git = Git::new();
+    let signs_in = (
+        1,
+        &[][..],
+        &["claude_code"][..],
+        &["provider_login_failed"][..],
+    );
+    for (tree, reads_supply, authorized_runner, (status, served, selected, imports)) in [
+        (
+            &declaring,
+            true,
+            RUNNER_ID,
+            (0, &["claude_code"][..], &[][..], &[][..]),
+        ),
+        (&declaring, true, NEW_RUNNER_ID, signs_in),
+        (&inferring, false, RUNNER_ID, signs_in),
+    ] {
+        let key = serde_json::json!({
+            "id": "itk_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "provider": "anthropic",
+            "owner": "organization",
+            "state": "active",
+            "custody": "stored",
+            "audience": "all_runs",
+            "organizationId": ORGANIZATION_ID,
+            "version": 1,
+            "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "connectedAt": "2026-11-18T09:00:00Z",
+            "createdAt": "2026-11-18T09:00:00Z",
+            "authorizations": [{
+                "id": "ita_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "runnerId": authorized_runner,
+                "runnerName": "build-1",
+                "organizationId": ORGANIZATION_ID,
+                "createdAt": "2026-11-18T09:05:00Z"
+            }]
+        });
+        let mut responses = vec![nothing_held(), serving_every(), only_acme()];
+        if reads_supply {
+            responses.extend([page(&[], None), page(&[key], None), page(&[], None)]);
+        }
+        let (server, _directory, credential) = prepared(responses);
+        let opener = Opener::new(0);
+        let claude = FakeProgram::claude();
+        let output = run_in(
+            &server,
+            &credential,
+            &opener,
+            &[&claude],
+            git.in_tree(tree),
+            &[
+                "--workflow",
+                "workflow.yaml",
+                "--runner",
+                RUNNER_ID,
+                "--json",
+            ],
+        );
+
+        let events = events(&output);
+        assert_eq!(output.status.code(), Some(status), "{events:?}");
+        let plan = &events[0];
+        assert_eq!(plan["event"], "workflow_requirements", "{events:?}");
+        assert_eq!(providers_of(plan, "served"), served, "{plan}");
+        assert_eq!(providers_of(plan, "selected"), selected, "{plan}");
+        assert_eq!(import_outcomes(&events), imports, "{events:?}");
+        assert_eq!(claude.recorded("arguments"), None);
+        let requests = server.finish();
+        assert_member_requests(&requests);
+        let supply_reads = if reads_supply {
+            &RUNNER_SUPPLY_READS[..]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            request_lines(&requests),
+            [
+                &[LIST_EVERY_KIND, READ_SERVED, LIST_MEMBERSHIPS][..],
+                supply_reads
+            ]
+            .concat()
+        );
+    }
+}
+
 #[test]
 fn create_takes_runner_only_with_workflow() {
     let (server, _directory, credential) = prepared(vec![]);

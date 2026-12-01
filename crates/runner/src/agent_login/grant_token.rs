@@ -37,16 +37,17 @@ use opentelemetry::KeyValue;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use useful_execution::{
-    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, EnvironmentSnapshot, IntegrationAs,
-    IntegrationProvider, is_declared_only_environment_name,
+    CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
+    EnvironmentSnapshot, IntegrationAs, IntegrationProvider, is_declared_only_environment_name,
 };
 
 use super::cloud::{
     AgentLoginCloud, CloudFailure, CredentialPicksRequest, GrantAccessToken, GrantProvider,
     GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
     GrantTokenRequest, IssuedToken, IssuedTokenSide, Issuer, ListedProvider, ReportedTokenService,
-    TokenServiceSource,
+    TokenFailureOutcome, TokenFailureRequest, TokenServiceSource,
 };
+use super::codex;
 use super::directory::{self, LoginDirectory};
 use super::readiness::{GrantReadiness, IssuedGrant, ReadinessDocument, brokered_providers};
 use super::required::Answers;
@@ -181,6 +182,28 @@ struct Offering {
     provider: GrantProvider,
     variable: String,
     file_variable: String,
+}
+
+/// Reviewed key services requested by a step that declares their coding agent.
+const AGENT_KEY_SERVICES: [(IntegrationProvider, &str, &str, &str); 2] = [
+    (
+        IntegrationProvider::ClaudeCode,
+        "anthropic",
+        CLAUDE_CODE_API_KEY_VARIABLE,
+        "ANTHROPIC_API_KEY_FILE",
+    ),
+    (
+        IntegrationProvider::Codex,
+        "openai",
+        "OPENAI_API_KEY",
+        "OPENAI_API_KEY_FILE",
+    ),
+];
+
+pub(crate) fn key_service(agent: IntegrationProvider) -> Option<&'static str> {
+    AGENT_KEY_SERVICES
+        .into_iter()
+        .find_map(|(provider, id, _, _)| (provider == agent).then_some(id))
 }
 
 impl Offering {
@@ -358,8 +381,7 @@ impl TokenFiles {
         self.record_failure(provider, assignment_id, Failure::io(Stage::Remove, error));
     }
 
-    /// Records `failure`, of a removal, with the provider and the
-    /// assignment where they are known.
+    /// Records `failure` with the provider and the assignment where they are known.
     fn record_failure(
         &self,
         provider: Option<&str>,
@@ -392,7 +414,7 @@ pub(super) struct HeldToken {
     /// integration token, as issued, which the run's credential picks name.
     pub(super) issuer: Issuer,
     file: PathBuf,
-    generation: u64,
+    pub(super) generation: u64,
     expires_at: OffsetDateTime,
     refresh_after: Duration,
 }
@@ -663,8 +685,13 @@ pub(super) fn hold_ended() -> io::Error {
 }
 
 pub(super) struct StepTokenAnswer {
-    pub(super) token: Option<(HeldToken, GrantAccessToken)>,
+    pub(super) token: Option<(HeldToken, StepTokenMaterial)>,
     pub(super) failure: Option<GrantTokenFailure>,
+}
+
+pub(super) enum StepTokenMaterial {
+    Token(GrantAccessToken),
+    CodexHome(PathBuf),
 }
 
 impl StepTokens {
@@ -739,13 +766,57 @@ impl StepTokens {
         }
     }
 
+    pub(super) fn report_key_failure(
+        &self,
+        service: &str,
+        token_id: String,
+        version: u64,
+        outcome: TokenFailureOutcome,
+    ) {
+        let Some(setup) = self.setup.upgrade() else {
+            return;
+        };
+        if self.ensure_active().is_err() {
+            return;
+        }
+        let report = TokenFailureRequest {
+            boot_id: self.boot_id.clone(),
+            assignment_id: self.assignment_id.clone(),
+            token_id,
+            version,
+            outcome,
+        };
+        if !setup.report_token_failure(&report) {
+            return;
+        }
+        let Some(provider) = self.providers.get(service) else {
+            return;
+        };
+        let issuer = Issuer::IntegrationToken(report.token_id);
+        for slot in &provider.slots {
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .held
+                .as_ref()
+                .is_some_and(|held| held.issuer == issuer && held.generation == version)
+            {
+                // Keep the file owned by its refresh task, which will remove it
+                // when Cloud refuses its next request.
+                slot.held = None;
+                slot.failure = Some(GrantTokenFailure::Refused(
+                    GrantTokenRefusal::NeedsAttention,
+                ));
+            }
+        }
+    }
+
     pub(super) fn resolve(
         &self,
-        provider: IntegrationProvider,
+        provider: &str,
         side: IntegrationAs,
     ) -> io::Result<StepTokenAnswer> {
         self.ensure_active()?;
-        let Some(provider) = self.providers.get(provider.as_str()) else {
+        let Some(provider) = self.providers.get(provider) else {
             return Ok(StepTokenAnswer {
                 token: None,
                 failure: None,
@@ -768,16 +839,10 @@ impl StepTokens {
         if let Some((held, _)) = &current
             && (side != IntegrationAs::Any || held.side == IssuedTokenSide::Member)
         {
-            return Ok(StepTokenAnswer {
-                token: current,
-                failure: slot.failure,
-            });
+            return self.step_answer(current, slot.failure);
         }
         let Some(setup) = self.setup.upgrade() else {
-            return Ok(StepTokenAnswer {
-                token: current,
-                failure: Some(CloudFailure::Transport.into()),
-            });
+            return self.step_answer(current, Some(CloudFailure::Transport.into()));
         };
         let asked_at = if current.is_some() {
             IntegrationAs::Member
@@ -805,10 +870,8 @@ impl StepTokens {
                         revision: *revision,
                     });
                     slot.held = Some(held.clone());
-                    return Ok(StepTokenAnswer {
-                        token: Some((held, issued.access_token)),
-                        failure,
-                    });
+                    drop(files);
+                    return self.step_answer(Some((held, issued.access_token)), failure);
                 }
                 drop(files);
             }
@@ -816,9 +879,41 @@ impl StepTokens {
                 slot.failure = Some(failure);
             }
         }
+        self.step_answer(current, slot.failure)
+    }
+
+    /// The caller holds the provider's side slot, so a refresh or a second step
+    /// for that slot cannot race a write of the key to the Codex home.
+    fn step_answer(
+        &self,
+        token: Option<(HeldToken, GrantAccessToken)>,
+        failure: Option<GrantTokenFailure>,
+    ) -> io::Result<StepTokenAnswer> {
+        let material = |(held, token): (HeldToken, GrantAccessToken)| {
+            let service = held.offering.provider.cloud_id();
+            let material = if Some(service) == key_service(IntegrationProvider::Codex)
+                && matches!(held.issuer, Issuer::IntegrationToken(_))
+            {
+                // The file lock also serializes this write with assignment cleanup.
+                let _files = self.files.held();
+                self.ensure_active()?;
+                let home = held.file.with_extension("codex");
+                codex::install_key_home(&home, &token).inspect_err(|error| {
+                    self.files.record_failure(
+                        Some(service),
+                        Some(&self.assignment_id),
+                        Failure::io(Stage::Write, error),
+                    );
+                })?;
+                StepTokenMaterial::CodexHome(home)
+            } else {
+                StepTokenMaterial::Token(token)
+            };
+            Ok::<_, io::Error>((held, material))
+        };
         Ok(StepTokenAnswer {
-            token: current,
-            failure: slot.failure,
+            token: token.map(material).transpose()?,
+            failure,
         })
     }
 }
@@ -1565,10 +1660,23 @@ impl Asking<'_> {
             .iter_mut()
             .filter_map(|outcome| outcome.kept.take())
             .collect();
+        // A coding agent key is requested only for a step's declared requirement.
+        let mut step_offerings = asked;
+        if uncleared.is_none() {
+            step_offerings.extend(AGENT_KEY_SERVICES.into_iter().filter_map(
+                |(_, id, variable, file_variable)| {
+                    Some(Offering {
+                        provider: GrantProvider::token_service(id)?,
+                        variable: variable.to_owned(),
+                        file_variable: file_variable.to_owned(),
+                    })
+                },
+            ));
+        }
         tokens.step_tokens = Some(Arc::new(StepTokens::new(
             self,
             tokens.setup.clone(),
-            asked,
+            step_offerings,
             &tokens.held,
         )));
         tokens.services = checked_services;

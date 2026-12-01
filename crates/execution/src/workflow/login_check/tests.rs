@@ -296,7 +296,7 @@ async fn check_claude_code(
     installation: &ValidatedClaudeCodeInstallation,
 ) -> HarnessLoginCheck {
     let (clock, _control) = ControlledClock::new();
-    check_claude_code_login(installation, stand_in.snapshot(), BOUND, clock).await
+    check_claude_code_login(installation, stand_in.snapshot(), None, BOUND, clock).await
 }
 
 async fn check_codex(
@@ -362,7 +362,7 @@ async fn a_claude_code_turn_that_never_ends_times_out_at_the_bound_and_is_stoppe
     with_watchdog("claude code timed out", async {
         let (stand_in, installation) = claude_stand_in(&[claude_init()], true);
         let (clock, control) = ControlledClock::new();
-        let check = check_claude_code_login(&installation, stand_in.snapshot(), BOUND, clock);
+        let check = check_claude_code_login(&installation, stand_in.snapshot(), None, BOUND, clock);
         let check = assert_times_out_at_the_bound(&stand_in, check, control).await;
         assert_eq!(
             check,

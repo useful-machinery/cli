@@ -32,29 +32,30 @@ use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use time::OffsetDateTime;
-use useful_execution::{HarnessLoginObserver, HarnessLoginOutcome};
+use useful_execution::{ClaudeCodeCloudProvider, HarnessLoginObserver, HarnessLoginOutcome};
 
 use super::check::{CHECK_ALLOWANCE, LoginCheck, LoginCheckOutcome};
 use super::claude_code;
 use super::cloud::{
     AgentLoginCloud, CredentialPicksFailure, CredentialPicksRequest, Delivery, DeliveryFailure,
-    DeliveryRefusal, DeliveryRequest, HttpAgentLoginCloud, InstalledLogin, LoginStatus,
-    ProviderLogin, ProviderReport, StatusRequest,
+    DeliveryRefusal, DeliveryRequest, HostDeclaration, HostDeclarationCheck, HostDeclarationReport,
+    HttpAgentLoginCloud, InstalledLogin, LoginStatus, ProviderLogin, ProviderReport, StatusRequest,
+    TokenFailureReportFailure, TokenFailureRequest,
 };
 use super::codex;
 use super::directory::{self, LoginDirectory};
 use super::grant_token::{self, AssignmentGrantTokens, TokenFiles};
 use super::mode::CredentialModeCell;
 use super::readiness::{
-    self, Installation, LastUse, LoginReadiness, ReadinessDocument, ReadinessError, RecordedLogin,
-    UseOutcome,
+    self, HostDeclarationReadiness, Installation, LastUse, LoginReadiness, ReadinessDocument,
+    ReadinessError, RecordedLogin, UseOutcome,
 };
 use super::{
     FailureCause, FailureStage, InstallRefusal, OfferedLogin, OperatingSystem, ServiceEnvironment,
     StepFailure, credential_source,
 };
 use crate::control_protocol::{
-    AgentLoginProvider, AgentLoginState, CredentialMode, UnansweredCheck,
+    AgentLoginProvider, AgentLoginState, CredentialMode, DeclarationState, UnansweredCheck,
 };
 use crate::enrollment::remove_leftover_temporary_files;
 use crate::runner_http;
@@ -68,20 +69,24 @@ pub(crate) const SETUP_EVENT: &str = "runner.agent_login_setup";
 /// take.
 pub(crate) const CREDENTIAL_SOURCES_EVENT: &str = "runner.credential_sources";
 
-/// The longest one pass's requests take: at most a status request, one
-/// delivery per installable provider and a closing status request, each
+/// An API key outcome report Cloud could not record.
+const TOKEN_FAILURE_REPORT_EVENT: &str = "runner.credential_token_failure";
+
+/// The longest one pass's requests take: at most a status request, a declaration
+/// report, one delivery per installable provider and a closing status request, each
 /// bounded by the request timeout. A pass whose closing answer ends a login
 /// it installed reports once more, a request this bound does not count.
 const PASS_BOUND: Duration = Duration::from_secs(
-    runner_http::REQUEST_TIMEOUT.as_secs() * (2 + AgentLoginProvider::INSTALLABLE.len() as u64),
+    runner_http::REQUEST_TIMEOUT.as_secs() * (3 + AgentLoginProvider::INSTALLABLE.len() as u64),
 );
 
 /// How long `sync_credentials` waits for its setup: a pass already
-/// running, the setup's pass, one check per installable provider and the
+/// running, the setup's pass, a check per installable provider and declaration, and the
 /// second pass that records what they found.
 pub(crate) const SYNC_BOUND: Duration = Duration::from_secs(
     PASS_BOUND.as_secs() * 3
-        + CHECK_ALLOWANCE.as_secs() * AgentLoginProvider::INSTALLABLE.len() as u64,
+        + CHECK_ALLOWANCE.as_secs()
+            * (AgentLoginProvider::INSTALLABLE.len() + ClaudeCodeCloudProvider::ALL.len()) as u64,
 );
 
 /// Where a pass failed apart from any one provider's setup, as its record's
@@ -340,6 +345,8 @@ pub(crate) struct AgentLoginSetup {
     pass: Mutex<PassHold>,
     /// The uses noted since a pass last folded them in.
     uses: Arc<NotedUses>,
+    /// The latest answered check per cloud provider, tied to the declaration that was checked.
+    declaration_checks: Mutex<Vec<(HostDeclaration, LastUse)>>,
     /// The grant token files of each assignment the runner holds.
     grant_files: Arc<TokenFiles>,
 }
@@ -387,6 +394,7 @@ impl AgentLoginSetup {
             clock: Arc::new(clock),
             pass: Mutex::new(PassHold::default()),
             uses: Arc::default(),
+            declaration_checks: Mutex::default(),
             grant_files,
         }
     }
@@ -513,6 +521,7 @@ impl AgentLoginSetup {
             }
         };
         let (noted, unanswered) = self.check_logins(caller, earlier.as_ref(), first, mode);
+        let noted = self.check_declarations(caller, earlier.as_ref(), first) || noted;
         // A check that gave no answer is named in the pass's record whether
         // or not the provider's readiness changed, unless the provider's
         // setup already failed a step, which the record names first.
@@ -615,6 +624,119 @@ impl AgentLoginSetup {
             .0
     }
 
+    fn check_declarations(
+        &self,
+        caller: SetupCaller,
+        earlier: Option<&ReadinessDocument>,
+        document: &ReadinessDocument,
+    ) -> bool {
+        let mut noted = false;
+        for declaration in &document.declarations {
+            if declaration.state != DeclarationState::Found
+                || (caller == SetupCaller::Schedule
+                    && earlier.is_some_and(|earlier| {
+                        earlier.declarations.iter().any(|entry| {
+                            entry.id == declaration.id
+                                && entry.cloud_provider == declaration.cloud_provider
+                                && entry.state == DeclarationState::Found
+                        })
+                    }))
+            {
+                continue;
+            }
+            if !self.gate.none_working() {
+                break;
+            }
+            if let LoginCheckOutcome::Answered(outcome) = self
+                .dependencies
+                .check
+                .check_declaration(declaration.cloud_provider)
+            {
+                let last_use = LastUse {
+                    outcome,
+                    at: (self.clock)(),
+                };
+                let mut checks = self
+                    .declaration_checks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                checks.retain(|(entry, _)| entry.cloud_provider != declaration.cloud_provider);
+                checks.push((
+                    HostDeclaration {
+                        id: declaration.id.clone(),
+                        cloud_provider: declaration.cloud_provider,
+                    },
+                    last_use,
+                ));
+                noted = true;
+            }
+        }
+        noted
+    }
+
+    fn refresh_declarations(
+        &self,
+        previous: &[HostDeclarationReadiness],
+    ) -> Vec<HostDeclarationReadiness> {
+        let selected = &self.dependencies.environment.selected_cloud_providers;
+        let noted = self
+            .declaration_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let last_use = |id: &str, provider| {
+            let recorded = previous
+                .iter()
+                .find(|entry| entry.id == id && entry.cloud_provider == provider)
+                .and_then(|entry| entry.last_use);
+            noted
+                .iter()
+                .find(|(entry, _)| entry.id == id && entry.cloud_provider == provider)
+                .map(|(_, last_use)| *last_use)
+                .filter(|noted| recorded.is_none_or(|recorded| noted.at >= recorded.at))
+                .or(recorded)
+        };
+        let report = HostDeclarationReport {
+            selected: selected.clone(),
+            checks: previous
+                .iter()
+                .filter_map(|entry| {
+                    last_use(&entry.id, entry.cloud_provider).map(|last_use| HostDeclarationCheck {
+                        cloud_provider: entry.cloud_provider,
+                        outcome: last_use.outcome,
+                        checked_at: last_use.at,
+                    })
+                })
+                .collect(),
+        };
+        let declarations = self
+            .dependencies
+            .cloud
+            .host_declarations(&report)
+            .unwrap_or_else(|_| {
+                previous
+                    .iter()
+                    .map(|entry| HostDeclaration {
+                        id: entry.id.clone(),
+                        cloud_provider: entry.cloud_provider,
+                    })
+                    .collect()
+            });
+        declarations
+            .into_iter()
+            .map(|entry| HostDeclarationReadiness {
+                last_use: last_use(&entry.id, entry.cloud_provider),
+                id: entry.id,
+                cloud_provider: entry.cloud_provider,
+                state: if selected.contains(&entry.cloud_provider) {
+                    DeclarationState::Found
+                } else {
+                    DeclarationState::NotFound
+                },
+            })
+            .collect()
+    }
+
     /// `set_up_admission_beside` while the runner holds no other run.
     #[cfg(test)]
     pub(crate) fn set_up_admission(
@@ -661,8 +783,15 @@ impl AgentLoginSetup {
     ) -> AdmissionSetup {
         let mut pass = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         let made = self.admission_pass(&mut pass.removal_unreported, beside, mode);
-        let (grants, mut tokens) =
-            self.admit_grant_tokens(&mut pass.recording, mode, boot_id, run_id, assignment_id);
+        let refresh_declarations = made.is_none() && beside.none_working();
+        let (grants, mut tokens) = self.admit_grant_tokens(
+            &mut pass.recording,
+            mode,
+            boot_id,
+            run_id,
+            assignment_id,
+            refresh_declarations,
+        );
         // The hold keeps what the pass left of each coding agent beside what
         // each token request answered, both in hand here.
         tokens.note_agent_logins(
@@ -692,10 +821,14 @@ impl AgentLoginSetup {
         boot_id: &str,
         run_id: &str,
         assignment_id: &str,
+        refresh_declarations: bool,
     ) -> (Option<ReadinessDocument>, AssignmentGrantTokens) {
         *recording = Some(assignment_id.to_owned());
         let now = (self.clock)();
         let (previous, mut document) = self.grant_document(now);
+        if refresh_declarations {
+            document.declarations = self.refresh_declarations(&document.declarations);
+        }
         let tokens = self.asking(boot_id, run_id, assignment_id, now).admit(
             Arc::downgrade(self),
             mode,
@@ -800,6 +933,30 @@ impl AgentLoginSetup {
             .finish(Outcome::Failure);
     }
 
+    /// Returns whether Cloud recorded the report. A missing route and a
+    /// refusal of this assignment or key version are settled responses.
+    pub(super) fn report_token_failure(&self, request: &TokenFailureRequest) -> bool {
+        match self.dependencies.cloud.token_failure(request) {
+            Ok(()) => true,
+            Err(TokenFailureReportFailure::NoRoute | TokenFailureReportFailure::Refused(_)) => {
+                false
+            }
+            Err(TokenFailureReportFailure::Cloud(failure)) => {
+                self.dependencies
+                    .recorder
+                    .start(
+                        TOKEN_FAILURE_REPORT_EVENT,
+                        [
+                            KeyValue::new(attribute::ASSIGNMENT_ID, request.assignment_id.clone()),
+                            KeyValue::new(attribute::ERROR_TYPE, failure.cause().as_str()),
+                        ],
+                    )
+                    .finish(Outcome::Failure);
+                false
+            }
+        }
+    }
+
     pub(super) fn step_token_asking<'a>(
         &'a self,
         boot_id: &'a str,
@@ -848,6 +1005,7 @@ impl AgentLoginSetup {
                 updated_at: now,
                 logins: Vec::new(),
                 unknown: Vec::new(),
+                declarations: Vec::new(),
             },
         };
         document.updated_at = now;
@@ -966,6 +1124,12 @@ impl AgentLoginSetup {
             carried.unknown
         });
         let cloud = self.dependencies.cloud.as_ref();
+        let declarations = match mode {
+            Some(CredentialMode::Host) => Vec::new(),
+            None | Some(CredentialMode::Cloud) => self.refresh_declarations(
+                previous.map_or(&[], |document| document.declarations.as_slice()),
+            ),
+        };
         // The providers settled so far, in order, then what was last
         // recorded for the rest, each with its source as the directory
         // stands when the document is written.
@@ -985,6 +1149,7 @@ impl AgentLoginSetup {
                     )
                     .collect(),
                 unknown: carried.clone(),
+                declarations: declarations.clone(),
             };
             self.record_sources(&mut document, mode);
             document

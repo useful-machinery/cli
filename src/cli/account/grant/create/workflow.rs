@@ -26,7 +26,7 @@ impl Planned<'_> {
     fn alternative(&self) -> Option<&'static str> {
         match self.state {
             State::SignIn | State::Reconnect => super::super::github_app_alternative(self.provider),
-            State::Held | State::Host => None,
+            State::Held | State::Host | State::Served => None,
         }
     }
 }
@@ -45,6 +45,8 @@ pub(super) enum State {
     /// the runner last reported its host's own sign-in on an authorization of a grant of the
     /// member's.
     Host,
+    /// Passed over because an API key or a declaration serves it on the named runner.
+    Served,
 }
 
 impl State {
@@ -54,15 +56,16 @@ impl State {
             Self::Reconnect => "needs reconnecting",
             Self::Held => "held",
             Self::Host => "host",
+            Self::Served => "served",
         }
     }
 }
 
 /// Prints, before any sign-in, the workflow files covered, each provider selected, each passed
-/// over as needing reconnecting, each passed over as held and each passed over as supplied by the
-/// runner's host, with the origins that call for it, and what the declarations cannot show: as the
-/// first JSON event, or as a report on standard output. Without `--runner` no provider is the
-/// host's, and the event's `host` is empty.
+/// over as needing reconnecting or held, and those served by the runner's host, an API key or a
+/// cloud provider declaration. It includes the origins that call for each provider and what the
+/// workflow declarations cannot show, in the first JSON event or on standard output. Without
+/// `--runner`, the event's `host` and `served` are empty.
 pub(super) fn write_plan(
     deployment: &str,
     credentials: &WorkflowCredentials,
@@ -95,6 +98,7 @@ pub(super) fn write_plan(
             reconnect: providers(State::Reconnect),
             held: providers(State::Held),
             host: providers(State::Host),
+            served: providers(State::Served),
             unknown: credentials
                 .unknown
                 .iter()
@@ -172,6 +176,7 @@ struct JsonPlan<'a> {
     reconnect: Vec<JsonProvider<'a>>,
     held: Vec<JsonProvider<'a>>,
     host: Vec<JsonProvider<'a>>,
+    served: Vec<JsonProvider<'a>>,
     unknown: Vec<JsonDeclaration<'a>>,
 }
 

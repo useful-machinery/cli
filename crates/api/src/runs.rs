@@ -2865,12 +2865,13 @@ mod run_client_tests {
             {
                 "workflowPath": null, "integration": "github", "requirement": null, "step": null,
                 "source": "host", "side": null, "principalId": null, "connectedBy": null,
-                "tokenVersion": null, "reason": null, "recordedAt": "2026-11-17T11:00:00Z"
+                "tokenVersion": null, "cloudProvider": null, "reason": null,
+                "recordedAt": "2026-11-17T11:00:00Z"
             },
             {
                 "workflowPath": "build.yaml", "integration": "new-provider", "requirement": "any",
                 "step": "write", "source": "token", "side": "org", "principalId": null,
-                "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "tokenVersion": 2,
+                "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "tokenVersion": 2, "cloudProvider": null,
                 "reason": "preferred_credential_available", "recordedAt": "2026-11-17T11:01:00Z"
             },
         ]);

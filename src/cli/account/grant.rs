@@ -22,6 +22,7 @@ mod reconnect;
 mod replacement;
 pub(super) mod revoke;
 pub(in crate::cli) mod runner_choice;
+pub(in crate::cli) mod runner_supply;
 mod show;
 
 use std::collections::BTreeSet;

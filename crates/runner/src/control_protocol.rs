@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use useful_execution::ClaudeCodeCloudProvider;
 use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_identifier};
 
 use super::enrollment::present;
@@ -570,6 +571,55 @@ impl ProviderReadiness {
 pub struct AgentLoginReadiness {
     pub updated_at: String,
     pub providers: Vec<ProviderReadiness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declarations: Vec<DeclarationReadiness>,
+}
+
+/// Whether the runner's service environment selects the declared provider.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclarationState {
+    Found,
+    NotFound,
+}
+
+/// What the runner learned and last checked about a declared host credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeclarationReadiness {
+    pub id: String,
+    pub cloud_provider: ClaudeCodeCloudProvider,
+    pub state: DeclarationState,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use: Option<AgentLoginUse>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use_at: Option<String>,
+}
+
+impl DeclarationReadiness {
+    pub fn fails_readiness(&self) -> bool {
+        self.state == DeclarationState::NotFound || self.last_use == Some(AgentLoginUse::Refused)
+    }
+}
+
+pub(crate) fn valid_declaration_readiness(declarations: &[DeclarationReadiness]) -> bool {
+    declarations.len() <= ClaudeCodeCloudProvider::ALL.len()
+        && declarations.iter().enumerate().all(|(index, entry)| {
+            useful_support::valid_typed_id(&entry.id, "hcd_")
+                && entry.last_use.is_some() == entry.last_use_at.is_some()
+                && entry.last_use_at.as_deref().is_none_or(valid_timestamp)
+                && declarations[..index].iter().all(|previous| {
+                    previous.id != entry.id && previous.cloud_provider != entry.cloud_provider
+                })
+        })
 }
 
 /// Why a check of an installed login gave no answer.
@@ -1002,6 +1052,7 @@ fn valid_readiness(readiness: &AgentLoginReadiness) -> bool {
             .providers
             .iter()
             .all(|entry| providers.insert(entry.provider) && valid_provider_readiness(entry))
+        && valid_declaration_readiness(&readiness.declarations)
 }
 
 fn valid_provider_readiness(entry: &ProviderReadiness) -> bool {
@@ -2762,6 +2813,7 @@ mod tests {
         };
         AgentLoginReadiness {
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
+            declarations: Vec::new(),
             providers: vec![
                 ProviderReadiness {
                     provider: AgentLoginProvider::Codex,

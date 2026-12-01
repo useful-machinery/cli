@@ -61,10 +61,11 @@ use useful_execution::{
     ChildRunParent, ChildRunRequest, ChildRuns, ContinuationDefinitionMode, ContinuationEdgeV1,
     ContinuationReasonV1, ControlEvent, ControlsLock, EnteredWait, ExportValue,
     LocalContinuationOpen, LocalRetryBeginError, LocalRetryOpen, Mirror, RejectionDiagnostic,
-    Scheduling, WaitKind, WaitRecord, acquire_local_continuation, acquire_local_retry,
-    admit_local_continuation_workflow, adopted_child_outcome, append_control, attempt_controls,
-    await_child_start_gate, await_release_gate, await_settled_gate, position_path, read_controls,
-    read_numbered_controls, replayed_nested_wait, stop_in_force, wait_payload, wait_release,
+    Scheduling, SourceRootName, WaitKind, WaitRecord, acquire_local_continuation,
+    acquire_local_retry, admit_local_continuation_workflow, adopted_child_outcome, append_control,
+    attempt_controls, await_child_start_gate, await_release_gate, await_settled_gate,
+    position_path, read_controls, read_numbered_controls, replayed_nested_wait, stop_in_force,
+    wait_payload, wait_release,
 };
 use useful_execution::{
     DefinitionError, SubjectClaim, SubjectError, WITHDRAWN_OUTCOME, WorkflowHome, check_subject,
@@ -335,7 +336,7 @@ impl Command {
             Some(path) => Some(acquire_agent_profile_replacement(path, &cancellation)?),
             None => None,
         };
-        let (source_root, tree, destination) = match source {
+        let (source_root, source_root_name, tree, destination) = match source {
             RunSubject::Path {
                 root,
                 run_directory,
@@ -343,13 +344,21 @@ impl Command {
                 let tree_root = root.clone();
                 match blocking_operation(move || local_workflow_tree(&tree_root)).await {
                     Ok(tree) => match (run_directory, &tree) {
-                        (Some(run_directory), _) => {
-                            (root, tree, RunDestination::Path(run_directory))
-                        }
+                        (Some(run_directory), _) => (
+                            root,
+                            SourceRootName::PathOption,
+                            tree,
+                            RunDestination::Path(run_directory),
+                        ),
                         // A tree's run is recorded under the home; a directory that is not
                         // a tree has no run record to name it there.
                         (None, Some(_)) => match WorkflowHome::from_environment() {
-                            Ok(home) => (root, tree, RunDestination::Home(home)),
+                            Ok(home) => (
+                                root,
+                                SourceRootName::PathOption,
+                                tree,
+                                RunDestination::Home(home),
+                            ),
                             Err(error) => {
                                 return rejection_exit(DefinitionTreeFailure::from(error).render(
                                     WorkflowRunOutput::new(
@@ -383,6 +392,7 @@ impl Command {
                 match blocking_operation(move || definition_tree(&id)).await {
                     Ok(definition) => (
                         definition.copy,
+                        SourceRootName::Unnamed,
                         Some(definition.tree),
                         RunDestination::Definition {
                             home: definition.home,
@@ -426,7 +436,7 @@ impl Command {
             Ok(workflow) => workflow,
             Err(BlockingOperationError::Operation(failure)) => {
                 return rejection_output(presentation_config, |output| {
-                    output.render_resolution_rejection(&failure)
+                    output.render_resolution_rejection(&failure, source_root_name)
                 });
             }
             Err(BlockingOperationError::WorkerUnavailable) => {
@@ -3555,7 +3565,7 @@ fn prepare_local_child(
         replacement,
     )
     .map_err(|failure| {
-        RejectionDiagnostic::from_resolution(&failure)
+        RejectionDiagnostic::from_resolution(&failure, SourceRootName::Unnamed)
             .code
             .to_owned()
     })?;

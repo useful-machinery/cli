@@ -1,5 +1,6 @@
 //! `useful org credential`: the organization's connections to GitHub, GitLab, Linear and Slack, its
-//! tokens of token services, and the runners authorized for either. Each provider keeps its own
+//! tokens of token services, host credential declarations, and the runners authorized for
+//! connections or tokens. Each provider keeps its own
 //! client, failures and output in its module here; a token is acted on through
 //! `integration_token` and a connection authorization in `authorization`.
 mod authorization;
@@ -8,6 +9,7 @@ mod consent;
 mod create;
 mod github;
 mod gitlab;
+mod host_credential;
 pub(in crate::cli) mod linear;
 pub(in crate::cli) mod list;
 pub(in crate::cli) mod reach;
@@ -25,7 +27,8 @@ use std::io::{self, Write};
 use clap::{Args, Subcommand};
 use useful_api::IntegrationCredential;
 
-pub(super) const ABOUT: &str = "Manage the organization's integrations and tokens";
+pub(super) const ABOUT: &str =
+    "Manage the organization's integrations, tokens and host credentials";
 pub(super) const INTEGRATION_ABOUT: &str =
     "Work with repositories and teams from the organization's integrations";
 const CREDENTIAL: &str = "credential";
@@ -55,6 +58,8 @@ enum ConnectionCommand {
     Connect(create::Command),
     #[command(about = authorize::deauthorize::ABOUT)]
     Deauthorize(authorize::deauthorize::Command),
+    #[command(about = host_credential::ABOUT)]
+    Declare(host_credential::Command),
     #[command(about = remove::ABOUT)]
     Disconnect(remove::Command),
     #[command(about = list::ABOUT)]
@@ -74,6 +79,7 @@ impl Command {
             |command, deployment| match command {
                 ConnectionCommand::Authorize(command) => command.execute(deployment),
                 ConnectionCommand::Connect(command) => command.execute(deployment),
+                ConnectionCommand::Declare(command) => command.execute(deployment),
                 ConnectionCommand::Deauthorize(command) => command.execute(deployment),
                 ConnectionCommand::List(command) => command.execute(deployment),
                 ConnectionCommand::Reconnect(command) => command.execute(deployment),

@@ -16,8 +16,8 @@ use crate::cli::workflow::doctor::roots::Roots;
 use crate::exit_code::ExitCode;
 use useful_execution::{
     CancellationSource, RejectionDiagnostic as Diagnostic, ReplacedAgentProfileV1,
-    ReplacedHarnessV1, ResolutionFailure, ResolvedWorkflow, human_resolution_remedy,
-    resolve_workflow_file_with_agent_profiles,
+    ReplacedHarnessV1, ResolutionFailure, ResolvedWorkflow, SourceRootName,
+    human_resolution_remedy, resolve_workflow_file_with_agent_profiles,
 };
 
 pub(super) const ABOUT: &str = "Validate a workflow file or tree and print its digest";
@@ -172,7 +172,8 @@ fn write_human_valid(workflow: &ResolvedWorkflow) -> anyhow::Result<()> {
 }
 
 pub(in crate::cli) fn write_human_invalid(failure: &ResolutionFailure) -> anyhow::Result<()> {
-    let diagnostic = Diagnostic::from_resolution(failure);
+    let source_root = SourceRootName::SourceRootOption;
+    let diagnostic = Diagnostic::from_resolution(failure, source_root);
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     writeln!(stdout, "✗ Workflow definition is invalid.")?;
@@ -183,7 +184,7 @@ pub(in crate::cli) fn write_human_invalid(failure: &ResolutionFailure) -> anyhow
     writeln!(stdout, "location: {}", diagnostic.location)?;
     writeln!(stdout, "No workflow steps were executed.")?;
     writeln!(stdout)?;
-    writeln!(stdout, "{}", human_resolution_remedy(failure))?;
+    writeln!(stdout, "{}", human_resolution_remedy(failure, source_root))?;
     Ok(())
 }
 
@@ -258,7 +259,10 @@ pub(in crate::cli) fn write_json_invalid(failure: &ResolutionFailure) -> anyhow:
             workflow: failure
                 .workflow_path()
                 .map(|path| WorkflowIdentity { path }),
-            diagnostics: [Diagnostic::from_resolution(failure)],
+            diagnostics: [Diagnostic::from_resolution(
+                failure,
+                SourceRootName::SourceRootOption,
+            )],
         },
     };
     write_json(&report)

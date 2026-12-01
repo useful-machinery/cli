@@ -19,6 +19,14 @@ use crate::claude_code::{
 use crate::codex::{CodexIncompatibility, CodexInstallationFailure, CodexProbe};
 use crate::pi::{PiIncompatibility, PiInstallationFailure, PiProbe};
 
+/// How the command reporting a resolution failure names its source root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceRootName {
+    SourceRootOption,
+    PathOption,
+    Unnamed,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RejectionDiagnostic<'a> {
     pub code: &'static str,
@@ -27,8 +35,8 @@ pub struct RejectionDiagnostic<'a> {
 }
 
 impl<'a> RejectionDiagnostic<'a> {
-    pub fn from_resolution(failure: &'a ResolutionFailure) -> Self {
-        let (code, message) = resolution_classification(failure.kind());
+    pub fn from_resolution(failure: &'a ResolutionFailure, source_root: SourceRootName) -> Self {
+        let (code, message) = resolution_classification(failure.kind(), source_root);
         Self {
             code,
             message,
@@ -487,17 +495,17 @@ fn structure_remedy(violation: &StructureViolation, format: &str) -> Option<Stri
     })
 }
 
-pub fn human_resolution_remedy(failure: &ResolutionFailure) -> String {
-    let default = resolution_classification(failure.kind()).1;
+pub fn human_resolution_remedy(failure: &ResolutionFailure, source_root: SourceRootName) -> String {
+    let default = resolution_classification(failure.kind(), source_root).1;
     // The author sees the child's own cause without validating the child by hand.
     if let Some(child) = failure.child_failure() {
-        let diagnostic = RejectionDiagnostic::from_resolution(child);
+        let diagnostic = RejectionDiagnostic::from_resolution(child, source_root);
         let path = normalize_terminal_scalar(child.workflow_path().unwrap_or("").as_bytes());
         return format!(
             "Correct the child workflow {path}: {} at {}. {}",
             diagnostic.code,
             diagnostic.location,
-            human_resolution_remedy(child)
+            human_resolution_remedy(child, source_root)
         );
     }
     if let Some(nested) = failure.unsupported_shape() {
@@ -544,19 +552,46 @@ fn unsupported_nested_shape_remedy(nested: &UnsupportedNestedShape) -> String {
     }
 }
 
-fn resolution_classification(kind: ResolutionFailureKind) -> (&'static str, &'static str) {
+fn resolution_classification(
+    kind: ResolutionFailureKind,
+    source_root: SourceRootName,
+) -> (&'static str, &'static str) {
     match kind {
         ResolutionFailureKind::SourceRootUnavailable => (
             "source_root_unavailable",
-            "Choose an existing, readable directory for --source-root.",
+            match source_root {
+                SourceRootName::SourceRootOption => {
+                    "Choose an existing, readable directory for --source-root."
+                }
+                SourceRootName::PathOption => "Choose an existing, readable directory for --path.",
+                SourceRootName::Unnamed => {
+                    "Choose an existing, readable directory for the workflow source root."
+                }
+            },
         ),
         ResolutionFailureKind::SourceRootNotDirectory => (
             "source_root_not_directory",
-            "The --source-root value must identify a directory.",
+            match source_root {
+                SourceRootName::SourceRootOption => {
+                    "The --source-root value must identify a directory."
+                }
+                SourceRootName::PathOption => "The --path value must identify a directory.",
+                SourceRootName::Unnamed => "The workflow source root must be a directory.",
+            },
         ),
         ResolutionFailureKind::LexicalSourceEscape => (
             "source_path_escape",
-            "Keep the selected workflow and every static source path within --source-root.",
+            match source_root {
+                SourceRootName::SourceRootOption => {
+                    "Keep the selected workflow and every static source path within --source-root."
+                }
+                SourceRootName::PathOption => {
+                    "Keep the selected workflow and every static source path within the --path directory."
+                }
+                SourceRootName::Unnamed => {
+                    "Keep the selected workflow and every static source path within the workflow source root."
+                }
+            },
         ),
         ResolutionFailureKind::SourceUnavailable => (
             "source_unavailable",
@@ -564,7 +599,17 @@ fn resolution_classification(kind: ResolutionFailureKind) -> (&'static str, &'st
         ),
         ResolutionFailureKind::SymbolicLinkEscape => (
             "symbolic_link_escape",
-            "Remove the symbolic link that resolves outside --source-root.",
+            match source_root {
+                SourceRootName::SourceRootOption => {
+                    "Remove the symbolic link that resolves outside --source-root."
+                }
+                SourceRootName::PathOption => {
+                    "Remove the symbolic link that resolves outside the --path directory."
+                }
+                SourceRootName::Unnamed => {
+                    "Remove the symbolic link that resolves outside the workflow source root."
+                }
+            },
         ),
         ResolutionFailureKind::SourceNotRegularFile => (
             "source_not_regular_file",
@@ -572,7 +617,17 @@ fn resolution_classification(kind: ResolutionFailureKind) -> (&'static str, &'st
         ),
         ResolutionFailureKind::InvalidCanonicalPath => (
             "invalid_canonical_path",
-            "Use UTF-8 source path components that normalize within --source-root.",
+            match source_root {
+                SourceRootName::SourceRootOption => {
+                    "Use UTF-8 source path components that normalize within --source-root."
+                }
+                SourceRootName::PathOption => {
+                    "Use UTF-8 source path components that normalize within the --path directory."
+                }
+                SourceRootName::Unnamed => {
+                    "Use UTF-8 source path components that normalize within the workflow source root."
+                }
+            },
         ),
         ResolutionFailureKind::SourceChangedDuringResolution => (
             "source_changed",
@@ -1197,6 +1252,40 @@ fn admission_classification(kind: AdmissionFailureKind) -> Option<(&'static str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_root_remedies_name_only_the_option_the_command_has() {
+        for kind in [
+            ResolutionFailureKind::SourceRootUnavailable,
+            ResolutionFailureKind::SourceRootNotDirectory,
+            ResolutionFailureKind::LexicalSourceEscape,
+            ResolutionFailureKind::SymbolicLinkEscape,
+            ResolutionFailureKind::InvalidCanonicalPath,
+        ] {
+            for (source_root, option) in [
+                (SourceRootName::SourceRootOption, Some("--source-root")),
+                (SourceRootName::PathOption, Some("--path")),
+                (SourceRootName::Unnamed, None),
+            ] {
+                let remedy = resolution_classification(kind, source_root).1;
+                assert_eq!(
+                    remedy.contains("--source-root"),
+                    option == Some("--source-root"),
+                    "{kind:?}: {remedy}"
+                );
+                assert_eq!(
+                    remedy.contains("--path"),
+                    option == Some("--path"),
+                    "{kind:?}: {remedy}"
+                );
+                assert_eq!(
+                    remedy.contains("--"),
+                    option.is_some(),
+                    "{kind:?}: {remedy}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn subject_failures_are_reported_at_the_workflow_subject_key() {

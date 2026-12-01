@@ -141,7 +141,7 @@ fn organization_audit_list_preserves_one_privacy_safe_page_as_stable_json() {
     let requests = server.finish();
     assert_eq!(requests.len(), 1, "the CLI must return exactly one page");
     assert!(requests[0].starts_with(
-        "GET /api/v1/organizations/acme-research/audit-records?limit=100&cursor=opaque+%2F%2B%3D%3F%26&vocabulary=9 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/audit-records?limit=100&cursor=opaque+%2F%2B%3D%3F%26&vocabulary=11 HTTP/1.1\r\n"
     ));
     assert_eq!(
         header_value(&requests[0], "authorization"),
@@ -215,6 +215,41 @@ fn human_audit_list_identifies_available_details_without_inventing_unavailable_d
         line.starts_with("actor: ") || line.starts_with("action: ") || line.starts_with("target: ")
     }));
     assert!(output.stderr.is_empty());
+    server.finish();
+}
+
+#[test]
+fn organization_audit_list_reads_host_credential_records() {
+    let mut page = audit_page(None);
+    page["items"][0]["action"] = "host_credential.declared".into();
+    page["items"][0]["subject"] = serde_json::json!({
+        "kind": "host_credential",
+        "id": "hcd_01k0z6r1w8f4jy2m7q9v3x5abc"
+    });
+    page["items"][0]["changes"] = serde_json::json!([
+        {"field": "state", "after": "active"},
+        {"field": "provider", "after": "bedrock"}
+    ]);
+    let (server, _directory, _path, credential_path) =
+        organization::prepared_organization(vec![json_http_response("200 OK", page)], TOKEN);
+    let output = run_with_env(
+        &[
+            "org",
+            "audit",
+            "list",
+            "--org",
+            "acme-research",
+            "--allow-insecure-http",
+        ],
+        &deployment_environment(&server.api_url, &credential_path),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("host_credential.declared"), "{text}");
+    assert!(
+        text.contains("host_credential hcd_01k0z6r1w8f4jy2m7q9v3x5abc"),
+        "{text}"
+    );
     server.finish();
 }
 
@@ -390,7 +425,7 @@ fn organization_audit_list_reads_gitlab_connection_and_candidate_records() {
     assert_eq!(document["items"], page["items"]);
     let requests = server.finish();
     assert!(requests[0].starts_with(
-        "GET /api/v1/organizations/acme-research/audit-records?vocabulary=9 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/audit-records?vocabulary=11 HTTP/1.1\r\n"
     ));
 
     let (server, _directory, _path, credential_path) =

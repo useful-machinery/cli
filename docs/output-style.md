@@ -203,7 +203,7 @@ separate entity family.
 - **Verb lexicon:** the final token of every leaf below a command group is one
   of this closed set: `accept`, `add`, `answer`, `approve`, `archive`,
   `authorize`, `cancel`, `connect` (joins a service to its owner by the
-  provider's sign-in or by a token), `create`, `credentials`, `deauthorize`, `decline`,
+  provider's sign-in or by a token), `create`, `credentials`, `deauthorize`, `decline`, `declare`,
   `delete`, `deliver`, `disable`, `disconnect` (ends what `connect` joined), `doctor`,
   `download`, `drain`, `enable`, `end`, `event`,
   `hand-back`, `handover`, `interrupt`, `issue`, `leave`, `link`, `list`, `login`,
@@ -251,9 +251,10 @@ separate entity family.
   `delete`, `decline`, `disconnect`, `end`, `leave`, `remove`, or `revoke`,
   except `project webhook secret revoke`, which ends only the overlap of a
   secret a rotation already replaced and takes no `--yes`. Of other leaves only
-  `authorize` and `deauthorize` of `account credential` and `org credential`
-  have `--yes`, and `project update`, where it confirms `--clear-repository`
-  alone. Those and `account credential disconnect` check `--yes` themselves,
+  `authorize` and `deauthorize` of `account credential` and `org credential`,
+  `org credential declare`, and `project update` have `--yes`. For
+  `project update` it confirms `--clear-repository` alone. The `authorize`
+  and `deauthorize` leaves and `account credential disconnect` check `--yes` themselves,
   refusing its absence as clap does but with the statement of what the command
   will do; since the refusal comes before the name is looked up, it states that
   for an OAuth credential, a native credential and your token credential alike, or, for `org
@@ -262,9 +263,11 @@ separate entity family.
   lines of what it acts on before it acts. `account credential authorize` and
   `deauthorize` given `--runner` without `--yes`, where standard input and
   standard error are terminals and `--json` is absent, make that statement and
-  ask a `[y/N]` question instead of refusing. This set covers
-  permanent deletion, departure, delegation or invitation closure, and
-  operations that invalidate a binding, credential, or live access. Reversible
+  ask a `[y/N]` question instead of refusing. `org credential declare` resolves
+  the runner and states who can use its credential, then asks the same question
+  on a terminal without `--json` and elsewhere refuses a missing `--yes`.
+  This set covers permanent deletion, departure, delegation or invitation
+  closure, and operations that grant or invalidate access. Reversible
   runner mode changes, including `runner disable` and `runner drain`, are not
   destructive and do not take `--yes`.
 - **Common flag order:** whenever they co-occur, common flags appear in this

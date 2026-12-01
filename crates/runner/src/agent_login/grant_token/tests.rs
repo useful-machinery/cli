@@ -69,7 +69,7 @@ impl Fixture {
     }
 
     /// `new`, for a service whose environment also carries `variables`.
-    fn serving(variables: &[(&str, &str)]) -> Self {
+    pub(in crate::agent_login) fn serving(variables: &[(&str, &str)]) -> Self {
         let root = tempfile::tempdir().unwrap();
         for directory in ["home", "state"] {
             fs::create_dir(root.path().join(directory)).unwrap();
@@ -425,7 +425,20 @@ fn a_declared_integration_names_exactly_the_variables_the_runner_offers_it_under
     );
     assert_eq!(
         IntegrationProvider::ClaudeCode.environment_names(),
-        [CLAUDE_CODE_LOGIN_VARIABLE]
+        [CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_API_KEY_VARIABLE]
+    );
+    assert_eq!(
+        IntegrationProvider::ClaudeCode.step_credential_names(),
+        [
+            CLAUDE_CODE_LOGIN_VARIABLE,
+            CLAUDE_CODE_API_KEY_VARIABLE,
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        ]
     );
     assert_eq!(
         IntegrationProvider::Codex.environment_names(),
@@ -555,6 +568,7 @@ fn an_admission_asks_for_tokens_even_where_the_host_provides_a_name() {
         updated_at: now(),
         logins: Vec::new(),
         unknown: Vec::new(),
+        declarations: Vec::new(),
     };
     earlier.record_grant(GrantReadiness {
         run_id: Some(NEXT_RUN.to_owned()),
@@ -1030,6 +1044,7 @@ fn an_admission_records_each_oauth_providers_source_with_its_run() {
         &EnvironmentSnapshot::new(service),
         Some(&LoginDirectory::beside(&fixture.state_path())),
         Some(&admitted.tokens),
+        Vec::new(),
         None,
     );
     assert_eq!(
@@ -1326,6 +1341,7 @@ fn an_idle_pass_marks_ended_each_entry_an_interrupted_runner_left_and_asks_cloud
         updated_at: now(),
         logins: Vec::new(),
         unknown: Vec::new(),
+        declarations: Vec::new(),
     };
     for (provider, entry) in brokered_providers().zip([
         ready(3, expiry()),
@@ -1720,6 +1736,7 @@ fn a_listed_configured_providers_token_is_kept_in_a_file_of_its_own_and_offered_
         &EnvironmentSnapshot::new(Vec::<(OsString, OsString)>::new()),
         Some(&LoginDirectory::beside(&fixture.state_path())),
         Some(&admitted.tokens),
+        Vec::new(),
         None,
     )
     .sources;
@@ -3615,6 +3632,7 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
         &EnvironmentSnapshot::new(Vec::<(OsString, OsString)>::new()),
         Some(&LoginDirectory::beside(&fixture.state_path())),
         Some(&admitted.tokens),
+        Vec::new(),
         None,
     );
     assert_eq!(

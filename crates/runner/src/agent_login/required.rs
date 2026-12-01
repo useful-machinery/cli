@@ -450,7 +450,6 @@ mod tests {
                 "UM_LINEAR_ACCESS_TOKEN_FILE",
             ),
             row("anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE"),
-            row("openai", "OPENAI_API_KEY", "OPENAI_API_KEY_FILE"),
         ];
         let cases: Vec<Case<'_>> = vec![
             (
@@ -536,7 +535,7 @@ mod tests {
                 missing(&["github", "linear", "claude_code", "anthropic", "umlinear"]),
             ),
             (
-                "a forwarded name the assignment does not block calls for nothing",
+                "a forwarded OPENAI_API_KEY the assignment blocks calls for Codex",
                 derived(
                     vec![requirement(
                         CredentialKind::Codex,
@@ -545,6 +544,20 @@ mod tests {
                     false,
                 ),
                 &["OPENAI_API_KEY"],
+                &[],
+                answered(&[], true),
+                missing(&["codex"]),
+            ),
+            (
+                "a forwarded name the assignment does not block calls for nothing",
+                derived(
+                    vec![requirement(
+                        CredentialKind::Codex,
+                        &[(ForwardedVariable, "CODEX_API_KEY")],
+                    )],
+                    false,
+                ),
+                &["CODEX_API_KEY"],
                 &[],
                 answered(&[], true),
                 Verdict::Holds,

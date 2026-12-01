@@ -13,6 +13,7 @@ mod delegations;
 mod github;
 mod gitlab;
 mod grants;
+mod host_credentials;
 mod http_client;
 mod http_util;
 mod human_principal;
@@ -128,6 +129,10 @@ pub use gitlab::{
 pub use grants::{
     Grant, GrantApi, GrantApiError, GrantFailure, GrantSession, GrantSessionReason,
     GrantSessionStatus, GrantState, GrantUse, GrantUseList,
+};
+pub use host_credentials::{
+    HostCredential, HostCredentialCloudProvider, HostCredentialLastUse, HostCredentialList,
+    HostCredentialReportState,
 };
 pub use http_client::{
     HttpCancellation, HttpClient, HttpClientError, HttpEndpointError, HttpTransportPolicy,

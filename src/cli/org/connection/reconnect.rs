@@ -61,6 +61,15 @@ impl Command {
         } = self;
         let connection: Target = match connection {
             Integration::Connection(connection) => connection,
+            Integration::HostCredential(provider) => {
+                return Err(CommandFailure::with_exit_code(
+                    anyhow!(
+                        "to replace a host credential declaration, end it with:\n  useful org credential disconnect {provider} --runner RUNNER --yes\n\nThen declare it with:\n  {}",
+                        super::host_credential::declare_remedy(provider)
+                    ),
+                    ExitCode::UsageError,
+                ));
+            }
             Integration::Token(service) => {
                 let unsuited = [
                     version.given(),

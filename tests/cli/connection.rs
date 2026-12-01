@@ -1116,6 +1116,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
         connection_list(&[slack_connection("active")]),
         no_authorizations(),
         serving_nothing(),
+        connection_list(&[]),
     ]);
 
     let output = list_connections(&server, &credential, &[]);
@@ -1167,7 +1168,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
 
     let requests = server.finish();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 8);
     assert!(requests[0].starts_with(&format!(
         "GET /api/v1/organizations/{ORG}/github/installations HTTP/1.1\r\n"
     )));
@@ -1236,6 +1237,7 @@ fn org_connection_list_names_the_providers_it_could_not_list() {
         refused("503 Service Unavailable", 503, "service-unavailable"),
         no_authorizations(),
         serving_nothing(),
+        connection_list(&[]),
     ]);
 
     let output = list_connections(&server, &credential, &[]);
@@ -1255,7 +1257,7 @@ fn org_connection_list_names_the_providers_it_could_not_list() {
         ])
     );
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
-    assert_eq!(server.finish().len(), 6);
+    assert_eq!(server.finish().len(), 7);
 }
 
 #[test]

@@ -1519,6 +1519,123 @@ fn a_cloud_without_the_credential_source_route_is_no_route_and_any_other_answer_
 }
 
 #[test]
+fn a_host_declaration_report_posts_the_pinned_body_and_decodes_the_answer() {
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/runner-credential-host-declarations/v1/request.json"
+    ))
+    .unwrap();
+    let answer = include_str!(
+        "../../../../../tests/fixtures/runner-credential-host-declarations/v1/response.json"
+    );
+    let report = HostDeclarationReport {
+        selected: vec![ClaudeCodeCloudProvider::Bedrock],
+        checks: vec![HostDeclarationCheck {
+            cloud_provider: ClaudeCodeCloudProvider::Bedrock,
+            outcome: UseOutcome::Refused,
+            checked_at: OffsetDateTime::parse("2026-11-09T10:11:12Z", &Rfc3339).unwrap(),
+        }],
+    };
+    for (status, body, declarations) in [
+        (
+            "200 OK",
+            answer,
+            vec![HostDeclaration {
+                id: "hcd_00000000000000000000000001".to_owned(),
+                cloud_provider: ClaudeCodeCloudProvider::Bedrock,
+            }],
+        ),
+        ("404 Not Found", "", vec![]),
+    ] {
+        let (endpoint, received, server) =
+            test_server::respond_once(status, &test_server::broker_headers("", body), body);
+        assert_eq!(
+            client(&endpoint).host_declarations(&report),
+            Ok(declarations)
+        );
+        let received = received.recv().unwrap();
+        server.join().unwrap();
+        assert!(
+            received
+                .head
+                .starts_with("POST /v1/runner/credentials/host-declarations HTTP/1.1\r\n")
+        );
+        assert_eq!(
+            header(&received, "authorization"),
+            Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&received.body).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_token_failure_report_posts_the_pinned_body_and_decodes_a_refusal() {
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/runner-credential-token-failure/v1/request.json"
+    ))
+    .unwrap();
+    let refusal = include_str!(
+        "../../../../../tests/fixtures/runner-credential-token-failure/v1/refusal.json"
+    );
+    let request = TokenFailureRequest {
+        boot_id: BOOT.to_owned(),
+        assignment_id: ASSIGNMENT.to_owned(),
+        token_id: "itk_00000000000000000000000001".to_owned(),
+        version: 3,
+        outcome: TokenFailureOutcome::Refused,
+    };
+    for (reason, body) in [
+        (TokenFailureRefusal::CredentialUnknown, refusal.to_owned()),
+        (
+            TokenFailureRefusal::AssignmentNotCurrent,
+            refusal.replace("credential_unknown", "assignment_not_current"),
+        ),
+    ] {
+        let (endpoint, received, server) = test_server::respond_once(
+            "409 Conflict",
+            &test_server::broker_headers("", &body),
+            &body,
+        );
+        assert_eq!(
+            client(&endpoint).token_failure(&request),
+            Err(TokenFailureReportFailure::Refused(reason))
+        );
+        let received = received.recv().unwrap();
+        server.join().unwrap();
+        assert!(
+            received
+                .head
+                .starts_with("POST /v1/runner/credentials/token-failure HTTP/1.1\r\n")
+        );
+        assert_eq!(
+            header(&received, "authorization"),
+            Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
+        );
+        assert_eq!(header(&received, "content-type"), Some("application/json"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&received.body).unwrap(),
+            expected
+        );
+    }
+
+    let (endpoint, received, server) = test_server::respond_once("204 No Content", "", "");
+    let report = TokenFailureRequest {
+        outcome: TokenFailureOutcome::Exhausted {
+            resets_at: Some(1_761_336_000),
+        },
+        ..request
+    };
+    client(&endpoint).token_failure(&report).unwrap();
+    let received = received.recv().unwrap();
+    server.join().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&received.body).unwrap();
+    assert_eq!(body["outcome"], "exhausted");
+    assert_eq!(body["resetsAt"], "2025-10-24T20:00:00Z");
+}
+
+#[test]
 fn a_grant_access_token_never_appears_in_debug() {
     let issued = grant_token_fixture("issued.json");
     let token = answer_grant_token("200 OK", &test_server::broker_headers("", &issued), &issued);

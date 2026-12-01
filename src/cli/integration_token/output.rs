@@ -16,6 +16,7 @@ use useful_api::{
     IntegrationToken, IntegrationTokenAuthorization,
 };
 use useful_execution::visible_text;
+use useful_support::NextAction;
 
 /// The organization whose token it is: its ID, which a token always states, and its slug where
 /// the command was given one.
@@ -54,8 +55,8 @@ fn write_owner(
     }
 }
 
-/// A token's record as a command prints it: its ID, service, owner, state and organization, version,
-/// who connected it and when, and the runners it is authorized for.
+/// A token's record as a command prints it: its ID, service, owner, state and any next action,
+/// organization, version, who connected it and when, and the runners it is authorized for.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenView<'a> {
@@ -65,6 +66,8 @@ struct TokenView<'a> {
     service: &'a str,
     owner: CredentialOwner,
     state: CredentialState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_action: Option<NextAction>,
     custody: CredentialCustody,
     audience: CredentialAudience,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +125,8 @@ impl<'a> TokenView<'a> {
             owner: token.owner,
             state: token.state,
             reason: token.reason,
+            next_action: (token.state == CredentialState::CredentialStateNeedsAttention)
+                .then_some(NextAction::Reconnect),
             custody: token.custody,
             audience: token.audience,
             organization,
@@ -153,6 +158,26 @@ impl<'a> TokenView<'a> {
         writeln!(output, "state: {}", self.state)?;
         if let Some(reason) = self.reason {
             writeln!(output, "reason: {reason}")?;
+        }
+        if let Some(action) = self.next_action {
+            let action = action.as_str();
+            let service = self.service;
+            if let Some(organization) = self
+                .organization
+                .as_ref()
+                .and_then(|organization| organization.slug.or(organization.id))
+            {
+                let organization = visible_text(organization);
+                writeln!(
+                    output,
+                    "next action: {action}: `useful org credential reconnect {service} --org {organization}`"
+                )?;
+            } else {
+                writeln!(
+                    output,
+                    "next action: {action}: `useful account credential reconnect {service}`"
+                )?;
+            }
         }
         self.write_owner(output)?;
         writeln!(output, "custody: {}", self.custody)?;

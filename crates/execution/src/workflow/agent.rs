@@ -13,9 +13,11 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::admission::{
     CancellationReason, CancellationSource, EnvironmentSnapshot, HarnessLoginOutcome,
+    StepCredentialOutcome, StepCredentialRequest,
 };
 use super::agent_diagnostics::AgentDiagnosticSession;
 use super::cancellation::CancellationFlag;
+use super::document::IntegrationProvider;
 use super::execution_root::{AdmittedWorkingDirectory, WorkingDirectorySelectionFailure};
 use super::process_group::ProcessGuardRegistry;
 use super::result_validation::ResultValidationFatal;
@@ -809,6 +811,22 @@ impl AgentInvocation {
         &self.process
     }
 
+    pub(super) fn requested_harness_credential(
+        &self,
+    ) -> Option<(Arc<StepCredentialRequest>, IntegrationProvider)> {
+        let request = self.process.environment().step_credential_request()?;
+        let provider = match self.adapter.profile() {
+            AgentCompatibilityProfile::PiJsonV1 => return None,
+            AgentCompatibilityProfile::ClaudeCodeStreamJsonV1 => IntegrationProvider::ClaudeCode,
+            AgentCompatibilityProfile::CodexAppServerV1 => IntegrationProvider::Codex,
+        };
+        request
+            .requirements
+            .iter()
+            .any(|requirement| requirement.provider == provider)
+            .then(|| (Arc::clone(request), provider))
+    }
+
     pub(crate) fn staging(&self) -> &AgentInvocationStaging {
         &self.staging
     }
@@ -993,6 +1011,7 @@ impl HarnessFailureDiagnostic {
                 "context_window_exceeded"
             }
             "usage_limit_exceeded" | "usageLimitExceeded" => "usage_limit_exceeded",
+            "billing_error" => "billing_error",
             "rate_limited" | "rateLimit" | "rateLimitExceeded" | "rate_limit"
             | "rate_limit_error" => "rate_limited",
             "unauthorized"
@@ -1217,17 +1236,33 @@ impl AgentOutcome {
     /// the invocation succeeded, refused when it failed with the harness error class
     /// `unauthorized`, and nothing for any other failure or a cancellation.
     pub(crate) fn harness_login_outcome(&self) -> Option<HarnessLoginOutcome> {
-        match self {
-            Self::Completed(_) => Some(HarnessLoginOutcome::Accepted),
+        match self.step_credential_outcome() {
+            StepCredentialOutcome::Accepted => Some(HarnessLoginOutcome::Accepted),
+            StepCredentialOutcome::Refused => Some(HarnessLoginOutcome::Refused),
+            StepCredentialOutcome::Exhausted { .. } | StepCredentialOutcome::Other => None,
+        }
+    }
+
+    pub(super) fn step_credential_outcome(&self) -> StepCredentialOutcome {
+        let diagnostic = match self {
+            Self::Completed(_) => return StepCredentialOutcome::Accepted,
             Self::Failed(failure) => match failure.cause() {
-                AgentFailureCause::HarnessFailed { detail } => detail
-                    .diagnostic()
-                    .and_then(|diagnostic| diagnostic.harness_error)
-                    .filter(|class| *class == "unauthorized")
-                    .map(|_| HarnessLoginOutcome::Refused),
+                AgentFailureCause::HarnessFailed { detail } => detail.diagnostic(),
                 _ => None,
             },
             Self::Cancelled { .. } => None,
+        };
+        match diagnostic {
+            Some(HarnessFailureDiagnostic {
+                harness_error: Some("unauthorized"),
+                ..
+            }) => StepCredentialOutcome::Refused,
+            Some(HarnessFailureDiagnostic {
+                harness_error: Some("usage_limit_exceeded" | "billing_error"),
+                resets_at,
+                ..
+            }) => StepCredentialOutcome::Exhausted { resets_at },
+            _ => StepCredentialOutcome::Other,
         }
     }
 }

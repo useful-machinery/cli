@@ -617,18 +617,22 @@ impl AssignmentManager {
             // keeping each file current while it runs.
             // Whatever the setup meets, a panic included, the admission goes
             // on with what is on disk.
-            let grant_tokens = agent_login_setup.as_ref().and_then(|setup| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    setup.set_up(
-                        &runs_beside,
-                        credential_mode,
-                        &worker_offer.run_id,
-                        &worker_offer.assignment_id,
-                    )
-                }))
-                .ok()
-                .flatten()
-            });
+            let (grant_tokens, declarations) = agent_login_setup
+                .as_ref()
+                .and_then(|setup| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        setup.set_up(
+                            &runs_beside,
+                            credential_mode,
+                            &worker_offer.run_id,
+                            &worker_offer.assignment_id,
+                        )
+                    }))
+                    .ok()
+                    .flatten()
+                })
+                .map(|(tokens, declarations)| (Some(tokens), declarations))
+                .unwrap_or_default();
             // An assignment admitted in `cloud` whose setup holds no list of the provider
             // table's names it can trust cannot know what to block: it offers nothing, starts
             // no step and no refresh, and is declined with the list's cause, `setup_unavailable`
@@ -675,6 +679,7 @@ impl AssignmentManager {
                 &runtime.environment,
                 agent_login_directory.as_ref(),
                 grant_tokens.as_ref(),
+                declarations,
                 credential_mode,
             );
             // An offer without a step resolver reports its whole-run picks once.

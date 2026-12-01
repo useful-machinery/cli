@@ -19,7 +19,7 @@ use crate::process::start_in_new_session;
 
 use super::admission::{
     AdmittedWorkflow, CancellationReason, CancellationSource, EnvironmentSnapshot, ResolvedInput,
-    ResolvedInputs,
+    ResolvedInputs, StepCredentialObservation, StepCredentialRequest,
 };
 use super::agent::dispatch::AgentInvocationDispatcher;
 use super::agent::{
@@ -46,7 +46,7 @@ use super::coordinator::{
     DriverOccurrenceContent, OccurrenceDigestEncoder, OccurrenceSender, occurrence_channel,
 };
 use super::diagnostic::{PendingStepDiagnostic, StepDiagnosticLog};
-use super::document::Output;
+use super::document::{IntegrationProvider, Output};
 use super::evidence::{FailedChild, PrimaryIssue};
 use super::execution_root::{
     AdmittedWorkingDirectory, ExecutableCandidate, WorkingDirectorySelectionFailure,
@@ -1797,6 +1797,7 @@ where
             RecordLaunch::Gone => return Ok(()),
         }
         let login_variable = agent.login_variable();
+        let requested_credential = agent.invocation().requested_harness_credential();
         let (invocation, staging) = agent.into_parts();
         let (started_callback, started) = agent_start_channel();
         let dispatcher = match &self.agents {
@@ -1862,7 +1863,8 @@ where
             }
             AgentLifecycleBoundary::Terminal(outcome) => (false, outcome),
         };
-        self.observe_harness_login(login_variable, &outcome);
+        self.observe_harness_login(requested_credential, login_variable, &outcome)
+            .await;
         if matches!(outcome, AgentOutcome::Cancelled { .. })
             && self
                 .admitted
@@ -1912,15 +1914,32 @@ where
             .await
     }
 
-    /// Tells the execution context's harness-login observer how the harness of a settled
-    /// agent invocation answered the login variable its environment carried: once per
-    /// invocation, by name only, and never for an outcome that says nothing of the
-    /// login.
-    fn observe_harness_login(&self, login_variable: Option<&'static str>, outcome: &AgentOutcome) {
-        let Some(observer) = self.admitted.execution().harness_login_observer() else {
+    /// Report the outcome once to the resolver asked for the harness's credential.
+    /// When the resolver identifies an API key, skip native login tracking.
+    async fn observe_harness_login(
+        &self,
+        requested_credential: Option<(Arc<StepCredentialRequest>, IntegrationProvider)>,
+        login_variable: Option<&'static str>,
+        outcome: &AgentOutcome,
+    ) {
+        let execution = self.admitted.execution();
+        if let Some((request, provider)) = requested_credential
+            && execution
+                .observe_step_credentials(StepCredentialObservation {
+                    workflow_path: request.workflow_path.clone(),
+                    step: request.step.clone(),
+                    provider,
+                    outcome: outcome.step_credential_outcome(),
+                })
+                .await
+        {
             return;
-        };
-        if let (Some(variable), Some(answer)) = (login_variable, outcome.harness_login_outcome()) {
+        }
+        if let (Some(observer), Some(variable), Some(answer)) = (
+            execution.harness_login_observer(),
+            login_variable,
+            outcome.harness_login_outcome(),
+        ) {
             observer.observe(variable, answer);
         }
     }
@@ -2135,6 +2154,7 @@ where
 
         let PreparedAgent { materialized } = agent;
         let login_variable = materialized.login_variable();
+        let requested_credential = materialized.invocation().requested_harness_credential();
         let output = materialized
             .invocation()
             .value_mode()
@@ -2202,7 +2222,8 @@ where
             }
             AgentLifecycleBoundary::Terminal(outcome) => (false, outcome),
         };
-        self.observe_harness_login(login_variable, &outcome);
+        self.observe_harness_login(requested_credential, login_variable, &outcome)
+            .await;
 
         if matches!(outcome, AgentOutcome::Cancelled { .. }) {
             drop(staging);

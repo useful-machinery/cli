@@ -3,12 +3,14 @@
 //! `CODEX_HOME`. The service's own Codex home is never written.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 use useful_execution::CODEX_LOGIN_VARIABLE;
+use zeroize::Zeroizing;
 
-use super::cloud::Delivery;
+use super::cloud::{Delivery, GrantAccessToken};
 use super::directory::{self, LoginDirectory};
 use super::readiness::Installation;
 use super::{FailureStage, InstallRefusal, ServiceEnvironment, login_file_present};
@@ -79,6 +81,18 @@ pub(crate) fn install_codex(
         installed_at: now,
         installed_path: target,
     })
+}
+
+/// Installs the key login in a home owned by the assignment holding the key.
+pub(super) fn install_key_home(home: &Path, token: &GrantAccessToken) -> io::Result<()> {
+    let key = std::str::from_utf8(token.as_bytes()).map_err(io::Error::other)?;
+    let auth = Zeroizing::new(serde_json::to_vec(&std::collections::BTreeMap::from([(
+        "OPENAI_API_KEY",
+        key,
+    )]))?);
+    directory::ensure_private_directory(home)?;
+    directory::write_file(&home.join(CONFIG_FILE), CONFIG, CONFIG_TEMPORARY_PREFIX)?;
+    directory::write_file(&home.join(AUTH_FILE), &auth, AUTH_TEMPORARY_PREFIX)
 }
 
 /// `CODEX_HOME` naming the runner's Codex home, when the runner keeps a

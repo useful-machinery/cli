@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "declarations": [
+    {
+      "id": "hcd_00000000000000000000000001",
+      "codingAgent": "claude_code",
+      "cloudProvider": "bedrock"
+    }
+  ]
+}

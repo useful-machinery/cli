@@ -1293,9 +1293,163 @@ async fn a_tree_resolves_each_steps_github_side_and_picks_up_the_reconnected_mem
     }
 }
 
+const CLAUDE_CODE_CREDENTIAL_TREE: &[TreeFile] = &[TreeFile {
+    path: "workflow.yaml",
+    bytes: br#"schemaVersion: 1
+name: inspect
+requires: {integrations: {claude_code: {as: any}}}
+steps:
+  inspect:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s\n' "${ANTHROPIC_API_KEY-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" \
+            "${ANTHROPIC_API_KEY_FILE-unset}" > picked-credentials
+          while test -f hold-for-pick; do sleep 0.05; done
+"#,
+    executable: false,
+}];
+
+fn claude_code_credential_tree() -> Fixture {
+    let mut fixture = fixture_sourced(
+        TREE_DIGEST,
+        "exited",
+        "null",
+        &[],
+        None,
+        tuned(super::command::SHORT_COMMAND_BOUND),
+        fixture_source_broker,
+        OfferedTree {
+            files: CLAUDE_CODE_CREDENTIAL_TREE,
+            useful: |_| built_useful(),
+        },
+    );
+    let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+    tree.digest = validated_digest(&built_useful(), CLAUDE_CODE_CREDENTIAL_TREE);
+    tree.bindings = json!({});
+    tree.resolution = json!({});
+    tree.stop_before = None;
+    fixture
+}
+
+async fn claude_code_step_workspace(fixture: &mut Fixture) -> PathBuf {
+    assert_eq!(
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
+    );
+    let (workspace, _) = accepted_roots(&fixture.manager);
+    workspace
+}
+
+async fn read_claude_code_step_credentials(fixture: &mut Fixture, workspace: &Path) -> String {
+    let reports = finished_reports(&mut fixture.manager).await;
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, .. })
+            if outcome["outcome"] == "succeeded"),
+        "{reports:#?}"
+    );
+    fs::read_to_string(workspace.join("picked-credentials")).unwrap()
+}
+
+// SC-AGENTCRED-1
+#[tokio::test]
+async fn a_tree_uses_and_reports_the_org_key_when_the_member_cannot_receive_one() {
+    use crate::agent_login::cloud::{
+        CredentialPickSource, GrantProvider, GrantTokenFailure, GrantTokenRefusal,
+    };
+    use crate::service::test_support::{
+        FAKE_INTEGRATION_TOKEN_ID, FakeGrantToken, fake_grant_token, with_watchdog,
+    };
+    use useful_execution::IntegrationAs;
+
+    let mut fixture = claude_code_credential_tree();
+    let issued = issue_github_token(&mut fixture, &[]);
+    let anthropic = GrantProvider::token_service("anthropic").unwrap();
+    issued.cloud.answer_grant_token_at(
+        anthropic.clone(),
+        IntegrationAs::Member,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized)),
+    );
+    issued.cloud.answer_grant_token_at(
+        anthropic.clone(),
+        IntegrationAs::Org,
+        FakeGrantToken::IssueIntegrationToken(2),
+    );
+    issued.cloud.answer_credential_picks(Ok(()));
+
+    let workspace = claude_code_step_workspace(&mut fixture).await;
+    // Keep the run alive until the asynchronous reporter submits its pick.
+    let hold = workspace.join("hold-for-pick");
+    fs::write(&hold, []).unwrap();
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    let report = with_watchdog(issued.cloud.wait_for_credential_pick_report(|report| {
+        report
+            .picks
+            .iter()
+            .any(|pick| pick.integration == "claude_code")
+    }))
+    .await;
+    fs::remove_file(hold).unwrap();
+    let credentials = read_claude_code_step_credentials(&mut fixture, &workspace).await;
+    assert_eq!(
+        credentials,
+        format!("{}\nunset\nunset\n", fake_grant_token(anthropic, 2))
+    );
+    let report = report.expect("the runner reports the Claude Code pick");
+    let pick = report
+        .picks
+        .iter()
+        .find(|pick| pick.integration == "claude_code")
+        .unwrap();
+    assert_eq!(pick.requirement, Some(IntegrationAs::Any));
+    assert_eq!(
+        pick.source,
+        CredentialPickSource::Token {
+            credential_id: FAKE_INTEGRATION_TOKEN_ID.to_owned(),
+        }
+    );
+}
+
+// SC-AGENTCRED-2
+#[tokio::test]
+async fn a_tree_uses_the_claude_code_sign_in_without_asking_for_a_key() {
+    use crate::agent_login::cloud::GrantProvider;
+    use crate::service::test_support::FakeGrantToken;
+    use useful_execution::IntegrationAs;
+
+    let mut fixture = claude_code_credential_tree();
+    let issued = issue_github_token(&mut fixture, &[]);
+    let _state = keep_claude_code_token(&mut fixture);
+    let anthropic = GrantProvider::token_service("anthropic").unwrap();
+    issued.cloud.answer_grant_token_at(
+        anthropic.clone(),
+        IntegrationAs::Org,
+        FakeGrantToken::IssueIntegrationToken(2),
+    );
+    issued.cloud.answer_credential_picks(Ok(()));
+
+    let workspace = claude_code_step_workspace(&mut fixture).await;
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    let credentials = read_claude_code_step_credentials(&mut fixture, &workspace).await;
+    assert_eq!(
+        credentials,
+        format!("unset\n{KEPT_CLAUDE_CODE_TOKEN}\nunset\n")
+    );
+    assert!(
+        issued
+            .cloud
+            .grant_requests()
+            .iter()
+            .all(|request| request.provider != anthropic)
+    );
+}
+
 /// Every name an assignment admitted in `cloud` blocks whatever it holds, each
 /// with a value of the service's own.
-const SERVICE_BLOCKED_VALUES: [(&str, &str); 15] = [
+const SERVICE_BLOCKED_VALUES: [(&str, &str); 22] = [
     ("GH_TOKEN", "service-value-of-gh-token"),
     ("GH_TOKEN_FILE", "/service/value-of-gh-token-file"),
     ("GITLAB_TOKEN", "service-value-of-gitlab-token"),
@@ -1325,7 +1479,20 @@ const SERVICE_BLOCKED_VALUES: [(&str, &str); 15] = [
         "/service/value-of-um-linear-token-file",
     ),
     ("ANTHROPIC_API_KEY", "service-value-of-anthropic-api-key"),
+    ("OPENAI_API_KEY", "service-value-of-openai-api-key"),
     ("CLAUDE_CONFIG_DIR", "/service/value-of-claude-config-dir"),
+    ("CLAUDE_CODE_USE_BEDROCK", "service-bedrock-selector"),
+    ("CLAUDE_CODE_USE_MANTLE", "service-mantle-selector"),
+    ("CLAUDE_CODE_USE_VERTEX", "service-vertex-selector"),
+    ("CLAUDE_CODE_USE_FOUNDRY", "service-foundry-selector"),
+    (
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "service-anthropic-aws-selector",
+    ),
+    (
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        "service-anthropic-google-cloud-selector",
+    ),
 ];
 
 /// Whether any of `lines` holds the service's value of a blocked name.

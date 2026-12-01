@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use useful_execution::{
-    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, EnvironmentSnapshot,
+    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, ClaudeCodeCloudProvider, EnvironmentSnapshot,
     USEFUL_RUNNER_CREDENTIAL_MODE,
 };
 
@@ -42,6 +42,7 @@ use crate::control_protocol::{
 use crate::telemetry;
 use blocked::AdmittedMode;
 use directory::LoginDirectory;
+use readiness::HostDeclarationReadiness;
 
 /// A token the runner keeps in a file of its own, a Claude Code login or a
 /// grant access token, is one line of at most this many printable
@@ -69,6 +70,7 @@ pub(crate) struct ServiceEnvironment {
     home: Option<OsString>,
     claude_config_dir: Option<OsString>,
     claude_code_oauth_token: bool,
+    pub(crate) selected_cloud_providers: Vec<ClaudeCodeCloudProvider>,
     codex_home: bool,
     /// The name of every variable the service carries.
     names: BTreeSet<OsString>,
@@ -77,7 +79,7 @@ pub(crate) struct ServiceEnvironment {
 impl ServiceEnvironment {
     /// The environment of a service whose variables are `variables`, for
     /// example `std::env::vars_os()`: the name of each, and the values of
-    /// `HOME` and `CLAUDE_CONFIG_DIR` alone.
+    /// `HOME` and `CLAUDE_CONFIG_DIR`, and which cloud providers have a nonempty selector.
     pub(crate) fn from_variables<I, Name, Value>(variables: I) -> Self
     where
         I: IntoIterator<Item = (Name, Value)>,
@@ -91,6 +93,17 @@ impl ServiceEnvironment {
                 environment.home = Some(value.into());
             } else if name == "CLAUDE_CONFIG_DIR" {
                 environment.claude_config_dir = Some(value.into());
+            } else if let Some(provider) =
+                ClaudeCodeCloudProvider::ALL.into_iter().find(|provider| {
+                    provider
+                        .selectors()
+                        .iter()
+                        .any(|selector| name == *selector)
+                })
+                && !value.into().is_empty()
+                && !environment.selected_cloud_providers.contains(&provider)
+            {
+                environment.selected_cloud_providers.push(provider);
             }
             environment.names.insert(name);
         }
@@ -151,6 +164,7 @@ static PROVIDES_NOTHING: ServiceEnvironment = ServiceEnvironment {
     home: None,
     claude_config_dir: None,
     claude_code_oauth_token: false,
+    selected_cloud_providers: Vec::new(),
     codex_home: false,
     names: BTreeSet::new(),
 };
@@ -517,6 +531,7 @@ pub(crate) fn offer_with_grant_tokens(
     process: &EnvironmentSnapshot,
     directory: Option<&LoginDirectory>,
     grant_tokens: Option<&grant_token::AssignmentGrantTokens>,
+    declarations: Vec<HostDeclarationReadiness>,
     mode: Option<CredentialMode>,
 ) -> Offer {
     let offered = offer(process, directory, AdmittedMode::of(mode, grant_tokens));
@@ -543,7 +558,13 @@ pub(crate) fn offer_with_grant_tokens(
         commands: CommandEnvironment {
             grant_tokens: added,
             step_resolver: grant_tokens.and_then(|tokens| {
-                step::StepResolver::new(process, directory, &offered.commands.mode, tokens)
+                step::StepResolver::new(
+                    process,
+                    directory,
+                    &offered.commands.mode,
+                    tokens,
+                    declarations,
+                )
             }),
             ..offered.commands
         },

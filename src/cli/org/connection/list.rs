@@ -1,6 +1,6 @@
 //! `useful org credential list`: the organization's connections to every provider in one
 //! list, each with the runners' authorizations in force for it, then the organization's
-//! tokens.
+//! tokens and host credential declarations.
 use std::io::{self, Write};
 
 use anyhow::Context;
@@ -8,14 +8,14 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::Value;
 use useful_api::{
-    GitHubFailure, GitHubInstallation, GitLabFailure, LinearConnection, LinearFailure,
-    ResourceFailure, SlackConnection, SlackFailure, UnreachableCategory,
+    GitHubFailure, GitHubInstallation, GitLabFailure, HostCredential, LinearConnection,
+    LinearFailure, ResourceFailure, SlackConnection, SlackFailure, UnreachableCategory,
 };
 use useful_human_auth::Deployment;
 
 use super::authorization::{self, InForce};
 use super::token::OrgTokens;
-use super::{github, gitlab, linear, slack};
+use super::{github, gitlab, host_credential, linear, slack};
 use crate::cli::account::grant::output as grant_output;
 use crate::cli::context::{self, OrgArgs};
 use crate::cli::integration_token::Tokens;
@@ -27,7 +27,7 @@ use crate::cli::{
 use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str =
-    "List the organization's integrations with their authorizations, and its token credentials";
+    "List organization integrations, token credentials and host credential declarations";
 /// The page size the paginated connection routes serve.
 const PAGE: i32 = 100;
 
@@ -119,6 +119,7 @@ struct Listed<'a> {
     unlisted: &'a [Unlisted],
     #[serde(rename = "tokenCredentials")]
     tokens: &'a Tokens,
+    host_credentials: &'a [HostCredential],
 }
 
 /// A provider's refusal of its list, written as that provider's own commands write it.
@@ -247,8 +248,7 @@ fn list(
         return refusal.write(deployment, organization, options);
     }
     let api_url = deployment.fingerprint().api_url();
-    // The authorizations and the tokens are read under the member's session alone: a service
-    // API key reaches neither.
+    // Authorizations, tokens and host credential declarations are read with a member's session.
     let session = options.authentication.kind() == PrincipalAuthenticationKind::HumanSession;
     let policy = options.http.transport_policy();
     let mut authorizable = items
@@ -268,22 +268,27 @@ fn list(
             }
         }
     }
-    // `--provider` keeps one provider's connections, and no token.
-    let tokens = if session && only.is_none() {
+    let (tokens, host_credentials) = if session && only.is_none() {
         let tokens = OrgTokens {
             deployment,
             policy,
             json: options.json,
             organization,
         };
-        match tokens.listed()? {
+        let tokens = match tokens.listed()? {
             Ok(tokens) => tokens,
             Err(failure) => {
                 return grant_output::report(api_url, &failure).write(api_url, options.json);
             }
-        }
+        };
+        let declarations = host_credential::HostCredentials::new(deployment, options, organization);
+        let host_credentials = match declarations.listed()? {
+            Ok(records) => records,
+            Err(failure) => return declarations.write_refusal(&failure, None, "list"),
+        };
+        (tokens, host_credentials)
     } else {
-        Tokens::default()
+        (Tokens::default(), Vec::new())
     };
     write_list(
         api_url,
@@ -291,6 +296,7 @@ fn list(
         &items,
         &unlisted,
         &tokens,
+        &host_credentials,
         options.json,
     )?;
     Ok(ExitCode::Success)
@@ -465,6 +471,7 @@ fn write_list(
     items: &[Item],
     unlisted: &[Unlisted],
     tokens: &Tokens,
+    host_credentials: &[HostCredential],
     json: bool,
 ) -> anyhow::Result<()> {
     if json {
@@ -476,6 +483,7 @@ fn write_list(
             items,
             unlisted,
             tokens,
+            host_credentials,
         })
         .context("write integration list");
     }
@@ -500,6 +508,9 @@ fn write_list(
         )?;
     }
     tokens.write_human(&mut output)?;
+    for record in host_credentials {
+        host_credential::write_record(&mut output, record)?;
+    }
     writeln!(output, "deployment: {deployment}")?;
     Ok(())
 }

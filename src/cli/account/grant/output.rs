@@ -1287,7 +1287,7 @@ impl Scope {
         match self {
             Self::Every => "✓ You already hold a credential of each provider.",
             Self::Workflows => {
-                "✓ You hold a credential of each provider the workflows call for, or the runner's host supplies it."
+                "✓ The providers these workflows call for are covered by credentials you hold or credentials available on the runner."
             }
         }
     }

@@ -785,6 +785,37 @@ fn show_of_a_service_shows_the_members_token_once_no_grant_of_it_is_found() {
 }
 
 #[test]
+fn show_names_reconnect_for_the_members_refused_anthropic_key() {
+    let mut token = mergify_token(1);
+    token["provider"] = serde_json::json!("anthropic");
+    token["state"] = serde_json::json!("needs_attention");
+    token["reason"] = serde_json::json!("refused");
+    let (server, _directory, credential) = prepared(vec![
+        page(&[], None),
+        json_http_response(
+            "200 OK",
+            serde_json::json!({"items": [
+                {"provider": "anthropic", "kind": "token", "displayName": "Anthropic"}
+            ]}),
+        ),
+        tokens(&[token]),
+    ]);
+    let shown = run(&server, &credential, &["show", "anthropic"]);
+    assert_eq!(
+        sent(server),
+        [LIST_FIRST_PAGE, READ_SERVED, LIST_MEMBER_TOKENS]
+    );
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("next action: reconnect:")
+                && line.contains("useful account credential reconnect anthropic")),
+        "{text}"
+    );
+}
+
+#[test]
 fn disconnect_erases_the_members_token_once_no_grant_of_its_service_is_found() {
     let mut answers = holding_token(mergify_token(1));
     answers.push(deleted());

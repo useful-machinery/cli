@@ -1,5 +1,10 @@
 use super::*;
-use crate::workflow::admission::{HarnessLoginObserver, HarnessLoginOutcome};
+use crate::workflow::admission::{
+    HarnessLoginObserver, HarnessLoginOutcome, StepCredentialEnvironment,
+    StepCredentialObservation, StepCredentialOutcome, StepCredentialRequest,
+    StepCredentialResolver,
+};
+use crate::workflow::document::IntegrationProvider;
 
 #[tokio::test]
 async fn committed_agent_steps_release_staging_while_a_dependent_step_runs() {
@@ -596,13 +601,18 @@ enum ScriptedEnd {
 }
 
 fn harness_error(class: &str) -> AgentFailureCause {
+    harness_error_with_reset(class, None)
+}
+
+fn harness_error_with_reset(class: &str, resets_at: Option<u64>) -> AgentFailureCause {
     use crate::workflow::agent::{
         AgentHarnessFailureDetail, CanonicalHarnessFailure, HarnessFailureDiagnostic,
     };
     AgentFailureCause::HarnessFailed {
         detail: AgentHarnessFailureDetail::Classified {
             canonical: CanonicalHarnessFailure::ModelError,
-            diagnostic: HarnessFailureDiagnostic::from_code(class, Some(401)),
+            diagnostic: HarnessFailureDiagnostic::from_code(class, Some(401))
+                .with_limit_reset(resets_at),
         },
     }
 }
@@ -616,6 +626,16 @@ async fn observed_harness_logins(
     observed: bool,
     end: ScriptedEnd,
 ) -> (RunOutcome, Vec<(String, HarnessLoginOutcome)>) {
+    observed_harness_outcome(source, environment, observed, None, end).await
+}
+
+async fn observed_harness_outcome(
+    source: &str,
+    environment: &[(&str, &str)],
+    observed: bool,
+    credentials: Option<Arc<RecordingStepCredentials>>,
+    end: ScriptedEnd,
+) -> (RunOutcome, Vec<(String, HarnessLoginOutcome)>) {
     let observer = Arc::new(RecordingLoginObserver::default());
     let cancellation = CancellationSource::new();
     let fixture = execution_fixture_with_context(
@@ -623,7 +643,7 @@ async fn observed_harness_logins(
         &[("prompt.md", b"start")],
         ResolvedInputs::default(),
         |execution_root| {
-            let context = fixture_execution_context(
+            let mut context = fixture_execution_context(
                 execution_root,
                 EnvironmentSnapshot::new(environment.iter().copied()),
                 cancellation.clone(),
@@ -631,10 +651,12 @@ async fn observed_harness_logins(
                 1024,
             );
             if observed {
-                context.with_harness_login_observer(observer.clone())
-            } else {
-                context
+                context = context.with_harness_login_observer(observer.clone());
             }
+            if let Some(resolver) = credentials {
+                context = context.with_step_credentials(resolver);
+            }
+            context
         },
     );
     let (adapter, mut control) = scripted_agent_dispatcher();
@@ -675,6 +697,166 @@ const LOGIN_ENVIRONMENT: &[(&str, &str)] = &[
     ("CODEX_HOME", "/logins/codex"),
     ("CLAUDE_CODE_OAUTH_TOKEN", "claude-login"),
 ];
+
+#[derive(Default)]
+struct RecordingStepCredentials {
+    requests: Mutex<Vec<StepCredentialRequest>>,
+    observations: Mutex<Vec<StepCredentialObservation>>,
+    is_key: bool,
+}
+
+impl StepCredentialResolver for RecordingStepCredentials {
+    fn resolve(
+        &self,
+        request: StepCredentialRequest,
+    ) -> std::io::Result<StepCredentialEnvironment> {
+        self.requests.lock().unwrap().push(request);
+        let codex_home = if self.is_key {
+            "/credentials/codex-key"
+        } else {
+            "/logins/codex"
+        };
+        Ok([
+            ("CODEX_HOME".into(), codex_home.into()),
+            ("ANTHROPIC_API_KEY".into(), "claude-key".into()),
+        ]
+        .into())
+    }
+
+    fn observe(&self, observation: StepCredentialObservation) -> bool {
+        self.observations.lock().unwrap().push(observation);
+        self.is_key
+    }
+}
+
+#[tokio::test]
+async fn a_coding_agent_reports_credential_failures_to_the_step_resolver() {
+    with_watchdog(async {
+        for (kind, provider, passthrough) in [
+            (
+                "claude_code",
+                IntegrationProvider::ClaudeCode,
+                "environmentPassthrough: [ANTHROPIC_API_KEY]\n",
+            ),
+            (
+                "codex",
+                IntegrationProvider::Codex,
+                "environmentPassthrough: [CODEX_HOME]\n",
+            ),
+        ] {
+            let source = agent_login_source(kind, passthrough, "");
+            let reset = Some(1_800_000_000);
+            for (class, resets_at, expected) in [
+                ("unauthorized", None, StepCredentialOutcome::Refused),
+                (
+                    "usage_limit_exceeded",
+                    reset,
+                    StepCredentialOutcome::Exhausted { resets_at: reset },
+                ),
+                (
+                    "billing_error",
+                    None,
+                    StepCredentialOutcome::Exhausted { resets_at: None },
+                ),
+            ] {
+                let resolver = Arc::new(RecordingStepCredentials {
+                    is_key: true,
+                    ..RecordingStepCredentials::default()
+                });
+                let (outcome, logins) = observed_harness_outcome(
+                    &source,
+                    LOGIN_ENVIRONMENT,
+                    true,
+                    Some(resolver.clone()),
+                    ScriptedEnd::Fail(harness_error_with_reset(class, resets_at)),
+                )
+                .await;
+
+                assert!(matches!(outcome, RunOutcome::Failed { .. }));
+                let requests = resolver.requests.lock().unwrap();
+                let [request] = requests.as_slice() else {
+                    panic!("expected one credential request, got {requests:?}");
+                };
+                assert_eq!(request.workflow_path, "workflow.yaml");
+                assert_eq!(request.step, "task");
+                assert_eq!(request.requirements[0].provider, provider);
+                assert_eq!(
+                    resolver.observations.lock().unwrap().as_slice(),
+                    [StepCredentialObservation {
+                        workflow_path: request.workflow_path.clone(),
+                        step: request.step.clone(),
+                        provider,
+                        outcome: expected,
+                    }],
+                    "{kind} {class}",
+                );
+                assert!(logins.is_empty(), "{kind} {class}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_resolved_native_login_keeps_its_acceptance_observation() {
+    with_watchdog(async {
+        let source = agent_login_source("codex", "environmentPassthrough: [CODEX_HOME]\n", "");
+        let resolver = Arc::new(RecordingStepCredentials::default());
+        let (outcome, logins) = observed_harness_outcome(
+            &source,
+            LOGIN_ENVIRONMENT,
+            true,
+            Some(resolver.clone()),
+            ScriptedEnd::Complete,
+        )
+        .await;
+
+        assert_eq!(outcome, RunOutcome::Succeeded);
+        assert_eq!(
+            resolver.observations.lock().unwrap().as_slice(),
+            [StepCredentialObservation {
+                workflow_path: "workflow.yaml".into(),
+                step: "task".into(),
+                provider: IntegrationProvider::Codex,
+                outcome: StepCredentialOutcome::Accepted,
+            }]
+        );
+        assert_eq!(
+            logins,
+            [("CODEX_HOME".to_owned(), HarnessLoginOutcome::Accepted)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_coding_agent_reports_nothing_if_only_another_provider_was_requested() {
+    with_watchdog(async {
+        let source = agent_login_source(
+            "codex",
+            "environmentPassthrough: [ANTHROPIC_API_KEY, CODEX_HOME]\n",
+            "    environmentPassthrough: [ANTHROPIC_API_KEY]\n",
+        );
+        let resolver = Arc::new(RecordingStepCredentials::default());
+        observed_harness_outcome(
+            &source,
+            LOGIN_ENVIRONMENT,
+            true,
+            Some(resolver.clone()),
+            ScriptedEnd::Fail(harness_error("unauthorized")),
+        )
+        .await;
+
+        let requests = resolver.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let [requirement] = requests[0].requirements.as_slice() else {
+            panic!("expected only the Claude Code requirement, got {requests:?}");
+        };
+        assert_eq!(requirement.provider, IntegrationProvider::ClaudeCode);
+        assert!(resolver.observations.lock().unwrap().is_empty());
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn a_codex_step_that_received_its_login_reports_only_acceptance_or_refusal() {
