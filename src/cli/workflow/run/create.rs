@@ -5111,6 +5111,9 @@ fn build_run_result(
         } else {
             Vec::new()
         };
+        let command_output = (kind == WorkflowRunStepKind::Command)
+            .then(|| diagnostics.command_output_for_state(id, &state))
+            .flatten();
         steps.push(WorkflowRunStep {
             id: id.clone(),
             role: WorkflowNodeRole::Step,
@@ -5118,9 +5121,7 @@ fn build_run_result(
             failure_policy,
             state,
             timing,
-            command_output: (kind == WorkflowRunStepKind::Command)
-                .then(|| diagnostics.get(id))
-                .flatten(),
+            command_output,
             recovery,
             invocations,
             failed_child: failed_children.remove(id),
@@ -5172,6 +5173,9 @@ fn build_run_result(
                 if recovery.is_some() {
                     return Err(invalid_terminal_result_error());
                 }
+                let command_output = (kind == WorkflowRunStepKind::Command)
+                    .then(|| diagnostics.command_output_for_state(id, &state))
+                    .flatten();
                 finalizers.push(WorkflowRunStep {
                     id: id.clone(),
                     role: WorkflowNodeRole::Finalizer,
@@ -5179,9 +5183,7 @@ fn build_run_result(
                     failure_policy,
                     state,
                     timing,
-                    command_output: (kind == WorkflowRunStepKind::Command)
-                        .then(|| diagnostics.get(id))
-                        .flatten(),
+                    command_output,
                     recovery: None,
                     invocations: if kind == WorkflowRunStepKind::Agent
                         && durable_invocations

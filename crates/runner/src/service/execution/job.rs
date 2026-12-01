@@ -491,6 +491,9 @@ impl ExecutionJob {
                         RunnerResultFailure::for_node("step_definition_missing", id)
                     })?,
                 );
+            let command_output = (kind == WorkflowRunStepKind::Command)
+                .then(|| diagnostics.command_output_for_state(id, &state))
+                .flatten();
             steps.push(WorkflowRunStep {
                 id: id.clone(),
                 role: WorkflowNodeRole::Step,
@@ -498,9 +501,7 @@ impl ExecutionJob {
                 failure_policy,
                 state,
                 timing: observer.step_timing(id),
-                command_output: (kind == WorkflowRunStepKind::Command)
-                    .then(|| diagnostics.get(id))
-                    .flatten(),
+                command_output,
                 recovery,
                 invocations: observer.invocations_for_step(id),
                 // The runner runs no child.
@@ -552,6 +553,9 @@ impl ExecutionJob {
                             id,
                         ));
                     }
+                    let command_output = (kind == WorkflowRunStepKind::Command)
+                        .then(|| diagnostics.command_output_for_state(id, &state))
+                        .flatten();
                     finalizers.push(WorkflowRunStep {
                         id: id.clone(),
                         role: WorkflowNodeRole::Finalizer,
@@ -559,9 +563,7 @@ impl ExecutionJob {
                         failure_policy,
                         state,
                         timing: observer.step_timing(id),
-                        command_output: (kind == WorkflowRunStepKind::Command)
-                            .then(|| diagnostics.get(id))
-                            .flatten(),
+                        command_output,
                         recovery: None,
                         invocations: observer.invocations_for_step(id),
                         failed_child: None,

@@ -7,7 +7,54 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
 
+use super::super::evidence::{FailureCode, FailureDetail};
 use super::*;
+
+#[test]
+fn command_output_requires_a_launched_command() {
+    let log = StepDiagnosticLog::default();
+    log.record(
+        "step".to_owned(),
+        ActionId {
+            transition_sequence: Default::default(),
+        },
+        CapturedDiagnosticStream::from_parts(*b"output", 0, true),
+        CapturedDiagnosticStream::from_parts(*b"", 0, true),
+    );
+    let captured = log.get("step").unwrap();
+
+    let start = StepState::<()>::Failed {
+        detail: FailureDetail::new(
+            FailurePhase::Start,
+            FailureCode::CommandLaunchNotFound,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    };
+    let condition = StepState::<()>::Failed {
+        detail: FailureDetail::json_pointer_missing("outputs.upstream.value", "/missing").unwrap(),
+    };
+    let execution = StepState::<()>::Failed {
+        detail: FailureDetail::new(
+            FailurePhase::Execution,
+            FailureCode::CommandExit,
+            None,
+            None,
+            None,
+            Some(3),
+        )
+        .unwrap(),
+    };
+    assert_eq!(log.command_output_for_state("step", &start), None);
+    assert_eq!(log.command_output_for_state("step", &condition), None);
+    assert_eq!(
+        log.command_output_for_state("step", &execution),
+        Some(captured)
+    );
+}
 
 struct ChunkedReader {
     bytes: Arc<[u8]>,

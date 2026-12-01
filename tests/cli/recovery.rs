@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -546,6 +547,53 @@ fn handler_launch_refusal_is_classified_like_a_step_command() {
     let view: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
     assert!(schema("schemas/workflow-view-result-v1.schema.json").is_valid(&view));
     assert_eq!(view["result"]["steps"][0], *step);
+}
+
+#[test]
+fn a_recheck_that_cannot_be_launched_publishes_without_the_earlier_output() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  verify:
+    kind: cmd
+    recovery: {retries: 1}
+    command:
+      argv: ["./target.sh"]
+"#,
+    );
+    let target = bundle.execution_root().join("target.sh");
+    fs::write(&target, "#!/bin/sh\necho first\nrm -- \"$0\"\nexit 3\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let run_directory = bundle.result("recheck-not-found");
+
+    let output = run(&json_run_args(&bundle, &run_directory));
+    assert_eq!(output.status.code(), Some(1));
+    let terminal: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{error}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    let step = &terminal["result"]["steps"][0];
+    assert_eq!(
+        step["detail"],
+        serde_json::json!({"phase": "start", "code": "command_launch_not_found"})
+    );
+    assert!(step.get("commandOutput").is_none(), "{step}");
+    assert_eq!(
+        step["recovery"]["termination"],
+        serde_json::json!({"kind": "exhausted", "executionNumber": 2})
+    );
+    let first_target = &step["invocations"][0];
+    assert_eq!(first_target["role"], "target");
+    let stdout = first_target["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["kind"] == "command_stdout")
+        .unwrap();
+    assert_eq!(stdout["stream"]["data"], "Zmlyc3QK");
 }
 
 // SC-WFRECOVERY-6, SC-WFRECOVERY-7

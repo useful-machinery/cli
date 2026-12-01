@@ -5144,6 +5144,87 @@ fn execution_root_rebinding_fails_default_and_nested_cwds_before_command_launch(
     }
 }
 
+#[test]
+fn a_command_that_cannot_be_launched_publishes_its_start_failure() {
+    let step = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    command:
+      argv: ["./missing-executable"]
+"#,
+    );
+    let finalizer = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    command:
+      argv: ["/bin/sh", "-c", "exit 0"]
+finalizers:
+  clean:
+    kind: cmd
+    command:
+      argv: ["./missing-finalizer"]
+"#,
+    );
+    let tree = TreeBundle::new(
+        r#"schemaVersion: 1
+programs: [scripts]
+steps:
+  work:
+    kind: cmd
+    command:
+      argv: ["dead-interpreter"]
+"#,
+    );
+    tree.write_program("scripts/dead-interpreter", "#!/no/such/interpreter\n");
+
+    let cases = [
+        (
+            step.result("missing-executable"),
+            "/result/steps/0",
+            run_bundle_as_json(&step, "missing-executable"),
+        ),
+        (
+            finalizer.result("missing-finalizer"),
+            "/result/finalization/finalizers/0",
+            run_bundle_as_json(&finalizer, "missing-finalizer"),
+        ),
+        (
+            tree.result("dead-interpreter"),
+            "/result/steps/0",
+            run(&tree.args(&tree.result("dead-interpreter"))),
+        ),
+    ];
+    for (destination, node_pointer, output) in cases {
+        assert_eq!(output.status.code(), Some(1), "{destination:?}");
+        let terminal: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "{destination:?}: {error}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        assert_eq!(terminal["outcome"], "failed");
+        let node = terminal.pointer(node_pointer).unwrap();
+        assert_eq!(
+            node["detail"],
+            serde_json::json!({"phase": "start", "code": "command_launch_not_found"})
+        );
+        assert!(node.get("commandOutput").is_none(), "{node}");
+        assert!(attempt_result(&destination).join("result.json").is_file());
+    }
+}
+
+fn run_bundle_as_json(bundle: &RunBundle, name: &str) -> Output {
+    let destination = bundle.result(name);
+    let mut args = bundle.args(&destination);
+    args.insert(args.len() - 1, "--json".to_owned());
+    run(&args)
+}
+
 /// The one diagnostic of a `--json` resolution rejection, checked against the run schema.
 fn resolution_rejection_diagnostic(bundle: &RunBundle, name: &str) -> serde_json::Value {
     let destination = bundle.result(name);

@@ -8,11 +8,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::JoinHandle;
 
 use super::agent::{AgentFailureCause, AgentInvocationIdentity};
+use super::evidence::FailurePhase;
 use super::observation::{
     CommandOutputClosedObservation, CommandOutputObservation, CommandOutputSource,
     ExecutionObservation, ExecutionObserver, SourceSequence,
 };
-use super::runtime::ActionId;
+use super::runtime::{ActionId, StepState};
 
 const READ_BUFFER_BYTES: usize = 8 * 1024;
 
@@ -152,7 +153,23 @@ impl StepDiagnosticLog {
             .cloned()
     }
 
-    pub fn get(&self, step: &str) -> Option<StepDiagnostic> {
+    /// Captured output for a command node in its terminal state.
+    pub fn command_output_for_state<Output>(
+        &self,
+        step: &str,
+        state: &StepState<Output>,
+    ) -> Option<StepDiagnostic> {
+        if matches!(
+            state,
+            StepState::Failed { detail }
+                if matches!(detail.phase, FailurePhase::Start | FailurePhase::Condition)
+        ) {
+            return None;
+        }
+        self.get(step)
+    }
+
+    pub(crate) fn get(&self, step: &str) -> Option<StepDiagnostic> {
         let recovery_handlers = lock_recovery_handlers(&self.recovery_handlers).clone();
         lock_entries(&self.entries).iter().rev().find_map(
             |((entry_step, invocation), diagnostic)| {
