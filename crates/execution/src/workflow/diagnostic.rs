@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{Future, ready};
 use std::io;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::agent::{AgentFailureCause, AgentInvocationIdentity};
+use super::coordinator::CoordinatorClock;
 use super::evidence::FailurePhase;
 use super::observation::{
     CommandOutputClosedObservation, CommandOutputObservation, CommandOutputSource,
@@ -16,6 +20,14 @@ use super::observation::{
 use super::runtime::{ActionId, StepState};
 
 const READ_BUFFER_BYTES: usize = 8 * 1024;
+const DIAGNOSTIC_DRAIN_GRACE: Duration = Duration::from_secs(1);
+const POST_RELEASE_DRAIN_LIMIT_BYTES: usize = 1024 * 1024;
+
+pub(super) async fn wait_for_diagnostic_grace(clock: &impl CoordinatorClock) {
+    let mut clock = clock.clone();
+    let deadline = clock.now() + DIAGNOSTIC_DRAIN_GRACE;
+    clock.wait_until(deadline).await;
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,10 +228,12 @@ impl StepDiagnosticLog {
         StandardOutput: AsyncRead + Unpin + Send + 'static,
         StandardError: AsyncRead + Unpin + Send + 'static,
     {
+        let (release, released) = watch::channel(());
         PendingStepDiagnostic {
             log: self.clone(),
             step: step.clone(),
             invocation,
+            release,
             standard_output: tokio::spawn(drain_stream(
                 standard_output,
                 maximum_stream_bytes,
@@ -227,6 +241,7 @@ impl StepDiagnosticLog {
                 invocation,
                 CommandOutputSource::StandardOutput,
                 observer.clone(),
+                released.clone(),
             )),
             standard_error: tokio::spawn(drain_stream(
                 standard_error,
@@ -235,6 +250,7 @@ impl StepDiagnosticLog {
                 invocation,
                 CommandOutputSource::StandardError,
                 observer,
+                released,
             )),
         }
     }
@@ -400,6 +416,7 @@ pub(super) struct PendingStepDiagnostic {
     log: StepDiagnosticLog,
     step: String,
     invocation: ActionId,
+    release: watch::Sender<()>,
     standard_output: JoinHandle<CapturedDiagnosticStream>,
     standard_error: JoinHandle<CapturedDiagnosticStream>,
 }
@@ -410,9 +427,17 @@ impl PendingStepDiagnostic {
         self.standard_error.abort();
     }
 
-    pub(super) async fn finish(self) {
-        let (standard_output, standard_error) =
-            tokio::join!(self.standard_output, self.standard_error);
+    pub(super) async fn finish(self, grace: impl Future<Output = ()>) {
+        let joined = async { tokio::join!(self.standard_output, self.standard_error) };
+        tokio::pin!(joined);
+        let (standard_output, standard_error) = tokio::select! {
+            biased;
+            streams = &mut joined => streams,
+            () = grace => {
+                let _ = self.release.send(());
+                joined.await
+            }
+        };
         self.log.record(
             self.step,
             self.invocation,
@@ -429,25 +454,41 @@ async fn drain_stream<Deadline, Observer>(
     invocation: ActionId,
     source: CommandOutputSource,
     observer: Observer,
+    mut released: watch::Receiver<()>,
 ) -> CapturedDiagnosticStream
 where
     Deadline: Send + 'static,
     Observer: ExecutionObserver<Deadline>,
 {
     let mut capture = DiagnosticStreamCapture::new(maximum_bytes);
-    let mut fully_drained = false;
     let mut sequence = SourceSequence::first();
     let mut buffer = [0_u8; READ_BUFFER_BYTES];
+    let mut remaining_after_release = None;
 
-    loop {
-        let read = match reader.read(&mut buffer).await {
-            Ok(0) => {
-                fully_drained = true;
-                break;
+    let fully_drained = loop {
+        let read = if let Some(remaining) = remaining_after_release {
+            let length = buffer.len().min(remaining);
+            tokio::select! {
+                biased;
+                // A cooperative scheduler yield can happen even while the pipe has data.
+                read = tokio::task::unconstrained(reader.read(&mut buffer[..length])) => read,
+                () = ready(()) => break true,
             }
+        } else {
+            tokio::select! {
+                biased;
+                _ = released.changed() => {
+                    remaining_after_release = Some(POST_RELEASE_DRAIN_LIMIT_BYTES);
+                    continue;
+                }
+                read = reader.read(&mut buffer) => read,
+            }
+        };
+        let read = match read {
+            Ok(0) => break true,
             Ok(read) => read,
             Err(failure) if failure.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => break false,
         };
         let bytes = Arc::<[u8]>::from(&buffer[..read]);
         capture.capture(&bytes);
@@ -463,7 +504,13 @@ where
             ))
             .await;
         sequence = sequence.next();
-    }
+        if let Some(remaining) = &mut remaining_after_release {
+            *remaining -= read;
+            if *remaining == 0 {
+                break false;
+            }
+        }
+    };
 
     observer
         .observe(ExecutionObservation::CommandOutputClosed(

@@ -29,6 +29,15 @@ pub(super) fn write_create(
             write_organization_success(deployment, "created", organization, json)?;
             Ok(ExitCode::Success)
         }
+        CreateOrganizationOutcome::Common(CommonOrganizationFailure::Forbidden) => write_failure(
+            deployment,
+            "forbidden",
+            None,
+            None,
+            "! To create an organization, contact hello@usefulmachinery.com.",
+            OutcomeClass::Forbidden,
+            json,
+        ),
         CreateOrganizationOutcome::Common(common) => write_common(
             deployment,
             common,

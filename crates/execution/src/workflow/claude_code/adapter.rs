@@ -165,8 +165,13 @@ where
                 })
                 .await;
         }
-        finish_agent_diagnostic_capture(invocation.diagnostic_session(), diagnostic, &outcome)
-            .await;
+        finish_agent_diagnostic_capture(
+            invocation.diagnostic_session(),
+            diagnostic,
+            &outcome,
+            &self.clock,
+        )
+        .await;
         outcome
     }
 }

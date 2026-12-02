@@ -264,11 +264,11 @@ impl StepFence {
     }
 
     /// Takes the fence exclusively without waiting, or returns `None` if it is held.
-    /// The returned file holds the exclusion until it is dropped.
-    pub fn try_exclude(&self) -> io::Result<Option<File>> {
+    /// The returned guard unlocks the fence when dropped.
+    pub fn try_exclude(&self) -> io::Result<Option<StepExclusion>> {
         let file = open_step_fence(&self.path)?;
         match FileExt::try_lock(&file) {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(StepExclusion { file })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
@@ -285,6 +285,20 @@ fn open_step_fence(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+/// Holds the step fence exclusively until dropped.
+pub struct StepExclusion {
+    file: File,
+}
+
+impl Drop for StepExclusion {
+    fn drop(&mut self) {
+        // A forked child can still hold a copy of this descriptor.
+        if let Err(error) = FileExt::unlock(&self.file) {
+            tracing::warn!(event = "step_fence_unlock_failed", kind = ?error.kind());
+        }
+    }
 }
 
 pub(crate) struct StepPass<'a> {
@@ -495,5 +509,23 @@ mod tests {
         assert!(fence.try_pass().unwrap().is_none());
         drop(exclusion);
         assert!(fence.try_pass().unwrap().is_some());
+    }
+
+    #[test]
+    fn disk_space_step_exclusion_unlocks_while_a_duplicate_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fence");
+        std::fs::write(&path, []).unwrap();
+        let fence = StepFence::open(path).unwrap();
+
+        let exclusion = fence.try_exclude().unwrap().unwrap();
+        let duplicate = exclusion.file.try_clone().unwrap();
+        drop(exclusion);
+
+        let pass = fence.try_pass().unwrap();
+        assert!(pass.is_some());
+        drop(pass);
+        assert!(fence.try_exclude().unwrap().is_some());
+        drop(duplicate);
     }
 }

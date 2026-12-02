@@ -93,6 +93,83 @@ fn selected_terminal_events_map_to_host_controls() {
     }
 }
 
+#[tokio::test]
+async fn terminal_input_reports_a_missed_resize_after_a_key() {
+    let key = Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('q'),
+        KeyModifiers::NONE,
+    ));
+    let mut events = futures_util::stream::iter([Ok(key)]).chain(futures_util::stream::pending());
+    let mut size_check = redraw_interval();
+    let surface_area = Rect::new(0, 0, 50, 24);
+    let read_window_size = || Ok(Rect::new(0, 0, 51, 24));
+
+    assert_eq!(
+        bounded_terminal_event(next_terminal_event(
+            &mut events,
+            &mut size_check,
+            read_window_size,
+            surface_area,
+        ))
+        .await,
+        Some(TerminalInputEvent::Quit),
+    );
+    assert_eq!(
+        bounded_terminal_event(next_terminal_event(
+            &mut events,
+            &mut size_check,
+            read_window_size,
+            surface_area,
+        ))
+        .await,
+        Some(TerminalInputEvent::Resize),
+    );
+}
+
+#[tokio::test]
+async fn terminal_input_waits_for_the_next_key_when_the_window_size_matches() {
+    let (release_key, wait_for_size_check) = oneshot::channel();
+    let release_key = std::cell::Cell::new(Some(release_key));
+    let mut events = futures_util::stream::once(Box::pin(async move {
+        wait_for_size_check.await.unwrap();
+        Ok(Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )))
+    }));
+    let mut size_check = redraw_interval();
+    let area = Rect::new(0, 0, 50, 24);
+    let read_window_size = || {
+        if let Some(release_key) = release_key.take() {
+            release_key.send(()).unwrap();
+        }
+        Ok(area)
+    };
+
+    assert_eq!(
+        bounded_terminal_event(next_terminal_event(
+            &mut events,
+            &mut size_check,
+            read_window_size,
+            area,
+        ))
+        .await,
+        Some(TerminalInputEvent::Down),
+    );
+}
+
+async fn bounded_terminal_event(
+    event: impl Future<Output = io::Result<TerminalInputEvent>>,
+) -> Option<TerminalInputEvent> {
+    let mut deadline = redraw_interval();
+    deadline.tick().await;
+    tokio::select! {
+        biased;
+        event = event => Some(event.unwrap()),
+        _ = deadline.tick() => None,
+    }
+}
+
 #[test]
 fn shifted_letters_no_binding_takes_map_to_their_character() {
     for (code, modifiers, expected) in [

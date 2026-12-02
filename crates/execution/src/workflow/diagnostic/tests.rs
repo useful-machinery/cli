@@ -1,3 +1,4 @@
+use std::future::{Future, pending, poll_fn, ready};
 use std::io;
 use std::num::NonZeroU64;
 use std::pin::Pin;
@@ -5,9 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWriteExt as _, ReadBuf};
+use tokio::sync::oneshot;
 
 use super::super::evidence::{FailureCode, FailureDetail};
+use super::super::observation::NoopExecutionObserver;
+use super::super::test_support::host_scaled_watchdog;
 use super::*;
 
 #[test]
@@ -122,9 +126,9 @@ async fn nontruncated_streams_preserve_raw_bytes_independently() {
         NonZeroU64::new(16).unwrap(),
         stdout_reader,
         stderr_reader,
-        crate::workflow::observation::NoopExecutionObserver,
+        NoopExecutionObserver,
     )
-    .finish()
+    .finish(pending())
     .await;
 
     let captured = log.get("step").unwrap();
@@ -174,6 +178,87 @@ async fn truncation_is_independent_chunk_invariant_and_drains_to_eof() {
     }
 }
 
+#[tokio::test]
+async fn a_capture_whose_writers_stay_open_ends_after_the_grace() {
+    let (stdout, mut stdout_writer) = tokio::io::duplex(1);
+    let (stderr, mut stderr_writer) = tokio::io::duplex(1);
+    let log = StepDiagnosticLog::default();
+    let capture = log.start_capture::<(), _, _, _>(
+        "step".to_owned(),
+        ActionId {
+            transition_sequence: Default::default(),
+        },
+        NonZeroU64::new(16).unwrap(),
+        stdout,
+        stderr,
+        NoopExecutionObserver,
+    );
+    stdout_writer.write_all(b"stdout").await.unwrap();
+    stderr_writer.write_all(b"stderr").await.unwrap();
+    let (release_grace, grace) = oneshot::channel();
+    let finish = capture.finish(async { grace.await.unwrap() });
+    tokio::pin!(finish);
+
+    poll_fn(|context| {
+        assert!(finish.as_mut().poll(context).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(log.get("step").is_none());
+
+    release_grace.send(()).unwrap();
+    host_scaled_watchdog("idle output capture", Duration::from_secs(1), finish).await;
+    let captured = log.get("step").unwrap();
+    assert_eq!(captured.standard_output().bytes(), b"stdout");
+    assert_eq!(captured.standard_error().bytes(), b"stderr");
+    assert!(captured.standard_output().fully_drained());
+    assert!(captured.standard_error().fully_drained());
+    drop((stdout_writer, stderr_writer));
+}
+
+#[tokio::test]
+async fn a_released_reader_whose_pipe_never_idles_is_cut_off() {
+    let limit = 1024 * 1024;
+    let (stdout, mut stdout_writer) = tokio::io::duplex(limit + 1);
+    let (stderr, _stderr_writer) = tokio::io::duplex(1);
+    let log = StepDiagnosticLog::default();
+    let capture = log.start_capture::<(), _, _, _>(
+        "step".to_owned(),
+        ActionId {
+            transition_sequence: Default::default(),
+        },
+        NonZeroU64::new(1).unwrap(),
+        stdout,
+        stderr,
+        NoopExecutionObserver,
+    );
+    let finish = capture.finish(ready(()));
+    tokio::pin!(finish);
+    poll_fn(|context| {
+        assert!(finish.as_mut().poll(context).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    // Keep more than the limit ready to read after the grace has ended.
+    stdout_writer
+        .write_all(&vec![b'x'; limit + 1])
+        .await
+        .unwrap();
+    host_scaled_watchdog("busy output capture", Duration::from_secs(1), finish).await;
+    let captured = log.get("step").unwrap();
+    let stdout = captured.standard_output();
+    assert!(!stdout.fully_drained());
+    assert_eq!(stdout.bytes(), b"x");
+    assert_eq!(
+        stdout
+            .truncation()
+            .map(DiagnosticTruncation::discarded_bytes),
+        Some(1024 * 1024 - 1)
+    );
+    drop(stdout_writer);
+}
+
 async fn capture_with_chunks(
     stdout: Arc<[u8]>,
     stderr: Arc<[u8]>,
@@ -191,9 +276,9 @@ async fn capture_with_chunks(
         NonZeroU64::new(5).unwrap(),
         stdout,
         stderr,
-        crate::workflow::observation::NoopExecutionObserver,
+        NoopExecutionObserver,
     )
-    .finish()
+    .finish(pending())
     .await;
     (log.get("step").unwrap(), stdout_eof, stderr_eof)
 }

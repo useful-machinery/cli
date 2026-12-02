@@ -6961,6 +6961,11 @@ fn try_step_exclusion(contender: &fs::File) -> rustix::io::Result<()> {
     )
 }
 
+fn release_step_exclusion(contender: fs::File) {
+    rustix::fs::flock(&contender, rustix::fs::FlockOperation::Unlock).unwrap();
+    drop(contender);
+}
+
 #[tokio::test]
 async fn a_step_pass_protects_a_command_and_a_finalizer_until_each_ends() {
     with_watchdog(async {
@@ -7065,7 +7070,7 @@ async fn a_step_pass_waits_for_reclaim_and_reads_the_gate_again_before_preparati
             }
             assert_eq!(last.state.steps["task"].state, StepState::Starting);
             assert!(!marker.exists());
-            drop(contender);
+            release_step_exclusion(contender);
             clock_control.advance_to(retry);
 
             assert_eq!(reads.recv().await, Some(DISK_LOW));
@@ -7163,7 +7168,7 @@ async fn a_workflow_step_pass_is_free_while_the_child_command_is_held_at_the_gat
             assert_eq!(clock_control.next_deadline().await, now + START_GATE_REREAD);
             assert!(!marker.exists());
             try_step_exclusion(&contender).unwrap();
-            drop(contender);
+            release_step_exclusion(contender);
             clock_control.release();
         };
         let (result, ()) = tokio::join!(execution, check_child);

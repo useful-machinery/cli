@@ -136,6 +136,7 @@ fn lower_bound_and_intervening_patches_retain_exact_versions() {
         ("1.2.0", COMPLETE_HELP),
         ("1.3.0", COMPLETE_HELP),
         ("1.6.1", COMPLETE_HELP),
+        ("1.7.0", COMPLETE_HELP),
     ] {
         let runner = FakeRunner {
             invocations: Mutex::new(Vec::new()),
@@ -266,7 +267,7 @@ fn capability_compatible_releases_above_the_untested_floor_remain_admitted() {
         CAPABILITY_PROBE_ARGUMENTS.map(str::to_owned).to_vec(),
     ];
     for version in [
-        "1.3.1", "1.4.0", "1.5.0", "1.6.0", "1.6.2", "1.7.0", "2.0.0",
+        "1.3.1", "1.4.0", "1.5.0", "1.6.0", "1.6.2", "1.7.1", "1.8.0", "2.0.0",
     ] {
         let (result, invocations) = validate_with(version, COMPLETE_HELP);
         let installation = result.unwrap();
@@ -283,12 +284,12 @@ fn capability_compatible_releases_above_the_untested_floor_remain_admitted() {
         assert_eq!(advisory.harness(), "Pi");
         assert_eq!(advisory.profile(), AgentCompatibilityProfile::PiJsonV1);
         assert_eq!(advisory.version(), version);
-        assert_eq!(advisory.qualification_version(), "1.6.1");
+        assert_eq!(advisory.qualification_version(), "1.7.0");
         let line = advisory.to_string();
-        assert!(line.contains(version) && line.contains("1.6.1"), "{line}");
+        assert!(line.contains(version) && line.contains("1.7.0"), "{line}");
     }
 
-    for version in ["1.6.1", "1.3.0", "0.99.1"] {
+    for version in ["1.7.0", "1.6.1", "1.3.0", "0.99.1"] {
         let (result, invocations) = validate_with(version, COMPLETE_HELP);
         let installation = result.unwrap();
         assert_eq!(
@@ -300,7 +301,7 @@ fn capability_compatible_releases_above_the_untested_floor_remain_admitted() {
     }
 
     let (result, invocations) = validate_with(
-        "1.7.0",
+        "1.8.0",
         &COMPLETE_HELP.replace("--approve, -a", "--permit, -p"),
     );
     assert_eq!(
@@ -308,13 +309,13 @@ fn capability_compatible_releases_above_the_untested_floor_remain_admitted() {
         Err(PiInstallationFailure::Unsupported(
             PiIncompatibility::Capability {
                 capability: PiCapability::InvocationScopedProjectTrust,
-                version: "1.7.0".to_owned(),
+                version: "1.8.0".to_owned(),
             }
         ))
     );
     assert_eq!(invocations, both_probes);
 
-    let (result, invocations) = validate_with("1.7.0-rc.1", COMPLETE_HELP);
+    let (result, invocations) = validate_with("1.8.0-rc.1", COMPLETE_HELP);
     assert_eq!(
         result,
         Err(PiInstallationFailure::Malformed {
@@ -343,8 +344,8 @@ fn version_fixtures_derive_the_qualification_by_the_admission_policy() {
     assert_eq!(anchor.qualification(), HarnessQualification::SupportedRange);
 
     let newer =
-        ValidatedPiInstallation::fixture_with_version(PathBuf::from("/pi"), (1, 7, 0), "1.7.0");
-    assert_eq!(newer.version().as_str(), "1.7.0");
+        ValidatedPiInstallation::fixture_with_version(PathBuf::from("/pi"), (1, 8, 0), "1.8.0");
+    assert_eq!(newer.version().as_str(), "1.8.0");
     assert_eq!(newer.qualification(), HarnessQualification::Untested);
     assert_eq!(newer.profile(), anchor.profile());
     assert_eq!(newer.capabilities(), anchor.capabilities());

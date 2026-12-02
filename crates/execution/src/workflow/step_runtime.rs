@@ -45,7 +45,7 @@ use super::coordinator::{
     CoordinatorClock, DriverOccurrence, DriverOccurrenceAcceptance, DriverOccurrenceClaim,
     DriverOccurrenceContent, OccurrenceDigestEncoder, OccurrenceSender, occurrence_channel,
 };
-use super::diagnostic::{PendingStepDiagnostic, StepDiagnosticLog};
+use super::diagnostic::{PendingStepDiagnostic, StepDiagnosticLog, wait_for_diagnostic_grace};
 use super::document::{IntegrationProvider, Output};
 use super::evidence::{FailedChild, PrimaryIssue};
 use super::execution_root::{
@@ -1605,7 +1605,7 @@ where
                 Ok(Err(mut failure)) => {
                     if let Some(mut launched) = failure.launched.take() {
                         let _ = launched.force_stop().await;
-                        launched.finish_resources().await;
+                        launched.finish_resources(&self.clock).await;
                     }
                 }
                 Err(_) => {}
@@ -1620,7 +1620,7 @@ where
             Ok(Err(mut failure)) => {
                 if let Some(mut launched) = failure.launched.take() {
                     let _ = launched.force_stop().await;
-                    launched.finish_resources().await;
+                    launched.finish_resources(&self.clock).await;
                 }
                 CommandLaunchBoundary::Failed(failure.failure)
             }
@@ -1670,7 +1670,7 @@ where
         };
         let Some(process_group) = launched.process_group().cloned() else {
             let _ = launched.force_stop().await;
-            launched.finish_resources().await;
+            launched.finish_resources(&self.clock).await;
             drop(context);
             return self
                 .settle_recovery_start_failure(
@@ -1700,7 +1700,7 @@ where
             }
             RecordLaunch::Gone => {
                 let _ = launched.force_stop().await;
-                launched.finish_resources().await;
+                launched.finish_resources(&self.clock).await;
                 drop(context);
                 return Ok(());
             }
@@ -1767,7 +1767,7 @@ where
                 }
             }
         };
-        launched.finish_resources().await;
+        launched.finish_resources(&self.clock).await;
         if context.release().is_err() {
             outcome = Err(RecoveryHandlerFailure::SettlementFailed);
         }
@@ -2034,7 +2034,7 @@ where
 
     async fn abandon_launched(&self, action: ActionId, launched: &mut LaunchedStepBody) {
         let _ = launched.force_stop().await;
-        launched.finish_resources().await;
+        launched.finish_resources(&self.clock).await;
         self.with_work(|work| work.abandon(action));
     }
 
@@ -2066,7 +2066,7 @@ where
         };
         let Some(process_group) = launched.process_group().cloned() else {
             let _ = launched.force_stop().await;
-            launched.finish_resources().await;
+            launched.finish_resources(&self.clock).await;
             return self
                 .settle_start_failure(
                     step,
@@ -2091,7 +2091,7 @@ where
             }
             RecordLaunch::Gone => {
                 let _ = launched.force_stop().await;
-                launched.finish_resources().await;
+                launched.finish_resources(&self.clock).await;
                 return Ok(());
             }
         }
@@ -2786,7 +2786,7 @@ where
             ),
         };
         let completion = self.claim_completion_occurrence(action, occurrence).await;
-        launched.finish_resources().await;
+        launched.finish_resources(&self.clock).await;
         self.finalize_claimed_completion(action, completion?).await
     }
 
@@ -2815,7 +2815,7 @@ where
                 }
             }
         }
-        launched.finish_resources().await;
+        launched.finish_resources(&self.clock).await;
         self.finish_cancellation(action, cancellation).await
     }
 
@@ -5441,14 +5441,14 @@ impl LaunchedStepBody {
         }
     }
 
-    async fn finish_resources(&mut self) {
+    async fn finish_resources(&mut self, clock: &impl CoordinatorClock) {
         let (diagnostic, inputs) = match self {
             Self::Command {
                 diagnostic, inputs, ..
             } => (diagnostic.take(), inputs.take()),
         };
         if let Some(diagnostic) = diagnostic {
-            diagnostic.finish().await;
+            diagnostic.finish(wait_for_diagnostic_grace(clock)).await;
         }
         drop(inputs);
     }

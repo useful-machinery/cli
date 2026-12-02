@@ -564,6 +564,37 @@ fn create_retries_one_ambiguous_failure_with_the_same_complete_request() {
 }
 
 #[test]
+fn create_forbidden_tells_the_founder_whom_to_contact() {
+    let response = organization_problem(
+        "403 Forbidden",
+        403,
+        "https://api.usefulmachinery.com/problems/forbidden",
+    );
+    let (server, _directory, _path, credential_path) =
+        prepared_organization_refresh(vec![response], TOKEN);
+    let environment =
+        deployment_environment_with_issuer(&server.api_url, &server.issuer, &credential_path);
+    let output = run_with_env(
+        &[
+            "org",
+            "create",
+            "--name",
+            "Acme Research",
+            "--allow-insecure-http",
+        ],
+        &environment,
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "! To create an organization, contact hello@usefulmachinery.com.\n"
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
 fn create_expected_outcomes_have_exact_json_and_exit_statuses() {
     let cases = [
         (

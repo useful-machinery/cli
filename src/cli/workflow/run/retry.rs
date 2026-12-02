@@ -8,8 +8,7 @@ use clap::Args;
 use useful_execution::{
     CONTROL_RETRY, CancellationSource, LocalRetryBeginError, LocalRetryOpen, NoConditions,
     PendingLocalRetry, RunState, WITHDRAWN_OUTCOME, WaitInspection, WaitKind, WorkflowRunOutput,
-    acquire_local_retry, admit_local_workflow, await_begin_gate, await_run_lock_gate, inspect_wait,
-    reconcile_current_result_publication,
+    acquire_local_retry, admit_local_workflow, await_begin_gate, inspect_wait,
 };
 
 use super::cloud_api::{RunWaitArgs, parse_continuation_step};
@@ -234,7 +233,17 @@ impl Command {
                     tokio::task::spawn_blocking(move || inspect_wait(&run_directory, &NoConditions))
                         .await
                         .map_err(anyhow::Error::new)?
-                        .map_err(anyhow::Error::new)?
+                };
+                let inspected = match inspected {
+                    Ok(probe) => probe,
+                    Err(error) => {
+                        return super::control::write_refusal(
+                            COMMAND,
+                            Some(&run_directory),
+                            &super::control::run_directory_invalid(&error),
+                            json,
+                        );
+                    }
                 };
                 let refuse = |refusal: &Refusal| {
                     super::control::write_refusal(
@@ -299,13 +308,9 @@ impl Command {
         // A signal reads the run's control journal from here on, before the attempt begins,
         // as `continue_run` does for a resume.
         let _journal = signal_task.watch(&run_directory);
+        let requested = run_directory.clone();
         let opened = match tokio::task::spawn_blocking(move || {
-            reconcile_current_result_publication(&run_directory).map_err(|error| {
-                anyhow::anyhow!("finalize workflow result publication: {error:?}")
-            })?;
-            // A test seam between the inspection and the lock; nothing outside `test-fixtures`.
-            await_run_lock_gate()?;
-            acquire_local_retry(&run_directory).map_err(anyhow::Error::new)
+            super::control::acquire_local_run(&requested, acquire_local_retry)
         })
         .await
         {
@@ -323,7 +328,7 @@ impl Command {
             }
             Err(error) => {
                 signal_task.abort();
-                return Err(error.into());
+                return error.report(COMMAND, &run_directory, json);
             }
         };
         // With no `--execution-root` the attempt runs where the previous one ran, which the

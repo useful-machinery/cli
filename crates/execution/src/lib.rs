@@ -32,7 +32,8 @@ pub use codex::{
 pub use disk_space::{
     DEFAULT_MINIMUM_FREE_DISK_BYTES, DiskSpace, MAXIMUM_MINIMUM_FREE_DISK_BYTES,
     RUNNER_DISK_GATE_ENVIRONMENT, RUNNER_STEP_FENCE_ENVIRONMENT, RunnerDiskGate,
-    RunnerDiskGateError, RunnerDiskStartGate, StepFence, format_bytes, read_disk_space,
+    RunnerDiskGateError, RunnerDiskStartGate, StepExclusion, StepFence, format_bytes,
+    read_disk_space,
 };
 pub use owned_tree::{
     Evicted, Eviction, RemovalError, allocated_tree_bytes, evict_least_recently_used,
@@ -152,7 +153,8 @@ pub use workflow::local_run::{
     live_running_steps, load_cloud_continuation_seed, locate_run, lock_holder,
     open_portable_record, portable_record_files, positioned_element, read_durable_record,
     read_local_run_status, read_run_file_bounded, read_run_file_tail, read_run_view,
-    replayed_nested_wait, restore_portable_record, retain_cloud_continuation_evidence, wait_child,
+    replayed_nested_wait, restore_portable_record, retain_cloud_continuation_evidence,
+    validate_local_run_records, wait_child,
 };
 pub use workflow::login_check::{
     HarnessLoginCheck, HarnessLoginCheckCause, HarnessLoginCheckStage, check_claude_code_login,

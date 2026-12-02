@@ -28,7 +28,7 @@ use crate::workflow::agent_process_driver::{
     self, StdioProcess, WriteDeadline, close_standard_input,
 };
 use crate::workflow::coordinator::CoordinatorClock;
-use crate::workflow::diagnostic::StepDiagnosticLog;
+use crate::workflow::diagnostic::{StepDiagnosticLog, wait_for_diagnostic_grace};
 use crate::workflow::observation::ExecutionObserver;
 use crate::workflow::result_validation::{
     AuthoritativeResultValidator, ProcessResultValidationWorker, ResultValidationDecision,
@@ -183,7 +183,9 @@ where
                 let mut process = process;
                 let _ = process.child.force_stop(process.process_group).await;
                 diagnostic.abort();
-                diagnostic.finish().await;
+                diagnostic
+                    .finish(wait_for_diagnostic_grace(&self.clock))
+                    .await;
                 return failed_agent_outcome(cause);
             }
         };
@@ -202,8 +204,13 @@ where
             },
         )
         .await;
-        finish_agent_diagnostic_capture(invocation.diagnostic_session(), diagnostic, &outcome)
-            .await;
+        finish_agent_diagnostic_capture(
+            invocation.diagnostic_session(),
+            diagnostic,
+            &outcome,
+            &self.clock,
+        )
+        .await;
         if let AgentOutcome::Failed(failure) = &outcome
             && let AgentFailureCause::HarnessSetupRejected { stage, message } = failure.cause()
         {

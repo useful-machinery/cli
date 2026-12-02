@@ -39,6 +39,9 @@ use crate::workflow::result_validation::{
     ResultValidationOutcome, ResultValidationWorker,
 };
 
+// Pi extracts this flag before parsing option values.
+const PI_AGENT_DIR_ARGUMENT: &str = "--agent-dir";
+
 #[derive(Clone, Default)]
 pub(crate) struct PiProfile;
 pub(crate) type PiJsonV1Adapter<
@@ -181,8 +184,13 @@ where
         )
         .await;
         let bridge_shutdown = shutdown_result_bridge(result_bridge).await;
-        finish_agent_diagnostic_capture(invocation.diagnostic_session(), diagnostic, &outcome)
-            .await;
+        finish_agent_diagnostic_capture(
+            invocation.diagnostic_session(),
+            diagnostic,
+            &outcome,
+            &self.clock,
+        )
+        .await;
         if let Err(error) = bridge_shutdown {
             self.diagnostics.record_adapter_error(
                 invocation.identity().step().to_owned(),
@@ -293,8 +301,9 @@ pub(super) fn prepare_launch(
                 "launch preparation",
                 "unavailable",
             ))?;
-    let staged_system_prompt =
-        (system_prompt.len() > MAXIMUM_INLINE_AGENT_INPUT_BYTES).then_some(system_prompt.as_str());
+    let staged_system_prompt = (system_prompt.len() > MAXIMUM_INLINE_AGENT_INPUT_BYTES
+        || system_prompt == PI_AGENT_DIR_ARGUMENT)
+        .then_some(system_prompt.as_str());
     let staged_message = if invocation.prompt().message().len() > MAXIMUM_INLINE_AGENT_INPUT_BYTES {
         Some(
             invocation
@@ -321,6 +330,12 @@ pub(super) fn prepare_launch(
         .native_configuration()
         .pi()
         .ok_or_else(|| AgentFailureCause::start_failure("harness profile", "mismatch"))?;
+    let model_argument = if config.model == PI_AGENT_DIR_ARGUMENT {
+        // Pi resolves model references case-insensitively.
+        "--AGENT-DIR"
+    } else {
+        config.model.as_str()
+    };
     let mut arguments = Vec::with_capacity(15_usize.saturating_add(invocation.attachments().len()));
     arguments.extend([
         OsString::from("--mode"),
@@ -337,7 +352,7 @@ pub(super) fn prepare_launch(
             .as_os_str()
             .to_owned(),
         OsString::from("--model"),
-        OsString::from(&config.model),
+        OsString::from(model_argument),
         OsString::from("--thinking"),
         OsString::from(config.thinking.as_str()),
         OsString::from("--append-system-prompt"),

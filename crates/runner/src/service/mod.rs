@@ -6021,8 +6021,8 @@ mod tests {
             config
                 .with_pi_installation(ValidatedPiInstallation::fixture_with_version(
                     PathBuf::from("/validated/pi"),
-                    (1, 7, 0),
-                    "1.7.0",
+                    (1, 8, 0),
+                    "1.8.0",
                 ))
                 .with_claude_code_installation(ValidatedClaudeCodeInstallation::fixture(
                     PathBuf::from("/validated/claude"),
@@ -6038,8 +6038,8 @@ mod tests {
         assert_eq!(untested.len(), 1);
         let record = untested[0];
         assert_eq!(record["um.harness.profile"], "PiJsonV1");
-        assert_eq!(record["um.harness.version"], "1.7.0");
-        assert_eq!(record["um.harness.qualification_version"], "1.6.1");
+        assert_eq!(record["um.harness.version"], "1.8.0");
+        assert_eq!(record["um.harness.qualification_version"], "1.7.0");
         assert_eq!(record["um.main"], false);
         let untested_index = names
             .iter()

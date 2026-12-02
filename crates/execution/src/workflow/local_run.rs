@@ -8065,6 +8065,15 @@ pub fn latest_attempt_failed(requested: &Path) -> Result<bool, LocalRunDirectory
         .is_some_and(|attempt| attempt.state == AttemptStateV1::WorkflowFailed))
 }
 
+/// Validates the run's immutable metadata and current state before result reconciliation.
+/// Acquisition reads and validates both records again under the run lock.
+pub fn validate_local_run_records(requested: &Path) -> Result<(), LocalRunDirectoryError> {
+    let (_, root) = open_run_root(requested)?;
+    let run = read_run(&root)?;
+    let state = read_state(&root)?;
+    validate_run_state_pair(&run, &state)
+}
+
 /// The latest child run of `step` under the run at `requested`, its run record's state and
 /// its fan-out element, or `None` before the step, or the element, has run a child. When
 /// the run record's `position` is `[<step>, {"item": n}]` it is the highest ordinal under

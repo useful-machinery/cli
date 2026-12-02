@@ -1,25 +1,59 @@
 use super::*;
 
 pub(super) struct TerminalInput {
-    pub(super) events: EventStream,
+    events: EventStream,
+    size_check: tokio::time::Interval,
 }
 
 impl TerminalInput {
     pub(super) fn new() -> Self {
+        let mut size_check = redraw_interval();
+        size_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             events: EventStream::new(),
+            size_check,
         }
     }
 
-    pub(super) async fn next_event(&mut self) -> io::Result<TerminalInputEvent> {
-        match self.events.next().await {
-            Some(Ok(event)) => Ok(terminal_input_event(event)),
-            Some(Err(error)) => Err(error),
-            None => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "terminal input closed",
-            )),
+    pub(super) async fn next_event(
+        &mut self,
+        surface_area: Rect,
+    ) -> io::Result<TerminalInputEvent> {
+        next_terminal_event(
+            &mut self.events,
+            &mut self.size_check,
+            selected_output_area,
+            surface_area,
+        )
+        .await
+    }
+}
+
+pub(super) async fn next_terminal_event(
+    events: &mut (impl futures_util::Stream<Item = io::Result<Event>> + Unpin),
+    size_check: &mut tokio::time::Interval,
+    read_window_size: impl Fn() -> io::Result<Rect>,
+    surface_area: Rect,
+) -> io::Result<TerminalInputEvent> {
+    let event = loop {
+        tokio::select! {
+            biased;
+            event = events.next() => break event,
+            _ = size_check.tick() => {
+                // Crossterm can drop a resize notification queued behind a key.
+                if read_window_size().is_ok_and(|area| area != surface_area) {
+                    return Ok(TerminalInputEvent::Resize);
+                }
+            }
         }
+    };
+    match event {
+        Some(Ok(event)) => Ok(terminal_input_event(event)),
+        Some(Err(error)) => Err(error),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "terminal input closed",
+        )),
     }
 }
 

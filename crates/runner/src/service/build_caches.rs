@@ -848,6 +848,7 @@ mod tests {
         assert_eq!(listed(&second).len(), 5);
         assert_eq!(listed(&third).len(), 5);
         assert!(capture.records().is_empty());
+        pass.unlock().unwrap();
         drop(pass);
 
         let result = reclaim();

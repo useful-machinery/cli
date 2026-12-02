@@ -10,9 +10,8 @@ use useful_execution::{
     ResolvedInputs, ResolvedWorkflow, RunState, UntestedHarnessAdvisory, ValidatedTree,
     WITHDRAWN_OUTCOME, WaitInspection, WaitProbe, WaitRecord, WorkflowRunOutput,
     WorkflowRunPresentationResult, acquire_local_continuation_bridged,
-    admit_local_continuation_workflow, await_begin_gate, await_run_lock_gate, inspect_wait,
-    latest_child_run, normalize_terminal_path, normalize_terminal_scalar, positioned_element,
-    read_local_run_status, reconcile_current_result_publication,
+    admit_local_continuation_workflow, await_begin_gate, inspect_wait, latest_child_run,
+    normalize_terminal_path, normalize_terminal_scalar, positioned_element, read_local_run_status,
     resolve_workflow_file_with_agent_profiles, superseded_rejection_message,
 };
 
@@ -327,25 +326,35 @@ pub(super) async fn continue_run(
     } else {
         Selection::Explicit(from_steps)
     };
+    let requested = run_directory.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        reconcile_current_result_publication(&run_directory)
-            .map_err(|error| anyhow::anyhow!("finalize workflow result publication: {error:?}"))?;
-        // A test seam between the probe and the lock; nothing outside `test-fixtures`.
-        await_run_lock_gate()?;
         // The bridge a chaining attempt carried is dropped once the run lock was tried, and on
         // every return before; the chained `begin` takes no controls lock.
-        acquire_local_continuation_bridged(&run_directory, bridge).map_err(anyhow::Error::new)
+        super::control::acquire_local_run(&requested, |requested| {
+            acquire_local_continuation_bridged(requested, bridge)
+        })
     })
-    .await
-    .map_err(anyhow::Error::new)??;
+    .await;
     let pending = match opened {
-        LocalContinuationOpen::Acquired(pending) => *pending,
-        LocalContinuationOpen::Rejected(rejection) => {
+        Ok(Ok(LocalContinuationOpen::Acquired(pending))) => *pending,
+        Ok(Ok(LocalContinuationOpen::Rejected(rejection))) => {
             signal_task.abort();
             return super::create::rejection_exit(
                 continuation_output(config, leaf, rejection.run_directory())
                     .render_retry_rejection(&rejection),
             );
+        }
+        Ok(Err(error)) => {
+            signal_task.abort();
+            return error.report(
+                command_name(leaf),
+                &run_directory,
+                config.mode() == useful_execution::PresentationMode::Json,
+            );
+        }
+        Err(error) => {
+            signal_task.abort();
+            return Err(anyhow::Error::new(error).into());
         }
     };
     // A withdrawal no process honored over the run's open latest attempt ends the run `withdrawn`
@@ -777,17 +786,29 @@ async fn probe(
     leaf: ExecutionLeaf,
 ) -> Result<Probed, super::super::super::CommandFailure> {
     let command = command_name(leaf);
-    let requested = requested.to_owned();
+    let inspection = {
+        let requested = requested.to_owned();
+        tokio::task::spawn_blocking(move || {
+            inspect_wait(&requested, &super::condition::Conditions::default())
+        })
+        .await
+        .map_err(anyhow::Error::new)?
+    };
     let WaitProbe {
         run_directory,
         attempt_number,
         inspection,
-    } = tokio::task::spawn_blocking(move || {
-        inspect_wait(&requested, &super::condition::Conditions::default())
-    })
-    .await
-    .map_err(anyhow::Error::new)?
-    .map_err(anyhow::Error::new)?;
+    } = match inspection {
+        Ok(probe) => probe,
+        Err(error) => {
+            return Ok(Probed::Finished(super::control::write_refusal(
+                command,
+                Some(requested),
+                &super::control::run_directory_invalid(&error),
+                config.mode() == useful_execution::PresentationMode::Json,
+            )));
+        }
+    };
     let refuse =
         |code: &'static str, message: &str| {
             Ok(Probed::Finished(super::create::rejection_exit(

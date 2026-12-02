@@ -573,13 +573,15 @@ impl TerminalBoundary for SystemTerminalBoundary {
         )?;
         self.surface = Some(TerminalSurface {
             terminal,
+            area,
             graph: None,
         });
         Ok(area)
     }
 
-    fn next_event(&mut self) -> impl Future<Output = io::Result<TerminalInputEvent>> + Send {
-        self.input.next_event()
+    async fn next_event(&mut self) -> io::Result<TerminalInputEvent> {
+        let area = self.surface_mut()?.area;
+        self.input.next_event(area).await
     }
 
     fn resize(&mut self) -> io::Result<Rect> {
@@ -606,6 +608,7 @@ impl WorkflowTerminalBoundary for SystemTerminalBoundary {
 
 pub(super) struct TerminalSurface {
     pub(super) terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    area: Rect,
     pub(super) graph: Option<DagLayout>,
 }
 
@@ -628,6 +631,7 @@ impl TerminalSurface {
     pub(super) fn resize(&mut self) -> io::Result<Rect> {
         let area = selected_output_area()?;
         self.terminal.resize(area)?;
+        self.area = area;
         Ok(area)
     }
 }

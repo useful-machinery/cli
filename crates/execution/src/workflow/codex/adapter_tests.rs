@@ -3620,6 +3620,12 @@ for line in sys.stdin:
         })
     elif method == "ping":
         send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+    elif method is not None and "id" in message:
+        send({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "error": {"code": -32601, "message": "Method not found"},
+        })
 "#,
         )
         .unwrap();

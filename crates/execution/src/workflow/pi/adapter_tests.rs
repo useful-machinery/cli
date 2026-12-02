@@ -54,6 +54,7 @@ use crate::workflow::test_support::{
 };
 
 const MAXIMUM_INPUT_BYTES: u64 = MAXIMUM_AGENT_PROMPT_BYTES;
+const DEFAULT_FIXTURE_MODEL: &str = "openai/gpt-5.6-sol";
 const TEST_WATCHDOG: Duration = Duration::from_secs(10);
 const RECORDED_CWD: &str = "/execution/worktree";
 const RESPONSE_SUCCESS: &str =
@@ -310,6 +311,7 @@ impl ProcessFixture {
             "worktree",
             AgentValueMode::None,
             ProcessGuardRegistry::default(),
+            DEFAULT_FIXTURE_MODEL,
         )
     }
 
@@ -321,6 +323,7 @@ impl ProcessFixture {
             "worktree",
             AgentValueMode::None,
             ProcessGuardRegistry::durable(Arc::new(AcceptingProcessGuardStore)),
+            DEFAULT_FIXTURE_MODEL,
         )
     }
 
@@ -337,6 +340,7 @@ impl ProcessFixture {
             "worktree",
             value_mode,
             ProcessGuardRegistry::default(),
+            DEFAULT_FIXTURE_MODEL,
         )
     }
 
@@ -353,6 +357,7 @@ impl ProcessFixture {
             declared_cwd,
             AgentValueMode::None,
             ProcessGuardRegistry::default(),
+            DEFAULT_FIXTURE_MODEL,
         )
     }
 
@@ -363,6 +368,7 @@ impl ProcessFixture {
         declared_cwd: &str,
         value_mode: AgentValueMode,
         process_guards: ProcessGuardRegistry,
+        model: &str,
     ) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let execution_root = temporary.path().join("execution");
@@ -586,7 +592,7 @@ impl ProcessFixture {
                 executable,
                 Arc::from("0.84.2"),
                 PiConfig {
-                    model: "openai/gpt-5.6-sol".to_owned(),
+                    model: model.to_owned(),
                     thinking: Thinking::XHigh,
                 },
             ),
@@ -1656,6 +1662,7 @@ async fn guarded_launch_and_durable_writes_leave_the_agent_executor() {
             ProcessGuardRegistry::durable(Arc::new(RecordingProcessGuardStore {
                 operation_threads: Arc::clone(&operation_threads),
             })),
+            DEFAULT_FIXTURE_MODEL,
         );
 
         let _run = run_success(fixture).await;
@@ -2193,6 +2200,42 @@ fn positional_transport_escape_preserves_every_adversarial_message() {
             Some(&OsString::from(format!("\n{message}")))
         );
     }
+}
+
+#[test]
+fn launch_escapes_agent_dir_token_in_model_and_system_prompt() {
+    let fixture = ProcessFixture::new_with_declared_cwd_and_value_mode(
+        "success",
+        "--agent-dir".to_owned(),
+        "message".to_owned(),
+        "worktree",
+        AgentValueMode::None,
+        ProcessGuardRegistry::default(),
+        "--agent-dir",
+    );
+    let plan = prepare_launch(&fixture.invocation).unwrap();
+    let arguments = plan.arguments();
+    assert!(!arguments.iter().any(|argument| argument == "--agent-dir"));
+    assert!(
+        arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--model" && pair[1] == "--AGENT-DIR")
+    );
+    assert!(arguments.windows(2).any(|pair| {
+        pair[0] == "--append-system-prompt"
+            && pair[1].as_encoded_bytes().starts_with(b"__scherzo_result_")
+    }));
+    assert_eq!(
+        fs::read(fixture.result_endpoint.join("system-prompt.md")).unwrap(),
+        b"--agent-dir"
+    );
+    let command = build_command(&fixture.invocation, &plan).unwrap();
+    let environment = command.as_std().get_envs().collect::<BTreeMap<_, _>>();
+    let agent_dir = std::ffi::OsStr::new("PI_CODING_AGENT_DIR");
+    assert_eq!(
+        environment[agent_dir],
+        Some(fixture.expected_environment[agent_dir].as_os_str()),
+    );
 }
 
 #[test]

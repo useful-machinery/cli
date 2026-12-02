@@ -11,6 +11,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use base64::Engine as _;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
 #[cfg(target_os = "linux")]
@@ -3606,10 +3607,10 @@ exports:
 fn run_two_pi_steps_and_claude(pi_version: &str) -> Output {
     let pi = PiFixture::with_execution(pi_version, COMPLETE_HELP, true, &response_pi_execution());
     let claude = ClaudeCodeFixture::with_execution(
-        "2.1.332 (Claude Code)",
+        "2.1.334 (Claude Code)",
         CLAUDE_CODE_COMPLETE_HELP,
         true,
-        &response_claude_code_execution_for_version("2.1.332"),
+        &response_claude_code_execution_for_version("2.1.334"),
     );
     let path = fixture_path_with_host_tools(&[pi.path_directory(), claude.path_directory()]);
     let bundle = RunBundle::new(&two_pi_steps_and_claude_source());
@@ -3639,22 +3640,22 @@ fn run_two_pi_steps_and_claude(pi_version: &str) -> Output {
 // SC-AGENT-6
 #[test]
 fn untested_harness_writes_one_stderr_advisory_per_selected_harness() {
-    let untested = run_two_pi_steps_and_claude("1.7.0");
+    let untested = run_two_pi_steps_and_claude("1.8.0");
     let stderr = String::from_utf8(untested.stderr).unwrap();
     let advisories = stderr
         .lines()
-        .filter(|line| line.contains("1.7.0") && line.contains("1.6.1"))
+        .filter(|line| line.contains("1.8.0") && line.contains("1.7.0"))
         .count();
     assert_eq!(advisories, 1, "stderr: {stderr}");
     assert!(
-        !stderr.lines().any(|line| line.contains("2.1.332")),
+        !stderr.lines().any(|line| line.contains("2.1.334")),
         "stderr: {stderr}"
     );
 
-    let qualified = run_two_pi_steps_and_claude("1.6.1");
+    let qualified = run_two_pi_steps_and_claude("1.7.0");
     let stderr = String::from_utf8(qualified.stderr).unwrap();
     assert!(
-        !stderr.lines().any(|line| line.contains("1.6.1")),
+        !stderr.lines().any(|line| line.contains("1.7.0")),
         "stderr: {stderr}"
     );
 }
@@ -3662,14 +3663,14 @@ fn untested_harness_writes_one_stderr_advisory_per_selected_harness() {
 fn untested_advisory_lines(output: &Output) -> usize {
     String::from_utf8_lossy(&output.stderr)
         .lines()
-        .filter(|line| line.contains("1.7.0") && line.contains("1.6.1"))
+        .filter(|line| line.contains("1.8.0") && line.contains("1.7.0"))
         .count()
 }
 
 // SC-AGENT-14
 #[test]
 fn retry_of_an_untested_harness_run_writes_the_advisory_once_more() {
-    let pi = PiFixture::with_execution("1.7.0", COMPLETE_HELP, true, &response_pi_execution());
+    let pi = PiFixture::with_execution("1.8.0", COMPLETE_HELP, true, &response_pi_execution());
     let path = fixture_path_with_host_tools(&[pi.path_directory()]);
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
@@ -4497,9 +4498,9 @@ export default function fixtureWrite(pi: ExtensionAPI): void {
 fn pinned_real_pi_runs_the_complete_mixed_value_and_export_dag() {
     let pinned_pi = std::env::var_os("USEFUL_PI_CONFORMANCE_EXECUTABLE")
         .map(PathBuf::from)
-        .filter(|path| path.to_string_lossy().ends_with("-pi-1.6.1/bin/pi"))
+        .filter(|path| path.to_string_lossy().ends_with("-pi-1.7.0/bin/pi"))
         .unwrap_or_else(|| {
-            panic!("USEFUL_PI_CONFORMANCE_EXECUTABLE must name the pinned Pi 1.6.1 executable")
+            panic!("USEFUL_PI_CONFORMANCE_EXECUTABLE must name the pinned Pi 1.7.0 executable")
         });
     let bundle = RunBundle::new(mixed_agent_source());
     for (path, text) in [
@@ -5636,6 +5637,74 @@ fn invalid_local_input_fails_before_resolution_presentation_or_publication() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("input is not valid UTF-8"));
     assert!(!destination.exists());
+}
+
+#[test]
+fn a_command_step_ends_while_a_new_session_descendant_holds_its_output() {
+    let python = python_executable();
+    let program = r#"
+import os
+from pathlib import Path
+import select
+
+print("command stdout", flush=True)
+ready_reader, ready_writer = os.pipe()
+if os.fork() != 0:
+    os.close(ready_writer)
+    raise SystemExit(0 if os.read(ready_reader, 1) else 1)
+
+os.close(ready_reader)
+os.setsid()
+release = os.open(os.environ["SURVIVOR_RELEASE"], os.O_RDONLY)
+pid_file = Path(os.environ["SURVIVOR_PID"])
+pid_file.write_text(str(os.getpid()))
+os.write(ready_writer, b"1")
+os.close(ready_writer)
+if not select.select([release], [], [], 60)[0]:
+    pid_file.with_suffix(".timed-out").touch()
+"#;
+    let argv = serde_json::json!([python, "-c", program]);
+    let bundle = RunBundle::new(&format!(
+        "schemaVersion: 1\nsteps:\n  detach:\n    kind: cmd\n    command:\n      argv: {argv}\n"
+    ));
+    let destination = bundle.result("detached-output");
+    let pid_file = bundle.initial_cwd().join("survivor.pid");
+    let release_path = bundle.initial_cwd().join("survivor-release.fifo");
+    mkfifo(&release_path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let mut release = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release_path)
+        .unwrap();
+    let mut args = bundle.args(&destination);
+    args.insert(args.len() - 1, "--json".to_owned());
+    let output = isolated_command(&args)
+        .env("SURVIVOR_PID", &pid_file)
+        .env("SURVIVOR_RELEASE", &release_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = &terminal["result"];
+    assert_eq!(result["outcome"], "succeeded");
+    let data = result["steps"][0]["commandOutput"]["stdout"]["data"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+        b"command stdout\n"
+    );
+    let descendant =
+        Pid::from_raw(fs::read_to_string(&pid_file).unwrap().parse().unwrap()).unwrap();
+    assert!(
+        !pid_file.with_extension("timed-out").exists(),
+        "output capture waited for the detached descendant to time out"
+    );
+    assert_eq!(test_kill_process(descendant), Ok(()));
+    release.write_all(b"release\n").unwrap();
 }
 
 #[test]

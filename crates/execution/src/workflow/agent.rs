@@ -17,6 +17,8 @@ use super::admission::{
 };
 use super::agent_diagnostics::AgentDiagnosticSession;
 use super::cancellation::CancellationFlag;
+use super::coordinator::CoordinatorClock;
+use super::diagnostic::{PendingStepDiagnostic, wait_for_diagnostic_grace};
 use super::document::IntegrationProvider;
 use super::execution_root::{AdmittedWorkingDirectory, WorkingDirectorySelectionFailure};
 use super::process_group::ProcessGuardRegistry;
@@ -1194,8 +1196,9 @@ pub(crate) fn failed_agent_outcome(cause: AgentFailureCause) -> AgentOutcome {
 
 pub(super) async fn finish_agent_diagnostic_capture(
     diagnostic_session: &AgentDiagnosticSession,
-    diagnostic: super::diagnostic::PendingStepDiagnostic,
+    diagnostic: PendingStepDiagnostic,
     outcome: &AgentOutcome,
+    clock: &impl CoordinatorClock,
 ) {
     diagnostic_session.retain_protocol_rejection_from(outcome);
     if matches!(
@@ -1205,7 +1208,7 @@ pub(super) async fn finish_agent_diagnostic_capture(
     ) {
         diagnostic.abort();
     }
-    diagnostic.finish().await;
+    diagnostic.finish(wait_for_diagnostic_grace(clock)).await;
 }
 
 pub(crate) fn check_agent_input_bound(

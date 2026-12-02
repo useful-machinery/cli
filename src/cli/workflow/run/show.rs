@@ -42,6 +42,8 @@ pub(super) const AFTER_HELP: &str = "RUN is a run directory, a run ID or a subje
 --attempt reads a run under the home; --wait and --timeout follow a Cloud run until it is final.";
 const COMMAND: &str = "useful workflow run show";
 const ATTEMPT_NOT_FOUND: &str = "attempt_not_found";
+pub(super) const RECONCILIATION_ERROR_MESSAGE: &str =
+    "The workflow result could not be finalized. Check the run directory and try again.";
 const STYLE_ACTIVE: &str = "38;2;137;180;250";
 const STYLE_SUCCESS: &str = "38;2;166;227;161";
 const STYLE_FAILURE: &str = "38;2;243;139;168";
@@ -137,7 +139,7 @@ impl Unread {
             Self::Reconciliation(run_directory, error) => (
                 Some(run_directory.as_path()),
                 reconciliation_error_code(error),
-                "The workflow result could not be finalized. Check the run directory and try again.",
+                RECONCILIATION_ERROR_MESSAGE,
             ),
             Self::Invalid(run_directory, message) => (
                 Some(run_directory.as_path()),
@@ -528,7 +530,7 @@ struct ErrorDetail<'a> {
     message: &'a str,
 }
 
-const fn reconciliation_error_code(error: &ArchivedAttemptLoadError) -> &'static str {
+pub(super) const fn reconciliation_error_code(error: &ArchivedAttemptLoadError) -> &'static str {
     match error {
         ArchivedAttemptLoadError::Operational(error) => operational_error_code(error.code),
         // A concurrent change to the selected attempt invalidated the

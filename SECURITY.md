@@ -157,8 +157,8 @@ project, home, Claude configuration, and XDG directories with a cleared child
 environment, inherited `PATH` only for launcher interpreter resolution, fixed update and
 nonessential-traffic disables, and deterministic no-color controls. It requires a
 canonical stable version in `>=2.1.234 <2.2.0`, or any stable version newer than
-`2.1.332`, and the closed non-model capabilities used by the production adapter. The
-repository's exact qualification package remains `2.1.332`; accepting the range does not
+`2.1.334`, and the closed non-model capabilities used by the production adapter. The
+repository's exact qualification package remains `2.1.334`; accepting the range does not
 claim exact-binary conformance for every release or host, and a newer release is admitted
 as untested, under the same isolation, launch identity check, and validation of every
 submitted result, without any qualification evidence. The validator does not read ambient `CLAUDE_CONFIG_DIR`, provider credentials, or native
@@ -168,8 +168,8 @@ Claude Code; or expose any of those values in doctor output.
 The operator-selected CodexAppServerV1 check applies the same first-executable,
 canonical-path, no-fallback rule to executable name `codex`. Its isolated version and
 generated-schema probes use fresh private native and XDG directories, accept only stable
-`>=0.147.0 <0.173.0` or, as untested, a stable release newer than `0.172.0`, and require the maintained App Server schema capability, including
-the ephemeral-thread contract. The exact repository qualification anchor is `0.172.0`;
+`>=0.147.0 <0.174.0` or, as untested, a stable release newer than `0.173.0`, and require the maintained App Server schema capability, including
+the ephemeral-thread contract. The exact repository qualification anchor is `0.173.0`;
 it does not substitute for the retained selected executable or prove an unexecuted host. The validator does not read ambient `CODEX_HOME`, provider
 credentials, or
 native configuration; start an App Server thread; query a provider; or expose any such

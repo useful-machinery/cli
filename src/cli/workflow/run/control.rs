@@ -10,13 +10,15 @@ use anyhow::{Context, anyhow};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use useful_execution::{
-    CancellationSource, ContinuingControl, ControlEvent, LocalRunDirectoryError, NoConditions,
-    ResolvedWorkflow, RunState, ValidatedStep, WaitInspection, WaitKind, WaitRecord,
-    WorkflowRunRecord, append_control, inspect_wait, normalize_terminal_path,
-    normalize_terminal_scalar, read_local_run_status, resolve_workflow_file,
+    ArchivedAttemptLoadError, CancellationSource, ContinuingControl, ControlEvent,
+    LocalRunDirectoryError, NoConditions, ResolvedWorkflow, RunState, ValidatedStep,
+    WaitInspection, WaitKind, WaitRecord, WorkflowRunRecord, append_control, await_run_lock_gate,
+    inspect_wait, normalize_terminal_path, normalize_terminal_scalar, read_local_run_status,
+    reconcile_current_result_publication, resolve_workflow_file, validate_local_run_records,
 };
 
 use super::super::{RUN_NOT_FOUND, RunAddressError};
+use super::show::{RECONCILIATION_ERROR_MESSAGE, reconciliation_error_code};
 use super::target::{Found, RunArg, Unfound};
 use crate::cli::context::OrgArgs;
 use crate::cli::{HttpOptions, PrincipalAuthenticationArgs};
@@ -409,6 +411,48 @@ pub(super) fn withdraw_pending() -> Refusal {
 /// resumed.
 pub(super) fn wait_resolved() -> Refusal {
     Standing::Abandoned.refusal("wait_resolved", Placed::Home)
+}
+
+pub(super) fn run_directory_invalid(error: &LocalRunDirectoryError) -> Refusal {
+    Refusal::new("run_directory_invalid", error.to_string())
+}
+
+pub(super) enum LocalAcquisitionError {
+    RunDirectory(LocalRunDirectoryError),
+    Publication(ArchivedAttemptLoadError),
+    RunLockGate(LocalRunDirectoryError),
+}
+
+impl LocalAcquisitionError {
+    pub(super) fn report(
+        self,
+        command: &'static str,
+        run_directory: &Path,
+        json: bool,
+    ) -> super::super::super::CommandResult {
+        let refusal = match self {
+            Self::RunDirectory(error) => run_directory_invalid(&error),
+            Self::Publication(error) => Refusal::new(
+                reconciliation_error_code(&error),
+                RECONCILIATION_ERROR_MESSAGE,
+            ),
+            Self::RunLockGate(error) => return Err(anyhow::Error::new(error).into()),
+        };
+        write_refusal(command, Some(run_directory), &refusal, json)
+    }
+}
+
+/// Validates the run records and reconciles any pending result before taking the run lock.
+pub(super) fn acquire_local_run<T>(
+    run_directory: &Path,
+    acquire: impl FnOnce(&Path) -> Result<T, LocalRunDirectoryError>,
+) -> Result<T, LocalAcquisitionError> {
+    validate_local_run_records(run_directory).map_err(LocalAcquisitionError::RunDirectory)?;
+    reconcile_current_result_publication(run_directory)
+        .map_err(LocalAcquisitionError::Publication)?;
+    // A test seam between the probe and the lock; nothing outside `test-fixtures`.
+    await_run_lock_gate().map_err(LocalAcquisitionError::RunLockGate)?;
+    acquire(run_directory).map_err(LocalAcquisitionError::RunDirectory)
 }
 
 /// Opens the run at `run_directory`: a run without a run record is

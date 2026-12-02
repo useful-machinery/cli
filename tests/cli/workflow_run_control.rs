@@ -132,6 +132,180 @@ pub(super) fn control_count(run: &Path) -> usize {
 }
 
 #[test]
+fn retry_and_resume_refuse_a_damaged_wait_record_and_change_nothing() {
+    let bundle = wait_tree();
+    let (run, terminal) = waiting_run(&bundle, "damaged-wait", "failed");
+    let wait_path = run.join("wait.json");
+    let relocated = run.join("relocated-wait.json");
+    fs::rename(&wait_path, &relocated).unwrap();
+    let mut unknown_member = terminal["wait"].clone();
+    unknown_member["unexpected"] = serde_json::json!(true);
+    let mut unknown_kind = terminal["wait"].clone();
+    unknown_kind["kind"] = serde_json::json!("unexpected");
+    let state = fs::read(run.join("state.json")).unwrap();
+    let record = fs::read(run.join("run.json")).unwrap();
+    for (damage, bytes) in [
+        ("truncated", Some(b"{".to_vec())),
+        (
+            "unknown-member",
+            Some(serde_json::to_vec(&unknown_member).unwrap()),
+        ),
+        (
+            "unknown-kind",
+            Some(serde_json::to_vec(&unknown_kind).unwrap()),
+        ),
+        ("symlink", None),
+    ] {
+        if let Some(bytes) = bytes {
+            fs::write(&wait_path, bytes).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&relocated, &wait_path).unwrap();
+        }
+        for leaf in ["resume", "retry"] {
+            let output = run_control(None, leaf, &run, &[]);
+            let document = refused(&output, leaf, "run_directory_invalid");
+            assert!(
+                document["diagnostics"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("wait.json"),
+                "{damage}, {leaf}: {document}"
+            );
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert_eq!(fs::read(run.join("state.json")).unwrap(), state);
+            assert_eq!(fs::read(run.join("run.json")).unwrap(), record);
+            assert_eq!(attempt_count(&run), 1);
+            assert!(!run.join("controls").exists());
+        }
+        fs::remove_file(&wait_path).unwrap();
+    }
+}
+
+fn failed_control_run(name: &str) -> (RunBundle, PathBuf) {
+    let bundle = RunBundle::new(
+        "schemaVersion: 1\nsteps:\n  fail:\n    kind: cmd\n    command: {argv: [\"false\"]}\n",
+    );
+    let run = bundle.result(name);
+    let mut initial = bundle.args(&run);
+    initial.insert(initial.len() - 1, "--json".to_owned());
+    let output = isolated_command(&initial).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    (bundle, fs::canonicalize(run).unwrap())
+}
+
+#[test]
+fn retry_and_resume_refuse_a_damaged_state_or_local_run_file_naming_it() {
+    let (_bundle, run) = failed_control_run("damaged-run");
+    let state_path = run.join("state.json");
+    let original_state = fs::read(&state_path).unwrap();
+    fs::write(&state_path, b"{").unwrap();
+
+    let assert_refuses_file = |output: &Output, leaf, path: &Path| {
+        let document = refused(output, leaf, "run_directory_invalid");
+        assert!(
+            document["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(path.to_str().unwrap()),
+            "{document}"
+        );
+    };
+    for args in [&["--from", "fail"][..], &["--all"], &[]] {
+        let output = run_control(None, "retry", &run, args);
+        assert_refuses_file(&output, "retry", &state_path);
+    }
+    let output = isolated_command(&["workflow".to_owned(), "run".to_owned(), "retry".to_owned()])
+        .arg(&run)
+        .args(["--from", "fail"])
+        .env("USER", OPERATOR)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("run_directory_invalid"), "{stderr}");
+    assert!(stderr.contains(state_path.to_str().unwrap()), "{stderr}");
+    assert!(!run.join("attempts/000002").exists());
+
+    fs::write(&state_path, original_state).unwrap();
+    let local_run_path = run.join("local-run.json");
+    fs::remove_file(&local_run_path).unwrap();
+    fs::write(&local_run_path, b"{").unwrap();
+    let output = run_control(None, "retry", &run, &["--from", "fail"]);
+    assert_refuses_file(&output, "retry", &local_run_path);
+
+    let bundle = wait_tree();
+    let (run, terminal) = waiting_run(&bundle, "damaged-state", "failed");
+    append_control(
+        &run,
+        &control(
+            &run,
+            "control.retry",
+            Some(&terminal["wait"]),
+            serde_json::json!({}),
+        ),
+    );
+    let state_path = run.join("state.json");
+    fs::write(&state_path, b"{").unwrap();
+    let output = run_control(None, "resume", &run, &[]);
+    assert_refuses_file(&output, "resume", &state_path);
+    assert_eq!(control_count(&run), 1);
+    assert_eq!(attempt_count(&run), 1);
+}
+
+#[test]
+fn retry_refuses_a_pending_publication_it_cannot_finish() {
+    struct RestoreRunDirectoryPermissions<'a>(&'a Path);
+
+    impl Drop for RestoreRunDirectoryPermissions<'_> {
+        fn drop(&mut self) {
+            fs::set_permissions(self.0, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let (_bundle, run) = failed_control_run("pending-publication");
+    let state_path = run.join("state.json");
+    let mut state = read_json(&state_path);
+    state["attempts"][0]["result"] =
+        serde_json::json!({"status": "not_published", "reason": "publication_pending"});
+    let mut state_bytes = serde_json::to_vec_pretty(&state).unwrap();
+    state_bytes.push(b'\n');
+    fs::write(&state_path, &state_bytes).unwrap();
+
+    {
+        let _restore_permissions = RestoreRunDirectoryPermissions(&run);
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o555)).unwrap();
+        for args in [&["--from", "fail"][..], &["--all"], &[]] {
+            let output = run_control(None, "retry", &run, args);
+            refused(&output, "retry", "publication_finalization_failed");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+        }
+        let output =
+            isolated_command(&["workflow".to_owned(), "run".to_owned(), "retry".to_owned()])
+                .arg(&run)
+                .args(["--from", "fail"])
+                .env("USER", OPERATOR)
+                .output()
+                .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("publication_finalization_failed"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+    }
+
+    fs::write(run.join("attempts/000001/result/result.json"), b"invalid").unwrap();
+    let output = run_control(None, "retry", &run, &["--from", "fail"]);
+    refused(&output, "retry", "published_result_invalid");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+}
+
+#[test]
 #[cfg_attr(
     not(feature = "candidate-checkpoints"),
     ignore = "requires workflow qualification checkpoints"

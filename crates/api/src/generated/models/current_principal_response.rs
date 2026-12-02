@@ -23,6 +23,9 @@ pub struct CurrentPrincipalResponse {
     /// Trusted playbook actions relevant to the represented caller and state.
     #[serde(rename = "actions", skip_serializing_if = "Option::is_none")]
     pub actions: Option<Vec<serde_json::Value>>,
+    /// Present and true only when the session may use the deployment's private operator tools.
+    #[serde(rename = "operatorSession", skip_serializing_if = "Option::is_none")]
+    pub operator_session: Option<bool>,
 }
 
 impl CurrentPrincipalResponse {
@@ -31,6 +34,7 @@ impl CurrentPrincipalResponse {
         CurrentPrincipalResponse {
             principal: Box::new(principal),
             actions: None,
+            operator_session: None,
         }
     }
 }

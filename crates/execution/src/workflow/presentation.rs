@@ -3647,8 +3647,8 @@ mod untested_advisory_tests {
         let advisories = [
             ValidatedPiInstallation::fixture_with_version(
                 PathBuf::from("/bin/pi"),
-                (1, 7, 0),
-                "1.7.0",
+                (1, 8, 0),
+                "1.8.0",
             )
             .untested_advisory()
             .unwrap(),
@@ -3669,7 +3669,7 @@ mod untested_advisory_tests {
         assert_eq!(lines.len(), 2, "{output}");
         assert!(output.ends_with('\n'));
         for (line, (version, qualification)) in
-            lines.iter().zip([("1.7.0", "1.6.1"), ("2.2.0", "2.1.332")])
+            lines.iter().zip([("1.8.0", "1.7.0"), ("2.2.0", "2.1.334")])
         {
             assert!(
                 line.contains(version) && line.contains(qualification),
