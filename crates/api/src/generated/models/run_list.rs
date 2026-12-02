@@ -21,10 +21,21 @@ pub struct RunList {
     pub items: Vec<models::RunListItem>,
     #[serde(rename = "nextCursor", deserialize_with = "Option::deserialize")]
     pub next_cursor: Option<String>,
+    /// Present for statusBucket requests, with empty groups omitted.
+    #[serde(rename = "statusGroups", skip_serializing_if = "Option::is_none")]
+    pub status_groups: Option<Vec<models::RunStatusGroup>>,
+    /// Visible members attributed to at least one run in the organization, returned for statusBucket=all regardless of filters.
+    #[serde(rename = "actorOptions", skip_serializing_if = "Option::is_none")]
+    pub actor_options: Option<Vec<models::RunActorOption>>,
 }
 
 impl RunList {
     pub fn new(items: Vec<models::RunListItem>, next_cursor: Option<String>) -> RunList {
-        RunList { items, next_cursor }
+        RunList {
+            items,
+            next_cursor,
+            status_groups: None,
+            actor_options: None,
+        }
     }
 }

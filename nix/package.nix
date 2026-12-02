@@ -257,7 +257,8 @@ let
       cargo-nextest
       git
       python3
-    ];
+    ]
+    ++ lib.optionals stdenv.hostPlatform.isDarwin [ darwin.ps ];
     # The candidate builds its HTTP client before reading local runs.
     env =
       certificateEnv

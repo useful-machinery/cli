@@ -1186,6 +1186,8 @@ pub fn list_runs(
     project_id: Option<&str>,
     definition_id: Option<&str>,
     state_group: Option<&str>,
+    status_bucket: Option<&str>,
+    actor_principal_id: Option<&str>,
     created_after: Option<String>,
     integration_context: Option<Vec<String>>,
 ) -> Result<models::RunList, Error<ListRunsError>> {
@@ -1196,6 +1198,8 @@ pub fn list_runs(
     let p_query_project_id = project_id;
     let p_query_definition_id = definition_id;
     let p_query_state_group = state_group;
+    let p_query_status_bucket = status_bucket;
+    let p_query_actor_principal_id = actor_principal_id;
     let p_query_created_after = created_after;
     let p_query_integration_context = integration_context;
 
@@ -1220,6 +1224,12 @@ pub fn list_runs(
     }
     if let Some(ref param_value) = p_query_state_group {
         req_builder = req_builder.query(&[("stateGroup", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_status_bucket {
+        req_builder = req_builder.query(&[("statusBucket", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_actor_principal_id {
+        req_builder = req_builder.query(&[("actorPrincipalId", &param_value.to_string())]);
     }
     if let Some(ref param_value) = p_query_created_after {
         req_builder = req_builder.query(&[("createdAfter", &param_value.to_string())]);
