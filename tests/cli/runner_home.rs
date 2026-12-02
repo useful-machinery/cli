@@ -1,9 +1,10 @@
 use super::*;
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::PathBuf;
 
+use super::assignment::{complete_records, wait_for_logged_record};
 use super::runner_agent_login::{
     READY_CODEX, SYNC, SYNC_REQUEST, ScriptedControlSocket, synced_response,
 };
@@ -16,10 +17,11 @@ use super::runner_status::{
     CONNECTED_STATUS, STATUS_REQUEST, ServeStatusFixture, enrolled_state_document,
     write_status_config_at,
 };
+use super::workflow_definition::schema;
 
 const HOME: &str = "HOME";
 
-fn mode(path: &Path) -> u32 {
+pub(super) fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path)
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
         .mode()
@@ -231,7 +233,7 @@ fn serve_on_an_empty_home_initializes_it_and_says_the_host_is_not_enrolled() {
         }
 
         let output = serve_with_homes(&[], useful_home, home_variable, &empty_path)
-            .output()
+            .candidate_output()
             .unwrap();
 
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -252,7 +254,7 @@ fn serve_on_an_empty_home_initializes_it_and_says_the_host_is_not_enrolled() {
     let working_directory = tempfile::tempdir().unwrap();
     let output = serve_with_homes(&[], None, None, &empty_path)
         .current_dir(working_directory.path())
-        .output()
+        .candidate_output()
         .unwrap();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -261,6 +263,164 @@ fn serve_on_an_empty_home_initializes_it_and_says_the_host_is_not_enrolled() {
         assert!(stderr.contains(named), "{named}: {stderr}");
     }
     assert!(names(working_directory.path()).is_empty());
+}
+
+#[test]
+fn a_second_serve_keeps_the_initialized_homes_layout_modes_and_bytes() {
+    let home = ServeHome::new();
+    let first = home.serve_command(&[]).candidate_output().unwrap();
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert_initialized(&home.useful_home());
+    let work = home.runner().join("work");
+    let marker = work.join("kept");
+    fs::write(&marker, b"preexisting work").unwrap();
+    fs::set_permissions(&marker, Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(home.useful_home(), Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&work, Permissions::from_mode(0o750)).unwrap();
+
+    let config = home.runner().join("config.json");
+    let directories = [home.useful_home(), home.runner(), work];
+    let directory_names = directories.each_ref().map(|path| names(path));
+    let files = [&config, &marker];
+    let file_contents = files.map(|path| fs::read(path).unwrap());
+
+    let second = home.serve_command(&[]).candidate_output().unwrap();
+
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert_eq!(
+        directories.each_ref().map(|path| names(path)),
+        directory_names
+    );
+    assert_eq!(
+        directories.each_ref().map(|path| mode(path)),
+        [0o755, 0o700, 0o750]
+    );
+    assert_eq!(files.map(|path| mode(path)), [0o600, 0o640]);
+    assert_eq!(files.map(|path| fs::read(path).unwrap()), file_contents);
+}
+
+#[test]
+fn serve_initializes_a_relative_useful_home_with_absolute_paths() {
+    let home = ServeHome::new();
+    let output = home
+        .serve_command(&[])
+        .current_dir(home.root.path())
+        .env(USEFUL_HOME_VARIABLE, "useful")
+        .candidate_output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_initialized(&home.useful_home());
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.runner().join("config.json")).unwrap()).unwrap();
+    schema("runner-operator-config-v1.schema.json")
+        .validate(&config)
+        .unwrap();
+    let runner = home.useful_home().canonicalize().unwrap().join("runner");
+    for (key, name) in [
+        ("runnerStatePath", "state.json"),
+        ("controlSocketPath", "control.sock"),
+        ("workRoot", "work"),
+    ] {
+        let path = Path::new(config[key].as_str().unwrap());
+        assert!(path.is_absolute(), "{key}: {}", path.display());
+        assert_eq!(path, runner.join(name), "{key}");
+    }
+}
+
+#[test]
+fn serve_names_an_unsafe_runner_directory_and_keeps_it_unchanged() {
+    for kind in ["file", "link", "public directory"] {
+        let home = ServeHome::new();
+        let target = home.root.path().join("target");
+        let runner = home.runner();
+        fs::create_dir(home.useful_home()).unwrap();
+        match kind {
+            "file" => fs::write(&runner, b"existing file").unwrap(),
+            "link" => {
+                fs::create_dir(&target).unwrap();
+                fs::set_permissions(&target, Permissions::from_mode(0o700)).unwrap();
+                symlink(&target, &runner).unwrap();
+            }
+            _ => {
+                fs::create_dir(&runner).unwrap();
+                fs::set_permissions(&runner, Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let before = mode(&runner);
+
+        let output = home.serve_command(&[]).candidate_output().unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{kind}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(runner.to_str().unwrap()),
+            "{kind}: {stderr}"
+        );
+        assert!(!stderr.contains("config.json"), "{kind}: {stderr}");
+        assert!(!stderr.contains("--join-key-file"), "{kind}: {stderr}");
+        assert_eq!(
+            names(&home.useful_home()),
+            BTreeSet::from(["runner".into()])
+        );
+        assert_eq!(mode(&runner), before);
+        match kind {
+            "file" => assert_eq!(fs::read(&runner).unwrap(), b"existing file"),
+            "link" => {
+                assert_eq!(fs::read_link(&runner).unwrap(), target);
+                assert!(names(&target).is_empty());
+                assert_eq!(mode(&target), 0o700);
+            }
+            _ => assert!(names(&runner).is_empty()),
+        }
+    }
+}
+
+#[test]
+fn serve_refuses_a_home_configuration_that_is_a_link_or_directory() {
+    for link in [false, true] {
+        let witness = ConnectionWitness::new();
+        let home = ServeHome::new();
+        home.write_development_config(&home.state());
+        home.write_enrolled_state(&witness.url);
+        let config = home.runner().join("config.json");
+        let target = home.root.path().join("operator-config.json");
+        let bytes = fs::read(&config).unwrap();
+        fs::rename(&config, &target).unwrap();
+        if link {
+            symlink(&target, &config).unwrap();
+        } else {
+            fs::create_dir(&config).unwrap();
+        }
+        let before = names(&home.runner());
+
+        let mut serve = home.serve(&[]);
+        assert!(witness.next_connection(&mut serve).is_none());
+        let (exit, stderr) = serve.wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(config.to_str().unwrap()), "{stderr}");
+        assert_eq!(names(&home.runner()), before);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        if link {
+            assert_eq!(fs::read_link(&config).unwrap(), target);
+        } else {
+            assert!(names(&config).is_empty());
+        }
+    }
+}
+
+#[test]
+fn serve_accepts_a_configuration_naming_the_homes_state_through_a_link() {
+    let witness = ConnectionWitness::new();
+    let home = ServeHome::new();
+    let alias = home.root.path().join("alias");
+    symlink(home.useful_home(), &alias).unwrap();
+    home.write_development_config(&alias.join("runner/state.json"));
+    let (bearer, state) = home.write_enrolled_state(&witness.url);
+
+    assert_eq!(connection_bearer(home.serve(&[]), &witness), bearer);
+    assert_eq!(fs::read(home.state()).unwrap(), state);
 }
 
 #[test]
@@ -296,18 +456,6 @@ fn serve_without_a_configuration_connects_with_the_homes_enrolled_state() {
 
     assert_eq!(connection_bearer(home.serve(&[]), &witness), bearer);
     assert_eq!(fs::read(home.state()).unwrap(), state);
-}
-
-/// The records of `log`'s complete lines: a line still being written is not
-/// one.
-fn complete_records(log: &[u8]) -> impl Iterator<Item = serde_json::Value> + '_ {
-    let complete = log
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(&[][..], |end| &log[..end]);
-    complete
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
 }
 
 /// Waits, once `witness` has seen `serve` connect, until the home's log holds
@@ -367,27 +515,6 @@ fn serve_appends_its_records_to_the_homes_log_whatever_happens_to_standard_error
     assert_eq!(boots.len(), 2, "{boots:?}");
 }
 
-/// Waits for the home's log to hold a complete record named `name`, answering
-/// the first; panics once `serve` has exited.
-fn wait_for_logged_record(
-    home: &ServeHome,
-    serve: &mut ServeProcess,
-    name: &str,
-) -> serde_json::Value {
-    poll_until(
-        &format!("a logged {name} record"),
-        || {
-            if let Some(status) = serve.exited() {
-                panic!("Runner Serve exited {status} before writing {name}");
-            }
-            let bytes = fs::read(home.log()).unwrap_or_default();
-            complete_records(&bytes).find(|record| record["event.name"] == name)
-        },
-        Option::is_some,
-    )
-    .unwrap()
-}
-
 // A runner whose configuration names a minimum no disk reaches writes the `low` record
 // of its first reading, with that minimum, as it starts.
 #[test]
@@ -399,7 +526,7 @@ fn serve_records_its_disk_low_against_the_configured_minimum_as_it_starts() {
     home.write_enrolled_state(&witness.url);
 
     let mut serve = home.serve(&[]);
-    let record = wait_for_logged_record(&home, &mut serve, "runner.disk_space");
+    let record = wait_for_logged_record(&home.log(), &mut serve, "runner.disk_space");
     serve.stop();
 
     assert_eq!(record["um.disk.state"], "low", "{record}");
@@ -561,7 +688,13 @@ fn two_homes_serve_at_once_and_a_second_serve_on_one_home_is_refused() {
 
     let (exit, stderr) = homes[0].serve(&[]).wait_for_exit();
 
-    assert!(!exit.success(), "{stderr}");
+    assert_eq!(exit.code(), Some(5), "{stderr}");
+    assert!(
+        complete_records(&fs::read(homes[0].log()).unwrap()).any(|record| {
+            record["event.name"] == "runner.work_root" && record["error.type"] == "work_root_in_use"
+        }),
+        "{stderr}"
+    );
     let (first, state) = &mut serving[0];
     assert!(first.exited().is_none());
     assert!(witnesses[0].next_connection(first).is_some());
@@ -945,7 +1078,7 @@ fn doctor_with_homes(
         .args(arguments)
         .env("PATH", git.path());
     set_homes(&mut command, useful_home, home);
-    command.output().unwrap()
+    command.candidate_output().unwrap()
 }
 
 /// The one check result of a `--json` doctor report.
@@ -954,6 +1087,103 @@ fn only_check(output: &Output) -> serde_json::Value {
         .unwrap_or_else(|error| panic!("{error}: {output:?}"));
     let [check] = <[_; 1]>::try_from(report["checks"].as_array().unwrap().clone()).unwrap();
     check
+}
+
+#[test]
+fn doctor_disk_space_refuses_invalid_operator_configuration_bounds() {
+    use serde_json::json;
+
+    let directory = private_credential_directory();
+    let root = directory.path();
+    let config = write_runner_config(&directory, "wss://gateway.example.test/v1/runner/connect");
+    let mut base: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let work = root.join("workspaces/work");
+    fs::create_dir_all(&work).unwrap();
+    base["workRoot"] = json!(work);
+    base["runnerStatePath"] = json!(root.join("state/runner-state.json"));
+    base["controlSocketPath"] = json!(root.join("control/runner.sock"));
+    let doctor = |document: &serde_json::Value| {
+        fs::write(&config, serde_json::to_vec(document).unwrap()).unwrap();
+        doctor_with_homes(
+            &[
+                "--check",
+                "environment.disk-space",
+                "--config",
+                &config,
+                "--json",
+            ],
+            None,
+            None,
+        )
+    };
+
+    let default = only_check(&doctor(&base));
+    assert_eq!(
+        default["details"]["minimum_free_bytes"], "5368709120",
+        "{default}"
+    );
+
+    let invalid = |field: &str, value: serde_json::Value| {
+        let mut document = base.clone();
+        document[field] = value;
+        let output = doctor(&document);
+        assert_eq!(output.status.code(), Some(1), "{document}: {output:?}");
+        let check = only_check(&output);
+        assert_eq!(
+            check["code"], "config_invalid",
+            "{field}: {document}: {check}"
+        );
+    };
+    for age in [json!(0), json!(3651), json!(-1), json!("14")] {
+        invalid("keptRuns", json!({"maximumAgeDays": age}));
+    }
+    invalid("keptRuns", json!({"maximumTotalBytes": 0}));
+    invalid("keptRuns", json!({"maximumAgeDays": 14, "extra": 1}));
+    for minimum in [json!(1_u64 << 53), json!(-1), json!(1.5), json!("5")] {
+        invalid("minimumFreeDiskBytes", minimum);
+    }
+    let cache_entries = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|path| json!({"path": path, "maximumBytes": 1}))
+            .collect()
+    };
+    let many = (0..17)
+        .map(|index| root.join(format!("cache-{index}")))
+        .collect::<Vec<_>>();
+    invalid("buildCaches", cache_entries(&many));
+    for path in [
+        PathBuf::from("relative-cache"),
+        work.join("target"),
+        work,
+        root.join("workspaces"),
+        root.join("state"),
+        root.join("state/runner-state.json"),
+        root.join("state/logs"),
+        root.join("state/logs/archive"),
+        root.join("control"),
+        root.join("control/runner.sock"),
+        PathBuf::from("/"),
+    ] {
+        invalid("buildCaches", cache_entries(&[path]));
+    }
+    for other in [root.join("cache"), root.join("cache/nested")] {
+        invalid("buildCaches", cache_entries(&[root.join("cache"), other]));
+    }
+    for directories in [
+        json!(["/srv/cache/debug"]),
+        json!(["../work"]),
+        json!(["debug/../.."]),
+        json!([""]),
+        json!([1]),
+        serde_json::Value::Null,
+        json!(vec!["debug/incremental"; 17]),
+    ] {
+        invalid(
+            "buildCaches",
+            json!([{"path": root.join("cache"), "maximumBytes": 1, "evictFirst": directories}]),
+        );
+    }
 }
 
 #[test]

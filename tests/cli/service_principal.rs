@@ -80,7 +80,7 @@ fn run_with_failing_key_file(args: &[&str], environment: &[(&str, &str)]) -> Out
     for (name, value) in environment {
         command.env(name, value);
     }
-    command.output().expect("useful should run")
+    command.candidate_output().expect("useful should run")
 }
 
 #[test]
@@ -154,6 +154,58 @@ fn json_with_standard_output_key_destination_is_refused_before_any_request() {
 }
 
 #[test]
+fn existing_key_destination_is_kept_without_making_a_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let credentials = directory.path().join("credentials.json");
+    write_credential_fixture(
+        &credentials,
+        &api_url,
+        "human-access-token",
+        "2999-01-01T00:00:00Z",
+    );
+    let service_key = service_key_file(&directory);
+    let destination = directory.path().join("existing.key");
+    let original = b"existing private key\n";
+    fs::write(&destination, original).unwrap();
+    fs::set_permissions(&destination, Permissions::from_mode(0o600)).unwrap();
+
+    for args in [
+        &["account", "service", "create", "--name", "Build agent"][..],
+        &[
+            "account",
+            "service",
+            "key",
+            "issue",
+            "--api-key-file",
+            &service_key,
+        ][..],
+    ] {
+        let mut arguments = args.to_vec();
+        arguments.extend([
+            "--key-file",
+            destination.to_str().unwrap(),
+            "--json",
+            "--allow-insecure-http",
+        ]);
+
+        let output = run_with_env(
+            &arguments,
+            &service_environment(&api_url, credentials.to_str().unwrap()),
+        );
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(fs::read(&destination).unwrap(), original, "{args:?}");
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
+#[test]
 fn failed_key_delivery_keeps_the_credential_and_names_the_recovery() {
     let directory = private_credential_directory();
     let service_key = service_key_file(&directory);
@@ -200,6 +252,7 @@ fn failed_key_delivery_keeps_the_credential_and_names_the_recovery() {
         assert_eq!(document["recovery"], recovery);
         assert!(!String::from_utf8_lossy(&output.stdout).contains(API_KEY));
         assert!(!String::from_utf8_lossy(&output.stderr).contains(API_KEY));
+        assert!(!destination.exists());
         assert_eq!(
             server.finish().len(),
             1,
@@ -335,7 +388,7 @@ fn issuance_delivers_the_committed_key_when_interrupted_after_dispatch() {
     for (name, value) in environment {
         command.env(name, value);
     }
-    let child = command.spawn().unwrap();
+    let child = command.spawn_buffered().unwrap();
 
     let request = server.next_request();
     assert!(request.starts_with("POST /api/v1/me/credentials HTTP/1.1\r\n"));
@@ -515,6 +568,53 @@ fn service_credential_list_is_non_secret_and_rejects_public_key_files_locally() 
 }
 
 #[test]
+fn malformed_service_keys_are_kept_and_refused_locally() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let service_key = service_key_file(&directory);
+    let credentials = directory.path().join("credentials.json");
+    for (case, key) in [
+        ("empty", String::new()),
+        ("leading space", format!(" {API_KEY}\n")),
+        (
+            "plus tail",
+            format!("{}+\n", API_KEY.strip_suffix('A').unwrap()),
+        ),
+        (
+            "runner credential",
+            format!("rrc_{}\n", API_KEY.strip_prefix("crd_").unwrap()),
+        ),
+    ] {
+        fs::write(&service_key, &key).unwrap();
+        let output = run_with_env(
+            &[
+                "account",
+                "service",
+                "key",
+                "list",
+                "--api-key-file",
+                &service_key,
+                "--json",
+                "--allow-insecure-http",
+            ],
+            &service_environment(&api_url, credentials.to_str().unwrap()),
+        );
+
+        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+        assert!(output.stdout.is_empty(), "{case}");
+        if !key.is_empty() {
+            assert_no_secret_output(&output, &[key.trim()]);
+        }
+        assert_eq!(fs::read(&service_key).unwrap(), key.as_bytes(), "{case}");
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
+#[test]
 fn revoke_uses_only_the_service_key_and_reports_the_target_outcome() {
     const OTHER: &str = "crd_01k0z6r1w8f4jy2m7q9v3x5abd";
     let directory = private_credential_directory();
@@ -598,4 +698,34 @@ fn revoke_uses_only_the_service_key_and_reports_the_target_outcome() {
         assert_eq!(output.status.code(), Some(2));
         assert!(server.finish().is_empty());
     }
+}
+
+#[test]
+fn service_principal_classifies_a_malformed_key_list() {
+    const BODY_SENTINEL: &str = "private-service-list-body-sentinel";
+    let server = ScriptedServer::respond(vec![json_http_response(
+        "200 OK",
+        serde_json::json!({"items": BODY_SENTINEL}),
+    )]);
+    let directory = private_credential_directory();
+    let service_key = service_key_file(&directory);
+    let credentials = directory.path().join("unused-human.json");
+    let output = run_with_env(
+        &[
+            "account",
+            "service",
+            "key",
+            "list",
+            "--api-key-file",
+            &service_key,
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &service_environment(&server.api_url, credentials.to_str().unwrap()),
+    );
+    assert_no_secret_output(&output, &[API_KEY, BODY_SENTINEL]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!output.stderr.is_empty());
+    assert_eq!(server.finish().len(), 1);
 }

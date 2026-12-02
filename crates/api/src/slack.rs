@@ -1,7 +1,11 @@
-//! Slack integration management over the generated integrations client.
+//! Slack integration management and member notifications over the generated client.
 use reqwest::StatusCode;
 
-use super::generated::{apis, apis::integrations_api, models};
+use super::generated::{
+    apis,
+    apis::{integrations_api, organizations_api},
+    models,
+};
 use super::http_client::zeroize_generated_bearer_access_token;
 use super::resource::{
     ProblemFailure, ProblemRow, ProviderRecord, ResourceFailure, classify_problem_error,
@@ -98,6 +102,34 @@ const PROBLEMS: &[ProblemRow<SlackFailure>] = &[
     ),
 ];
 
+const NOTIFICATION_PROBLEMS: &[ProblemRow<SlackFailure>] = &[
+    (
+        StatusCode::BAD_REQUEST,
+        problem::BAD_REQUEST,
+        SlackFailure::Resource(ResourceFailure::InvalidInput { problem: None }),
+    ),
+    (
+        StatusCode::UNAUTHORIZED,
+        problem::UNAUTHORIZED,
+        SlackFailure::unauthenticated(),
+    ),
+    (
+        StatusCode::FORBIDDEN,
+        problem::FORBIDDEN,
+        SlackFailure::Resource(ResourceFailure::Forbidden),
+    ),
+    (
+        StatusCode::NOT_FOUND,
+        problem::NOT_FOUND,
+        SlackFailure::Resource(ResourceFailure::NotFound),
+    ),
+    (
+        StatusCode::CONFLICT,
+        problem::IDEMPOTENCY_CONFLICT,
+        SlackFailure::Resource(ResourceFailure::Conflict),
+    ),
+];
+
 fn failure<E>(error: apis::Error<E>) -> SlackFailure {
     classify_problem_error(error, PROBLEMS)
 }
@@ -118,6 +150,31 @@ impl SlackApi {
             |error| anyhow::Error::new(error).context("prepare Slack integration networking"),
         )?;
         Ok(Self { configuration })
+    }
+
+    pub fn notification_setting(&self, organization: &str) -> Result<bool, SlackFailure> {
+        organizations_api::get_slack_notification_setting(&self.configuration, organization)
+            .map(|setting| setting.enabled)
+            .map_err(|error| classify_problem_error(error, NOTIFICATION_PROBLEMS))
+    }
+
+    pub fn set_notification_setting(
+        &self,
+        organization: &str,
+        key: &str,
+        enabled: bool,
+    ) -> Result<bool, SlackFailure> {
+        let setting = organizations_api::set_slack_notification_setting(
+            &self.configuration,
+            organization,
+            key,
+            models::SlackNotificationSetting::new(enabled),
+        )
+        .map_err(|error| classify_problem_error(error, NOTIFICATION_PROBLEMS))?;
+        if setting.enabled != enabled {
+            return Err(invalid().into());
+        }
+        Ok(setting.enabled)
     }
 
     pub fn start(

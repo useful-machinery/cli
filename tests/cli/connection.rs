@@ -785,6 +785,82 @@ fn polling_respects_rate_limit_and_reports_needs_attention() {
 }
 
 #[test]
+fn interrupt_after_a_rate_limited_poll_preserves_the_connection_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_url = format!("http://{}/api", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let credential = directory.path().join("credentials.json");
+    write_credential_fixture(&credential, &api_url, TOKEN, "2999-01-01T00:00:00Z");
+    let responses = [
+        json_http_response("201 Created", session("pending")),
+        http_response_with_headers(
+            "429 Too Many Requests",
+            Some("application/problem+json"),
+            &[("Retry-After", "3600")],
+            br#"{"type":"about:blank","title":"Too Many Requests","status":429}"#,
+        ),
+    ];
+    let useful_home = IsolatedUsefulHome::new();
+    let environment = deployment_environment(&api_url, credential.to_str().unwrap());
+    let mut command = Command::new(crate::executable());
+    command
+        .args([
+            "org",
+            "credential",
+            "connect",
+            "linear",
+            "--org",
+            ORG,
+            "--json",
+            "--allow-insecure-http",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for variable in DEPLOYMENT_VARIABLES
+        .into_iter()
+        .chain(RUNNER_TELEMETRY_VARIABLES)
+    {
+        command.env_remove(variable);
+    }
+    useful_home.apply_unless_given(&mut command, &environment);
+    command.envs(environment);
+    let child = command.spawn_buffered().unwrap();
+    let [start, poll] = responses.map(|response| {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = useful_test_support::read_request(&mut stream);
+        stream.write_all(&response).unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    assert!(start.starts_with("POST "));
+    assert!(poll.starts_with("GET "));
+    assert!(poll.contains(&format!("/authorization-sessions/{SESSION} ")));
+
+    // The test poll interval is 10 ms, so a poll that ignored Retry-After would arrive
+    // well inside this pause, before the interrupt can hide it.
+    listener.set_nonblocking(true).unwrap();
+    sleep(Duration::from_millis(300));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap(),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let events = lines(&output);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["outcome"], "pending");
+    assert_eq!(events[0]["session"]["id"], SESSION);
+    assert_eq!(events[1]["outcome"], "observation_stopped");
+    assert_eq!(events[1]["sessionId"], SESSION);
+    assert_no_secret_output(&output, &[TOKEN, SECRET]);
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
 fn ambiguous_disconnect_reuses_exact_key_and_target() {
     let mut disconnected = connection();
     disconnected
@@ -1924,4 +2000,81 @@ fn slack_refuses_release_workspace_and_commands_for_other_providers_before_any_r
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
     }
     assert!(server.finish().is_empty());
+}
+
+#[test]
+fn slack_classifies_problems_and_unsafe_consent_urls() {
+    const URL_SENTINEL: &str = "unsafe-slack-url-sentinel";
+    let mut unsafe_session = slack_session("pending");
+    unsafe_session["authorizationUrl"] =
+        format!("https://{URL_SENTINEL}@slack.com/authorize").into();
+    for (case, response, exit, outcome) in [
+        (
+            "503 retryable-conflict",
+            refused("503 Service Unavailable", 503, "retryable-conflict"),
+            4,
+            "unreachable",
+        ),
+        (
+            "500 service-unavailable",
+            refused("500 Internal Server Error", 500, "service-unavailable"),
+            4,
+            "unreachable",
+        ),
+        (
+            "idempotency-conflict",
+            refused("409 Conflict", 409, "idempotency-conflict"),
+            1,
+            "conflict",
+        ),
+        (
+            "candidate-conflict",
+            refused("409 Conflict", 409, "candidate-conflict"),
+            1,
+            "invalid_response",
+        ),
+        (
+            "unsafe URL",
+            json_http_response("201 Created", unsafe_session),
+            1,
+            "invalid_response",
+        ),
+    ] {
+        let (server, _directory, credential) = prepared(vec![response]);
+        let output = integration(&server, &credential, &["connect", "slack", "--no-wait"]);
+        assert_no_secret_output(&output, &[TOKEN, SECRET, URL_SENTINEL]);
+        assert_eq!(output.status.code(), Some(exit), "{case}: {output:?}");
+        let documents = lines(&output);
+        assert_eq!(documents.len(), 1, "{case}: {documents:?}");
+        assert_eq!(documents[0]["outcome"], outcome, "{case}");
+        if outcome == "unreachable" {
+            assert_eq!(documents[0]["category"], "connection", "{case}");
+        }
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1, "{case}");
+        assert_eq!(
+            requests[0].lines().next().unwrap(),
+            slack_path("POST", "/authorization-sessions"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn linear_classifies_connection_conflicts() {
+    for (slug, outcome) in [
+        ("idempotency-conflict", "conflict"),
+        ("quantity-limit-reached", "conflict"),
+        ("workflow-source-unavailable", "conflict"),
+        ("candidate-conflict", "invalid_response"),
+    ] {
+        let (server, _directory, credential) = prepared(vec![refused("409 Conflict", 409, slug)]);
+        let output = integration(&server, &credential, &["connect", "linear", "--no-wait"]);
+        assert_no_secret_output(&output, &[TOKEN, SECRET]);
+        assert_eq!(output.status.code(), Some(1), "{slug}: {output:?}");
+        let documents = lines(&output);
+        assert_eq!(documents.len(), 1, "{slug}: {documents:?}");
+        assert_eq!(documents[0]["outcome"], outcome, "{slug}");
+        assert_eq!(server.finish().len(), 1, "{slug}");
+    }
 }

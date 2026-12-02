@@ -10,10 +10,18 @@ USEFUL_TEST_BINARY=$(realpath -- "$1")
 export USEFUL_TEST_BINARY
 shift
 unset USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE
+transcript_directory=${USEFUL_TEST_TRANSCRIPT_DIRECTORY:-}
+unset USEFUL_TEST_TRANSCRIPT_DIRECTORY
+if [[ -n $transcript_directory && $transcript_directory != /* ]]; then
+  transcript_directory="$PWD/$transcript_directory"
+fi
 cd "$(dirname "$0")/.."
 # Unix sockets need a short lexical name. Some fixtures deliberately resolve it.
 work=$(mktemp -d /tmp/cli-e2e.XXXXXX)
 trap 'find "$work" -type d -exec chmod u+rwx {} + 2>/dev/null || true; rm -rf "$work"' EXIT
+if [[ -n $transcript_directory ]]; then
+  (umask 077; printf '%s' "$transcript_directory" > "$work/.useful-test-transcript-directory")
+fi
 mkdir "$work/isolated-temporary-directory-for-cli-process-fixtures"
 ln -s "$work/isolated-temporary-directory-for-cli-process-fixtures" "$work/t"
 export TMPDIR="$work/t"

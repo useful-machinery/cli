@@ -47,6 +47,7 @@ required_files=(
   scripts/strict-devenv
   scripts/test-strict-devenv
   scripts/classify-release-path
+  scripts/compare-executables
   scripts/format-pi-json-v1-extension
   scripts/package-release-archive
   scripts/reconcile-release
@@ -54,6 +55,7 @@ required_files=(
   scripts/run-named-test
   scripts/test-change-fragments
   scripts/test-check-suite
+  scripts/test-compare-executables
   scripts/test-release-candidate
   scripts/test-release-impact
   scripts/test-release-package
@@ -175,9 +177,11 @@ while IFS= read -r -d '' script_file; do
 done < <(find "$public_root/scripts" -type f -print0)
 
 python3 - \
+  "$public_root/scripts/compare-executables" \
   "$public_root/scripts/package-release-archive" \
   "$public_root/scripts/reconcile-release" \
   "$public_root/scripts/run-named-test" \
+  "$public_root/scripts/test-compare-executables" \
   "$public_root/scripts/test-release-candidate" \
   "$public_root/scripts/test-release-package" \
   "$public_root/scripts/test-run-named-test" \
@@ -205,6 +209,7 @@ python3 "$public_root/scripts/test-release-package"
 "$public_root/scripts/test-release-path-classifier"
 "$public_root/scripts/test-public-api-boundary"
 python3 "$public_root/scripts/test-run-named-test"
+python3 "$public_root/scripts/test-compare-executables"
 "$public_root/scripts/check-release"
 
 for readme_contract in \

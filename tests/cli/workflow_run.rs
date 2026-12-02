@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -20,7 +21,7 @@ use nix::sys::stat::Mode;
 #[cfg(target_os = "linux")]
 use nix::unistd::Pid as NixPid;
 use nix::unistd::mkfifo;
-use rustix::fs::{FlockOperation, OFlags, fcntl_getfl, fcntl_setfl, flock};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use rustix::termios::Winsize;
 use tempfile::TempDir;
@@ -31,6 +32,8 @@ use super::claude_code_installation::{
 };
 use super::codex_installation::CodexFixture;
 use super::pi_installation::{COMPLETE_HELP, PiFixture, quote};
+#[cfg(target_os = "linux")]
+use super::terminal::TerminalSession;
 use super::workflow_definition::{read_json, schema};
 #[cfg(target_os = "linux")]
 use super::workflow_status::wait_for_process_group_quiescence;
@@ -86,7 +89,7 @@ pub(super) fn workflow_run_schema() -> jsonschema::Validator {
 }
 
 #[cfg(target_os = "linux")]
-fn process_state(process: Pid) -> Option<u8> {
+pub(super) fn process_state(process: Pid) -> Option<u8> {
     fs::read(
         Path::new("/proc")
             .join(process.as_raw_pid().to_string())
@@ -101,123 +104,9 @@ fn process_state(process: Pid) -> Option<u8> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn open_tui_pty() -> (OwnedFd, OwnedFd) {
-    let master = rustix::pty::openpt(
-        rustix::pty::OpenptFlags::RDWR
-            | rustix::pty::OpenptFlags::NOCTTY
-            | rustix::pty::OpenptFlags::CLOEXEC,
-    )
-    .unwrap();
-    rustix::pty::grantpt(&master).unwrap();
-    rustix::pty::unlockpt(&master).unwrap();
-    let slave = rustix::pty::ioctl_tiocgptpeer(
-        &master,
-        rustix::pty::OpenptFlags::RDWR
-            | rustix::pty::OpenptFlags::NOCTTY
-            | rustix::pty::OpenptFlags::CLOEXEC,
-    )
-    .unwrap();
-    rustix::termios::tcsetwinsize(
-        &slave,
-        rustix::termios::Winsize {
-            ws_row: 30,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        },
-    )
-    .unwrap();
-    (master, slave)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) struct TuiProcess {
-    child: std::process::Child,
-    master_writer: Option<std::fs::File>,
-    reader: Option<std::thread::JoinHandle<Vec<u8>>>,
-    slave: Option<OwnedFd>,
-}
-
-#[cfg(target_os = "linux")]
-impl TuiProcess {
-    pub(super) fn child_mut(&mut self) -> &mut std::process::Child {
-        &mut self.child
-    }
-
-    pub(super) fn master_writer(&mut self) -> &mut std::fs::File {
-        self.master_writer.as_mut().unwrap()
-    }
-
-    pub(super) fn slave(&self) -> &OwnedFd {
-        self.slave.as_ref().unwrap()
-    }
-
-    fn close_master_writer(&mut self) {
-        drop(self.master_writer.take());
-    }
-
-    pub(super) fn wait_and_finish(mut self) -> (std::process::ExitStatus, Vec<u8>) {
-        let status = self.child.wait().unwrap();
-        drop(self.slave.take());
-        self.close_master_writer();
-        let transcript = self.reader.take().unwrap().join().unwrap();
-        (status, transcript)
-    }
-
-    fn terminate_and_finish(mut self) -> Vec<u8> {
-        self.child.kill().unwrap();
-        self.wait_and_finish().1
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for TuiProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        drop(self.slave.take());
-        self.close_master_writer();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn spawn_tui_run(args: &[String], master: OwnedFd, slave: OwnedFd) -> TuiProcess {
-    let master_reader = rustix::io::dup(&master).unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut master_reader = std::fs::File::from(master_reader);
-        let mut transcript = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            match master_reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => transcript.extend_from_slice(&buffer[..count]),
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                Err(error) => panic!("read TUI pseudoterminal: {error}"),
-            }
-        }
-        transcript
-    });
-
-    let child_stdin = rustix::io::dup(&slave).unwrap();
-    let child_stdout = rustix::io::dup(&slave).unwrap();
-    let child_stderr = rustix::io::dup(&slave).unwrap();
-    let child = isolated_command(args)
-        .env("TERM", "xterm")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::from(child_stdin))
-        .stdout(Stdio::from(child_stdout))
-        .stderr(Stdio::from(child_stderr))
-        .spawn()
-        .unwrap();
-    TuiProcess {
-        child,
-        master_writer: Some(std::fs::File::from(master)),
-        reader: Some(reader),
-        slave: Some(slave),
-    }
+pub(super) fn process_is_live(process: Pid) -> bool {
+    // A process reaped between the open and the read has no state either.
+    !matches!(process_state(process), None | Some(b'Z' | b'X' | b'x'))
 }
 
 pub(super) struct RunBundle {
@@ -269,7 +158,7 @@ impl RunBundle {
         self.result_parent.join(name)
     }
 
-    fn write_source(&self, path: &str, bytes: impl AsRef<[u8]>) {
+    pub(super) fn write_source(&self, path: &str, bytes: impl AsRef<[u8]>) {
         let destination = self.source_root.join(path);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -289,7 +178,7 @@ impl RunBundle {
         self._temporary.path()
     }
 
-    fn claude_config(&self) -> &Path {
+    pub(super) fn claude_config(&self) -> &Path {
         &self.claude_config
     }
 
@@ -433,7 +322,7 @@ fn isolated_command_for(program: &Path, args: &[String]) -> Command {
 }
 
 pub(super) fn run(args: &[String]) -> Output {
-    isolated_command(args).output().unwrap()
+    isolated_command(args).candidate_output().unwrap()
 }
 
 pub(super) fn fixture_path_with_host_tools(fixtures: &[&Path]) -> OsString {
@@ -556,7 +445,7 @@ fn attempt_result(path: &Path) -> PathBuf {
     path.join("attempts/000001/result")
 }
 
-fn result_json(path: &Path) -> serde_json::Value {
+pub(super) fn result_json(path: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(attempt_result(path).join("result.json")).unwrap()).unwrap()
 }
 
@@ -594,6 +483,8 @@ pub(super) fn git(repository: &Path, arguments: &[&str]) -> String {
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
         .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
         .env("PAGER", "cat")
         .env("EDITOR", "true")
         .stdin(Stdio::null());
@@ -666,7 +557,7 @@ exports:
 "#
 }
 
-fn response_agent_source() -> &'static str {
+pub(super) fn response_agent_source() -> &'static str {
     r#"schemaVersion: 1
 agentProfiles:
   local:
@@ -762,7 +653,7 @@ export CLAUDE_FIXTURE_MODEL CLAUDE_FIXTURE_SESSION CLAUDE_FIXTURE_MCP_CONFIG
 exec "$CLAUDE_FIXTURE_HELPER" --exact workflow_run::claude_code_result_correction_fixture --ignored --test-threads=1 3>&1 >/dev/null"#
 }
 
-fn result_claude_code_agent_source() -> &'static str {
+pub(super) fn result_claude_code_agent_source() -> &'static str {
     r#"schemaVersion: 1
 agentProfiles:
   local:
@@ -810,7 +701,7 @@ IFS= read -r _ < "$WORKFLOW_RELEASE_FIFO"
 exit 23"#
 }
 
-fn response_claude_code_agent_source() -> &'static str {
+pub(super) fn response_claude_code_agent_source() -> &'static str {
     r#"schemaVersion: 1
 agentProfiles:
   local:
@@ -923,7 +814,7 @@ fn pinned_response(program: &str, variable: &str, workflow: &str, events: &str, 
             .env("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1")
             .env("DISABLE_UPDATES", "1");
     }
-    let output = command.output().unwrap();
+    let output = command.candidate_output().unwrap();
     assert!(
         output.status.success(),
         "{program}: {}\n{}",
@@ -941,7 +832,7 @@ fn pinned_response(program: &str, variable: &str, workflow: &str, events: &str, 
     );
 }
 
-fn response_codex_agent_source() -> &'static str {
+pub(super) fn response_codex_agent_source() -> &'static str {
     r#"schemaVersion: 1
 agentProfiles:
   local:
@@ -969,7 +860,7 @@ exports:
 "#
 }
 
-fn no_value_codex_agent_source() -> &'static str {
+pub(super) fn no_value_codex_agent_source() -> &'static str {
     r#"schemaVersion: 1
 agentProfiles:
   local:
@@ -990,7 +881,7 @@ steps:
 "#
 }
 
-fn result_codex_agent_source() -> &'static str {
+pub(super) fn result_codex_agent_source() -> &'static str {
     r#"schemaVersion: 1
 agentProfiles:
   local:
@@ -1147,7 +1038,7 @@ fn command_only_run_remains_harness_independent() {
     let destination = bundle.result("without-agent-harness");
     let output = isolated_command(&bundle.args(&destination))
         .env("PATH", empty_path.path())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -1257,7 +1148,7 @@ fn assert_step_has_blocking_streams_on_pipe_and_terminal(
 ) {
     let mut command = isolated_command(&bundle.args(&bundle.result("piped-output")));
     configure(&mut command);
-    let output = command.output().unwrap();
+    let output = command.candidate_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_step_has_blocking_streams(&read_json(record_path), "a pipe");
     fs::remove_file(record_path).unwrap();
@@ -1459,7 +1350,9 @@ fn conditional_skips_are_viewable_after_publication() {
         args
     };
 
-    let view = isolated_command(&view_args(&["--json"])).output().unwrap();
+    let view = isolated_command(&view_args(&["--json"]))
+        .candidate_output()
+        .unwrap();
     assert!(
         view.status.success(),
         "stdout: {}\nstderr: {}",
@@ -1475,7 +1368,9 @@ fn conditional_skips_are_viewable_after_publication() {
         "skipped"
     );
 
-    let plain = isolated_command(&view_args(&[])).output().unwrap();
+    let plain = isolated_command(&view_args(&[]))
+        .candidate_output()
+        .unwrap();
     assert!(
         plain.status.success(),
         "stdout: {}\nstderr: {}",
@@ -1557,7 +1452,7 @@ fn a_first_of_joins_the_branch_that_ran_or_blocks_when_none_did() {
             destination.to_string_lossy().into_owned(),
             "--json".to_owned(),
         ])
-        .output()
+        .candidate_output()
         .unwrap();
         assert!(
             view.status.success(),
@@ -1658,7 +1553,7 @@ pub(super) fn assert_run_view_accepts(destination: &Path) {
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         view.status.success(),
@@ -2046,7 +1941,7 @@ steps:
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -2142,7 +2037,7 @@ fn finalization_runs_after_ordinary_failure_and_is_durable_before_publication() 
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -2251,7 +2146,7 @@ fn settled_failed_run_is_published_with_recovery_finalization_and_truthful_expor
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -2269,7 +2164,7 @@ fn settled_failed_run_is_published_with_recovery_finalization_and_truthful_expor
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         view.status.success(),
@@ -2374,7 +2269,7 @@ exports:
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         view.status.success(),
@@ -2428,7 +2323,7 @@ fn path_and_run_directory_resolve_from_the_initial_working_directory() {
     ];
     let output = isolated_command(&args.map(str::to_owned))
         .current_dir(bundle.initial_cwd())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -2474,7 +2369,7 @@ steps:
     );
     let output = isolated_command(&args)
         .current_dir(bundle.initial_cwd())
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -2603,7 +2498,7 @@ steps:
   produce:
     kind: cmd
     command:
-      argv: ["/bin/sh", "-c", "set -eu; printf 'changed\\n' > tracked.txt; printf report > report.txt; git add tracked.txt report.txt; git commit --quiet -m change"]
+      argv: ["/bin/sh", "-c", "set -eu; printf 'changed\\n' > tracked.txt; printf report > report.txt; git add tracked.txt report.txt; GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git commit --quiet -m change"]
     outputs:
       changes:
         kind: git_branch
@@ -2850,7 +2745,7 @@ fn agent_installation_rejections_use_inherited_path_order_without_publication() 
     missing_args.insert(missing_args.len() - 1, "--json".to_owned());
     let missing = isolated_command(&missing_args)
         .env("PATH", missing_path.path())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(missing.status.code(), Some(1));
@@ -2878,7 +2773,7 @@ fn agent_installation_rejections_use_inherited_path_order_without_publication() 
     let incompatible_destination = incompatible_bundle.result("incompatible");
     let output = isolated_command(&incompatible_bundle.args(&incompatible_destination))
         .env("PATH", ordered_path)
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(1));
@@ -2947,7 +2842,7 @@ fn claude_code_only_run_pins_the_validated_executable_without_pi_or_path_fallbac
         .env("ANTHROPIC_API_KEY", "synthetic-credential-sentinel")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
 
     probe_barrier.wait_until_started();
@@ -3018,7 +2913,7 @@ fn claude_code_only_run_pins_the_validated_executable_without_pi_or_path_fallbac
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -3058,7 +2953,7 @@ fn local_claude_execution_rejects_a_version_that_contradicts_the_validated_snaps
             fixture_path_with_host_tools(&[claude.path_directory()]),
         )
         .env("CLAUDE_CONFIG_DIR", bundle.claude_config())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(
@@ -3092,7 +2987,7 @@ fn local_claude_execution_rejects_a_version_that_contradicts_the_validated_snaps
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         view.status.success(),
@@ -3130,7 +3025,7 @@ fn local_admission_probes_only_the_harness_selected_by_the_workflow() {
     claude_args.insert(claude_args.len() - 1, "--json".to_owned());
     let missing_claude = isolated_command(&claude_args)
         .env("PATH", pi.path_directory())
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(missing_claude.status.code(), Some(1));
     assert_eq!(
@@ -3149,7 +3044,7 @@ fn local_admission_probes_only_the_harness_selected_by_the_workflow() {
     pi_args.insert(pi_args.len() - 1, "--json".to_owned());
     let missing_pi = isolated_command(&pi_args)
         .env("PATH", claude.path_directory())
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(missing_pi.status.code(), Some(1));
     assert_eq!(
@@ -3170,7 +3065,7 @@ fn local_admission_probes_only_the_harness_selected_by_the_workflow() {
         std::env::join_paths([pi.path_directory(), claude.path_directory()]).unwrap();
     let missing_codex = isolated_command(&codex_args)
         .env("PATH", pi_and_claude)
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(missing_codex.status.code(), Some(1));
     assert_eq!(
@@ -3191,7 +3086,7 @@ fn local_admission_probes_only_the_harness_selected_by_the_workflow() {
     unrelated_pi_args.insert(unrelated_pi_args.len() - 1, "--json".to_owned());
     let missing_pi_with_codex_available = isolated_command(&unrelated_pi_args)
         .env("PATH", codex_only_path)
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(missing_pi_with_codex_available.status.code(), Some(1));
     assert!(codex.recorded_probes().is_empty());
@@ -3214,7 +3109,7 @@ fn local_admission_probes_only_the_harness_selected_by_the_workflow() {
     incompatible_args.insert(incompatible_args.len() - 1, "--json".to_owned());
     let incompatible = isolated_command(&incompatible_args)
         .env("PATH", path)
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(incompatible.status.code(), Some(1));
     assert_eq!(
@@ -3234,7 +3129,7 @@ fn run_codex_scenario(
     scenario: &str,
 ) -> Output {
     codex_scenario_command(bundle, fixture, destination, scenario)
-        .output()
+        .candidate_output()
         .unwrap()
 }
 
@@ -3310,7 +3205,7 @@ fn codex_only_response_and_no_value_use_the_selected_production_dispatcher() {
                 destination.to_string_lossy().into_owned(),
                 "--json".to_owned(),
             ])
-            .output()
+            .candidate_output()
             .unwrap();
             assert!(status.status.success());
             let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -3390,7 +3285,7 @@ fn codex_native_failure_is_attributed_without_value_publication_or_fallback() {
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         view.status.success(),
@@ -3408,7 +3303,7 @@ fn codex_native_failure_is_attributed_without_value_publication_or_fallback() {
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         status.status.success(),
@@ -3489,7 +3384,7 @@ fn codex_cancellation_quiesces_before_atomic_publication() {
         .env("CODEX_LOCAL_READY", &ready)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
 
     poll_until(
@@ -3542,7 +3437,7 @@ fn mixed_local_run_invokes_each_harness_once_and_publishes_both_exports() {
     let output = isolated_command(&args)
         .env("PATH", path)
         .env("CLAUDE_CONFIG_DIR", bundle.claude_config())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -3624,7 +3519,7 @@ fn run_two_pi_steps_and_claude(pi_version: &str) -> Output {
     let output = isolated_command(&args)
         .env("PATH", path)
         .env("CLAUDE_CONFIG_DIR", bundle.claude_config())
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -3714,7 +3609,7 @@ exports:
     let initial = isolated_command(&args)
         .env("PATH", &path)
         .env("RETRY_PHASE", "initial")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(initial.status.code(), Some(1));
     let terminal: serde_json::Value = serde_json::from_slice(&initial.stdout).unwrap();
@@ -3733,7 +3628,7 @@ exports:
     ])
     .env("PATH", &path)
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         retry.status.success(),
@@ -3790,7 +3685,7 @@ fn mixed_pi_claude_and_codex_run_preserves_independent_dispatch_and_atomic_expor
         .env("CODEX_HOME", codex_home)
         .env("CODEX_FIXTURE_HELPER", std::env::current_exe().unwrap())
         .env("CODEX_LOCAL_SCENARIO", "response")
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -3860,7 +3755,7 @@ fn local_claude_result_correction_publishes_only_the_authoritatively_valid_value
         .env("PATH", path)
         .env("CLAUDE_CONFIG_DIR", bundle.claude_config())
         .env("CLAUDE_FIXTURE_HELPER", std::env::current_exe().unwrap())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -3915,7 +3810,7 @@ fn mixed_local_failure_and_cancellation_publish_only_after_quiescence() {
             .env("CLAUDE_FIXTURE_PID", &process_pid)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap();
 
         barrier.wait_until_started();
@@ -4001,7 +3896,7 @@ fn interrupted_agent_can_be_abandoned_and_retried_without_an_active_ledger_entry
         .env("CLAUDE_FIXTURE_PID", &process_pid)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     barrier.wait_until_started();
     let state: serde_json::Value =
@@ -4043,7 +3938,7 @@ fn interrupted_agent_can_be_abandoned_and_retried_without_an_active_ledger_entry
         fixture_path_with_host_tools(&[completed.path_directory()]),
     )
     .env("CLAUDE_CONFIG_DIR", bundle.claude_config())
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         retry.status.success(),
@@ -4093,7 +3988,7 @@ fn compatible_path_pi_is_validated_once_and_pinned_after_path_order_changes() {
         .env("PATH", ordered_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     probe_barrier.wait_until_started();
     fs::set_permissions(
@@ -4277,7 +4172,7 @@ fn running_agent_process_group_is_durably_guarded() {
         .command(&args, &pi)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     barrier.wait_until_started();
 
@@ -4335,7 +4230,7 @@ fn agent_signal_and_output_failure_cancel_and_quiesce_the_pi_group() {
             .command(&args, &pi)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap();
         barrier.wait_until_started();
 
@@ -4346,7 +4241,12 @@ fn agent_signal_and_output_failure_cancel_and_quiesce_the_pi_group() {
             drop(child.stdout.take());
             barrier.release_observation();
         }
-        let output = child.wait_with_output().unwrap();
+        // The output-failure case closes stdout before the command can finish writing.
+        let output = if mode == "signal" {
+            child.wait_with_output().unwrap()
+        } else {
+            child.child.wait_with_output().unwrap()
+        };
 
         assert_eq!(output.status.code(), Some(expected_status));
         let retained = result_json(&destination);
@@ -4573,7 +4473,7 @@ fn pinned_real_pi_runs_the_complete_mixed_value_and_export_dag() {
         .env("PI_SKIP_VERSION_CHECK", "1")
         .env("PI_TELEMETRY", "0")
         .env("WORKFLOW_RUN_FIXTURE_SOCKET", &socket_path)
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -4676,7 +4576,7 @@ fn local_run_forwards_only_declared_host_environment() {
             .env("USEFUL_LINEAR_ACCESS_TOKEN", "local-linear-token")
             .env("WORKFLOW_VISIBLE", "present")
             .env("USEFUL_PRIVATE_SENTINEL", "must-not-reach-command")
-            .output()
+            .candidate_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -4709,7 +4609,7 @@ fn local_run_delivers_a_declared_integrations_names_to_every_step() {
             .env("GH_TOKEN_FILE", "/local/gh-token")
             .env("GITLAB_TOKEN", "local-gitlab-token")
             .env("GITHUB_TOKEN", "local-github-token")
-            .output()
+            .candidate_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -4743,7 +4643,7 @@ fn local_run_scopes_declared_host_environment_to_each_step() {
     let output = isolated_command(&bundle.args(&bundle.result("scoped")))
         .env("TRACKER_TOKEN", "token")
         .env("WORKFLOW_VISIBLE", "visible")
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -4804,10 +4704,10 @@ fn json_run_executes_named_inputs_closed_stdin_publication_and_offline_boundarie
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"prompt\n").unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = child.wait_with_input(Some(b"prompt\n")).unwrap();
 
     assert!(
         output.status.success(),
@@ -4907,9 +4807,7 @@ fn tui_releases_ownership_and_restores_before_summary_handoff() {
         "schemaVersion: 1\nsteps:\n  complete:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n",
     );
     let destination = bundle.result("tui-handoff");
-    let (master, slave) = open_tui_pty();
-    let original_input_mode = rustix::termios::tcgetattr(&slave).unwrap();
-    let mut process = spawn_tui_run(&bundle.args(&destination), master, slave);
+    let mut terminal = TerminalSession::start(&bundle.args(&destination));
 
     let status = shown_once_settled(&destination);
     assert_eq!(
@@ -4920,54 +4818,32 @@ fn tui_releases_ownership_and_restores_before_summary_handoff() {
         })
     );
 
-    process.master_writer().write_all(b"q").unwrap();
-    process.master_writer().flush().unwrap();
-    let process_status = poll_until(
-        "TUI exit after eligible q",
-        || process.child_mut().try_wait().unwrap(),
-        Option::is_some,
-    )
-    .unwrap();
-    assert!(process_status.success());
-    let restored_input_mode = rustix::termios::tcgetattr(process.slave()).unwrap();
-    assert_eq!(
-        restored_input_mode.input_modes,
-        original_input_mode.input_modes
+    terminal.wait_for("TUI offers q", |screen| {
+        screen.alternate() && screen.contains("q quit")
+    });
+    terminal.press(b"q");
+    let exit = terminal.finish();
+    assert!(exit.status.success(), "{exit:?}");
+    assert_eq!(exit.alternate_entries, 1);
+    let alternate = exit.last_alternate.unwrap();
+    assert!(!alternate.contains("── summary"), "{alternate:?}");
+    assert!(!exit.primary.alternate(), "{:?}", exit.primary);
+    assert!(!exit.primary.cursor_hidden(), "{:?}", exit.primary);
+    assert!(
+        exit.primary.text().contains("── summary"),
+        "{:?}",
+        exit.primary
     );
-    assert_eq!(
-        restored_input_mode.output_modes,
-        original_input_mode.output_modes
+    assert!(
+        exit.primary.text().contains("result succeeded · exit 0"),
+        "{:?}",
+        exit.primary
     );
-    assert_eq!(
-        restored_input_mode.control_modes,
-        original_input_mode.control_modes
+    assert!(
+        exit.primary.text().contains("attempts/000001/result"),
+        "{:?}",
+        exit.primary
     );
-    assert_eq!(
-        restored_input_mode.local_modes,
-        original_input_mode.local_modes
-    );
-    assert_eq!(
-        restored_input_mode.special_codes[rustix::termios::SpecialCodeIndex::VMIN],
-        original_input_mode.special_codes[rustix::termios::SpecialCodeIndex::VMIN]
-    );
-    assert_eq!(
-        restored_input_mode.special_codes[rustix::termios::SpecialCodeIndex::VTIME],
-        original_input_mode.special_codes[rustix::termios::SpecialCodeIndex::VTIME]
-    );
-
-    let (_, transcript) = process.wait_and_finish();
-    let transcript = String::from_utf8_lossy(&transcript);
-    let restored = transcript
-        .rfind("\u{1b}[?1049l")
-        .expect("TUI must leave the alternate screen");
-    let summary = transcript[restored..]
-        .find("── summary")
-        .map(|offset| restored + offset)
-        .expect("standard summary must follow TUI restoration");
-    assert!(restored < summary);
-    assert!(!transcript[restored + "\u{1b}[?1049l".len()..].contains("\u{1b}[?1049h"));
-    assert!(transcript[summary..].contains("result succeeded · exit 0"));
-    assert!(transcript[summary..].contains("attempts/000001/result"));
 }
 
 /// What `workflow run show --json` reports of the run at `destination` once it reports the
@@ -4984,9 +4860,14 @@ fn shown_once_settled(destination: &Path) -> serde_json::Value {
     let status = poll_until(
         "workflow status to observe released TUI ownership",
         || {
-            let output = isolated_command(&status_args).output().unwrap();
+            let mut command = isolated_command(&status_args);
+            let output = command.output().unwrap();
             if output.status.success() {
-                Ok(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
+                let status = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+                if status["recovery"] == serde_json::json!({"status": "settled"}) {
+                    crate::record_command(&command, None, &output);
+                }
+                Ok(status)
             } else {
                 Err(String::from_utf8_lossy(&output.stderr).into_owned())
             }
@@ -5018,8 +4899,7 @@ fn tui_holds_the_terminal_from_its_first_step_and_ignores_q_until_the_run_is_rel
     let hold = bundle.execution_root().join("hold");
     fs::write(&hold, "").unwrap();
     let destination = bundle.result("tui-early-quit");
-    let (master, slave) = open_tui_pty();
-    let mut process = spawn_tui_run(&bundle.args(&destination), master, slave);
+    let mut terminal = TerminalSession::start(&bundle.args(&destination));
     let started = bundle.execution_root().join("started");
     poll_until(
         "the held step starts",
@@ -5027,39 +4907,37 @@ fn tui_holds_the_terminal_from_its_first_step_and_ignores_q_until_the_run_is_rel
         |exists| *exists,
     );
 
-    let input_mode = rustix::termios::tcgetattr(process.slave()).unwrap();
+    let input_mode = rustix::termios::tcgetattr(terminal.slave()).unwrap();
     assert!(!input_mode.local_modes.contains(LocalModes::ICANON));
     assert!(!input_mode.local_modes.contains(LocalModes::ECHO));
-    process.master_writer().write_all(b"q").unwrap();
-    process.master_writer().flush().unwrap();
-    // The key must reach the interface while the step still runs, not wait in the terminal
-    // until `q` is offered.
+    terminal.wait_for("the running interface hides the cursor", |screen| {
+        screen.alternate() && screen.cursor_hidden() && screen.contains("hold")
+    });
+    terminal.press(b"q");
+    // The key must reach the interface while the step still runs.
     poll_until(
         "the interface reads the early q",
-        || rustix::io::ioctl_fionread(process.slave()).unwrap(),
+        || rustix::io::ioctl_fionread(terminal.slave()).unwrap(),
         |unread| *unread == 0,
     );
+    terminal.resize(31, 100);
 
     fs::remove_file(&hold).unwrap();
     shown_once_settled(&destination);
-    // An interface that kept the early `q` would act on it as soon as it offers `q`, which
-    // it does by the time the run reads settled. Give it time to.
+    terminal.wait_for("the released interface offers q", |screen| {
+        screen.alternate() && screen.contains("q quit")
+    });
+    // A retained early q would close the interface once quitting is offered.
     crate::sleep(std::time::Duration::from_millis(300));
-    assert!(process.child_mut().try_wait().unwrap().is_none());
+    assert!(terminal.try_wait().is_none());
 
-    process.master_writer().write_all(b"q").unwrap();
-    process.master_writer().flush().unwrap();
-    let (status, transcript) = process.wait_and_finish();
-    assert!(status.success());
-    let transcript = String::from_utf8_lossy(&transcript);
-    let entered = transcript
-        .find("\u{1b}[?1049h")
-        .expect("TUI must enter the alternate screen");
-    assert!(
-        transcript.contains("\u{1b}[?25l"),
-        "TUI must hide the cursor"
-    );
-    assert!(entered < transcript.rfind("\u{1b}[?1049l").unwrap());
+    terminal.press(b"q");
+    let exit = terminal.finish();
+    assert!(exit.status.success(), "{exit:?}");
+    assert_eq!(exit.alternate_entries, 1);
+    assert!(exit.last_alternate.unwrap().cursor_hidden());
+    assert!(!exit.primary.alternate());
+    assert!(!exit.primary.cursor_hidden());
 }
 
 #[cfg(target_os = "linux")]
@@ -5071,13 +4949,11 @@ fn tui_releases_outer_private_staging_before_run_lock() {
     let hold = bundle.execution_root().join("hold");
     fs::write(&hold, "").unwrap();
     let destination = bundle.result("tui-private-cleanup-order");
-    let (master, slave) = open_tui_pty();
-    let mut process = spawn_tui_run(&bundle.args(&destination), master, slave);
-    process.close_master_writer();
+    let mut terminal = TerminalSession::start(&bundle.args(&destination));
 
     poll_until(
         "TUI run ownership",
-        || crate::run_is_owned(&destination),
+        || crate::probe_run_ownership(&destination),
         |owned| *owned,
     );
     fs::remove_file(&hold).unwrap();
@@ -5087,7 +4963,12 @@ fn tui_releases_outer_private_staging_before_run_lock() {
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
 
-    process.terminate_and_finish();
+    terminal.wait_for("TUI offers q", |screen| {
+        screen.alternate() && screen.contains("q quit")
+    });
+    terminal.press(b"q");
+    let exit = terminal.finish();
+    assert!(exit.status.success(), "{exit:?}");
 
     assert!(
         private_entries.is_empty(),
@@ -5112,7 +4993,7 @@ fn execution_root_rebinding_fails_default_and_nested_cwds_before_command_launch(
         let output = isolated_command(&args)
             .env("ROOT_PATH", &bundle.execution_root)
             .env("MOVED_ROOT", &moved_root)
-            .output()
+            .candidate_output()
             .unwrap();
 
         assert_eq!(output.status.code(), Some(1));
@@ -5429,7 +5310,7 @@ exports:
 
     let output = isolated_command(&args)
         .stdin(fs::File::open(&prompt).unwrap())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -5469,7 +5350,7 @@ fn named_text_stdin_maps_signals_through_the_shared_interruption_outcomes() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap();
         let process = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
 
@@ -5546,7 +5427,7 @@ exports:
         .args(["--input-attachment", "evidence", "application/octet-stream"])
         .arg(&attachment)
         .arg(workflow_path)
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -5575,7 +5456,7 @@ fn initially_unwritable_result_parent_prevents_execution() {
 
     let output = isolated_command(&bundle.args(&destination))
         .env("EXECUTION_MARKER", &marker)
-        .output()
+        .candidate_output()
         .unwrap();
 
     fs::set_permissions(&bundle.result_parent, original_permissions).unwrap();
@@ -5611,6 +5492,177 @@ fn removed_fixed_input_flags_are_usage_errors_before_source_io() {
         assert!(output.stdout.is_empty());
         assert!(!destination.exists());
     }
+}
+
+#[test]
+fn named_input_conflicts_bounds_and_sources_fail_before_the_run() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+inputs:
+  text: {kind: text, optional: true}
+  data: {kind: json, optional: true}
+  value: {kind: text, optional: true}
+  files: {kind: attachments, optional: true}
+steps:
+  complete:
+    kind: cmd
+    command: {argv: ["true"]}
+"#,
+    );
+    let missing = bundle.initial_cwd().join("missing");
+    let missing = missing.to_str().unwrap();
+    let fifo = bundle.initial_cwd().join("input.fifo");
+    mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let over = bundle.initial_cwd().join("too-large");
+    let text = "x".repeat(1024 * 1024 + 1);
+    fs::write(&over, &text).unwrap();
+    let over_json = bundle.initial_cwd().join("too-large.json");
+    fs::write(&over_json, format!("\"{}\"", &text[2..])).unwrap();
+    let many_names: Vec<_> = (0..257).map(|index| format!("input{index}")).collect();
+    let many_args = many_names
+        .iter()
+        .flat_map(|name| ["--input-text", name.as_str(), "value"])
+        .collect();
+    for (name, status, options) in [
+        (
+            "duplicate",
+            2,
+            vec![
+                "--input-text",
+                "value",
+                "x",
+                "--input-text-file",
+                "value",
+                missing,
+            ],
+        ),
+        (
+            "two-stdin-claims",
+            2,
+            vec![
+                "--input-text-file",
+                "text",
+                "-",
+                "--input-json-file",
+                "data",
+                "-",
+            ],
+        ),
+        (
+            "empty-and-member",
+            2,
+            vec![
+                "--input-attachment",
+                "files",
+                "text/plain",
+                missing,
+                "--input-attachments-empty",
+                "files",
+            ],
+        ),
+        ("too-many-names", 2, many_args),
+        (
+            "duplicate-json-key",
+            1,
+            vec!["--input-json", "data", r#"{"safe":1,"safe":2}"#],
+        ),
+        ("empty-json", 1, vec!["--input-json", "data", ""]),
+        (
+            "trailing-json",
+            1,
+            vec!["--input-json", "data", "null true"],
+        ),
+        (
+            "non-regular-json",
+            1,
+            vec!["--input-json-file", "data", fifo.to_str().unwrap()],
+        ),
+        (
+            "oversized-text",
+            1,
+            vec!["--input-text-file", "text", over.to_str().unwrap()],
+        ),
+        (
+            "oversized-json",
+            1,
+            vec!["--input-json-file", "data", over_json.to_str().unwrap()],
+        ),
+    ] {
+        let destination = bundle.result(name);
+        let mut args = bundle.args(&destination);
+        let insertion = args.len() - 1;
+        args.splice(
+            insertion..insertion,
+            options.into_iter().chain(["--json"]).map(str::to_owned),
+        );
+        let output = isolated_command(&args)
+            .stdin(Stdio::null())
+            .candidate_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{name}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name}: {output:?}");
+        assert!(!destination.exists(), "{name}");
+    }
+}
+
+#[test]
+fn named_inputs_accept_exact_bounds_and_follow_a_file_symlink() {
+    const SCALAR_LIMIT: usize = 1024 * 1024;
+    let mut source =
+        String::from("schemaVersion: 1\ninputs:\n  text: {kind: text}\n  data: {kind: json}\n");
+    let names: Vec<_> = (0..254).map(|index| format!("input{index}")).collect();
+    for name in &names {
+        source.push_str(&format!("  {name}: {{kind: text}}\n"));
+    }
+    source.push_str(
+        r#"steps:
+  complete:
+    kind: cmd
+    inputs:
+      text: {ref: inputs.text}
+      data: {ref: inputs.data}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$(wc -c < "$USEFUL_STEP_INPUTS/values/text")" -eq 1048576
+          test "$(wc -c < "$USEFUL_STEP_INPUTS/values/data")" -eq 1048576
+"#,
+    );
+    let bundle = RunBundle::new(&source);
+    let text_path = bundle.initial_cwd().join("input.txt");
+    let text_link = bundle.initial_cwd().join("linked.txt");
+    let data_path = bundle.initial_cwd().join("input.json");
+    fs::write(&text_path, vec![b't'; SCALAR_LIMIT]).unwrap();
+    std::os::unix::fs::symlink(&text_path, &text_link).unwrap();
+    fs::write(&data_path, format!("\"{}\"", "j".repeat(SCALAR_LIMIT - 2))).unwrap();
+    let mut options = vec![
+        "--json",
+        "--input-text-file",
+        "text",
+        text_link.to_str().unwrap(),
+        "--input-json-file",
+        "data",
+        data_path.to_str().unwrap(),
+    ];
+    options.extend(
+        names
+            .iter()
+            .flat_map(|name| ["--input-text", name.as_str(), "value"]),
+    );
+    let destination = bundle.result("exact-input-limits");
+    let mut args = bundle.args(&destination);
+    let insertion = args.len() - 1;
+    args.splice(insertion..insertion, options.into_iter().map(str::to_owned));
+    let output = run(&args);
+    assert!(output.status.success(), "{output:?}");
+    let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        terminal["result"]["steps"][0]["state"], "succeeded",
+        "{terminal}"
+    );
 }
 
 #[test]
@@ -5681,7 +5733,7 @@ if not select.select([release], [], [], 60)[0]:
     let output = isolated_command(&args)
         .env("SURVIVOR_PID", &pid_file)
         .env("SURVIVOR_RELEASE", &release_path)
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -5705,6 +5757,69 @@ if not select.select([release], [], [], 60)[0]:
     );
     assert_eq!(test_kill_process(descendant), Ok(()));
     release.write_all(b"release\n").unwrap();
+}
+
+#[test]
+fn a_command_step_ends_while_a_detached_descendant_keeps_writing() {
+    let python = python_executable();
+    let program = r#"
+import os
+from pathlib import Path
+import signal
+import time
+
+ready_reader, ready_writer = os.pipe()
+if os.fork() != 0:
+    os.close(ready_writer)
+    raise SystemExit(0 if os.read(ready_reader, 1) else 1)
+
+os.close(ready_reader)
+os.setsid()
+signal.alarm(30)
+chunk = b"x" * 4096
+try:
+    # Overflow the largest retention budget before the command exits.
+    for _ in range(1025):
+        os.write(1, chunk)
+    os.write(ready_writer, b"1")
+    os.close(ready_writer)
+    while True:
+        os.write(1, chunk)
+        time.sleep(0.01)
+except BrokenPipeError:
+    Path(os.environ["WRITER_CUTOFF"]).touch()
+"#;
+    let argv = serde_json::json!([python, "-c", program]);
+    let bundle = RunBundle::new(&format!(
+        "schemaVersion: 1\nenvironmentPassthrough: [WRITER_CUTOFF]\nsteps:\n  detach:\n    kind: cmd\n    command:\n      argv: {argv}\n"
+    ));
+    let destination = bundle.result("busy-detached-output");
+    let cutoff = bundle.initial_cwd().join("writer-cutoff");
+    let mut args = bundle.args(&destination);
+    args.insert(args.len() - 1, "--json".to_owned());
+    // The published result carries the stream. Its exact discard count depends on pipe scheduling.
+    let output = isolated_command(&args)
+        .env("WRITER_CUTOFF", &cutoff)
+        .stdout(Stdio::null())
+        .candidate_output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    poll_until(
+        "detached writer seeing the capture pipe close",
+        || cutoff.is_file(),
+        |closed| *closed,
+    );
+    let result = result_json(&destination);
+    assert_eq!(result["outcome"], "succeeded");
+    let step = &result["steps"][0];
+    assert_eq!(step["state"], "succeeded");
+    let stdout = &step["commandOutput"]["stdout"];
+    let retention = &result["commandOutputPolicy"]["maximumRetainedBytesPerStream"];
+    assert_eq!(stdout["retainedBytes"], *retention);
+    assert_eq!(stdout["truncated"], true);
+    assert!(stdout["discardedBytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(stdout["fullyDrained"], true);
 }
 
 #[test]
@@ -5776,7 +5891,7 @@ steps:
         .env("LATE_SIDE_EFFECT", &late_side_effect)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let mut ready = [0_u8; 1];
     remover_ready.read_exact(&mut ready).unwrap();
@@ -5832,7 +5947,7 @@ steps:
         ],
     );
 
-    let output = isolated_command(&args).output().unwrap();
+    let output = isolated_command(&args).candidate_output().unwrap();
 
     assert_eq!(output.status.code(), Some(1));
     assert!(attempt_result(&destination).join("result.json").is_file());
@@ -5851,7 +5966,7 @@ fn run_directory_may_have_a_nonexistent_parent_suffix() {
     let destination = bundle.result("nested").join("specific-run");
 
     let output = isolated_command(&bundle.args(&destination))
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -5900,7 +6015,7 @@ fn presentation_setup_failure_settles_the_published_attempt() {
 
     let output = isolated_command(&args)
         .stdout(Stdio::from(OwnedFd::from(writer)))
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(1));
@@ -6043,7 +6158,7 @@ fn plain_mode_reports_publication_failure_without_overwriting_the_racing_target(
     let racing_target = attempt_result(&destination);
     let output = isolated_command(&args)
         .env("RESULT_TARGET", &racing_target)
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(1));
@@ -6206,7 +6321,7 @@ fn an_interrupted_run_keeps_its_signal_status_when_its_output_is_read_late() {
         .env("WORKFLOW_RUN_FIXTURE_MODE", "wait")
         .stdout(Stdio::from(filling))
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut ready = [0_u8; 1];
@@ -6221,22 +6336,27 @@ fn an_interrupted_run_keeps_its_signal_status_when_its_output_is_read_late() {
         |exists| *exists,
     );
     read_after_the_former_output_wait();
-    let mut output = Vec::new();
-    File::from(reader).read_to_end(&mut output).unwrap();
+    let mut stdout = Vec::new();
+    File::from(reader).read_to_end(&mut stdout).unwrap();
     let status = child.wait().unwrap();
 
     assert_eq!(
         status.code(),
         Some(130),
         "{status:?} after reading {} bytes",
-        output.len()
+        stdout.len()
     );
-    assert!(output.len() > FILLER, "only {} bytes", output.len());
-    let (filler, document) = output.split_at(FILLER);
+    assert!(stdout.len() > FILLER, "only {} bytes", stdout.len());
+    let (filler, document) = stdout.split_at(FILLER);
     assert!(filler.iter().all(|byte| *byte == b'x'));
     let terminal: serde_json::Value = serde_json::from_slice(document).unwrap();
     assert_eq!(terminal["exitStatus"], 130, "{terminal}");
     assert_eq!(terminal["outcome"], "failed", "{terminal}");
+    child.record(&Output {
+        status,
+        stdout: document.to_vec(),
+        stderr: Vec::new(),
+    });
 }
 
 // A signal interrupts a `--path` run: its running step fails `interrupted`, the published
@@ -6261,7 +6381,7 @@ fn a_signal_interrupts_the_run_with_its_reason_status_and_published_result() {
             .env("WORKFLOW_RUN_FIXTURE_MODE", "wait")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap();
         let (mut control, _) = listener.accept().unwrap();
         let mut ready = [0_u8; 1];
@@ -6307,7 +6427,7 @@ fn an_interrupted_plain_run_logs_the_stop_and_ends_its_summary_in_the_reason() {
         .env("WORKFLOW_RUN_FIXTURE_MODE", "wait")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut ready = [0_u8; 1];
@@ -6369,7 +6489,7 @@ fn signals_during_finalization_cancel_that_phase_with_signal_status() {
             .env("WORKFLOW_RUN_FIXTURE_MODE", mode)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap();
         let (mut control, _) = listener.accept().unwrap();
         let mut ready = [0_u8; 1];
@@ -6415,7 +6535,7 @@ fn second_interrupt_during_finalization_forces_abort_after_graceful_cancellation
         .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-hold")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut report = [0_u8; 5];
@@ -6498,7 +6618,7 @@ fn abrupt_owner_loss_terminates_reaps_and_exposes_an_abandoned_attempt() {
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         status.status.success(),
@@ -6532,7 +6652,7 @@ fn guardian_loss_cannot_leave_a_descendant_running() {
         .env("DESCENDANT_FILE", &descendant_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let owner = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
 
@@ -6790,7 +6910,7 @@ fn read_codex_client_frame(input: &mut impl BufRead) -> serde_json::Value {
     serde_json::from_str(line.trim_end()).unwrap()
 }
 
-fn codex_thread_document(cwd: &str) -> serde_json::Value {
+fn codex_thread_document(cwd: &str, version: &str) -> serde_json::Value {
     serde_json::json!({
         "id": CODEX_THREAD_ID,
         "sessionId": CODEX_THREAD_ID,
@@ -6798,7 +6918,7 @@ fn codex_thread_document(cwd: &str) -> serde_json::Value {
         "parentThreadId": null,
         "ephemeral": true,
         "path": null,
-        "cliVersion": "0.147.0",
+        "cliVersion": version,
         "turns": [],
         "cwd": cwd,
         "modelProvider": CODEX_PROVIDER,
@@ -6918,6 +7038,17 @@ fn claude_code_result_correction_fixture() {
 #[ignore = "launched as the local production Codex App Server fixture"]
 fn codex_app_server_fixture() {
     let scenario = std::env::var("CODEX_LOCAL_SCENARIO").unwrap();
+    let login_check = scenario.starts_with("login-check-");
+    let model = if login_check {
+        "gpt-5.6-luna"
+    } else {
+        "fixture/codex"
+    };
+    let version = if login_check {
+        std::env::var("CODEX_LOCAL_VERSION").unwrap()
+    } else {
+        "0.147.0".to_owned()
+    };
     eprintln!("codex fixture diagnostic: {scenario}");
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
@@ -6930,7 +7061,7 @@ fn codex_app_server_fixture() {
         serde_json::json!({
             "id": 1,
             "result": {
-                "userAgent": "codex/0.147.0",
+                "userAgent": format!("codex/{version}"),
                 "codexHome": std::env::var("CODEX_HOME").unwrap(),
             }
         }),
@@ -6962,7 +7093,7 @@ fn codex_app_server_fixture() {
 
     let thread = read_codex_client_frame(&mut input);
     assert_eq!(thread["id"], 3);
-    assert_eq!(thread["params"]["model"], "fixture/codex");
+    assert_eq!(thread["params"]["model"], model);
     assert_eq!(thread["params"]["ephemeral"], true);
     let cwd = thread["params"]["cwd"].as_str().unwrap();
     write_codex_server_frame(
@@ -6970,8 +7101,8 @@ fn codex_app_server_fixture() {
         serde_json::json!({
             "id": 3,
             "result": {
-                "thread": codex_thread_document(cwd),
-                "model": "fixture/codex",
+                "thread": codex_thread_document(cwd, &version),
+                "model": model,
                 "modelProvider": CODEX_PROVIDER,
                 "cwd": cwd,
                 "approvalPolicy": "on-request",
@@ -6989,15 +7120,22 @@ fn codex_app_server_fixture() {
 
     let turn = read_codex_client_frame(&mut input);
     assert_eq!(turn["id"], 4);
-    assert!(matches!(
-        turn["params"]["effort"].as_str(),
-        Some("high" | "xhigh")
-    ));
+    let effort = turn["params"]["effort"].as_str();
+    if login_check {
+        assert_eq!(effort, Some("low"));
+        assert_eq!(turn["method"], "turn/start");
+        let prompt = turn["params"]["input"].as_array().unwrap();
+        assert_eq!(prompt.len(), 1);
+        assert_eq!(prompt[0]["type"], "text");
+        assert!(!prompt[0]["text"].as_str().unwrap().trim().is_empty());
+    } else {
+        assert!(matches!(effort, Some("high" | "xhigh")));
+    }
     write_codex_server_frame(
         &mut output,
         serde_json::json!({
             "method": "thread/started",
-            "params": {"thread": codex_thread_document(cwd)}
+            "params": {"thread": codex_thread_document(cwd, &version)}
         }),
     );
     write_codex_server_frame(
@@ -7042,10 +7180,15 @@ fn codex_app_server_fixture() {
             send_codex_turn_completed(&mut output, CODEX_TURN_ID, "completed", vec![item], None);
             return;
         }
-        "no-value" => {
+        "no-value" | "login-check-accepted" => {
             send_codex_turn_completed(&mut output, CODEX_TURN_ID, "completed", Vec::new(), None);
         }
-        "native-failure" => {
+        "native-failure" | "login-check-refused" | "login-check-overloaded" => {
+            let error = if scenario == "login-check-overloaded" {
+                serde_json::json!({"message": "native fixture overload", "codexErrorInfo": "serverOverloaded"})
+            } else {
+                serde_json::json!({"message": "native authentication failed", "codexErrorInfo": "unauthorized"})
+            };
             write_codex_server_frame(
                 &mut output,
                 serde_json::json!({
@@ -7053,10 +7196,7 @@ fn codex_app_server_fixture() {
                     "params": {
                         "threadId": CODEX_THREAD_ID,
                         "turnId": CODEX_TURN_ID,
-                        "error": {
-                            "message": "native authentication failed",
-                            "codexErrorInfo": "unauthorized",
-                        },
+                        "error": error,
                         "willRetry": false,
                     }
                 }),
@@ -7066,10 +7206,7 @@ fn codex_app_server_fixture() {
                 CODEX_TURN_ID,
                 "failed",
                 Vec::new(),
-                Some(serde_json::json!({
-                    "message": "native authentication failed",
-                    "codexErrorInfo": "unauthorized",
-                })),
+                Some(error),
             );
         }
         "result-correction" => {
@@ -7242,7 +7379,7 @@ fn agent_profile_replacement_pins_the_replacement_harness_and_records_provenance
         )
         .env("CLAUDE_CONFIG_DIR", bundle.claude_config())
         .env("ANTHROPIC_API_KEY", "synthetic-credential-sentinel")
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -7297,7 +7434,7 @@ fn agent_profile_replacement_pins_the_replacement_harness_and_records_provenance
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(view.status.success());
     let view: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
@@ -7359,7 +7496,7 @@ fn agent_profile_replacement_rejections_are_typed_before_any_step_starts() {
         fs::write(&document, document_bytes).unwrap();
         let destination = bundle.result(name);
         let output = isolated_command(&run_with_agent_profiles(&bundle, &destination, &document))
-            .output()
+            .candidate_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{name}");
         let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -7403,7 +7540,7 @@ fn agent_profile_replacement_rejections_are_typed_before_any_step_starts() {
     .unwrap();
     let destination = broken.result("declared-failure-wins");
     let output = isolated_command(&run_with_agent_profiles(&broken, &destination, &document))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -7467,7 +7604,7 @@ steps:
     let output = isolated_command(&args)
         .current_dir(bundle.initial_cwd())
         .stdin(File::open(&standard_input).unwrap())
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -7509,7 +7646,7 @@ fn agent_profile_document_is_read_from_the_initial_directory_and_bounded() {
         );
         let output = isolated_command(&args)
             .current_dir(initial)
-            .output()
+            .candidate_output()
             .unwrap();
         (destination, output)
     };
@@ -7656,7 +7793,7 @@ fn a_tree_run_executes_the_copys_programs_under_useful_workflow_root() {
             "USEFUL_WORKFLOW_ROOT",
             "/launching/value/never/reaches/a/step",
         )
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -7730,7 +7867,7 @@ pub(super) fn failed_source_revision_run(name: &str) -> (TreeBundle, PathBuf, Pa
         &source_revision_options(),
     ))
     .env("SOURCE_EXIT", "1")
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(
         output.status.code(),
@@ -7799,7 +7936,7 @@ fn a_run_given_a_source_revision_sets_the_source_variables_and_one_given_none_se
         let output = isolated_command(&tree_args_with(&bundle, &destination, &options))
             .env("USEFUL_SOURCE_COMMIT_OID", INHERITED_SOURCE_COMMIT)
             .env("USEFUL_SOURCE_BRANCH", "inherited")
-            .output()
+            .candidate_output()
             .unwrap();
 
         assert!(
@@ -8065,7 +8202,7 @@ fn a_path_run_of_a_tree_records_itself_in_run_json() {
         &["--run-dir", &run_directory],
     ))
     .env("USER", "useful-run-owner")
-    .output()
+    .candidate_output()
     .unwrap();
 
     let terminal = succeeded(&output);
@@ -8438,7 +8575,7 @@ fn a_tree_run_without_a_run_directory_is_recorded_under_the_home() {
         command
             .env("USEFUL_HOME", &home)
             .current_dir(bundle.source_root());
-        command.output().unwrap()
+        command.candidate_output().unwrap()
     };
     let source = bundle.source_root().to_str().unwrap();
 
@@ -8734,6 +8871,45 @@ fn workflow_steps_run_child_runs_and_route_on_their_outcomes() {
     assert_eq!(carrier_names(&destination, "design"), ["outcome", "plan"]);
     assert_eq!(run_record(&destination)["outcome"], "failed");
     assert!(!destination.join("children/build").exists());
+}
+
+#[test]
+fn a_path_run_passes_its_subject_to_a_child_run() {
+    let bundle = child_tree(CHILD_TREE_DECIDE);
+    bundle.write_source(
+        "workflow.yaml",
+        &format!("{CHILD_TREE_ROOT}subject: ticket\n"),
+    );
+    fs::write(bundle.execution_root().join("verdict-input"), "planned").unwrap();
+    let destination = bundle.result("parent");
+
+    succeeded(&run(&child_tree_args(&bundle, &destination)));
+
+    let design = run_record(&destination.join("children/design/000001"));
+    assert_eq!(design["subject"], "AUTO-1", "{design}");
+}
+
+#[test]
+fn a_step_the_edge_walk_never_reached_leaves_its_export_unavailable() {
+    let bundle = child_tree(CHILD_TREE_DECIDE);
+    bundle.write_source(
+        "workflow.yaml",
+        &format!("{CHILD_TREE_ROOT}exports:\n  made: {{ref: outputs.build.made}}\n"),
+    );
+    bundle.write_source(
+        "build.yaml",
+        &format!("{CHILD_TREE_BUILD}exports:\n  made: {{ref: outputs.make.verdict}}\n"),
+    );
+    fs::write(bundle.execution_root().join("verdict-input"), "blocked").unwrap();
+    let destination = bundle.result("parent");
+
+    let terminal = succeeded(&run(&child_tree_args(&bundle, &destination)));
+    assert_eq!(result_step(&terminal, "build")["state"], "not_run");
+    assert_eq!(
+        terminal["result"]["exports"]["made"],
+        serde_json::json!({"state": "unavailable", "reason": "source_not_run"})
+    );
+    assert_run_view_accepts(&destination);
 }
 
 #[test]
@@ -9050,7 +9226,7 @@ printf 'plan: %s' \"$(cat \"$USEFUL_STEP_INPUTS/values/ticket\")\" > plan.txt
 ";
 
 /// Starts the child tree with `design`'s child held in `decide` and returns once it runs.
-pub(super) fn spawn_held_child_tree(name: &str) -> (TreeBundle, PathBuf, std::process::Child) {
+pub(super) fn spawn_held_child_tree(name: &str) -> (TreeBundle, PathBuf, crate::BufferedCandidate) {
     let bundle = child_tree(HOLDING_CHILD_DECIDE);
     fs::write(bundle.execution_root().join("verdict-input"), "planned").unwrap();
     fs::write(bundle.execution_root().join("hold"), "").unwrap();
@@ -9058,7 +9234,7 @@ pub(super) fn spawn_held_child_tree(name: &str) -> (TreeBundle, PathBuf, std::pr
     let child = isolated_command(&child_tree_args(&bundle, &destination))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let started = bundle.execution_root().join("started");
     poll_until(
@@ -9076,7 +9252,7 @@ fn cancelling_the_parent_cancels_its_running_child() {
     let (_bundle, destination, child) = spawn_held_child_tree("cancelled");
     poll_until(
         "the parent holds its run",
-        || crate::run_is_owned(&destination),
+        || crate::probe_run_ownership(&destination),
         |held| *held,
     );
     let cancel = super::workflow_run_control::run_control(None, "cancel", &destination, &[]);
@@ -9327,7 +9503,7 @@ fn a_child_that_cannot_be_admitted_fails_the_step_at_start() {
         &["--run-dir", destination.to_str().unwrap()],
     ))
     .env("PATH", missing_path.path())
-    .output()
+    .candidate_output()
     .unwrap();
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -9554,10 +9730,13 @@ fn interrupt_held_start(mut command: Command, disk: &Path, log: &Path, scope: &s
         Signal::INT,
     )
     .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let mut output = child.wait_with_output().unwrap();
     let stream = fs::read_to_string(log).unwrap();
     assert_eq!(output.status.code(), Some(130), "{stream}");
     assert_eq!(held_disk_scopes(&stream), [scope], "{stream}");
+    output.stderr = stream.into_bytes();
+    crate::record_command(&command, None, &output);
+    output.stderr.clear();
     output
 }
 
@@ -9622,7 +9801,7 @@ fn the_runner_disk_gate_at_zero_holds_nothing_and_a_malformed_one_starts_nothing
         args.insert(args.len() - 1, "--json".to_owned());
         isolated_command(&args)
             .env("USEFUL_RUNNER_DISK_GATE", value)
-            .output()
+            .candidate_output()
             .unwrap()
     };
 
@@ -9648,8 +9827,12 @@ fn the_runner_disk_gate_at_zero_holds_nothing_and_a_malformed_one_starts_nothing
     );
 }
 
+// The fence coordinates `useful runner serve` with the `useful workflow run` it starts.
+// Reclaim waiting for a running step is covered in `runner_disk_reclaim` by
+// `a_held_step_reclaims_its_cache_then_starts_the_next_step_on_the_same_attempt` and
+// `cancelling_the_step_held_for_reclaim_never_runs_its_command`.
 #[test]
-fn the_runner_disk_gate_at_zero_still_holds_a_step_pass() {
+fn the_runner_step_fence_stays_private_and_requires_an_existing_absolute_path() {
     const STEP_FENCE: &str = "USEFUL_RUNNER_STEP_FENCE";
     let bundle = RunBundle::new(
         "schemaVersion: 1
@@ -9660,16 +9843,12 @@ steps:
       argv:
         - sh
         - -c
-        - |
-          touch started
-          until [ -e release ]; do sleep 0.1; done
-          env > environment.txt
+        - env > environment.txt
 ",
     );
     let root = bundle.execution_root();
     let fence = bundle.initial_cwd().join("step-fence");
     fs::write(&fence, []).unwrap();
-    let contender = File::open(&fence).unwrap();
     let command = |name: &str| {
         let mut args = bundle.args(&bundle.result(name));
         args.insert(args.len() - 1, "--json".to_owned());
@@ -9680,27 +9859,11 @@ steps:
         );
         command
     };
-    let child = command("fenced")
-        .env(STEP_FENCE, &fence)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let started = root.join("started");
-    let release = root.join("release");
-    poll_until(
-        "the fenced command marker",
-        || started.exists(),
-        |exists| *exists,
-    );
-    let locked = flock(&contender, FlockOperation::NonBlockingLockExclusive);
-    fs::write(&release, []).unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = command("fenced").env(STEP_FENCE, &fence).output().unwrap();
     let terminal = succeeded(&output);
     assert_eq!(terminal["result"]["steps"][0]["state"], "succeeded");
-    assert_eq!(locked, Err(rustix::io::Errno::WOULDBLOCK));
-    flock(&contender, FlockOperation::NonBlockingLockExclusive).unwrap();
-    let environment = fs::read_to_string(root.join("environment.txt")).unwrap();
+    let environment_file = root.join("environment.txt");
+    let environment = fs::read_to_string(&environment_file).unwrap();
     assert!(
         !environment
             .lines()
@@ -9709,7 +9872,7 @@ steps:
         "{environment}"
     );
 
-    fs::remove_file(&started).unwrap();
+    fs::remove_file(&environment_file).unwrap();
     for (name, path) in [
         ("missing-fence", bundle.initial_cwd().join("missing-fence")),
         ("relative-fence", PathBuf::from("step-fence")),
@@ -9720,7 +9883,7 @@ steps:
             String::from_utf8_lossy(&refused.stderr).contains(STEP_FENCE),
             "{refused:?}"
         );
-        assert!(!started.exists());
+        assert!(!environment_file.exists());
     }
 }
 

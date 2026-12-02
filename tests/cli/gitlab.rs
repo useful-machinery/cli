@@ -493,7 +493,7 @@ fn a_signal_while_the_candidate_is_pending_cancels_it() {
         // The candidate is read only after the production cadence, so the signal finds it
         // pending.
         command.env("USEFUL_TEST_POLL_INTERVAL_MILLISECONDS", "5000");
-        let child = command.spawn().unwrap();
+        let child = command.spawn_buffered().unwrap();
         let submission = server.wait_for_request();
         assert_eq!(
             header_value(&submission, "idempotency-key"),

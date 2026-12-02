@@ -28,23 +28,22 @@ let
     ../vendor
   ];
 
-  processDriverFiles = [
+  processDriverConfigFiles = [
     ../tests/.config
     ../tests/Cargo.lock
     ../tests/Cargo.toml
-    ../tests/cli
-    ../tests/cli.rs
   ];
 
-  # Keep the workspace test tree whole apart from the standalone process suite
-  # and native-free checks. Workspace tests also read the guides and examples.
+  # The coverage inventory checks the process-suite files, including cli.rs, as
+  # data. Exclude the standalone driver's Cargo and Nextest configuration and
+  # the native-free checks from the workspace test source.
   testFiles = releaseFiles ++ [
     ../.config/nextest.toml
     ../docs/command-migration.md
     ../docs/output-style.md
     ../examples
     (lib.fileset.difference ../tests (
-      lib.fileset.unions (processDriverFiles ++ [ ../tests/native-free ])
+      lib.fileset.unions (processDriverConfigFiles ++ [ ../tests/native-free ])
     ))
   ];
 
@@ -210,7 +209,7 @@ let
       // {
         src = lib.fileset.toSource {
           root = ../.;
-          fileset = lib.fileset.unions (testFiles ++ processDriverFiles ++ [ ../scripts/test-e2e ]);
+          fileset = lib.fileset.unions (testFiles ++ processDriverConfigFiles ++ [ ../scripts/test-e2e ]);
         };
         cargoArtifacts = testCargoArtifacts;
         cargoVendorDir = craneLib.vendorMultipleCargoDeps {
@@ -239,6 +238,7 @@ let
     (lib.fileset.difference ../tests ../tests/native-free)
     ../scripts/test-e2e
     ../docs/command-migration.md
+    ../docs/output-style.md
     ../docs/workflow-v1.md
     ../examples
     ../schemas

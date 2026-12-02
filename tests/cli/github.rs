@@ -306,7 +306,7 @@ fn guided(
         .concat(),
     )
     .stdin(Stdio::null())
-    .output()
+    .candidate_output()
     .unwrap();
     assert_no_secret_output(&output, &[super::grant::TOKEN, "setup-response-sentinel"]);
     (output, server.finish())

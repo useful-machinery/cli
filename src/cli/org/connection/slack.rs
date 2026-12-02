@@ -20,7 +20,7 @@ use crate::cli::{
 };
 use crate::exit_code::{ExitCode, OutcomeClass};
 
-pub(super) fn with_api<F: JsonOutputKind, T>(
+pub(in crate::cli::org) fn with_api<F: JsonOutputKind, T>(
     deployment: &Deployment,
     options: &CommonArgs<F, PrincipalAuthenticationArgs>,
     mut call: impl FnMut(&SlackApi) -> Result<T, SlackFailure>,

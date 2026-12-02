@@ -1,0 +1,1827 @@
+{
+  "groups": [
+    {
+      "path": "crates/api/src/agent_logins",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/grant.rs",
+        "tests/cli/runner_agent_login.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/artifacts_tests",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_remote.rs"
+      ],
+      "uncovered": "The retained error source and stage visible only through Debug stay in process."
+    },
+    {
+      "path": "crates/api/src/connection_authorizations",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/org_integration.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/current_principal",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/account_show.rs"
+      ],
+      "uncovered": "The typed transport-error classifier and resolver-dependent DNS failure stay in process."
+    },
+    {
+      "path": "crates/api/src/delegations",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/delegation.rs"
+      ],
+      "uncovered": "The retained error source and stage visible only through Debug stay in process."
+    },
+    {
+      "path": "crates/api/src/grants",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/grant.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/http_client",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/auth_login.rs",
+        "tests/cli/runner_registration.rs"
+      ],
+      "uncovered": "The platform-verifier tests for distrust of native roots run only in the Apple in-crate suite."
+    },
+    {
+      "path": "crates/api/src/integration_tokens",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/account_integration.rs",
+        "tests/cli/org_integration.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/lib.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/organization.rs",
+        "tests/cli/project/webhook.rs",
+        "tests/cli/runner_run_inputs.rs",
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run_create.rs"
+      ],
+      "uncovered": "The CLI neither sends null inputSetId or integrationContext nor calls the Linear OAuth callback or reads the Linear condition and observation models."
+    },
+    {
+      "path": "crates/api/src/linear",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/connection.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/member_grants",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/grant.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/nullable",
+      "area": "other",
+      "status": "settled",
+      "uncovered": "LinearEvaluationEvent has no CLI caller."
+    },
+    {
+      "path": "crates/api/src/organizations",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/invitation.rs",
+        "tests/cli/organization.rs",
+        "tests/cli/organization_audit.rs"
+      ],
+      "uncovered": "The injected 25 ms header and read deadline and the resend after a timeout stay in process."
+    },
+    {
+      "path": "crates/api/src/projects",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/project.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/provider_http",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_mirror.rs"
+      ],
+      "uncovered": "The HTTP refusal stays in process because USEFUL_LINEAR_API_URL opts into HTTP."
+    },
+    {
+      "path": "crates/api/src/run_inputs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/run.rs",
+        "tests/cli/runner_run_inputs.rs",
+        "tests/cli/workflow_run_create.rs"
+      ],
+      "uncovered": "Reissuing the remaining members when capabilities expire between transfers stays in process."
+    },
+    {
+      "path": "crates/api/src/run_records",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run_record.rs"
+      ],
+      "uncovered": "The download fixture uses --allow-insecure-http, leaving refusal of an HTTP capability URL in process."
+    },
+    {
+      "path": "crates/api/src/runners",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_administration.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/runs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/run.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run_create.rs",
+        "tests/cli/workflow_run_list.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/service_principals",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/service_principal.rs"
+      ],
+      "uncovered": "The retained error source and stage visible only through Debug stay in process."
+    },
+    {
+      "path": "crates/api/src/slack",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/connection.rs",
+        "tests/cli/workflow_doctor.rs"
+      ]
+    },
+    {
+      "path": "crates/api/src/workflow_definitions",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_definition.rs"
+      ],
+      "uncovered": "The retained error source and stage visible only through Debug stay in process."
+    },
+    {
+      "path": "crates/api/tests/webhook_secret",
+      "area": "other",
+      "status": "settled",
+      "uncovered": "The retained error source and stage visible only through Debug stay in process."
+    },
+    {
+      "path": "crates/execution/src/claude_code",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_installation.rs"
+      ],
+      "uncovered": "The fixture version constant stays in process."
+    },
+    {
+      "path": "crates/execution/src/codex",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/codex_installation.rs"
+      ],
+      "uncovered": "The fixture version constant and the 30 s probe timeout stay in process."
+    },
+    {
+      "path": "crates/execution/src/disk_space",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_doctor.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "Keeping the last good reading after a failed read, sharing one pass among several holders, releasing the exclusion while a duplicate of its descriptor stays open, and size formatting."
+    },
+    {
+      "path": "crates/execution/src/owned_tree",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_prune.rs"
+      ],
+      "uncovered": "Stopping eviction between removals, relocation or replacement during removal, cross-filesystem eviction, nested protected directories, and reenumeration across a directory batch."
+    },
+    {
+      "path": "crates/execution/src/pi",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_installation.rs"
+      ],
+      "uncovered": "The version constructor behind test-fixtures stays in process."
+    },
+    {
+      "path": "crates/execution/src/process",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_doctor.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/workflow_step_stop.rs"
+      ],
+      "uncovered": "The runner SIGKILL and local step-stop cases observe descendants going away, and runner doctor observes a probe timeout that quiesces a pipe-holding child. The test-only worker executable seam and the probe reader's caller-set byte limit stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/admission",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_launch.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_source.rs",
+        "tests/cli/runner_tree_credentials.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_environment.rs",
+        "tests/cli/workflow_step_launch.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "Derived capacity arithmetic, log-byte limits, and the source-closure binding that spec validation refuses before runner admission stay in process. So do step-credential request failure after the token hold ends, admission's use of its snapshot alone, and the admission overlay's defense against unsolicited AWS configuration for an undeclared Claude Code requirement. The crate test injects that configuration directly because the runner's resolver does not supply it for such a requirement."
+    },
+    {
+      "path": "crates/execution/src/workflow/agent",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_protocol.rs",
+        "tests/cli/pi_result_bridge.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "Observation sequence numbers, blocked observation delivery during cancellation, the start-callback acknowledgement, the pure validation-fatal mapping, and the scripted adapter and dispatcher stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/agent_diagnostics",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_launch.rs",
+        "tests/cli/codex_launch.rs",
+        "tests/cli/pi_launch.rs",
+        "tests/cli/pi_protocol.rs"
+      ],
+      "uncovered": "Direct descriptor-bound allocation and path-binding checks stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/agent_input",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_launch.rs",
+        "tests/cli/codex_launch.rs",
+        "tests/cli/pi_launch.rs"
+      ],
+      "uncovered": "The cancellation and lease barriers, retry after blocked cleanup, identity changes during materialization, diagnostic allocation failure, and live staging limits."
+    },
+    {
+      "path": "crates/execution/src/workflow/agent_result_socket",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_result_bridge.rs"
+      ],
+      "uncovered": "Injected socket write errors stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/archived_attempt",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_status.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "lock_query_failed, status_snapshot_unstable, and rejection of a finalizer presented as not reached."
+    },
+    {
+      "path": "crates/execution/src/workflow/archived_presentation",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_view.rs",
+        "tests/cli/workflow_view_terminal.rs"
+      ],
+      "uncovered": "Injected lock_query_failed and status_snapshot_unstable errors and direct construction of a projection invariant error stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/artifact",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_outputs.rs"
+      ],
+      "uncovered": "Internal ledgers, quarantine and cleanup retry, concurrent captures, handle identity and release, rebinding during capture or cleanup, and source growth during a copy."
+    },
+    {
+      "path": "crates/execution/src/workflow/artifact_json",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_validate.rs"
+      ]
+    },
+    {
+      "path": "crates/execution/src/workflow/capacity",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_source.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "The private capacity arithmetic stays in process. Validation observes both transition ceilings, and runner source tests observe invocation and encoded-outbox projection refusals and a protocol close for out-of-range cancellation grace."
+    },
+    {
+      "path": "crates/execution/src/workflow/child_guard",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_stop.rs"
+      ],
+      "uncovered": "The local step-stop cases observe grace, cleanup and long temporary paths, and the runner SIGKILL case observes a guarded step and its descendant stop. The registration handshake, owner death before release, zombie inspection and exact reaping order stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/claude_code",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_containment.rs",
+        "tests/cli/claude_code_launch.rs",
+        "tests/cli/claude_code_protocol.rs",
+        "tests/cli/claude_code_result_tool.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "In-process engine cases cover validator worker failure, its 60 s deadline, cancellation while validation is running, cancellation before launch, every combination of the pure outcome rule, and the result channel's judgement of pre-cancellation. Relay socket framing, failure without a socket, and hello ordering against a held answer stay in process. An existing native session entry under the fresh ID, a staged attachment becoming unreadable, and stream cuts at every byte stay in process. The fixture watchdog, resource watchdog, and release helper also stay in process. The 19 pinned real Claude Code cases stay in process, and scripts/claude-code-stream-json-v1-conformance runs their process twin, pinned_real_claude_code_exports_the_loopback_response."
+    },
+    {
+      "path": "crates/execution/src/workflow/codex",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/codex_containment.rs",
+        "tests/cli/codex_launch.rs",
+        "tests/cli/codex_protocol.rs",
+        "tests/cli/codex_result.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "The fixture watchdog, loopback provider helper, fixture version constant, and synthetic-provider setup-request case stay in process. So do a diagnostic session directory swapped before launch, rejection-cell ordering when an adapter failure arrives, the aggregate bound on queued server answers, and which deadline a stalled write arms. The pinned real Codex cases stay in process, and scripts/codex-app-server-v1-conformance runs their process twin, pinned_real_codex_exports_the_loopback_response."
+    },
+    {
+      "path": "crates/execution/src/workflow/condition",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_conditions.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "Direct pointer parsing and injected reads used to inspect private predicate evaluation and trace boundaries stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/continuation",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run_record.rs"
+      ]
+    },
+    {
+      "path": "crates/execution/src/workflow/coordinator",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_retry.rs",
+        "tests/cli/workflow_scheduling.rs"
+      ],
+      "uncovered": "Private occurrence plumbing, exact cancellation and commit interleavings, and artificial transition ceilings stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/definition_store",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_mirror.rs",
+        "tests/cli/workflow_run_record.rs"
+      ],
+      "uncovered": "Holding the publish lock and a revision directory appearing between ordinal selection and creation."
+    },
+    {
+      "path": "crates/execution/src/workflow/diagnostic",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_launch.rs",
+        "tests/cli/workflow_step_outputs.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "The process tests check stale output is withheld after a failed launch, exact retained stdout bytes, independent truncation and byte counts for both streams, and a still-writing detached process losing its pipe. Exact non-UTF-8 bytes across both streams, controlled chunk boundaries and injected EOF observation stay in process. A controlled reader keeps bytes continuously ready after release to check exhaustion of the exact 1 MiB drain budget and fullyDrained: false."
+    },
+    {
+      "path": "crates/execution/src/workflow/evidence",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_launch.rs",
+        "tests/cli/pi_protocol.rs",
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_scheduling.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "Spawn failures requiring an injected OS error or a process identity failure."
+    },
+    {
+      "path": "crates/execution/src/workflow/execution",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs",
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_login_check.rs",
+        "tests/cli/runner_tree_credentials.rs",
+        "tests/cli/workflow_conditions.rs",
+        "tests/cli/workflow_finalizers.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_scheduling.rs",
+        "tests/cli/workflow_step_environment.rs",
+        "tests/cli/workflow_step_launch.rs",
+        "tests/cli/workflow_step_outputs.rs",
+        "tests/cli/workflow_step_stop.rs",
+        "tests/cli/workflow_step_workspaces.rs"
+      ],
+      "uncovered": "The executor's internal ordering of dispatch, cancellation arbitration, observation delivery, agent quiescence and staging release stays in process. Codex-originated token failures, exhaustion without a reset and additional typed failure classifications stay in crate tests."
+    },
+    {
+      "path": "crates/execution/src/workflow/export_presentation",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run_summary.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "The full author-text matrix, including description byte boundaries and precedence when a value violates several rules, stays in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/finalization_context",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_finalizers.rs"
+      ],
+      "uncovered": "Projection of the classified harness diagnostic and its reset time into finalization context, and the serializer's object member order."
+    },
+    {
+      "path": "crates/execution/src/workflow/git_artifact",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_validate.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "Successful resolution of reference and offset deltas in crafted packs."
+    },
+    {
+      "path": "crates/execution/src/workflow/git_capture",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/runner_workflow_git.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_git.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "Post-staging races, capture-time promisor hydration, executable hooks, and the timeout, process-group reaping, and private diagnostic text. The bundle tests observe output without distinguishing bitmap construction paths."
+    },
+    {
+      "path": "crates/execution/src/workflow/host_condition",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run.rs"
+      ]
+    },
+    {
+      "path": "crates/execution/src/workflow/input",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_run_inputs.rs",
+        "tests/cli/workflow_finalizers.rs",
+        "tests/cli/workflow_retry.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_launch.rs"
+      ],
+      "uncovered": "Internal leases, cleanup and materialization seams, including rebound staging and foreign artifact handles, and live value-count and byte limits."
+    },
+    {
+      "path": "crates/execution/src/workflow/invocation_accounting",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_protocol.rs"
+      ],
+      "uncovered": "Usage isolation between invocation identities."
+    },
+    {
+      "path": "crates/execution/src/workflow/local_run",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs",
+        "tests/cli/runner_control_run_view.rs",
+        "tests/cli/runner_workflow_git.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_retry.rs",
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_run_list.rs",
+        "tests/cli/workflow_run_record.rs",
+        "tests/cli/workflow_status.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "The gate tests kill between commits. Faults inside one commit, including a partial temporary write, a failed or unsupported exchange, and oversized encoding, stay in crate tests. So do native lock-holder and PID exercises, rebound-path races, Cloud retained evidence with a linked ancestor, cache and read-once behavior, the quiescence bound and unavailable host identity, the reader's per-state table, and distinct predicates that share a refusal code. Portable record capture's run_changing and ownership_unproven also require injected conditions."
+    },
+    {
+      "path": "crates/execution/src/workflow/login_check",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_login_check.rs"
+      ],
+      "uncovered": "The 60 s login-check bound and direct adapter calls without a login variable stay in crate tests."
+    },
+    {
+      "path": "crates/execution/src/workflow/mirror",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_mirror.rs"
+      ],
+      "uncovered": "The fan-out wait-summary fallback."
+    },
+    {
+      "path": "crates/execution/src/workflow/pi",
+      "area": "harness-adapters",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_launch.rs",
+        "tests/cli/pi_protocol.rs",
+        "tests/cli/pi_result_bridge.rs",
+        "tests/cli/pi_containment.rs"
+      ],
+      "uncovered": "Exact derived-schema shapes and fixed-identity extension byte equality stay in process. So do the occupied-alias retry, unwritable result endpoint, pre-existing socket, missing diagnostic session, session-path rebinding and cancellation before launch. The child-guard worker stall and thread placement, a validator that never finishes or is cancelled while running, blocked observation delivery during cancellation, zombie reaping order and the retained-delta boundary measured by internal byte counts also stay in process. The 18 pinned Pi conformance cases stay in process, with CLI-level twins in workflow_run.rs and pi_installation.rs run by scripts/pi-json-v1-conformance."
+    },
+    {
+      "path": "crates/execution/src/workflow/portable_artifact",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_validate.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "The complete predicate tables for continued export shapes."
+    },
+    {
+      "path": "crates/execution/src/workflow/presentation",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_create.rs",
+        "tests/cli/workflow_run_progress.rs",
+        "tests/cli/workflow_run_summary.rs",
+        "tests/cli/workflow_run_terminal_keys.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "The complete capability and colour matrices, a destination that fails on flush alone, injected writer and adapter notifications, synthetic step transitions and compound duration formatting past one minute stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/presentation_feed",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control_run_view.rs",
+        "tests/cli/workflow_run_progress.rs",
+        "tests/cli/workflow_run_terminal_log.rs"
+      ],
+      "uncovered": "Direct checks of the typed definition, observation transitions and native event mappings stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/process_group",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/workflow_retry.rs",
+        "tests/cli/workflow_step_stop.rs"
+      ],
+      "uncovered": "The local step-stop and runner SIGKILL cases observe cleanup by pid, and retry with a forged start identity leaves the named process alive. Direct process-group and /proc inspection, exact identity and zombie fixtures, and signalling with an injected inspector stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/profile_replacement",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_validate.rs"
+      ]
+    },
+    {
+      "path": "crates/execution/src/workflow/publication",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs",
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_outputs.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "Injected observer, race, and invariant failures, cleanup alongside a live publisher, stream read failure, and the two manual RSS checkpoints."
+    },
+    {
+      "path": "crates/execution/src/workflow/recovery",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs"
+      ],
+      "uncovered": "The test-only context reader and the child half of the TMPDIR fixture stay in process. The process suite covers recovery classification, staged files, and withholding the earlier command output when the recheck cannot be launched."
+    },
+    {
+      "path": "crates/execution/src/workflow/rejection",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run_create.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "The closed set of location kinds, the Codex installation rejection location variants, and other source-root remedy wording."
+    },
+    {
+      "path": "crates/execution/src/workflow/render_style",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run_summary.rs",
+        "tests/cli/workflow_view.rs"
+      ]
+    },
+    {
+      "path": "crates/execution/src/workflow/resolution",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_step_launch.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "A source swapped between opening it and checking its identity during one resolution."
+    },
+    {
+      "path": "crates/execution/src/workflow/result_metadata",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_remote.rs",
+        "tests/cli/artifact_validate.rs",
+        "tests/cli/recovery.rs",
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_terminal_keys.rs",
+        "tests/cli/workflow_status.rs",
+        "tests/cli/workflow_step_outputs.rs",
+        "tests/cli/workflow_view.rs"
+      ],
+      "uncovered": "The writer-only invariant category, the full table of continued metadata refusal predicates, and monotonic recovery duration across wall-clock changes."
+    },
+    {
+      "path": "crates/execution/src/workflow/result_validation",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_result_tool.rs",
+        "tests/cli/codex_result.rs",
+        "tests/cli/pi_result_bridge.rs"
+      ],
+      "uncovered": "Cancellation, the worker deadline, feedback wording, and the exact accepted size boundary."
+    },
+    {
+      "path": "crates/execution/src/workflow/run_record",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_create.rs",
+        "tests/cli/workflow_status.rs"
+      ]
+    },
+    {
+      "path": "crates/execution/src/workflow/run_timing",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control_run_view.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_summary.rs"
+      ],
+      "uncovered": "Direct inspection of the timing map and exact start and finish at the injected observation instant stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/run_view_model",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control_run_view.rs",
+        "tests/cli/workflow_run_terminal_inspector.rs",
+        "tests/cli/workflow_run_terminal_keys.rs",
+        "tests/cli/workflow_run_terminal_log.rs",
+        "tests/cli/workflow_view_terminal.rs"
+      ],
+      "uncovered": "The separate 256 KiB log window, shared-run budget arithmetic for 17 to 256 steps and injected budgets, exact clock and private lifecycle checks, transient publishing and cleaning states, direct state and log-source mappings, and a synthetic succeeded command missing its declared output stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/runtime",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/workflow_conditions.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_finalizers.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_scheduling.rs",
+        "tests/cli/workflow_step_outputs.rs"
+      ],
+      "uncovered": "The trace replay's private reducer states and injected transition ceilings stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/step_runtime",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/recovery.rs",
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/workflow_conditions.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_finalizers.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_step_launch.rs",
+        "tests/cli/workflow_step_outputs.rs",
+        "tests/cli/workflow_step_stop.rs",
+        "tests/cli/workflow_step_workspaces.rs"
+      ],
+      "uncovered": "Injected staging, executor and race faults and the staging half of execution-root binding stay in process. The step fence's kernel lock also stays in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/subject_index",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_run_create.rs"
+      ],
+      "uncovered": "A claim taken but its slot not yet named."
+    },
+    {
+      "path": "crates/execution/src/workflow/terminal_host",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_watch.rs",
+        "tests/cli/runner_watch_assignment.rs",
+        "tests/cli/workflow_retry.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_run_terminal.rs",
+        "tests/cli/workflow_run_terminal_inspector.rs",
+        "tests/cli/workflow_run_terminal_keys.rs",
+        "tests/cli/workflow_run_terminal_log.rs",
+        "tests/cli/workflow_view.rs",
+        "tests/cli/workflow_view_terminal.rs"
+      ],
+      "uncovered": "Injected draw, input, setup, restore and cursor failures, panics and task unwinds, host drops and private notifications, input before activation, a frozen clock for immediate assignment reads, timestamp elision below 34 columns, and node IDs with control bytes stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/tests",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/codex_launch.rs",
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_step_environment.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "Struct equality of decoded documents."
+    },
+    {
+      "path": "crates/execution/src/workflow/text_fit",
+      "area": "terminal-ui",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_run_progress.rs",
+        "tests/cli/workflow_run_terminal_inspector.rs",
+        "tests/cli/workflow_run_terminal_log.rs"
+      ],
+      "uncovered": "Exact cutting boundaries for combining marks and joined emoji clusters stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/tree",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "The accepted trigger grammar vectors a root cannot declare."
+    },
+    {
+      "path": "crates/execution/src/workflow/tree_copy",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "The transient writable staging state before the copy is sealed."
+    },
+    {
+      "path": "crates/execution/src/workflow/validation",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_conditions.rs",
+        "tests/cli/workflow_definition.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_scheduling.rs",
+        "tests/cli/workflow_step_workspaces.rs",
+        "tests/cli/workflow_validate.rs"
+      ],
+      "uncovered": "Resolved prerequisite sets, presentation order, pinned configs and resolved workspaces as internal values, condition sub-kinds sharing a wire code, and the inertness of description, name and version."
+    },
+    {
+      "path": "crates/execution/src/workflow/wait",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_tree_wait.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_nested.rs",
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_run_record.rs"
+      ],
+      "uncovered": "The pure position parser and tolerance of tampered wait payloads stay in process."
+    },
+    {
+      "path": "crates/execution/src/workflow/workspace_snapshot",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_git.rs"
+      ],
+      "uncovered": "Mutation during one read, including post-enumeration rechecks."
+    },
+    {
+      "path": "crates/human-auth/src/cancellation",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/auth_login.rs"
+      ]
+    },
+    {
+      "path": "crates/human-auth/src/credentials",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/auth_login.rs"
+      ],
+      "uncovered": "Waiting out a busy kernel lock and redacting Debug output stay in process."
+    },
+    {
+      "path": "crates/human-auth/src/deployment",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs"
+      ]
+    },
+    {
+      "path": "crates/human-auth/src/device_authorization",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/auth_login.rs"
+      ],
+      "uncovered": "Polling connection reuse and the five-second default interval stay in process. Refusing an HTTP activation URL without the opt-in requires a TLS issuer the process suite lacks."
+    },
+    {
+      "path": "crates/human-auth/src/device_flow",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/auth_login.rs"
+      ]
+    },
+    {
+      "path": "crates/runner-protocol/src/lib.rs",
+      "area": "runner-protocol",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_protocol_corpus.rs",
+        "tests/cli/runner_session.rs"
+      ],
+      "uncovered": "The Rust codec's round trips and typed values have no external effects beyond the session frames exercised by the corpus and session tests."
+    },
+    {
+      "path": "crates/runner/src/agent_login",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_tree_credentials.rs"
+      ],
+      "uncovered": "The exhaustive combinations of private credential states, offer declarations and Cloud answers stay in crate tests, as do the 16-change cap on a pick history, the absence of a pick change when the same workflow file is reached under a different requirement, and the full side and mode matrix for declared host picks."
+    },
+    {
+      "path": "crates/runner/src/agent_login/check",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_login_check.rs"
+      ]
+    },
+    {
+      "path": "crates/runner/src/agent_login/claude_code",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login.rs",
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_login_check.rs"
+      ],
+      "uncovered": "Debug redaction of the token read by the runner stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/agent_login/cloud",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_tree_credentials.rs"
+      ],
+      "uncovered": "The 30 s Cloud request timeout and Debug redaction stay in crate tests, along with typed decoding, a missing or mismatched side included, and the classifications of individual transport failures."
+    },
+    {
+      "path": "crates/runner/src/agent_login/codex",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login.rs",
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_login_check.rs"
+      ],
+      "uncovered": "Refusal of an older generation during direct installation stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/agent_login/grant_token",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_tree_credentials.rs",
+        "tests/cli/runner_agent_login.rs"
+      ],
+      "uncovered": "The 300 s retry cap and exact scheduling across injected clocks and faults stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/agent_login/readiness",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_doctor.rs"
+      ],
+      "uncovered": "Typed codec and private record transitions stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/agent_login/setup",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login.rs",
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_tree_credentials.rs"
+      ],
+      "uncovered": "Injected writes and removals, exact interleavings between setup and held commands, and a second scheduled setup that leaves the same declaration unchecked stay in crate tests. The live setup test checks the first scheduled pass after welcome and an explicit sync."
+    },
+    {
+      "path": "crates/runner/src/control_client",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login.rs",
+        "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/runner_watch.rs"
+      ],
+      "uncovered": "A synthetic assignment selector whose encoding exceeds the request bound stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/control_protocol",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_watch.rs"
+      ],
+      "uncovered": "Typed codec round trips stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/credential",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_enrollment.rs"
+      ],
+      "uncovered": "The credential type's Debug redaction and direct validation of inconsistent typed material stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/doctor",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/runner_doctor.rs",
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_home.rs"
+      ],
+      "uncovered": "Registration of duplicate or invalid check ids on a registry built in the test and the exact disk minimum under an injected reading stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/doctor/workflow_credentials.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_doctor.rs"
+      ]
+    },
+    {
+      "path": "crates/runner/src/enrollment",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_administration.rs",
+        "tests/cli/runner_enrollment.rs",
+        "tests/cli/runner_ephemeral.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_registration.rs",
+        "tests/cli/runner_serve_loop.rs"
+      ],
+      "uncovered": "A state owned by another uid, locking enrollment state from inside the test, and injected atomic-write or journal faults stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/enrollment/home.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_home.rs"
+      ],
+      "uncovered": "Concurrent initialization of one runner home stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/lib.rs",
+      "area": "other",
+      "status": "settled",
+      "uncovered": "The serving target's direct refusal of an HTTPS runner endpoint stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/artifact_delivery",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_session.rs"
+      ],
+      "uncovered": "The retry of a file-backed upload larger than 16 MiB and the artifact outbox's private state stay in process. The http_loopback_capability_requires_insecure_runner_connection case stays in process because the driver only serves ws and has no wss Gateway."
+    },
+    {
+      "path": "crates/runner/src/service/assignment",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_lease.rs",
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_run_inputs.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_source.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/runner_work_root.rs",
+        "tests/cli/runner_workflow_git.rs"
+      ],
+      "uncovered": "Exact lease and fencing boundaries, private manager state and injected faults in checkout, launch, cleanup and reporting stay in crate tests. Low-disk admission of a continuation or beside a waiting run and per-cause run and phase telemetry stay in crate tests. A final report acknowledged before its run settles keeps the run's subject in recentAssignments, an ordering the Gateway cannot force."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/causal_lease.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_lease.rs"
+      ],
+      "uncovered": "Deadline ordering against an injected clock and outbox fencing stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/events.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "Selection of finished paths without mutating the private assignment manager stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/outbox.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_tree_handover.rs"
+      ],
+      "uncovered": "Exact ordering between encoding and durable acknowledgement in the private outbox stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/tests/agent_login_overlay_tests.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_grant_tokens.rs",
+        "tests/cli/runner_login_check.rs",
+        "tests/cli/runner_tree_credentials.rs"
+      ],
+      "uncovered": "Injected overlay faults and exact ordering of setup, credential reads and command starts stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/tests/artifact_delivery_tests.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_session.rs"
+      ],
+      "uncovered": "Artifact outbox state across a fenced send or unmatched acknowledgement stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/tests/git_continuation_tests.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_workflow_git.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "Direct faults at the continuation-context write stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/assignment/tests/gitlab_execution.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_source.rs",
+        "tests/cli/runner_workflow_git.rs"
+      ]
+    },
+    {
+      "path": "crates/runner/src/service/assignment/tests/harness_executable_tests.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_harness.rs"
+      ],
+      "uncovered": "Held assignment removal after a decline and cleanup failure bookkeeping stay in process. The driver observes idle status after a decline and acceptance of a successor offer after cleanup. The test Gateway validates the encoded frames against its schema."
+    },
+    {
+      "path": "crates/runner/src/service/backoff",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_reconnect.rs"
+      ],
+      "uncovered": "The executable suite bounds reconnect draws at the 1 s, 2 s and 4 s caps. The 8 s and 16 s caps, 30 s ceiling, jitter distribution and stable-session reset stay in process. With full jitter, a single external draw is insufficient to establish its cap, and repeated real-time trials would be slow and probabilistic."
+    },
+    {
+      "path": "crates/runner/src/service/build_caches",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_prune.rs"
+      ],
+      "uncovered": "The live driver uses a real cache and work root on the same filesystem, on a separate tmpfs when available. On a shared filesystem it can repeat a trial once after independently measuring a change that invalidates it. The driver empties a test-sized cache whole. Cross-filesystem eviction, cache configuration order, stopping at the free-space target, evictFirst order, handling missing or linked directories, the exact race between a new command and an active removal, and shutdown during reclaim stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/command_fence",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_prune.rs"
+      ],
+      "uncovered": "Exact fence and gate interleavings stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/config",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_doctor.rs",
+        "tests/cli/runner_enrollment.rs",
+        "tests/cli/runner_ephemeral.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "Direct checks of the typed constructor's production repository URL policy stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/connection",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_conversations.rs",
+        "tests/cli/runner_lease.rs",
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_status.rs"
+      ],
+      "uncovered": "Stalled and failed outbound writes, timer ordering and lease-clock failure classification require controlled transport and clocks. Progress-counter overflow and the complete private cause-to-error mapping require synthetic counter state and access to the cause enum. Connection telemetry also stays in process, apart from the registration-mode records the reconnect test reads: the protocol log's records of a decline, a failed close send and a failed read, and the effect-acknowledgement events."
+    },
+    {
+      "path": "crates/runner/src/service/control",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/runner_tree_run.rs",
+        "tests/cli/runner_tree_wait.rs"
+      ],
+      "uncovered": "Answers requiring more than 1 MiB or 4,096 kept entries, injected socket faults and ownership checks with another uid stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/conversation",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_conversations.rs"
+      ]
+    },
+    {
+      "path": "crates/runner/src/service/determinism_spike",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "Transcript equality at exact fake-clock boundaries and injected retained-tree removal failures stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/disk",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_doctor.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/runner_tree_run.rs"
+      ],
+      "uncovered": "Reclaim observes real disk changes, startup cache exhaustion, a running step delaying reclaim, same-attempt recovery, and cancellation before the held command starts. Injected monitor interleavings, cache eviction order, and where eviction stops once available space reaches the target stay in process."
+    },
+    {
+      "path": "crates/runner/src/service/execution",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_lease.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_tree_run.rs",
+        "tests/cli/runner_tree_handover.rs"
+      ],
+      "uncovered": "Fault injection into the process-guard registry and journals stays in process."
+    },
+    {
+      "path": "crates/runner/src/service/execution/tests/mod.rs",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/runner_lease.rs",
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_telemetry.rs",
+        "tests/cli/workflow_run.rs"
+      ],
+      "uncovered": "Injected lease clocks and timers, suspend handling and exact-instant boundaries, internal cause slugs, unreachable sequences, fence and observer internals, the guard registry, publication-failure retention and the recorder-less case stay in process. So do the step fence's kernel lock between two useful processes and the recovery agent handler's stderr shape, which matches a target's."
+    },
+    {
+      "path": "crates/runner/src/service/history",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_telemetry.rs"
+      ],
+      "uncovered": "Ring bounds, oversized text and exact aggregation after injected record drops stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/kept_runs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "The hourly pass, the exact selection order under a synthetic clock and injected per-workspace removal failures stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/lease_clock",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_lease.rs"
+      ],
+      "uncovered": "The real-time lease tests observe renewal and expiry. CLOCK_BOOTTIME, native timer-driver cases and suspend stay in process."
+    },
+    {
+      "path": "crates/runner/src/service/mod.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_installation.rs",
+        "tests/cli/runner_agent_login_setup.rs",
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_enrollment.rs",
+        "tests/cli/runner_ephemeral.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_lease.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/runner_telemetry.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "The 5 min login setup interval, exact lease boundaries, and scheduling and fault injection inside the serve loop stay in crate tests. Per-cause connection, run and acknowledgement telemetry and the runner.disk_space and runner.step_execution records around reclaim stay in crate tests. The ignored serving_owner_fixture and the keepalive fixture self-test support in-crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/registration_drain",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_status.rs"
+      ]
+    },
+    {
+      "path": "crates/runner/src/service/retirement",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_ephemeral.rs"
+      ]
+    },
+    {
+      "path": "crates/runner/src/service/run_inputs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_run_inputs.rs"
+      ],
+      "uncovered": "Debug redaction, exact preparation-deadline ordering and redirects from the manifest broker stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/source",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_session.rs",
+        "tests/cli/runner_source.rs",
+        "tests/cli/runner_workflow_git.rs"
+      ],
+      "uncovered": "The 30 min Git timeout, injected local checkout and verification failures, and synthetic broker responses stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/step_credentials",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_tree_credentials.rs"
+      ],
+      "uncovered": "The step credential socket, its mode and its alias join two useful processes and stay in process. The runner tree credential tests observe the step's resolved keys, sign-ins and Bedrock configuration, the corresponding Cloud requests and picks, and removal of per-assignment token files."
+    },
+    {
+      "path": "crates/runner/src/service/test_support",
+      "area": "other",
+      "status": "settled",
+      "uncovered": "The watchdog and fake-clock self-tests exercise in-crate test support."
+    },
+    {
+      "path": "crates/runner/src/service/tree_run",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_control.rs",
+        "tests/cli/runner_lease.rs",
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_run_inputs.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_telemetry.rs",
+        "tests/cli/runner_tree_credentials.rs",
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/runner_tree_run.rs",
+        "tests/cli/runner_tree_wait.rs",
+        "tests/cli/runner_work_root.rs",
+        "tests/cli/runner_workflow_git.rs"
+      ],
+      "uncovered": "Direct staged-record adoption, unreadable or oversized records, outbox refusals, scripted-child faults, exact fence and control ordering, claim-release counting, per-cause run attributes, the 64 MiB log cap, the 256-character overview subject defense, the 30 s and 120 s evaluation intervals and the 60 s command bound, and the final record-delivery bound against a silent Cloud stay in crate tests. The disk gate and step fence a gated tree's commands receive pass between two useful processes and stay in crate tests. The ignored tree_serving_owner_fixture supports the in-crate abrupt-owner-death test."
+    },
+    {
+      "path": "crates/runner/src/service/tree_run/record_delivery.rs",
+      "area": "runner-sessions",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_tree_handover.rs"
+      ],
+      "uncovered": "The codec's exact request bytes and status-by-status retry classification have no external effects beyond which requests the session sees made or stopped."
+    },
+    {
+      "path": "crates/runner/src/service/workflow_git",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_source.rs",
+        "tests/cli/runner_workflow_git.rs"
+      ],
+      "uncovered": "Injected process quiescence and partial teardown faults and per-cause workflow-Git record attributes stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/service/workspace",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "Direct and inherited work-root locks, the extended-attribute case at boot-root release, cross-filesystem boundaries and injected partial cleanup stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/telemetry",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_telemetry.rs"
+      ],
+      "uncovered": "Debug redaction and the private queue's bounds, duplicate completion, concurrent enrichment and injected write failures stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/telemetry/log_file.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_telemetry.rs"
+      ],
+      "uncovered": "Hourly retention during a live serve stays in crate tests."
+    },
+    {
+      "path": "crates/runner/src/telemetry/otlp.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/runner_telemetry.rs"
+      ],
+      "uncovered": "Exact per-event drop counts, endpoint transport policy beyond a query string and signal-specific over generic precedence stay in crate tests. Export is disabled when both endpoints are blank. The disabled state has no external observation."
+    },
+    {
+      "path": "crates/support/src/build_profile",
+      "area": "other",
+      "status": "settled",
+      "uncovered": "The in-crate suite's compile profile is internal to that suite."
+    },
+    {
+      "path": "crates/support/src/credential_status",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/grant.rs",
+        "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/workflow_doctor.rs"
+      ],
+      "uncovered": "Agreement of as_str with the serde names stays in process."
+    },
+    {
+      "path": "crates/support/src/idempotency",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/account_update.rs",
+        "tests/cli/invitation.rs",
+        "tests/cli/organization.rs",
+        "tests/cli/runner_administration.rs"
+      ]
+    },
+    {
+      "path": "crates/support/src/timing",
+      "area": "other",
+      "status": "settled",
+      "uncovered": "The 50 to 150 ms retry jitter window stays in process."
+    },
+    {
+      "path": "crates/support/src/workflow_contract",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/pi_result_bridge.rs",
+        "tests/cli/recovery.rs",
+        "tests/cli/runner_run_inputs.rs",
+        "tests/cli/workflow_step_outputs.rs"
+      ],
+      "uncovered": "The process suite does not drive the shared JSON parser's 127/128 nesting-depth limit."
+    },
+    {
+      "path": "src/cli.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/account_show.rs",
+        "tests/cli/account_update.rs",
+        "tests/cli/auth_login.rs",
+        "tests/cli/command_tree.rs",
+        "tests/cli/identities.rs",
+        "tests/cli/invitation.rs",
+        "tests/cli/organization.rs",
+        "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_workflow_git.rs",
+        "tests/cli/workflow_continue.rs"
+      ],
+      "uncovered": "Output and observation races and injected-clock bounded reads stay in process. The installed help leaves out aliases and some hidden paths, and the process suite does not drive the nested-CLI retained-tree scenario."
+    },
+    {
+      "path": "src/cli/account",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/account_show.rs",
+        "tests/cli/account_update.rs",
+        "tests/cli/grant.rs",
+        "tests/cli/identities.rs",
+        "tests/cli/service_principal.rs",
+        "tests/cli/workflow_doctor.rs"
+      ],
+      "uncovered": "Cleanup that cannot be confirmed after failed key delivery stays in process."
+    },
+    {
+      "path": "src/cli/atomic_directory",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_remote.rs"
+      ],
+      "uncovered": "Cleanup after a failed parent open or rename stays in process."
+    },
+    {
+      "path": "src/cli/context",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/account_show.rs",
+        "tests/cli/organization.rs",
+        "tests/cli/project.rs",
+        "tests/cli/project/webhook.rs"
+      ]
+    },
+    {
+      "path": "src/cli/grammar_tests",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/command_tree.rs",
+        "tests/cli/grant.rs",
+        "tests/cli/project.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_definition.rs"
+      ],
+      "uncovered": "The executable comparator holds option help prose; the process suite does not compare option help by semantic identity. The grammar checker's self-tests on synthetic trees stay in process."
+    },
+    {
+      "path": "src/cli/migration_tests",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/command_tree.rs"
+      ],
+      "uncovered": "A retired spelling may survive as a hidden alias outside the process suite's help walk."
+    },
+    {
+      "path": "src/cli/org",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/connection.rs"
+      ],
+      "uncovered": "A token file owned by another user requires root to arrange. Poll cadence on a virtual clock stays in process."
+    },
+    {
+      "path": "src/cli/paging",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/organization.rs"
+      ]
+    },
+    {
+      "path": "src/cli/runner",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/claude_code_installation.rs",
+        "tests/cli/codex_installation.rs",
+        "tests/cli/pi_installation.rs",
+        "tests/cli/runner_administration.rs",
+        "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_disk_reclaim.rs",
+        "tests/cli/runner_doctor.rs",
+        "tests/cli/runner_enrollment.rs",
+        "tests/cli/runner_ephemeral.rs",
+        "tests/cli/runner_harness.rs",
+        "tests/cli/runner_home.rs",
+        "tests/cli/runner_prune.rs",
+        "tests/cli/runner_registration.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_status.rs",
+        "tests/cli/runner_watch.rs",
+        "tests/cli/runner_watch_assignment.rs",
+        "tests/cli/runner_work_root.rs"
+      ],
+      "uncovered": "Size, age and duration formatting, counts already refused by protocol decoding, and the width bound over every closed error stay in process. The suite does not pin registration prose."
+    },
+    {
+      "path": "src/cli/scenario_tests",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/command_tree.rs"
+      ]
+    },
+    {
+      "path": "src/cli/workflow",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/artifact_remote.rs",
+        "tests/cli/publication.rs",
+        "tests/cli/recovery.rs",
+        "tests/cli/run.rs",
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_doctor.rs",
+        "tests/cli/workflow_mirror.rs",
+        "tests/cli/workflow_retry.rs",
+        "tests/cli/workflow_run.rs",
+        "tests/cli/workflow_run_control.rs",
+        "tests/cli/workflow_run_create.rs"
+      ],
+      "uncovered": "The controlled-clock budget shared by run, handoff and publication, dispatch signal races, and the run.lock hand-off stay in process. So do injected terminal and presentation failures, credential-store lock contention during observation setup, and the 256 MiB aggregate input bound."
+    },
+    {
+      "path": "src/error",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_doctor.rs"
+      ]
+    },
+    {
+      "path": "src/exit_code",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli.rs",
+        "tests/cli/account_update.rs",
+        "tests/cli/auth_login.rs",
+        "tests/cli/workflow_run.rs"
+      ]
+    },
+    {
+      "path": "src/service_auth",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/identities.rs",
+        "tests/cli/service_principal.rs"
+      ],
+      "uncovered": "Debug redaction and uncertain cleanup when a destination cannot be unlinked stay in process."
+    }
+  ]
+}

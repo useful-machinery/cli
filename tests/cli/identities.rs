@@ -1416,6 +1416,69 @@ fn service_link_refuses_ambiguous_secret_sources_before_any_request() {
 }
 
 #[test]
+fn service_identity_link_can_be_cancelled_while_reading_a_workload_token_from_stdin() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let service_key =
+        super::grant::private_file(directory.path(), "service.key", SERVICE_API_KEY.as_bytes());
+    let human_credentials = directory.path().join("unused-human.json");
+    let environment = deployment_environment(&api_url, human_credentials.to_str().unwrap());
+    let useful_home = IsolatedUsefulHome::new();
+    let (reader, mut writer) = io::pipe().unwrap();
+    let partial_token = "partial-token";
+    writer.write_all(partial_token.as_bytes()).unwrap();
+    let mut command = Command::new(crate::executable());
+    command
+        .args([
+            "account",
+            "identity",
+            "link",
+            "--api-key-file",
+            service_key.to_str().unwrap(),
+            "--workload-token-file",
+            "-",
+            "--json",
+            "--allow-insecure-http",
+        ])
+        .stdin(Stdio::from(reader.try_clone().unwrap()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for variable in DEPLOYMENT_VARIABLES
+        .into_iter()
+        .chain(RUNNER_TELEMETRY_VARIABLES)
+    {
+        command.env_remove(variable);
+    }
+    useful_home.apply_unless_given(&mut command, &environment);
+    command.envs(environment);
+    let child = command.spawn_buffered().unwrap();
+    poll_until(
+        "the CLI draining the partial workload token",
+        || rustix::io::ioctl_fionread(&reader).unwrap(),
+        |pending| *pending == 0,
+    );
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap(),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    // Keep stdin open until the command exits so it can only finish by handling the signal.
+    drop(writer);
+
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "cancelled");
+    assert_eq!(result["localSessionIdentity"], "unchanged");
+    assert_no_secret_output(&output, &[SERVICE_API_KEY, partial_token]);
+    assert!(!human_credentials.exists());
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
 fn service_link_human_does_not_label_a_workload_subject() {
     let linked = workload_identity(LINKED_IDENTITY_ID, AUTH0_ISSUER, "github|321");
     let server = ScriptedServer::respond(vec![link_success(linked)]);
@@ -1511,4 +1574,39 @@ fn service_identity_link_uses_explicit_private_key_and_workload_token_files() {
             .unwrap(),
         serde_json::json!({"proposedIdentityAccessToken": WORKLOAD_TOKEN})
     );
+}
+
+#[test]
+fn service_identity_link_refuses_a_workload_token_with_whitespace_before_any_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let workload_token_path = directory.path().join("workload.token");
+    let token = "invalid workload-token";
+    fs::write(&workload_token_path, format!("{token}\n")).unwrap();
+    fs::set_permissions(&workload_token_path, Permissions::from_mode(0o600)).unwrap();
+    let human_credentials = directory.path().join("unused-human.json");
+    let environment = deployment_environment(&api_url, human_credentials.to_str().unwrap());
+
+    let output = run_with_stdin(
+        &[
+            "account",
+            "identity",
+            "link",
+            "--api-key-file",
+            "-",
+            "--workload-token-file",
+            workload_token_path.to_str().unwrap(),
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &environment,
+        format!("{SERVICE_API_KEY}\n").as_bytes(),
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_no_secret_output(&output, &[SERVICE_API_KEY, token]);
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
 }

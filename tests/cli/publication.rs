@@ -1,3 +1,4 @@
+use super::organization::request_lines;
 use super::*;
 
 const TOKEN: &str = "unique-publication-access-token-sentinel";
@@ -513,6 +514,28 @@ fn publication_timeout_requires_wait_on_create_and_show() {
 
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn publication_create_checks_existing_target_usage_before_contacting_cloud() {
+    for options in [
+        &[
+            "--expected-head",
+            "0123456789abcdef0123456789abcdef01234567",
+        ][..],
+        &["--change-request", "0"][..],
+        &["--change-request", "9007199254740992"][..],
+        &["--change-request", "42", "--expected-head", "ABC"][..],
+    ] {
+        let (server, _directory, credential_path) = prepared_publication(Vec::new());
+        let environment = deployment_environment(&server.api_url, &credential_path);
+        let mut args = create_args(true, false);
+        args.extend_from_slice(options);
+        let output = run_with_env(&args, &environment);
+        assert_eq!(output.status.code(), Some(2), "{options:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{options:?}: {output:?}");
+        assert!(server.finish().is_empty(), "{options:?}");
     }
 }
 
@@ -1192,6 +1215,32 @@ fn publication_show_wait_rejects_a_malformed_observation_without_partial_output(
     assert!(result.get("publication").is_none());
     assert_no_publication_secret(&output, &[TOKEN, "unique-wait-provider-secret-sentinel"]);
     assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
+fn publication_show_wait_stops_after_two_consecutive_server_failures() {
+    let unavailable = problem_http_response(
+        "500 Internal Server Error",
+        serde_json::json!({
+            "type": "https://api.usefulmachinery.com/problems/internal-server-error",
+            "title": "Internal Server Error",
+            "status": 500,
+        }),
+    );
+    let (server, _directory, credential_path) =
+        prepared_publication(vec![unavailable.clone(), unavailable]);
+    let output = run_with_env(
+        &show_wait_args(true, Some("10s")),
+        &deployment_environment(&server.api_url, &credential_path),
+    );
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let result = assert_one_json_document(&output.stdout);
+    assert_eq!(result["outcome"], "unreachable");
+    assert_eq!(result["category"], "server");
+    let route = format!(
+        "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}/publications/{PUBLICATION_ID} HTTP/1.1"
+    );
+    assert_eq!(request_lines(&server.finish()), [route.as_str(); 2]);
 }
 
 #[test]

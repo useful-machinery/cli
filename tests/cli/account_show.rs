@@ -1,6 +1,6 @@
 use super::organization::{
     IN_EFFECT_ID, LIST_CURRENT_MEMBERSHIPS, OTHER_IN_EFFECT_ID, acme_widgets_checkout,
-    active_memberships, projects_of, request_lines, run_in_effect,
+    active_memberships, project_of, projects_of, request_lines, run_in_effect,
 };
 use super::*;
 
@@ -84,6 +84,12 @@ fn projects_request(organization: &str, query: &str) -> String {
     format!("GET /api/v1/organizations/{organization}/projects{query} HTTP/1.1")
 }
 
+fn remote_listing(listing: &str) -> tempfile::TempDir {
+    fake_git(&format!(
+        "[ \"$1 $2\" = 'remote -v' ] || exit 1\nprintf '%b' '{listing}'"
+    ))
+}
+
 #[test]
 fn the_variables_name_both_without_another_request() {
     let (output, requests) = show(
@@ -110,7 +116,7 @@ fn a_project_name_is_found_among_every_project_of_the_organization_in_effect() {
     let (output, requests) = show(
         vec![me("human"), widgets_and_archived_paper(IN_EFFECT_ID)],
         &["--org", "acme", "--project", "paper"],
-        &[],
+        &[("USEFUL_ORG", "dunder")],
     );
 
     let document = authenticated(&output);
@@ -179,6 +185,151 @@ fn the_checkout_names_the_project_and_its_organization() {
             &projects_request(OTHER_IN_EFFECT_ID, ""),
             &projects_request(IN_EFFECT_ID, ""),
         ]
+    );
+}
+
+#[test]
+fn checkout_names_a_project_from_each_supported_fetch_listing() {
+    for (remote, gitlab_instance) in [
+        (
+            "https://user:fixture-password@GitHub.COM/Acme/Widgets.git (fetch)",
+            None,
+        ),
+        ("ssh://git@github.com:2222/Acme/Widgets/ (fetch)", None),
+        (
+            "https://github.com/acme/widgets.git (fetch) [blob:none]",
+            None,
+        ),
+        (
+            "git@gitlab.example.test:Group/Sub/Widgets.git (fetch)",
+            Some("https://GitLab.Example.Test:8443"),
+        ),
+    ] {
+        let git = remote_listing(&format!("origin\\t{remote}\\n"));
+        let projects = if let Some(instance_url) = gitlab_instance {
+            let mut project = project_of(IN_EFFECT_ID, PROJECT_ID, "group/sub/widgets");
+            let repository = &mut project["repository"];
+            repository["providerKind"] = "gitlab".into();
+            repository["instanceUrl"] = instance_url.into();
+            repository["gitlabIntegrationId"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+            repository
+                .as_object_mut()
+                .unwrap()
+                .remove("installationBindingId");
+            json_http_response("200 OK", serde_json::json!({"items": [project]}))
+        } else {
+            projects_of(IN_EFFECT_ID, PROJECT_ID, "acme/widgets")
+        };
+        let (output, requests) = show(
+            vec![
+                me("human"),
+                active_memberships(&[(IN_EFFECT_ID, "acme")]),
+                projects,
+            ],
+            &[],
+            &[("PATH", git.path().to_str().unwrap())],
+        );
+
+        let document = authenticated(&output);
+        assert_eq!(
+            document["projectInEffect"],
+            in_effect("project", PROJECT_ID, "checkout"),
+            "{remote}: {output:?}"
+        );
+        assert_no_secret_output(&output, &["fixture-password"]);
+        assert_eq!(
+            request_lines(&requests),
+            [
+                ME,
+                LIST_CURRENT_MEMBERSHIPS.trim_end(),
+                &projects_request(IN_EFFECT_ID, "")
+            ],
+        );
+    }
+}
+
+#[test]
+fn checkout_without_a_repository_fetch_address_does_not_list_projects() {
+    let git = remote_listing(
+        "local\\t/srv/git/widgets.git (fetch)\\n\
+         relative\\t../widgets (fetch)\\n\
+         bare\\thttps://github.com/ (fetch)\\n\
+         push-only\\tgit@github.com:acme/widgets.git (push)\\n",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_url = format!("http://{}/api", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let credential = directory.path().join("credentials.json");
+    write_credential_fixture(
+        &credential,
+        &api_url,
+        "checkout-context-session-token",
+        "2999-01-01T00:00:00Z",
+    );
+    let mut environment = deployment_environment(&api_url, credential.to_str().unwrap()).to_vec();
+    environment.push(("PATH", git.path().to_str().unwrap()));
+    let (output, requests) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            [me("human"), active_memberships(&[(IN_EFFECT_ID, "acme")])].map(|response| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = useful_test_support::read_request(&mut stream);
+                stream.write_all(&response).unwrap();
+                String::from_utf8(request).unwrap()
+            })
+        });
+        let output = run_with_env(
+            &["account", "show", "--json", "--allow-insecure-http"],
+            &environment,
+        );
+        (output, server.join().unwrap())
+    });
+
+    let document = authenticated(&output);
+    assert!(document.get("projectInEffect").is_none(), "{document}");
+    assert_eq!(
+        document["organizationInEffect"],
+        in_effect("organization", IN_EFFECT_ID, "only_membership")
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        request_lines(&requests),
+        [ME, LIST_CURRENT_MEMBERSHIPS.trim_end()]
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn checkout_passes_over_an_organization_whose_projects_are_forbidden() {
+    let git = acme_widgets_checkout();
+    let (output, requests) = show(
+        vec![
+            me("human"),
+            active_memberships(&[(OTHER_IN_EFFECT_ID, "dunder"), (IN_EFFECT_ID, "acme")]),
+            forbidden_problem_response(),
+            projects_of(IN_EFFECT_ID, PROJECT_ID, "acme/widgets"),
+        ],
+        &[],
+        &[("PATH", git.path().to_str().unwrap())],
+    );
+
+    let document = authenticated(&output);
+    assert_eq!(
+        document["organizationInEffect"],
+        in_effect("organization", IN_EFFECT_ID, "checkout")
+    );
+    assert_eq!(
+        document["projectInEffect"],
+        in_effect("project", PROJECT_ID, "checkout")
+    );
+    assert_eq!(
+        request_lines(&requests),
+        [
+            ME,
+            LIST_CURRENT_MEMBERSHIPS.trim_end(),
+            &projects_request(OTHER_IN_EFFECT_ID, ""),
+            &projects_request(IN_EFFECT_ID, "")
+        ],
     );
 }
 
@@ -312,6 +463,31 @@ fn a_failed_membership_read_is_said_on_standard_error_and_the_status_stands() {
         request_lines(&requests),
         [ME, LIST_CURRENT_MEMBERSHIPS.trim_end()]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn account_show_exits_one_when_stdout_is_full() {
+    use super::organization::prepared_organization;
+    use super::workflow_run::isolated_command;
+
+    let (server, directory, _path, credential_path) =
+        prepared_organization(vec![me("human")], "account-show-output-test-token");
+    let environment = deployment_environment(&server.api_url, &credential_path);
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let arguments = ["account", "show", "--json", "--allow-insecure-http"].map(str::to_owned);
+    let output = isolated_command(&arguments)
+        .envs(environment)
+        .env("USEFUL_ORG", "acme")
+        .env("USEFUL_PROJECT", PROJECT_ID)
+        .current_dir(directory.path())
+        .stdout(Stdio::from(full))
+        .candidate_output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!output.stderr.is_empty(), "{output:?}");
+    assert_eq!(request_lines(&server.finish()), [ME]);
 }
 
 #[test]

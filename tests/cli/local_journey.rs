@@ -1,4 +1,5 @@
 use super::workflow_run::isolated_command;
+use crate::CandidateCommand;
 use serde_json::Value;
 use std::fs;
 
@@ -34,7 +35,7 @@ steps:
             .env_remove("USEFUL_PROJECT")
             .env_remove("USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE")
             .arg("--json")
-            .output()
+            .candidate_output()
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         // Creation emits a stream, while inspection can pretty-print one document.

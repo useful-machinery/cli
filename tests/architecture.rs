@@ -887,6 +887,391 @@ fn runner_watchdog_scan_rejects_each_discarding_form() {
     }
 }
 
+#[test]
+fn in_crate_tests_are_all_placed_in_the_coverage_inventory() {
+    let root = cli_root();
+    let inventory_file = root.join("tests/in-crate-coverage.json");
+    let inventory = serde_json::from_str(&read_source(&inventory_file))
+        .unwrap_or_else(|error| panic!("read {}: {error}", inventory_file.display()));
+    let files = rust_sources(&root.join("src"))
+        .into_iter()
+        .chain(rust_sources(&root.join("crates")))
+        .filter_map(|file| {
+            let count = read_source(&file)
+                .lines()
+                .map(str::trim_start)
+                .filter(|line| {
+                    line.starts_with("#[test]")
+                        || line.starts_with("#[tokio::test]")
+                        || line.starts_with("#[tokio::test(")
+                })
+                .count();
+            if count == 0 {
+                return None;
+            }
+            let relative = file.strip_prefix(&root).unwrap();
+            Some((relative.to_string_lossy().replace('\\', "/"), count))
+        })
+        .collect();
+
+    let problems =
+        coverage_inventory_problems(&inventory, &files, |path| root.join(path).is_file());
+    assert!(
+        problems.is_empty(),
+        "in-crate coverage inventory problems:\n{}",
+        problems.join("\n")
+    );
+
+    let groups = inventory["groups"].as_array().unwrap();
+    let (_, counts) = coverage_inventory_placement(groups, &files);
+    for (group, count) in groups.iter().zip(counts) {
+        let path = group["path"].as_str().unwrap();
+        let covered = group["coveredBy"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty());
+        let uncovered = group["uncovered"]
+            .as_str()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        let settlement = match (covered, uncovered) {
+            (true, None) => "covered",
+            (true, Some(_)) => "partial",
+            (false, _) => "none",
+        };
+        if let Some(reason) = uncovered {
+            let reason = reason.lines().collect::<Vec<_>>().join(" ");
+            println!("{count:>4}  {settlement:<7}  {path}  {reason}");
+        } else {
+            println!("{count:>4}  {settlement:<7}  {path}");
+        }
+    }
+}
+
+#[test]
+fn coverage_inventory_check_rejects_each_broken_form() {
+    use serde_json::json;
+
+    let network = json!({
+        "path": "src/network",
+        "area": "other",
+        "status": "settled",
+        "uncovered": "The process suite cannot observe this internal boundary."
+    });
+    let other = json!({
+        "path": "src/other.rs",
+        "area": "other",
+        "status": "settled",
+        "coveredBy": ["tests/cli.rs", "tests/cli/other.rs"]
+    });
+    let files = BTreeMap::from([
+        ("src/network.rs".to_owned(), 1),
+        ("src/other.rs".to_owned(), 2),
+    ]);
+    let exists = |path: &str| {
+        matches!(
+            path,
+            "tests/cli.rs"
+                | "tests/cli/other.rs"
+                | "tests/cli/notes.md"
+                | "tests/cli/../../src/other.rs"
+                | "tests/architecture.rs"
+                | "tests/support/gateway.rs"
+                | "src/other.rs"
+        )
+    };
+    let sound = json!({"groups": [network, other]});
+    assert!(coverage_inventory_problems(&sound, &files, exists).is_empty());
+
+    let mut extra_member = network.clone();
+    extra_member["count"] = json!(1);
+    let mut unknown_area = network.clone();
+    unknown_area["area"] = json!("network");
+    let mut unknown_status = network.clone();
+    unknown_status["status"] = json!("unplanned");
+    let pending = json!({"path": "src/network", "area": "other", "status": "pending", "part": 13});
+    let mut settled_part = other.clone();
+    settled_part["part"] = json!(13);
+    let mut no_settlement = other.clone();
+    no_settlement["coveredBy"] = json!([]);
+    no_settlement["uncovered"] = json!(" ");
+    let mut outside_tests = other.clone();
+    outside_tests["coveredBy"] = json!(["src/other.rs"]);
+    let mut escapes_tests = other.clone();
+    escapes_tests["coveredBy"] = json!(["tests/cli/../../src/other.rs"]);
+    let mut missing_coverage = other.clone();
+    missing_coverage["coveredBy"] = json!(["tests/cli/missing.rs"]);
+    let mut coverage_is_the_check = other.clone();
+    coverage_is_the_check["coveredBy"] = json!(["tests/architecture.rs"]);
+    let mut coverage_is_support = other.clone();
+    coverage_is_support["coveredBy"] = json!(["tests/support/gateway.rs"]);
+    let mut coverage_is_not_rust = other.clone();
+    coverage_is_not_rust["coveredBy"] = json!(["tests/cli/notes.md"]);
+    let mut empty_row = network.clone();
+    empty_row["path"] = json!("src/a");
+
+    let mut missed = Vec::new();
+    for (case, inventory, expected) in [
+        ("file without a row", json!({"groups": [network]}), ""),
+        (
+            "row without a test file",
+            json!({"groups": [empty_row, network, other]}),
+            "",
+        ),
+        (
+            "duplicate paths",
+            json!({"groups": [network, network, other]}),
+            "",
+        ),
+        ("out of order", json!({"groups": [other, network]}), ""),
+        (
+            "unknown root member",
+            json!({"groups": [network, other], "version": 1}),
+            "",
+        ),
+        (
+            "unknown row member",
+            json!({"groups": [extra_member, other]}),
+            "",
+        ),
+        ("unknown area", json!({"groups": [unknown_area, other]}), ""),
+        (
+            "unknown status",
+            json!({"groups": [unknown_status, other]}),
+            "",
+        ),
+        (
+            "pending row",
+            json!({"groups": [pending, other]}),
+            "must be settled",
+        ),
+        (
+            "part on a row",
+            json!({"groups": [network, settled_part]}),
+            "unknown member part",
+        ),
+        (
+            "no settlement",
+            json!({"groups": [network, no_settlement]}),
+            "",
+        ),
+        (
+            "coverage outside tests",
+            json!({"groups": [network, outside_tests]}),
+            "",
+        ),
+        (
+            "coverage escapes tests",
+            json!({"groups": [network, escapes_tests]}),
+            "",
+        ),
+        (
+            "nonexistent coverage",
+            json!({"groups": [network, missing_coverage]}),
+            "",
+        ),
+        (
+            "coverage is the check itself",
+            json!({"groups": [network, coverage_is_the_check]}),
+            "coveredBy",
+        ),
+        (
+            "coverage is a support module",
+            json!({"groups": [network, coverage_is_support]}),
+            "coveredBy",
+        ),
+        (
+            "coverage is not a Rust file",
+            json!({"groups": [network, coverage_is_not_rust]}),
+            "coveredBy",
+        ),
+    ] {
+        let problems = coverage_inventory_problems(&inventory, &files, exists);
+        if !problems.iter().any(|problem| problem.contains(expected)) {
+            missed.push(format!("{case}: {problems:?}"));
+        }
+    }
+    assert!(missed.is_empty(), "missed problems:\n{}", missed.join("\n"));
+
+    let nested = json!({
+        "path": "src/network/session",
+        "area": "other",
+        "status": "settled",
+        "uncovered": "The process suite cannot observe this internal boundary."
+    });
+    let nested_inventory = json!({"groups": [network, nested]});
+    let mut nested_files = BTreeMap::from([("src/network/session/tests.rs".to_owned(), 3)]);
+    assert!(
+        coverage_inventory_problems(&json!({"groups": [nested]}), &nested_files, exists).is_empty()
+    );
+    assert!(!coverage_inventory_problems(&nested_inventory, &nested_files, exists).is_empty());
+    nested_files.insert("src/network.rs".to_owned(), 1);
+    assert!(coverage_inventory_problems(&nested_inventory, &nested_files, exists).is_empty());
+}
+
+fn coverage_inventory_problems(
+    inventory: &Value,
+    files: &BTreeMap<String, usize>,
+    exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(inventory) = inventory.as_object() else {
+        return vec!["expected an inventory object with a groups array".to_owned()];
+    };
+    for member in inventory.keys().filter(|member| *member != "groups") {
+        problems.push(format!("unknown inventory member {member}"));
+    }
+    let Some(groups) = inventory.get("groups").and_then(Value::as_array) else {
+        problems.push("expected a groups array".to_owned());
+        return problems;
+    };
+
+    let (unplaced, counts) = coverage_inventory_placement(groups, files);
+    let mut seen = BTreeSet::new();
+    let mut previous = None;
+    for (index, (group, count)) in groups.iter().zip(counts).enumerate() {
+        let label = format!("groups[{index}]");
+        let Some(group) = group.as_object() else {
+            problems.push(format!("{label}: expected an object"));
+            continue;
+        };
+        let path = group.get("path").and_then(Value::as_str);
+        if let Some(path) = path.filter(|path| relative_coverage_path(path)) {
+            if !seen.insert(path) {
+                problems.push(format!("{label}: duplicate path {path}"));
+            }
+            if previous.is_some_and(|previous| previous > path) {
+                problems.push(format!("{label}: path {path} is out of order"));
+            }
+            previous = Some(path);
+            if count == 0 {
+                problems.push(format!("{label}: {path} owns no test file"));
+            }
+        } else {
+            problems.push(format!("{label}: expected a relative module path"));
+        }
+        let label = match path {
+            Some(path) => format!("{label} ({path})"),
+            None => label,
+        };
+        check_coverage_inventory_fields(group, &label, &exists, &mut problems);
+    }
+
+    problems.extend(unplaced.into_iter().map(|file| {
+        format!(
+            "{file}: add this file's module to a row of cli/tests/in-crate-coverage.json, \
+             settled with coveredBy or uncovered"
+        )
+    }));
+    problems
+}
+
+fn coverage_inventory_placement<'a>(
+    groups: &[Value],
+    files: &'a BTreeMap<String, usize>,
+) -> (Vec<&'a str>, Vec<usize>) {
+    let mut unplaced = Vec::new();
+    let mut counts = vec![0; groups.len()];
+    for (file, count) in files {
+        let owner = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| {
+                let path = group["path"].as_str()?;
+                let suffix = file.strip_prefix(path)?;
+                (matches!(suffix, "" | ".rs") || suffix.starts_with('/'))
+                    .then_some((index, path.len()))
+            })
+            .max_by_key(|&(_, length)| length);
+        if let Some((index, _)) = owner {
+            counts[index] += count;
+        } else {
+            unplaced.push(file.as_str());
+        }
+    }
+    (unplaced, counts)
+}
+
+fn relative_coverage_path(path: &str) -> bool {
+    !path.contains('\\')
+        && path
+            .split('/')
+            .all(|component| !matches!(component, "" | "." | ".."))
+}
+
+fn check_coverage_inventory_fields(
+    group: &serde_json::Map<String, Value>,
+    label: &str,
+    exists: &impl Fn(&str) -> bool,
+    problems: &mut Vec<String>,
+) {
+    for member in group.keys() {
+        if !matches!(
+            member.as_str(),
+            "path" | "area" | "status" | "coveredBy" | "uncovered"
+        ) {
+            problems.push(format!("{label}: unknown member {member}"));
+        }
+    }
+    if !matches!(
+        group.get("area").and_then(Value::as_str),
+        Some(
+            "runner-sessions"
+                | "runner-protocol"
+                | "harness-adapters"
+                | "terminal-ui"
+                | "engine"
+                | "other"
+        )
+    ) {
+        problems.push(format!("{label}: unknown or missing area"));
+    }
+    match group.get("status").and_then(Value::as_str) {
+        Some("pending") => {
+            problems.push(format!(
+                "{label}: pending row must be settled with coveredBy or uncovered"
+            ));
+        }
+        Some("settled") => {
+            let covered = match group.get("coveredBy") {
+                Some(Value::Array(entries)) => {
+                    for entry in entries {
+                        if !entry.as_str().is_some_and(|path| {
+                            (path == "tests/cli.rs"
+                                || path.starts_with("tests/cli/") && path.ends_with(".rs"))
+                                && relative_coverage_path(path)
+                                && exists(path)
+                        }) {
+                            problems.push(format!(
+                                "{label}: coveredBy entry {entry} must name an existing Rust file at tests/cli.rs or under tests/cli/"
+                            ));
+                        }
+                    }
+                    !entries.is_empty()
+                }
+                Some(_) => {
+                    problems.push(format!("{label}: coveredBy must be an array"));
+                    false
+                }
+                None => false,
+            };
+            let uncovered = match group.get("uncovered") {
+                Some(Value::String(reason)) => !reason.trim().is_empty(),
+                Some(_) => {
+                    problems.push(format!("{label}: uncovered must be a string"));
+                    false
+                }
+                None => false,
+            };
+            if !(covered || uncovered) {
+                problems.push(format!(
+                    "{label}: settled rows require non-empty coveredBy or uncovered"
+                ));
+            }
+        }
+        _ => problems.push(format!("{label}: expected settled status")),
+    }
+}
+
 fn cli_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }

@@ -59,6 +59,16 @@ pub(super) const QUIET_BOUND: Duration = Duration::from_secs(2 * 60 * 60);
 /// cancellation grace never reaches the adapter, so this is its own.
 pub(super) const QUIET_BOUND_FORCE_DELAY: Duration = Duration::from_secs(30);
 
+fn quiet_bound_duration() -> Duration {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(milliseconds) = std::env::var_os("USEFUL_TEST_CLAUDE_CODE_QUIET_BOUND_MILLISECONDS")
+        .and_then(|value| value.to_str()?.parse().ok())
+    {
+        return Duration::from_millis(milliseconds).min(QUIET_BOUND);
+    }
+    QUIET_BOUND
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ClaudeProfile;
 pub(crate) type ClaudeCodeStreamJsonV1Adapter<
@@ -833,7 +843,7 @@ where
     type Extra = ClaudeExtra;
 
     async fn on_start(&mut self, state: &mut agent_process_driver::State<Clock>) {
-        self.quiet_bound = Some(quiet_bound_wait(&mut state.clock, QUIET_BOUND));
+        self.quiet_bound = Some(quiet_bound_wait(&mut state.clock, quiet_bound_duration()));
     }
 
     fn extra_enabled(&self, _state: &agent_process_driver::State<Clock>) -> bool {
@@ -1101,7 +1111,7 @@ where
     /// invocation was cancelled.
     fn restart_quiet_bound(&mut self, clock: &mut Clock) {
         if self.quiet_bound.is_some() && self.held_at_bound.is_none() {
-            self.quiet_bound = Some(quiet_bound_wait(clock, QUIET_BOUND));
+            self.quiet_bound = Some(quiet_bound_wait(clock, quiet_bound_duration()));
         }
     }
 

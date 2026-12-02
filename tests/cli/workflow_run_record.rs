@@ -1,4 +1,7 @@
+use crate::CandidateCommand;
 use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,7 +15,7 @@ use super::workflow_run::{TreeBundle, isolated_command, run_record, workflow_run
 use super::workflow_run_control::{
     LiveRun, OPERATOR, PublishedWaitTree, attempt_result, refused, states, step_states,
 };
-use super::workflow_status::signed_out;
+use super::workflow_status::{run_files, signed_out};
 
 fn run_command(home: &Path, args: &[&str]) -> Command {
     let mut command = isolated_command(&[]);
@@ -30,15 +33,38 @@ fn success(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn create(home: &Path, id: &str, record: &Path) -> Output {
+fn create(home: &Path, target: &str, record: &Path) -> Output {
     run(
         home,
-        &["record", "create", id, "--output", record.to_str().unwrap()],
+        &[
+            "record",
+            "create",
+            target,
+            "--output",
+            record.to_str().unwrap(),
+        ],
     )
 }
 
 fn restore(home: &Path, record: &Path) -> Output {
     run(home, &["record", "restore", record.to_str().unwrap()])
+}
+
+fn assert_entry_missing(path: &Path) {
+    assert_eq!(
+        fs::symlink_metadata(path).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "{path:?}"
+    );
+}
+
+fn assert_create_refused(home: &Path, run: &Path, record: &Path, code: &str) {
+    refused(
+        &create(home, run.to_str().unwrap(), record),
+        "record create",
+        code,
+    );
+    assert_entry_missing(record);
 }
 
 fn path_command(bundle: &TreeBundle, home: &Path) -> Command {
@@ -92,10 +118,16 @@ fn a_restored_run_shows_as_it_did() {
     let restored = success(restore(&other, &record));
     assert_eq!(restored["outcome"], "restored");
     assert_eq!(restored["run"], id);
-    assert_eq!(
-        restored["runDirectory"],
-        other.join("runs").join(id).to_str().unwrap()
-    );
+    let directory = other.join("runs").join(id);
+    assert_eq!(restored["runDirectory"], directory.to_str().unwrap());
+    let private = directory.join(".private");
+    let private_metadata = fs::symlink_metadata(&private).unwrap();
+    assert!(private_metadata.is_dir());
+    assert_eq!(private_metadata.permissions().mode() & 0o7777, 0o700);
+    assert!(fs::read_dir(private).unwrap().next().is_none());
+    let lock_metadata = fs::symlink_metadata(directory.join("run.lock")).unwrap();
+    assert!(lock_metadata.is_file());
+    assert_eq!(lock_metadata.permissions().mode() & 0o7777, 0o600);
 
     let show = |home: &Path| {
         success(run(home, &["show", id]))
@@ -113,6 +145,95 @@ fn a_restored_run_shows_as_it_did() {
         "record create",
         "destination_exists",
     );
+}
+
+#[test]
+fn a_record_leaves_the_hosts_private_entries_behind() {
+    const HOST_ENTRIES: [&str; 5] = [
+        "run.lock",
+        ".private",
+        "workspaces",
+        "diagnostics",
+        "continuation-context.json",
+    ];
+
+    let bundle = wait_tree();
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let record = root.join("record");
+    decide(&bundle, "design", "blocked");
+    let terminal = path_run(&bundle, &home);
+    let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+    // The stage's child run is a run directory of its own inside the record.
+    for run in [run.to_owned(), run.join("children/design/000001")] {
+        assert!(run.join("run.lock").is_file());
+        for relative in [
+            ".private/x",
+            "workspaces/w/x",
+            "attempts/000001/diagnostics/x",
+            "attempts/000001/continuation-context.json",
+        ] {
+            let path = run.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"host data").unwrap();
+        }
+    }
+
+    success(create(&home, id(&terminal), &record));
+    let manifest = read_json(&record.join("record.json"));
+    let listed = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| PathBuf::from(entry["path"].as_str().unwrap()));
+    let copied = record.join("run");
+    let written = run_files(&copied).into_keys();
+    let carried = listed
+        .chain(written)
+        .filter(|path| {
+            path.components()
+                .any(|name| HOST_ENTRIES.iter().any(|entry| name.as_os_str() == *entry))
+        })
+        .collect::<Vec<_>>();
+    assert!(carried.is_empty(), "{carried:?}");
+    assert!(copied.join("children/design/000001/run.json").is_file());
+}
+
+#[test]
+fn record_create_refuses_child_runs_and_invalid_run_directories() {
+    let bundle = wait_tree();
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let record = root.join("record");
+    decide(&bundle, "design", "blocked");
+    let terminal = path_run(&bundle, &home);
+    let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+    let child = run.join("children/design/000001");
+    assert_create_refused(&home, &child, &record, "child_run");
+
+    let summary = run.join("run.json");
+    let moved = root.join("moved-run.json");
+    fs::rename(&summary, &moved).unwrap();
+    assert_create_refused(&home, run, &record, "run_record_missing");
+    symlink(&moved, &summary).unwrap();
+    assert_create_refused(&home, run, &record, "run_directory_invalid");
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "candidate-checkpoints"),
+    ignore = "requires workflow qualification checkpoints"
+)]
+fn record_create_refuses_a_locked_run() {
+    let bundle = wait_tree();
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let record = root.join("record");
+    decide(&bundle, "design", "blocked");
+    let terminal = path_run(&bundle, &home);
+    let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+    let _held = crate::HeldRuns::hold(&[run]);
+    assert_create_refused(&home, run, &record, "run_locked");
 }
 
 #[test]
@@ -193,7 +314,12 @@ fn a_restored_live_run_takes_its_subject() {
     assert_eq!(success(run(&other, &["show", subject]))["record"]["id"], id);
     let mut command =
         published.create_command(&published.definition, &["--input-text", "ticket", subject]);
-    let holder = completed(&command.env("USEFUL_HOME", &busy).output().unwrap());
+    let holder = completed(
+        &command
+            .env("USEFUL_HOME", &busy)
+            .candidate_output()
+            .unwrap(),
+    );
     let holder = Path::new(holder["runDirectory"].as_str().unwrap())
         .file_name()
         .unwrap()
@@ -255,6 +381,51 @@ exports:
             .contains(relative)
     );
     assert!(!other.join("runs").join(id).exists());
+}
+
+#[test]
+fn restore_refuses_missing_or_unexpected_entries_and_unsupported_versions() {
+    let bundle = wait_tree();
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    decide(&bundle, "design", "blocked");
+    let terminal = path_run(&bundle, &home);
+    let id = id(&terminal);
+
+    let cases: [(_, _, fn(&Path)); 6] = [
+        ("missing_file", "record_incomplete", |record| {
+            fs::remove_file(record.join("run/state.json")).unwrap();
+        }),
+        ("stray_payload_file", "record_altered", |record| {
+            fs::write(record.join("run/stray"), b"stray").unwrap();
+        }),
+        ("stray_root_file", "record_altered", |record| {
+            fs::write(record.join("stray"), b"stray").unwrap();
+        }),
+        ("diagnostics", "record_altered", |record| {
+            fs::create_dir(record.join("run/attempts/000001/diagnostics")).unwrap();
+        }),
+        ("symbolic_link", "record_altered", |record| {
+            let state = record.join("run/state.json");
+            let moved = record.with_file_name("moved-state.json");
+            fs::rename(&state, &moved).unwrap();
+            symlink(&moved, &state).unwrap();
+        }),
+        ("schema_version", "record_invalid", |record| {
+            let path = record.join("record.json");
+            let mut manifest = read_json(&path);
+            manifest["schemaVersion"] = 2.into();
+            fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }),
+    ];
+    for (damage, code, damage_record) in cases {
+        let record = root.join(damage);
+        success(create(&home, id, &record));
+        damage_record(&record);
+        refused(&restore(&other, &record), "record restore", code);
+        assert_entry_missing(&other.join("runs").join(id));
+    }
 }
 
 /// Carry the record between isolated homes. Once it is restored, discard everything on
@@ -463,6 +634,57 @@ steps:
     retry.env("PHASE", "continuation");
     assert_eq!(completed(&signed_out(retry))["attemptNumber"], 2);
     assert!(new.join("ran").is_file());
+}
+
+#[test]
+fn handover_judges_an_inherited_stage_reachable_only_by_a_backward_edge() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: exit.failed}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: design, failed: {wait: repair, then: build}}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        "schemaVersion: 1\nsteps:\n  prepare: {kind: cmd, command: {argv: [touch, prepared]}}\n",
+    );
+    bundle.write_source(
+        "build.yaml",
+        "schemaVersion: 1\nsteps:\n  compile: {kind: cmd, workspace: new, command: {argv: ['false']}}\n",
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let terminal = path_run(&bundle, &home);
+    assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
+    let id = id(&terminal);
+    let (other, new) = move_run(&bundle, &home, id);
+    let restored = other.join("runs").join(id);
+    let before = super::workflow_run_list::snapshot(&restored);
+    let result = handover_refusal(run(
+        &other,
+        &[
+            "retry",
+            id,
+            "--from",
+            "build",
+            "--handover",
+            "--execution-root",
+            new.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        result["diagnostics"],
+        serde_json::json!([{"code": "handover_execution_root_required",
+            "location": {"kind": "execution_root_step", "id": "design", "child": "prepare"}}])
+    );
+    assert_eq!(super::workflow_run_list::snapshot(&restored), before);
+    assert_eq!(fs::read_dir(new).unwrap().count(), 0);
 }
 
 // SC-CONTINUE-16
@@ -789,6 +1011,56 @@ fn handover_judges_a_waiting_stage_by_its_child_workspaces() {
     assert_eq!(attempt_count(&build.join("000001")), 2);
 }
 
+#[test]
+fn a_release_wait_checks_the_execution_root_of_its_hand_back_target() {
+    for on_hand_back in ["merge", "design"] {
+        let bundle = repair_tree(BuildWorkspace::Checkout, false);
+        bundle.write_source(
+            "workflow.yaml",
+            &format!(
+                r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {{planned: review, failed: exit.failed}}
+  review:
+    kind: workflow
+    workflow: ready.yaml
+    on: {{succeeded: {{wait: approval, runner: release, then: merge, onHandBack: {on_hand_back}}}, failed: exit.failed}}
+  merge:
+    kind: workflow
+    workflow: ready.yaml
+    on: {{succeeded: exit.succeeded, failed: exit.failed}}
+"#
+            ),
+        );
+        let design = fs::read_to_string(bundle.source_root().join("design.yaml")).unwrap();
+        bundle.write_source("design.yaml", &design.replace("    workspace: none\n", ""));
+        bundle.write_source(
+            "ready.yaml",
+            "schemaVersion: 1\nsteps:\n  check: {kind: cmd, workspace: new, command: {argv: ['true']}}\n",
+        );
+        let root = bundle.execution_root().parent().unwrap();
+        let mut initial = path_command(&bundle, &root.join("home-a"));
+        initial.env("COUNTER", root.join("calls"));
+        let terminal = completed(&signed_out(initial));
+        let wait = &terminal["wait"];
+        assert_eq!(wait["kind"], "approval");
+        assert_eq!(wait["then"], "merge");
+        assert_eq!(wait["onHandBack"], on_hand_back);
+        let expected = if on_hand_back == "merge" {
+            serde_json::json!({"permitted": true})
+        } else {
+            serde_json::json!({"permitted": false, "executionRootSteps": [{"id": "design", "child": "plan"}]})
+        };
+        assert_eq!(wait["release"], expected);
+        let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+        assert_eq!(read_json(&run.join("wait.json"))["release"], expected);
+    }
+}
+
 // SC-CONTINUE-18
 #[test]
 fn a_restored_stage_rebuilds_its_workspace_in_the_same_child() {
@@ -899,7 +1171,7 @@ fn hold_second_step(bundle: &TreeBundle, home: &Path) -> LiveRun {
             .env("USEFUL_CREDENTIALS_FILE", home.join("empty-credentials"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn_buffered()
             .unwrap(),
         release: root.join("release"),
     };
@@ -1210,6 +1482,8 @@ enum RecordResponse {
     Expiring,
     Absent,
     Gone,
+    ReorderedCapabilities,
+    WrongCapabilitySize,
 }
 
 #[expect(
@@ -1306,7 +1580,7 @@ fn cloud_download(record: &Path, destination: &Path, response: RecordResponse) -
                 if requests == 2 {
                     assert_eq!(requested, &[json!(manifest_sha)]);
                 }
-                let links: Vec<_> = requested
+                let mut links: Vec<_> = requested
                     .iter()
                     .map(|sha| {
                         let sha = sha.as_str().unwrap();
@@ -1314,6 +1588,13 @@ fn cloud_download(record: &Path, destination: &Path, response: RecordResponse) -
                         "url": format!("http://{address}/objects/{sha}?signed=yes")})
                     })
                     .collect();
+                if response == RecordResponse::ReorderedCapabilities && requests > 2 {
+                    assert!(links.len() > 1);
+                    links.reverse();
+                }
+                if response == RecordResponse::WrongCapabilitySize {
+                    links[0]["sizeBytes"] = (links[0]["sizeBytes"].as_u64().unwrap() + 1).into();
+                }
                 let mut expiry = "2999-01-01T00:00:00Z".to_owned();
                 if response == RecordResponse::Expiring && requests > 2 {
                     asked.push(requested.len());
@@ -1470,5 +1751,29 @@ fn download_refusals_leave_nothing_behind() {
             .collect();
         assert_eq!(entries, std::slice::from_ref(&existing));
         assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+    }
+}
+
+#[test]
+fn workflow_run_record_classifies_malformed_download_capabilities() {
+    let bundle = wait_tree();
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home");
+    decide(&bundle, "design", "blocked");
+    let terminal = path_run(&bundle, &home);
+    let record = root.join("record");
+    success(create(&home, id(&terminal), &record));
+
+    let destination = root.join("download");
+    for (response, expected_requests) in [
+        (RecordResponse::ReorderedCapabilities, 4),
+        (RecordResponse::WrongCapabilitySize, 2),
+    ] {
+        let (output, requests) = cloud_download(&record, &destination, response);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["outcome"], "invalid_response");
+        assert_eq!(requests, expected_requests);
+        assert_entry_missing(&destination);
     }
 }

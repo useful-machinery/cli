@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Check comparison over stand-in executables and transcripts."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).resolve().with_name("compare-executables")
+
+
+def stand_in(
+    executable: Path, *, different: bool = False, guard_environment: bool = False
+) -> None:
+    executable.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+if {guard_environment!r} and (
+    "USEFUL_API_URL" in os.environ
+    or Path(os.environ["USEFUL_CREDENTIALS_FILE"]).exists()
+    or any(Path(os.environ["PATH"]).iterdir())
+):
+    raise SystemExit(97)
+
+arguments = sys.argv[1:]
+if arguments == ["a", "b", "--help"]:
+    sys.stdout.buffer.write(b"changed\\xff\\n" if {different!r} else b"original\\xff\\n")
+if arguments == ["c", "--no-such-option"]:
+    raise SystemExit(3 if {different!r} else 2)
+
+print(os.environ["USEFUL_CREDENTIALS_FILE"])
+print(os.environ["HOME"], os.environ["USEFUL_HOME"], os.environ["PATH"], file=sys.stderr)
+""",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+
+
+def expect_status(
+    arguments: list[str | Path], status: int, *, environment: dict[str, str] | None = None
+) -> bytes:
+    result = subprocess.run(
+        [sys.executable, SCRIPT, *arguments],
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if result.returncode != status:
+        raise SystemExit(
+            f"test-compare-executables: expected exit {status}, "
+            f"got {result.returncode}: {result.stdout!r}"
+        )
+    return result.stdout
+
+
+def expect_report(report: bytes, *fragments: bytes) -> None:
+    for fragment in fragments:
+        if fragment not in report:
+            raise SystemExit(
+                f"test-compare-executables: {fragment!r} missing from {report!r}"
+            )
+
+
+def write_transcript(
+    directory: Path, *, alternate: bool = False, mismatch: str | None = None
+) -> None:
+    root = "/tmp/cli-e2e.ABCDEF" if alternate else "/tmp/cli-e2e.uvwxyz"
+    temporary = f"{root}/t"
+    canonical = f"{root}/isolated-temporary-directory-for-cli-process-fixtures"
+    executable = "/build/candidate/useful" if alternate else "/build/reference/useful"
+    port = 32953 if alternate else 42520
+    identifier = (
+        "01arz3ndektsv4rrffq69g5fav" if alternate else "01arz3ndektsv4rrffq69g5faw"
+    )
+    repeated_id = "01arz3ndektsv4rrffq69g5fax" if mismatch == "identity" else identifier
+    result_tool = "scherzo_result_" + ("ab" if alternate else "cd") * 16
+    repeated_tool = "scherzo_result_" + "ef" * 16 if mismatch == "result-tool" else result_tool
+    timestamp = "2026-09-18T04:31:26.110Z" if alternate else "2026-09-18T04:35:17Z"
+    name = ".tmpA1B2C3" if alternate else ".tmpu9v8w7"
+    group = 67890 if alternate else 12345
+    repeated_group = 67891 if mismatch == "process-identity" else group
+    birth = "7193007" if alternate else "7004801"
+    manifest = ("a2" if alternate else "b3") * 32
+    duration = 83 if alternate else 42
+    clock = "2026-09-18 04:31:26Z" if alternate else "2026-09-18 04:35:17Z"
+    color = "\x1b[32m" if mismatch == "color" else "\x1b[36m"
+    exports = [("notes", {"size": 12}), ("request", {"size": 70000})]
+    if alternate:
+        exports.reverse()
+    header = {
+        "temp_dir": temporary,
+        "canonical_temp_dir": canonical,
+        "executable": executable,
+    }
+    invocation = {
+        "args": ["workflow", "run", f"{temporary}/{name}/workflow.yaml"],
+        "stdin": {"base64": "AP8="},
+        "status": {"code": 1 if mismatch == "status" else 0},
+        "stdout": (
+            f"{executable} read {canonical}/{name}/workflow.yaml on 127.0.0.1:{port}\n"
+            f"Run {identifier} at {timestamp}\n"
+            f'{{"toolName": "{result_tool}"}}\n'
+            f"attempt created {clock} · settled {clock} · duration {duration}ms\n"
+            f"finished after {duration}ms · advisory\n"
+            f"show       done        exit 0 after {duration}ms\r\n"
+            f"run result succeeded · exit 0 · 1 succeeded · {duration}ms total\r\n"
+            f"\x1b[36mstarted\x1b[0m {color}{clock}\x1b[0m\n"
+            f"succeeded {color}{duration}ms\x1b[0m    exit 0\n"
+            f'prior_manifest_digest: DigestV1 {{ algorithm: "sha256", value: "{manifest}" }}\n'
+            f'{{"kind": "leader_start_identity", "value": "{birth}"}}\n'
+            f'{{"processGroupId": {group}, "durationMilliseconds": {duration}}}\n'
+            f"{json.dumps({'event': {'exports': dict(exports)}}, indent=2)}\n"
+        ),
+        "stderr": (
+            f'Warning for {repeated_id}\n{{"processGroupId": {repeated_group}}}\n'
+            f'{{"toolName": "{repeated_tool}"}}\n'
+        ),
+    }
+    if mismatch == "stderr":
+        invocation["stderr"] += "Unexpected extra diagnostic\n"
+    work = "other-work" if mismatch == "work-path" else "work"
+    runner_show = {
+        "args": ["runner", "show", "--config", f"{temporary}/{name}/runner.json"],
+        "stdin": None,
+        "status": {"code": 0},
+        "stdout": f"disk:           256 MiB free of 1 GiB at /dev/shm/{name}/{work}\n",
+        "stderr": "",
+    }
+    test_name = "workflow::only_on_candidate" if mismatch == "missing" else "workflow::runs"
+    (directory / f"{test_name}.jsonl").write_text(
+        "".join(f"{json.dumps(record)}\n" for record in (header, invocation, runner_show)),
+        encoding="utf-8",
+    )
+
+
+def test_transcripts(root: Path) -> None:
+    reference = root / "reference-transcripts"
+    candidate = root / "candidate-transcripts"
+    reference.mkdir()
+    candidate.mkdir()
+    arguments = ["--transcripts", reference, candidate]
+    write_transcript(reference)
+    write_transcript(candidate, alternate=True)
+    report = expect_status(arguments, 0)
+    if report:
+        raise SystemExit(f"test-compare-executables: unexpected report {report!r}")
+
+    write_transcript(candidate, alternate=True, mismatch="work-path")
+    expect_report(expect_status(arguments, 1), b"runner show", b"/work", b"/other-work")
+
+    write_transcript(candidate, alternate=True, mismatch="stderr")
+    expect_report(
+        expect_status(arguments, 1),
+        b"workflow::runs",
+        b"workflow run",
+        b"Unexpected extra diagnostic",
+    )
+
+    write_transcript(candidate, alternate=True, mismatch="identity")
+    expect_report(expect_status(arguments, 1), b"workflow::runs", b"workflow run")
+
+    write_transcript(candidate, alternate=True, mismatch="result-tool")
+    expect_report(expect_status(arguments, 1), b"workflow::runs", b"toolName")
+
+    write_transcript(candidate, alternate=True, mismatch="process-identity")
+    expect_report(expect_status(arguments, 1), b"workflow::runs", b"processGroupId")
+
+    write_transcript(candidate, alternate=True, mismatch="color")
+    expect_report(expect_status(arguments, 1), b"workflow::runs", b"\x1b[32m")
+
+    write_transcript(candidate, alternate=True, mismatch="status")
+    expect_report(expect_status(arguments, 1), b"workflow::runs", b"workflow run")
+
+    (candidate / "workflow::runs.jsonl").unlink()
+    write_transcript(candidate, alternate=True, mismatch="missing")
+    expect_report(
+        expect_status(arguments, 1), b"workflow::only_on_candidate", b"workflow::runs"
+    )
+
+
+def write_terminal_transcript(
+    directory: Path, *, alternate: bool = False, mismatch: str | None = None
+) -> None:
+    default = {"foreground": "default", "background": "default", "attributes": []}
+    bold = {**default, "attributes": ["bold"]}
+    root = "/tmp/cli-e2e.ABCDEF" if alternate else "/tmp/cli-e2e.uvwxyz"
+    name = ".tmpA1B2C3" if alternate else ".tmpu9v8w7"
+    log_clock = "12:34:56.789" if alternate else "12:34:57.321"
+    duration_ms = 1250 if alternate else 9
+    running_duration = "100ms" if alternate else "99ms"
+    status_gap = "   " if alternate else "    "
+    rows = [
+        [[default, f"  main{status_gap}running  {running_duration}  │"]],
+        [[default, "Run A" if mismatch == "text" else "Run B"]],
+        [[bold, "✓"], [default, " passed"]]
+        if mismatch == "style"
+        else [[default, "✓ passed"]],
+        [
+            [default, "│ Elapsed " if alternate else "│ Elapsed   "],
+            [bold, "1.25s" if alternate else "9ms"],
+            [default, " │"],
+        ],
+        [
+            [default, "started  "],
+            [bold, "2026-11-30 12:34:56Z" if alternate else "2026-11-30 12:34:57Z"],
+        ],
+        [[default, f"{log_clock} stdout test"]],
+        [[default, "⠹ running" if alternate else "⠴ running"]],
+        [[default, f"run {root}/isolated-temporary-dir…"]],
+        [[default, f"process-fixtures/{name}/results"]],
+        [[default, f'    "durationMilliseconds": {duration_ms},']],
+        [
+            [bold, "selected"],
+            [default, f"{status_gap}running · required · {running_duration}"],
+        ],
+    ]
+    primary_rows = [
+        [[default, "ry-directory-for-cli-process-fixtures/.t"]],
+        [[default, f"{name[2:]}/results/cancel-small/attempts/0"]],
+        [
+            [
+                bold if mismatch == "wrapped-style" else default,
+                "00001/result failed · exit 131 · 1 succe"
+                if mismatch == "wrapped-text"
+                else "00001/result failed · exit 130 · 1 succe",
+            ]
+        ],
+        [[default, "eded · 1 failed · " + ("21" if alternate else "19")]],
+        [[default, "ms total"]],
+    ]
+    header = {
+        "temp_dir": f"{root}/t",
+        "canonical_temp_dir": f"{root}/isolated-temporary-directory-for-cli-process-fixtures",
+        "executable": "/bin/useful",
+    }
+    buffered = {
+        "args": ["workflow", "run", "view", "--plain"],
+        "stdin": None,
+        "status": {"code": 0},
+        "stdout": (
+            "buffered output changed\n" if mismatch == "buffered" else "buffered output\n"
+        ),
+        "stderr": "",
+    }
+    terminal = {
+        **buffered,
+        "args": ["workflow", "run", "view"],
+        "stdout": "",
+        "terminal": [
+            {"size": [11, 60], "alternate": True, "cursorHidden": True, "rows": rows},
+            {
+                "size": [5, 40],
+                "alternate": False,
+                "cursorHidden": False,
+                "rows": primary_rows,
+            },
+        ],
+    }
+    (directory / "workflow::views.jsonl").write_text(
+        "".join(f"{json.dumps(line)}\n" for line in (header, buffered, terminal)),
+        encoding="utf-8",
+    )
+
+
+def test_terminal_transcripts(root: Path) -> None:
+    reference = root / "reference-terminal-transcripts"
+    candidate = root / "candidate-terminal-transcripts"
+    reference.mkdir()
+    candidate.mkdir()
+    arguments = ["--transcripts", reference, candidate]
+    write_terminal_transcript(reference)
+    write_terminal_transcript(candidate, alternate=True)
+    report = expect_status(arguments, 0)
+    if report:
+        raise SystemExit(f"test-compare-executables: unexpected report {report!r}")
+
+    for mismatch, row in (("text", b"row 2"), ("style", b"row 3")):
+        write_terminal_transcript(candidate, alternate=True, mismatch=mismatch)
+        expect_report(
+            expect_status(arguments, 1),
+            b"workflow::views invocation 2",
+            b"workflow run view",
+            b"screen 1",
+            row,
+        )
+
+    for mismatch in ("wrapped-text", "wrapped-style"):
+        write_terminal_transcript(candidate, alternate=True, mismatch=mismatch)
+        expect_report(
+            expect_status(arguments, 1), b"workflow::views invocation 2", b"screen 2, row 3"
+        )
+
+    write_terminal_transcript(candidate, alternate=True, mismatch="buffered")
+    expect_report(
+        expect_status(arguments, 1),
+        b"workflow::views invocation 1",
+        b"workflow run view --plain",
+        b"buffered output changed",
+    )
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="test-compare-executables-") as temporary:
+        root = Path(temporary)
+        tree = root / "command-tree.txt"
+        tree.write_text("a\na b\nc\n", encoding="utf-8")
+        corpus = ["--corpus-only", "--command-tree", tree]
+        reference = root / "reference"
+        candidate = root / "candidate"
+        stand_in(reference)
+        stand_in(candidate)
+        expect_status([*corpus, reference, candidate], 0)
+
+        stand_in(candidate, different=True)
+        report = expect_status([*corpus, reference, candidate], 1)
+        expect_report(report, b"a b --help", b"c --no-such-option")
+
+        stand_in(candidate, guard_environment=True)
+        caller_bin = root / "caller-bin"
+        caller_bin.mkdir()
+        (caller_bin / "caller-tool").touch()
+        caller_credentials = root / "caller-credentials"
+        caller_credentials.touch()
+        environment = dict(
+            os.environ,
+            PATH=str(caller_bin),
+            USEFUL_API_URL="https://example.invalid",
+            USEFUL_CREDENTIALS_FILE=str(caller_credentials),
+        )
+        expect_status([*corpus, reference, candidate], 0, environment=environment)
+
+        expect_status([*corpus, reference, root / "missing"], 2)
+        expect_status([*corpus, reference], 2)
+        test_transcripts(root)
+        test_terminal_transcripts(root)
+
+    print("compare-executables checks passed.")
+
+
+if __name__ == "__main__":
+    main()

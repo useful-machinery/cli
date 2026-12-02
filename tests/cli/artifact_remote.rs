@@ -859,3 +859,62 @@ fn artifact_download_refuses_an_existing_output_path() {
     assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
     assert!(!output_root.path().join("absent").exists());
 }
+
+#[test]
+fn artifact_remote_classifies_cacheable_inventory() {
+    let (server, _directory, credential) =
+        prepared_artifact(json_http_response("200 OK", inventory_body()));
+    let output = run_with_env(
+        &list_args(true),
+        &deployment_environment(&server.api_url, &credential),
+    );
+    assert_no_secret_output(&output, &[TOKEN]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["outcome"], "invalid_response");
+    assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
+fn artifact_remote_classifies_refused_storage_download() {
+    const BODY_SENTINEL: &str = "storage-download-body-sentinel";
+    const URL_SENTINEL: &str = "private-storage-url-sentinel";
+    let bytes = portable_result_bytes();
+    let storage = ScriptedServer::respond(vec![http_response(
+        "403 Forbidden",
+        Some("text/plain"),
+        BODY_SENTINEL.as_bytes(),
+    )]);
+    let signed_url = format!("{}/result.json?signature={URL_SENTINEL}", storage.api_url);
+    let server = ScriptedServer::respond(vec![
+        complete_inventory_response(&bytes),
+        download_capability_response(&bytes, &signed_url),
+    ]);
+    let directory = private_credential_directory();
+    let credential = directory.path().join("credentials.json");
+    write_credential_fixture(&credential, &server.api_url, TOKEN, "2999-01-01T00:00:00Z");
+    let destination = directory.path().join("download");
+    let output = run_with_env(
+        &[
+            "workflow",
+            "run",
+            "artifact",
+            "download",
+            RUN_ID,
+            "--org",
+            ORGANIZATION,
+            "--output",
+            destination.to_str().unwrap(),
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &deployment_environment(&server.api_url, credential.to_str().unwrap()),
+    );
+    assert_no_secret_output(&output, &[TOKEN, BODY_SENTINEL, URL_SENTINEL]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!output.stderr.is_empty());
+    assert!(!destination.exists());
+    assert_eq!(server.finish().len(), 2);
+    assert_eq!(storage.finish().len(), 1);
+}

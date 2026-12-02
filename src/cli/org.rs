@@ -6,6 +6,7 @@ mod invitation;
 mod leave;
 mod list;
 pub(super) mod member;
+mod notification;
 mod output;
 mod restore;
 mod show;
@@ -56,6 +57,8 @@ enum OrganizationCommand {
     List(list::Command),
     #[command(about = member::ABOUT)]
     Member(member::Command),
+    #[command(about = notification::ABOUT)]
+    Notification(notification::Command),
     #[command(about = restore::ABOUT, after_help = restore::AFTER_HELP)]
     Restore(restore::Command),
     #[command(about = show::ABOUT)]
@@ -176,6 +179,7 @@ impl Command {
                 execute_leaf(command, update::Command::execute)
             }
             Some(OrganizationCommand::Member(command)) => command.execute(),
+            Some(OrganizationCommand::Notification(command)) => command.execute(),
         }
     }
 }

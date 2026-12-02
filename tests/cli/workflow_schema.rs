@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 use std::fs;
 use std::net::TcpListener;
 use std::process::Command;
@@ -28,7 +29,7 @@ fn embedded_schema_is_emitted_unchanged_without_external_state() {
             "https://api.workflow-schema.invalid",
         )
         .env("USEFUL_AUTH_CLIENT_ID", "workflow-schema-client")
-        .output()
+        .candidate_output()
         .expect("useful should run");
 
     assert!(output.status.success());

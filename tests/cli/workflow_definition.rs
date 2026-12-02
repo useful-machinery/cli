@@ -1,15 +1,20 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::run_command::hex_digest;
 use super::{CREDENTIALS_FILE_VARIABLE, run_with_env};
 
 const ROOT_WORKFLOW: &str = include_str!("../fixtures/workflow/v1/valid/root-workflow.yaml");
+const SLACK_ROOT: &str = include_str!("../fixtures/workflow/v1/valid/root-slack-hooks.yaml");
+const PREPARE_WORKFLOW: &str =
+    "schemaVersion: 1\nsteps:\n  prepare:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
 const DESIGN_WORKFLOW: &str = r#"schemaVersion: 1
 inputs:
   ticket:
@@ -34,13 +39,7 @@ impl Tree {
     }
 
     fn with(root_workflow: &str, design_workflow: &str) -> Self {
-        let temporary = tempfile::tempdir().expect("temporary tree should be created");
-        let root = temporary.path().join("engineering");
-        let tree = Self {
-            _temporary: temporary,
-            root,
-        };
-        tree.write("workflow.yaml", root_workflow);
+        let tree = Self::with_root(root_workflow);
         tree.write("design.yaml", design_workflow);
         tree.write(
             "scripts/design.py",
@@ -51,6 +50,17 @@ impl Tree {
             &format!("{{\"note\": \"{CONTENT_SENTINEL}\"}}\n"),
         );
         tree.write("tests/test_x.py", "def test_x():\n    pass\n");
+        tree
+    }
+
+    fn with_root(root_workflow: &str) -> Self {
+        let temporary = tempfile::tempdir().expect("temporary tree should be created");
+        let root = temporary.path().join("engineering");
+        let tree = Self {
+            _temporary: temporary,
+            root,
+        };
+        tree.write("workflow.yaml", root_workflow);
         tree
     }
 
@@ -260,8 +270,7 @@ fn engineering_tree_validates_with_digest_files_triggers_and_bindings() {
 
 #[test]
 fn tree_validation_reports_the_slack_block_as_declared() {
-    let root = include_str!("../fixtures/workflow/v1/valid/root-slack-hooks.yaml");
-    let tree = Tree::with(root, DESIGN_WORKFLOW);
+    let tree = Tree::with(SLACK_ROOT, DESIGN_WORKFLOW);
     let declared_hooks = json!({
         "cleanup": {"succeeded": {"message": "Cleanup finished for {{run.id}}"}},
         "deploy": {
@@ -290,11 +299,48 @@ fn tree_validation_reports_the_slack_block_as_declared() {
 
     tree.write(
         "workflow.yaml",
-        &root.replace("  channel: $runsChannel\n", ""),
+        &SLACK_ROOT.replace("  channel: $runsChannel\n", ""),
     );
     let output = validate(tree.path(), true);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(report(&output)["slack"], json!({"onStep": declared_hooks}));
+}
+
+#[test]
+fn slack_hooks_and_channel_refuse_undeclared_or_mismatched_values() {
+    let root = SLACK_ROOT.replace(
+        "bindings:\n",
+        "bindings:\n  linearTeam: {kind: linear.team}\n",
+    );
+    for (from, to, code, location) in [
+        (
+            "    deploy:",
+            "    unknown:",
+            "slack_step_undeclared",
+            json!({"kind": "slack", "step": "unknown", "key": "onStep"}),
+        ),
+        (
+            "{{run.url}}",
+            "{{",
+            "slack_variable_unknown",
+            json!({"kind": "slack", "step": "deploy", "key": "onStep.started"}),
+        ),
+        (
+            "channel: $runsChannel",
+            "channel: $unknown",
+            "binding_undeclared",
+            json!({"kind": "slack", "key": "channel", "binding": "unknown"}),
+        ),
+        (
+            "channel: $runsChannel",
+            "channel: $linearTeam",
+            "binding_kind_mismatch",
+            json!({"kind": "slack", "key": "channel", "binding": "linearTeam"}),
+        ),
+    ] {
+        let actual = single_rejection(&root.replacen(from, to, 1), DESIGN_WORKFLOW);
+        assert_eq!(actual, (code.to_owned(), location), "{to}");
+    }
 }
 
 #[test]
@@ -350,6 +396,147 @@ fn validate_json_reports_the_files_the_digest_covers() {
             "scripts/design.py",
             "workflow.yaml",
         ])
+    );
+}
+
+#[test]
+fn the_tree_and_closure_digests_have_their_known_answers() {
+    const TREE_DIGEST: &str = "47fdf9ccf983903f22c61611d70b43ec96a6e7cd7e07731a3c68fa4a524b3ce1";
+    const CLOSURE_DIGEST: &str = "827d8173bdeb2c5d4cf7821357885faa2c56793b1574050942945f919e244a25";
+
+    let tree = Tree::with_root(PREPARE_WORKFLOW);
+    tree.write("c.txt", "third\n");
+    tree.write("a/b.txt", "");
+
+    let workflow = tree.root.join("workflow.yaml");
+    let tree_digest = || report_digest(&validate(tree.path(), true));
+    let closure_digest = || {
+        report_digest(&run_offline(
+            &[
+                "workflow",
+                "validate",
+                workflow.to_str().unwrap(),
+                "--source-root",
+                tree.path(),
+                "--json",
+            ],
+            &[],
+        ))
+    };
+    assert_eq!(tree_digest(), TREE_DIGEST);
+    assert_eq!(closure_digest(), CLOSURE_DIGEST);
+
+    let content = tree.root.join("c.txt");
+    fs::set_permissions(&content, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::File::open(&content)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(86_400)),
+        )
+        .unwrap();
+    assert_eq!(tree_digest(), TREE_DIGEST);
+    assert_eq!(closure_digest(), CLOSURE_DIGEST);
+
+    let home = Home::new();
+    let execution_root = tempfile::tempdir().unwrap();
+    let path = std::env::var("PATH").expect("test PATH should be UTF-8");
+    let output = run_offline(
+        &[
+            "workflow",
+            "run",
+            "create",
+            "--path",
+            tree.path(),
+            "--execution-root",
+            execution_root.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[("USEFUL_HOME", home.path()), ("PATH", &path)],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let terminal = report(&output);
+    let run_directory = Path::new(text(&terminal["runDirectory"], "run directory"));
+    let record = |file| read_json(&run_directory.join(file));
+    assert_eq!(record("run.json")["tree"], format!("sha256:{TREE_DIGEST}"));
+    assert_eq!(
+        record("local-run.json")["workflowDigest"]["value"],
+        CLOSURE_DIGEST
+    );
+    assert_eq!(
+        terminal["result"]["workflow"]["digest"]["value"],
+        CLOSURE_DIGEST
+    );
+
+    tree.write("c.txt", "thirD\n");
+    assert_ne!(tree_digest(), TREE_DIGEST);
+    assert_eq!(closure_digest(), CLOSURE_DIGEST);
+
+    tree.write("c.txt", "third\n");
+    tree.write(
+        "workflow.yaml",
+        &PREPARE_WORKFLOW.replace("prepare:", "prepara:"),
+    );
+    assert_ne!(tree_digest(), TREE_DIGEST);
+    assert_ne!(closure_digest(), CLOSURE_DIGEST);
+}
+
+#[test]
+fn tree_validation_applies_exclude_patterns_to_paths() {
+    let root = format!(
+        "exclude: [tests/, \"**/__pycache__/\", \"*.pyc\", \"scripts/*.tmp\", \"docs/**/draft.md\"]\n{PREPARE_WORKFLOW}"
+    );
+    let tree = Tree::with_root(&root);
+    for path in [
+        "a/tests/deep/test_x.py",
+        "docs/a/b/draft.md",
+        "docs/draft.md",
+        "other/scripts/a.tmp",
+        "scripts/__pycache__/cached.txt",
+        "scripts/a.tmp",
+        "scripts/x.py",
+        "scripts/x.pyc",
+        "tests.py",
+        "tests/test_x.py",
+    ] {
+        tree.write(path, "");
+    }
+    assert_eq!(
+        valid_report(tree.path())["files"],
+        json!([
+            "other/scripts/a.tmp",
+            "scripts/x.py",
+            "tests.py",
+            "workflow.yaml"
+        ])
+    );
+}
+
+#[test]
+fn tree_validation_refuses_invalid_excludes_and_an_excluded_root() {
+    let tree = Tree::with_root(PREPARE_WORKFLOW);
+    for pattern in ["/tests/", "../x", "a/../b", "!keep.txt"] {
+        tree.write(
+            "workflow.yaml",
+            &format!("exclude: [{pattern:?}]\n{PREPARE_WORKFLOW}"),
+        );
+        assert_eq!(
+            rejection_codes(tree.path()),
+            [(
+                "exclude_pattern_invalid".to_owned(),
+                json!({"kind": "exclude", "pattern": pattern})
+            )]
+        );
+    }
+    tree.write(
+        "workflow.yaml",
+        &format!("exclude: [\"*.yaml\"]\n{PREPARE_WORKFLOW}"),
+    );
+    assert_eq!(
+        rejection_codes(tree.path()),
+        [(
+            "tree_root_excluded".to_owned(),
+            json!({"kind": "exclude", "path": "workflow.yaml"})
+        )]
     );
 }
 
@@ -569,12 +756,89 @@ fn a_root_with_a_workflow_step_validates_with_its_stage_file() {
 
 #[test]
 fn root_only_block_in_a_stage_file_is_rejected() {
-    let design = format!("{DESIGN_WORKFLOW}bindings:\n  team: {{kind: linear.team}}\n");
-    let (code, location) = single_rejection(ROOT_WORKFLOW, &design);
-    assert_eq!(code, "root_only_block_outside_root");
-    assert_eq!(location["kind"], "workflow");
-    assert_eq!(location["path"], "design.yaml");
-    assert_eq!(location["key"], "bindings");
+    for (block, key) in [
+        ("bindings:\n  team: {kind: linear.team}\n", "bindings"),
+        ("slack:\n  channel: $runsChannel\n", "slack"),
+    ] {
+        let design = format!("{DESIGN_WORKFLOW}{block}");
+        let (code, location) = single_rejection(ROOT_WORKFLOW, &design);
+        assert_eq!(code, "root_only_block_outside_root");
+        assert_eq!(location["kind"], "workflow");
+        assert_eq!(location["path"], "design.yaml");
+        assert_eq!(location["key"], key);
+    }
+}
+
+fn workflow_requiring_integrations(requirements: &str, child: Option<&str>) -> String {
+    match child {
+        Some(child) => format!(
+            "schemaVersion: 1\nrequires:\n{requirements}\nsteps:\n  run:\n    kind: workflow\n    workflow: {child}\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n"
+        ),
+        None => format!("requires:\n{requirements}\n{PREPARE_WORKFLOW}"),
+    }
+}
+
+#[test]
+fn a_reached_stage_can_narrow_but_cannot_widen_an_integration_side() {
+    let requirements = |side| format!("  integrations: {{linear: {{{side}}}}}");
+    for (parent, child, valid) in [
+        ("as: member", "as: org", false),
+        ("as: member", "as: any", false),
+        ("as: any", "as: member", true),
+        ("", "as: member", true),
+        ("as: member", "", true),
+    ] {
+        let tree = Tree::with_root(&workflow_requiring_integrations(
+            &requirements(parent),
+            Some("stage.yaml"),
+        ));
+        tree.write(
+            "stage.yaml",
+            &workflow_requiring_integrations(&requirements(child), None),
+        );
+        if valid {
+            assert_eq!(valid_report(tree.path())["outcome"], "valid");
+        } else {
+            assert_eq!(
+                rejection_codes(tree.path()),
+                [(
+                    "integration_side_widened".to_owned(),
+                    json!({"kind": "workflow", "path": "stage.yaml", "key": "requires", "integration": "linear"}),
+                )],
+                "{parent:?} to {child:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_nested_stage_can_use_only_its_parents_effective_integrations() {
+    let tree = Tree::with_root(&workflow_requiring_integrations(
+        "  integrations: {github: {}, linear: {as: any}}",
+        Some("nested.yaml"),
+    ));
+    tree.write(
+        "nested.yaml",
+        &workflow_requiring_integrations(
+            "  as: member\n  integrations: {linear: {}}",
+            Some("stage.yaml"),
+        ),
+    );
+    tree.write(
+        "stage.yaml",
+        &workflow_requiring_integrations("  integrations: {linear: {as: org}, github: {}}", None),
+    );
+    assert_eq!(
+        rejection_codes(tree.path()),
+        [
+            ("integration_undeclared", "github"),
+            ("integration_side_widened", "linear"),
+        ]
+        .map(|(code, integration)| (
+            code.to_owned(),
+            json!({"kind": "workflow", "path": "stage.yaml", "key": "requires", "integration": integration}),
+        ))
+    );
 }
 
 // A stage file may override integrations the root declares and no others; `Tree::with`'s root names
@@ -896,7 +1160,15 @@ fn mirror_outcomes_must_be_outcomes_the_root_exits_with_other_than_superseded() 
 #[test]
 fn mirror_templates_name_only_their_hooks_variables() {
     const START: &str = "Engineering started by {{operator}}. Run: {{run.url}}";
-    for template in ["{{stage}}", "{{nope}}", "{{ operator }}"] {
+    for template in [
+        "{{stage}}",
+        "{{nope}}",
+        "{{ operator }}",
+        "{{}}",
+        "{{operator",
+        "{{Operator}}",
+        "a {{1x}}",
+    ] {
         let (code, location) = mirror_rejection(START, template);
         assert_eq!(code, "mirror_variable_unknown", "{template}");
         assert_mirror_location(&location, "onStart.comment");
@@ -960,6 +1232,55 @@ fn a_command_program_named_by_path_is_rejected_with_its_file_and_step() {
 }
 
 #[test]
+fn a_finalizer_and_a_recovery_handler_must_name_bare_programs() {
+    let tree = Tree::with_root(
+        r#"schemaVersion: 1
+agentProfiles:
+  reviewer:
+    harness:
+      kind: pi
+      config:
+        model: openai/gpt-5
+        thinking: high
+steps:
+  review:
+    kind: agent
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        command: {argv: ["../repair"]}
+    agent:
+      profile: reviewer
+      systemPrompt: review.md
+      message:
+        text:
+          - file: review.md
+finalizers:
+  cleanup:
+    kind: cmd
+    when: [succeeded]
+    command: {argv: ["/usr/bin/true"]}
+"#,
+    );
+    tree.write("review.md", "Review this change.\n");
+    let diagnostics = rejection_codes(tree.path());
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for (step, key) in [
+        ("cleanup", "command.argv"),
+        ("review", "recovery.handler.command.argv"),
+    ] {
+        assert!(
+            diagnostics.contains(&(
+                "command_program_is_path".to_owned(),
+                json!({"kind": "workflow", "path": "workflow.yaml", "step": step, "key": key}),
+            )),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn trigger_rules_must_name_declared_bindings_of_the_right_kind() {
     let literal = ROOT_WORKFLOW.replacen(
         &format!("\"{START_WHERE}\""),
@@ -999,21 +1320,8 @@ fn a_definition_trigger_input_must_read_what_a_runs_event_holds() {
     assert_eq!(location["input"], "ticket");
 }
 
-// A trigger rule outside the grammar that evaluates it is refused, the start `where`
-// against Cloud's and the control `when` against the wait's.
 #[test]
-fn trigger_rules_outside_their_grammar_are_refused() {
-    let unequal = ROOT_WORKFLOW.replacen(
-        &format!("\"{START_WHERE}\""),
-        "\"event.team != $linearTeam and event.state == $ownedState\"",
-        1,
-    );
-    let (code, location) = single_rejection(&unequal, DESIGN_WORKFLOW);
-    assert_eq!(code, "trigger_rule_invalid");
-    assert_eq!(location["kind"], "trigger");
-    assert_eq!(location["trigger"], "start");
-    assert_eq!(location["key"], "on.where");
-
+fn a_control_trigger_when_outside_its_grammar_is_refused() {
     let disjunction = ROOT_WORKFLOW.replacen(
         "\"event.to == $canceled\"",
         "\"event.to == $canceled or event.to == $done\"",
@@ -1023,6 +1331,55 @@ fn trigger_rules_outside_their_grammar_are_refused() {
     assert_eq!(code, "trigger_rule_invalid");
     assert_eq!(location["trigger"], "release");
     assert_eq!(location["key"], "control.action.when");
+}
+
+#[test]
+fn a_start_trigger_refuses_every_rejected_rule_in_the_shared_grammar() {
+    let grammar: Value = serde_json::from_str(include_str!(
+        "../fixtures/workflow/v1/trigger-rule-grammar.json"
+    ))
+    .unwrap();
+    let rejected = grammar["rejected"].as_array().unwrap();
+    assert!(!rejected.is_empty());
+    let start_where = format!("\"{START_WHERE}\"");
+    let invalid_rule = || {
+        (
+            "trigger_rule_invalid".to_owned(),
+            json!({"kind": "trigger", "trigger": "start", "key": "on.where"}),
+        )
+    };
+    let quoted_literal = || {
+        (
+            "literal_where_binding_expected".to_owned(),
+            json!({"kind": "trigger", "trigger": "start"}),
+        )
+    };
+    let undeclared_binding = |binding| {
+        (
+            "binding_undeclared".to_owned(),
+            json!({"kind": "trigger", "trigger": "start", "binding": binding}),
+        )
+    };
+    for value in rejected {
+        let rule = value.as_str().unwrap();
+        let root = ROOT_WORKFLOW.replacen(&start_where, &value.to_string(), 1);
+        let tree = Tree::with(&root, DESIGN_WORKFLOW);
+        let actual = rejection_codes(tree.path());
+        let expected = match rule {
+            "" => vec![(
+                "invalid_workflow_structure".to_owned(),
+                json!({"kind": "workflow", "path": "workflow.yaml"}),
+            )],
+            "$ == true" => vec![undeclared_binding(""), invalid_rule()],
+            "$linear team == true" => vec![undeclared_binding("linear"), invalid_rule()],
+            "$linear\"Team == true" => vec![quoted_literal(), undeclared_binding("linear")],
+            "event.state == \"Engineering\"" | "event.state == 'Engineering'" => {
+                vec![quoted_literal()]
+            }
+            _ => vec![invalid_rule()],
+        };
+        assert_eq!(actual, expected, "{rule:?}");
+    }
 }
 
 #[test]
@@ -1326,9 +1683,59 @@ pub(super) fn read_json(path: &Path) -> Value {
 }
 
 #[test]
+fn publish_falls_back_to_home_and_definition_commands_refuse_without_either_home() {
+    let home = tempfile::tempdir().expect("temporary home should be created");
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    let publish = [
+        "workflow",
+        "definition",
+        "publish",
+        tree.path(),
+        "--bindings",
+        &bindings,
+        "--json",
+    ];
+    let output = run_offline(
+        &publish,
+        &[("USEFUL_HOME", ""), ("HOME", home.path().to_str().unwrap())],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let published = report(&output);
+    assert_eq!(published["outcome"], "published", "{published}");
+    let definition = &published["definition"];
+    let directory = home
+        .path()
+        .join(".useful/workflows")
+        .join(text(&definition["id"], "definition id"));
+    assert_eq!(
+        Path::new(text(&definition["path"], "definition path")),
+        directory
+    );
+    assert!(directory.join("definition.json").is_file());
+
+    let list = ["workflow", "definition", "list", "--json"];
+    for args in [publish.as_slice(), list.as_slice()] {
+        let output = run_offline(args, &[("USEFUL_HOME", ""), ("HOME", "")]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let refused = report(&output);
+        assert_eq!(refused["outcome"], "refused", "{refused}");
+        assert_eq!(
+            refused["diagnostics"][0]["code"], "home_unavailable",
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn publish_records_a_revision_with_its_tree_copy_and_carries_bindings_forward() {
     let home = Home::new();
     let tree = Tree::engineering();
+    fs::set_permissions(
+        tree.root.join("scripts/design.py"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("source program should be executable");
     let digest = format!("sha256:{}", report_digest(&validate(tree.path(), true)));
     let bindings = tree.engineering_bindings();
 
@@ -1348,12 +1755,6 @@ fn publish_records_a_revision_with_its_tree_copy_and_carries_bindings_forward() 
     assert_eq!(first["revision"]["n"], 1);
     assert_eq!(first["revision"]["tree"], digest.as_str());
     let bindings_digest = text(&first["revision"]["bindings"], "bindings digest").to_owned();
-    assert!(
-        bindings_digest
-            .strip_prefix("sha256:")
-            .is_some_and(|hex| hex.len() == 64),
-        "{bindings_digest}"
-    );
     time::OffsetDateTime::parse(
         text(&first["revision"]["publishedAt"], "publish time"),
         &time::format_description::well_known::Rfc3339,
@@ -1362,22 +1763,64 @@ fn publish_records_a_revision_with_its_tree_copy_and_carries_bindings_forward() 
     assert!(first["revision"]["by"].is_string());
 
     let definition = home.definition_directory(&id);
-    let record = read_json(&definition.join("definition.json"));
+    let record_path = definition.join("definition.json");
+    let record = read_json(&record_path);
     assert!(
         schema("workflow-definition-v1.schema.json").is_valid(&record),
         "{record}"
     );
-    let snapshot = read_json(&definition.join("revisions/1/bindings.json"));
+    let snapshot_path = definition.join("revisions/1/bindings.json");
+    let snapshot_bytes = fs::read(&snapshot_path).expect("bindings snapshot should be readable");
+    let snapshot =
+        serde_json::from_slice(&snapshot_bytes).expect("bindings snapshot should be JSON");
     assert!(
         schema("workflow-definition-bindings-v1.schema.json").is_valid(&snapshot),
         "{snapshot}"
     );
-    let copy = home
-        .root
-        .join("trees/sha256")
-        .join(digest.trim_start_matches("sha256:"));
+    assert_eq!(
+        bindings_digest,
+        format!("sha256:{}", hex_digest(&snapshot_bytes))
+    );
+    assert_eq!(record["revisions"][0]["bindings"], bindings_digest);
+    let canonical = concat!(
+        r#"{"backlog":{"kind":"linear.state","value":"Backlog"},"#,
+        r#""canceled":{"kind":"linear.state","value":"Canceled"},"#,
+        r#""connection":{"kind":"connection","value":"local"},"#,
+        r#""done":{"kind":"linear.state","value":"Done"},"#,
+        r#""linearTeam":{"kind":"linear.team","value":"AUTO"},"#,
+        r#""ownedState":{"kind":"linear.state","value":"Engineering"},"#,
+        r#""repository":{"kind":"github.repository","value":"useful-machinery/platform"}}"#,
+    );
+    assert_eq!(snapshot_bytes, canonical.as_bytes());
+
+    let trees = home.root.join("trees/sha256");
+    let copy = trees.join(digest.trim_start_matches("sha256:"));
     assert!(copy.join("scripts/design.py").is_file());
     assert!(!copy.join("tests").exists());
+    for (path, expected) in [
+        (copy.clone(), 0o555),
+        (copy.join("scripts"), 0o555),
+        (copy.join("policy"), 0o555),
+        (copy.join("workflow.yaml"), 0o444),
+        (copy.join("design.yaml"), 0o444),
+        (copy.join("policy/engineering.json"), 0o444),
+        (copy.join("scripts/design.py"), 0o555),
+        (home.root.clone(), 0o700),
+        (home.root.join("workflows"), 0o700),
+        (definition, 0o700),
+        (record_path, 0o600),
+    ] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            expected,
+            "{} has mode {mode:o}, expected {expected:o}",
+            path.display()
+        );
+    }
+    // The snapshot is created read-only, so the caller's umask may clear group and other.
+    let mode = fs::metadata(&snapshot_path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode | 0o044, 0o444, "{mode:o}");
 
     let second = home.publish(&tree, &[]);
     assert_eq!(second["definition"]["id"], id.as_str());
@@ -1404,6 +1847,11 @@ fn publish_records_a_revision_with_its_tree_copy_and_carries_bindings_forward() 
         );
     }
     assert_eq!(home.workflow_entries(), vec![id]);
+    let retained_trees = fs::read_dir(trees)
+        .expect("retained trees should be readable")
+        .map(|entry| entry.expect("tree entry should be readable").path())
+        .collect::<Vec<_>>();
+    assert_eq!(retained_trees, vec![copy]);
     home.assert_no_runs();
 }
 
@@ -1462,6 +1910,109 @@ fn publish_resolves_the_definition_by_name_or_refuses() {
 }
 
 #[test]
+fn publish_refuses_invalid_ids_and_preserves_a_colliding_staging_directory() {
+    let home = Home::new();
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    for id in ["engineering", "def_01JABCDEFGHJKMNPQRSTVWXYZ0"] {
+        let refused = home.refused(
+            &tree,
+            &["--id", id, "--bindings", &bindings],
+            "definition_id_invalid",
+        );
+        assert_eq!(refused["definition"], id, "{refused}");
+        assert!(!home.root.join("workflows").exists());
+    }
+
+    let staging = home.definition_directory(&format!(".staging-{UNKNOWN_ID}"));
+    fs::create_dir_all(&staging).expect("staging directory should be planted");
+    let refused = home.refused(
+        &tree,
+        &["--id", UNKNOWN_ID, "--bindings", &bindings],
+        "definition_exists",
+    );
+    assert_eq!(refused["definition"], UNKNOWN_ID, "{refused}");
+    assert!(fs::read_dir(&staging).unwrap().next().is_none());
+    assert!(!home.definition_directory(UNKNOWN_ID).exists());
+}
+
+#[test]
+fn republish_skips_unrecorded_revision_directories() {
+    let home = Home::new();
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    let first = home.publish(&tree, &["--bindings", &bindings]);
+    let id = text(&first["definition"]["id"], "definition id");
+    let revisions = home.definition_directory(id).join("revisions");
+    fs::create_dir(revisions.join("2")).expect("unrecorded revision should be planted");
+    let orphan = revisions.join("2/bindings.json");
+    fs::write(&orphan, b"{}").expect("unrecorded snapshot should be written");
+    let non_numeric = revisions.join("not-a-number");
+    fs::create_dir(&non_numeric).expect("non-numeric directory should be planted");
+
+    let republished = home.publish(&tree, &[]);
+    assert_eq!(republished["definition"]["id"], id);
+    assert_eq!(republished["definition"]["current"], 3);
+    assert_eq!(republished["revision"]["n"], 3);
+    let shown = home.json(&["show", id]);
+    assert_eq!(shown["definition"]["current"], 3);
+    let revision_numbers = shown["revisions"]
+        .as_array()
+        .expect("revisions should be a list")
+        .iter()
+        .map(|revision| revision["n"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(revision_numbers, [3, 1]);
+    assert_eq!(fs::read(&orphan).unwrap(), b"{}");
+    assert!(fs::read_dir(&non_numeric).unwrap().next().is_none());
+}
+
+#[test]
+fn an_interrupted_first_publish_is_invisible_and_keeps_its_staging_files() {
+    let home = Home::new();
+    let staging = home.definition_directory(&format!(".staging-{UNKNOWN_ID}"));
+    fs::create_dir_all(staging.join("revisions/1")).expect("staging revision should be planted");
+    let snapshot = staging.join("revisions/1/bindings.json");
+    let temporary_record = staging.join("definition.json.tmp");
+    fs::write(&snapshot, b"{}").expect("staged snapshot should be written");
+    fs::write(&temporary_record, b"{").expect("partial record should be written");
+
+    assert_eq!(home.json(&["list"])["definitions"], json!([]));
+    let refused = home.refused_command(
+        &["show", UNKNOWN_ID],
+        "useful workflow definition show",
+        "definition_not_found",
+    );
+    assert_eq!(refused["definition"], UNKNOWN_ID, "{refused}");
+
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    let published = home.publish(&tree, &["--bindings", &bindings]);
+    assert_eq!(published["definition"]["created"], true);
+    assert_eq!(published["definition"]["name"], "engineering");
+    assert_eq!(published["revision"]["n"], 1);
+    assert_eq!(fs::read(&snapshot).unwrap(), b"{}");
+    assert_eq!(fs::read(&temporary_record).unwrap(), b"{");
+}
+
+#[test]
+fn publish_by_name_refuses_a_record_with_an_unlisted_current_revision() {
+    let home = Home::new();
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    let first = home.publish(&tree, &["--bindings", &bindings]);
+    let id = text(&first["definition"]["id"], "definition id");
+    let record_path = home.definition_directory(id).join("definition.json");
+    let mut record = read_json(&record_path);
+    record["current"] = json!(9);
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap())
+        .expect("damaged record should be written");
+
+    let refused = home.refused(&tree, &[], "definition_record_invalid");
+    assert_eq!(refused["path"], record_path.to_str().unwrap(), "{refused}");
+}
+
+#[test]
 fn publish_of_an_invalid_tree_reports_it_and_writes_nothing() {
     let home = Home::new();
     let design = format!("{DESIGN_WORKFLOW}bindings:\n  team: {{kind: linear.team}}\n");
@@ -1511,6 +2062,60 @@ fn publish_refuses_missing_or_unusable_bindings() {
 
     assert!(home.workflow_entries().is_empty());
     home.assert_no_runs();
+}
+
+#[test]
+fn publish_refuses_invalid_bindings_file_shapes_and_values() {
+    let home = Home::new();
+    let tree = Tree::with_root(
+        r#"schemaVersion: 1
+name: engineering
+bindings:
+  connection: {kind: connection}
+  linearTeam: {kind: linear.team}
+  repository: {kind: github.repository}
+  runsChannel: {kind: slack.channel}
+steps:
+  prepare: {kind: cmd, command: {argv: ["true"]}}
+"#,
+    );
+    let valid = json!({
+        "connection": "local",
+        "linearTeam": "AUTO",
+        "repository": "useful-machinery/platform",
+    });
+    for (binding, value, code) in [
+        (
+            "connection",
+            json!({"kind": "linear.team", "value": "local"}),
+            "binding_kind_mismatch",
+        ),
+        ("extra", json!("x"), "binding_undeclared"),
+        ("linearTeam", json!(""), "binding_value_invalid"),
+        ("linearTeam", json!({"value": 7}), "binding_value_invalid"),
+        ("runsChannel", json!(""), "binding_value_invalid"),
+        (
+            "connection",
+            json!({"value": "x", "other": 1}),
+            "bindings_file_invalid",
+        ),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[binding] = value;
+        let path = tree.bindings_file("bindings.json", &invalid);
+        let refused = home.refused(&tree, &["--bindings", &path], code);
+        assert_eq!(refused["binding"], binding, "{refused}");
+        if code == "bindings_file_invalid" {
+            assert_eq!(refused["path"], path, "{refused}");
+        }
+    }
+
+    let path = tree.bindings_file("bindings.json", &valid);
+    for invalid in ["[]", r#""x""#, "{", ""] {
+        fs::write(&path, invalid).expect("invalid bindings file should be written");
+        let refused = home.refused(&tree, &["--bindings", &path], "bindings_file_invalid");
+        assert_eq!(refused["path"], path, "{refused}");
+    }
 }
 
 #[test]
@@ -1859,6 +2464,66 @@ fn start_policy_root() -> String {
             assert!(root.contains(from), "{from}");
             root.replacen(from, to, 1)
         })
+}
+
+#[test]
+fn invalid_start_policies_name_the_trigger_and_field() {
+    let root = start_policy_root();
+    let root_subject = root
+        .lines()
+        .find(|line| line.starts_with("subject: "))
+        .unwrap();
+    for (from, to, code, location) in [
+        (
+            "from: [event.issue.assignee, event.issue.creator]",
+            "from: $nightlyOwner",
+            "owner_filter_invalid",
+            json!({"kind": "trigger", "trigger": "start", "key": "owner.only", "binding": "includedOwners"}),
+        ),
+        (
+            "labels: event.issue.labels",
+            "labels: \"x\"",
+            "stop_before_labels_invalid",
+            json!({"kind": "trigger", "trigger": "start", "key": "stopBefore.labels"}),
+        ),
+        (
+            "subject: \"nightly-sweep\"",
+            "subject: event.issue.identifier",
+            "schedule_trigger_invalid",
+            json!({"kind": "trigger", "trigger": "nightly", "key": "subject"}),
+        ),
+        (
+            root_subject,
+            "",
+            "busy_behavior_subject_missing",
+            json!({"kind": "trigger", "trigger": "nightly", "key": "busyBehavior"}),
+        ),
+    ] {
+        assert!(root.contains(from), "{from}");
+        let actual = single_rejection(&root.replacen(from, to, 1), DESIGN_WORKFLOW);
+        assert_eq!(actual, (code.to_owned(), location), "{to}");
+    }
+}
+
+#[test]
+fn a_schedule_trigger_refuses_invalid_cron_and_timezones() {
+    let root = start_policy_root();
+    for (from, to, key) in [
+        ("0 6 * * *", "0 6 * * * *", "schedule"),
+        ("0 6 * * *", "0 6 * *", "schedule"),
+        ("UTC", "Local", "timezone"),
+        ("UTC", "../etc/passwd", "timezone"),
+    ] {
+        let actual = single_rejection(&root.replacen(from, to, 1), DESIGN_WORKFLOW);
+        assert_eq!(
+            actual,
+            (
+                "schedule_timing_invalid".to_owned(),
+                json!({"kind": "trigger", "trigger": "nightly", "key": key}),
+            ),
+            "{to}"
+        );
+    }
 }
 
 // The report prints each start trigger's `where`, `subject`, `inputs`, `stopBefore`, `owner`
@@ -2543,8 +3208,9 @@ struct GatewayState {
     lose_next_publication: bool,
     forbid_next_publication: bool,
     drop_next_publication_reply: bool,
-    keyed_problems: std::collections::VecDeque<(&'static str, u16, &'static str, Value)>,
+    keyed_answers: std::collections::VecDeque<Vec<u8>>,
     fault: Option<Fault>,
+    add_unknown_members: bool,
     publications: std::collections::BTreeMap<String, (&'static str, Value)>,
     members: Vec<Value>,
     deletions: std::collections::BTreeSet<String>,
@@ -2586,10 +3252,23 @@ impl GatewayState {
 pub(super) enum Fault {
     /// The tree upload's capability URLs carry a user and `CAPABILITY_PASSWORD`.
     UploadCapabilityCredentials,
+    UploadCapabilityUrlSyntax,
+    UploadCapabilityHeaders,
+    UploadCapabilityHeaderValue,
+    TreeUploadUnknownMember,
+    TreeUploadWrongDigest,
+    TreeSealUnknownMember,
+    TreeSealWrongState,
     /// The seal is applied and answered without its `Idempotency-Key`.
     SealWithoutKey,
     /// The create is answered 404 with an HTML page, applying nothing.
     CreateHtmlNotFound,
+    CreateUnexpectedOk,
+    DeleteUnexpectedOk,
+    ReadBodyShape,
+    ReadBodySyntax,
+    ReadMediaType,
+    LongEvaluationPage,
     /// A definition read is answered with the definition under `CLOUD_TARGET`'s id.
     ReadOtherDefinition,
     /// A setting change or a delete is applied and answered without its `Idempotency-Key`.
@@ -2757,6 +3436,13 @@ fn binding_refusal(slug: &str, integration: Option<&str>, key: &str) -> Vec<u8> 
 
 /// The password a faulty upload capability URL carries.
 const CAPABILITY_PASSWORD: &str = "unique-capability-password-sentinel";
+const RESPONSE_SENTINEL: &str = "unique-definition-response-sentinel";
+const WITHHELD_RESPONSE_VALUES: [&str; 4] = [
+    CAPABILITY_PASSWORD,
+    "X-Amz-Signature",
+    RESPONSE_SENTINEL,
+    CLOUD_TOKEN,
+];
 
 /// One Cloud definition the fake Gateway holds: its name (`engineering` when none is set), its
 /// current revision, what that revision published (its `treeDigest`, its merged `bindings` and
@@ -2836,32 +3522,34 @@ impl FakeGateway {
         self.state.lock().unwrap().drop_next_publication_reply = true;
     }
 
-    /// Answers the next keyed request under the definitions with problem `slug` under
-    /// `status` (its status line `line`), applying and recording nothing; queued answers are
-    /// given to successive keyed requests.
-    pub(super) fn answer_next_keyed_with(
-        &self,
-        line: &'static str,
-        status: u16,
-        slug: &'static str,
-    ) {
+    /// Queues a non-problem answer to the next keyed request under the definitions.
+    fn answer_next_keyed_with(&self, status: &str, content_type: &str, body: &[u8]) {
+        self.queue_keyed_answer(super::http_response(status, Some(content_type), body));
+    }
+
+    fn problem_next_keyed_with(&self, line: &str, status: u16, slug: &str) {
         self.refuse_next_keyed_with(line, status, slug, Value::Null);
     }
 
-    /// As [`Self::answer_next_keyed_with`], the problem carrying `workflow` as its safe facts
-    /// unless it is null.
+    /// Queues a problem carrying `workflow` as its safe facts unless it is null.
     pub(super) fn refuse_next_keyed_with(
         &self,
-        line: &'static str,
+        line: &str,
         status: u16,
-        slug: &'static str,
+        slug: &str,
         workflow: Value,
     ) {
-        self.state
-            .lock()
-            .unwrap()
-            .keyed_problems
-            .push_back((line, status, slug, workflow));
+        let mut problem =
+            json!({"type": format!("{PROBLEMS}{slug}"), "title": "Unavailable", "status": status});
+        if !workflow.is_null() {
+            problem["workflow"] = workflow;
+        }
+        self.queue_keyed_answer(super::problem_http_response(line, problem));
+    }
+
+    /// Queued answers go to successive keyed definition requests and apply nothing.
+    fn queue_keyed_answer(&self, answer: Vec<u8>) {
+        self.state.lock().unwrap().keyed_answers.push_back(answer);
     }
 
     /// Answers the next request on the route `fault` names with it.
@@ -3003,6 +3691,22 @@ fn gateway_not_found() -> Vec<u8> {
     )
 }
 
+/// Add a future field to response objects, leaving maps such as bindings alone.
+fn with_unknown_definition_members(mut body: Value) -> Value {
+    body["futureMember"] = json!(RESPONSE_SENTINEL);
+    for member in ["definition", "revision", "event"] {
+        if let Some(object) = body.get_mut(member).and_then(Value::as_object_mut) {
+            object.insert("futureMember".to_owned(), json!(RESPONSE_SENTINEL));
+        }
+    }
+    if let Some(items) = body.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            *item = with_unknown_definition_members(item.take());
+        }
+    }
+    body
+}
+
 fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) -> Vec<u8> {
     let organization = format!("/api/v1/organizations/{CLOUD_ORGANIZATION}");
     let definitions = format!("{organization}/projects/{CLOUD_PROJECT}/workflow-definitions");
@@ -3011,6 +3715,16 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         .header("idempotency-key")
         .unwrap_or_default()
         .to_owned();
+    let add_unknown_members =
+        state.add_unknown_members && request.path.starts_with(definitions.as_str());
+    let definition_answer = |body| {
+        if add_unknown_members {
+            with_unknown_definition_members(body)
+        } else {
+            body
+        }
+    };
+    let definition_ok = |body| super::json_http_response("200 OK", definition_answer(body));
     let runs = format!("{organization}/runs");
     if route == format!("POST {runs}") {
         let input = request.json();
@@ -3070,7 +3784,7 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
             status,
             Some("application/json"),
             &[("Idempotency-Key", &key), ("Location", "/v1/fixture")],
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&definition_answer(body)).unwrap(),
         )
     };
     if route == format!("GET {organization}/memberships") {
@@ -3085,7 +3799,7 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         } else {
             address.to_owned()
         };
-        let capabilities = if sealed {
+        let mut capabilities: Vec<Value> = if sealed {
             Vec::new()
         } else {
             manifest["files"]
@@ -3122,14 +3836,32 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         } else {
             json!("2999-01-01T00:00:00Z")
         };
-        return super::json_http_response(
-            "200 OK",
-            json!({
-                "tree": gateway_tree(&digest, sealed),
-                "capabilityExpiresAt": expires,
-                "capabilities": capabilities,
-            }),
-        );
+        if state.fault(Fault::UploadCapabilityUrlSyntax) {
+            capabilities[0]["url"] =
+                json!(format!("http//{RESPONSE_SENTINEL}?X-Amz-Signature=fixture"));
+        } else if state.fault(Fault::UploadCapabilityHeaders) {
+            let length = text(
+                &capabilities[0]["requiredHeaders"]["contentLength"],
+                "capability content length",
+            )
+            .parse::<usize>()
+            .unwrap();
+            capabilities[0]["requiredHeaders"]["contentLength"] = json!((length + 1).to_string());
+        } else if state.fault(Fault::UploadCapabilityHeaderValue) {
+            capabilities[0]["requiredHeaders"]["contentType"] =
+                json!(format!("application/octet-stream\n{RESPONSE_SENTINEL}"));
+        }
+        let mut answer = json!({
+            "tree": gateway_tree(&digest, sealed),
+            "capabilityExpiresAt": expires,
+            "capabilities": capabilities,
+        });
+        if state.fault(Fault::TreeUploadUnknownMember) {
+            answer["tree"]["futureMember"] = json!(RESPONSE_SENTINEL);
+        } else if state.fault(Fault::TreeUploadWrongDigest) {
+            answer["tree"]["digest"] = json!(format!("sha256:{}", "b".repeat(64)));
+        }
+        return super::json_http_response("200 OK", answer);
     }
     if let Some(sha256) = route.strip_prefix("PUT /storage/") {
         let observed = ring::digest::digest(&ring::digest::SHA256, &request.body);
@@ -3150,6 +3882,15 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         .and_then(|rest| rest.strip_suffix("/seal"))
     {
         let digest = digest.replace("%3A", ":").replace("%3a", ":");
+        if state.fault(Fault::TreeSealUnknownMember) {
+            return keyed(
+                "200 OK",
+                with_unknown_definition_members(gateway_tree(&digest, true)),
+            );
+        }
+        if state.fault(Fault::TreeSealWrongState) {
+            return keyed("200 OK", gateway_tree(&digest, false));
+        }
         state.sealed.insert(digest.clone());
         if state.fault(Fault::SealWithoutKey) {
             return super::json_http_response("200 OK", gateway_tree(&digest, true));
@@ -3158,14 +3899,9 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
     }
     if request.header("idempotency-key").is_some()
         && request.path.starts_with(definitions.as_str())
-        && let Some((line, status, slug, workflow)) = state.keyed_problems.pop_front()
+        && let Some(answer) = state.keyed_answers.pop_front()
     {
-        let mut problem =
-            json!({"type": format!("{PROBLEMS}{slug}"), "title": "Unavailable", "status": status});
-        if !workflow.is_null() {
-            problem["workflow"] = workflow;
-        }
-        return super::problem_http_response(line, problem);
+        return answer;
     }
     if route == format!("POST {definitions}") {
         if state.fault(Fault::CreateHtmlNotFound) {
@@ -3176,6 +3912,19 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
             );
         }
         let body = request.json();
+        if state.fault(Fault::CreateUnexpectedOk) {
+            let definition = FakeDefinition {
+                current: 1,
+                published: state
+                    .declarations
+                    .merge(&body, None)
+                    .expect("valid bindings"),
+                ..FakeDefinition::default()
+            };
+            let mut answer = gateway_publication(&format!("{CLOUD_ID_STEM}c"), &definition);
+            answer["futureMember"] = json!(RESPONSE_SENTINEL);
+            return keyed("200 OK", answer);
+        }
         return state.publication(&key, keyed, |state| {
             let published = state.declarations.merge(&body, None)?;
             // `reuseIdentical` answers the active definition whose current revision published the
@@ -3227,9 +3976,12 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         });
     }
     if let Some(id) = route.strip_prefix(&format!("DELETE {definitions}/")) {
+        if state.fault(Fault::DeleteUnexpectedOk) {
+            return keyed("200 OK", json!({"futureMember": RESPONSE_SENTINEL}));
+        }
         return respond_delete(state, id, &key);
     }
-    if let Some(response) = respond_settings(state, request, &definitions, keyed) {
+    if let Some(response) = respond_settings(state, request, &definitions, keyed, definition_ok) {
         return response;
     }
     if let Some((id, evaluation)) = route
@@ -3254,6 +4006,14 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
             Some(CLOUD_DIAGNOSED_EVALUATION) => gateway_diagnosed_evaluation(id),
             Some(CLOUD_STAGE_DIAGNOSED_EVALUATION) => gateway_stage_diagnosed_evaluation(id),
             Some(evaluation) => gateway_evaluation(id, evaluation),
+            None if state.fault(Fault::LongEvaluationPage) => {
+                let items = (0..101)
+                    .map(|index| {
+                        gateway_evaluation(id, &format!("wev_01k0z6r1w8f4jy2m7q9v3x5{index:03}"))
+                    })
+                    .collect::<Vec<_>>();
+                json!({"items": items, "nextCursor": "older-evaluations"})
+            }
             None => {
                 let mut items = Vec::new();
                 if vocabulary >= 4 {
@@ -3286,7 +4046,7 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
                 None => withhold_diagnostic(&mut answer),
             }
         }
-        return super::json_http_response("200 OK", answer);
+        return definition_ok(answer);
     }
     if let Some(id) = route.strip_prefix(&format!("GET {definitions}/")) {
         let answered = if state.fault(Fault::ReadOtherDefinition) {
@@ -3294,12 +4054,27 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         } else {
             id
         };
-        return match state.definitions.get(id) {
-            Some(definition) => {
-                super::json_http_response("200 OK", gateway_definition(answered, definition))
+        if let Some(definition) = state.definitions.get(id) {
+            let mut body = gateway_definition(answered, definition);
+            if state.fault(Fault::ReadBodyShape) {
+                body["currentRevision"] = json!(RESPONSE_SENTINEL);
+            } else if state.fault(Fault::ReadBodySyntax) {
+                return super::http_response(
+                    "200 OK",
+                    Some("application/json"),
+                    format!("{RESPONSE_SENTINEL} is not JSON").as_bytes(),
+                );
+            } else if state.fault(Fault::ReadMediaType) {
+                body["futureMember"] = json!(RESPONSE_SENTINEL);
+                return super::http_response(
+                    "200 OK",
+                    Some("text/plain"),
+                    &serde_json::to_vec(&body).unwrap(),
+                );
             }
-            None => gateway_not_found(),
-        };
+            return definition_ok(body);
+        }
+        return gateway_not_found();
     }
     if let Some(id) = route
         .strip_prefix(&format!("POST {definitions}/"))
@@ -4279,7 +5054,7 @@ fn publish_on_project_resends_a_create_or_publication_answered_with_a_transient_
         )
     };
 
-    gateway.answer_next_keyed_with("503 Service Unavailable", 503, "service-unavailable");
+    gateway.problem_next_keyed_with("503 Service Unavailable", 503, "service-unavailable");
     let (output, requests) = publish();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let first = report(&output);
@@ -4291,8 +5066,8 @@ fn publish_on_project_resends_a_create_or_publication_answered_with_a_transient_
     assert_eq!(gateway_definitions(&gateway), vec![(cloud_id.clone(), 1)]);
 
     let publications = format!("POST {definitions}/{cloud_id}/revisions");
-    gateway.answer_next_keyed_with("500 Internal Server Error", 500, "internal-server-error");
-    gateway.answer_next_keyed_with("500 Internal Server Error", 500, "internal-server-error");
+    gateway.problem_next_keyed_with("500 Internal Server Error", 500, "internal-server-error");
+    gateway.problem_next_keyed_with("500 Internal Server Error", 500, "internal-server-error");
     let (output, requests) = publish();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let failed = report(&output);
@@ -4310,7 +5085,7 @@ fn publish_on_project_resends_a_create_or_publication_answered_with_a_transient_
     assert_eq!(sent[0].0, sent[1].0);
     assert_eq!(gateway_definitions(&gateway), vec![(cloud_id.clone(), 1)]);
 
-    gateway.answer_next_keyed_with(
+    gateway.problem_next_keyed_with(
         "503 Service Unavailable",
         503,
         "binding-resolution-unavailable",
@@ -4340,12 +5115,10 @@ fn publish_on_project_reports_the_stage_and_check_of_an_invalid_response() {
     let bindings = tree.engineering_bindings();
     let gateway = FakeGateway::new();
     let create = format!("POST {}", project_definitions());
-    let withheld = [CAPABILITY_PASSWORD, "X-Amz-Signature", CLOUD_TOKEN];
-
     gateway.answer_next_with(Fault::UploadCapabilityCredentials);
     let (output, _) = gateway.run(&home, &cloud_publish_args(&tree, Some(&bindings), &[]));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    super::assert_no_secret_output(&output, &withheld);
+    super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_contains_all(&stderr, &["file_upload", "capability_url_policy"]);
 
@@ -4355,21 +5128,57 @@ fn publish_on_project_reports_the_stage_and_check_of_an_invalid_response() {
             json!({"stage": "file_upload", "check": "capability_url_policy"}),
         ),
         (
+            Fault::UploadCapabilityUrlSyntax,
+            json!({"stage": "file_upload", "check": "capability_url_syntax"}),
+        ),
+        (
+            Fault::UploadCapabilityHeaders,
+            json!({"stage": "file_upload", "check": "capability_headers"}),
+        ),
+        (
+            Fault::UploadCapabilityHeaderValue,
+            json!({"stage": "file_upload", "check": "capability_header_value"}),
+        ),
+        (
+            Fault::TreeUploadUnknownMember,
+            json!({"stage": "tree_upload", "check": "body_closed"}),
+        ),
+        (
+            Fault::TreeUploadWrongDigest,
+            json!({"stage": "tree_upload", "check": "identity"}),
+        ),
+        (
             Fault::SealWithoutKey,
             json!({"stage": "tree_seal", "check": "idempotency_key"}),
+        ),
+        (
+            Fault::TreeSealUnknownMember,
+            json!({"stage": "tree_seal", "check": "body_closed"}),
+        ),
+        (
+            Fault::TreeSealWrongState,
+            json!({"stage": "tree_seal", "check": "identity"}),
         ),
         (
             Fault::CreateHtmlNotFound,
             json!({"stage": "definition_create", "check": "problem_decode", "httpStatus": 404}),
         ),
+        (
+            Fault::CreateUnexpectedOk,
+            json!({"stage": "definition_create", "check": "problem_decode", "httpStatus": 200}),
+        ),
     ] {
+        let gateway = FakeGateway::new();
         gateway.answer_next_with(fault);
-        let (output, requests) = gateway.run(
-            &home,
-            &cloud_publish_args(&tree, Some(&bindings), &["--json"]),
-        );
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        super::assert_no_secret_output(&output, &withheld);
+        let extra: &[&str] = if fault == Fault::CreateUnexpectedOk {
+            &["--json", "--new"]
+        } else {
+            &["--json"]
+        };
+        let (output, requests) =
+            gateway.run(&home, &cloud_publish_args(&tree, Some(&bindings), extra));
+        assert_eq!(output.status.code(), Some(1), "{diagnostic}: {output:?}");
+        super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
         let failed = report(&output);
         assert_eq!(failed["outcome"], "cloud_failed", "{failed}");
         assert_eq!(failed["cloud"]["failure"], "invalid_response", "{failed}");
@@ -4379,8 +5188,8 @@ fn publish_on_project_reports_the_stage_and_check_of_an_invalid_response() {
         }
         let sent = routes(&requests);
         let seal = |route: &String| route.starts_with("POST ") && route.ends_with("/seal");
-        match fault {
-            Fault::UploadCapabilityCredentials => {
+        match diagnostic["stage"].as_str() {
+            Some("file_upload" | "tree_upload") => {
                 assert!(
                     !sent
                         .iter()
@@ -4388,16 +5197,16 @@ fn publish_on_project_reports_the_stage_and_check_of_an_invalid_response() {
                     "{sent:?}"
                 );
             }
-            Fault::SealWithoutKey => assert!(sent.iter().any(seal), "{sent:?}"),
+            Some("tree_seal") => assert_eq!(sent.iter().filter(|route| seal(route)).count(), 1),
             _ => {}
         }
         assert_eq!(
             sent.iter().filter(|route| **route == create).count(),
-            usize::from(fault == Fault::CreateHtmlNotFound),
+            usize::from(diagnostic["stage"] == "definition_create"),
             "{sent:?}"
         );
+        assert!(gateway_definitions(&gateway).is_empty());
     }
-    assert!(gateway_definitions(&gateway).is_empty());
     assert_home_untouched(&home);
 }
 
@@ -5486,14 +6295,12 @@ fn respond_settings(
     request: &GatewayRequest,
     definitions: &str,
     keyed: impl Fn(&str, Value) -> Vec<u8>,
+    definition_ok: impl Fn(Value) -> Vec<u8>,
 ) -> Option<Vec<u8>> {
     let route = request.route();
     if route == format!("GET {definitions}") {
         if state.fault(Fault::ListNoDefinition) {
-            return Some(super::json_http_response(
-                "200 OK",
-                json!({"items": [], "nextCursor": null}),
-            ));
+            return Some(definition_ok(json!({"items": [], "nextCursor": null})));
         }
         let start = request
             .path
@@ -5515,10 +6322,7 @@ fn respond_settings(
             .map(|(id, definition)| gateway_definition(id, definition))
             .collect::<Vec<_>>();
         let next = (end < state.definitions.len()).then(|| end.to_string());
-        return Some(super::json_http_response(
-            "200 OK",
-            json!({"items": items, "nextCursor": next}),
-        ));
+        return Some(definition_ok(json!({"items": items, "nextCursor": next})));
     }
     let (method, rest) = route.split_once(' ')?;
     let (id, action) = rest
@@ -5548,11 +6352,11 @@ fn respond_settings(
                 .rev()
                 .map(revision)
                 .collect::<Vec<_>>();
-            return Some(super::json_http_response("200 OK", json!({"items": items})));
+            return Some(definition_ok(json!({"items": items})));
         }
         ("GET", action) => {
             let number = action.strip_prefix("revisions/")?.parse().ok()?;
-            return Some(super::json_http_response("200 OK", revision(number)));
+            return Some(definition_ok(revision(number)));
         }
         ("POST", "enable") if definition.principal.is_none() => {
             let start_check = if state.fault(Fault::IntegrationUnavailable) {
@@ -6195,6 +6999,27 @@ const TRANSIENT_PROBLEMS: [(&str, u16, &str); 3] = [
     ("500 Internal Server Error", 500, "internal-server-error"),
 ];
 
+fn definition_leaf_args<'a>(leaf: &'a str, id: &'a str) -> Vec<&'a str> {
+    vec![
+        "workflow",
+        "definition",
+        leaf,
+        id,
+        "--org",
+        CLOUD_ORGANIZATION,
+        "--project",
+        CLOUD_PROJECT,
+        "--allow-insecure-http",
+    ]
+}
+
+fn assert_keyed_change_sent_twice(requests: &[GatewayRequest], route: &str) {
+    assert_eq!(routes(requests), [route, route]);
+    let key = requests[0].header("idempotency-key").expect("change key");
+    assert!(!key.is_empty());
+    assert_eq!(requests[1].header("idempotency-key"), Some(key));
+}
+
 // A change answered with a transient problem is sent once more under its key and a second such
 // answer is Cloud being unavailable; a 503 naming its own cause is refused.
 #[test]
@@ -6203,21 +7028,9 @@ fn a_definition_change_answered_with_a_transient_problem_is_resent_once() {
     let gateway = FakeGateway::new();
     let id = format!("{CLOUD_ID_STEM}c");
     gateway.define(&id, 2);
-    let disable = format!(
-        "POST /api/v1/organizations/{CLOUD_ORGANIZATION}/projects/{CLOUD_PROJECT}/workflow-definitions/{id}/disable"
-    );
-    let args = [
-        "workflow",
-        "definition",
-        "disable",
-        id.as_str(),
-        "--org",
-        CLOUD_ORGANIZATION,
-        "--project",
-        CLOUD_PROJECT,
-        "--json",
-        "--allow-insecure-http",
-    ];
+    let disable = format!("POST {}/{id}/disable", project_definitions());
+    let mut args = definition_leaf_args("disable", &id);
+    args.push("--json");
     let enable = || {
         gateway
             .state
@@ -6228,26 +7041,19 @@ fn a_definition_change_answered_with_a_transient_problem_is_resent_once() {
             .expect("seeded definition")
             .automatic_starts = true;
     };
-    let one_key = |requests: &[GatewayRequest]| {
-        assert_eq!(routes(requests), vec![disable.clone(), disable.clone()]);
-        let key = requests[0].header("idempotency-key").expect("change key");
-        assert!(!key.is_empty());
-        assert_eq!(requests[1].header("idempotency-key"), Some(key));
-    };
-
     for (line, status, slug) in TRANSIENT_PROBLEMS {
         enable();
-        gateway.answer_next_keyed_with(line, status, slug);
+        gateway.problem_next_keyed_with(line, status, slug);
         let (output, requests) = gateway.run(&home, &args);
         assert_eq!(output.status.code(), Some(0), "{slug}: {output:?}");
         let changed = report(&output);
         assert_eq!(changed["outcome"], "disabled", "{changed}");
         assert_eq!(changed["definition"]["automaticStarts"], false);
-        one_key(&requests);
+        assert_keyed_change_sent_twice(&requests, &disable);
 
         enable();
-        gateway.answer_next_keyed_with(line, status, slug);
-        gateway.answer_next_keyed_with(line, status, slug);
+        gateway.problem_next_keyed_with(line, status, slug);
+        gateway.problem_next_keyed_with(line, status, slug);
         let (output, requests) = gateway.run(&home, &args);
         assert_eq!(output.status.code(), Some(4), "{slug}: {output:?}");
         let unavailable = report(&output);
@@ -6255,26 +7061,94 @@ fn a_definition_change_answered_with_a_transient_problem_is_resent_once() {
         for member in ["status", "problem", "workflow", "diagnostic"] {
             assert!(unavailable.get(member).is_none(), "{unavailable}");
         }
-        one_key(&requests);
+        assert_keyed_change_sent_twice(&requests, &disable);
         let state = gateway.state.lock().unwrap();
         assert!(state.definitions[&id].automatic_starts);
         assert_eq!(state.definitions[&id].current, 2);
     }
 
-    gateway.answer_next_keyed_with(
-        "503 Service Unavailable",
-        503,
-        "binding-resolution-unavailable",
-    );
-    let (output, requests) = gateway.run(&home, &args);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let refused = report(&output);
-    assert_eq!(refused["outcome"], "refused", "{refused}");
-    assert_eq!(refused["status"], 503);
-    assert_eq!(refused["problem"], "binding-resolution-unavailable");
-    assert_eq!(routes(&requests), vec![disable.clone()]);
-    assert!(gateway.state.lock().unwrap().definitions[&id].automatic_starts);
+    for (line, status, slug, exit, outcome) in [
+        (
+            "503 Service Unavailable",
+            503,
+            "binding-resolution-unavailable",
+            1,
+            "refused",
+        ),
+        (
+            "500 Internal Server Error",
+            500,
+            "service-unavailable",
+            1,
+            "refused",
+        ),
+        ("409 Conflict", 409, "retryable-conflict", 1, "refused"),
+        (
+            "429 Too Many Requests",
+            429,
+            "rate-limit-exceeded",
+            4,
+            "unavailable",
+        ),
+    ] {
+        gateway.problem_next_keyed_with(line, status, slug);
+        let (output, requests) = gateway.run(&home, &args);
+        assert_eq!(output.status.code(), Some(exit), "{slug}: {output:?}");
+        super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
+        let failed = report(&output);
+        assert_eq!(failed["outcome"], outcome, "{failed}");
+        if outcome == "refused" {
+            assert_eq!(failed["status"], status);
+            assert_eq!(failed["problem"], slug);
+        }
+        assert!(failed.get("diagnostic").is_none(), "{failed}");
+        assert_eq!(routes(&requests), [disable.as_str()]);
+        assert!(gateway.state.lock().unwrap().definitions[&id].automatic_starts);
+    }
     assert!(home.workflow_entries().is_empty());
+}
+
+#[test]
+fn a_change_answered_with_a_non_problem_5xx_is_resent_once() {
+    let home = Home::new();
+    let gateway = FakeGateway::new();
+    let id = format!("{CLOUD_ID_STEM}c");
+    let disable = format!("POST {}/{id}/disable", project_definitions());
+    let mut args = definition_leaf_args("disable", &id);
+    args.push("--json");
+    let body = format!("<html>{RESPONSE_SENTINEL}</html>");
+
+    for (errors, exit, outcome) in [(1, 0, "disabled"), (2, 4, "unavailable")] {
+        gateway.define(&id, 2);
+        gateway
+            .state
+            .lock()
+            .unwrap()
+            .definitions
+            .get_mut(&id)
+            .unwrap()
+            .automatic_starts = true;
+        for _ in 0..errors {
+            gateway.answer_next_keyed_with("502 Bad Gateway", "text/html", body.as_bytes());
+        }
+        let (output, requests) = gateway.run(&home, &args);
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
+        let observed = report(&output);
+        assert_eq!(observed["outcome"], outcome, "{observed}");
+        assert_keyed_change_sent_twice(&requests, &disable);
+        assert_eq!(
+            gateway.state.lock().unwrap().definitions[&id].automatic_starts,
+            errors == 2
+        );
+        if errors == 1 {
+            assert_eq!(observed["definition"]["automaticStarts"], false);
+        } else {
+            for member in ["status", "problem", "workflow", "diagnostic"] {
+                assert!(observed.get(member).is_none(), "{observed}");
+            }
+        }
+    }
 }
 
 // A definition leaf whose answer from Cloud fails a check reports `invalid_response` with the
@@ -6303,48 +7177,10 @@ fn definition_leaves_report_the_stage_and_check_of_an_invalid_response() {
         .get_mut(&archived)
         .expect("seeded definition")
         .archived = true;
-    let deleting = vec![
-        "workflow",
-        "definition",
-        "delete",
-        archived.as_str(),
-        "--yes",
-        "--org",
-        CLOUD_ORGANIZATION,
-        "--project",
-        CLOUD_PROJECT,
-        "--allow-insecure-http",
-        "--json",
-    ];
+    let mut deleting = definition_leaf_args("delete", &archived);
+    deleting.extend(["--yes", "--json"]);
     let leaf = |leaf: &'static str, json: bool| {
-        let mut args = vec![
-            "workflow",
-            "definition",
-            leaf,
-            id.as_str(),
-            "--org",
-            CLOUD_ORGANIZATION,
-            "--project",
-            CLOUD_PROJECT,
-            "--allow-insecure-http",
-        ];
-        if json {
-            args.push("--json");
-        }
-        args
-    };
-    let show = |json: bool| {
-        let mut args = vec![
-            "workflow",
-            "definition",
-            "show",
-            id.as_str(),
-            "--org",
-            CLOUD_ORGANIZATION,
-            "--project",
-            CLOUD_PROJECT,
-            "--allow-insecure-http",
-        ];
+        let mut args = definition_leaf_args(leaf, &id);
         if json {
             args.push("--json");
         }
@@ -6354,13 +7190,33 @@ fn definition_leaves_report_the_stage_and_check_of_an_invalid_response() {
     for (fault, args, diagnostic) in [
         (
             Fault::ReadOtherDefinition,
-            show(true),
+            leaf("show", true),
             json!({"stage": "definition_read", "check": "identity"}),
+        ),
+        (
+            Fault::ReadBodyShape,
+            leaf("show", true),
+            json!({"stage": "definition_read", "check": "body_shape"}),
+        ),
+        (
+            Fault::ReadBodySyntax,
+            leaf("show", true),
+            json!({"stage": "definition_read", "check": "body_syntax"}),
+        ),
+        (
+            Fault::ReadMediaType,
+            leaf("show", true),
+            json!({"stage": "definition_read", "check": "media_type"}),
         ),
         (
             Fault::ChangeWithoutKey,
             leaf("enable", true),
             json!({"stage": "definition_change", "check": "idempotency_key"}),
+        ),
+        (
+            Fault::DeleteUnexpectedOk,
+            deleting.clone(),
+            json!({"stage": "definition_change", "check": "problem_decode", "httpStatus": 200}),
         ),
         (
             Fault::ChangeWithoutKey,
@@ -6369,24 +7225,158 @@ fn definition_leaves_report_the_stage_and_check_of_an_invalid_response() {
         ),
     ] {
         gateway.answer_next_with(fault);
-        let (output, _) = gateway.run(&home, &args);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        super::assert_no_secret_output(&output, &[CLOUD_TOKEN]);
+        let (output, requests) = gateway.run(&home, &args);
+        assert_eq!(output.status.code(), Some(1), "{diagnostic}: {output:?}");
+        super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
         let failed = report(&output);
         assert_eq!(failed["outcome"], "invalid_response", "{failed}");
         assert_eq!(failed["diagnostic"], diagnostic, "{failed}");
         for member in ["status", "problem", "workflow"] {
             assert!(failed.get(member).is_none(), "{failed}");
         }
+        assert_eq!(requests.len(), 1, "{:?}", routes(&requests));
     }
 
     gateway.answer_next_with(Fault::ReadOtherDefinition);
-    let (output, _) = gateway.run(&home, &show(false));
+    let (output, _) = gateway.run(&home, &leaf("show", false));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_contains_all(
         &stderr,
         &["invalid_response", "definition_read", "identity"],
+    );
+}
+
+#[test]
+fn definition_evaluation_list_accepts_a_page_larger_than_the_request_limit() {
+    let home = Home::new();
+    let gateway = FakeGateway::new();
+    let id = format!("{CLOUD_ID_STEM}c");
+    gateway.define(&id, 2);
+    gateway.answer_next_with(Fault::LongEvaluationPage);
+    let (output, requests) = gateway.run(
+        &home,
+        &evaluation_command("list", &id, &["--limit", "100", "--json"]),
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
+    let listed = report(&output);
+    assert_eq!(listed["outcome"], "listed");
+    assert_eq!(listed["nextCursor"], "older-evaluations");
+    let evaluations = listed["evaluations"].as_array().expect("evaluation page");
+    assert_eq!(evaluations.len(), 101);
+    assert_eq!(evaluations[100]["id"], "wev_01k0z6r1w8f4jy2m7q9v3x5100");
+    assert_eq!(
+        routes(&requests),
+        [format!("GET {}/{id}/evaluations", project_definitions())]
+    );
+    assert_eq!(query_number(&requests[0], "limit"), Some(100));
+}
+
+#[test]
+fn definitions_use_the_known_members_of_additive_answers() {
+    let home = Home::new();
+    let gateway = FakeGateway::new();
+    gateway.state.lock().unwrap().add_unknown_members = true;
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    let invoke = |args: &[&str]| {
+        let (output, _) = gateway.run(&home, args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
+        report(&output)
+    };
+
+    let created = invoke(&cloud_publish_args(
+        &tree,
+        Some(&bindings),
+        &["--new", "--json"],
+    ));
+    let id = cloud_definition(&created);
+    assert_eq!(created["cloud"]["created"], true);
+    assert_eq!(created["cloud"]["revision"], 1);
+    let published = invoke(&cloud_publish_args(&tree, None, &["--to", &id, "--json"]));
+    assert_eq!(cloud_definition(&published), id);
+    assert_eq!(published["cloud"]["revision"], 2);
+
+    let listed = invoke(&[
+        "workflow",
+        "definition",
+        "list",
+        "--on",
+        "project",
+        "--org",
+        CLOUD_ORGANIZATION,
+        "--project",
+        CLOUD_PROJECT,
+        "--json",
+        "--allow-insecure-http",
+    ]);
+    assert_eq!(listed["definitions"][0]["id"], id);
+    let mut show = definition_leaf_args("show", &id);
+    show.push("--json");
+    let shown = invoke(&show);
+    assert_eq!(shown["definition"]["id"], id);
+    assert_eq!(shown["revision"]["number"], 2);
+    assert_eq!(shown["revisions"].as_array().expect("revisions").len(), 2);
+
+    let evaluations = invoke(&evaluation_command("list", &id, &["--json"]));
+    assert_eq!(
+        evaluations["evaluations"][0]["id"],
+        CLOUD_RUN_ENDED_EVALUATION
+    );
+    let evaluation = invoke(&evaluation_command(
+        "show",
+        &id,
+        &[CLOUD_EVALUATION, "--json"],
+    ));
+    assert_eq!(evaluation["evaluation"]["id"], CLOUD_EVALUATION);
+
+    let mut disable = definition_leaf_args("disable", &id);
+    disable.push("--json");
+    let disabled = invoke(&disable);
+    assert_eq!(disabled["outcome"], "disabled");
+    assert_eq!(disabled["definition"]["id"], id);
+}
+
+#[test]
+fn a_definition_refusal_keeps_known_workflow_facts() {
+    let home = Home::new();
+    let gateway = FakeGateway::new();
+    let tree = Tree::engineering();
+    let bindings = tree.engineering_bindings();
+    gateway.refuse_next_keyed_with(
+        "422 Unprocessable Entity",
+        422,
+        "binding-unresolved",
+        json!({
+            "integration": "linear",
+            "bindingKey": "team",
+            "bindingScope": {"account": RESPONSE_SENTINEL},
+        }),
+    );
+    let (output, requests) = gateway.run(
+        &home,
+        &cloud_publish_args(&tree, Some(&bindings), &["--new", "--json"]),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    super::assert_no_secret_output(&output, &WITHHELD_RESPONSE_VALUES);
+    let failed = report(&output);
+    assert_eq!(failed["cloud"]["failure"], "refused");
+    assert_eq!(failed["cloud"]["status"], 422);
+    assert_eq!(failed["cloud"]["problem"], "binding-unresolved");
+    assert_eq!(
+        failed["cloud"]["workflow"],
+        json!({"integration": "linear", "bindingKey": "team"})
+    );
+    let create = format!("POST {}", project_definitions());
+    assert_eq!(
+        routes(&requests)
+            .iter()
+            .filter(|route| **route == create)
+            .count(),
+        1
     );
 }
 

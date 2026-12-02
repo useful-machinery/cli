@@ -106,6 +106,7 @@ ulid = "3.0.0"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 url = "2.5.8"
+vt100 = "0.18.1"
 yaml-rust2 = { version = "0.11.0", default-features = false }
 zeroize = "1.9.0"
 

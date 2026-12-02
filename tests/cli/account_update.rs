@@ -18,6 +18,10 @@ fn prepared_update(responses: Vec<Vec<u8>>) -> (ScriptedServer, tempfile::TempDi
 }
 
 fn updated_response(display_name: Option<&str>) -> Vec<u8> {
+    updated_response_with_key(display_name, ECHO_IDEMPOTENCY_KEY)
+}
+
+fn updated_response_with_key(display_name: Option<&str>, key: &str) -> Vec<u8> {
     let mut principal = serde_json::json!({
         "id": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
         "type": "human",
@@ -29,7 +33,7 @@ fn updated_response(display_name: Option<&str>) -> Vec<u8> {
     http_response_with_headers(
         "200 OK",
         Some("application/json"),
-        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+        &[("Idempotency-Key", key)],
         &serde_json::to_vec(&principal).unwrap(),
     )
 }
@@ -110,6 +114,79 @@ fn account_update_sets_the_display_name_through_the_profile_patch() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(request_body(&request)).unwrap(),
         serde_json::json!({"displayName": "\u{2003}Countess of Lovelace\u{2003}"})
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn account_update_exits_one_without_resending_when_stdout_is_full() {
+    use super::workflow_run::isolated_command;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let api_url = format!("{origin}/api");
+    let issuer = format!("{origin}/auth/");
+    let directory = private_credential_directory();
+    let path = directory.path().join("credentials.json");
+    write_credential_fixture_for_deployment(
+        &path,
+        &api_url,
+        &issuer,
+        TOKEN,
+        "2999-01-01T00:00:00Z",
+    );
+
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let arguments = [
+        "account",
+        "update",
+        "--name",
+        "Ada",
+        "--json",
+        "--allow-insecure-http",
+    ]
+    .map(str::to_owned);
+    let child = isolated_command(&arguments)
+        .envs(deployment_environment_with_issuer(
+            &api_url,
+            &issuer,
+            path.to_str().unwrap(),
+        ))
+        .current_dir(directory.path())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+
+    let (mut stream, _) = poll_until(
+        "account update request",
+        || listener.accept(),
+        |result| match result {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("unable to accept account update request: {error}"),
+        },
+    )
+    .unwrap();
+    let request = String::from_utf8(read_request(&mut stream)).unwrap();
+    assert_eq!(request.lines().next(), Some("PATCH /api/v1/me HTTP/1.1"));
+    assert_eq!(
+        header_value(&request, "authorization"),
+        format!("Bearer {TOKEN}")
+    );
+    let key = header_value(&request, "idempotency-key");
+    stream
+        .write_all(&updated_response_with_key(Some("Ada"), key))
+        .unwrap();
+    drop(stream);
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
     );
 }
 

@@ -2,9 +2,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
 
 use super::pi_installation::quote;
-use super::{assert_human_doctor_detail_matches_json, run_with_env};
+use super::{CandidateCommand, assert_human_doctor_detail_matches_json, run_with_env};
 
 const CODEX_CHECK_ID: &str = "execution.harness.codex-app-server-v1";
 const CLOSED_PROBES: &[u8] = b"--version\napp-server generate-json-schema --out ../schemas\n";
@@ -21,6 +24,23 @@ const SCHEMA_FILES: [&str; 9] = [
     "v2/TurnStartParams.json",
 ];
 
+const HELPER_EXECUTION: &str = r#"for argument in "$@"; do
+  case "$argument" in
+    sqlite_home=\"*\")
+      CODEX_FIXTURE_SQLITE_HOME=${argument#sqlite_home=\"}
+      CODEX_FIXTURE_SQLITE_HOME=${CODEX_FIXTURE_SQLITE_HOME%\"}
+      export CODEX_FIXTURE_SQLITE_HOME ;;
+  esac
+done
+printf 'codex fixture diagnostic\n' >&2
+exec "$CODEX_FIXTURE_HELPER" --exact workflow_run::codex_app_server_fixture --ignored --test-threads=1 3>&1 >/dev/null"#;
+
+fn codex_schema_fixture(schema_release: &str) -> PathBuf {
+    crate::fixture_root()
+        .join("tests/fixtures/codex-app-server-v1-schema")
+        .join(schema_release)
+}
+
 pub(super) struct CodexFixture {
     _directory: tempfile::TempDir,
     executable: PathBuf,
@@ -30,25 +50,41 @@ pub(super) struct CodexFixture {
 
 impl CodexFixture {
     fn new(version: &str, schema_compatible: bool, capability_success: bool) -> Self {
-        Self::build(version, schema_compatible, capability_success, false)
+        Self::build(
+            version,
+            "",
+            (!schema_compatible).then_some(("ServerNotification.json", "{}\n")),
+            capability_success,
+            None,
+            None,
+        )
     }
 
     pub(super) fn with_execution(version: &str) -> Self {
-        Self::build(version, true, true, true)
+        Self::with_execution_and_capability_hook(version, HELPER_EXECUTION, None)
+    }
+
+    pub(super) fn with_execution_and_capability_hook(
+        version: &str,
+        execution: &str,
+        capability_hook: Option<&str>,
+    ) -> Self {
+        Self::build(version, "", None, true, Some(execution), capability_hook)
     }
 
     fn build(
         version: &str,
-        schema_compatible: bool,
+        schema_release: &str,
+        schema_override: Option<(&str, &str)>,
         capability_success: bool,
-        execution_enabled: bool,
+        execution: Option<&str>,
+        capability_hook: Option<&str>,
     ) -> Self {
         let directory = tempfile::tempdir().expect("temporary Codex directory should be created");
         let executable = directory.path().join("codex-real");
         let path_executable = directory.path().join("codex");
         let probe_log = directory.path().join("probes.log");
-        let schema_fixture =
-            crate::fixture_root().join("tests/fixtures/codex-app-server-v1-schema");
+        let schema_fixture = codex_schema_fixture(schema_release);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -75,8 +111,10 @@ impl CodexFixture {
         )
         .unwrap();
         for relative in SCHEMA_FILES {
-            let contents = if !schema_compatible && relative == "ServerNotification.json" {
-                "{}\n".to_owned()
+            let contents = if let Some((name, contents)) = schema_override
+                && name == relative
+            {
+                contents.to_owned()
             } else {
                 fs::read_to_string(schema_fixture.join(relative)).unwrap()
             };
@@ -97,34 +135,17 @@ impl CodexFixture {
         )
         .unwrap();
         if capability_success {
+            if let Some(hook) = capability_hook {
+                writeln!(file, "{hook}").unwrap();
+            }
             writeln!(file, "    ;; ").unwrap();
         } else {
             writeln!(file, "    exit 88 ;; ").unwrap();
         }
-        if execution_enabled {
+        if let Some(execution) = execution {
             writeln!(file, "  *'app-server --strict-config --listen stdio://')").unwrap();
-            writeln!(file, "    for argument in \"$@\"; do").unwrap();
-            writeln!(file, "      case \"$argument\" in").unwrap();
-            writeln!(file, "        sqlite_home=\\\"*\\\")").unwrap();
-            writeln!(
-                file,
-                "          CODEX_FIXTURE_SQLITE_HOME=${{argument#sqlite_home=\\\"}}"
-            )
-            .unwrap();
-            writeln!(
-                file,
-                "          CODEX_FIXTURE_SQLITE_HOME=${{CODEX_FIXTURE_SQLITE_HOME%\\\"}}"
-            )
-            .unwrap();
-            writeln!(file, "          export CODEX_FIXTURE_SQLITE_HOME ;;").unwrap();
-            writeln!(file, "      esac").unwrap();
-            writeln!(file, "    done").unwrap();
-            writeln!(file, "    printf 'codex fixture diagnostic\\n' >&2").unwrap();
-            writeln!(
-                file,
-                "    exec \"$CODEX_FIXTURE_HELPER\" --exact workflow_run::codex_app_server_fixture --ignored --test-threads=1 3>&1 >/dev/null ;;"
-            )
-            .unwrap();
+            writeln!(file, "{execution}").unwrap();
+            writeln!(file, "    ;;").unwrap();
         }
         writeln!(file, "  *) exit 97 ;; ").unwrap();
         writeln!(file, "esac").unwrap();
@@ -145,6 +166,50 @@ impl CodexFixture {
 
     pub(super) fn recorded_probes(&self) -> Vec<u8> {
         fs::read(&self.probe_log).unwrap_or_default()
+    }
+
+    fn record_probe_context(&self) {
+        // Capture the environment before the fixture's shell can add variables.
+        let source = self.executable.with_file_name("codex_probe.rs");
+        fs::write(
+            &source,
+            r#"
+use std::io::Write as _;
+use std::os::unix::process::CommandExt as _;
+
+fn main() {
+    let log = match std::env::args().nth(1).as_deref() {
+        Some("--version") => "version.env",
+        Some("app-server") => "schema.env",
+        _ => std::process::exit(97),
+    };
+    let executable = std::env::current_exe().unwrap();
+    let mut file = std::fs::File::create_new(executable.with_file_name(log)).unwrap();
+    writeln!(file, "{}", std::env::current_dir().unwrap().display()).unwrap();
+    for (name, value) in std::env::vars() {
+        writeln!(file, "{name}={value}").unwrap();
+    }
+    let error = std::process::Command::new(executable.with_extension("sh"))
+        .args(std::env::args_os().skip(1))
+        .exec();
+    panic!("execute shell fixture: {error}");
+}
+"#,
+        )
+        .unwrap();
+        fs::rename(&self.executable, self.executable.with_extension("sh")).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compilation = Command::new(rustc)
+            .arg(&source)
+            .arg("-o")
+            .arg(&self.executable)
+            .output()
+            .expect("compile the Codex probe fixture");
+        assert!(
+            compilation.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compilation.stderr)
+        );
     }
 }
 
@@ -206,6 +271,7 @@ fn doctor_reports_exact_codex_identity_without_credentials_or_native_configurati
     assert_eq!(check["details"]["profile"], "CodexAppServerV1");
     assert_eq!(check["details"]["supportedRange"], ">=0.147.0 <0.174.0");
     assert_eq!(check["details"]["qualificationVersion"], "0.173.0");
+    assert_eq!(check["details"]["qualification"], "supported_range");
     assert_eq!(check["details"]["capabilities"], REQUIRED_CAPABILITIES);
     assert_eq!(
         Path::new(check["details"]["executablePath"].as_str().unwrap()),
@@ -247,11 +313,7 @@ fn doctor_accepts_the_reviewed_codex_range_endpoints() {
 
 #[test]
 fn doctor_passes_a_newer_codex_as_untested_and_reports_qualification() {
-    for (version, qualification) in [
-        ("0.174.0", "untested"),
-        ("1.0.0", "untested"),
-        ("0.173.0", "supported_range"),
-    ] {
+    for version in ["0.173.1", "0.174.0", "1.0.0"] {
         let fixture = CodexFixture::new(version, true, true);
         let output = doctor_json(fixture.path_directory(), &[]);
         assert_eq!(output.status.code(), Some(0), "{version}");
@@ -259,12 +321,78 @@ fn doctor_passes_a_newer_codex_as_untested_and_reports_qualification() {
         assert_eq!(check["status"], "pass", "{version}");
         assert_eq!(check["code"], "ok", "{version}");
         assert_eq!(check["details"]["version"], version, "{version}");
-        assert_eq!(
-            check["details"]["qualification"], qualification,
-            "{version}"
-        );
+        assert_eq!(check["details"]["qualification"], "untested", "{version}");
         assert_eq!(check["details"]["qualificationVersion"], "0.173.0");
         assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{version}");
+    }
+}
+
+#[test]
+fn doctor_accepts_the_older_codex_schema_fixture() {
+    let fixture = CodexFixture::build("0.149.0", "older-0.149.0", None, true, None, None);
+
+    let output = doctor_json(fixture.path_directory(), &[]);
+
+    assert_eq!(output.status.code(), Some(0), "{:?}", report(&output));
+    let check = &report(&output)["checks"][0];
+    assert_eq!(check["code"], "ok");
+    assert_eq!(check["details"]["capabilities"], REQUIRED_CAPABILITIES);
+    assert_eq!(fixture.recorded_probes(), CLOSED_PROBES);
+}
+
+#[test]
+fn doctor_isolates_the_environment_and_working_directory_of_both_codex_probes() {
+    let fixture = CodexFixture::new("0.171.0", true, true);
+    fixture.record_probe_context();
+    let fixture_root = fixture.path_directory().canonicalize().unwrap();
+    let caller = fixture_root.join("caller");
+    fs::create_dir(&caller).unwrap();
+    let isolated_directories = [
+        ("HOME", "home"),
+        ("CODEX_HOME", "codex-home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+    ];
+
+    let output = Command::new(crate::executable())
+        .args(["runner", "doctor", "--check", CODEX_CHECK_ID, "--json"])
+        .current_dir(&caller)
+        .env_clear()
+        .env("PATH", &fixture_root)
+        .env("TMPDIR", &fixture_root)
+        .envs(isolated_directories.map(|(name, _)| (name, &caller)))
+        .env("FORCE_COLOR", "1")
+        .env("NO_COLOR", "0")
+        .env("CODEX_PROBE_TEST_SENTINEL", "caller only")
+        .candidate_output()
+        .expect("runner doctor should run");
+
+    assert_eq!(output.status.code(), Some(0), "{:?}", report(&output));
+    assert_eq!(report(&output)["checks"][0]["code"], "ok");
+    assert_eq!(fixture.recorded_probes(), CLOSED_PROBES);
+    for log in ["version.env", "schema.env"] {
+        let snapshot = fs::read_to_string(fixture_root.join(log)).unwrap();
+        let (cwd, environment) = snapshot.split_once('\n').unwrap();
+        let cwd = Path::new(cwd);
+        assert_eq!(cwd.file_name().unwrap(), "project", "{log}");
+        let root = cwd.parent().unwrap();
+
+        let mut expected = vec![
+            format!("PATH={}", fixture_root.display()),
+            "FORCE_COLOR=0".to_owned(),
+            "NO_COLOR=1".to_owned(),
+        ];
+        expected.extend(
+            isolated_directories.map(|(variable, directory)| {
+                format!("{variable}={}", root.join(directory).display())
+            }),
+        );
+        expected.sort_unstable();
+        let mut observed = environment.lines().collect::<Vec<_>>();
+        observed.sort_unstable();
+        assert_eq!(observed, expected, "{log}");
     }
 }
 
@@ -334,61 +462,96 @@ fn doctor_retains_probed_identity_when_schema_admission_fails() {
 }
 
 #[test]
-fn doctor_rejects_out_of_range_decorated_and_schema_incompatible_codex() {
-    for (version, schema_compatible, capability_success, expected_code, expected_probes) in [
-        (
-            "0.146.99",
-            true,
-            true,
-            "unsupported_codex_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.146.0",
-            true,
-            true,
-            "unsupported_codex_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.173.0-rc.1",
-            true,
-            true,
-            "malformed_codex_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.173.0+vendor",
-            true,
-            true,
-            "malformed_codex_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.154.0",
-            false,
-            true,
-            "unsupported_codex_capability",
-            CLOSED_PROBES,
-        ),
-        (
-            "0.154.0",
-            true,
-            false,
-            "unexecutable_codex_installation",
-            CLOSED_PROBES,
-        ),
+fn doctor_rejects_unsupported_and_malformed_codex_after_the_version_probe() {
+    for (version, expected_code) in [
+        ("0.146.999", "unsupported_codex_version"),
+        ("0.146.0", "unsupported_codex_version"),
+        ("0.99.0", "unsupported_codex_version"),
+        ("0.147.0-rc.1", "malformed_codex_version"),
+        ("0.147.0+build.1", "malformed_codex_version"),
+        ("v0.147.0", "malformed_codex_version"),
+        ("00.147.0", "malformed_codex_version"),
+        ("0.147", "malformed_codex_version"),
+        ("0.147.0 (Codex CLI)", "malformed_codex_version"),
     ] {
-        let fixture = CodexFixture::new(version, schema_compatible, capability_success);
+        let fixture = CodexFixture::new(version, true, true);
+        let output = doctor_json(fixture.path_directory(), &[]);
+
+        assert_eq!(output.status.code(), Some(1), "{version}");
+        assert!(output.stderr.is_empty(), "{version}");
+        assert_eq!(
+            report(&output)["checks"][0]["code"],
+            expected_code,
+            "{version}"
+        );
+        assert_eq!(fixture.recorded_probes(), b"--version\n", "{version}");
+    }
+}
+
+#[test]
+fn doctor_rejects_incompatible_schemas_and_failing_capability_probes() {
+    for (schema_compatible, capability_success, expected_code) in [
+        (false, true, "unsupported_codex_capability"),
+        (true, false, "unexecutable_codex_installation"),
+    ] {
+        let fixture = CodexFixture::new("0.154.0", schema_compatible, capability_success);
         let output = doctor_json(fixture.path_directory(), &[]);
 
         assert_eq!(output.status.code(), Some(1), "{expected_code}");
         assert!(output.stderr.is_empty(), "{expected_code}");
         assert_eq!(report(&output)["checks"][0]["code"], expected_code);
+        assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{expected_code}");
+    }
+}
+
+#[test]
+fn doctor_requires_sandbox_and_review_capabilities() {
+    let params = "v2/ThreadStartParams.json";
+    let response = "v2/ThreadStartResponse.json";
+    let cases = [
+        (params, "/definitions/SandboxMode/enum", "workspace-write"),
+        (
+            params,
+            "/definitions/AskForApproval/oneOf/0/enum",
+            "on-request",
+        ),
+        (params, "/definitions/ApprovalsReviewer/enum", "auto_review"),
+        (params, "/properties", "approvalsReviewer"),
+        (response, "/properties", "approvalsReviewer"),
+        (
+            response,
+            "/definitions/SandboxPolicy/oneOf",
+            "workspaceWrite",
+        ),
+    ];
+    for (file, pointer, missing) in cases {
+        let contents = fs::read(codex_schema_fixture("").join(file)).unwrap();
+        let mut schema: Value = serde_json::from_slice(&contents).unwrap();
+        let target = schema.pointer_mut(pointer).unwrap();
+        if let Some(properties) = target.as_object_mut() {
+            properties.remove(missing).unwrap();
+        } else {
+            let variants = target.as_array_mut().unwrap();
+            let index = variants
+                .iter()
+                .position(|variant| {
+                    let tag = variant.pointer("/properties/type/enum/0");
+                    tag.unwrap_or(variant) == missing
+                })
+                .unwrap();
+            variants.remove(index);
+        }
+        let contents = serde_json::to_string(&schema).unwrap();
+        let fixture = CodexFixture::build("0.173.0", "", Some((file, &contents)), true, None, None);
+
+        let output = doctor_json(fixture.path_directory(), &[]);
+
+        assert_eq!(output.status.code(), Some(1), "{file} without {missing}");
         assert_eq!(
-            fixture.recorded_probes(),
-            expected_probes,
-            "{expected_code}"
+            report(&output)["checks"][0]["code"],
+            "unsupported_codex_capability",
+            "{file} without {missing}"
         );
+        assert_eq!(fixture.recorded_probes(), CLOSED_PROBES);
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 
 const TOKEN: &str = "unique-organization-command-token-sentinel";
+const ORGANIZATION_LOCATION: &str = "/v1/organizations/org_01k0z6r1w8f4jy2m7q9v3x5abc";
 
 pub(super) fn prepared_organization(
     responses: Vec<Vec<u8>>,
@@ -86,10 +87,7 @@ fn organization_success(status: &str) -> Vec<u8> {
             Some("application/json"),
             &[
                 ("Idempotency-Key", ECHO_IDEMPOTENCY_KEY),
-                (
-                    "Location",
-                    "/v1/organizations/org_01k0z6r1w8f4jy2m7q9v3x5abc",
-                ),
+                ("Location", ORGANIZATION_LOCATION),
             ],
             &serde_json::to_vec(&organization_body()).unwrap(),
         )
@@ -295,6 +293,264 @@ fn request_body(request: &str) -> &str {
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
         .expect("request should contain a body separator")
+}
+
+const CREATE_ORGANIZATION: &[&str] = &[
+    "org",
+    "create",
+    "--name",
+    "Acme Research",
+    "--slug",
+    "acme-research",
+];
+
+const UPDATE_ORGANIZATION: &[&str] = &["org", "update", "acme-research", "--slug", "acme-labs"];
+
+const UPDATE_MEMBER: &[&str] = &[
+    "org",
+    "member",
+    "update",
+    "--org",
+    "acme-research",
+    PAM_MEMBERSHIP,
+    "--role",
+    "member",
+];
+
+const REMOVE_MEMBER: &[&str] = &[
+    "org",
+    "member",
+    "remove",
+    "--org",
+    "acme-research",
+    COLLEAGUE_MEMBERSHIP,
+    "--yes",
+];
+
+const LEAVE_ORGANIZATION: &[&str] = &["org", "leave", "acme-research", "--yes"];
+
+fn run_mutation(args: &[&str], mut responses: Vec<Vec<u8>>) -> (Output, Vec<String>) {
+    // Leave one response for a test request so the listener can record an extra CLI attempt.
+    responses.push(http_response("204 No Content", None, &[]));
+    let (server, _directory, _path, credential_path) = prepared_organization(responses, TOKEN);
+    let environment = deployment_environment(&server.api_url, &credential_path);
+    let mut args = args.to_vec();
+    args.extend(["--json", "--allow-insecure-http"]);
+    let output = run_with_env(&args, &environment);
+
+    let address = server
+        .api_url
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/api")
+        .unwrap();
+    if let Ok(mut stream) = std::net::TcpStream::connect(address) {
+        let _ = stream.write_all(
+            b"GET /fixture-shutdown HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n",
+        );
+    }
+    let mut requests = server.finish();
+    assert_eq!(
+        requests.pop().unwrap().lines().next(),
+        Some("GET /fixture-shutdown HTTP/1.1"),
+        "the CLI sent an extra request for {args:?}"
+    );
+    (output, requests)
+}
+
+pub(super) fn assert_mutation_resend(requests: &[String]) {
+    assert_eq!(requests.len(), 2);
+    let key = header_value(&requests[0], "idempotency-key");
+    assert!(!key.is_empty());
+    assert_eq!(header_value(&requests[1], "idempotency-key"), key);
+    assert_eq!(requests[0].lines().next(), requests[1].lines().next());
+    assert_eq!(request_body(&requests[0]), request_body(&requests[1]));
+}
+
+#[test]
+fn a_mutation_is_resent_once_under_its_key_after_a_lost_or_cut_answer() {
+    let created = organization_success("201 Created");
+    let updated = update_success();
+    let mut cut_create = created.clone();
+    cut_create.pop().unwrap();
+    let mut cut_update = updated.clone();
+    cut_update.pop().unwrap();
+    let cases = [
+        (CREATE_ORGANIZATION, Vec::new(), created.clone(), "created"),
+        (CREATE_ORGANIZATION, cut_create, created, "created"),
+        (UPDATE_ORGANIZATION, cut_update, updated, "updated"),
+        (
+            UPDATE_MEMBER,
+            Vec::new(),
+            membership_update_success(),
+            "updated",
+        ),
+        (
+            REMOVE_MEMBER,
+            Vec::new(),
+            membership_termination_success(),
+            "removed",
+        ),
+        (
+            LEAVE_ORGANIZATION,
+            Vec::new(),
+            membership_termination_success(),
+            "left",
+        ),
+    ];
+
+    for (args, lost_answer, success, outcome) in cases {
+        let (output, requests) = run_mutation(args, vec![lost_answer, success]);
+
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(json_outcome(&output)["outcome"], outcome);
+        assert!(output.stderr.is_empty());
+        assert_mutation_resend(&requests);
+    }
+}
+
+#[test]
+fn two_cut_successes_spend_the_mutation_budget() {
+    let mut cut = organization_success("201 Created");
+    cut.pop().unwrap();
+
+    let (output, requests) = run_mutation(CREATE_ORGANIZATION, vec![cut.clone(), cut]);
+
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let value = json_outcome(&output);
+    assert_eq!(value["outcome"], "unreachable");
+    assert_eq!(value["category"], "connection");
+    assert!(output.stderr.is_empty());
+    assert_mutation_resend(&requests);
+}
+
+#[test]
+fn explicit_server_failures_are_never_resent() {
+    let mut cut = http_response("503 Service Unavailable", None, b"x");
+    cut.pop().unwrap();
+    let responses = [
+        organization_problem(
+            "500 Internal Server Error",
+            500,
+            "https://api.usefulmachinery.com/problems/internal-server-error",
+        ),
+        organization_problem(
+            "503 Service Unavailable",
+            503,
+            "https://api.usefulmachinery.com/problems/service-unavailable",
+        ),
+        organization_problem(
+            "503 Service Unavailable",
+            503,
+            "https://api.usefulmachinery.com/problems/retryable-conflict",
+        ),
+        http_response("502 Bad Gateway", Some("text/html"), b"<html></html>"),
+        cut,
+    ];
+
+    for response in responses {
+        let (output, requests) = run_mutation(UPDATE_ORGANIZATION, vec![response]);
+
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        let value = json_outcome(&output);
+        assert_eq!(value["outcome"], "unreachable");
+        assert_eq!(value["category"], "server");
+        assert!(output.stderr.is_empty());
+        assert_eq!(requests.len(), 1);
+    }
+}
+
+#[test]
+fn a_success_naming_another_key_is_refused_and_not_resent() {
+    let whole = http_response_with_headers(
+        "201 Created",
+        Some("application/json"),
+        &[
+            ("Idempotency-Key", "different-key"),
+            ("Location", ORGANIZATION_LOCATION),
+        ],
+        &serde_json::to_vec(&organization_body()).unwrap(),
+    );
+    let mut cut = whole.clone();
+    cut.pop().unwrap();
+    let cases = [
+        (CREATE_ORGANIZATION, whole),
+        (CREATE_ORGANIZATION, cut),
+        (REMOVE_MEMBER, http_response("204 No Content", None, &[])),
+    ];
+
+    for (args, response) in cases {
+        let (output, requests) = run_mutation(args, vec![response]);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(requests.len(), 1);
+        assert_no_secret_output(&output, &[TOKEN]);
+    }
+}
+
+#[test]
+fn mutations_refuse_invalid_or_conflicting_answers_without_a_resend() {
+    let cases = [
+        (
+            UPDATE_ORGANIZATION,
+            organization_problem(
+                "409 Conflict",
+                409,
+                "https://api.usefulmachinery.com/problems/quantity-limit-reached",
+            ),
+            None,
+        ),
+        (
+            UPDATE_ORGANIZATION,
+            organization_problem(
+                "409 Conflict",
+                403,
+                "https://api.usefulmachinery.com/problems/idempotency-conflict",
+            ),
+            None,
+        ),
+        (
+            UPDATE_ORGANIZATION,
+            http_response_with_headers(
+                "302 Found",
+                None,
+                &[("Location", "/fixture-redirect")],
+                &[],
+            ),
+            None,
+        ),
+        (
+            UPDATE_MEMBER,
+            organization_problem(
+                "409 Conflict",
+                409,
+                "https://api.usefulmachinery.com/problems/idempotency-conflict",
+            ),
+            Some("idempotency_conflict"),
+        ),
+    ];
+
+    for (args, response, expected_outcome) in cases {
+        let (output, requests) = run_mutation(args, vec![response]);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        if let Some(expected_outcome) = expected_outcome {
+            assert_eq!(json_outcome(&output)["outcome"], expected_outcome);
+            assert!(output.stderr.is_empty());
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(requests.len(), 1);
+        assert_no_secret_output(
+            &output,
+            &[
+                TOKEN,
+                "organization-problem-title-sentinel",
+                "organization-problem-detail-sentinel",
+            ],
+        );
+    }
 }
 
 #[test]
@@ -530,36 +786,6 @@ fn json_create_reports_schema_one_and_supplied_slug() {
             "displayName": "Acme Research",
             "slug": "acme-research"
         })
-    );
-}
-
-#[test]
-fn create_retries_one_ambiguous_failure_with_the_same_complete_request() {
-    let (server, _directory, _path, credential_path) =
-        prepared_organization(vec![Vec::new(), organization_success("201 Created")], TOKEN);
-    let environment = deployment_environment(&server.api_url, &credential_path);
-
-    let output = run_with_env(
-        &[
-            "org",
-            "create",
-            "--name",
-            "Acme Research",
-            "--slug",
-            "acme-research",
-            "--json",
-            "--allow-insecure-http",
-        ],
-        &environment,
-    );
-
-    assert!(output.status.success());
-    let requests = server.finish();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
-    assert_eq!(
-        header_value(&requests[0], "idempotency-key"),
-        header_value(&requests[1], "idempotency-key")
     );
 }
 
@@ -2297,26 +2523,34 @@ pub(super) fn projects_of(organization_id: &str, project_id: &str, full_name: &s
     json_http_response(
         "200 OK",
         serde_json::json!({
-            "items": [{
-                "id": project_id,
-                "organizationId": organization_id,
-                "name": "widgets",
-                "runnerPool": {"id": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc", "name": "builders"},
-                "repository": {
-                    "connectionId": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc",
-                    "providerKind": "github",
-                    "installationBindingId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
-                    "providerRepositoryId": "123456789",
-                    "fullName": full_name,
-                    "defaultBranch": "main",
-                    "availability": "active"
-                },
-                "executionReadiness": {"ready": true, "blockers": []},
-                "createdAt": "2026-09-05T12:00:00Z",
-                "updatedAt": "2026-09-05T12:01:00Z"
-            }]
+            "items": [project_of(organization_id, project_id, full_name)]
         }),
     )
+}
+
+pub(super) fn project_of(
+    organization_id: &str,
+    project_id: &str,
+    full_name: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": project_id,
+        "organizationId": organization_id,
+        "name": "widgets",
+        "runnerPool": {"id": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc", "name": "builders"},
+        "repository": {
+            "connectionId": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "providerKind": "github",
+            "installationBindingId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "providerRepositoryId": "123456789",
+            "fullName": full_name,
+            "defaultBranch": "main",
+            "availability": "active"
+        },
+        "executionReadiness": {"ready": true, "blockers": []},
+        "createdAt": "2026-09-05T12:00:00Z",
+        "updatedAt": "2026-09-05T12:01:00Z"
+    })
 }
 
 /// A `git` whose working directory is a checkout of `Acme/Widgets` on GitHub, passed as `PATH`.
@@ -2411,6 +2645,89 @@ fn the_only_active_membership_names_the_organization_in_effect_by_its_id() {
         [
             LIST_CURRENT_MEMBERSHIPS.trim_end(),
             &format!("GET /api/v1/organizations/{IN_EFFECT_ID}/memberships HTTP/1.1"),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_organization_variable_leaves_membership_selection_in_effect() {
+    let (output, requests) = in_effect_members_list(
+        vec![
+            active_memberships(&[(IN_EFFECT_ID, "acme")]),
+            membership_success(serde_json::json!([]), None),
+        ],
+        &[],
+        &[("USEFUL_ORG", "")],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_CURRENT_MEMBERSHIPS.trim_end(),
+            &format!("GET /api/v1/organizations/{IN_EFFECT_ID}/memberships HTTP/1.1"),
+        ]
+    );
+}
+
+#[test]
+fn malformed_organization_and_project_variables_are_refused_before_contact() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let credential_path = directory.path().join("credentials.json");
+    write_credential_fixture(&credential_path, &api_url, TOKEN, "2999-01-01T00:00:00Z");
+    for (command, variable, value) in [
+        (&["org", "member", "list"][..], "USEFUL_ORG", "Acme"),
+        (
+            &["org", "member", "list"][..],
+            "USEFUL_ORG",
+            "acme research",
+        ),
+        (&["org", "member", "list"][..], "USEFUL_ORG", "org_short"),
+        (
+            &["project", "show", "--org", "acme"][..],
+            "USEFUL_PROJECT",
+            "bad project",
+        ),
+    ] {
+        let mut arguments = command.to_vec();
+        arguments.extend(["--json", "--allow-insecure-http"]);
+        let mut environment =
+            deployment_environment(&api_url, credential_path.to_str().unwrap()).to_vec();
+        environment.push((variable, value));
+
+        let output = run_with_env(&arguments, &environment);
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{variable}={value:?}: {output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
+#[test]
+fn a_repeated_membership_cursor_stops_organization_selection() {
+    let page = || membership_success(serde_json::json!([]), Some("opaque-cursor"));
+    let (output, requests) = in_effect_members_list(vec![page(), page()], &[], &[]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cursor"),
+        "{output:?}"
+    );
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_CURRENT_MEMBERSHIPS.trim_end(),
+            "GET /api/v1/me/memberships?limit=200&cursor=opaque-cursor HTTP/1.1"
         ]
     );
 }

@@ -3,6 +3,14 @@ use std::process::Stdio;
 
 use super::*;
 
+const FORCED_JSON_LOGIN_ARGS: &[&str] = &[
+    "account",
+    "login",
+    "--force",
+    "--json",
+    "--allow-insecure-http",
+];
+
 fn login_environment<'a>(
     server: &'a ScriptedServer,
     credential_path: &'a str,
@@ -18,28 +26,30 @@ fn json_lines(output: &[u8]) -> Vec<serde_json::Value> {
 }
 
 pub(super) fn device_authorization_response(device_code: &str, user_code: &str) -> Vec<u8> {
-    json_http_response(
-        "200 OK",
-        serde_json::json!({
-            "device_code": device_code,
-            "user_code": user_code,
-            "verification_uri": "https://auth.fixture.example/activate",
-            "expires_in": 600,
-            "interval": 1
-        }),
-    )
+    json_http_response("200 OK", device_authorization_body(device_code, user_code))
+}
+
+fn device_authorization_body(device_code: &str, user_code: &str) -> serde_json::Value {
+    serde_json::json!({
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": "https://auth.fixture.example/activate",
+        "expires_in": 600,
+        "interval": 1
+    })
 }
 
 pub(super) fn issued_token_response(access_token: &str, refresh_token: &str) -> Vec<u8> {
-    json_http_response(
-        "200 OK",
-        serde_json::json!({
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "token_type": "Bearer",
-            "expires_in": 300
-        }),
-    )
+    json_http_response("200 OK", issued_token_body(access_token, refresh_token))
+}
+
+fn issued_token_body(access_token: &str, refresh_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "Bearer",
+        "expires_in": 300
+    })
 }
 
 pub(super) fn principal_not_provisioned_response() -> Vec<u8> {
@@ -62,6 +72,11 @@ pub(super) fn denied_token_response() -> Vec<u8> {
 
 #[test]
 fn forced_login_emits_ndjson_persists_token_and_confirms_principal() {
+    let access_token_prefix = "unique-new-access-token";
+    let access_token = format!(
+        "{access_token_prefix}{}",
+        "x".repeat(65_536 - access_token_prefix.len())
+    );
     let actions = serde_json::json!([{
         "id": "organization.create",
         "kind": "playbook",
@@ -83,15 +98,7 @@ fn forced_login_emits_ndjson_persists_token_and_confirms_principal() {
             "400 Bad Request",
             serde_json::json!({ "error": "authorization_pending" }),
         ),
-        json_http_response(
-            "200 OK",
-            serde_json::json!({
-                "access_token": "unique-new-access-token",
-                "token_type": "Bearer",
-                "expires_in": 300,
-                "refresh_token": "unique-issued-refresh-token"
-            }),
-        ),
+        issued_token_response(&access_token, "unique-issued-refresh-token"),
         json_http_response(
             "200 OK",
             serde_json::json!({
@@ -117,16 +124,7 @@ fn forced_login_emits_ndjson_persists_token_and_confirms_principal() {
     let credential_path_string = credential_path.to_str().unwrap();
     let environment = login_environment(&server, credential_path_string);
 
-    let output = run_with_env(
-        &[
-            "account",
-            "login",
-            "--force",
-            "--json",
-            "--allow-insecure-http",
-        ],
-        &environment,
-    );
+    let output = run_with_env(FORCED_JSON_LOGIN_ARGS, &environment);
 
     assert!(output.status.success());
     let events = json_lines(&output.stdout);
@@ -168,37 +166,56 @@ fn forced_login_emits_ndjson_persists_token_and_confirms_principal() {
         })
     );
     assert!(output.stderr.is_empty());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    assert_no_secret_output(
+        &output,
+        &[
+            "unique-private-device-code",
+            "unique-replaced-access-token",
+            access_token_prefix,
+            "unique-issued-refresh-token",
+        ],
     );
-    for secret in [
-        "unique-private-device-code",
-        "unique-replaced-access-token",
-        "unique-new-access-token",
-        "unique-issued-refresh-token",
-    ] {
-        assert!(!combined.contains(secret));
-    }
 
     let requests = server.finish();
     assert_eq!(requests.len(), 4);
     assert!(requests[0].starts_with("POST /auth/oauth/device/code HTTP/1.1\r\n"));
-    assert!(requests[1].starts_with("POST /auth/oauth/token HTTP/1.1\r\n"));
-    assert!(requests[2].starts_with("POST /auth/oauth/token HTTP/1.1\r\n"));
-    assert!(requests[3].starts_with("GET /api/v1/me HTTP/1.1\r\n"));
     assert_eq!(
-        crate::header_value(&requests[3], "authorization"),
-        "Bearer unique-new-access-token"
+        request_form(&requests[0]),
+        [
+            ("client_id", "fixture-public-client"),
+            ("audience", "https://api.fixture.example"),
+            ("scope", "openid profile email offline_access"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into()
+    );
+    for request in &requests[1..3] {
+        assert!(request.starts_with("POST /auth/oauth/token HTTP/1.1\r\n"));
+        assert_eq!(
+            request_form(request),
+            [
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", "unique-private-device-code"),
+                ("client_id", "fixture-public-client"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into()
+        );
+    }
+    assert!(requests[3].starts_with("GET /api/v1/me HTTP/1.1\r\n"));
+    assert!(
+        header_value(&requests[3], "authorization").strip_prefix("Bearer ")
+            == Some(access_token.as_str()),
+        "principal confirmation should carry the complete access token"
     );
 
     let stored: serde_json::Value =
         serde_json::from_slice(&fs::read(&credential_path).unwrap()).unwrap();
+    assert_eq!(stored["schemaVersion"], 1);
     assert_eq!(stored["credentials"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        stored["credentials"][0]["accessToken"],
-        "unique-new-access-token"
+    assert!(
+        stored["credentials"][0]["accessToken"].as_str() == Some(access_token.as_str()),
+        "the credential file should hold the complete access token"
     );
     time::OffsetDateTime::parse(
         stored["credentials"][0]["expiresAt"].as_str().unwrap(),
@@ -208,6 +225,15 @@ fn forced_login_emits_ndjson_persists_token_and_confirms_principal() {
     assert_eq!(
         stored["credentials"][0]["refreshToken"],
         "unique-issued-refresh-token"
+    );
+    assert!(
+        fs::read_dir(credential_directory.path())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp."))
     );
 }
 
@@ -609,6 +635,13 @@ fn login_unreachable_failures_report_the_active_phase() {
             vec![http_response("503 Service Unavailable", None, &[])],
             "device_authorization",
             1,
+            "server",
+        ),
+        (
+            vec![http_response("429 Too Many Requests", None, &[])],
+            "device_authorization",
+            1,
+            "rate_limited",
         ),
         (
             vec![
@@ -617,26 +650,18 @@ fn login_unreachable_failures_report_the_active_phase() {
             ],
             "token_polling",
             2,
+            "server",
         ),
     ];
 
-    for (responses, expected_phase, expected_events) in cases {
+    for (responses, expected_phase, expected_events, expected_category) in cases {
         let server = ScriptedServer::respond(responses);
         let credential_directory = private_credential_directory();
         let credential_path = credential_directory.path().join("credentials.json");
         let credential_path_string = credential_path.to_str().unwrap();
         let environment = login_environment(&server, credential_path_string);
 
-        let output = run_with_env(
-            &[
-                "account",
-                "login",
-                "--force",
-                "--json",
-                "--allow-insecure-http",
-            ],
-            &environment,
-        );
+        let output = run_with_env(FORCED_JSON_LOGIN_ARGS, &environment);
 
         assert_eq!(output.status.code(), Some(4));
         let events = json_lines(&output.stdout);
@@ -645,7 +670,7 @@ fn login_unreachable_failures_report_the_active_phase() {
         assert_eq!(failure["event"], "failed");
         assert_eq!(failure["outcome"], "unreachable");
         assert_eq!(failure["phase"], expected_phase);
-        assert_eq!(failure["category"], "server");
+        assert_eq!(failure["category"], expected_category);
         assert!(output.stderr.is_empty());
         server.finish();
     }
@@ -653,59 +678,286 @@ fn login_unreachable_failures_report_the_active_phase() {
 
 #[test]
 fn login_protocol_failures_report_the_active_phase() {
-    let cases = [
+    let redirect_target = TcpListener::bind("127.0.0.1:0").unwrap();
+    redirect_target.set_nonblocking(true).unwrap();
+    let location = format!(
+        "http://{}/redirected",
+        redirect_target.local_addr().unwrap()
+    );
+    let redirect = http_response_with_headers("302 Found", None, &[("Location", &location)], &[]);
+
+    let device_body = || device_authorization_body("private-device-code", "PROTO-CODE");
+    let device_with = |field: &str, value| {
+        let mut body = device_body();
+        body[field] = value;
+        json_http_response("200 OK", body)
+    };
+    let mut oversized_device = serde_json::to_vec(&device_body()).unwrap();
+    oversized_device.resize(1024 * 1024 + 1, b' ');
+    let device_cases = [
         (
-            vec![json_http_response("200 OK", serde_json::json!({}))],
-            "device_authorization",
-            1,
+            "missing device fields",
+            json_http_response("200 OK", serde_json::json!({})),
         ),
         (
-            vec![
-                device_authorization_response("private-device-code", "PROTO-CODE"),
-                json_http_response("200 OK", serde_json::json!({})),
-            ],
-            "token_polling",
-            2,
+            "empty device code",
+            device_with("device_code", serde_json::json!("")),
         ),
         (
+            "unsafe activation URL",
+            device_with("verification_uri", serde_json::json!("javascript:alert(1)")),
+        ),
+        (
+            "zero device lifetime",
+            device_with("expires_in", serde_json::json!(0)),
+        ),
+        (
+            "zero polling interval",
+            device_with("interval", serde_json::json!(0)),
+        ),
+        ("device redirect", redirect.clone()),
+        (
+            "oversized device body",
+            http_response("200 OK", Some("application/json"), &oversized_device),
+        ),
+    ];
+
+    let token_body = || issued_token_body("unique-protocol-token", "unique-protocol-refresh-token");
+    let token_with = |field: &str, value| {
+        let mut body = token_body();
+        body[field] = value;
+        json_http_response("200 OK", body)
+    };
+    let mut missing_refresh_token = token_body();
+    missing_refresh_token
+        .as_object_mut()
+        .unwrap()
+        .remove("refresh_token");
+    let token_cases = [
+        (
+            "missing token fields",
+            json_http_response("200 OK", serde_json::json!({})),
+        ),
+        (
+            "missing refresh token",
+            json_http_response("200 OK", missing_refresh_token),
+        ),
+        (
+            "wrong token type",
+            token_with("token_type", serde_json::json!("MAC")),
+        ),
+        (
+            "zero token lifetime",
+            token_with("expires_in", serde_json::json!(0)),
+        ),
+        (
+            "empty access token",
+            token_with("access_token", serde_json::json!("")),
+        ),
+        (
+            "oversized access token",
+            token_with("access_token", serde_json::json!("x".repeat(65_537))),
+        ),
+        ("token redirect", redirect),
+    ];
+
+    let cases = device_cases
+        .into_iter()
+        .map(|(case, response)| (case, vec![response], "device_authorization", 1))
+        .chain(token_cases.into_iter().map(|(case, response)| {
+            (
+                case,
+                vec![json_http_response("200 OK", device_body()), response],
+                "token_polling",
+                2,
+            )
+        }))
+        .chain([(
+            "missing principal fields",
             vec![
-                device_authorization_response("private-device-code", "PROTO-CODE"),
-                issued_token_response("unique-protocol-token", "unique-protocol-refresh-token"),
+                json_http_response("200 OK", device_body()),
+                json_http_response("200 OK", token_body()),
                 json_http_response("200 OK", serde_json::json!({})),
             ],
             "principal_confirmation",
             2,
-        ),
-    ];
+        )]);
 
-    for (responses, expected_phase, expected_events) in cases {
+    for (case, responses, expected_phase, expected_events) in cases {
         let server = ScriptedServer::respond(responses);
         let credential_directory = private_credential_directory();
         let credential_path = credential_directory.path().join("credentials.json");
+        write_credential_fixture_for_deployment(
+            &credential_path,
+            &server.api_url,
+            &server.issuer,
+            "unique-protocol-previous-token",
+            "2999-01-01T00:00:00Z",
+        );
+        let before = fs::read(&credential_path).unwrap();
         let credential_path_string = credential_path.to_str().unwrap();
         let environment = login_environment(&server, credential_path_string);
 
-        let output = run_with_env(
-            &[
-                "account",
-                "login",
-                "--force",
-                "--json",
-                "--allow-insecure-http",
-            ],
-            &environment,
-        );
+        let output = run_with_env(FORCED_JSON_LOGIN_ARGS, &environment);
 
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(1), "{case}");
         let events = json_lines(&output.stdout);
-        assert_eq!(events.len(), expected_events);
+        assert_eq!(events.len(), expected_events, "{case}");
         let failure = events.last().unwrap();
-        assert_eq!(failure["event"], "failed");
-        assert_eq!(failure["outcome"], "protocol_error");
-        assert_eq!(failure["phase"], expected_phase);
-        assert!(output.stderr.is_empty());
+        assert_eq!(failure["event"], "failed", "{case}");
+        assert_eq!(failure["outcome"], "protocol_error", "{case}");
+        assert_eq!(failure["phase"], expected_phase, "{case}");
+        assert!(output.stderr.is_empty(), "{case}");
+        // The principal check happens after the issued token has been saved.
+        if expected_phase != "principal_confirmation" {
+            assert_eq!(fs::read(&credential_path).unwrap(), before, "{case}");
+        }
         server.finish();
     }
+    assert!(matches!(
+        redirect_target.accept(),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+    ));
+}
+
+fn login_with_provider_polling(
+    server: &ScriptedServer,
+    credential_path: &Path,
+) -> BufferedCandidate {
+    Command::new(crate::executable())
+        .args(FORCED_JSON_LOGIN_ARGS)
+        .envs(login_environment(server, credential_path.to_str().unwrap()))
+        .env_remove("USEFUL_TEST_POLL_INTERVAL_MILLISECONDS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .expect("login process should start")
+}
+
+#[test]
+fn slow_down_lengthens_polling_and_does_not_end_login() {
+    let mut server = ScriptedServer::start(
+        vec![
+            device_authorization_response("private-device-code", "SLOW-CODE"),
+            json_http_response(
+                "429 Too Many Requests",
+                serde_json::json!({ "error": "slow_down" }),
+            ),
+            issued_token_response("unique-slow-down-token", "unique-slow-down-refresh-token"),
+            json_http_response(
+                "200 OK",
+                serde_json::json!({
+                    "principal": { "id": "prn_fixture", "type": "human", "state": "active" }
+                }),
+            ),
+        ],
+        Some(1),
+    );
+    let directory = private_credential_directory();
+    let child = login_with_provider_polling(&server, &directory.path().join("credentials.json"));
+
+    assert!(
+        server
+            .next_request()
+            .starts_with("POST /auth/oauth/device/code ")
+    );
+    let device_requested = monotonic_now();
+    assert!(server.next_request().starts_with("POST /auth/oauth/token "));
+    let first_gap = monotonic_now().duration_since(device_requested);
+
+    let releasing_slow_down = monotonic_now();
+    server.release_paused_response();
+    assert!(server.next_request().starts_with("POST /auth/oauth/token "));
+    let second_gap = monotonic_now().duration_since(releasing_slow_down);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let events = json_lines(&output.stdout);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "activation_required");
+    assert_eq!(events[1]["event"], "status");
+    assert_eq!(events[1]["status"]["state"], "authenticated");
+    assert!(output.stderr.is_empty());
+    assert!(server.finish()[0].starts_with("GET /api/v1/me "));
+
+    // The first gap includes loopback and fixture scheduling. Compare it at the
+    // provider's whole-second precision so that jitter does not subtract from
+    // the five-second increase observed from release of the slow_down response.
+    let first_gap_seconds = (first_gap + Duration::from_millis(500)).as_secs();
+    assert_eq!(first_gap_seconds, 1, "initial polling gap: {first_gap:?}");
+    assert!(
+        second_gap >= Duration::from_secs(first_gap_seconds + 5),
+        "polling gaps: {first_gap:?}, then {second_gap:?}"
+    );
+}
+
+#[test]
+fn device_code_lifetime_ends_login_as_expired() {
+    let mut device = device_authorization_body("private-device-code", "EXPIRY-CODE");
+    device["expires_in"] = serde_json::json!(2);
+    let mut server = ScriptedServer::start(
+        vec![
+            json_http_response("200 OK", device),
+            json_http_response(
+                "400 Bad Request",
+                serde_json::json!({ "error": "authorization_pending" }),
+            ),
+        ],
+        Some(0),
+    );
+    let directory = private_credential_directory();
+    let credential_path = directory.path().join("credentials.json");
+    let child = login_with_provider_polling(&server, &credential_path);
+
+    assert!(
+        server
+            .next_request()
+            .starts_with("POST /auth/oauth/device/code ")
+    );
+    let releasing_device_code = monotonic_now();
+    server.release_paused_response();
+    let output = child.wait_with_output().unwrap();
+    let elapsed = monotonic_now().duration_since(releasing_device_code);
+
+    assert_eq!(output.status.code(), Some(1));
+    let events = json_lines(&output.stdout);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "activation_required");
+    assert_eq!(events[1]["event"], "failed");
+    assert_eq!(events[1]["outcome"], "expired");
+    assert_eq!(events[1]["phase"], "token_polling");
+    assert!(output.stderr.is_empty());
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "device flow ended after {elapsed:?}"
+    );
+    assert!(!credential_path.exists());
+    assert!(server.finish()[0].starts_with("POST /auth/oauth/token "));
+}
+
+#[test]
+fn http_activation_url_is_accepted_with_the_opt_in() {
+    let verification_uri = "http://auth.fixture.example/activate";
+    let mut device = device_authorization_body("private-device-code", "HTTP-CODE");
+    device["verification_uri"] = serde_json::json!(verification_uri);
+    let server = ScriptedServer::respond(vec![
+        json_http_response("200 OK", device),
+        denied_token_response(),
+    ]);
+    let directory = private_credential_directory();
+    let credential_path = directory.path().join("credentials.json");
+    let environment = login_environment(&server, credential_path.to_str().unwrap());
+
+    let output = run_with_env(FORCED_JSON_LOGIN_ARGS, &environment);
+
+    assert_eq!(output.status.code(), Some(1));
+    let events = json_lines(&output.stdout);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "activation_required");
+    assert_eq!(events[0]["verificationUri"], verification_uri);
+    assert_eq!(events[1]["outcome"], "denied");
+    assert!(output.stderr.is_empty());
+    server.finish();
 }
 
 #[test]

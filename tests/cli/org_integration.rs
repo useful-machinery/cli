@@ -2009,7 +2009,7 @@ fn authorize_with_a_project_ends_with_the_setups_outcome_where_the_setup_does_no
                 .concat(),
             )
             .stdin(Stdio::null())
-            .output()
+            .candidate_output()
             .unwrap();
             server.finish();
             output
@@ -2497,4 +2497,47 @@ fn deauthorize_with_a_project_given_no_runner_names_those_that_hold_an_authoriza
     assert_eq!(json_output(&none)["outcome"], "authorization_not_found");
     assert_eq!(forbidden.status.code(), Some(1), "{}", stderr(&forbidden));
     assert_eq!(json_output(&forbidden)["outcome"], "forbidden");
+}
+
+#[test]
+fn org_integration_classifies_authorization_route_problems() {
+    for (slug, outcome) in [
+        ("idempotency-conflict", "idempotency_conflict"),
+        ("integration-authorization-not-found", "invalid_response"),
+    ] {
+        let (server, _directory, credential) = prepared(vec![
+            project_of(INSTALLATION_ID),
+            installations_in(&["active"]),
+            problem("409 Conflict", 409, slug),
+        ]);
+        let output = in_project(
+            "authorize",
+            &server,
+            &credential,
+            &["github", "--runner", NEW_RUNNER_ID, "--yes", "--json"],
+        );
+        assert_eq!(output.status.code(), Some(1), "{slug}: {output:?}");
+        assert_eq!(json_output(&output)["outcome"], outcome, "{slug}");
+        assert_eq!(
+            sent(server),
+            [
+                READ_ACME_PROJECT,
+                LIST_ACME_INSTALLATIONS,
+                AUTHORIZE_ACME_CONNECTION
+            ],
+            "{slug}"
+        );
+    }
+}
+
+#[test]
+fn org_integration_classifies_organization_not_found_on_token_routes() {
+    let (server, _directory, credential) = prepared(vec![
+        serving_tokens(),
+        problem("404 Not Found", 404, "not-found"),
+    ]);
+    let output = org(&server, &credential, &["show", "mergify", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_output(&output)["outcome"], "organization_not_found");
+    assert_eq!(sent(server), [READ_SERVED, LIST_ACME_TOKENS]);
 }

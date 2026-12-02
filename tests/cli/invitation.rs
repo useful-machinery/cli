@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use super::organization::assert_mutation_resend;
 use super::*;
 
 const TOKEN: &str = "unique-invitation-command-token-sentinel";
@@ -328,15 +329,10 @@ fn a_new_service_joins_the_organization_and_uses_its_key_to_run_a_workflow() {
 
 #[test]
 fn organization_invitation_issue_sends_target_and_idempotency_key() {
-    let location = format!("/v1/invitations/{INVITATION_ID}");
-    let (server, _directory, _path, credential_path) = prepared(vec![json_response_with_headers(
-        "201 Created",
-        &invitation("outstanding", None),
-        &[
-            ("idempotency-key", ECHO_IDEMPOTENCY_KEY),
-            ("location", &location),
-        ],
-    )]);
+    let (server, _directory, _path, credential_path) = prepared(vec![
+        Vec::new(),
+        issued_response(&invitation("outstanding", None)),
+    ]);
     let environment = deployment_environment(&server.api_url, &credential_path);
 
     let output = run_with_env(
@@ -355,18 +351,22 @@ fn organization_invitation_issue_sends_target_and_idempotency_key() {
     );
 
     assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("\"outcome\": \"issued\""));
-    assert!(stdout.contains(INVITATION_ID));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["outcome"], "issued");
+    assert_eq!(value["invitation"]["id"], INVITATION_ID);
     assert!(output.stderr.is_empty());
-    let request = server.finish().pop().unwrap();
+    assert_no_secret_output(&output, &[TOKEN]);
+    let requests = server.finish();
+    assert_mutation_resend(&requests);
+    let request = &requests[0];
     assert!(request.starts_with(&format!(
         "POST /api/v1/organizations/{ORG_ID}/invitations HTTP/1.1\r\n"
     )));
-    assert_authenticated(&request);
-    assert!(!header_value(&request, "idempotency-key").is_empty());
+    requests
+        .iter()
+        .for_each(|request| assert_authenticated(request));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(request_body(&request)).unwrap(),
+        serde_json::from_str::<serde_json::Value>(request_body(request)).unwrap(),
         serde_json::json!({ "kind": "principal", "principalId": PRINCIPAL_ID })
     );
 }
@@ -634,20 +634,10 @@ fn invitation_inbox_and_preview_are_available_to_the_current_principal() {
 
 #[test]
 fn invitation_accept_reads_a_protected_capability_file_without_printing_it() {
-    let (server, capability_directory, _path, credential_path) =
-        prepared(vec![json_response_with_headers(
-            "200 OK",
-            &serde_json::json!({
-                "id": MEMBERSHIP_ID,
-                "organizationId": ORG_ID,
-                "principalId": PRINCIPAL_ID,
-                "role": "member",
-                "state": "active",
-                "createdAt": "2026-01-02T03:04:05Z",
-                "updatedAt": "2026-01-02T03:04:05Z"
-            }),
-            &[("idempotency-key", ECHO_IDEMPOTENCY_KEY)],
-        )]);
+    let accepted = mutation("200 OK", &accepted_membership("member"));
+    let mut cut = accepted.clone();
+    cut.pop().unwrap();
+    let (server, capability_directory, _path, credential_path) = prepared(vec![cut, accepted]);
     let capability_path = capability_directory.path().join("invitation.capability");
     write_capability(&capability_path, CAPABILITY, 0o600);
     let environment = deployment_environment(&server.api_url, &credential_path);
@@ -667,16 +657,21 @@ fn invitation_accept_reads_a_protected_capability_file_without_printing_it() {
     );
 
     assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stdout.contains("\"outcome\": \"accepted\""));
-    assert!(!stdout.contains(CAPABILITY));
-    assert!(!stderr.contains(CAPABILITY));
-    let request = server.finish().pop().unwrap();
-    assert_authenticated(&request);
-    assert!(!header_value(&request, "idempotency-key").is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["outcome"], "accepted");
+    assert_eq!(value["membership"]["id"], MEMBERSHIP_ID);
+    assert_no_secret_output(&output, &[CAPABILITY, TOKEN]);
+    let requests = server.finish();
+    assert_mutation_resend(&requests);
+    let request = &requests[0];
+    assert!(request.starts_with(&format!(
+        "POST /api/v1/invitations/{INVITATION_ID}/accept HTTP/1.1\r\n"
+    )));
+    requests
+        .iter()
+        .for_each(|request| assert_authenticated(request));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(request_body(&request)).unwrap(),
+        serde_json::from_str::<serde_json::Value>(request_body(request)).unwrap(),
         serde_json::json!({ "capability": CAPABILITY })
     );
 }

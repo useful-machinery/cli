@@ -5,13 +5,17 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
 use base64::Engine as _;
-use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::runner_status::{
-    ServeStatusFixture, accept_runner_connection_answering, accept_runner_socket,
-    cloud_observation_ack, cloud_welcome, write_status_config,
+use super::gateway::{
+    RunnerHttpReply, accept_runner_connection_answering, accept_runner_socket, cloud_welcome,
 };
+use super::runner_enrollment::{ServeProcess, StandardInput};
+use super::runner_status::{ServeStatusFixture, write_status_config};
 
 pub(super) const SYNC_REQUEST: &[u8] =
     b"{\"schemaVersion\":1,\"operation\":\"sync_credentials\"}\n";
@@ -27,7 +31,7 @@ pub(super) fn synced_response(codex: &str) -> Vec<u8> {
 }
 
 /// The control socket's answer to a sync whose providers are `providers`.
-fn synced_with(providers: serde_json::Value) -> Vec<u8> {
+pub(super) fn synced_with(providers: serde_json::Value) -> Vec<u8> {
     let mut response = serde_json::to_vec(&serde_json::json!({
         "schemaVersion": 1,
         "outcome": "synced",
@@ -81,26 +85,8 @@ pub(super) fn printed_step<'a>(stdout: &'a str, provider: &str, next_action: &st
         .1
 }
 
-/// Runs `command --config PATH` and `extra` against a fake control socket
-/// that answers `response` to one request, and returns the command's output
-/// with the request the socket received.
 fn sync_against(command: [&str; 2], response: Vec<u8>, extra: &[&str]) -> (Output, Vec<u8>) {
-    let directory = private_credential_directory();
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
-    let socket_path = runtime.path().join("runner.sock");
-    let socket = ScriptedControlSocket::answering(&socket_path, response);
-    let config = write_status_config(&directory, &socket_path);
-    let mut args = command.to_vec();
-    args.extend_from_slice(&["--config", &config]);
-    args.extend_from_slice(extra);
-    let output = run_with_env(
-        &args,
-        &[(
-            "USEFUL_API_URL",
-            "https://cloud-sync-must-not-be-read.example",
-        )],
-    );
-    (output, socket.request())
+    ScriptedControlSocket::run(command, response, extra)
 }
 
 /// A fake control socket that answers one request with a scripted response.
@@ -110,6 +96,26 @@ pub(super) struct ScriptedControlSocket {
 }
 
 impl ScriptedControlSocket {
+    /// Runs a command against one scripted answer and returns its output and the request line.
+    pub(super) fn run(command: [&str; 2], response: Vec<u8>, extra: &[&str]) -> (Output, Vec<u8>) {
+        let directory = private_credential_directory();
+        let runtime = tempfile::tempdir_in("/tmp").unwrap();
+        let socket_path = runtime.path().join("runner.sock");
+        let socket = Self::answering(&socket_path, response);
+        let config = write_status_config(&directory, &socket_path);
+        let mut args = command.to_vec();
+        args.extend_from_slice(&["--config", &config]);
+        args.extend_from_slice(extra);
+        let output = run_with_env(
+            &args,
+            &[(
+                "USEFUL_API_URL",
+                "https://cloud-control-must-not-be-read.example",
+            )],
+        );
+        (output, socket.request())
+    }
+
     /// Binds `path` and answers `response` to the first request line.
     pub(super) fn answering(path: &Path, response: Vec<u8>) -> Self {
         let listener = UnixListener::bind(path).unwrap();
@@ -743,17 +749,17 @@ fn sync_against_an_older_runner_says_it_must_be_restarted_on_this_release() {
     assert!(stderr.contains("useful runner serve"), "{stderr}");
 }
 
-const AGENT_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
+pub(super) const AGENT_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
 /// The Codex login Cloud delivers; its token is the sentinel no output may
 /// carry.
-const CODEX_MATERIAL: &str =
+pub(super) const CODEX_MATERIAL: &str =
     r#"{"auth_mode":"chatgpt","tokens":{"access_token":"agent-login-sentinel-5d1f7b"}}"#;
 const SENTINEL: &str = "agent-login-sentinel-5d1f7b";
-const CLAUDE_CODE_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
+pub(super) const CLAUDE_CODE_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
 /// The Claude Code token Cloud delivers, which no output may carry either.
-const CLAUDE_CODE_TOKEN: &str = "sk-ant-oat01-claude-code-sentinel-8e2a4c";
+pub(super) const CLAUDE_CODE_TOKEN: &str = "sk-ant-oat01-claude-code-sentinel-8e2a4c";
 
-fn private_json_answer(body: &serde_json::Value) -> Vec<u8> {
+pub(super) fn private_json_answer(body: &serde_json::Value) -> Vec<u8> {
     http_response_with_headers(
         "200 OK",
         Some("application/json"),
@@ -810,38 +816,49 @@ fn cloud_without_agent_logins(_request: &[u8]) -> Vec<u8> {
 /// Serves the runner's connection with a welcome that names
 /// `credential_mode`, none where it is `None`, and its agent-login requests
 /// from `agent_logins`, for as long as the test runs.
-fn serve_gateway_with_agent_logins(
+fn serve_gateway_with_agent_logins<Reply: Into<RunnerHttpReply>>(
     listener: TcpListener,
-    agent_logins: fn(&[u8]) -> Vec<u8>,
-    credential_mode: Option<&'static str>,
-) {
-    thread::spawn(move || {
+    agent_logins: impl Fn(&[u8]) -> Reply + Send + 'static,
+    credential_mode: watch::Receiver<Option<&'static str>>,
+) -> (oneshot::Sender<()>, thread::JoinHandle<()>) {
+    let (shutdown, mut shutting_down) = oneshot::channel();
+    let gateway = thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut sessions = JoinSet::new();
                 loop {
-                    let stream = accept_runner_connection_answering(&listener, &agent_logins).await;
-                    tokio::spawn(async move {
-                        let mut socket = accept_runner_socket(stream).await;
-                        let Some(Ok(Message::Text(hello))) = socket.next().await else {
-                            return;
-                        };
-                        let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
-                        let _ = socket.send(welcome_naming(credential_mode)).await;
-                        let _ = socket
-                            .send(cloud_observation_ack(
-                                hello["messageId"].as_str().unwrap(),
-                                hello["sequence"].as_u64().unwrap(),
-                            ))
-                            .await;
-                        while let Some(Ok(_)) = socket.next().await {}
-                    });
+                    tokio::select! {
+                        _ = &mut shutting_down => break,
+                        Some(session) = sessions.join_next() => session.unwrap(),
+                        stream = accept_runner_connection_answering(&listener, &agent_logins) => {
+                            let mut mode = credential_mode.clone();
+                            sessions.spawn(async move {
+                                let mut socket = accept_runner_socket(stream).await;
+                                let Some(hello) = socket.receive_frame().await else {
+                                    return;
+                                };
+                                let welcome = welcome_naming(*mode.borrow_and_update());
+                                let _ = socket.send(welcome).await;
+                                let _ = socket.acknowledge(&hello).await;
+                                // A mode change reconnects the live runner so it learns the new welcome.
+                                tokio::select! {
+                                    _ = mode.changed() => {},
+                                    () = async { while socket.receive_frame().await.is_some() {} } => {},
+                                }
+                            });
+                        }
+                    }
+                }
+                while let Some(session) = sessions.join_next().await {
+                    session.unwrap();
                 }
             });
     });
+    (shutdown, gateway)
 }
 
 /// Cloud's `welcome`, naming `credential_mode` where it is one.
@@ -858,13 +875,39 @@ fn welcome_naming(credential_mode: Option<&str>) -> Message {
 /// A live `useful runner serve` against a Cloud whose agent-login routes answer
 /// with `agent_logins`, asked once setup has run: `sync --json`, then
 /// `status` and the `credentials.readiness` doctor check.
-struct ServedRunner {
-    fixture: ServeStatusFixture,
-    home: tempfile::TempDir,
+struct RunnerObservation {
     sync: Output,
     status: Output,
     doctor: Output,
     serve_stderr: String,
+}
+
+/// A live runner with mutable HTTP replies and a welcome that can change at reconnect.
+pub(super) struct ServedRunner {
+    pub(super) fixture: ServeStatusFixture,
+    home: tempfile::TempDir,
+    _empty_path: tempfile::TempDir,
+    stderr: tempfile::NamedTempFile,
+    serve: Child,
+    mode: watch::Sender<Option<&'static str>>,
+    gateway: Option<(oneshot::Sender<()>, thread::JoinHandle<()>)>,
+}
+
+pub(super) fn clear_service_credentials(command: &mut Command) {
+    for variable in [
+        "CODEX_HOME",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "GH_TOKEN",
+        "GH_TOKEN_FILE",
+        "GITLAB_TOKEN",
+        "GITLAB_TOKEN_FILE",
+        "USEFUL_LINEAR_ACCESS_TOKEN",
+        "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
+    ] {
+        command.env_remove(variable);
+    }
 }
 
 impl ServedRunner {
@@ -874,40 +917,106 @@ impl ServedRunner {
 
     /// `against`, with Cloud's welcome naming `credential_mode`.
     fn welcomed(agent_logins: fn(&[u8]) -> Vec<u8>, credential_mode: Option<&'static str>) -> Self {
+        Self::start(agent_logins, credential_mode, |_, _| {})
+    }
+
+    pub(super) fn start<Reply: Into<RunnerHttpReply>>(
+        agent_logins: impl Fn(&[u8]) -> Reply + Send + 'static,
+        credential_mode: Option<&'static str>,
+        prepare: impl FnOnce(&Path, &mut Command),
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("ws://{}/v1/runner/connect", listener.local_addr().unwrap());
         let fixture = ServeStatusFixture::new(&endpoint);
+        let mut runner = Self::spawn(fixture, credential_mode, prepare);
+        runner.gateway = Some(serve_gateway_with_agent_logins(
+            listener,
+            agent_logins,
+            runner.mode.subscribe(),
+        ));
+        runner
+    }
+
+    pub(super) fn spawn(
+        fixture: ServeStatusFixture,
+        credential_mode: Option<&'static str>,
+        prepare: impl FnOnce(&Path, &mut Command),
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         // No coding agent's program is on the service's `PATH`, so a check
         // of a login gives no answer and never reaches a provider.
         let empty_path = tempfile::tempdir().unwrap();
-        serve_gateway_with_agent_logins(listener, agent_logins, credential_mode);
-        let mut serve = Command::new(crate::executable())
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let (mode, _) = watch::channel(credential_mode);
+        let mut command = Command::new(crate::executable());
+        command
             .args(["runner", "serve", "--config", &fixture.config])
             .env("OTEL_SDK_DISABLED", "true")
             .env("PATH", empty_path.path())
             .env("HOME", home.path())
-            .env_remove("CODEX_HOME")
-            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-            .env_remove("CLAUDE_CONFIG_DIR")
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let serve_stderr = serve.stderr.take().unwrap();
-        let stderr_reader = thread::spawn(move || {
-            let mut output = String::new();
-            let _ = BufReader::new(serve_stderr).read_to_string(&mut output);
-            output
-        });
+            .stderr(stderr.reopen().unwrap());
+        clear_service_credentials(&mut command);
+        prepare(home.path(), &mut command);
+        let serve = command.spawn().unwrap();
+        Self {
+            fixture,
+            home,
+            _empty_path: empty_path,
+            stderr,
+            serve,
+            mode,
+            gateway: None,
+        }
+    }
 
-        let sync = poll_until(
+    pub(super) fn sync(&self) -> Output {
+        poll_until(
             "sync against the live runner",
-            || run(&["runner", "sync", "--json", "--config", &fixture.config]),
+            || run(&["runner", "sync", "--json", "--config", &self.fixture.config]),
             |output| output.status.code() != Some(4),
+        )
+    }
+
+    pub(super) fn switch_mode(&self, mode: &'static str) {
+        self.mode.send(Some(mode)).unwrap();
+        poll_until(
+            "the runner reconnects and learns its new credential mode",
+            || self.status(),
+            |output| printed_credential_modes(&String::from_utf8_lossy(&output.stdout)) == [mode],
         );
-        let status = run(&["runner", "show", "--config", &fixture.config]);
+    }
+
+    pub(super) fn stderr(&self) -> String {
+        fs::read_to_string(self.stderr.path()).unwrap()
+    }
+
+    pub(super) fn status(&self) -> Output {
+        run(&["runner", "show", "--config", &self.fixture.config])
+    }
+
+    pub(super) fn signal_stop(&self) {
+        let pid = i32::try_from(self.serve.id()).unwrap();
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+    }
+
+    pub(super) fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        poll_until(
+            "runner serve to exit",
+            || self.serve.try_wait().unwrap(),
+            Option::is_some,
+        )
+        .unwrap()
+    }
+
+    fn observe(&mut self) -> RunnerObservation {
+        let sync = self.sync();
+        let status = self.status();
         let doctor = run(&[
             "runner",
             "doctor",
@@ -915,30 +1024,44 @@ impl ServedRunner {
             "credentials.readiness",
             "--json",
             "--config",
-            &fixture.config,
+            &self.fixture.config,
         ]);
-        serve.kill().unwrap();
-        serve.wait().unwrap();
-        let serve_stderr = stderr_reader.join().unwrap();
-        Self {
-            fixture,
-            home,
+        self.stop();
+        RunnerObservation {
             sync,
             status,
             doctor,
-            serve_stderr,
+            serve_stderr: self.stderr(),
         }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.serve.kill();
+        self.serve.wait().unwrap();
+        if let Some((shutdown, gateway)) = self.gateway.take() {
+            let _ = shutdown.send(());
+            let stopped = gateway.join();
+            if !thread::panicking() {
+                stopped.unwrap();
+            }
+        }
+    }
+}
+
+impl Drop for ServedRunner {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
 #[test]
 fn a_runner_with_nothing_authorized_passes_against_a_cloud_without_the_routes() {
-    let ServedRunner {
+    let RunnerObservation {
         sync,
         doctor,
         serve_stderr,
         ..
-    } = ServedRunner::against(cloud_without_agent_logins);
+    } = ServedRunner::against(cloud_without_agent_logins).observe();
 
     assert_eq!(
         sync.status.code(),
@@ -963,14 +1086,15 @@ fn a_runner_with_nothing_authorized_passes_against_a_cloud_without_the_routes() 
 
 #[test]
 fn installed_agent_logins_reach_their_files_and_no_output() {
-    let ServedRunner {
-        fixture,
-        home,
+    let mut runner = ServedRunner::against(cloud_with_agent_logins);
+    let RunnerObservation {
         sync,
         status,
         doctor,
         serve_stderr,
-    } = ServedRunner::against(cloud_with_agent_logins);
+    } = runner.observe();
+    let fixture = &runner.fixture;
+    let home = &runner.home;
 
     assert_eq!(
         sync.status.code(),
@@ -1092,13 +1216,14 @@ fn cloud_counting_credential_requests(request: &[u8]) -> Vec<u8> {
 // exits 0, its status prints the mode, and no login reaches its directory.
 #[test]
 fn a_runner_that_uses_only_its_host_asks_cloud_for_no_login() {
-    let ServedRunner {
-        fixture,
+    let mut runner = ServedRunner::welcomed(cloud_counting_credential_requests, Some("host"));
+    let RunnerObservation {
         sync,
         status,
         serve_stderr,
         ..
-    } = ServedRunner::welcomed(cloud_counting_credential_requests, Some("host"));
+    } = runner.observe();
+    let fixture = &runner.fixture;
 
     assert_eq!(
         sync.status.code(),
@@ -1265,19 +1390,11 @@ async fn serve_one_assignment(
     let (offer, prepare) = offer_and_prepare();
     let mut prepare = Some(prepare);
     let mut offered = false;
-    while let Some(Ok(Message::Text(frame))) = socket.next().await {
-        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    while let Some(frame) = socket.receive_frame().await {
         if frame["type"] == "hello" {
             socket.send(cloud_welcome()).await.unwrap();
         }
-        if let (Some(message_id), Some(sequence)) =
-            (frame["messageId"].as_str(), frame["sequence"].as_u64())
-        {
-            socket
-                .send(cloud_observation_ack(message_id, sequence))
-                .await
-                .unwrap();
-        }
+        socket.acknowledge(&frame).await.unwrap();
         if !offered {
             offered = true;
             socket.send(offer.clone()).await.unwrap();
@@ -1297,10 +1414,10 @@ async fn serve_one_assignment(
 /// Cloud whose routes answer as `routes` does, once that assignment has
 /// ended: the source route has no credential, so the admission is rejected.
 struct EndedGrantAssignment {
+    serve: ServeProcess,
     fixture: ServeStatusFixture,
     _home: tempfile::TempDir,
-    serve: std::process::Child,
-    stderr_reader: thread::JoinHandle<String>,
+    gateway: thread::JoinHandle<()>,
     token_file: PathBuf,
     /// What the token file held, and its mode, when the admission went on
     /// to ask for its source credential, the step after the grant tokens.
@@ -1334,7 +1451,7 @@ impl EndedGrantAssignment {
             }
             cloud(request)
         };
-        thread::spawn(move || {
+        let gateway = thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1342,29 +1459,26 @@ impl EndedGrantAssignment {
                 .block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let stream = accept_runner_connection_answering(&listener, &routes).await;
-                    tokio::spawn(serve_one_assignment(stream, rejected_sender));
                     // The runner's HTTP requests go on arriving on this listener.
-                    loop {
-                        drop(accept_runner_connection_answering(&listener, &routes).await);
+                    let brokers = async {
+                        loop {
+                            drop(accept_runner_connection_answering(&listener, &routes).await);
+                        }
+                    };
+                    tokio::select! {
+                        () = serve_one_assignment(stream, rejected_sender) => {},
+                        () = brokers => {},
                     }
                 });
         });
-        let mut serve = Command::new(crate::executable())
+        let mut command = Command::new(crate::executable());
+        command
             .args(["runner", "serve", "--config", &fixture.config])
             .env("OTEL_SDK_DISABLED", "true")
             .env("HOME", home.path())
             .env_remove("EXAMPLE_ACCESS_TOKEN")
-            .env_remove("EXAMPLE_ACCESS_TOKEN_FILE")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let serve_stderr = serve.stderr.take().unwrap();
-        let stderr_reader = thread::spawn(move || {
-            let mut output = String::new();
-            let _ = BufReader::new(serve_stderr).read_to_string(&mut output);
-            output
-        });
+            .env_remove("EXAMPLE_ACCESS_TOKEN_FILE");
+        let serve = ServeProcess::start(command, StandardInput::Null);
 
         let held_at_source = poll_until(
             "the admission's request for its source credential",
@@ -1377,10 +1491,10 @@ impl EndedGrantAssignment {
             Option::is_some,
         );
         Self {
+            serve,
             fixture,
             _home: home,
-            serve,
-            stderr_reader,
+            gateway,
             token_file,
             held_at_source,
             rejection,
@@ -1388,11 +1502,37 @@ impl EndedGrantAssignment {
     }
 
     /// Stops the runner and answers what it wrote to standard error.
-    fn stop(mut self) -> String {
-        self.serve.kill().unwrap();
-        self.serve.wait().unwrap();
-        self.stderr_reader.join().unwrap()
+    fn stop(self) -> String {
+        let stderr = self.serve.stop();
+        self.gateway.join().unwrap();
+        stderr
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ended_grant_assignment_stops_its_runner_on_unwind() {
+    use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+
+    use super::workflow_run::process_is_live;
+
+    let unwind = std::panic::catch_unwind(|| {
+        let served = EndedGrantAssignment::served(
+            cloud_issuing_a_github_token,
+            &grant_token_file(GITHUB_TOKEN_FILE),
+        );
+        let runner = Pid::from_raw(i32::try_from(served.serve.id()).unwrap()).unwrap();
+        assert!(process_is_live(runner), "runner {runner} was already gone");
+        std::panic::resume_unwind(Box::new(runner));
+    });
+    let runner = *unwind.unwrap_err().downcast::<Pid>().unwrap();
+    let leaked = process_is_live(runner);
+    if leaked {
+        // Reap a leaked runner before failing this test.
+        let _ = kill_process(runner, Signal::KILL);
+        waitpid(Some(runner), WaitOptions::empty()).unwrap();
+    }
+    assert!(!leaked, "runner {runner} survived the fixture unwind");
 }
 
 #[test]

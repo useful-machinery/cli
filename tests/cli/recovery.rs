@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -6,6 +7,7 @@ use std::process::Stdio;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value, json};
 
 use super::pi_installation::{COMPLETE_HELP, PiFixture};
 use super::poll_until;
@@ -304,7 +306,7 @@ fn durable_recovery_is_authoritative_before_handler_and_recheck_launch() {
     let run_directory = bundle.result("durability-boundaries");
     let output = isolated_command(&json_run_args(&bundle, &run_directory))
         .env("RECOVERY_STATE", run_directory.join("state.json"))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -699,6 +701,19 @@ fn exhaustion_remains_terminal_until_retry_starts_fresh_execution_one() {
     );
 }
 
+/// Whether the run's state records the first step's recovery handler as running.
+fn handler_is_running(run_directory: &Path) -> bool {
+    fs::read(run_directory.join("state.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|state| {
+            state
+                .pointer("/attempts/0/progress/steps/0/recovery/active/handlerState")
+                .and_then(serde_json::Value::as_str)
+                == Some("running")
+        })
+}
+
 #[test]
 fn active_status_reports_handler_kind_and_recheck_decision() {
     let source = "schemaVersion: 1\nsteps:\n  verify:\n    kind: cmd\n    recovery:\n      retries: 1\n      handler:\n        kind: cmd\n        command:\n          argv:\n            - /bin/sh\n            - -c\n            - |\n              set -eu\n              mkfifo handler-release\n              : > handler-ready\n              read -r ignored < handler-release\n              printf '%s' '{\"schemaVersion\":1,\"decision\":\"recheck\",\"summary\":\"The handler authorized a recheck.\",\"reason\":\"The status projection must retain this decision.\"}' > \"$USEFUL_RECOVERY_RESULT\"\n    command:\n      argv:\n        - /bin/sh\n        - -c\n        - |\n          set -eu\n          if [ ! -f first-target-failed ]; then\n            : > first-target-failed\n            exit 75\n          fi\n          mkfifo target-release\n          : > target-ready\n          read -r ignored < target-release\n";
@@ -707,25 +722,15 @@ fn active_status_reports_handler_kind_and_recheck_decision() {
     let child = isolated_command(&json_run_args(&bundle, &run_directory))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
 
     poll_until(
         "recovery handler status readiness",
         || {
-            let handler_running = fs::read(run_directory.join("state.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|state| {
-                    state
-                        .pointer("/attempts/0/progress/steps/0/recovery/active/handlerState")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|state| state == "running")
-                })
-                .unwrap_or(false);
             (
                 bundle.execution_root().join("handler-ready").exists(),
-                handler_running,
+                handler_is_running(&run_directory),
             )
         },
         |(ready, running)| *ready && *running,
@@ -793,12 +798,14 @@ fn cancellation_quiesces_the_ready_handler_and_publishes_no_recheck() {
     let child = isolated_command(&json_run_args(&bundle, &run_directory))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let ready = bundle.execution_root().join("recovery-handler-ready");
+    // The handler can be ready before the run records it running. The signal waits for that
+    // record, so the progress the interrupted run reports is the same on every run.
     poll_until(
         "recovery handler readiness",
-        || ready.exists(),
+        || ready.exists() && handler_is_running(&run_directory),
         |ready| *ready,
     );
 
@@ -1024,7 +1031,7 @@ steps:
     let run_directory = bundle.result(name);
     let output = isolated_command(&json_run_args(&bundle, &run_directory))
         .env("PATH", fixture_path_with_host_tools(&[pi.path_directory()]))
-        .output()
+        .candidate_output()
         .unwrap();
     (bundle, output)
 }
@@ -1073,4 +1080,410 @@ fn write_json(path: impl AsRef<Path>, value: &serde_json::Value) {
     let mut bytes = serde_json::to_vec_pretty(value).unwrap();
     bytes.push(b'\n');
     fs::write(path, bytes).unwrap();
+}
+
+fn failed_recovery_step(output: &std::process::Output) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "no terminal document ({error}); stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let step = terminal
+        .pointer("/result/steps/0")
+        .unwrap_or_else(|| panic!("no step result: {terminal}"));
+    assert_eq!(step["state"], "failed");
+    step.clone()
+}
+
+fn assert_command_handler_failure(step: &Value, phase: &str, cause: Value) {
+    let recovery = &step["recovery"];
+    let failure = json!({"phase": phase, "cause": cause});
+    assert_eq!(
+        recovery["termination"],
+        json!({"kind": "handler_failed", "round": 1, "handlerFailure": failure})
+    );
+    let rounds = recovery["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0]["handler"]["outcome"], "failed");
+    assert_eq!(rounds[0]["handler"]["failure"], failure);
+    let invocations = step["invocations"].as_array().unwrap();
+    assert_eq!(invocations.len(), 2);
+    assert_eq!(invocations[1]["role"], "recovery_handler");
+}
+
+fn give_up_decision(reason: &str) -> Value {
+    json!({"schemaVersion": 1, "decision": "gave_up", "summary": "Inspected", "reason": reason})
+}
+
+#[test]
+fn command_handler_classifies_result_files_and_decisions() {
+    let valid = give_up_decision("Unable to repair").to_string();
+    let oversized = format!("{valid}{}", " ".repeat(16 * 1024 + 1 - valid.len()));
+    let copy_result = r#"cat decision-input > "$USEFUL_RECOVERY_RESULT""#;
+    let file_rejections = [
+        (":", "result_missing", valid.as_bytes()),
+        (
+            r#"ln -s "$PWD/decision-input" "$USEFUL_RECOVERY_RESULT""#,
+            "result_symbolic_link",
+            valid.as_bytes(),
+        ),
+        (
+            r#"mkdir "$USEFUL_RECOVERY_RESULT""#,
+            "result_not_regular",
+            valid.as_bytes(),
+        ),
+        (copy_result, "result_too_large", oversized.as_bytes()),
+    ];
+
+    let long_summary = json!({
+        "schemaVersion": 1,
+        "decision": "gave_up",
+        "summary": "s".repeat(4097),
+        "reason": "r",
+    })
+    .to_string();
+    let long_reason = give_up_decision(&"é".repeat(4097)).to_string();
+    let decision_rejections: [(&str, &[u8]); 10] = [
+        ("invalid_utf8", &[0xff]),
+        ("invalid_json", b"{"),
+        ("duplicate_key", br#"{"schemaVersion":1,"schemaVersion":1,"decision":"gave_up","summary":"s","reason":"r"}"#),
+        ("unknown_field", br#"{"schemaVersion":1,"decision":"gave_up","summary":"s","reason":"r","extra":true}"#),
+        ("unsupported_schema_version", br#"{"schemaVersion":2,"decision":"gave_up","summary":"s","reason":"r"}"#),
+        ("unknown_decision", br#"{"schemaVersion":1,"decision":"retry","summary":"s","reason":"r"}"#),
+        ("empty_summary", br#"{"schemaVersion":1,"decision":"gave_up","summary":"","reason":"r"}"#),
+        ("summary_too_long", long_summary.as_bytes()),
+        ("empty_reason", br#"{"schemaVersion":1,"decision":"gave_up","summary":"s","reason":""}"#),
+        ("reason_too_long", long_reason.as_bytes()),
+    ];
+
+    let run_handler = |name: &str, handler: &str, input: &[u8]| {
+        let bundle = RunBundle::new(&format!(
+            r#"schemaVersion: 1
+steps:
+  verify:
+    kind: cmd
+    recovery:
+      retries: 2
+      handler:
+        kind: cmd
+        command:
+          argv: ["/bin/sh", "-c", {}]
+    command:
+      argv: [/bin/sh, -c, 'printf x >> target-runs; exit 75']
+"#,
+            serde_json::to_string(handler).unwrap()
+        ));
+        fs::write(bundle.execution_root().join("decision-input"), input).unwrap();
+        let output = run(&json_run_args(&bundle, &bundle.result(name)));
+        let step = failed_recovery_step(&output);
+        assert_eq!(step["detail"]["code"], "command_exit", "{name}");
+        assert_eq!(step["detail"]["exitCode"], 75, "{name}");
+        assert_eq!(
+            fs::read(bundle.execution_root().join("target-runs")).unwrap(),
+            b"x",
+            "{name}"
+        );
+        step
+    };
+
+    for (handler, code, input) in file_rejections {
+        let step = run_handler(code, handler, input);
+        assert_command_handler_failure(&step, "execution", json!({"code": code}));
+    }
+    for (kind, input) in decision_rejections {
+        let step = run_handler(kind, copy_result, input);
+        assert_command_handler_failure(
+            &step,
+            "execution",
+            json!({"code": "decision_invalid", "decisionRejection": kind}),
+        );
+    }
+
+    let reason = "é".repeat(3000);
+    let decision = give_up_decision(&reason).to_string();
+    let step = run_handler("unicode-reason", copy_result, decision.as_bytes());
+    let recovery = &step["recovery"];
+    assert_eq!(
+        recovery["termination"],
+        json!({"kind": "gave_up", "round": 1})
+    );
+    assert_eq!(recovery["rounds"][0]["handler"]["reason"], reason);
+}
+
+#[test]
+fn command_handler_receives_staged_context_and_target_cwd_with_narrowed_environment_and_eof() {
+    use std::path::Component;
+
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [TEST_RECOVERY_SHARED, TEST_RECOVERY_TARGET_ONLY]
+steps:
+  verify:
+    kind: cmd
+    cwd: target
+    recovery:
+      retries: 2
+      handler:
+        kind: cmd
+        environmentPassthrough: [TEST_RECOVERY_SHARED]
+        command:
+          argv:
+            - /bin/sh
+            - -ec
+            - |
+              printf '%s\n' "$TEST_RECOVERY_SHARED" "${TEST_RECOVERY_TARGET_ONLY-unset}" > handler-env
+              if IFS= read -r line; then exit 81; fi
+              printf '%s\n' "$USEFUL_RECOVERY_CONTEXT" "$USEFUL_RECOVERY_RESULT" > staged-paths
+              cp "$USEFUL_RECOVERY_CONTEXT" observed-context.json
+              cp -R "${USEFUL_RECOVERY_CONTEXT%/*}" observed-attachments
+              cat decision-input > "$USEFUL_RECOVERY_RESULT"
+    command:
+      argv:
+        - /bin/sh
+        - -ec
+        - |
+          printf '%s\n' "$TEST_RECOVERY_SHARED" "$TEST_RECOVERY_TARGET_ONLY" > target-env
+          printf target-out
+          printf target-err >&2
+          exit 75
+"#,
+    );
+    let target = bundle.execution_root().join("target");
+    fs::create_dir(&target).unwrap();
+    write_json(
+        target.join("decision-input"),
+        &give_up_decision("Unable to repair"),
+    );
+    let tmpdir = bundle.initial_cwd().join("staging");
+    fs::create_dir(&tmpdir).unwrap();
+    let stdin_path = bundle.initial_cwd().join("stdin");
+    fs::write(&stdin_path, b"input for the CLI only\n").unwrap();
+    let output = isolated_command(&json_run_args(&bundle, &bundle.result("handler-staging")))
+        .env("TEST_RECOVERY_SHARED", "shared")
+        .env("TEST_RECOVERY_TARGET_ONLY", "target-only")
+        .env("TMPDIR", &tmpdir)
+        .stdin(fs::File::open(stdin_path).unwrap())
+        .candidate_output()
+        .unwrap();
+    let step = failed_recovery_step(&output);
+    let recovery = &step["recovery"];
+    assert_eq!(
+        recovery["termination"],
+        json!({"kind": "gave_up", "round": 1})
+    );
+    assert_eq!(
+        fs::read(target.join("target-env")).unwrap(),
+        b"shared\ntarget-only\n"
+    );
+    assert_eq!(
+        fs::read(target.join("handler-env")).unwrap(),
+        b"shared\nunset\n"
+    );
+    let context = read_json(target.join("observed-context.json"));
+    let [stdout_path, stderr_path] = [0, 1].map(|index| {
+        let path = context["diagnostics"][index]["path"].as_str().unwrap();
+        assert!(!path.is_empty());
+        assert!(
+            Path::new(path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        );
+        path
+    });
+    let attachments = target.join("observed-attachments");
+    assert_eq!(
+        fs::read(attachments.join(stdout_path)).unwrap(),
+        b"target-out"
+    );
+    assert_eq!(
+        fs::read(attachments.join(stderr_path)).unwrap(),
+        b"target-err"
+    );
+    let invocation = &recovery["rounds"][0]["failedExecution"]["invocationId"];
+    assert!(invocation.is_u64());
+    assert_eq!(
+        context,
+        json!({
+            "schemaVersion": 1,
+            "target": {"id": "verify", "kind": "cmd", "failurePolicy": "required"},
+            "recoveryRound": 1,
+            "maxRecoveryRounds": 2,
+            "failedExecution": {
+                "executionNumber": 1,
+                "invocationId": invocation,
+                "phase": "execution",
+                "cause": {"kind": "command_exit", "exitCode": 75},
+            },
+            "priorRounds": [],
+            "diagnostics": [
+                {"kind": "command_stdout", "mediaType": "application/octet-stream", "byteCount": 10, "trust": "untrusted", "path": stdout_path},
+                {"kind": "command_stderr", "mediaType": "application/octet-stream", "byteCount": 10, "trust": "untrusted", "path": stderr_path},
+            ],
+        })
+    );
+    let paths = fs::read_to_string(target.join("staged-paths")).unwrap();
+    let paths: Vec<_> = paths.lines().map(Path::new).collect();
+    assert_eq!(paths.len(), 2);
+    assert_ne!(paths[0], paths[1]);
+    let tmpdir = tmpdir.canonicalize().unwrap();
+    for path in paths {
+        assert!(path.starts_with(&tmpdir), "{}", path.display());
+        assert_eq!(
+            path.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+}
+
+#[test]
+fn command_handler_refuses_cwd_escaping_the_execution_root() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  verify:
+    kind: cmd
+    recovery:
+      retries: 2
+      handler:
+        kind: cmd
+        cwd: escape
+        command:
+          argv: [/bin/sh, -c, 'printf escaped > handler-ran']
+    command:
+      argv: [/bin/sh, -c, 'exit 75']
+"#,
+    );
+    let outside = bundle.initial_cwd().join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, bundle.execution_root().join("escape")).unwrap();
+    let output = run(&json_run_args(
+        &bundle,
+        &bundle.result("handler-cwd-escape"),
+    ));
+    let step = failed_recovery_step(&output);
+    assert_command_handler_failure(
+        &step,
+        "start",
+        json!({"code": "working_directory_unavailable"}),
+    );
+    assert!(!outside.join("handler-ran").exists());
+}
+
+#[test]
+fn command_handler_receives_projected_pi_failure_causes() {
+    let assistant = json!({
+        "role": "assistant",
+        "content": [],
+        "api": "fixture-api",
+        "provider": "fixture-provider",
+        "model": "fixture-model",
+        "usage": {
+            "input": 1, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 1,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+        },
+        "stopReason": "error",
+        "errorMessage": "provider payload that stays out of the recovery context",
+        "timestamp": 2,
+        "diagnostics": [{"type": "provider", "timestamp": 2, "error": {
+            "message": "provider rate limit reached", "code": "rate_limit", "status": 429,
+        }}],
+    });
+    let cases = [
+        (
+            "start",
+            "printf '%s\\n' '{}'".to_owned(),
+            json!({
+                "kind": "agent_failure", "code": "harness_start_failed", "rejectionReason": "session_header_invalid",
+            }),
+        ),
+        (
+            "protocol",
+            "session; printf '%s\\n' '{\"type\":\"agent_start\"}'; session".to_owned(),
+            json!({
+                "kind": "agent_failure", "code": "harness_protocol_failed", "rejectionReason": "session_event_repeated",
+            }),
+        ),
+        (
+            "rate-limit",
+            format!(
+                "session; printf '%s\\n' '{}' '{}' '{}' '{}' '{}' '{}' '{}'",
+                json!({"type": "agent_start"}),
+                json!({"type": "turn_start"}),
+                json!({"type": "message_start", "message": assistant}),
+                json!({"type": "message_end", "message": assistant}),
+                json!({"type": "turn_end", "message": assistant, "toolResults": []}),
+                json!({"type": "agent_end", "messages": [assistant], "willRetry": false}),
+                json!({"type": "agent_settled"}),
+            ),
+            json!({
+                "kind": "agent_failure", "code": "harness_failed", "harnessError": "rate_limited", "httpStatus": 429,
+            }),
+        ),
+    ];
+    for (name, script, cause) in cases {
+        let bundle = RunBundle::new(
+            r#"schemaVersion: 1
+agentProfiles:
+  local:
+    harness:
+      kind: pi
+      config:
+        model: fixture/model
+        thinking: off
+steps:
+  verify:
+    kind: agent
+    agent:
+      profile: local
+      systemPrompt: system.md
+      message:
+        text:
+          - file: message.md
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        command:
+          argv:
+            - /bin/sh
+            - -ec
+            - |
+              cp "$USEFUL_RECOVERY_CONTEXT" observed-context.json
+              cat decision-input > "$USEFUL_RECOVERY_RESULT"
+"#,
+        );
+        bundle.write_source("message.md", "Run the check.");
+        bundle.write_source("system.md", "You run fixture checks.");
+        write_json(
+            bundle.execution_root().join("decision-input"),
+            &give_up_decision("Unable to repair"),
+        );
+        let session = r#"session() { printf '{"type":"session","version":3,"id":"00000000-0000-4000-8000-000000000004","timestamp":"2026-07-30T12:00:00Z","cwd":"%s"}\n' "$PWD"; }"#;
+        let pi = PiFixture::with_execution(
+            "0.84.2",
+            COMPLETE_HELP,
+            true,
+            &format!("{session}\n{script}"),
+        );
+        let output = isolated_command(&json_run_args(&bundle, &bundle.result(name)))
+            .env("PATH", fixture_path_with_host_tools(&[pi.path_directory()]))
+            .candidate_output()
+            .unwrap();
+        let step = failed_recovery_step(&output);
+        assert_eq!(
+            step["recovery"]["termination"]["kind"], "gave_up",
+            "{name}: {step}"
+        );
+        let context = read_json(bundle.execution_root().join("observed-context.json"));
+        assert_eq!(context["target"]["kind"], "agent", "{name}");
+        assert_eq!(context["failedExecution"]["cause"], cause, "{name}");
+    }
 }

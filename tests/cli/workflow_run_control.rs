@@ -1,12 +1,15 @@
+use crate::CandidateCommand;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use super::poll_until;
 use rustix::process::{Pid, Signal, kill_process};
 
+#[cfg(target_os = "linux")]
+use super::terminal::TerminalSession;
 use super::workflow_continue::{
     COMMAND_TREE_ROOT, FAN_OUT_TREE_ROOT, WAIT_TREE_ROOT, append_control, attempt_count, chained,
     completed, control, decide, decide_each, fan_out_tree, host_check_tree, host_waiting_run,
@@ -19,10 +22,9 @@ use super::workflow_run::{
     RunBundle, TreeBundle, assert_usage_error, isolated_command, progress_position,
     progress_records, run_record, tree_rejection, workflow_run_schema,
 };
-#[cfg(target_os = "linux")]
-use super::workflow_run::{open_tui_pty, spawn_tui_run};
 use super::workflow_run_list::shown_plain;
-use super::workflow_status::show_error;
+use super::workflow_status::{RunFileDamage, run_files, show_error, status_schema};
+use super::workflow_view::{assert_view_error, json_view_error, workflow_view_schema};
 
 /// The login name every control command in these tests runs as.
 pub(super) const OPERATOR: &str = "control-operator";
@@ -38,7 +40,9 @@ pub(super) fn run_control(
     run: impl AsRef<std::ffi::OsStr>,
     args: &[&str],
 ) -> Output {
-    control_command(home, leaf, run, args).output().unwrap()
+    control_command(home, leaf, run, args)
+        .candidate_output()
+        .unwrap()
 }
 
 /// The command `run_control` runs, to spawn.
@@ -188,7 +192,7 @@ fn failed_control_run(name: &str) -> (RunBundle, PathBuf) {
     let run = bundle.result(name);
     let mut initial = bundle.args(&run);
     initial.insert(initial.len() - 1, "--json".to_owned());
-    let output = isolated_command(&initial).output().unwrap();
+    let output = isolated_command(&initial).candidate_output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     (bundle, fs::canonicalize(run).unwrap())
 }
@@ -218,7 +222,7 @@ fn retry_and_resume_refuse_a_damaged_state_or_local_run_file_naming_it() {
         .arg(&run)
         .args(["--from", "fail"])
         .env("USER", OPERATOR)
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -286,7 +290,7 @@ fn retry_refuses_a_pending_publication_it_cannot_finish() {
                 .arg(&run)
                 .args(["--from", "fail"])
                 .env("USER", OPERATOR)
-                .output()
+                .candidate_output()
                 .unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
@@ -321,11 +325,16 @@ fn a_held_run_reads_active_until_its_holder_releases_or_is_killed() {
         json(&output)
     };
     let await_release = || {
-        poll_until("the run to show released ownership", show, |status| {
-            status["recovery"]["status"]
-                .as_str()
-                .is_some_and(|state| state != "active")
-        });
+        crate::poll_candidate(
+            "the run to show released ownership",
+            || control_command(None, "show", &run, &[]),
+            |output| {
+                assert_eq!(output.status.code(), Some(0), "{output:?}");
+                json(output)["recovery"]["status"]
+                    .as_str()
+                    .is_some_and(|state| state != "active")
+            },
+        );
     };
     let before = read_records();
     assert!(!crate::run_is_owned(&run));
@@ -455,6 +464,142 @@ fn answers_accumulate_until_every_question_is_answered() {
         serde_json::json!({"q1": "yes", "q2": "no"})
     );
     assert_eq!(terminal["wait"]["kind"], "approval", "{terminal}");
+}
+
+#[test]
+fn numbered_answers_complete_legacy_and_mixed_question_lists() {
+    for (questions, ids) in [
+        (
+            serde_json::json!([
+                {"question": "First question?", "default": "first default"},
+                {"question": "Second question?", "default": "second default"},
+            ]),
+            &["1", "2"][..],
+        ),
+        (
+            serde_json::json!([
+                "A plain question?",
+                {"id": 7, "text": "A question with a numeric id?"},
+                {"id": "named", "text": "A question with a string id?"},
+                {"default": "last default"},
+            ]),
+            &["1", "2", "named", "4"][..],
+        ),
+    ] {
+        let bundle = wait_tree_with_json_questions(&questions);
+        let (run, terminal) = waiting_run(&bundle, "numbered", "blocked");
+        assert_eq!(terminal["wait"]["payload"]["questions"], questions);
+        if ids.contains(&"named") {
+            let output = run_control(None, "answer", &run, &["--question", "3", "--text", "x"]);
+            refused(&output, "answer", "question_unknown");
+            assert_eq!(control_count(&run), 0);
+        }
+
+        let mut answers = serde_json::Map::new();
+        for (index, id) in ids.iter().rev().enumerate() {
+            let text = format!("answer to {id}");
+            let output = run_control(
+                None,
+                "answer",
+                &run,
+                &["--question", id, "--text", &text, "--record-only"],
+            );
+            let document = recorded(&output, "answer", &run);
+            let control = control_file(&run, &document);
+            answers.insert((*id).to_owned(), serde_json::json!(text));
+            assert_eq!(control["payload"]["question"], *id);
+            assert_eq!(control["payload"]["answers"], serde_json::json!(answers));
+            assert_eq!(control["payload"]["complete"], index + 1 == ids.len());
+        }
+        assert_eq!(attempt_count(&run), 1);
+        decide(&bundle, "design", "planned");
+        decide(&bundle, "review", "approve");
+        let resumed = completed(&resume(&run));
+        assert_eq!(resumed["wait"]["kind"], "approval", "{resumed}");
+        assert_eq!(
+            read_json(&bundle.execution_root().join("seen-answers")),
+            serde_json::json!(answers)
+        );
+    }
+}
+
+#[test]
+fn controls_are_private_and_a_corrupt_control_blocks_the_next_answer() {
+    let bundle = wait_tree_with_json_questions(&serde_json::json!([
+        {"id": "first", "text": "First question?"},
+        {"id": "second", "text": "Second question?"},
+    ]));
+    let (run, _) = waiting_run(&bundle, "corrupt-control", "blocked");
+    let output = run_control(
+        None,
+        "answer",
+        &run,
+        &["--question", "first", "--text", "one"],
+    );
+    let document = recorded(&output, "answer", &run);
+    let controls = run.join("controls");
+    let path = run.join(document["control"]["path"].as_str().unwrap());
+    assert_eq!(
+        fs::metadata(&controls).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+
+    let before = fs::read(run.join("run.json")).unwrap();
+    let corrupt = controls.join("0002-answer.json");
+    fs::write(&corrupt, b"{").unwrap();
+    fs::set_permissions(&corrupt, fs::Permissions::from_mode(0o600)).unwrap();
+    let rejected = run_control(
+        None,
+        "answer",
+        &run,
+        &["--question", "second", "--text", "two"],
+    );
+    refused(&rejected, "answer", "run_directory_invalid");
+    assert_eq!(control_count(&run), 2);
+    assert_eq!(fs::read(run.join("run.json")).unwrap(), before);
+    assert_eq!(attempt_count(&run), 1);
+}
+
+#[test]
+fn a_damaged_wait_record_refuses_every_control_and_writes_nothing() {
+    let published = PublishedWaitTree::new();
+    let (run, _, _) = published.run("blocked");
+    let current_wait = run.join("wait.json");
+    for damage in [
+        RunFileDamage::Truncated,
+        RunFileDamage::UnknownMember,
+        RunFileDamage::UnknownWaitKind,
+        RunFileDamage::Symlink,
+    ] {
+        damage.with(&current_wait, || {
+            let before = run_files(&run);
+            for (verb, args) in [
+                ("answer", &["--text", "answer"][..]),
+                ("approve", &[][..]),
+                ("hand-back", &["--notes", "try again"][..]),
+                ("cancel", &[][..]),
+            ] {
+                refused(
+                    &run_control(None, verb, &run, args),
+                    verb,
+                    "run_directory_invalid",
+                );
+            }
+            assert_eq!(resume(&run).status.code(), Some(1), "{damage:?}");
+            assert!(run_files(&run) == before, "{damage:?}: run files changed");
+        });
+    }
+
+    let archived_wait = run.join("attempts/000001/wait.json");
+    RunFileDamage::Truncated.with(&archived_wait, || {
+        assert_view_error(
+            &json_view_error(&run),
+            &workflow_view_schema(),
+            "published_result_invalid",
+            None,
+        );
+    });
 }
 
 // `answer` with no `--question` answers the one open question, and an answer that completes
@@ -767,6 +912,16 @@ fn a_stop_parks_a_run_until_it_is_lifted() {
     let wait = &parked["wait"];
     assert_eq!(wait["kind"], "stop", "{parked}");
     assert_eq!(wait["step"], serde_json::json!(["review"]));
+    let recorded_wait = read_json(&run.join("wait.json"));
+    assert_eq!(&recorded_wait, wait);
+    assert_eq!(
+        recorded_wait["rule"],
+        serde_json::json!({
+            "source": "um",
+            "event": ["control.lift"],
+            "where": "event.run == run.id and event.payload.before == wait.then and event.payload.stop == wait.payload.at",
+        })
+    );
 
     let output = run_control(None, "unpause", &run, &[]);
     let document = recorded(&output, "unpause", &run);
@@ -821,7 +976,7 @@ fn a_stop_parks_a_run_until_it_is_lifted() {
     let terminal = completed(
         &isolated_command(&args)
             .env("USER", OPERATOR)
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
@@ -999,7 +1154,7 @@ fn cancel_and_release_end_and_release_runs() {
 
 /// Kills the `useful` process it holds if a test leaves it running, and lets a held step go.
 pub(super) struct LiveRun {
-    pub(super) process: Child,
+    pub(super) process: crate::BufferedCandidate,
     pub(super) release: PathBuf,
 }
 
@@ -1028,13 +1183,15 @@ impl LiveRun {
         if let Some(mut pipe) = self.process.stdout.take() {
             pipe.read_to_end(&mut stdout).unwrap();
         }
-        Output {
+        let output = Output {
             status: self.process.wait().unwrap(),
             stdout,
             stderr: stderr
                 .map(|reader| reader.join().unwrap())
                 .unwrap_or_default(),
-        }
+        };
+        self.process.record(&output);
+        output
     }
 }
 
@@ -1082,13 +1239,13 @@ pub(super) fn live_run_held_at_design(bundle: &TreeBundle, name: &str) -> (LiveR
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_buffered()
             .unwrap(),
         release: execution.join("release-design"),
     };
     poll_until(
         "the live run's held step",
-        || execution.join("held-design").exists() && crate::run_is_owned(&destination),
+        || execution.join("held-design").exists() && crate::probe_run_ownership(&destination),
         |held| *held,
     );
     (live, fs::canonicalize(&destination).unwrap())
@@ -1183,7 +1340,7 @@ fn withdraw_ends_a_live_run_after_its_running_stage() {
         bundle.execution_root().to_str().unwrap().to_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     let terminal = completed(&retried);
     assert_eq!(terminal["wait"]["kind"], "approval", "{terminal}");
@@ -1251,7 +1408,7 @@ fn a_withdraw_while_a_command_prepares_an_attempt_reads_only_what_it_honors() {
             bundle.execution_root().to_str().unwrap().to_owned(),
             "--json".to_owned(),
         ])
-        .output()
+        .candidate_output()
         .unwrap()
     };
     let withdrawn = retry();
@@ -1672,7 +1829,7 @@ fn a_withdraw_refused_credentials_across_release_appends_nothing() {
         .point(&mut command)
         .env("USER", OPERATOR)
         .env_remove("LINEAR_API_KEY")
-        .output()
+        .candidate_output()
         .unwrap();
     refused(&output, "cancel", "mirror_credentials_unavailable");
     assert_eq!(control_count(&run), 0);
@@ -1739,7 +1896,7 @@ fn withdrawn_at_the_lock(bundle: &TreeBundle, run: &Path, between: impl FnOnce()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     poll_until(
         "the withdraw's inspection",
@@ -1836,7 +1993,7 @@ fn withdraw_at_lock_gate(
         command.env_remove("LINEAR_API_KEY");
     }
     LiveRun {
-        process: command.spawn().unwrap(),
+        process: command.spawn_buffered().unwrap(),
         release: gate.to_owned(),
     }
 }
@@ -1844,10 +2001,10 @@ fn withdraw_at_lock_gate(
 /// `useful workflow run cancel AUTO-1 --control withdraw` of the run a live process holds, once
 /// it answers `recorded`: the run directory.
 fn withdrawn_live(tree: &EngineeringWaitTree, stub: &LinearStub) -> PathBuf {
-    let output = poll_until(
+    let output = crate::poll_candidate(
         "the live run's withdraw",
         || {
-            tree.run(
+            tree.command(
                 stub,
                 &["cancel", "AUTO-1", "--control", "withdraw", "--json"],
             )
@@ -1928,9 +2085,9 @@ fn resume_ends_an_abandoned_run_whose_withdrawal_is_pending() {
     fs::write(&live.release, "").unwrap();
 
     // Until the orphaned step process ends, the attempt's ownership is unproven.
-    let output = poll_until(
+    let output = crate::poll_candidate(
         "the abandoned run's resume",
-        || resume(&run),
+        || super::workflow_continue::resume_command(&run),
         |output| output.status.code() == Some(0),
     );
     let terminal = completed(&output);
@@ -1941,6 +2098,103 @@ fn resume_ends_an_abandoned_run_whose_withdrawal_is_pending() {
     assert_eq!(record["attempts"], 1, "{record}");
     assert_eq!(attempt_count(&run), 1);
     assert_eq!(control_count(&run), 1);
+}
+
+#[test]
+fn a_refused_continuation_of_an_abandoned_run_writes_nothing() {
+    let bundle = wait_tree();
+    decide(&bundle, "review", "approve");
+    let (mut live, run) = live_run_held_at_design(&bundle, "abandoned-invalid-selection");
+    live.process.kill().unwrap();
+    live.process.wait().unwrap();
+    fs::remove_file(bundle.execution_root().join("hold-design")).unwrap();
+    fs::write(&live.release, "").unwrap();
+    let before = records(&run);
+
+    let output = run_control(None, "retry", &run, &["--from", "missing"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let rejection = json(&output);
+    assert!(workflow_run_schema().is_valid(&rejection), "{rejection}");
+    assert_eq!(rejection["outcome"], "rejected", "{rejection}");
+    assert_eq!(
+        rejection["diagnostics"][0]["code"], "continuation_definition_invalid",
+        "{rejection}"
+    );
+    assert_eq!(
+        rejection["diagnostics"][0]["location"],
+        serde_json::json!({"kind": "from_step", "id": "missing"})
+    );
+    assert_eq!(records(&run), before);
+    assert_eq!(attempt_count(&run), 1);
+    assert!(run.join("attempts/000001").is_dir());
+    let shown = status_document(&run);
+    assert_eq!(shown["attempts"][0]["number"], 1, "{shown}");
+    assert_eq!(shown["attempts"][0]["state"], "running", "{shown}");
+
+    let output = resume(&run);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2, "{terminal}");
+    let status = status_document(&run);
+    let predecessor = &status["state"]["attempts"][0];
+    let successor = &status["state"]["attempts"][1];
+    assert_eq!(predecessor["state"], "interrupted", "{status}");
+    assert_eq!(
+        predecessor["settlementSnapshot"]["settledBy"], "abandonment_recovery",
+        "{status}"
+    );
+    assert_eq!(successor["continuation"]["reason"], "resume", "{status}");
+    assert_eq!(
+        successor["continuation"]["fromSteps"],
+        serde_json::json!(["design"]),
+        "{status}"
+    );
+}
+
+#[cfg_attr(
+    not(feature = "candidate-checkpoints"),
+    ignore = "requires workflow qualification checkpoints"
+)]
+#[test]
+fn a_continuation_refused_at_the_lock_keeps_the_withdrawal_pending() {
+    let bundle = wait_tree();
+    let (mut live, run) = live_run_held_at_design(&bundle, "abandoned-locked-withdrawal");
+    recorded(
+        &run_control(None, "cancel", &run, &WITHDRAW),
+        "cancel",
+        &run,
+    );
+    live.process.kill().unwrap();
+    live.process.wait().unwrap();
+    fs::write(&live.release, "").unwrap();
+
+    let holder = crate::HeldRuns::hold(&[&run]);
+    let before = run_files(&run);
+    for (leaf, args) in [
+        ("retry", &["--from", "design"][..]),
+        ("retry", &["--from", "missing"][..]),
+        ("retry", &["--all"][..]),
+        ("resume", &[][..]),
+    ] {
+        let output = run_control(None, leaf, &run, args);
+        assert_eq!(output.status.code(), Some(1), "{leaf} {args:?}: {output:?}");
+        let rejection = json(&output);
+        assert_eq!(
+            rejection["diagnostics"][0]["code"], "run_locked",
+            "{rejection}"
+        );
+        assert!(run_files(&run) == before, "{leaf} {args:?} changed the run");
+    }
+    assert_eq!(control_count(&run), 1);
+    let status = status_document(&run);
+    assert_eq!(status["attempts"][0]["state"], "running", "{status}");
+    drop(holder);
+
+    let output = crate::poll_candidate(
+        "the abandoned run's resume after the hold",
+        || control_command(None, "resume", &run, &[]),
+        |output| output.status.success(),
+    );
+    ended_withdrawn_unattempted(&output, "resume", &run);
 }
 
 // A withdrawal the live process never honored ends the run when the abandoned attempt is
@@ -1966,9 +2220,9 @@ fn retry_ends_an_abandoned_run_whose_withdrawal_is_pending() {
     ];
 
     // Until the orphaned step process ends, the attempt's ownership is unproven.
-    let output = poll_until(
+    let output = crate::poll_candidate(
         "the abandoned run's retry",
-        || run_control(None, "retry", &run, &retry),
+        || control_command(None, "retry", &run, &retry),
         |output| output.status.code() == Some(0),
     );
     ended_withdrawn_unattempted(&output, "retry", &run);
@@ -2031,7 +2285,7 @@ fn held_at_begin_gate(run: &Path, leaf: &str, args: &[&str], gate: &Path) -> Liv
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn()
+                .spawn_buffered()
                 .unwrap();
             poll_until(
                 &format!("the {leaf}'s seam or exit"),
@@ -2103,9 +2357,9 @@ fn ends_an_abandoned_run(args: &[&str], event: &str, outcome: &str) {
 
     // The orphaned step process ends first; until it does, the attempt's ownership is
     // unproven and the command fails without recording anything.
-    let output = poll_until(
+    let output = crate::poll_candidate(
         &format!("the abandoned run's {leaf}"),
-        || run_control(None, leaf, &run, args),
+        || control_command(None, leaf, &run, args),
         |output| output.status.code() == Some(0),
     );
     let document = recorded_as(&output, leaf, outcome, &run);
@@ -2229,7 +2483,9 @@ impl PublishedWaitTree {
 
     /// `useful workflow run create` of `definition` under this home with `args` as `OPERATOR`.
     pub(super) fn create_in(&self, definition: &str, args: &[&str]) -> Output {
-        self.create_command(definition, args).output().unwrap()
+        self.create_command(definition, args)
+            .candidate_output()
+            .unwrap()
     }
 
     /// The command `create_in` runs, to spawn.
@@ -2411,7 +2667,7 @@ fn control_commands_address_a_run_by_its_id() {
     );
     let destination = closure.result("closure");
     let created = isolated_command(&closure.args(&destination))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(created.status.success(), "{created:?}");
     let output = run_control(
@@ -2675,13 +2931,13 @@ fn a_restart_moves_a_waiting_subject_to_the_current_revision() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_buffered()
         .unwrap(),
         release: execution.join("release-merge"),
     };
     poll_until(
         "the successor's held merge",
-        || execution.join("held-merge").exists() && crate::run_is_owned(successor),
+        || execution.join("held-merge").exists() && crate::probe_run_ownership(successor),
         |held| *held,
     );
     let before = (records(predecessor), records(successor));
@@ -3051,7 +3307,7 @@ fn a_restart_sets_text_inputs_of_the_current_revision() {
     ])
     .env("USEFUL_HOME", published.home.path())
     .env("USER", OPERATOR)
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(
         subject_binding.status.code(),
@@ -3301,7 +3557,7 @@ fn an_upgrade_of_a_run_the_home_lacks_is_not_found_and_asks_no_cloud() {
         {
             command.env(name, value);
         }
-        let output = command.output().unwrap();
+        let output = command.candidate_output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3352,7 +3608,7 @@ fn approval_prevents_upgrade(pause_after_inspection: bool) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap();
         poll_until(
             "the upgrade's inspection",
@@ -3594,7 +3850,7 @@ fn a_restart_at_a_fan_out_waiting_past_its_first_element_advises_upgrade() {
 /// A root whose `design` stage child plans and then routes, and whose physically failed
 /// child waits for a repair at `design` itself (SC-CONTINUE-10). `design` maps the resolving
 /// control's `notes`, and the root exports the child's `plan`.
-const STAGE_TREE_ROOT: &str = "schemaVersion: 1
+pub(super) const STAGE_TREE_ROOT: &str = "schemaVersion: 1
 programs: [bin]
 outcomes: [landed, failed]
 steps:
@@ -3831,7 +4087,7 @@ case \"$1\" in
 esac
 ";
 
-fn stage_tree(root: &str) -> TreeBundle {
+pub(super) fn stage_tree(root: &str) -> TreeBundle {
     let bundle = TreeBundle::new(root);
     bundle.write_source("design.yaml", STAGE_TREE_DESIGN);
     bundle.write_source("merge.yaml", STAGE_TREE_MERGE);
@@ -3896,7 +4152,7 @@ fn host_stage_tree(root: &str) -> TreeBundle {
 /// fails at `plan`, the step its one export `plan` reads: `route`, which writes the child's
 /// verdict, is blocked behind it. The stage declares `outcome` and `plan` and commits
 /// `outcome` alone.
-fn unexported_stage_tree() -> TreeBundle {
+pub(super) fn unexported_stage_tree() -> TreeBundle {
     let bundle = TreeBundle::new(
         "schemaVersion: 1
 outcomes: [landed, failed]
@@ -3997,7 +4253,7 @@ fn a_repair_wait_of_a_workflow_with_finalizers_publishes_no_finalization_and_run
     let marker = bundle.execution_root().join("cleanup.txt");
     let destination = bundle.result("wait-before-finalization");
     let output = isolated_command(&bundle.args(&destination))
-        .output()
+        .candidate_output()
         .unwrap();
     let waiting = completed(&output);
     assert_eq!(waiting["outcome"], "waiting", "{waiting}");
@@ -4013,7 +4269,7 @@ fn a_repair_wait_of_a_workflow_with_finalizers_publishes_no_finalization_and_run
     let mut plain_args = bundle.args(&bundle.result("plain-wait-before-finalization"));
     let format = plain_args.iter_mut().find(|arg| *arg == "--json").unwrap();
     *format = "--plain".to_owned();
-    let plain = isolated_command(&plain_args).output().unwrap();
+    let plain = isolated_command(&plain_args).candidate_output().unwrap();
     assert!(plain.status.success(), "{plain:?}");
     let summary = String::from_utf8(plain.stdout).unwrap();
     assert!(summary.contains("ordinary phase"), "{summary}");
@@ -4032,7 +4288,7 @@ fn a_continued_attempt_of_a_workflow_with_finalizers_publishes_no_finalization()
     let bundle = finalizing_stage_tree("{then: design, limit: 1, else: exit.failed}", "exit 1");
     let destination = bundle.result("continue-before-finalization");
     let output = isolated_command(&bundle.args(&destination))
-        .output()
+        .candidate_output()
         .unwrap();
     let documents = chained(&output);
     assert_eq!(documents.len(), 2, "{documents:?}");
@@ -4077,7 +4333,7 @@ fn stage_waiting_on(
     let terminal = completed(
         &isolated_command(&bundle.args(&destination))
             .args(args)
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
@@ -4427,7 +4683,7 @@ fn failed_stage_record(
     let document = completed(
         &isolated_command(&bundle.args(&destination))
             .args(args)
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     assert_eq!(document["outcome"], "waiting", "{document}");
@@ -4493,7 +4749,7 @@ fn failed_stage_record(
         run.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(view.status.success(), "{view:?}");
     let view: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
@@ -4571,7 +4827,7 @@ fn a_stage_whose_child_failed_is_shown_failed_in_the_stream_and_summary() {
     fs::write(bundle.execution_root().join("plan.md"), "unfenced").unwrap();
     let destination = bundle.result("failed-stage");
     let output = isolated_command(&bundle.args(&destination))
-        .output()
+        .candidate_output()
         .unwrap();
     let document = completed(&output);
     assert_eq!(document["wait"]["kind"], "repair", "{document}");
@@ -4608,7 +4864,7 @@ fn a_stage_whose_child_failed_is_shown_failed_in_the_stream_and_summary() {
     let destination = bundle.result("failed-element");
     let output = isolated_command(&bundle.args(&destination))
         .args(["--input-json", "parts", r#"[{"name":"a"},{"name":"b"}]"#])
-        .output()
+        .candidate_output()
         .unwrap();
     completed(&output);
     let records = progress_records(&output.stderr);
@@ -4638,7 +4894,7 @@ pub(super) fn plain_status(run: &Path) -> String {
         "show".to_owned(),
         run.to_string_lossy().into_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(status.status.code(), Some(0), "{status:?}");
     String::from_utf8(status.stdout).unwrap()
@@ -4692,7 +4948,7 @@ pub(super) fn plain_view(run: &Path) -> String {
         run.to_string_lossy().into_owned(),
         "--plain".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(view.status.code(), Some(0), "{view:?}");
     String::from_utf8(view.stdout).unwrap()
@@ -4775,15 +5031,12 @@ fn run_view_counts_the_outputs_a_stage_committed() {
 /// Runs the terminal interface until the run is released, then quits and reads its summary.
 #[cfg(target_os = "linux")]
 fn terminal_attempt_summary(bundle: &TreeBundle, destination: &Path) -> String {
-    use std::io::Write as _;
-
     let args = bundle
         .args(destination)
         .into_iter()
         .filter(|arg| arg != "--json")
         .collect::<Vec<_>>();
-    let (master, slave) = open_tui_pty();
-    let mut process = spawn_tui_run(&args, master, slave);
+    let mut terminal = TerminalSession::start(&args);
 
     let status_args = [
         "workflow".to_owned(),
@@ -4795,39 +5048,39 @@ fn terminal_attempt_summary(bundle: &TreeBundle, destination: &Path) -> String {
     let settled = poll_until(
         "the result to be published and the run released, or the interface to exit",
         || {
-            if let Some(exit) = process.child_mut().try_wait().unwrap() {
+            if let Some(exit) = terminal.try_wait() {
                 return Err(format!("the interface exited on its own with {exit}"));
             }
-            let output = isolated_command(&status_args).output().unwrap();
-            Ok(output
+            let mut command = isolated_command(&status_args);
+            let output = command.output().unwrap();
+            let settled = output
                 .status
                 .success()
                 .then(|| serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
                 .is_some_and(|status| {
                     status["recovery"] == serde_json::json!({"status": "settled"})
-                }))
+                });
+            if settled {
+                crate::record_command(&command, None, &output);
+            }
+            Ok(settled)
         },
         |observation| !matches!(observation, Ok(false)),
     );
-    if let Err(exit) = settled {
-        let (_, transcript) = process.wait_and_finish();
-        panic!("{exit}: {}", String::from_utf8_lossy(&transcript));
+    if let Err(error) = settled {
+        let exit = terminal.finish();
+        panic!("{error}: {exit:?}");
     }
 
-    process.master_writer().write_all(b"q").unwrap();
-    process.master_writer().flush().unwrap();
-    poll_until(
-        "the interface to exit after q",
-        || process.child_mut().try_wait().unwrap(),
-        Option::is_some,
-    );
-    let (exit, transcript) = process.wait_and_finish();
-    let transcript = String::from_utf8_lossy(&transcript);
-    assert_eq!(exit.code(), Some(0), "{transcript}");
-    let restored = transcript
-        .rfind("\u{1b}[?1049l")
-        .expect("the interface must leave the alternate screen");
-    transcript[restored..].to_owned()
+    terminal.wait_for("the released interface offers q", |screen| {
+        screen.alternate() && screen.contains("q quit")
+    });
+    terminal.press(b"q");
+    let exit = terminal.finish();
+    assert_eq!(exit.status.code(), Some(0), "{exit:?}");
+    assert!(exit.last_alternate.is_some(), "{exit:?}");
+    assert!(!exit.primary.alternate(), "{exit:?}");
+    exit.primary.text()
 }
 
 // The terminal interface finishes a run whose stage committed its outcome and left its
@@ -4879,7 +5132,7 @@ fn a_fan_out_childs_step_states_are_scoped_by_their_element() {
     let destination = bundle.result("scoped");
     let output = isolated_command(&bundle.args(&destination))
         .args(["--input-json", "parts", r#"[{"name":"a"},{"name":"b"}]"#])
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(completed(&output)["outcome"], "succeeded");
     let records = progress_records(&output.stderr);
@@ -5151,7 +5404,7 @@ fn handed_back_waiting(
     let destination = bundle.result(name);
     let approval = completed(
         &isolated_command(&bundle.args(&destination))
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     assert_eq!(approval["wait"]["kind"], "approval", "{approval}");
@@ -5333,7 +5586,7 @@ fn a_repair_retry_in_another_execution_root_starts_a_fresh_child() {
         "--execution-root".to_owned(),
         replacement.to_string_lossy().into_owned(),
     ]);
-    let terminal = completed(&isolated_command(&args).output().unwrap());
+    let terminal = completed(&isolated_command(&args).candidate_output().unwrap());
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(
         ordinals_of(&run.join("children/design")),
@@ -5513,14 +5766,16 @@ impl EngineeringWaitTree {
 
     /// `useful workflow run ARGS` under the home as `OPERATOR`, pointed at `stub`.
     fn run(&self, stub: &LinearStub, args: &[&str]) -> Output {
+        self.command(stub, args).candidate_output().unwrap()
+    }
+
+    fn command(&self, stub: &LinearStub, args: &[&str]) -> std::process::Command {
         let mut full = vec!["workflow".to_owned(), "run".to_owned()];
         full.extend(args.iter().map(|arg| (*arg).to_owned()));
         let mut command = isolated_command(&full);
         command.env("USEFUL_HOME", self.home.path());
-        stub.point(&mut command)
-            .env("USER", OPERATOR)
-            .output()
-            .unwrap()
+        stub.point(&mut command).env("USER", OPERATOR);
+        command
     }
 
     /// The directory of the definition's one run.
@@ -5594,7 +5849,7 @@ impl EngineeringWaitTree {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let live = LiveRun {
-            process: stub.point(&mut command).spawn().unwrap(),
+            process: stub.point(&mut command).spawn_buffered().unwrap(),
             release: execution.join("release-design"),
         };
         poll_until(
@@ -6011,13 +6266,13 @@ fn held_stage(bundle: &TreeBundle, name: &str) -> (PathBuf, LiveRun) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap(),
         release: execution.join("release-work"),
     };
     poll_until(
         "the stage's held step",
-        || execution.join("held-work").exists() && crate::run_is_owned(&destination),
+        || execution.join("held-work").exists() && crate::probe_run_ownership(&destination),
         |held| *held,
     );
     (fs::canonicalize(&destination).unwrap(), live)
@@ -6032,7 +6287,7 @@ fn held_again(root: &Path, leaf: &str, run: &Path, args: &[&str]) -> LiveRun {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap(),
         release: root.join("release-work"),
     };
@@ -6222,7 +6477,7 @@ fn signalled_at_gate(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_buffered()
             .unwrap(),
         release: gate.to_owned(),
     };
@@ -6242,6 +6497,139 @@ fn signalled_at_gate(
     crate::sleep(std::time::Duration::from_millis(500));
     fs::write(gate, "").unwrap();
     command.output()
+}
+
+#[cfg_attr(
+    not(feature = "candidate-checkpoints"),
+    ignore = "requires workflow qualification checkpoints"
+)]
+#[test]
+fn a_run_killed_at_each_gate_reads_whole_and_continues() {
+    let status_schema = status_schema();
+    let view_schema = workflow_view_schema();
+    // Each gate holds the command between two commits, so the record a kill leaves is fixed:
+    // the state of attempt 1 and the code `view` refuses it with, none where it is published.
+    for (variable, marker, retry_before_claim, state, unviewable) in [
+        (
+            "USEFUL_TEST_RUN_LOCK_GATE",
+            "inspected",
+            true,
+            "workflow_failed",
+            None,
+        ),
+        (
+            "USEFUL_TEST_CHILD_START_GATE",
+            "starting",
+            false,
+            "running",
+            Some("attempt_nonterminal"),
+        ),
+        (
+            "USEFUL_TEST_SETTLED_GATE",
+            "settled",
+            false,
+            "workflow_failed",
+            Some("attempt_unpublished"),
+        ),
+        (
+            "USEFUL_TEST_RELEASE_GATE",
+            "releasing",
+            false,
+            "workflow_failed",
+            None,
+        ),
+        (
+            "USEFUL_TEST_BEGIN_GATE",
+            "beginning",
+            true,
+            "workflow_failed",
+            None,
+        ),
+    ] {
+        let work = "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [test, -f, ready]}\n";
+        let bundle = if marker == "starting" {
+            let tree = TreeBundle::new(
+                "schemaVersion: 1\nsteps:\n  work:\n    kind: workflow\n    workflow: child.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
+            );
+            tree.write_source("child.yaml", work);
+            tree
+        } else {
+            TreeBundle::new(work)
+        };
+        let run = bundle.result("run");
+        let mut create = isolated_command(&bundle.args(&run));
+        let retry = || control_command(None, "retry", &run, &["--from", "work"]);
+        let mut command = if retry_before_claim {
+            let failed = create.candidate_output().unwrap();
+            assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+            assert_eq!(json(&failed)["outcome"], "failed");
+            retry()
+        } else {
+            create
+        };
+
+        let gate = bundle.execution_root().join("gate");
+        let mut child = command
+            .env(variable, &gate)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_buffered()
+            .unwrap();
+        let reached = poll_until(
+            variable,
+            || {
+                (
+                    gate.with_extension(marker).exists(),
+                    child.try_wait().unwrap(),
+                )
+            },
+            |(reached, status)| *reached || status.is_some(),
+        );
+        if !reached.0 {
+            panic!("{variable} was not reached: {:?}", child.wait_with_output());
+        }
+        child.kill().unwrap();
+        let killed = child.wait_with_output().unwrap();
+        assert_eq!(
+            killed.status.signal(),
+            Some(Signal::KILL.as_raw()),
+            "{variable}: {killed:?}"
+        );
+
+        let shown = run_control(None, "show", &run, &[]);
+        assert_eq!(shown.status.code(), Some(0), "{variable}: {shown:?}");
+        let shown = json(&shown);
+        assert!(status_schema.is_valid(&shown), "{variable}: {shown}");
+        let attempts = shown["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "{variable}: {shown}");
+        let claimed = attempts[0]["number"].as_u64().unwrap();
+        assert_eq!(claimed, 1, "{variable}: {shown}");
+        assert_eq!(attempts[0]["state"], state, "{variable}: {shown}");
+
+        let viewed = json_view_error(&run);
+        if let Some(code) = unviewable {
+            assert_view_error(&viewed, &view_schema, code, Some(claimed));
+        } else {
+            assert_eq!(viewed.status.code(), Some(0), "{variable}: {viewed:?}");
+            let view = json(&viewed);
+            assert!(view_schema.is_valid(&view), "{variable}: {view}");
+        }
+
+        fs::write(bundle.execution_root().join("ready"), "").unwrap();
+        let output = if marker == "starting" {
+            resume(&run)
+        } else {
+            retry().candidate_output().unwrap()
+        };
+        let continued = completed(&output);
+        assert_eq!(continued["outcome"], "succeeded", "{variable}: {continued}");
+        assert_eq!(
+            continued["attemptNumber"],
+            claimed + 1,
+            "{variable}: {continued}"
+        );
+    }
 }
 
 // SIGINT or SIGTERM a `retry` holds before its attempt begins starts no attempt and ends the
@@ -6296,7 +6684,9 @@ fn a_signal_before_a_continuation_begins_starts_no_attempt() {
         "schemaVersion: 1\nsteps:\n  fail:\n    kind: cmd\n    command:\n      argv: [\"false\"]\n",
     );
     let destination = flat.result("failed");
-    let created = isolated_command(&flat.args(&destination)).output().unwrap();
+    let created = isolated_command(&flat.args(&destination))
+        .candidate_output()
+        .unwrap();
     assert_eq!(created.status.code(), Some(1), "{created:?}");
     let run = fs::canonicalize(&destination).unwrap();
     let before = records(&run);
@@ -6563,7 +6953,7 @@ fn interrupt_refuses_a_run_it_cannot_interrupt() {
     let destination = bundle.result("exited");
     completed(
         &isolated_command(&bundle.args(&destination))
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     interrupt_refused(&fs::canonicalize(&destination).unwrap(), "run_exited");
@@ -6660,7 +7050,7 @@ fn a_control_verb_refused_for_the_runs_state_names_the_verbs_that_apply() {
         args.len() - 1..args.len() - 1,
         ["--pause-before".to_owned(), "review".to_owned()],
     );
-    let terminal = completed(&isolated_command(&args).output().unwrap());
+    let terminal = completed(&isolated_command(&args).candidate_output().unwrap());
     assert_eq!(terminal["wait"]["kind"], "stop", "{terminal}");
     let paused = fs::canonicalize(&destination).unwrap();
     let succeeding = interrupt_tree();
@@ -6668,7 +7058,7 @@ fn a_control_verb_refused_for_the_runs_state_names_the_verbs_that_apply() {
     let destination = succeeding.result("state-succeeded");
     completed(
         &isolated_command(&succeeding.args(&destination))
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     let succeeded = fs::canonicalize(&destination).unwrap();
@@ -6804,7 +7194,7 @@ fn an_interrupt_of_a_run_the_home_lacks_is_not_found_and_asks_no_cloud() {
     {
         command.env(name, value);
     }
-    let output = command.output().unwrap();
+    let output = command.candidate_output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let document = json(&output);
     assert_eq!(document["command"], "useful workflow run interrupt");
@@ -6838,7 +7228,7 @@ fn an_unanswered_interrupt_is_pending_and_no_later_attempt_acts_on_it() {
     // A shortened polling cadence shortens the wait for the release with it.
     let output = control_command(None, "interrupt", &run, &["--reason", "pausing"])
         .env("USEFUL_TEST_POLL_INTERVAL_MILLISECONDS", "10")
-        .output()
+        .candidate_output()
         .unwrap();
     refused(&output, "interrupt", "interrupt_pending");
     let controls = ordinals_of(&run.join("controls"));

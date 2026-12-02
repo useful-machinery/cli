@@ -252,7 +252,7 @@ separate entity family.
   except `project webhook secret revoke`, which ends only the overlap of a
   secret a rotation already replaced and takes no `--yes`. Of other leaves only
   `authorize` and `deauthorize` of `account credential` and `org credential`,
-  `org credential declare`, and `project update` have `--yes`. For
+  `org credential declare`, `project update` and `runner prune` have `--yes`. For
   `project update` it confirms `--clear-repository` alone. The `authorize`
   and `deauthorize` leaves and `account credential disconnect` check `--yes` themselves,
   refusing its absence as clap does but with the statement of what the command

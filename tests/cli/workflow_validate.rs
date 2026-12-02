@@ -1,12 +1,18 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::grant::Git;
-use super::{CREDENTIALS_FILE_VARIABLE, run, run_with_env, run_with_env_from};
+use super::workflow_run::{RunBundle, workflow_run_schema};
+use super::{CREDENTIALS_FILE_VARIABLE, CandidateCommand, run, run_with_env, run_with_env_from};
 
 const WORKFLOW_PATH: &str = "workflows/complete.yaml";
 const WORKFLOW_SENTINEL: &str = "unique-workflow-static-content-sentinel";
@@ -192,6 +198,78 @@ fn validate_with_arguments(
     output
 }
 
+const RETRY_TEN: &str = "{retries: 10}";
+
+fn capacity_workflow(recovering_steps: usize, plain_steps: usize, recovery: &str) -> String {
+    let mut workflow = String::from("schemaVersion: 1\nsteps:\n");
+    for step in 0..recovering_steps + plain_steps {
+        writeln!(
+            workflow,
+            "  step{step}:\n    kind: cmd\n    command: {{argv: ['true']}}"
+        )
+        .unwrap();
+        if step < recovering_steps {
+            writeln!(workflow, "    recovery: {recovery}").unwrap();
+        }
+    }
+    workflow
+}
+
+#[test]
+fn validation_enforces_general_and_cloud_transition_capacity() {
+    let bundle = WorkflowBundle::valid();
+    for (recovery, accepted, plain, refused, code) in [
+        (
+            RETRY_TEN,
+            23,
+            3,
+            24,
+            "workflow_transition_capacity_exceeded",
+        ),
+        (
+            "{retries: 10, handler: {kind: cmd, command: {argv: ['true']}}}",
+            18,
+            0,
+            19,
+            "cloud_transition_capacity_exceeded",
+        ),
+    ] {
+        bundle.replace_workflow(&capacity_workflow(accepted, plain, recovery));
+        let output = validate(&bundle, true);
+        assert!(output.status.success(), "{code}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "valid", "{report}");
+
+        bundle.replace_workflow(&capacity_workflow(refused, 0, recovery));
+        let output = validate(&bundle, true);
+        assert_eq!(output.status.code(), Some(1), "{code}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{report}");
+        assert_eq!(diagnostics[0]["code"], code, "{report}");
+        assert_eq!(diagnostics[0]["location"]["kind"], "capacity", "{report}");
+    }
+}
+
+#[test]
+fn run_create_rejects_transition_capacity_before_creating_the_run() {
+    let bundle = RunBundle::new(&capacity_workflow(24, 0, RETRY_TEN));
+    let destination = bundle.result("capacity-refused");
+    let mut args = bundle.args(&destination);
+    args.insert(args.len() - 1, "--json".to_owned());
+    let output = super::workflow_run::run(&args);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(workflow_run_schema().is_valid(&report), "{report}");
+    assert_eq!(report["outcome"], "rejected");
+    assert_eq!(report["phase"], "resolution");
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "workflow_transition_capacity_exceeded"
+    );
+    assert!(!destination.exists());
+}
+
 #[test]
 fn checked_in_workflow_examples_remain_valid() {
     let root = crate::fixture_root().join("examples/workflows");
@@ -250,6 +328,787 @@ fn checked_in_workflow_examples_remain_valid() {
             "workflow: {}",
             workflow.display()
         );
+    }
+}
+
+fn validation_report(output: &Output, case: &str) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{case}: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+    })
+}
+
+fn sole_validation_diagnostic<'a>(report: &'a Value, case: &str) -> &'a Value {
+    assert_eq!(report["outcome"], "invalid", "{case}: {report}");
+    let diagnostics = report["diagnostics"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{case}: expected diagnostics in {report}"));
+    assert_eq!(diagnostics.len(), 1, "{case}: {report}");
+    &diagnostics[0]
+}
+
+fn refused_validation_location(output: &Output, case: &str, code: &str) -> Value {
+    let report = validation_report(output, case);
+    assert_eq!(output.status.code(), Some(1), "{case}: {report}");
+    let diagnostic = sole_validation_diagnostic(&report, case);
+    assert_eq!(diagnostic["code"], code, "{case}: {report}");
+    diagnostic["location"].clone()
+}
+
+fn validate_fixture(path: &Path, source_root: Option<&Path>) -> Output {
+    let mut args = vec!["workflow", "validate", "--json"];
+    if let Some(source_root) = source_root {
+        args.extend(["--source-root", source_root.to_str().unwrap()]);
+    }
+    args.push(path.to_str().unwrap());
+    run(&args)
+}
+
+fn fixture_entries(directory: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!paths.is_empty(), "{} is empty", directory.display());
+    paths.sort();
+    paths
+}
+
+#[test]
+fn the_fixture_corpus_is_accepted_and_refused_by_directory() {
+    let root = crate::fixture_root().join("tests/fixtures/workflow/v1");
+    let mut directories = Vec::new();
+    let mut json_files = Vec::new();
+    for path in fixture_entries(&root) {
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_dir() {
+            directories.push(name);
+        } else {
+            assert!(path.is_file(), "unexpected entry: {}", path.display());
+            json_files.push(name);
+        }
+    }
+    assert_eq!(
+        directories,
+        [
+            "closure",
+            "invalid",
+            "resolution-invalid",
+            "valid",
+            "yaml-forbidden"
+        ]
+    );
+    assert_eq!(
+        json_files,
+        [
+            "capacity-contract.json",
+            "recovery-capacity-vectors.json",
+            "trigger-rule-grammar.json"
+        ]
+    );
+
+    assert_structurally_invalid_fixtures(&root.join("invalid"));
+
+    for path in fixture_entries(&root.join("yaml-forbidden")) {
+        let output = validate_fixture(&path, path.parent());
+        assert_eq!(
+            refused_validation_location(&output, &path.display().to_string(), "forbidden_yaml"),
+            json!({"kind": "workflow"}),
+            "{}",
+            path.display(),
+        );
+    }
+
+    for path in fixture_entries(&root.join("valid")) {
+        let case = path.display().to_string();
+        let output = validate_fixture(&path, path.parent());
+        let report = validation_report(&output, &case);
+        if output.status.success() {
+            assert_eq!(report["outcome"], "valid", "{case}: {report}");
+            assert!(report.get("diagnostics").is_none(), "{case}: {report}");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{case}: {report}");
+            let diagnostic = sole_validation_diagnostic(&report, &case);
+            assert!(
+                matches!(
+                    diagnostic["code"].as_str(),
+                    Some("source_unavailable" | "child_workflow_unavailable")
+                ),
+                "{case}: {report}"
+            );
+        }
+    }
+
+    assert_resolution_invalid_fixtures(&root.join("resolution-invalid"));
+    assert_closure_digest(&root.join("closure"));
+}
+
+fn assert_structurally_invalid_fixtures(directory: &Path) {
+    let mut exact_diagnostics: BTreeMap<_, _> = [
+        (
+            "unknown-step-field.yaml",
+            "steps.prepare.timeout",
+            "unknown_field",
+            None,
+        ),
+        ("recovery-at-root.yaml", "recovery", "unknown_field", None),
+        (
+            "codex-extra-config.yaml",
+            "agentProfiles.invalid.harness.config.modelProvider",
+            "unknown_field",
+            None,
+        ),
+        (
+            "missing-agent-profile.yaml",
+            "steps.implement.agent.profile",
+            "missing_field",
+            None,
+        ),
+        (
+            "workspace-unknown-value.yaml",
+            "steps.work.workspace",
+            "enum",
+            Some(json!(["new", "write", "read", "none"])),
+        ),
+        (
+            "unknown-failure-policy.yaml",
+            "steps.lint.failurePolicy",
+            "enum",
+            Some(json!(["required", "advisory"])),
+        ),
+        (
+            "empty-command-program.yaml",
+            "steps.prepare.command.argv[0]",
+            "length",
+            None,
+        ),
+        ("identifier-too-long.yaml", "steps.?", "length", None),
+        (
+            "input-optional-false.yaml",
+            "inputs.branch.optional",
+            "enum",
+            Some(json!([true])),
+        ),
+        (
+            "output-unlisted-pair.yaml",
+            "steps.produce.outputs.summary",
+            "form",
+            None,
+        ),
+        (
+            "root-integration-unknown-provider.yaml",
+            "requires.integrations.jira",
+            "enum",
+            Some(json!([
+                "github",
+                "gitlab.com",
+                "linear",
+                "claude_code",
+                "codex",
+                "mergify",
+                "buildkite",
+                "cloudflare"
+            ])),
+        ),
+        (
+            "root-integration-as-unknown.yaml",
+            "requires.integrations.linear.as",
+            "enum",
+            Some(json!(["member", "org", "any"])),
+        ),
+        (
+            "root-requires-as-unknown.yaml",
+            "requires.as",
+            "enum",
+            Some(json!(["member", "org", "any"])),
+        ),
+        (
+            "root-integration-unknown-field.yaml",
+            "requires.integrations.linear.scopes",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-integration-binding-unknown-kind.yaml",
+            "requires.integrations.linear.bindings.team.kind",
+            "enum",
+            Some(json!(["team", "state"])),
+        ),
+        (
+            "root-integration-bindings-without-kinds.yaml",
+            "requires.integrations.claude_code.bindings",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-integration-binding-default-not-text.yaml",
+            "requires.integrations.linear.bindings.team.default",
+            "type",
+            Some(json!(["string"])),
+        ),
+        (
+            "root-slack-unknown-transition.yaml",
+            "slack.onStep.deploy.finished",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-slack-unknown-key.yaml",
+            "slack.onStep.deploy.started.channel",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-slack-long-message.yaml",
+            "slack.onStep.deploy.started.message",
+            "length",
+            None,
+        ),
+        (
+            "root-slack-empty-message.yaml",
+            "slack.onStep.deploy.started.message",
+            "length",
+            None,
+        ),
+        ("root-slack-empty-block.yaml", "slack", "count", None),
+        (
+            "root-slack-literal-channel.yaml",
+            "slack.channel",
+            "pattern",
+            Some(json!(r"^\$([a-z][a-z0-9_.]*\.)?[a-z][A-Za-z0-9]*$")),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, field, rule, expected)| (name, (field, rule, expected)))
+    .collect();
+    let rules = [
+        "unknown_field",
+        "missing_field",
+        "pattern",
+        "enum",
+        "type",
+        "length",
+        "count",
+        "range",
+        "duplicate",
+        "forbidden",
+        "form",
+    ];
+    for path in fixture_entries(directory) {
+        let case = path.file_name().unwrap().to_str().unwrap();
+        let output = validate_fixture(&path, Some(directory));
+        let location = refused_validation_location(&output, case, "invalid_workflow_structure");
+        assert_eq!(location["kind"], "workflow", "{case}: {location}");
+        assert!(location["field"].is_string(), "{case}: {location}");
+        assert!(
+            rules.contains(&location["rule"].as_str().unwrap()),
+            "{case}: {location}"
+        );
+        if let Some((field, rule, expected)) = exact_diagnostics.remove(case) {
+            assert_eq!(location["field"], field, "{case}: {location}");
+            assert_eq!(location["rule"], rule, "{case}: {location}");
+            assert_eq!(
+                location.get("expected"),
+                expected.as_ref(),
+                "{case}: {location}"
+            );
+        }
+    }
+    assert!(
+        exact_diagnostics.is_empty(),
+        "fixtures missing: {exact_diagnostics:?}"
+    );
+}
+
+fn assert_resolution_invalid_fixtures(directory: &Path) {
+    let mut codes = BTreeMap::from([
+        ("attachments-as-text", "message_type_mismatch"),
+        (
+            "environment-passthrough-undeclared",
+            "environment_passthrough_undeclared",
+        ),
+        (
+            "established-workspace-git-branch",
+            "established_workspace_git_branch",
+        ),
+        ("illegal-input-reference", "unknown_input"),
+        ("message-input-reference", "unknown_input"),
+        (
+            "nested-result-schema-resource",
+            "invalid_result_schema_reference",
+        ),
+        ("new-workspace-cwd", "new_workspace_cwd"),
+        ("none-workspace-cwd", "none_workspace_cwd"),
+        ("undeclared-input-reference", "unknown_input"),
+        ("unknown-dependency", "missing_dependency"),
+        ("workspace-ambiguous", "workspace_ambiguous"),
+    ]);
+    for path in fixture_entries(directory) {
+        assert!(
+            path.is_dir(),
+            "expected a case directory: {}",
+            path.display()
+        );
+        let case = path.file_name().unwrap().to_str().unwrap();
+        let code = codes
+            .remove(case)
+            .unwrap_or_else(|| panic!("code missing for {case}"));
+        let output = validate_fixture(&path, None);
+        assert_eq!(
+            refused_validation_location(&output, case, code),
+            json!({"kind": "workflow", "path": "workflow.yaml"}),
+            "{case}",
+        );
+    }
+    assert!(codes.is_empty(), "fixtures missing: {codes:?}");
+}
+
+fn assert_closure_digest(directory: &Path) {
+    let case = directory.join("complete");
+    assert_eq!(
+        fixture_entries(directory).as_slice(),
+        std::slice::from_ref(&case)
+    );
+    let expected: Value =
+        serde_json::from_slice(&fs::read(case.join("expected.json")).unwrap()).unwrap();
+    let workflow_path = expected["workflowPath"].as_str().unwrap();
+    let digest = json!({"algorithm": expected["algorithm"], "value": expected["value"]});
+
+    let temporary = tempfile::tempdir().expect("temporary workflow directory should exist");
+    let relocated_case = temporary.path().join("complete");
+    copy_fixture_directory(&case, &relocated_case);
+    for case in [case, relocated_case] {
+        let output = validate_fixture(&case.join(workflow_path), Some(&case));
+        let description = case.display().to_string();
+        let report = validation_report(&output, &description);
+        assert!(output.status.success(), "{description}: {report}");
+        assert_eq!(report["outcome"], "valid", "{description}: {report}");
+        assert_eq!(report["digest"], digest, "{description}: {report}");
+    }
+}
+
+fn copy_fixture_directory(source: &Path, destination: &Path) {
+    fs::create_dir(destination).unwrap();
+    for path in fixture_entries(source) {
+        let target = destination.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_fixture_directory(&path, &target);
+        } else {
+            fs::copy(&path, target).unwrap();
+        }
+    }
+}
+
+fn copy_complete_workflow_fixture(destination: &Path) {
+    let fixture = crate::fixture_root().join("tests/fixtures/workflow/v1/closure/complete");
+    copy_fixture_directory(&fixture, destination);
+}
+
+#[test]
+fn source_refusals_name_their_code() {
+    fn assert_refusal(
+        case: &str,
+        path: &str,
+        code: &str,
+        location: Value,
+        change: impl FnOnce(&Path),
+    ) {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("source");
+        copy_complete_workflow_fixture(&root);
+        change(&root);
+        let output = validate_fixture(&root.join(path), Some(&root));
+        assert_eq!(refused_validation_location(&output, case, code), location);
+    }
+
+    let prompt = "prompts/system.md";
+    let attachment = "attachments/data.bin";
+    let prompt_location = json!({"kind": "system_prompt", "step": "agent"});
+    let attachment_location = json!({"kind": "message_attachment", "step": "agent", "index": 0});
+    for (path, location) in [
+        (prompt, &prompt_location),
+        (attachment, &attachment_location),
+    ] {
+        assert_refusal(
+            path,
+            WORKFLOW_PATH,
+            "source_not_regular_file",
+            location.clone(),
+            |root| {
+                let path = root.join(path);
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(path).unwrap();
+            },
+        );
+    }
+    assert_refusal(
+        "oversized attachment",
+        WORKFLOW_PATH,
+        "source_closure_too_large",
+        attachment_location,
+        |root| {
+            fs::File::create(root.join(attachment))
+                .unwrap()
+                .set_len(64 * 1024 * 1024 + 1)
+                .unwrap();
+        },
+    );
+    assert_refusal(
+        "prompt symlink escaping the source root",
+        WORKFLOW_PATH,
+        "symbolic_link_escape",
+        prompt_location.clone(),
+        |root| {
+            let outside = root.with_file_name("outside.md");
+            fs::rename(root.join(prompt), &outside).unwrap();
+            symlink(outside, root.join(prompt)).unwrap();
+        },
+    );
+    assert_refusal(
+        "workflow path traversing a symlink and its parent",
+        "detour/../workflows/complete.yaml",
+        "symbolic_link_escape",
+        json!({"kind": "workflow"}),
+        |root| {
+            let outside = root.with_file_name("outside");
+            copy_complete_workflow_fixture(&outside);
+            let detour = outside.join("child");
+            fs::create_dir(&detour).unwrap();
+            symlink(detour, root.join("detour")).unwrap();
+        },
+    );
+    #[cfg(target_os = "linux")]
+    assert_refusal(
+        "prompt symlink with a non-UTF-8 canonical path",
+        WORKFLOW_PATH,
+        "invalid_canonical_path",
+        prompt_location,
+        |root| {
+            use std::os::unix::ffi::OsStrExt;
+
+            let directory = std::ffi::OsStr::from_bytes(b"non\xffutf");
+            fs::create_dir(root.join(directory)).unwrap();
+            let target = Path::new(directory).join("system.md");
+            fs::rename(root.join(prompt), root.join(&target)).unwrap();
+            symlink(Path::new("..").join(target), root.join(prompt)).unwrap();
+        },
+    );
+}
+
+#[test]
+fn schema_refusals_name_their_code() {
+    const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("source");
+    copy_complete_workflow_fixture(&root);
+    let workflow = root.join(WORKFLOW_PATH);
+    let result_schema = root.join("schemas/result.schema.json");
+    let original_result_schema = fs::read(&result_schema).unwrap();
+    for (case, schema, code) in [
+        (
+            "external result schema reference",
+            json!({"$schema": DIALECT, "$ref": "other.json"}),
+            "invalid_result_schema_reference",
+        ),
+        (
+            "dynamic result schema reference",
+            json!({"$schema": DIALECT, "$dynamicRef": "#node"}),
+            "invalid_result_schema_reference",
+        ),
+        (
+            "nested result schema resource",
+            json!({"$schema": DIALECT, "$defs": {"nested": {"$id": "other.json", "type": "string"}}}),
+            "invalid_result_schema_reference",
+        ),
+        (
+            "unsupported result schema dialect",
+            json!({"$schema": "https://json-schema.org/draft/2019-09/schema", "type": "object"}),
+            "invalid_result_schema_dialect",
+        ),
+        (
+            "result schema pattern with a backreference",
+            json!({"$schema": DIALECT, "type": "string", "pattern": r"^(a+)\1$"}),
+            "invalid_result_schema",
+        ),
+    ] {
+        fs::write(&result_schema, schema.to_string()).unwrap();
+        let output = validate_fixture(&workflow, Some(&root));
+        assert_eq!(
+            refused_validation_location(&output, case, code),
+            json!({"kind": "result_schema", "step": "agent", "output": "result"})
+        );
+    }
+    fs::write(result_schema, original_result_schema).unwrap();
+    fs::write(root.join("prompts/system.md"), [0xff]).unwrap();
+    let output = validate_fixture(&workflow, Some(&root));
+    assert_eq!(
+        refused_validation_location(&output, "non-UTF-8 system prompt", "invalid_text_encoding"),
+        json!({"kind": "system_prompt", "step": "agent"})
+    );
+
+    let bundle = WorkflowBundle::valid();
+    bundle.replace_workflow(
+        r#"schemaVersion: 1
+inputs:
+  request: {kind: json, schema: ../schemas/request.schema.json}
+steps:
+  consume: {kind: cmd, command: {argv: ["true"]}}
+"#,
+    );
+    let input_schema = bundle.root.join("schemas/request.schema.json");
+    let nested_schema = |depth: usize| {
+        format!(
+            r#"{{"$schema":"{DIALECT}","not":{}true{}"#,
+            r#"{"not":"#.repeat(depth - 1),
+            "}".repeat(depth)
+        )
+    };
+    fs::write(&input_schema, nested_schema(127)).unwrap();
+    let output = validate(&bundle, true);
+    let report = validation_report(&output, "input schema nested 127 levels");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["outcome"], "valid", "{report}");
+
+    for (case, schema, code) in [
+        (
+            "input schema nested 128 levels",
+            nested_schema(128),
+            "invalid_input_schema_json",
+        ),
+        (
+            "external input schema reference",
+            json!({"$schema": DIALECT, "$ref": "other.json"}).to_string(),
+            "invalid_input_schema_reference",
+        ),
+    ] {
+        fs::write(&input_schema, schema).unwrap();
+        let output = validate(&bundle, true);
+        assert_eq!(
+            refused_validation_location(&output, case, code),
+            json!({"kind": "input_schema", "input": "request"})
+        );
+    }
+}
+
+#[test]
+fn json_input_default_refusals_name_the_input() {
+    let bundle = WorkflowBundle::valid();
+    fs::write(
+        bundle.root.join("schemas/policy.schema.json"),
+        r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"reviewers":{"type":"integer"}},"required":["reviewers"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        bundle.root.join("workflows/duplicate.json"),
+        r#"{"reviewers":1,"reviewers":2}"#,
+    )
+    .unwrap();
+    fs::write(
+        bundle.root.join("workflows/wrong.json"),
+        r#"{"reviewers":"many"}"#,
+    )
+    .unwrap();
+    let workflow = |default: &str| {
+        format!(
+            r#"schemaVersion: 1
+inputs:
+  policy:
+    kind: json
+    schema: ../schemas/policy.schema.json
+    default: {default}
+steps:
+  work: {{kind: cmd, command: {{argv: ["true"]}}}}
+"#,
+        )
+    };
+    bundle.replace_workflow(&workflow("{reviewers: 3}"));
+    let output = validate(&bundle, true);
+    let report = validation_report(&output, "valid literal default");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["outcome"], "valid", "{report}");
+
+    for (default, code) in [
+        ("../../outside.json", "source_path_escape"),
+        ("missing.json", "source_unavailable"),
+        ("duplicate.json", "invalid_input_default_json"),
+        ("wrong.json", "invalid_input_default"),
+        ("{reviewers: many}", "invalid_input_default"),
+        ("null", "invalid_input_default"),
+    ] {
+        bundle.replace_workflow(&workflow(default));
+        let output = validate(&bundle, true);
+        assert_eq!(
+            refused_validation_location(&output, default, code),
+            json!({"kind": "input_default", "input": "policy"})
+        );
+    }
+}
+
+#[test]
+fn child_workflow_refusals_name_the_step() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let workflow = |step: &str, child: &str| {
+        format!(
+            "schemaVersion: 1\nsteps:\n  {step}:\n    kind: workflow\n    workflow: {child}\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n"
+        )
+    };
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(
+        root.join("sub/design.yaml"),
+        r#"schemaVersion: 1
+steps:
+  decide: {kind: cmd, command: {argv: ["true"]}}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("invalid.yaml"),
+        r#"schemaVersion: 1
+steps:
+  decide:
+    kind: cmd
+    inputs:
+      missing: {ref: inputs.missing}
+    command: {argv: ["true"]}
+"#,
+    )
+    .unwrap();
+    let main = root.join("workflow.yaml");
+    for (child, code) in [
+        ("sub/design.yaml", "child_workflow_not_in_tree"),
+        ("missing.yaml", "child_workflow_unavailable"),
+        ("invalid.yaml", "child_workflow_invalid"),
+    ] {
+        fs::write(&main, workflow("design", child)).unwrap();
+        let output = validate_fixture(&main, Some(root));
+        assert_eq!(
+            refused_validation_location(&output, child, code),
+            json!({"kind": "step_workflow", "step": "design"})
+        );
+    }
+
+    let ping = root.join("ping.yaml");
+    fs::write(&ping, workflow("ping", "pong.yaml")).unwrap();
+    fs::write(root.join("pong.yaml"), workflow("pong", "ping.yaml")).unwrap();
+    let output = validate_fixture(&ping, Some(root));
+    assert_eq!(
+        refused_validation_location(&output, "child workflow cycle", "child_workflow_nested"),
+        json!({"kind": "step_workflow", "step": "ping"})
+    );
+}
+
+#[test]
+fn the_yaml_profile_refuses_and_accepts_as_written() {
+    const STEP: &str = r#"prepare: {kind: cmd, command: {argv: ["true"]}}"#;
+    let bundle = WorkflowBundle::valid();
+    for (case, source) in [
+        (
+            "duplicate mapping key",
+            format!("schemaVersion: 1\nschemaVersion: 1\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "duplicate step id",
+            format!("schemaVersion: 1\nsteps: {{{STEP}, {STEP}}}\n"),
+        ),
+        (
+            "non-string key",
+            "schemaVersion: 1\nsteps: {1: {kind: cmd, command: {argv: [\"true\"]}}}\n"
+                .to_owned(),
+        ),
+        (
+            "anchor",
+            format!("schemaVersion: 1\ndescription: &description text\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "merge key",
+            "schemaVersion: 1\nsteps: {prepare: {<<: {cwd: work}, kind: cmd, command: {argv: [\"true\"]}}}\n".to_owned(),
+        ),
+        (
+            "second document",
+            format!("schemaVersion: 1\nsteps: {{{STEP}}}\n---\nschemaVersion: 1\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "non-JSON floating point",
+            format!("schemaVersion: 1\ndescription: .nan\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "plain float description",
+            format!("schemaVersion: 1\ndescription: 1.\nsteps: {{{STEP}}}\n"),
+        ),
+    ] {
+        bundle.replace_workflow(&source);
+        let output = validate(&bundle, true);
+        assert_eq!(
+            refused_validation_location(&output, case, "forbidden_yaml"),
+            json!({"kind": "workflow"}),
+            "{case}",
+        );
+    }
+
+    for (case, source) in [
+        (
+            "leading zero and legacy boolean spelling",
+            format!("schemaVersion: 01\ndescription: yes\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "hexadecimal integer",
+            format!("schemaVersion: 0x1\ndescription: +.nan\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "tag directive",
+            format!("%TAG !e! tag:example.com,2026:\n---\nschemaVersion: 1\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "byte-order mark",
+            format!("\u{feff}schemaVersion: 1\nsteps: {{{STEP}}}\n"),
+        ),
+        (
+            "explicit core tags",
+            "schemaVersion: !!int 1\ndescription: !!str true\nsteps: !!map {prepare: !!map {kind: cmd, command: !!map {argv: !!seq [\"true\"]}}}\n".to_owned(),
+        ),
+    ] {
+        bundle.replace_workflow(&source);
+        let output = validate(&bundle, true);
+        let report = validation_report(&output, case);
+        assert!(output.status.success(), "{case}: {report}");
+        assert_eq!(report["outcome"], "valid", "{case}: {report}");
+    }
+}
+
+#[test]
+fn file_output_media_type_parameters_allow_horizontal_separators_and_unicode() {
+    let bundle = WorkflowBundle::valid();
+    let source = fs::read_to_string(bundle.workflow_path()).expect("workflow should be readable");
+    for (parameters, accepted) in [
+        (";version=1", true),
+        (" ;\tversion=雪", true),
+        (";version=one\u{0001}two", false),
+        ("\u{000b};version=1", false),
+    ] {
+        let media_type = format!("application/octet-stream{parameters}");
+        let quoted = json!(media_type).to_string();
+        bundle.replace_workflow(
+            &source.replace("mediaType: text/plain", &format!("mediaType: {quoted}")),
+        );
+        let output = validate(&bundle, true);
+        if accepted {
+            let report = validation_report(&output, &quoted);
+            assert!(output.status.success(), "{quoted}: {report}");
+            assert_eq!(report["outcome"], "valid", "{quoted}: {report}");
+        } else {
+            let location =
+                refused_validation_location(&output, &quoted, "invalid_workflow_structure");
+            assert_eq!(location["kind"], "workflow", "{quoted}: {location}");
+            assert_eq!(
+                location["field"], "steps.prepare.outputs.artifact.mediaType",
+                "{quoted}: {location}"
+            );
+            assert_eq!(location["rule"], "pattern", "{quoted}: {location}");
+        }
     }
 }
 
@@ -404,6 +1263,198 @@ fn outcome_diagnostics_name_the_outcome_location() {
 }
 
 #[test]
+fn semantic_refusals_name_their_code_and_location() {
+    let bundle = WorkflowBundle::valid();
+    const WORK: &str = "schemaVersion: 1\nsteps:\n  work: {kind: cmd, command: {argv: ['true']}}\n";
+    const PRODUCER: &str = r#"schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    command: {argv: ["true"]}
+    outputs:
+      report: {kind: text, from: path, path: report.txt}
+"#;
+    const FINALIZER: &str = r#"finalizers:
+  cleanup:
+    kind: cmd
+    when: [failed]
+    command: {argv: ["true"]}
+    outputs:
+      report: {kind: text, from: path, path: report.txt}
+"#;
+    let subject = |input| format!("{WORK}inputs: {{payload: {{kind: json}}}}\nsubject: {input}\n");
+    let condition = |predicate: &str| {
+        format!(
+            "schemaVersion: 1\ninputs: {{request: {{kind: text}}}}\nsteps:\n  work:\n    kind: cmd\n    command: {{argv: ['true']}}\n    condition: {predicate}\n"
+        )
+    };
+    // The comparison under the negations is one more level of the condition.
+    let negated = |negations: usize| {
+        condition(&format!(
+            "{}{{equals: [{{ref: inputs.request}}, {{value: x}}]}}{}",
+            "{not: ".repeat(negations),
+            "}".repeat(negations),
+        ))
+    };
+
+    fs::write(
+        bundle.root.join("stage.yaml"),
+        format!(
+            "{WORK}inputs: {{ticket: {{kind: text}}, evidence: {{kind: attachments, optional: true}}}}\n"
+        ),
+    )
+    .expect("child workflow should be written");
+    fs::write(
+        bundle.root.join("reserved.yaml"),
+        format!("{PRODUCER}exports: {{outcome: {{ref: outputs.work.report}}}}\n"),
+    )
+    .expect("child workflow with a reserved export should be written");
+    let parent = |child, inputs, on| {
+        format!(
+            "schemaVersion: 1\ninputs: {{ticket: {{kind: text}}, policy: {{kind: json}}}}\nsteps:\n  design:\n    kind: workflow\n    workflow: {child}\n    inputs: {inputs}\n    on: {on}\n"
+        )
+    };
+    let routes = "{succeeded: exit.succeeded, failed: exit.failed}";
+    let ticket = "{ticket: {ref: inputs.ticket}}";
+    let edge_location =
+        |outcome| json!({"kind": "step_edge", "step": "design", "outcome": outcome});
+    let child_input_location =
+        |input| json!({"kind": "step_input", "step": "design", "input": input});
+
+    let mut at_node_limit = capacity_workflow(0, 128, "");
+    at_node_limit.push_str("finalizers:\n");
+    for index in 0..128 {
+        writeln!(
+            at_node_limit,
+            "  finalizer{index}: {{kind: cmd, command: {{argv: ['true']}}}}"
+        )
+        .unwrap();
+    }
+    let namespace = json!({"kind": "workflow_namespace"});
+    let export = json!({"kind": "export", "export": "report"});
+    let step_input = json!({"kind": "step_input", "step": "work", "input": "report"});
+    let subject_location = json!({"kind": "workflow", "key": "subject"});
+    let condition_location = json!({"kind": "step_condition", "step": "work"});
+    for (source, code, location) in [
+        (
+            "schemaVersion: 1\nsteps:\n  work: {kind: cmd, command: {argv: ['true']}, dependsOn: [work]}\n".to_owned(),
+            "self_dependency",
+            json!({"kind": "step_dependency", "step": "work", "index": 0}),
+        ),
+        (
+            "schemaVersion: 1\nsteps:\n  first: {kind: cmd, command: {argv: ['true']}, dependsOn: [second]}\n  second: {kind: cmd, command: {argv: ['true']}, dependsOn: [first]}\n".to_owned(),
+            "dependency_cycle",
+            json!({"kind": "workflow_graph"}),
+        ),
+        (
+            format!("{PRODUCER}      second: {{kind: text, from: path, path: report.txt}}\n"),
+            "duplicate_output_path",
+            json!({"kind": "step_output", "step": "work", "output": "second"}),
+        ),
+        (
+            format!("{PRODUCER}    failurePolicy: advisory\nexports: {{report: {{ref: outputs.work.report}}}}\n"),
+            "advisory_export_target",
+            export.clone(),
+        ),
+        (
+            format!("{WORK}exports: {{report: {{ref: outputs.work.missing}}}}\n"),
+            "invalid_export_target",
+            export.clone(),
+        ),
+        (
+            format!("{WORK}  consumer: {{kind: cmd, command: {{argv: ['true']}}, inputs: {{report: {{ref: outputs.work.missing}}}}}}\n"),
+            "unknown_output",
+            json!({"kind": "step_input", "step": "consumer", "input": "report"}),
+        ),
+        (
+            format!("schemaVersion: 1\nsteps:\n  work: {{kind: cmd, command: {{argv: ['true']}}, inputs: {{report: {{ref: outputs.cleanup.report}}}}}}\n{FINALIZER}"),
+            "cross_phase_output_reference",
+            step_input,
+        ),
+        (
+            format!("{WORK}{FINALIZER}exports: {{report: {{ref: outputs.cleanup.report}}}}\n"),
+            "finalizer_export_trigger",
+            export,
+        ),
+        (subject("missing"), "subject_input_undeclared", subject_location.clone()),
+        (subject("payload"), "subject_input_not_text", subject_location),
+        (condition("{equals: [{value: x}, {value: x}]}"), "invalid_condition", condition_location.clone()),
+        (negated(16), "condition_limit_exceeded", condition_location),
+        (
+            parent("stage.yaml", ticket, "{succeeded: review, failed: exit.failed}"),
+            "edge_target_unknown",
+            edge_location("succeeded"),
+        ),
+        (
+            parent("stage.yaml", ticket, "{succeeded: exit.succeeded, failed: exit.failed, shipped: exit.failed}"),
+            "edge_outcome_undeclared",
+            edge_location("shipped"),
+        ),
+        (
+            parent("stage.yaml", ticket, "{succeeded: exit.shipped, failed: exit.failed}"),
+            "edge_exit_undeclared",
+            edge_location("succeeded"),
+        ),
+        (
+            format!("{}  finish: {{kind: workflow, workflow: stage.yaml, inputs: {ticket}, on: {routes}}}\n", parent("stage.yaml", ticket, routes)),
+            "step_unreachable",
+            json!({"kind": "step", "step": "finish"}),
+        ),
+        (
+            format!("{at_node_limit}  extra: {{kind: cmd, command: {{argv: ['true']}}}}\n"),
+            "too_many_workflow_nodes",
+            namespace.clone(),
+        ),
+        (
+            format!("{WORK}finalizers:\n  work: {{kind: cmd, command: {{argv: ['true']}}}}\n"),
+            "duplicate_workflow_node_id",
+            namespace,
+        ),
+        (
+            parent("stage.yaml", "{extra: {ref: inputs.ticket}}", routes),
+            "child_input_undeclared",
+            child_input_location("extra"),
+        ),
+        (
+            parent("stage.yaml", "{}", routes),
+            "child_input_missing",
+            child_input_location("ticket"),
+        ),
+        (
+            parent("stage.yaml", "{ticket: {ref: inputs.policy}}", routes),
+            "child_input_type_mismatch",
+            child_input_location("ticket"),
+        ),
+        (
+            parent("stage.yaml", "{evidence: {ref: inputs.ticket}, ticket: {ref: inputs.ticket}}", routes),
+            "child_input_unsupported",
+            child_input_location("evidence"),
+        ),
+        (
+            parent("reserved.yaml", "{}", routes),
+            "child_export_reserved",
+            json!({"kind": "step_workflow", "step": "design"}),
+        ),
+    ] {
+        bundle.replace_workflow(&source);
+        let output = validate(&bundle, true);
+        assert_eq!(refused_validation_location(&output, code, code), location, "{code}");
+    }
+
+    bundle.replace_workflow(&negated(15));
+    let output = validate(&bundle, true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    bundle.replace_workflow(&at_node_limit);
+    let output = validate(&bundle, true);
+    let report = validation_report(&output, "combined workflow node limit");
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert_eq!(report["outcome"], "valid");
+    assert_eq!(report["stepCount"], 128);
+    assert_eq!(report["finalizerCount"], 128);
+}
+
+#[test]
 fn edge_diagnostics_name_the_step_and_the_outcome() {
     let bundle = WorkflowBundle::valid();
     fs::write(
@@ -523,6 +1574,32 @@ fn structural_diagnostics_name_the_field_and_the_rule_without_the_value() {
         assert!(!String::from_utf8_lossy(&output.stdout).contains("grant-e2e"));
         assert_static_contents_absent(output);
     }
+
+    for (case, workflow, expected) in [
+        (
+            "unknown step kind",
+            "schemaVersion: 1\nsteps:\n  build:\n    kind: shell\n    command: {argv: [\"true\"]}\n",
+            json!({"kind": "workflow", "field": "steps.build.kind", "rule": "enum", "expected": ["cmd", "agent", "workflow"]}),
+        ),
+        (
+            "invalid outcome edge",
+            "schemaVersion: 1\noutcomes: [done, failed]\nsteps:\n  design:\n    kind: workflow\n    workflow: design.yaml\n    on: {done: 5, failed: exit.failed}\n",
+            json!({"kind": "workflow", "field": "steps.design.on.done", "rule": "type", "expected": ["string", "object"]}),
+        ),
+        (
+            "missing steps",
+            "schemaVersion: 1\n",
+            json!({"kind": "workflow", "field": "steps", "rule": "missing_field"}),
+        ),
+    ] {
+        bundle.replace_workflow(workflow);
+        let output = validate(&bundle, true);
+        assert_eq!(
+            refused_validation_location(&output, case, "invalid_workflow_structure"),
+            expected,
+            "{case}",
+        );
+    }
 }
 
 #[test]
@@ -629,6 +1706,54 @@ fn undeclared_node_environment_passthrough_names_the_step() {
     let location = &diagnostics[0]["location"];
     assert_eq!(location["kind"], "environment_passthrough");
     assert_eq!(location["step"], "inspect");
+}
+
+#[test]
+fn private_environment_passthrough_names_are_refused_at_root_and_node() {
+    let bundle = WorkflowBundle::valid();
+    let workflow = |root: &str, node: &str| {
+        format!(
+            "schemaVersion: 1\nenvironmentPassthrough: [{root}]\nsteps:\n  inspect:\n    kind: cmd\n    environmentPassthrough: [{node}]\n    command: {{argv: [\"true\"]}}\n"
+        )
+    };
+    let allowed = "USEFUL_LINEAR_ACCESS_TOKEN";
+    bundle.replace_workflow(&workflow(allowed, allowed));
+    let output = validate(&bundle, true);
+    assert!(output.status.success(), "{output:?}");
+
+    for name in [
+        "GITHUB_TOKEN",
+        "SSH_AUTH_SOCK",
+        "GIT_TRACE_CURL",
+        "GIT_CONFIG_KEY_0",
+        "USEFUL_RUNNER_X",
+        "SCHERZO_CONTINUATION_CONTEXT",
+    ] {
+        for (source, field) in [
+            (workflow(name, ""), "environmentPassthrough[0]"),
+            (
+                workflow(allowed, name),
+                "steps.inspect.environmentPassthrough[0]",
+            ),
+        ] {
+            bundle.replace_workflow(&source);
+            let output = validate(&bundle, true);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{name} at {field}: {output:?}"
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let diagnostics = report["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1, "{name} at {field}: {report}");
+            assert_eq!(diagnostics[0]["code"], "invalid_workflow_structure");
+            assert_eq!(
+                diagnostics[0]["location"],
+                serde_json::json!({"kind": "workflow", "field": field, "rule": "form"}),
+                "{name} at {field}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -743,27 +1868,89 @@ fn for_each_diagnostics_name_the_step_and_its_input() {
 }
 
 #[test]
-fn an_external_wait_without_a_rule_is_reported_at_its_edge() {
+fn an_external_wait_with_a_missing_or_invalid_rule_is_reported_at_its_edge() {
     let bundle = WorkflowBundle::valid();
     fs::write(
         bundle.root.join("merge.yaml"),
-        "schemaVersion: 1\noutcomes: [admitted, landed, failed]\noutcome: { from: outputs.decide.verdict, onFailure: failed }\nsteps:\n  decide:\n    kind: cmd\n    command: { argv: [\"true\"] }\n    outputs:\n      verdict: { kind: text, from: path, path: verdict.txt }\n",
+        r#"schemaVersion: 1
+outcomes: [admitted, landed, failed]
+outcome: {from: outputs.decide.verdict, onFailure: failed}
+steps:
+  decide:
+    kind: cmd
+    command: {argv: ["true"]}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+      pullRequest: {kind: text, from: path, path: pull-request.txt}
+exports:
+  pullRequest: {ref: outputs.decide.pullRequest}
+"#,
     )
     .expect("child workflow should be written");
-    bundle.replace_workflow(
-        "schemaVersion: 1\noutcomes: [landed, failed]\nsteps:\n  merge:\n    kind: workflow\n    workflow: merge.yaml\n    on:\n      admitted:\n        wait: external\n        then: merge\n      landed: exit.landed\n      failed: exit.failed\n",
-    );
+    let workflow = |wait_rule: &str| {
+        format!(
+            r#"schemaVersion: 1
+outcomes: [landed, failed]
+inputs:
+  ticket: {{kind: text}}
+  policy: {{kind: json}}
+steps:
+  merge:
+    kind: workflow
+    workflow: merge.yaml
+    on:
+      admitted:
+        wait: external
+        then: merge
+{wait_rule}      landed: exit.landed
+      failed: exit.failed
+"#
+        )
+    };
+    let rule = |source, condition| {
+        format!(
+            "        rule:\n          source: {source}\n          event: pull_request.queue_settled\n          where: '{condition}'\n"
+        )
+    };
+    let text_input = "event.pullRequest == inputs.ticket";
+    let location = json!({"kind": "step_edge", "step": "merge", "outcome": "admitted"});
+    for (case, wait_rule, code) in [
+        ("missing rule", String::new(), "wait_rule_required"),
+        (
+            "invalid source",
+            rule("um", text_input),
+            "wait_rule_invalid",
+        ),
+        (
+            "invalid expression",
+            rule("github", "event.x != run.id"),
+            "wait_rule_invalid",
+        ),
+        (
+            "JSON input reference",
+            rule("github", "event.pullRequest == inputs.policy"),
+            "wait_rule_reference_invalid",
+        ),
+        (
+            "waiting step output reference",
+            rule("github", "event.pullRequest == outputs.merge.pullRequest"),
+            "wait_rule_reference_invalid",
+        ),
+    ] {
+        bundle.replace_workflow(&workflow(&wait_rule));
+        let output = validate(&bundle, true);
+        assert_eq!(
+            refused_validation_location(&output, case, code),
+            location,
+            "{case}"
+        );
+    }
 
+    bundle.replace_workflow(&workflow(&rule("github", text_input)));
     let output = validate(&bundle, true);
-    assert_eq!(output.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let diagnostics = report["diagnostics"].as_array().unwrap();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0]["code"], "wait_rule_required");
-    let location = &diagnostics[0]["location"];
-    assert_eq!(location["kind"], "step_edge");
-    assert_eq!(location["step"], "merge");
-    assert_eq!(location["outcome"], "admitted");
+    let report = validation_report(&output, "wait rule referring to a text input");
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert_eq!(report["outcome"], "valid");
 }
 
 #[test]
@@ -813,21 +2000,43 @@ fn malformed_semantic_missing_escaping_and_schema_failures_are_bounded_results()
     let malformed = WorkflowBundle::valid();
     malformed.replace_workflow("schemaVersion: [\n");
 
+    let invalid_utf8 = WorkflowBundle::valid();
+    fs::write(invalid_utf8.workflow_path(), b"schemaVersion: \xff\n")
+        .expect("workflow should be replaced with invalid UTF-8");
+    let output = validate(&invalid_utf8, true);
+    assert_eq!(
+        refused_validation_location(&output, "invalid UTF-8", "malformed_yaml"),
+        json!({"kind": "workflow"}),
+    );
+
     let oversized = WorkflowBundle::valid();
     let source =
         fs::read_to_string(oversized.workflow_path()).expect("workflow should be readable");
-    let over_limit = 1024 * 1024 + 1;
-    let padded = format!("{source}#{}\n", "x".repeat(over_limit - source.len() - 2));
-    assert_eq!(padded.len(), over_limit);
+    let size_limit = 1024 * 1024;
+    let padded = format!("{source}#{}\n", "x".repeat(size_limit - source.len() - 2));
+    assert_eq!(padded.len(), size_limit);
     oversized.replace_workflow(&padded);
+    let output = validate(&oversized, true);
+    let report = validation_report(&output, "1 MiB workflow");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["outcome"], "valid", "{report}");
+    oversized.replace_workflow(&format!("{padded}#"));
 
     let deeply_nested = WorkflowBundle::valid();
     let source =
         fs::read_to_string(deeply_nested.workflow_path()).expect("workflow should be readable");
-    deeply_nested.replace_workflow(&source.replace(
-        &format!("description: {WORKFLOW_SENTINEL}"),
-        &format!("description: {}{}", "[".repeat(101), "]".repeat(101)),
-    ));
+    let nested = |depth| {
+        source.replace(
+            &format!("description: {WORKFLOW_SENTINEL}"),
+            &format!("description: {}{}", "[".repeat(depth), "]".repeat(depth)),
+        )
+    };
+    deeply_nested.replace_workflow(&nested(100));
+    let output = validate(&deeply_nested, true);
+    let location =
+        refused_validation_location(&output, "nesting depth 100", "invalid_workflow_structure");
+    assert_eq!(location["kind"], "workflow", "{location}");
+    deeply_nested.replace_workflow(&nested(101));
 
     let semantic = WorkflowBundle::valid();
     semantic.replace_workflow(
@@ -956,7 +2165,7 @@ fn relative_workflow_file_is_cwd_relative_without_root_relative_fallback() {
                 workflow_file,
                 "--json",
             ])
-            .output()
+            .candidate_output()
             .unwrap()
     };
 
@@ -988,7 +2197,7 @@ fn absolute_workflow_paths_do_not_require_a_named_current_directory() {
             bundle.root_argument(),
             bundle.workflow_path().to_str().unwrap(),
         ])
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert!(
@@ -1129,6 +2338,43 @@ fn agent_profile_replacement_is_applied_and_reported_without_retention() {
         report["diagnostics"][0]["location"],
         serde_json::json!({"kind": "agent_profile_replacement", "profile": "missing"})
     );
+}
+
+#[test]
+fn agent_profile_replacement_document_refusals_name_the_field() {
+    let bundle = WorkflowBundle::valid();
+    let document = bundle.root.join("profiles.yaml");
+    let document = document.to_str().unwrap();
+    for (case, source, location) in [
+        (
+            "extra steps member",
+            "schemaVersion: 1\nagentProfiles:\n  coding:\n    harness:\n      kind: pi\n      config: {model: example/pi, thinking: low}\nsteps: {}\n",
+            json!({"kind": "agent_profile_replacement", "field": "steps", "rule": "unknown_field"}),
+        ),
+        (
+            "Claude Code config missing its model",
+            "schemaVersion: 1\nagentProfiles:\n  coding:\n    harness:\n      kind: claude_code\n      config: {effort: high}\n",
+            json!({"kind": "agent_profile_replacement", "field": "agentProfiles.coding.harness.config.model", "rule": "missing_field"}),
+        ),
+        (
+            "empty profile mapping",
+            "schemaVersion: 1\nagentProfiles: {}\n",
+            json!({"kind": "agent_profile_replacement", "field": "agentProfiles", "rule": "count"}),
+        ),
+        (
+            "malformed YAML",
+            "schemaVersion: 1\nagentProfiles: [\n",
+            json!({"kind": "agent_profile_replacement"}),
+        ),
+    ] {
+        fs::write(document, source).expect("replacement document should be written");
+        let output = validate_with_arguments(&bundle, true, &["--agent-profiles", document]);
+        assert_eq!(
+            refused_validation_location(&output, case, "invalid_replacement_document"),
+            location,
+            "{case}",
+        );
+    }
 }
 
 #[test]

@@ -329,6 +329,11 @@ fn workflow_doctor_reports_tree_credentials_as_json() {
             {"declaration": "agent_profile", "workflow": "stage.yaml", "node": step("implement"), "name": "coding"},
         ])
     );
+    let action = next_action(&requirements[2]);
+    assert!(
+        action.contains("useful account credential connect openai"),
+        "{action}"
+    );
 
     assert_eq!(
         report["unknown"],
@@ -1077,6 +1082,9 @@ fn workflow_doctor_reports_a_linear_connection_that_is_not_ready() {
         assert_eq!(linear["state"], state, "{linear}");
         assert_eq!(linear["code"], code, "{linear}");
         assert_eq!(linear["cloud"], state, "{linear}");
+        if code == "scope_missing" {
+            assert_eq!(report["summary"]["needsAttention"], 1);
+        }
         let remedy = if code == "not_connected" {
             format!("useful org credential connect linear --org {ORGANIZATION}")
         } else {
@@ -1711,7 +1719,8 @@ fn workflow_doctor_takes_the_repository_provider_from_the_project() {
 
 #[test]
 fn workflow_doctor_reports_an_unavailable_project_repository() {
-    // Whatever the installations say, an unavailable repository needs reconnecting.
+    // An unavailable repository needs reconnecting whether an installation is active or
+    // the list is refused. With no installation at all the connection is missing instead.
     for installations in [
         connection_page(&[github_installation("active")], None),
         forbidden(),
@@ -2464,6 +2473,81 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
 }
 
 #[test]
+fn workflow_doctor_names_the_openai_key_for_codex_on_a_runner() {
+    let tree = WorkflowTree::with_files(&[
+        ("main.yaml", &declaring(STAGE_WORKFLOW, &["codex"])),
+        ("prompts/system.md", "System prompt."),
+        ("prompts/message.md", "Message."),
+        ("prompts/recovery.md", "Recovery prompt."),
+    ]);
+    let mut responses = with_no_grants(Vec::new());
+    responses.extend([page(&[], None), page(&[], None)]);
+    let deployment = Deployment::signed_in(responses);
+
+    let output = deployment.doctor_on(&tree, true, RUNNER_ID);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_report(&output);
+    assert_judged(
+        &report,
+        "codex",
+        "missing",
+        "credential_not_connected",
+        None,
+    );
+    let action = next_action(requirement(&report, "codex"));
+    assert!(
+        action.contains("`useful account credential connect openai`"),
+        "{action}"
+    );
+    assert_read_paths(
+        deployment,
+        &[READ_ACME, LIST_FIRST_PAGE, KEY_READS[0], KEY_READS[1]],
+    );
+}
+
+#[test]
+fn workflow_doctor_requires_a_declaration_in_every_workflow_that_calls_for_an_agent() {
+    let inferring = LINEAR_WORKFLOW.replace("environmentPassthrough: [LINEAR_API_KEY]\n", "");
+    let tree = single_file_tree(&declaring(&inferring, &["claude_code"]));
+    fs::write(tree.root.join("other.yaml"), &inferring).expect("second named workflow");
+    let deployment = Deployment::signed_in(with_no_grants(Vec::new()));
+
+    let output = deployment.doctor_with(
+        &deployment.server.api_url,
+        &tree,
+        true,
+        &["other.yaml", "--runner", RUNNER_ID],
+        &[],
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_report(&output);
+    assert_judged(
+        &report,
+        "claude_code",
+        "missing",
+        "credential_not_connected",
+        None,
+    );
+    let claude_code = requirement(&report, "claude_code");
+    assert_eq!(
+        claude_code["origins"],
+        json!([
+            {"declaration": "integration", "workflow": "main.yaml", "name": "claude_code"},
+            {"declaration": "agent_profile", "workflow": "other.yaml", "node": step("review"), "name": "reviewing"},
+        ])
+    );
+    let action = next_action(claude_code);
+    assert!(action.contains("`requires.integrations`"), "{action}");
+    assert!(
+        action.contains("`useful account credential connect anthropic`"),
+        "{action}"
+    );
+    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE]);
+}
+
+#[test]
 fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     // Linear, Claude Code and Codex.
     let tree = WorkflowTree::new();
@@ -2751,6 +2835,140 @@ steps:
 "#;
 
 #[test]
+fn workflow_doctor_recognizes_forwarded_credential_names() {
+    let tree = single_file_tree(&format!(
+        "{COMMAND_WORKFLOW}environmentPassthrough:
+  - GITHUB_PUBLISH_TOKEN
+  - GITHUB_PUBLISH_TOKEN_FILE
+  - GH_TOKEN
+  - GH_TOKEN_FILE
+  - GITLAB_TOKEN_FILE
+  - USEFUL_LINEAR_ACCESS_TOKEN
+  - USEFUL_LINEAR_ACCESS_TOKEN_FILE
+  - ANTHROPIC_API_KEY
+  - OPENAI_API_KEY
+  - CODEX_HOME
+  - LINEAR_PROXY_URL
+  - PI_CODING_AGENT_DIR
+  - KEYBOARD_LAYOUT
+",
+    ));
+    let output = doctor(&tree, true);
+    assert!(output.status.success(), "{output:?}");
+    let report = json_report(&output);
+    let names: [(&str, &[&str]); 5] = [
+        (
+            "github",
+            &[
+                "GH_TOKEN",
+                "GH_TOKEN_FILE",
+                "GITHUB_PUBLISH_TOKEN",
+                "GITHUB_PUBLISH_TOKEN_FILE",
+            ],
+        ),
+        ("gitlab", &["GITLAB_TOKEN_FILE"]),
+        (
+            "linear",
+            &[
+                "USEFUL_LINEAR_ACCESS_TOKEN",
+                "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
+            ],
+        ),
+        ("claude_code", &["ANTHROPIC_API_KEY"]),
+        ("codex", &["CODEX_HOME", "OPENAI_API_KEY"]),
+    ];
+    assert_eq!(
+        report["requirements"].as_array().unwrap().len(),
+        names.len(),
+        "{report}"
+    );
+    for (kind, names) in names {
+        let origins: Vec<_> = names
+            .iter()
+            .map(|name| json!({"declaration": "forwarded_variable", "workflow": "main.yaml", "name": name}))
+            .collect();
+        assert_eq!(
+            requirement(&report, kind)["origins"],
+            json!(origins),
+            "{kind}: {report}"
+        );
+    }
+    assert_eq!(
+        report["unknown"],
+        json!([
+            {"declaration": "command", "workflow": "main.yaml", "node": step("build")},
+            {"declaration": "repository", "name": "origin"},
+        ]),
+        "{report}"
+    );
+}
+
+#[test]
+fn workflow_doctor_classifies_origin_hosts_and_handles_unavailable_git() {
+    let tree = single_file_tree(COMMAND_WORKFLOW);
+    let origin = json!({"declaration": "repository", "name": "origin"});
+    let command = json!({"declaration": "command", "workflow": "main.yaml", "node": step("build")});
+    for (address, status, kind) in [
+        (
+            Some("git@github.com:owner/repository.git"),
+            0,
+            Some("github"),
+        ),
+        (
+            Some("ssh://git@gitlab.com:2222/owner/repository.git"),
+            0,
+            Some("gitlab"),
+        ),
+        (
+            Some("https://GITLAB.COM/owner/repository.git"),
+            0,
+            Some("gitlab"),
+        ),
+        (Some("git@other.example.test:owner/repository.git"), 0, None),
+        (Some("git@github.com:owner/repository.git"), 1, None),
+        (None, 0, None),
+    ] {
+        let git = match address {
+            Some(address) => fake_git(&format!(
+                "test \"$*\" = 'remote get-url origin' || exit 2\n\
+                 printf '%s\\n' '{address}'\nexit {status}"
+            )),
+            None => tempfile::tempdir().unwrap(),
+        };
+        let output = run_with_env_from(
+            &[
+                "workflow",
+                "doctor",
+                "main.yaml",
+                "--source-root",
+                tree.root_argument(),
+                "--json",
+            ],
+            &[("PATH", git.path().to_str().unwrap())],
+            Some(&tree.root),
+        );
+        assert!(output.status.success(), "{address:?}: {output:?}");
+        let report = json_report(&output);
+        if let Some(kind) = kind {
+            assert_eq!(
+                report["requirements"].as_array().unwrap().len(),
+                1,
+                "{report}"
+            );
+            assert_eq!(
+                requirement(&report, kind)["origins"],
+                json!([origin]),
+                "{report}"
+            );
+            assert_eq!(report["unknown"], json!([command]), "{report}");
+        } else {
+            assert_eq!(report["requirements"], json!([]), "{report}");
+            assert_eq!(report["unknown"], json!([command, origin]), "{report}");
+        }
+    }
+}
+
+#[test]
 fn workflow_doctor_loads_nothing_when_no_kind_is_needed() {
     let tree = single_file_tree(COMMAND_WORKFLOW);
 
@@ -2806,6 +3024,40 @@ fn declaring(workflow: &str, integrations: &[&str]) -> String {
         declared.push_str(&format!("    {integration}: {{}}\n"));
     }
     declared
+}
+
+#[test]
+fn does_not_read_integrations_from_a_step_named_child() {
+    let tree = WorkflowTree::with_files(&[
+        (
+            "main.yaml",
+            &MAIN_WORKFLOW.replace("stage.yaml", "child.yaml"),
+        ),
+        ("child.yaml", &declaring(STAGE_WORKFLOW, &["gitlab.com"])),
+        ("prompts/system.md", "System prompt."),
+        ("prompts/message.md", "Message."),
+        ("prompts/recovery.md", "Recovery prompt."),
+    ]);
+
+    let output = doctor(&tree, true);
+    assert!(output.status.success(), "{output:?}");
+    let report = json_report(&output);
+    assert_eq!(report["workflows"], json!(["child.yaml", "main.yaml"]));
+    assert_eq!(
+        requirement(&report, "codex")["origins"],
+        json!([
+            {"declaration": "agent_profile", "workflow": "child.yaml", "node": step("implement"), "name": "coding"}
+        ])
+    );
+    assert!(
+        report["requirements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|requirement| requirement["kind"] != "gitlab"),
+        "{report}"
+    );
+    assert!(report.get("differences").is_none(), "{report}");
 }
 
 #[test]
@@ -3755,4 +4007,91 @@ fn workflow_doctor_slack_list_refusal_leaves_credential_status_intact() {
     assert_slack_finding(&slack["integration"], "unverified", "not_permitted");
     assert_slack_finding(&slack["channel"], "not_checked", "integration_not_ready");
     assert_eq!(deployment.connection_requests().len(), 2);
+}
+
+#[test]
+fn workflow_doctor_classifies_slack_channel_checks_with_conflicting_facts() {
+    let tree = slack_tree(true, true, Some("#runs"));
+    let deployment = Deployment::signed_in(with_no_grants(vec![
+        slack_linear_page(),
+        connection_page(&[slack_connection("active", SLACK_CHANNEL_SCOPES)], None),
+        json_http_response(
+            "200 OK",
+            json!({"channel": "#runs", "state": "usable", "channelId": "C12345678", "reason": "channel_archived"}),
+        ),
+    ]));
+    let output = deployment.doctor(&tree, true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_report(&output);
+    let slack = &report["slack"][0];
+    assert_slack_finding(&slack["integration"], "ready", "integration_ready");
+    assert_slack_finding(&slack["channel"], "unverified", "invalid_response");
+    let requests = deployment.connection_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].starts_with(&slack_channel_request("runs")));
+}
+
+#[test]
+fn workflow_doctor_classifies_mixed_connection_lists_by_precedence() {
+    let linear_tree = single_file_tree(LINEAR_WORKFLOW);
+    let mut disconnected = linear_connection("disconnected", &["read"]);
+    disconnected["id"] = "lcn_01k0z6r1w8f4jy2m7q9v3x5abd".into();
+    let mut deleted = linear_connection("deleted", &["read"]);
+    deleted["id"] = "lcn_01k0z6r1w8f4jy2m7q9v3x5abe".into();
+    let linear = Deployment::signed_in(with_no_grants(vec![connection_page(
+        &[disconnected, linear_connection("active", &[]), deleted],
+        None,
+    )]));
+    let output = linear.doctor(&linear_tree, true);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_report(&output);
+    let finding = requirement(&report, "linear");
+    assert_eq!(finding["code"], "scope_missing");
+    assert_eq!(finding["state"], "needs_attention");
+    assert_eq!(linear.linear_list_requests().len(), 1);
+
+    let mut refused = gitlab_connection("needs_attention", Some("refused"));
+    refused["id"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abd".into();
+    let mut disconnected = gitlab_connection("disconnected", None);
+    disconnected["id"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abe".into();
+    let mut unverified = gitlab_connection("needs_attention", Some("unverified_authority"));
+    unverified["id"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abf".into();
+    let gitlab = Deployment::signed_in(with_no_grants(vec![connection_page(
+        &[
+            refused,
+            disconnected,
+            gitlab_connection("needs_attention", Some("expired")),
+            unverified,
+        ],
+        None,
+    )]));
+    let output = gitlab.doctor(&gitlab_tree(), true);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_report(&output);
+    let finding = requirement(&report, "gitlab");
+    assert_eq!(finding["code"], "credential_expired");
+    assert_eq!(finding["state"], "needs_attention");
+    let requests = gitlab.connection_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with(GITLAB_LIST));
+}
+
+#[test]
+fn workflow_doctor_classifies_a_missing_connection_with_an_unavailable_repository() {
+    let tree = claude_code_tree();
+    let git = recording_gitlab_git();
+    let deployment = Deployment::signed_in(with_no_grants(vec![
+        project(Some(github_repository("unavailable"))),
+        connection_page(&[], None),
+    ]));
+    let output = deployment.doctor_for_project(&tree, &git);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_report(&output);
+    let github = requirement(&report, "github");
+    assert_eq!(github["code"], "not_connected");
+    assert_eq!(github["state"], "missing");
+    let requests = deployment.connection_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with(PROJECT_READ));
+    assert!(requests[1].starts_with(GITHUB_LIST));
 }

@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 #[cfg(target_os = "linux")]
 use base64::Engine as _;
 #[cfg(target_os = "linux")]
@@ -7,7 +8,7 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
 use std::path::Path;
@@ -25,17 +26,20 @@ use rustix::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, Signal, kill_process};
 #[cfg(target_os = "linux")]
-use rustix::termios::Termios;
-#[cfg(target_os = "linux")]
 use rustix::termios::Winsize;
 
 #[cfg(target_os = "linux")]
 use super::poll_until;
-use super::workflow_run::{FIRST_OF_WORKFLOW, RunBundle, isolated_command, run, run_with_branch};
 #[cfg(target_os = "linux")]
+use super::terminal::{TerminalExit, TerminalSession};
+use super::workflow_definition::read_json;
 use super::workflow_run::{
-    TuiProcess, finalizer_signal_bundle, open_tui_pty, signal_bundle, spawn_tui_run,
+    CHILD_TREE_DECIDE, CHILD_TREE_ROOT, FIRST_OF_WORKFLOW, RunBundle, child_tree, child_tree_args,
+    isolated_command, run, run_with_branch,
 };
+#[cfg(target_os = "linux")]
+use super::workflow_run::{finalizer_signal_bundle, signal_bundle};
+use super::workflow_status::RunFileDamage;
 
 pub(super) fn workflow_view_schema() -> jsonschema::Validator {
     let schema: serde_json::Value = serde_json::from_str(include_str!(
@@ -45,7 +49,7 @@ pub(super) fn workflow_view_schema() -> jsonschema::Validator {
     jsonschema::draft202012::new(&schema).unwrap()
 }
 
-fn view_args(run_directory: &Path, options: &[&str]) -> Vec<String> {
+pub(super) fn view_args(run_directory: &Path, options: &[&str]) -> Vec<String> {
     let mut args = vec![
         "workflow".to_owned(),
         "run".to_owned(),
@@ -57,7 +61,7 @@ fn view_args(run_directory: &Path, options: &[&str]) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn retry_args(run_directory: &Path, execution_root: &Path) -> Vec<String> {
+pub(super) fn retry_args(run_directory: &Path, execution_root: &Path) -> Vec<String> {
     vec![
         "workflow".to_owned(),
         "run".to_owned(),
@@ -108,7 +112,6 @@ fn durable_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
-#[cfg(target_os = "linux")]
 fn successful_run(name: &str) -> (RunBundle, PathBuf) {
     let bundle = RunBundle::new(
         "schemaVersion: 1\nsteps:\n  complete:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n",
@@ -136,10 +139,10 @@ fn automatic_and_explicit_plain_and_json_are_complete_frozen_snapshots() {
 
     let automatic = isolated_command(&view_args(&run_directory, &[]))
         .env("TERM", "xterm")
-        .output()
+        .candidate_output()
         .unwrap();
     let explicit = isolated_command(&view_args(&run_directory, &["--plain", "--color", "never"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(automatic.status.success());
     assert!(explicit.status.success());
@@ -174,7 +177,7 @@ fn automatic_and_explicit_plain_and_json_are_complete_frozen_snapshots() {
         &run_directory,
         &["--plain", "--color", "always"],
     ))
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(colored.status.success());
     assert!(colored.stderr.is_empty());
@@ -182,7 +185,7 @@ fn automatic_and_explicit_plain_and_json_are_complete_frozen_snapshots() {
     let no_color = isolated_command(&view_args(&run_directory, &["--plain"]))
         .env("TERM", "xterm")
         .env("NO_COLOR", "1")
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(no_color.status.success());
     assert!(!no_color.stdout.contains(&0x1b));
@@ -190,7 +193,7 @@ fn automatic_and_explicit_plain_and_json_are_complete_frozen_snapshots() {
     let mut json_outputs = Vec::new();
     for color in ["auto", "always", "never"] {
         let output = isolated_command(&view_args(&run_directory, &["--json", "--color", color]))
-            .output()
+            .candidate_output()
             .unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
@@ -217,16 +220,20 @@ fn automatic_and_explicit_plain_and_json_are_complete_frozen_snapshots() {
     assert_eq!(view["attemptState"], "succeeded");
     assert_eq!(view["result"], expected_result);
 
-    let (plain_pty_status, plain_pty) =
-        run_view_to_early_exit(&view_args(&run_directory, &["--plain", "--color", "never"]));
-    assert!(plain_pty_status.success());
-    assert!(plain_pty.contains("ordinary phase"));
-    assert!(!plain_pty.contains("\u{1b}[?1049h"));
-    let (json_pty_status, json_pty) =
-        run_view_to_early_exit(&view_args(&run_directory, &["--json"]));
-    assert!(json_pty_status.success());
-    assert!(serde_json::from_str::<serde_json::Value>(&json_pty).is_ok());
-    assert!(!json_pty.contains("\u{1b}[?1049h"));
+    let plain =
+        TerminalSession::start(&view_args(&run_directory, &["--plain", "--color", "never"]))
+            .finish();
+    assert!(plain.status.success());
+    assert!(
+        String::from_utf8(plain.output)
+            .unwrap()
+            .contains("ordinary phase")
+    );
+    assert_eq!(plain.alternate_entries, 0);
+    let json = TerminalSession::start(&view_args(&run_directory, &["--json"])).finish();
+    assert!(json.status.success());
+    assert!(serde_json::from_slice::<serde_json::Value>(&json.output).is_ok());
+    assert_eq!(json.alternate_entries, 0);
     assert_eq!(durable_files(&run_directory), before);
 }
 
@@ -331,7 +338,7 @@ fn workflow_view_schema_accepts_valid_tilde_workflow_path() {
     );
 
     let viewed = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(viewed.status.success());
     let document: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
@@ -347,14 +354,14 @@ fn view_accepts_explicit_noninteractive_modes_and_rejects_their_conflict() {
     let missing = tempfile::tempdir().unwrap().path().join("missing-run");
 
     let plain = isolated_command(&view_args(&missing, &["--plain"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(plain.status.code(), Some(1));
     assert!(plain.stdout.is_empty());
     assert!(String::from_utf8_lossy(&plain.stderr).contains("run_directory_unavailable"));
 
     let json = isolated_command(&view_args(&missing, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(json.status.code(), Some(1));
     assert!(json.stderr.is_empty());
@@ -365,7 +372,7 @@ fn view_accepts_explicit_noninteractive_modes_and_rejects_their_conflict() {
     assert!(error.get("runDirectory").is_none());
 
     let conflict = isolated_command(&view_args(&missing, &["--plain", "--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(conflict.status.code(), Some(2));
     assert!(conflict.stdout.is_empty());
@@ -378,7 +385,7 @@ fn plain_view_shows_the_source_a_first_of_took_and_refuses_one_the_state_does_no
     assert!(produced.status.success(), "{produced:?}");
 
     let plain = isolated_command(&view_args(&run_directory, &["--plain", "--color", "never"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(plain.status.success(), "{plain:?}");
     let plain = String::from_utf8(plain.stdout).unwrap();
@@ -410,7 +417,7 @@ fn plain_view_shows_the_source_a_first_of_took_and_refuses_one_the_state_does_no
     bytes.push(b'\n');
     std::fs::write(state_path, bytes).unwrap();
     let refused = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
@@ -441,7 +448,7 @@ fn json_view_refuses_an_unknown_run_id_with_its_error_document() {
     {
         command.env(name, value);
     }
-    let output = command.output().unwrap();
+    let output = command.candidate_output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -485,7 +492,7 @@ fn an_ineligible_automatic_arrangement_continues_to_plain_loading() {
     let missing = tempfile::tempdir().unwrap().path().join("missing-run");
     let output = isolated_command(&view_args(&missing, &[]))
         .env("TERM", "xterm")
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(1));
@@ -511,18 +518,13 @@ fn view_selects_current_and_historical_attempts_without_blocking_status_or_retry
     fs::remove_file(bundle.source_root().join("main.yaml")).unwrap();
 
     let failed_before = durable_files(&run_directory);
-    let failed_view = TuiSession::start(&view_args(&run_directory, &[]));
-    let (failed_status, failed_transcript) = failed_view.finish(b"q");
-    assert!(failed_status.success());
-    let failed_writes = terminal_writes(&failed_transcript);
-    assert!(
-        failed_writes.contains("attempt1of1·currentatsnapshot·initial"),
-        "{failed_writes:?}"
-    );
-    assert!(
-        failed_writes.contains("attemptstateworkflow_failed·outcomefailed"),
-        "{failed_writes:?}"
-    );
+    let mut failed_view = TerminalSession::start(&view_args(&run_directory, &[]));
+    failed_view.wait_for("initial failed attempt", |screen| {
+        screen.alternate()
+            && screen.contains("attempt 1 of 1 · current at snapshot · initial")
+            && screen.contains("attempt state workflow_failed · outcome failed")
+    });
+    assert!(finish_view(failed_view, b"q").status.success());
     assert_eq!(durable_files(&run_directory), failed_before);
 
     let retried = run(&retry_args(&run_directory, bundle.execution_root()));
@@ -534,30 +536,32 @@ fn view_selects_current_and_historical_attempts_without_blocking_status_or_retry
     );
 
     let settled_before = durable_files(&run_directory);
-    let current_view = TuiSession::start(&view_args(&run_directory, &[]));
+    let mut current_view = TerminalSession::start(&view_args(&run_directory, &[]));
+    current_view.wait_for("current succeeded attempt", |screen| {
+        screen.alternate()
+            && screen.contains("attempt 2 of 2 · current at snapshot")
+            && screen.contains("attempt state succeeded · outcome succeeded")
+    });
     let status = isolated_command(&status_args(&run_directory))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["state"]["currentAttemptNumber"], 2);
     assert_eq!(status["state"]["attempts"][0]["state"], "workflow_failed");
     assert_eq!(status["state"]["attempts"][1]["state"], "succeeded");
-    let (current_status, current_transcript) = current_view.finish(b"q");
-    assert!(current_status.success());
-    let current_writes = terminal_writes(&current_transcript);
-    assert!(current_writes.contains("attempt2of2·currentatsnapshot"));
-    assert!(current_writes.contains("attemptstatesucceeded·outcomesucceeded"));
+    assert!(finish_view(current_view, b"q").status.success());
 
-    let historical_view = TuiSession::start(&view_args(
+    let mut historical_view = TerminalSession::start(&view_args(
         &run_directory,
         &["--attempt", "1", "--color", "never"],
     ));
-    let (historical_status, historical_transcript) = historical_view.finish(b"q");
-    assert!(historical_status.success());
-    let historical_writes = terminal_writes(&historical_transcript);
-    assert!(historical_writes.contains("attempt1of2·historical·initial"));
-    assert!(historical_writes.contains("attemptstateworkflow_failed·outcomefailed"));
+    historical_view.wait_for("historical failed attempt", |screen| {
+        screen.alternate()
+            && screen.contains("attempt 1 of 2 · historical · initial")
+            && screen.contains("attempt state workflow_failed · outcome failed")
+    });
+    assert!(finish_view(historical_view, b"q").status.success());
 
     for (options, attempt_number, selection, state, outcome) in [
         (vec!["--json"], 2, "current", "succeeded", "succeeded"),
@@ -570,7 +574,7 @@ fn view_selects_current_and_historical_attempts_without_blocking_status_or_retry
         ),
     ] {
         let output = isolated_command(&view_args(&run_directory, &options))
-            .output()
+            .candidate_output()
             .unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
@@ -587,7 +591,7 @@ fn view_selects_current_and_historical_attempts_without_blocking_status_or_retry
         &run_directory,
         &["--plain", "--attempt", "1", "--color", "never"],
     ))
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(failed_plain.status.success());
     assert!(failed_plain.stderr.is_empty());
@@ -664,7 +668,7 @@ exports:
     );
 
     let output = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -725,17 +729,29 @@ finalizers:
         String::from_utf8_lossy(&produced.stderr)
     );
 
-    let view = TuiSession::start(&view_args(&run_directory, &["--color", "never"]));
-    let (status, transcript) = view.finish(b"jq");
-
-    assert!(status.success());
-    let writes = terminal_writes(&transcript);
-    assert!(
-        writes.contains("finalizationtriggerfailed·0issues"),
-        "{writes:?}"
-    );
+    let mut view = TerminalSession::start(&view_args(&run_directory, &["--color", "never"]));
+    let ordinary_and_finalization = view.wait_for("archived phases", |screen| {
+        screen.alternate()
+            && screen.contains("ordinary phase")
+            && screen.contains("finalization phase · trigger failed")
+    });
+    let ordinary = ordinary_and_finalization
+        .rows()
+        .position(|row| row.contains("ordinary phase"))
+        .unwrap();
+    let finalization = ordinary_and_finalization
+        .rows()
+        .position(|row| row.contains("finalization phase · trigger failed"))
+        .unwrap();
+    assert!(ordinary < finalization, "{ordinary_and_finalization:?}");
+    view.press(b"j");
+    view.wait_for("selected finalizer and archived trigger", |screen| {
+        screen.contains("finalization trigger failed · 0 issues")
+            && screen.contains("finalizer · true")
+    });
+    assert!(finish_view(view, b"q").status.success());
     let plain = isolated_command(&view_args(&run_directory, &["--plain", "--color", "never"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(plain.status.success());
     assert!(plain.stderr.is_empty());
@@ -745,25 +761,13 @@ finalizers:
     assert!(plain.contains("node cleanup · role finalizer"));
     assert!(plain.contains("finalization: trigger failed · 0 issues · complete"));
     let json = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(json.status.success());
     assert!(json.stderr.is_empty());
     let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert!(workflow_view_schema().is_valid(&json));
     assert!(json["result"]["finalization"].is_object());
-    let ordinary = writes
-        .find("ordinary phase")
-        .unwrap_or_else(|| panic!("{writes:?}"));
-    let finalization = writes
-        .find("finalization phase · trigger failed")
-        .unwrap_or_else(|| panic!("{writes:?}"));
-    let finalizer = writes
-        .find("finalizer · true")
-        .unwrap_or_else(|| panic!("{writes:?}"));
-    assert!(ordinary < finalization, "{writes:?}");
-    assert!(finalization < finalizer, "{writes:?}");
-
     let state_path = run_directory.join("state.json");
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -771,10 +775,12 @@ finalizers:
     let mut bytes = serde_json::to_vec_pretty(&state).unwrap();
     bytes.push(b'\n');
     fs::write(state_path, bytes).unwrap();
-    let (invalid_status, invalid_transcript) =
-        run_view_to_early_exit(&view_args(&run_directory, &[]));
-    assert_eq!(invalid_status.code(), Some(1));
-    assert!(invalid_transcript.contains("published_result_invalid"));
+    let invalid = TerminalSession::start(&view_args(&run_directory, &[])).finish();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        invalid.primary.text().contains("published_result_invalid"),
+        "{invalid:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -791,7 +797,7 @@ fn archived_finalization_cancellation_uses_the_ordinary_trigger() {
         .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-exit")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut ready = [0_u8; 1];
@@ -802,16 +808,13 @@ fn archived_finalization_cancellation_uses_the_ordinary_trigger() {
     let produced = child.wait_with_output().unwrap();
     assert_eq!(produced.status.code(), Some(130));
 
-    let view = TuiSession::start(&view_args(&run_directory, &["--color", "never"]));
-    let (status, transcript) = view.finish(b"q");
-
-    assert!(status.success());
-    let writes = terminal_writes(&transcript);
-    assert!(
-        writes.contains("finalizationtriggersucceeded·0issues"),
-        "{writes:?}"
-    );
-    assert!(writes.contains("user_request"), "{writes:?}");
+    let mut view = TerminalSession::start(&view_args(&run_directory, &["--color", "never"]));
+    view.wait_for("cancelled archived finalization", |screen| {
+        screen.alternate()
+            && screen.contains("finalization trigger succeeded · 0 issues")
+            && screen.contains("user_request")
+    });
+    assert!(finish_view(view, b"q").status.success());
 }
 
 #[cfg(target_os = "linux")]
@@ -872,10 +875,11 @@ fn stream_at_live_tui_cap_is_published_validated_and_viewable() {
         String::from_utf8_lossy(&validation.stderr)
     );
 
-    let view = TuiSession::start(&view_args(&run_directory, &[]));
-    let (view_status, transcript) = view.finish(b"q");
-    assert!(view_status.success());
-    assert!(terminal_writes(&transcript).contains("attemptstatesucceeded·outcomesucceeded"));
+    let mut view = TerminalSession::start(&view_args(&run_directory, &[]));
+    view.wait_for("archived succeeded attempt", |screen| {
+        screen.alternate() && screen.contains("attempt state succeeded · outcome succeeded")
+    });
+    assert!(finish_view(view, b"q").status.success());
 }
 
 // An attempt the operator stopped with SIGINT, which the interruption failed, is
@@ -895,7 +899,7 @@ fn interrupted_attempt_is_inspectable_and_ctrl_c_restores_the_terminal() {
         .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-exit")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut event = [0_u8; 1];
@@ -909,29 +913,25 @@ fn interrupted_attempt_is_inspectable_and_ctrl_c_restores_the_terminal() {
     assert_eq!(interrupted.status.code(), Some(130));
 
     let before = durable_files(&run_directory);
-    let quit_view = TuiSession::start(&view_args(&run_directory, &[]));
-    let (quit_status, quit_transcript) = quit_view.finish(b"q");
-    assert!(quit_status.success());
-    let quit_writes = terminal_writes(&quit_transcript);
-    assert!(
-        quit_writes.contains("attemptstateworkflow_failed·outcomefailed"),
-        "{quit_writes:?}"
-    );
-    assert!(
-        quit_writes.contains("cancellationuser_request"),
-        "{quit_writes:?}"
-    );
+    let mut quit_view = TerminalSession::start(&view_args(&run_directory, &[]));
+    quit_view.wait_for("archived cancellation", |screen| {
+        screen.alternate()
+            && screen.contains("attempt state workflow_failed · outcome failed")
+            && screen.contains("cancellation user_request")
+    });
+    assert!(finish_view(quit_view, b"q").status.success());
 
-    let interrupted_view = TuiSession::start(&view_args(&run_directory, &[]));
-    let (interrupted_status, interrupted_transcript) = interrupted_view.finish(b"\x03");
-    assert_eq!(interrupted_status.code(), Some(130));
-    assert!(
-        terminal_writes(&interrupted_transcript)
-            .contains("attemptstateworkflow_failed·outcomefailed")
+    let mut interrupted_view = TerminalSession::start(&view_args(&run_directory, &[]));
+    interrupted_view.wait_for("archived failed attempt", |screen| {
+        screen.alternate() && screen.contains("attempt state workflow_failed · outcome failed")
+    });
+    assert_eq!(
+        finish_view(interrupted_view, b"\x03").status.code(),
+        Some(130)
     );
 
     let plain = isolated_command(&view_args(&run_directory, &["--plain", "--color", "never"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(plain.status.success());
     assert!(plain.stderr.is_empty());
@@ -943,7 +943,7 @@ fn interrupted_attempt_is_inspectable_and_ctrl_c_restores_the_terminal() {
     assert!(plain.contains("cancellation: user_request"));
 
     let json = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(json.status.success());
     assert!(json.stderr.is_empty());
@@ -960,13 +960,18 @@ fn interrupted_attempt_is_inspectable_and_ctrl_c_restores_the_terminal() {
 fn view_reports_unavailable_attempts_and_results_before_terminal_ownership() {
     let (_bundle, run_directory) = successful_run("unavailable");
 
-    let (unknown_status, unknown_transcript) =
-        run_view_to_early_exit(&view_args(&run_directory, &["--attempt", "2"]));
-    assert_eq!(unknown_status.code(), Some(1));
-    assert!(unknown_transcript.contains("attempt 2: attempt_unknown"));
-    assert!(!unknown_transcript.contains("\u{1b}[?1049h"));
+    let unknown = TerminalSession::start(&view_args(&run_directory, &["--attempt", "2"])).finish();
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        unknown
+            .primary
+            .text()
+            .contains("attempt 2: attempt_unknown"),
+        "{unknown:?}"
+    );
+    assert_eq!(unknown.alternate_entries, 0);
     let unknown_json = isolated_command(&view_args(&run_directory, &["--json", "--attempt", "2"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(unknown_json.status.code(), Some(1));
     assert!(unknown_json.stderr.is_empty());
@@ -976,13 +981,18 @@ fn view_reports_unavailable_attempts_and_results_before_terminal_ownership() {
     assert_eq!(unknown_json["error"]["code"], "attempt_unknown");
 
     fs::remove_file(run_directory.join("attempts/000001/result/result.json")).unwrap();
-    let (missing_status, missing_transcript) =
-        run_view_to_early_exit(&view_args(&run_directory, &[]));
-    assert_eq!(missing_status.code(), Some(1));
-    assert!(missing_transcript.contains("published_result_unavailable"));
-    assert!(!missing_transcript.contains("\u{1b}[?1049h"));
+    let missing = TerminalSession::start(&view_args(&run_directory, &[])).finish();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        missing
+            .primary
+            .text()
+            .contains("published_result_unavailable"),
+        "{missing:?}"
+    );
+    assert_eq!(missing.alternate_entries, 0);
     let missing_json = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(missing_json.status.code(), Some(1));
     assert!(missing_json.stderr.is_empty());
@@ -1017,11 +1027,11 @@ fn signals_abandon_blocked_plain_and_json_output_without_replacement() {
 
     let complete_plain =
         isolated_command(&view_args(&run_directory, &["--plain", "--color", "never"]))
-            .output()
+            .candidate_output()
             .unwrap()
             .stdout;
     let complete_json = isolated_command(&view_args(&run_directory, &["--json"]))
-        .output()
+        .candidate_output()
         .unwrap()
         .stdout;
     assert!(complete_plain.len() > 4096);
@@ -1091,7 +1101,7 @@ fn a_blocked_json_view_holds_its_snapshot_without_blocking_status_or_retry() {
     assert!(view.try_wait().unwrap().is_none());
 
     let status = isolated_command(&status_args(&run_directory))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(status.status.success());
     assert_eq!(
@@ -1117,7 +1127,7 @@ fn a_blocked_json_view_holds_its_snapshot_without_blocking_status_or_retry() {
     assert_eq!(viewed["result"]["outcome"], "failed");
 
     let after = isolated_command(&status_args(&run_directory))
-        .output()
+        .candidate_output()
         .unwrap();
     assert!(after.status.success());
     assert_eq!(
@@ -1151,82 +1161,38 @@ fn broken_plain_and_json_destinations_fail_without_mutating_the_run() {
 fn terminal_setup_failure_after_raw_mode_restores_input_and_preserves_the_archive() {
     let (_bundle, run_directory) = successful_run("terminal-failure");
     let before = durable_files(&run_directory);
-    let size = Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let pty = super::open_test_pty(Some(&size)).unwrap();
-    let original_mode = rustix::termios::tcgetattr(&pty.slave).unwrap();
-    let child_input = rustix::io::dup(&pty.slave).unwrap();
-    let child_output = rustix::io::dup(&pty.slave).unwrap();
-    let output = isolated_command(&view_args(&run_directory, &[]))
-        .env("TERM", "xterm")
-        .stdin(Stdio::from(child_input))
-        .stdout(Stdio::from(child_output))
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+    let output = TerminalSession::spawn(
+        isolated_command(&view_args(&run_directory, &[])),
+        (0, 0),
+        false,
+        true,
+    )
+    .finish();
 
     assert_eq!(output.status.code(), Some(1));
     assert!(!output.stderr.is_empty());
-    assert_terminal_mode(&pty.slave, &original_mode);
     assert_eq!(durable_files(&run_directory), before);
 }
 
 #[cfg(target_os = "linux")]
-struct TuiSession {
-    process: TuiProcess,
-    original_mode: Termios,
+fn finish_view(mut view: TerminalSession, input: &[u8]) -> TerminalExit {
+    view.press(input);
+    let exit = view.finish();
+    assert_view_restored(&exit);
+    exit
 }
 
 #[cfg(target_os = "linux")]
-impl TuiSession {
-    fn start(args: &[String]) -> Self {
-        let (master, slave) = open_tui_pty();
-        let original_mode = rustix::termios::tcgetattr(&slave).unwrap();
-        let mut process = spawn_tui_run(args, master, slave);
-        let setup_completed = poll_until(
-            "workflow view terminal ownership",
-            || {
-                let current = rustix::termios::tcgetattr(process.slave()).unwrap();
-                (
-                    current.local_modes != original_mode.local_modes,
-                    process.child_mut().try_wait().unwrap(),
-                )
-            },
-            |(owned, status)| *owned || status.is_some(),
-        )
-        .0;
-        if !setup_completed {
-            let (_, transcript) = process.wait_and_finish();
-            panic!(
-                "workflow view did not take terminal ownership: {:?}",
-                String::from_utf8_lossy(&transcript)
-            );
-        }
-        Self {
-            process,
-            original_mode,
-        }
-    }
-
-    fn finish(mut self, input: &[u8]) -> (std::process::ExitStatus, String) {
-        self.process.master_writer().write_all(input).unwrap();
-        self.process.master_writer().flush().unwrap();
-        let status = wait_for_exit(self.process.child_mut(), "terminal input");
-        assert_terminal_mode(self.process.slave(), &self.original_mode);
-        let (_, transcript) = self.process.wait_and_finish();
-        let transcript = String::from_utf8_lossy(&transcript).into_owned();
-        assert!(transcript.contains("\u{1b}[?1049h"));
-        let restored = transcript
-            .rfind("\u{1b}[?1049l")
-            .expect("workflow view must leave the alternate screen");
-        assert!(!transcript[restored..].contains("── summary"));
-        assert!(!transcript[restored..].contains("result succeeded · exit 0"));
-        (status, transcript)
-    }
+pub(super) fn assert_view_restored(exit: &TerminalExit) {
+    assert_eq!(exit.alternate_entries, 1, "{exit:?}");
+    assert!(exit.last_alternate.is_some(), "{exit:?}");
+    assert!(!exit.primary.alternate(), "{exit:?}");
+    assert!(!exit.primary.cursor_hidden(), "{exit:?}");
+    assert!(!exit.primary.text().contains("── summary"), "{exit:?}");
+    assert!(
+        !exit.primary.text().contains("result succeeded · exit 0"),
+        "{exit:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1266,63 +1232,22 @@ fn wait_for_exit(child: &mut std::process::Child, action: &str) -> std::process:
 }
 
 #[cfg(target_os = "linux")]
-fn assert_terminal_mode(slave: &OwnedFd, expected: &Termios) {
-    let actual = rustix::termios::tcgetattr(slave).unwrap();
-    assert_eq!(actual.input_modes, expected.input_modes);
-    assert_eq!(actual.output_modes, expected.output_modes);
-    assert_eq!(actual.control_modes, expected.control_modes);
-    assert_eq!(actual.local_modes, expected.local_modes);
-    assert_eq!(
-        actual.special_codes[rustix::termios::SpecialCodeIndex::VMIN],
-        expected.special_codes[rustix::termios::SpecialCodeIndex::VMIN]
-    );
-    assert_eq!(
-        actual.special_codes[rustix::termios::SpecialCodeIndex::VTIME],
-        expected.special_codes[rustix::termios::SpecialCodeIndex::VTIME]
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn run_view_to_early_exit(args: &[String]) -> (std::process::ExitStatus, String) {
-    let (master, slave) = open_tui_pty();
-    let original_mode = rustix::termios::tcgetattr(&slave).unwrap();
-    let mut process = spawn_tui_run(args, master, slave);
-    let status = wait_for_exit(process.child_mut(), "archive load failure");
-    assert_terminal_mode(process.slave(), &original_mode);
-    let (_, transcript) = process.wait_and_finish();
-    let transcript = String::from_utf8_lossy(&transcript).into_owned();
-    (status, transcript)
-}
-
-#[cfg(target_os = "linux")]
-fn terminal_writes(transcript: &str) -> String {
-    let mut visible = String::new();
-    let mut characters = transcript.chars();
-    while let Some(character) = characters.next() {
-        if character != '\u{1b}' {
-            visible.push(character);
-            continue;
-        }
-        if characters.next() != Some('[') {
-            continue;
-        }
-        for parameter in characters.by_ref() {
-            if ('@'..='~').contains(&parameter) {
-                break;
-            }
-        }
-    }
-    visible
-}
-
-#[cfg(target_os = "linux")]
 fn run_with_terminal_arrangement(
     args: &[String],
     stdin_terminal: bool,
     stdout_terminal: bool,
     term: Option<&str>,
 ) -> Output {
-    let (_master, slave) = open_tui_pty();
+    let size = Winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let super::TestPty {
+        master: _master,
+        slave,
+    } = super::open_test_pty(Some(&size)).unwrap();
     let mut command = isolated_command(args);
     command
         .stdin(if stdin_terminal {
@@ -1341,5 +1266,411 @@ fn run_with_terminal_arrangement(
     } else {
         command.env_remove("TERM");
     }
-    command.output().unwrap()
+    command.candidate_output().unwrap()
+}
+
+pub(super) fn json_view_error(directory: &Path) -> Output {
+    isolated_command(&view_args(directory, &["--json"]))
+        .candidate_output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn write_attempt_state(path: &Path, state: &serde_json::Value) {
+    let mut bytes = serde_json::to_vec_pretty(state).unwrap();
+    bytes.push(b'\n');
+    fs::write(path, bytes).unwrap();
+}
+
+pub(super) fn assert_view_error(
+    output: &Output,
+    schema: &jsonschema::Validator,
+    code: &str,
+    attempt: Option<u64>,
+) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!output.stdout.contains(&0x1b), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(schema.is_valid(&document), "{document}");
+    assert_eq!(document["error"]["code"], code, "{document}");
+    assert_eq!(
+        document
+            .get("attemptNumber")
+            .map(|number| number.as_u64().unwrap()),
+        attempt,
+        "{document}"
+    );
+    let message = document["error"]["message"].as_str().unwrap();
+    assert!(!message.is_empty() && message.len() <= 256 && !message.contains('\x1b'));
+}
+
+#[test]
+fn a_damaged_published_result_is_refused() {
+    let (_bundle, directory) = successful_run("damaged-published-result");
+    let path = directory.join("attempts/000001/result/result.json");
+    let schema = workflow_view_schema();
+    RunFileDamage::Symlink.with(&path, || {
+        assert_view_error(
+            &json_view_error(&directory),
+            &schema,
+            "published_result_unavailable",
+            None,
+        );
+    });
+    RunFileDamage::UnknownMember.with(&path, || {
+        assert_view_error(
+            &json_view_error(&directory),
+            &schema,
+            "published_result_invalid",
+            None,
+        );
+    });
+    let mut oversized = read_json(&path);
+    let stream_limit = oversized["commandOutputPolicy"]["maximumRetainedBytesPerStream"]
+        .as_u64()
+        .unwrap();
+    oversized["steps"][0]["commandOutput"]["stdout"]["retainedBytes"] =
+        serde_json::json!(stream_limit + 1);
+    fs::write(&path, serde_json::to_vec(&oversized).unwrap()).unwrap();
+    assert_view_error(
+        &json_view_error(&directory),
+        &schema,
+        "published_result_invalid",
+        None,
+    );
+
+    let tree = child_tree(CHILD_TREE_DECIDE);
+    tree.write_source(
+        "workflow.yaml",
+        &format!("{CHILD_TREE_ROOT}exports:\n  result: {{ref: outputs.build.result}}\n"),
+    );
+    let build = fs::read_to_string(tree.source_root().join("build.yaml")).unwrap();
+    tree.write_source(
+        "build.yaml",
+        &format!("{build}exports:\n  result: {{ref: outputs.make.verdict}}\n"),
+    );
+    fs::write(tree.execution_root().join("verdict-input"), "blocked").unwrap();
+    let directory = tree.result("not-reached");
+    let produced = run(&child_tree_args(&tree, &directory));
+    assert!(produced.status.success(), "{produced:?}");
+    let path = directory.join("attempts/000001/result/result.json");
+    let original = read_json(&path);
+    assert_eq!(original["outcome"], "succeeded", "{original}");
+    assert_eq!(original["steps"][1]["id"], "build", "{original}");
+    assert_eq!(original["steps"][1]["state"], "not_run", "{original}");
+    assert_eq!(
+        original["exports"]["result"],
+        serde_json::json!({"state": "unavailable", "reason": "source_not_run"})
+    );
+    let viewed = run(&view_args(&directory, &["--json"]));
+    assert!(viewed.status.success(), "{viewed:?}");
+
+    for (location, value) in [
+        (
+            "/steps/1",
+            serde_json::json!({
+                "failedChild": {
+                    "outcome": "failed",
+                    "primaryIssue": {
+                        "node": {"id": "make", "role": "step"},
+                        "state": "failed",
+                        "detail": {"phase": "execution", "code": "command_exit", "exitCode": 1}
+                    }
+                }
+            }),
+        ),
+        (
+            "/steps/1/detail",
+            serde_json::json!({"code": "failure_stop"}),
+        ),
+        (
+            "/exports/result",
+            serde_json::json!({"reason": "source_skipped"}),
+        ),
+    ] {
+        let mut altered = original.clone();
+        altered
+            .pointer_mut(location)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .extend(value.as_object().unwrap().clone());
+        fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert_view_error(
+            &json_view_error(&directory),
+            &schema,
+            "published_result_invalid",
+            None,
+        );
+    }
+}
+
+#[test]
+fn archived_inherited_exports_keep_their_sources_skipped_disposition() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+inputs:
+  branch: {kind: text}
+steps:
+  a:
+    kind: cmd
+    condition: {equals: [{ref: inputs.branch}, {value: a}]}
+    command: {argv: [sh, -c, 'printf a > a.txt']}
+    outputs:
+      result: {kind: text, from: path, path: a.txt}
+  b:
+    kind: cmd
+    command: {argv: [sh, -c, 'test -f ok']}
+exports:
+  result: {ref: outputs.a.result}
+"#,
+    );
+    let (initial, directory) = run_with_branch(&bundle, "inherited-skip", "b");
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
+    fs::write(bundle.execution_root().join("ok"), b"").unwrap();
+    let retried = run(&[
+        "workflow".to_owned(),
+        "run".to_owned(),
+        "retry".to_owned(),
+        directory.to_str().unwrap().to_owned(),
+        "--from".to_owned(),
+        "b".to_owned(),
+        "--json".to_owned(),
+    ]);
+    assert!(retried.status.success(), "{retried:?}");
+
+    let path = directory.join("attempts/000002/result/result.json");
+    let mut result = read_json(&path);
+    assert_eq!(result["attemptNumber"], 2, "{result}");
+    assert_eq!(result["steps"][0]["id"], "a", "{result}");
+    assert_eq!(result["steps"][0]["state"], "inherited", "{result}");
+    assert_eq!(
+        result["steps"][0]["detail"]["priorState"], "skipped",
+        "{result}"
+    );
+    assert_eq!(
+        result["exports"]["result"],
+        serde_json::json!({"state": "unavailable", "reason": "source_skipped"})
+    );
+
+    let viewed = run(&view_args(&directory, &["--json"]));
+    assert!(viewed.status.success(), "{viewed:?}");
+    let view: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
+    let schema = workflow_view_schema();
+    assert!(schema.is_valid(&view), "{view}");
+    assert_eq!(view["attemptNumber"], 2);
+    assert_eq!(
+        view["result"]["exports"]["result"],
+        result["exports"]["result"]
+    );
+
+    result["exports"]["result"]["reason"] = serde_json::json!("source_failed");
+    fs::write(&path, serde_json::to_vec(&result).unwrap()).unwrap();
+    assert_view_error(
+        &json_view_error(&directory),
+        &schema,
+        "published_result_invalid",
+        None,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_view_reports_a_running_attempt_as_nonterminal() {
+    use super::workflow_run::spawn_held_child_tree;
+
+    let (_bundle, directory, child) = spawn_held_child_tree("archive-nonterminal");
+    let refused = json_view_error(&directory);
+    let owner = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    kill_process(owner, Signal::TERM).unwrap();
+    let stopped = child.wait_with_output().unwrap();
+    assert_eq!(stopped.status.code(), Some(143), "{stopped:?}");
+    assert_view_error(
+        &refused,
+        &workflow_view_schema(),
+        "attempt_nonterminal",
+        Some(1),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_view_reports_unpublished_and_failed_publications_separately() {
+    let (_bundle, directory) = successful_run("archive-publication");
+    let state_file = directory.join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    fs::remove_dir_all(directory.join("attempts/000001/result")).unwrap();
+
+    let schema = workflow_view_schema();
+    for (result, code) in [
+        (
+            serde_json::json!({"status": "not_published", "reason": "publication_pending"}),
+            "attempt_unpublished",
+        ),
+        (
+            serde_json::json!({"status": "publication_failed", "phase": "rename"}),
+            "attempt_publication_failed",
+        ),
+    ] {
+        state["attempts"][0]["result"] = result;
+        write_attempt_state(&state_file, &state);
+        assert_view_error(&json_view_error(&directory), &schema, code, Some(1));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_view_reports_an_interrupted_or_rejected_attempt_without_publication() {
+    use std::os::unix::net::UnixStream;
+
+    let bundle = RunBundle::new(
+        "schemaVersion: 1\nsteps:\n  pending:\n    kind: cmd\n    command: {argv: [\"true\"]}\n",
+    );
+    let directory = bundle.result("archive-interrupted");
+    let mut args = bundle.args(&directory);
+    args.insert(args.len() - 1, "--plain".to_owned());
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    let output = isolated_command(&args)
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .candidate_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+
+    let schema = workflow_view_schema();
+    assert_view_error(
+        &json_view_error(&directory),
+        &schema,
+        "attempt_interrupted",
+        Some(1),
+    );
+
+    // A rejection before execution has the same untouched progress, with its own
+    // attempt state and result disposition.
+    let state_file = directory.join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    let attempt = &mut state["attempts"][0];
+    attempt["state"] = serde_json::json!("rejected");
+    attempt.as_object_mut().unwrap().remove("interruption");
+    attempt["rejection"] = serde_json::json!({"code": "immutable_specification_unusable"});
+    attempt["result"] = serde_json::json!({"status": "not_published", "reason": "rejected"});
+    write_attempt_state(&state_file, &state);
+    assert_view_error(
+        &json_view_error(&directory),
+        &schema,
+        "attempt_rejected",
+        Some(1),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_view_classifies_invalid_run_and_retained_workflow_records() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_bundle, directory) = successful_run("archive-invalid-records");
+    let retained_workflow = directory.join("workflow/files/0001");
+    fs::set_permissions(&retained_workflow, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&retained_workflow, b"corrupt\x1b[2J").unwrap();
+    let schema = workflow_view_schema();
+    assert_view_error(
+        &json_view_error(&directory),
+        &schema,
+        "retained_workflow_invalid",
+        None,
+    );
+
+    fs::write(directory.join("state.json"), b"invalid\x1b[2J").unwrap();
+    assert_view_error(
+        &json_view_error(&directory),
+        &schema,
+        "run_directory_invalid",
+        None,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_view_reports_the_carrier_limit_for_a_published_result() {
+    let (_bundle, directory) = successful_run("archive-carrier-limit");
+    let result_directory = directory.join("attempts/000001/result");
+    let result_file = result_directory.join("result.json");
+    let mut result: serde_json::Value =
+        serde_json::from_slice(&fs::read(&result_file).unwrap()).unwrap();
+    let mut exports = serde_json::Map::new();
+    for index in 1..=4097 {
+        let path = format!("exports/{index:04}");
+        fs::write(result_directory.join(&path), b"x").unwrap();
+        exports.insert(
+            format!("export{index:04}"),
+            serde_json::json!({
+                "state": "available",
+                "kind": "file",
+                "mediaType": "application/octet-stream",
+                "path": path,
+                "sizeBytes": 1,
+                "digest": {
+                    "algorithm": "sha256",
+                    "value": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+                }
+            }),
+        );
+    }
+    result["exports"] = serde_json::Value::Object(exports);
+    fs::write(result_file, serde_json::to_vec(&result).unwrap()).unwrap();
+    assert_view_error(
+        &json_view_error(&directory),
+        &workflow_view_schema(),
+        "carrier_limit_exceeded",
+        None,
+    );
+}
+
+#[test]
+fn plain_view_counts_committed_agent_response_and_path_outputs() {
+    use super::harness::{PiScript, PiStandIn};
+    use super::workflow_run::response_agent_source;
+
+    let pi = PiStandIn::new(&PiScript::response());
+    for (source, expected) in [
+        (response_agent_source().to_owned(), "hello world"),
+        (
+            response_agent_source().replace(
+                "from: agent_response",
+                "from: path\n        path: report.txt",
+            ),
+            "path output",
+        ),
+    ] {
+        let bundle = RunBundle::new(&source);
+        bundle.write_source("system.md", "system");
+        bundle.write_source("message.md", "prompt");
+        std::fs::write(bundle.execution_root().join("report.txt"), "path output").unwrap();
+        let directory = bundle.result("archive-agent-output");
+        let output = pi.command(&bundle, &directory).candidate_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = document["resultDirectory"].as_str().unwrap();
+        let export = document["result"]["exports"]["response"]["path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(result).join(export)).unwrap(),
+            expected,
+        );
+
+        let plain = run(&view_args(&directory, &["--plain", "--color", "never"]));
+        assert!(plain.status.success(), "{plain:?}");
+        assert!(plain.stderr.is_empty(), "{plain:?}");
+        let plain = String::from_utf8(plain.stdout).unwrap();
+        let row = plain
+            .lines()
+            .find(|line| line.starts_with("- node answer ·"))
+            .unwrap();
+        assert!(row.contains("kind agent"), "{row}");
+        assert!(row.contains("1 output committed"), "{row}");
+    }
 }

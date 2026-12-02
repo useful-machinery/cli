@@ -5,8 +5,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 
-use api_test_support::watchdog::{FIXTURE_WAIT_BASE, host_scaled_recv};
+use api_test_support::watchdog::{FIXTURE_WAIT_BASE, host_scaled_recv, host_scaled_watchdog};
 use base64::Engine as _;
+
+use super::assignment::{WATCHDOG, complete_records, control_exchange, runner_status};
+use super::gateway::{accept_runner_connection, open_runner_session};
+use super::runner_administration::{ORGANIZATION, POOL_ID, TOKEN};
+use super::runner_control_answers::OVERVIEW_REQUEST;
+use super::runner_registration::assert_code;
+use super::runner_status::STATUS_REQUEST;
+use super::workflow_definition::{read_json, schema};
 
 const RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
 pub(super) const CURRENT_CREDENTIAL_ID: &str = "rrc_01k0z6r1w8f4jy2m7q9v3x5abc";
@@ -14,6 +22,57 @@ const PENDING_CREDENTIAL_ID: &str = "rrc_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) const ACTIVATION_ID: &str = "rna_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) const CURRENT_SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PENDING_SECRET: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
+
+#[test]
+fn join_key_issue_keeps_an_existing_key_path_or_symlink() {
+    let directory = private_credential_directory();
+    let existing = directory.path().join("existing.key");
+    let link = directory.path().join("linked.key");
+    let missing = directory.path().join("missing.key");
+    fs::write(&existing, b"existing key").unwrap();
+    std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}/api", listener.local_addr().unwrap());
+    let credentials = directory.path().join("credentials.json");
+    write_credential_fixture(&credentials, &api_url, TOKEN, "2999-01-01T00:00:00Z");
+    let environment = deployment_environment(&api_url, credentials.to_str().unwrap());
+
+    for path in [&existing, &link] {
+        let refused = run_with_env(
+            &[
+                "runner",
+                "join-key",
+                "issue",
+                "--org",
+                ORGANIZATION,
+                "--pool",
+                POOL_ID,
+                "--expires-in",
+                "7d",
+                "--key-file",
+                path.to_str().unwrap(),
+                "--allow-insecure-http",
+            ],
+            &environment,
+        );
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(path.to_str().unwrap()),
+            "{refused:?}"
+        );
+    }
+
+    assert_eq!(fs::read(&existing).unwrap(), b"existing key");
+    assert_eq!(fs::read_link(&link).unwrap(), missing);
+    assert!(!missing.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
 
 struct PendingEnrollmentFixture {
     _root: tempfile::TempDir,
@@ -403,7 +462,7 @@ pub(super) fn join_response_body(index: usize, connection_url: &str) -> serde_js
 /// enrolled state.
 pub(super) struct JoinHost {
     pub(super) root: tempfile::TempDir,
-    _runtime: tempfile::TempDir,
+    runtime: tempfile::TempDir,
     empty_path: tempfile::TempDir,
     pub(super) config: String,
     pub(super) state: PathBuf,
@@ -439,7 +498,7 @@ impl JoinHost {
         fs::set_permissions(&key_file, Permissions::from_mode(0o600)).unwrap();
         Self {
             root,
-            _runtime: runtime,
+            runtime,
             empty_path: tempfile::tempdir().unwrap(),
             config: config.to_string_lossy().into_owned(),
             state,
@@ -491,6 +550,7 @@ impl JoinHost {
     }
 
     fn write_journal(&self, base: &str, secret: &str, previous_runner_id: Option<&str>) {
+        self.prepare_state_directory();
         let mut join_key = serde_json::json!({
             "joinUrl": format!("{base}/v1/runner-join-keys/{JOIN_KEY_ID}/join"),
             "joinKeyId": JOIN_KEY_ID,
@@ -511,6 +571,12 @@ impl JoinHost {
                 "stagedAt": "2026-08-06T12:00:00Z"
             }),
         );
+    }
+
+    pub(super) fn prepare_state_directory(&self) {
+        let directory = self.state.parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+        fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
     }
 
     fn serve_with_key_file(&self) -> ServeProcess {
@@ -583,13 +649,21 @@ impl ServeProcess {
     /// Starts `command` reading `standard_input`, with its standard error
     /// collected.
     pub(super) fn start(command: Command, standard_input: StandardInput<'_>) -> Self {
-        let mut serve = Self::spawn(command, standard_input);
-        let mut stderr = serve.child.stderr.take().unwrap();
-        serve.stderr = Some(thread::spawn(move || {
+        Self::start_with_standard_error_reader(command, standard_input, |mut stderr| {
             let mut output = String::new();
             let _ = stderr.read_to_string(&mut output);
             output
-        }));
+        })
+    }
+
+    pub(super) fn start_with_standard_error_reader(
+        command: Command,
+        standard_input: StandardInput<'_>,
+        read: impl FnOnce(std::process::ChildStderr) -> String + Send + 'static,
+    ) -> Self {
+        let mut serve = Self::spawn(command, standard_input);
+        let stderr = serve.child.stderr.take().unwrap();
+        serve.stderr = Some(thread::spawn(move || read(stderr)));
         serve
     }
 
@@ -637,27 +711,39 @@ impl ServeProcess {
         self.child.try_wait().unwrap()
     }
 
+    pub(super) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub(super) fn wait_for_exit(mut self) -> (ExitStatus, String) {
         let status = poll_until("Runner Serve exit", || self.exited(), Option::is_some).unwrap();
         (status, self.collected_stderr())
     }
 
-    pub(super) fn terminate(self) -> (ExitStatus, String) {
-        let id = i32::try_from(self.child.id()).unwrap();
+    pub(super) fn signal_stop(&self) {
+        let id = i32::try_from(self.id()).unwrap();
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(id),
             nix::sys::signal::Signal::SIGTERM,
         )
         .unwrap();
+    }
+
+    pub(super) fn terminate(self) -> (ExitStatus, String) {
+        self.signal_stop();
         self.wait_for_exit()
     }
 
-    pub(super) fn stop(mut self) -> String {
+    pub(super) fn stop(self) -> String {
+        self.stop_with_status().1
+    }
+
+    pub(super) fn stop_with_status(mut self) -> (ExitStatus, String) {
         if self.exited().is_none() {
             self.child.kill().unwrap();
         }
-        self.child.wait().unwrap();
-        self.collected_stderr()
+        let status = self.child.wait().unwrap();
+        (status, self.collected_stderr())
     }
 }
 
@@ -807,8 +893,8 @@ fn join_body(request: &str) -> serde_json::Value {
 }
 
 fn assert_joined_state(host: &JoinHost, index: usize, connection_url: &str) -> String {
-    let metadata = fs::metadata(&host.state).unwrap();
-    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_private_state_file(host);
+    assert_private_state_directory(host);
     assert!(!host.journal.exists());
     let bytes = fs::read(&host.state).unwrap();
     assert!(!bytes_contain(&bytes, JOIN_SECRET));
@@ -825,6 +911,24 @@ fn assert_joined_state(host: &JoinHost, index: usize, connection_url: &str) -> S
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+/// The state is the runner's own regular `0600` file with no second link.
+fn assert_private_state_file(host: &JoinHost) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = fs::symlink_metadata(&host.state).unwrap();
+    assert!(metadata.is_file(), "the state is not a regular file");
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(metadata.nlink(), 1, "the state has another link");
+}
+
+fn assert_private_state_directory(host: &JoinHost) {
+    let mode = fs::metadata(host.state.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o700);
 }
 
 pub(super) fn assert_join_request(request: &str, secret: &str) {
@@ -1211,7 +1315,16 @@ fn a_join_retry_is_reported_and_a_later_unauthorized_answer_keeps_the_journal() 
         "{stderr}"
     );
     assert!(!stderr.contains(JOIN_SECRET), "{stderr}");
-    assert!(host.journal.exists());
+    let journal = read_json(&host.journal);
+    schema("runner-enrollment-journal-v1.schema.json")
+        .validate(&journal)
+        .unwrap();
+    assert_eq!(journal["joinKey"]["joinKeyId"], JOIN_KEY_ID);
+    assert!(journal["joinKey"].get("joinToken").is_none());
+    assert!(!bytes_contain(
+        &fs::read(&host.journal).unwrap(),
+        JOIN_SECRET
+    ));
     assert!(!host.state.exists());
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
@@ -1219,6 +1332,270 @@ fn a_join_retry_is_reported_and_a_later_unauthorized_answer_keeps_the_journal() 
         header_value(&requests[0], "idempotency-key"),
         header_value(&requests[1], "idempotency-key")
     );
+}
+
+#[test]
+fn another_key_cannot_send_an_unresolved_join() {
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", cloud.local_addr().unwrap());
+    let another_pool = join_key_artifact(&base, &future_expiry())
+        .replace(JOIN_KEY_ID, "rjk_01k0z6r1w8f4jy2m7q9v3x5abd");
+    for key in [
+        another_pool,
+        activation_artifact(&base, ACTIVATION_ID).to_string(),
+    ] {
+        let host = JoinHost::new(&key);
+        host.write_join_journal(&base, STAGED_SECRET);
+        let original = fs::read(&host.journal).unwrap();
+
+        let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+        assert!(stderr.contains(host.journal.to_str().unwrap()), "{stderr}");
+        assert_eq!(fs::read(&host.journal).unwrap(), original);
+        assert!(!host.state.exists());
+    }
+    assert_silent(&cloud);
+}
+
+#[test]
+fn a_resent_join_answered_gone_removes_its_journal() {
+    let server =
+        api_test_support::ScriptedHttpServer::respond(http_response("410 Gone", None, b""));
+    let base = join_base(&server);
+    let host = JoinHost::new(&join_key_artifact(&base, &future_expiry()));
+    host.write_join_journal(&base, STAGED_SECRET);
+
+    let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
+
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+    assert_code(&stderr, "join_key_gone");
+    let request = server.finish_one();
+    assert_join_request(&request, STAGED_SECRET);
+    assert_eq!(
+        header_value(&request, "idempotency-key"),
+        STAGED_JOIN_IDEMPOTENCY_KEY
+    );
+    assert!(!host.state.exists());
+    assert!(!host.journal.exists());
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NonPrivateFile {
+    GroupReadable,
+    SymbolicLink,
+    HardLink,
+}
+
+impl NonPrivateFile {
+    pub(super) const CASES: [Self; 3] = [Self::GroupReadable, Self::SymbolicLink, Self::HardLink];
+
+    pub(super) fn apply(self, path: &Path) -> Option<PathBuf> {
+        let alternate = path.with_extension("alternate");
+        match self {
+            Self::GroupReadable => {
+                fs::set_permissions(path, Permissions::from_mode(0o640)).unwrap();
+                return None;
+            }
+            Self::SymbolicLink => {
+                fs::rename(path, &alternate).unwrap();
+                std::os::unix::fs::symlink(&alternate, path).unwrap();
+            }
+            Self::HardLink => fs::hard_link(path, &alternate).unwrap(),
+        }
+        Some(alternate)
+    }
+}
+
+#[test]
+fn a_runner_refuses_shared_or_linked_state_before_contacting_cloud() {
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = cloud.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let connection_url = format!("ws://{address}/v1/runner/connect");
+    let artifact = join_key_artifact(&base, &future_expiry());
+    for access in NonPrivateFile::CASES {
+        let host = JoinHost::new("");
+        host.write_enrolled_state(&connection_url);
+        let original = fs::read(&host.state).unwrap();
+        let alternate = access.apply(&host.state);
+
+        let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "state {access:?}: {stderr}");
+        assert!(
+            !stderr.contains(CURRENT_SECRET),
+            "state {access:?}: {stderr}"
+        );
+        assert_eq!(fs::read(&host.state).unwrap(), original, "{access:?}");
+        if let Some(alternate) = alternate {
+            assert_eq!(fs::read(alternate).unwrap(), original, "{access:?}");
+        }
+        assert!(!host.journal.exists());
+
+        let host = JoinHost::new(&artifact);
+        host.write_join_journal(&base, STAGED_SECRET);
+        let original = fs::read(&host.journal).unwrap();
+        let alternate = access.apply(&host.journal);
+
+        let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "journal {access:?}: {stderr}");
+        assert!(
+            !stderr.contains(STAGED_SECRET),
+            "journal {access:?}: {stderr}"
+        );
+        assert_eq!(fs::read(&host.journal).unwrap(), original, "{access:?}");
+        if let Some(alternate) = alternate {
+            assert_eq!(fs::read(alternate).unwrap(), original, "{access:?}");
+        }
+        assert!(!host.state.exists());
+    }
+    assert_silent(&cloud);
+}
+
+#[test]
+fn a_join_refuses_a_shared_state_directory_before_staging_or_contacting_cloud() {
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", cloud.local_addr().unwrap());
+    let host = JoinHost::new(&join_key_artifact(&base, &future_expiry()));
+    let state_directory = host.state.parent().unwrap();
+    fs::create_dir(state_directory).unwrap();
+    fs::set_permissions(state_directory, Permissions::from_mode(0o755)).unwrap();
+
+    let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
+
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!host.state.exists());
+    assert!(!host.journal.exists());
+    assert_eq!(
+        fs::metadata(state_directory).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_silent(&cloud);
+}
+
+#[test]
+fn a_single_runner_key_with_an_invalid_shape_age_or_url_sends_nothing() {
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = cloud.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let activation = activation_artifact(&base, ACTIVATION_ID);
+    let mut both = activation.clone();
+    both["joinUrl"] = format!("{base}/v1/runner-join-keys/{JOIN_KEY_ID}/join").into();
+    let mut neither = activation.clone();
+    neither.as_object_mut().unwrap().remove("activationUrl");
+    let mut invalid = vec![
+        ("both urls", both),
+        ("neither url", neither),
+        ("expired", expired_activation_artifact(&base, ACTIVATION_ID)),
+    ];
+    for host in ["127.1", "host.docker.internal", "192.168.0.1"] {
+        invalid.push((
+            host,
+            activation_artifact(&format!("http://{host}:{}", address.port()), ACTIVATION_ID),
+        ));
+    }
+    invalid.push((
+        "userinfo",
+        activation_artifact(&format!("http://runner@{address}"), ACTIVATION_ID),
+    ));
+    for (reason, suffix) in [("fragment", "#fragment"), ("query", "?query=true")] {
+        let mut key = activation.clone();
+        key["activationUrl"] =
+            format!("{}{suffix}", activation["activationUrl"].as_str().unwrap()).into();
+        invalid.push((reason, key));
+    }
+
+    for (reason, key) in invalid {
+        let host = single_runner_host(&key);
+        let original = fs::read(&host.key_file).unwrap();
+
+        let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{reason}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{reason}: {stderr}");
+        assert_eq!(fs::read(&host.key_file).unwrap(), original, "{reason}");
+        assert!(!host.state.exists(), "{reason}");
+        assert!(!host.journal.exists(), "{reason}");
+
+        if reason != "expired" {
+            host.write_activation_journal(&activation, false);
+            let journal = fs::read(&host.journal).unwrap();
+
+            let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
+
+            assert_eq!(exit.code(), Some(1), "staged {reason}: {stderr}");
+            assert!(!stderr.contains(CURRENT_SECRET), "{reason}: {stderr}");
+            assert!(!stderr.contains(STAGED_SECRET), "{reason}: {stderr}");
+            assert_eq!(fs::read(&host.key_file).unwrap(), original, "{reason}");
+            assert!(!host.state.exists(), "{reason}");
+            assert_eq!(fs::read(&host.journal).unwrap(), journal, "{reason}");
+        }
+    }
+    assert_silent(&cloud);
+}
+
+#[test]
+fn a_state_or_journal_must_name_exactly_one_origin() {
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = cloud.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let connection_url = format!("ws://{address}/v1/runner/connect");
+    let artifact = activation_artifact(&base, ACTIVATION_ID);
+
+    for both in [true, false] {
+        let host = single_runner_host(&artifact);
+        host.write_enrolled_state(&connection_url);
+        host.write_activation_journal(&artifact, false);
+        let original_journal = fs::read(&host.journal).unwrap();
+        let mut state = host.state_document();
+        let credential = state["currentCredential"].as_object_mut().unwrap();
+        if both {
+            credential.insert("joinKeyId".into(), JOIN_KEY_ID.into());
+        } else {
+            credential.remove("activationId");
+        }
+        write_private_json(&host.state, &state);
+        let original = fs::read(&host.state).unwrap();
+
+        let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "both origins: {both}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
+        assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+        assert_eq!(fs::read(&host.state).unwrap(), original);
+        assert_eq!(fs::read(&host.journal).unwrap(), original_journal);
+
+        let host = single_runner_host(&artifact);
+        host.write_activation_journal(&artifact, false);
+        let mut journal = read_json(&host.journal);
+        if both {
+            journal["joinKey"] = serde_json::json!({
+                "joinKeyId": JOIN_KEY_ID,
+                "joinUrl": format!("{base}/v1/runner-join-keys/{JOIN_KEY_ID}/join"),
+                "expiresAt": future_expiry()
+            });
+        } else {
+            journal
+                .as_object_mut()
+                .unwrap()
+                .remove("activationArtifact");
+        }
+        write_private_json(&host.journal, &journal);
+        let original = fs::read(&host.journal).unwrap();
+
+        let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "both targets: {both}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
+        assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+        assert_eq!(fs::read(&host.journal).unwrap(), original);
+        assert!(!host.state.exists());
+    }
+    assert_silent(&cloud);
 }
 
 #[test]
@@ -1368,6 +1745,7 @@ fn an_enrolled_host_that_does_not_load_fails_with_its_own_cause() {
 
         assert_eq!(exit.code(), Some(1), "{stderr}");
         assert!(stderr.contains(&host.config), "{stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
         assert!(!stderr.contains(&key_file), "{stderr}");
         assert!(!stderr.contains(JOIN_KEY_VARIABLE), "{stderr}");
         assert_eq!(fs::read(&host.state).unwrap(), original);
@@ -1571,20 +1949,31 @@ fn rejoin_unavailable_response() -> Vec<u8> {
 
 #[test]
 fn a_key_joined_host_whose_credential_is_refused_rejoins_and_serves_as_the_new_runner() {
-    let rejecting = ConnectionWitness::rejecting();
-    let witness = ConnectionWitness::new();
-    let server = api_test_support::ScriptedHttpServer::respond(join_response(0, &witness.url));
-    let host = JoinHost::new(&join_key_artifact(&join_base(&server), &future_expiry()));
-    host.write_joined_state(&rejecting.url);
+    for existing_record in [None, Some(b"old replaced-runner record".as_slice())] {
+        let rejecting = ConnectionWitness::rejecting();
+        let witness = ConnectionWitness::new();
+        let server = api_test_support::ScriptedHttpServer::respond(join_response(0, &witness.url));
+        let host = JoinHost::new(&join_key_artifact(&join_base(&server), &future_expiry()));
+        host.write_joined_state(&rejecting.url);
+        let retired = host.state.with_file_name(".runner-replaced.json");
+        if let Some(bytes) = existing_record {
+            fs::write(&retired, bytes).unwrap();
+        }
 
-    let bearer = connection_bearer(host.serve_with_key_file(), &witness);
+        let bearer = connection_bearer(host.serve_with_key_file(), &witness);
 
-    let secret = assert_joined_state(&host, 0, &witness.url);
-    assert_eq!(
-        bearer,
-        format!("Bearer {}.{secret}", JOINED_CREDENTIAL_IDS[0])
-    );
-    assert_rejoin_request(&server.finish_one(), &secret);
+        let secret = assert_joined_state(&host, 0, &witness.url);
+        assert_eq!(
+            bearer,
+            format!("Bearer {}.{secret}", JOINED_CREDENTIAL_IDS[0])
+        );
+        assert_rejoin_request(&server.finish_one(), &secret);
+        if let Some(bytes) = existing_record {
+            assert_eq!(fs::read(&retired).unwrap(), bytes);
+        } else {
+            assert!(!retired.exists());
+        }
+    }
 }
 
 // A connection with no definite answer keeps the key unused, so the host sends
@@ -1619,23 +2008,41 @@ fn a_key_joined_host_whose_connection_is_unanswered_sends_no_join() {
 #[test]
 fn a_refused_rejoin_keeps_the_state_and_parks_the_runner() {
     let refusals = [
-        http_response("410 Gone", None, b""),
-        http_response("401 Unauthorized", None, b""),
-        rejoin_unavailable_response(),
-        http_response("400 Bad Request", None, b""),
+        (http_response("410 Gone", None, b""), "join_key_gone"),
+        (
+            http_response("401 Unauthorized", None, b""),
+            "join_key_unauthorized",
+        ),
+        (rejoin_unavailable_response(), "runner_rejoin_unavailable"),
+        (
+            http_response("400 Bad Request", None, b""),
+            "rejoin_unsupported",
+        ),
+        (
+            problem_http_response(
+                "409 Conflict",
+                serde_json::json!({
+                    "type": "https://api.usefulmachinery.com/problems/runner-pool-member-inactive",
+                    "title": "Pool member inactive",
+                    "status": 409
+                }),
+            ),
+            "join_conflict",
+        ),
+        (http_response("409 Conflict", None, b""), "join_conflict"),
     ];
     let mut started = Vec::new();
-    for refusal in refusals {
+    for (refusal, code) in refusals {
         let rejecting = ConnectionWitness::rejecting();
         let cloud = ConnectionWitness::answering_every_request(refusal);
         let host = JoinHost::new(&join_key_artifact(&cloud.base, &future_expiry()));
         host.write_joined_state(&rejecting.url);
         let original = fs::read(&host.state).unwrap();
         let serve = host.serve_with_key_file();
-        started.push((rejecting, cloud, host, original, serve));
+        started.push((rejecting, cloud, host, original, serve, code));
     }
 
-    for (_, cloud, _, _, serve) in &mut started {
+    for (_, cloud, _, _, serve, _) in &mut started {
         let Some(join) = cloud.next_connection(serve) else {
             panic!("Runner Serve stopped before it rejoined");
         };
@@ -1643,14 +2050,71 @@ fn a_refused_rejoin_keeps_the_state_and_parks_the_runner() {
     }
     wait_past_a_resend_delay();
 
-    for (_, cloud, host, original, mut serve) in started {
+    for (_, cloud, host, original, mut serve, code) in started {
         assert_eq!(fs::read(&host.state).unwrap(), original);
         assert_eq!(connection_state(&host.config), "authentication_failed");
+        assert!(!host.journal.exists());
         assert!(cloud.received().is_empty());
         assert!(serve.exited().is_none());
         let stderr = serve.stop();
+        assert_code(&stderr, code);
         assert!(!stderr.contains(JOIN_SECRET), "{stderr}");
     }
+}
+
+#[test]
+fn an_unanswered_rejoin_then_unauthorized_keeps_the_original_journal() {
+    let rejecting = ConnectionWitness::rejecting();
+    let server = api_test_support::ScriptedHttpServer::respond_in_sequence(vec![
+        http_response("503 Service Unavailable", None, b""),
+        http_response("401 Unauthorized", None, b""),
+    ]);
+    let base = join_base(&server);
+    let host = JoinHost::new(&join_key_artifact(&base, &future_expiry()));
+    host.write_joined_state(&rejecting.url);
+    host.write_rejoin_journal(&base, STAGED_SECRET);
+    let state = fs::read(&host.state).unwrap();
+    let journal = fs::read(&host.journal).unwrap();
+
+    let serve = host.serve_with_key_file();
+    let requests = server.finish();
+    let (exit, stderr) = serve.terminate();
+
+    assert!(exit.success(), "{stderr}");
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(
+            assert_rejoin_request(&request, STAGED_SECRET),
+            STAGED_JOIN_IDEMPOTENCY_KEY
+        );
+    }
+    assert_code(&stderr, "join_key_unauthorized");
+    assert_eq!(fs::read(&host.state).unwrap(), state);
+    assert_eq!(fs::read(&host.journal).unwrap(), journal);
+}
+
+#[test]
+fn a_rejoin_cannot_send_over_a_different_enrollment_journal() {
+    let rejecting = ConnectionWitness::rejecting();
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", cloud.local_addr().unwrap());
+    let host = JoinHost::new(&join_key_artifact(&base, &future_expiry()));
+    host.write_joined_state(&rejecting.url);
+    host.write_activation_journal(&activation_artifact(&base, ACTIVATION_ID), false);
+    let state = fs::read(&host.state).unwrap();
+    let journal = fs::read(&host.journal).unwrap();
+
+    let mut serve = host.serve_with_key_file();
+    assert!(rejecting.next_connection(&mut serve).is_some());
+    wait_past_a_resend_delay();
+
+    assert_eq!(connection_state(&host.config), "authentication_failed");
+    let stderr = serve.stop();
+    assert!(stderr.contains(JOIN_KEY_ID), "{stderr}");
+    assert!(stderr.contains(RUNNER_ID), "{stderr}");
+    assert_eq!(fs::read(&host.state).unwrap(), state);
+    assert_eq!(fs::read(&host.journal).unwrap(), journal);
+    assert_silent(&cloud);
 }
 
 /// The environment a case gives Runner Serve.
@@ -1781,7 +2245,7 @@ fn a_staged_rejoin_is_resent_as_the_same_request() {
     let witness = ConnectionWitness::new();
     let server = api_test_support::ScriptedHttpServer::respond(join_response(0, &witness.url));
     let base = join_base(&server);
-    let host = JoinHost::new(&join_key_artifact(&base, &future_expiry()));
+    let host = JoinHost::new(&join_key_artifact(&base, "2020-01-01T00:00:00Z"));
     host.write_joined_state(&rejecting.url);
     host.write_rejoin_journal(&base, PENDING_SECRET);
 
@@ -1835,6 +2299,142 @@ fn an_unanswered_rejoin_is_reported_and_sent_again_as_the_same_request() {
     assert_eq!(
         assert_rejoin_request(&requests[0], &secret),
         assert_rejoin_request(&requests[1], &secret)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serving_joined_runner_keeps_its_credential_secret_out_of_local_observations() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connection_url = format!("ws://{}/v1/runner/connect", listener.local_addr().unwrap());
+    let server = api_test_support::ScriptedHttpServer::respond(join_response(0, &connection_url));
+    let host = JoinHost::new(&join_key_artifact(&join_base(&server), &future_expiry()));
+    let serve = host.serve_with_key_file();
+    let (session, hello) = host_scaled_watchdog(
+        "the joined runner's first connection",
+        WATCHDOG,
+        open_runner_session(&listener),
+    )
+    .await;
+    assert_eq!(hello["runnerId"], JOINED_RUNNER_IDS[0]);
+    let secret = assert_joined_state(&host, 0, &connection_url);
+    assert_ne!(secret, CURRENT_SECRET);
+    assert!(
+        !hello.to_string().contains(&secret),
+        "the hello exposes the credential secret"
+    );
+    assert_join_request(&server.finish_one(), &secret);
+
+    let socket = host.runtime.path().join("runner.sock");
+    let log = host.state.parent().unwrap().join("logs/runner.log");
+    assert_secret_free_runner_observations(&host, &socket, &log, &secret, "connected");
+    drop(session);
+
+    let mut retry = host_scaled_watchdog(
+        "the joined runner's reconnect",
+        WATCHDOG,
+        accept_runner_connection(&listener),
+    )
+    .await;
+    retry
+        .write_all(&http_response("401 Unauthorized", None, b""))
+        .await
+        .unwrap();
+    drop(retry);
+
+    // A host that joined on this start ends when its credential is refused.
+    let (exit, stderr) = serve.wait_for_exit();
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(
+        !bytes_contain(stderr.as_bytes(), &secret),
+        "stderr exposes the credential secret"
+    );
+    let records = fs::read(log).unwrap();
+    assert!(
+        !bytes_contain(&records, &secret),
+        "runner log exposes the credential secret"
+    );
+    assert!(complete_records(&records).any(|record| {
+        record["event.name"] == "runner.gateway_connection"
+            && record["error.type"] == "credential_rejected"
+    }));
+}
+
+fn assert_secret_free_runner_observations(
+    host: &JoinHost,
+    socket: &Path,
+    log: &Path,
+    secret: &str,
+    state: &str,
+) {
+    poll_until(
+        "the runner to report its connection state",
+        || runner_status(socket),
+        |status| {
+            status
+                .as_ref()
+                .is_ok_and(|status| status["status"]["connectionState"] == state)
+        },
+    )
+    .unwrap();
+
+    let show = run(&["runner", "show", "--config", &host.config]);
+    assert!(show.status.success(), "{show:?}");
+    assert!(
+        String::from_utf8_lossy(&show.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("connection:"))
+            .any(|connection| connection.trim() == state),
+        "{show:?}"
+    );
+    let doctor = run(&[
+        "runner",
+        "doctor",
+        "--config",
+        &host.config,
+        "--check",
+        "credentials.readiness",
+        "--json",
+    ]);
+    let status = control_exchange(socket, STATUS_REQUEST);
+    let overview = control_exchange(socket, OVERVIEW_REQUEST);
+    for (name, bytes) in [
+        ("runner doctor", doctor.stdout.as_slice()),
+        ("control status", status.as_slice()),
+        ("control overview", overview.as_slice()),
+    ] {
+        assert!(
+            !bytes_contain(bytes, secret),
+            "{name} exposes the credential secret in {state}"
+        );
+    }
+    let doctor_report: serde_json::Value = serde_json::from_slice(&doctor.stdout)
+        .unwrap_or_else(|error| panic!("runner doctor did not report JSON: {error}"));
+    assert!(doctor_report["checks"].is_array());
+    for (name, bytes) in [
+        ("runner show", show.stdout),
+        ("runner show stderr", show.stderr),
+        ("runner doctor stderr", doctor.stderr),
+        ("runner log", fs::read(log).unwrap()),
+    ] {
+        assert!(
+            !bytes_contain(&bytes, secret),
+            "{name} exposes the credential secret in {state}"
+        );
+    }
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(status["status"]["connectionState"], state);
+    assert_eq!(
+        status["status"]["currentCredentialId"],
+        JOINED_CREDENTIAL_IDS[0]
+    );
+    let overview: serde_json::Value = serde_json::from_slice(&overview).unwrap();
+    assert_eq!(overview["outcome"], "overview");
+    assert_eq!(overview["overview"]["connection"]["state"], state);
+    assert_eq!(
+        overview["overview"]["runner"]["runnerId"],
+        JOINED_RUNNER_IDS[0]
     );
 }
 
@@ -2096,9 +2696,7 @@ impl JoinHost {
     /// An enrollment journal staged for the single-runner key `artifact` with
     /// `STAGED_SECRET`, as a replacement when `replace`.
     fn write_activation_journal(&self, artifact: &serde_json::Value, replace: bool) {
-        let directory = self.journal.parent().unwrap();
-        fs::create_dir_all(directory).unwrap();
-        fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
+        self.prepare_state_directory();
         write_private_json(
             &self.journal,
             &serde_json::json!({
@@ -2135,10 +2733,8 @@ fn assert_activation_request(request: &str, activation_id: &str, secret: &str) {
 /// Asserts that the host holds the state its activation `ACTIVATION_ID` enrolled and no
 /// journal, and answers the enrolled secret.
 fn assert_enrolled_state(host: &JoinHost) -> String {
-    assert_eq!(
-        fs::metadata(&host.state).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_private_state_file(host);
+    assert_private_state_directory(host);
     assert!(!host.journal.exists());
     let state = host.state_document();
     assert_eq!(state["runnerId"], RUNNER_ID);
@@ -2240,6 +2836,7 @@ fn an_ambiguous_enrollment_keeps_its_journal_and_says_to_start_the_runner_again(
     let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
 
     assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
     assert!(
         stderr
             .lines()
@@ -2247,9 +2844,117 @@ fn an_ambiguous_enrollment_keeps_its_journal_and_says_to_start_the_runner_again(
         "{stderr}"
     );
     assert!(stderr.contains("useful runner serve"), "{stderr}");
-    assert!(host.journal.is_file());
+    schema("runner-enrollment-journal-v1.schema.json")
+        .validate(&read_json(&host.journal))
+        .unwrap();
     assert!(!host.state.exists());
     server.finish_one();
+}
+
+#[test]
+fn unauthorized_and_conflicting_activation_answers_keep_the_same_staged_request() {
+    let server = api_test_support::ScriptedHttpServer::respond_in_sequence(vec![
+        http_response("401 Unauthorized", None, b""),
+        http_response("409 Conflict", None, b""),
+    ]);
+    let artifact = activation_artifact(&join_base(&server), ACTIVATION_ID);
+    let host = single_runner_host(&artifact);
+    host.write_activation_journal(&artifact, false);
+    let original = fs::read(&host.journal).unwrap();
+
+    for _ in 0..2 {
+        let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
+        assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+        assert_eq!(fs::read(&host.journal).unwrap(), original);
+        assert!(!host.state.exists());
+    }
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_activation_request(&requests[0], ACTIVATION_ID, STAGED_SECRET);
+    assert_eq!(
+        header_value(&requests[0], "idempotency-key"),
+        STAGED_IDEMPOTENCY_KEY
+    );
+}
+
+#[test]
+fn a_redirected_activation_keeps_its_journal_and_never_contacts_the_target() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let location = format!("http://{}/redirected", target.local_addr().unwrap());
+    let response = http_response_with_headers(
+        "307 Temporary Redirect",
+        None,
+        &[("Location", &location)],
+        b"",
+    );
+    let server = api_test_support::ScriptedHttpServer::respond(response);
+    let artifact = activation_artifact(&join_base(&server), ACTIVATION_ID);
+    let host = single_runner_host(&artifact);
+    host.write_activation_journal(&artifact, false);
+    let original = fs::read(&host.journal).unwrap();
+
+    let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
+    assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+    assert_eq!(fs::read(&host.journal).unwrap(), original);
+    assert!(!host.state.exists());
+    assert_activation_request(&server.finish_one(), ACTIVATION_ID, STAGED_SECRET);
+    assert_silent(&target);
+}
+
+#[test]
+fn an_unanswered_or_rate_limited_activation_keeps_its_journal() {
+    for (response, cause) in [
+        (Vec::new(), "cause: network"),
+        (
+            http_response("429 Too Many Requests", None, b""),
+            "cause: rate_limited",
+        ),
+    ] {
+        let server = api_test_support::ScriptedHttpServer::respond(response);
+        let artifact = activation_artifact(&join_base(&server), ACTIVATION_ID);
+        let host = single_runner_host(&artifact);
+        host.write_activation_journal(&artifact, false);
+        let original = fs::read(&host.journal).unwrap();
+
+        let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{cause}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{cause}: {stderr}");
+        assert!(!stderr.contains(STAGED_SECRET), "{cause}: {stderr}");
+        assert!(stderr.lines().any(|line| line.trim() == cause), "{stderr}");
+        assert_eq!(fs::read(&host.journal).unwrap(), original);
+        assert!(!host.state.exists());
+        assert_activation_request(&server.finish_one(), ACTIVATION_ID, STAGED_SECRET);
+    }
+}
+
+#[test]
+fn an_activation_journal_with_a_mismatched_verifier_sends_nothing() {
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", cloud.local_addr().unwrap());
+    let artifact = activation_artifact(&base, ACTIVATION_ID);
+    let host = single_runner_host(&artifact);
+    host.write_activation_journal(&artifact, false);
+    let mut journal = read_json(&host.journal);
+    journal["credentialSecretVerifier"] = verifier_of(PENDING_SECRET).into();
+    write_private_json(&host.journal, &journal);
+    let original = fs::read(&host.journal).unwrap();
+
+    let (exit, stderr) = host.serve(&[], &[]).wait_for_exit();
+
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
+    assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
+    assert_eq!(fs::read(&host.journal).unwrap(), original);
+    assert!(!host.state.exists());
+    assert_silent(&cloud);
 }
 
 #[test]
@@ -2292,13 +2997,24 @@ fn a_gone_activation_leaves_its_receipt_and_a_later_start_with_its_key_sends_not
     let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
 
     assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
     assert!(stderr.contains(ACTIVATION_ID), "{stderr}");
     assert_eq!(server.finish().len(), 1);
     assert!(!host.state.exists());
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&fs::read(&host.journal).unwrap()).unwrap();
+    let receipt = read_json(&host.journal);
+    schema("runner-enrollment-terminal-receipt-v1.schema.json")
+        .validate(&receipt)
+        .unwrap();
     assert_eq!(receipt["activationId"], ACTIVATION_ID);
     assert_eq!(receipt["disposition"], "gone");
+    for field in [
+        "activationToken",
+        "credentialSecret",
+        "credentialSecretVerifier",
+        "idempotencyKey",
+    ] {
+        assert!(receipt.get(field).is_none(), "receipt contains {field}");
+    }
     let receipt = fs::read(&host.journal).unwrap();
 
     // The same activation, at a Cloud that must not be asked.
@@ -2314,6 +3030,7 @@ fn a_gone_activation_leaves_its_receipt_and_a_later_start_with_its_key_sends_not
     let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
 
     assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
     assert!(stderr.contains(ACTIVATION_ID), "{stderr}");
     assert_eq!(fs::read(&host.journal).unwrap(), receipt);
     assert!(!host.state.exists());
@@ -2335,6 +3052,8 @@ fn an_unresolved_enrollment_refuses_another_single_runner_key_and_a_pool_key() {
         let (exit, stderr) = host.serve_with_key_file().wait_for_exit();
 
         assert_eq!(exit.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
+        assert!(!stderr.contains(STAGED_SECRET), "{stderr}");
         assert!(stderr.contains("useful runner serve"), "{stderr}");
         assert_eq!(fs::read(&host.journal).unwrap(), journal);
         assert!(!host.state.exists());
@@ -2443,5 +3162,89 @@ fn a_replacement_start_with_a_pool_key_is_a_usage_error_that_sends_nothing() {
         "{stderr}"
     );
     assert_eq!(fs::read(&fixture.state).unwrap(), state);
+    assert_silent(&cloud);
+}
+
+#[test]
+fn an_already_promoted_replacement_replays_once_and_removes_its_journal() {
+    let fixture = PendingEnrollmentFixture::new();
+    let server = api_test_support::ScriptedHttpServer::respond(json_http_response(
+        "201 Created",
+        enrollment_body(),
+    ));
+    let mut state = read_json(&fixture.state);
+    let pending = state
+        .as_object_mut()
+        .unwrap()
+        .remove("pendingCredential")
+        .unwrap();
+    state["currentCredential"] = pending;
+    state["lastPromotion"] = serde_json::json!({
+        "credentialId": PENDING_CREDENTIAL_ID,
+        "activationId": ACTIVATION_ID,
+        "promotedAt": "2026-08-06T13:01:00Z"
+    });
+    write_private_json(&fixture.state, &state);
+    let original = fs::read(&fixture.state).unwrap();
+    let journal = fixture.state.with_file_name(".runner-enrollment.json");
+    write_private_json(
+        &journal,
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "activationArtifact": activation_artifact(&join_base(&server), ACTIVATION_ID),
+            "credentialSecret": PENDING_SECRET,
+            "credentialSecretVerifier": verifier_of(PENDING_SECRET),
+            "idempotencyKey": STAGED_IDEMPOTENCY_KEY,
+            "replaceCredential": true,
+            "stagedAt": "2026-08-06T12:00:00Z"
+        }),
+    );
+
+    let output = run(&[
+        "runner",
+        "serve",
+        "--replace-credential",
+        "--config",
+        &fixture.config,
+        "--json",
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["outcome"], "rotation_completed");
+    let request = server.finish_one();
+    assert_activation_request(&request, ACTIVATION_ID, PENDING_SECRET);
+    assert_eq!(
+        header_value(&request, "idempotency-key"),
+        STAGED_IDEMPOTENCY_KEY
+    );
+    assert_eq!(fs::read(&fixture.state).unwrap(), original);
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a_replacement_for_another_runner_changes_no_host_state_and_sends_nothing() {
+    let fixture = PendingEnrollmentFixture::new();
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", cloud.local_addr().unwrap());
+    let mut artifact = activation_artifact(&base, ACTIVATION_ID);
+    artifact["runnerId"] = JOINED_RUNNER_IDS[0].into();
+    write_private_json(Path::new(&fixture.activation), &artifact);
+    let state = fs::read(&fixture.state).unwrap();
+    let key = fs::read(&fixture.activation).unwrap();
+
+    let output = run(&fixture.command());
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!bytes_contain(&output.stderr, CURRENT_SECRET));
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(&fixture.state).unwrap(), state);
+    assert_eq!(fs::read(&fixture.activation).unwrap(), key);
+    assert!(
+        !fixture
+            .state
+            .with_file_name(".runner-enrollment.json")
+            .exists()
+    );
     assert_silent(&cloud);
 }

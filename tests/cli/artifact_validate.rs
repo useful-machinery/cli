@@ -9,11 +9,13 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use flate2::{Compression, write::ZlibEncoder};
+use nix::{sys::stat::Mode, unistd::mkfifo};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::run;
+use super::workflow_run::{TreeBundle, initialize_git_repository, succeeded};
 
 struct ArtifactSet {
     _temporary: TempDir,
@@ -232,13 +234,12 @@ fn overdeep_unresolved_delta_bundle(base: &str, head: &str) -> Vec<u8> {
 }
 
 fn byte_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut snapshot = BTreeMap::new();
-    for path in [
+    let mut snapshot = BTreeMap::from([(
         PathBuf::from("result.json"),
-        PathBuf::from("exports/0001"),
-        PathBuf::from("exports/0002"),
-        PathBuf::from("exports/0003"),
-    ] {
+        fs::read(root.join("result.json")).unwrap(),
+    )]);
+    for entry in fs::read_dir(root.join("exports")).unwrap() {
+        let path = Path::new("exports").join(entry.unwrap().file_name());
         snapshot.insert(path.clone(), fs::read(root.join(path)).unwrap());
     }
     snapshot
@@ -770,6 +771,127 @@ fn contradictory_workflow_outcome_and_step_state_is_rejected() {
 }
 
 #[test]
+fn a_damaged_result_document_names_its_code() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+steps:
+  produce:
+    kind: cmd
+    command: {argv: [sh, -c, 'printf report > report.txt']}
+    outputs:
+      report: {kind: file, from: path, path: report.txt, mediaType: text/plain}
+exports:
+  report: {ref: outputs.produce.report}
+  reportAlias: {ref: outputs.produce.report}
+"#,
+    );
+    let run_directory = bundle.result("damaged-result");
+    succeeded(&super::workflow_run::run(&bundle.args(&run_directory)));
+    let artifact = run_directory.join("attempts/000001/result");
+    let result_path = artifact.join("result.json");
+    let original_bytes = fs::read_to_string(&result_path).unwrap();
+    let original: Value = serde_json::from_str(&original_bytes).unwrap();
+    assert_eq!(
+        original["exports"]["report"],
+        original["exports"]["reportAlias"]
+    );
+
+    let assert_damage = |case: &str, codes: &[&str]| {
+        let before = byte_snapshot(&artifact);
+        assert_artifact_validation(&artifact, case, codes);
+        assert_eq!(
+            byte_snapshot(&artifact),
+            before,
+            "artifact validate: {case}"
+        );
+
+        let viewed = run(&[
+            "workflow",
+            "run",
+            "view",
+            "--json",
+            run_directory.to_str().unwrap(),
+        ]);
+        assert_eq!(viewed.status.code(), Some(1), "{case}: {viewed:?}");
+        let report: Value = serde_json::from_slice(&viewed.stdout).unwrap();
+        assert_eq!(
+            report["error"]["code"], "published_result_invalid",
+            "{case}: {report:#}"
+        );
+        assert_eq!(byte_snapshot(&artifact), before, "view: {case}");
+    };
+
+    let mut unknown_step_member = original.clone();
+    unknown_step_member["steps"][0]["outputCount"] = json!(1);
+    let mut unknown_root_member = original.clone();
+    unknown_root_member["unexpected"] = json!(true);
+    let mut contradictory_state = original.clone();
+    contradictory_state["steps"][0]["state"] = json!("failed");
+    let mut oversized_stream_limit = original.clone();
+    oversized_stream_limit["commandOutputPolicy"]["maximumRetainedBytesPerStream"] =
+        json!(1_000_000_000_000_u64);
+    let mut unsupported_version = original.clone();
+    unsupported_version["schemaVersion"] = json!(2);
+    let mut alias_size = original.clone();
+    alias_size["exports"]["reportAlias"]["sizeBytes"] = json!(
+        original["exports"]["reportAlias"]["sizeBytes"]
+            .as_u64()
+            .unwrap()
+            + 1
+    );
+    let mut alias_media_type = original.clone();
+    alias_media_type["exports"]["reportAlias"]["mediaType"] = json!("application/x-portable");
+
+    for (case, result, codes) in [
+        (
+            "unknown step member",
+            unknown_step_member,
+            &["result_schema_invalid"][..],
+        ),
+        (
+            "unknown root member",
+            unknown_root_member,
+            &["result_schema_invalid"],
+        ),
+        (
+            "contradictory step state",
+            contradictory_state,
+            &["result_schema_invalid"],
+        ),
+        (
+            "oversized stream limit",
+            oversized_stream_limit,
+            &["result_schema_invalid"],
+        ),
+        (
+            "unsupported schema version",
+            unsupported_version,
+            &["result_schema_unsupported"],
+        ),
+        (
+            "alias size",
+            alias_size,
+            &["alias_metadata_mismatch", "carrier_size_mismatch"],
+        ),
+        (
+            "alias media type",
+            alias_media_type,
+            &["alias_metadata_mismatch"],
+        ),
+    ] {
+        write_result(&artifact, &result);
+        assert_damage(case, codes);
+    }
+
+    let duplicate_version = format!(
+        "{{\"schemaVersion\":1,{}",
+        original_bytes.strip_prefix('{').unwrap()
+    );
+    fs::write(result_path, duplicate_version).unwrap();
+    assert_damage("duplicate schemaVersion", &["result_json_invalid"]);
+}
+
+#[test]
 fn canonical_json_with_a_large_rfc_8259_number_is_valid() {
     let artifact = ArtifactSet::valid();
     let json_bytes = b"1e400";
@@ -819,6 +941,186 @@ fn canonical_json_at_the_nesting_limit_is_valid() {
         output.status.success(),
         "JSON at the 128-container limit should validate: {}",
         String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn json_carrier_content_must_be_valid_and_canonical() {
+    let artifact = ArtifactSet::valid();
+    let mut result = artifact.result();
+    let too_deep = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+    for (case, bytes, code) in [
+        ("malformed JSON", b"{".as_slice(), "json_content_invalid"),
+        (
+            "129 containers",
+            too_deep.as_bytes(),
+            "json_content_invalid",
+        ),
+        (
+            "extra whitespace",
+            br#"{ "k": 1 }"#,
+            "json_content_noncanonical",
+        ),
+        (
+            "byte-order mark",
+            b"\xef\xbb\xbf{\"k\":1}",
+            "json_content_noncanonical",
+        ),
+    ] {
+        fs::write(artifact.root.join("exports/0001"), bytes).unwrap();
+        result["exports"]["data"] =
+            available_export("json", "application/json", "exports/0001", bytes);
+        artifact.replace_result(&result);
+        assert_artifact_validation(&artifact.root, case, &[code]);
+    }
+}
+
+#[test]
+fn exports_must_be_a_real_directory() {
+    let artifact = ArtifactSet::valid();
+    let exports = artifact.root.join("exports");
+    let moved = artifact.root.with_file_name("moved-exports");
+    fs::rename(&exports, &moved).unwrap();
+    assert_artifact_validation(
+        &artifact.root,
+        "missing exports",
+        &["exports_directory_missing"],
+    );
+
+    mkfifo(&exports, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    assert_artifact_validation(
+        &artifact.root,
+        "FIFO exports",
+        &["exports_directory_not_directory"],
+    );
+    fs::remove_file(&exports).unwrap();
+
+    symlink(&moved, &exports).unwrap();
+    assert_artifact_validation(
+        &artifact.root,
+        "linked exports",
+        &["exports_directory_symbolic_link"],
+    );
+}
+
+#[test]
+fn a_carrier_must_be_a_regular_file() {
+    let artifact = ArtifactSet::valid();
+    let carrier = artifact.root.join("exports/0001");
+    fs::remove_file(&carrier).unwrap();
+    mkfifo(&carrier, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    assert_artifact_validation(
+        &artifact.root,
+        "FIFO carrier",
+        &["carrier_not_regular_file"],
+    );
+    fs::remove_file(&carrier).unwrap();
+
+    fs::create_dir(&carrier).unwrap();
+    assert_artifact_validation(
+        &artifact.root,
+        "directory carrier",
+        &["carrier_not_regular_file"],
+    );
+}
+
+#[test]
+fn bundle_profiles_are_judged_by_their_header() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+steps:
+  edit:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -c
+        - >-
+          set -eu; printf changed > tracked.txt; git add tracked.txt;
+          GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
+          git commit --quiet -m change
+    outputs:
+      changes: {kind: git_branch, from: workspace}
+exports:
+  changes: {ref: outputs.edit.changes}
+"#,
+    );
+    initialize_git_repository(bundle.execution_root());
+    let run_directory = bundle.result("bundle-profiles");
+    succeeded(&super::workflow_run::run(&bundle.args(&run_directory)));
+    let artifact = run_directory.join("attempts/000001/result");
+    assert_artifact_validation(&artifact, "published bundle", &[]);
+
+    let result: Value =
+        serde_json::from_slice(&fs::read(artifact.join("result.json")).unwrap()).unwrap();
+    let export = &result["exports"]["changes"];
+    let carrier_path = artifact.join(export["carrier"]["path"].as_str().unwrap());
+    let original = fs::read(&carrier_path).unwrap();
+    let header_end = original
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .unwrap()
+        + 2;
+    let (original_header, pack) = original.split_at(header_end);
+    assert!(pack.starts_with(b"PACK"));
+    fs::remove_file(&carrier_path).unwrap();
+
+    let validate_variant = |case: &str, header: &[u8], pack: &[u8], codes: &[&str]| {
+        let bytes = [header, pack].concat();
+        fs::write(&carrier_path, &bytes).unwrap();
+        let mut result = result.clone();
+        let carrier = &mut result["exports"]["changes"]["carrier"];
+        carrier["sizeBytes"] = json!(bytes.len());
+        carrier["digest"]["value"] = json!(hex(digest(&SHA256, &bytes).as_ref()));
+        write_result(&artifact, &result);
+        assert_artifact_validation(&artifact, case, codes);
+    };
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/portable-artifact/bundle-profiles.json"
+    ))
+    .unwrap();
+    let profiles = fixture["profiles"].as_array().unwrap();
+    for valid in [true, false] {
+        assert!(profiles.iter().any(|profile| profile["valid"] == valid));
+    }
+    for profile in profiles {
+        let header = profile["header"]
+            .as_str()
+            .unwrap()
+            .replace(
+                fixture["baseOid"].as_str().unwrap(),
+                export["baseOid"].as_str().unwrap(),
+            )
+            .replace(
+                fixture["headOid"].as_str().unwrap(),
+                export["headOid"].as_str().unwrap(),
+            );
+        // The fixture's invalid entries all have recognizable v2 or v3 headers
+        // that violate the profile rules.
+        let codes = if profile["valid"].as_bool().unwrap() {
+            &[][..]
+        } else {
+            &["git_bundle_profile_invalid"][..]
+        };
+        validate_variant(
+            profile["name"].as_str().unwrap(),
+            header.as_bytes(),
+            pack,
+            codes,
+        );
+    }
+    validate_variant(
+        "unknown bundle version",
+        b"# v9 git bundle\n\n",
+        pack,
+        &["git_bundle_header_invalid"],
+    );
+    validate_variant(
+        "truncated pack",
+        original_header,
+        &pack[..pack.len() - 30],
+        &["git_pack_invalid"],
     );
 }
 
@@ -1147,19 +1449,37 @@ fn extend_sparse(path: &Path, size: u64) {
         .unwrap();
 }
 
-fn validate_json(artifact: &ArtifactSet) -> (Option<i32>, Value) {
+fn validate_json(root: &Path) -> (Option<i32>, Value) {
     let output = run(&[
         "workflow",
         "run",
         "artifact",
         "validate",
         "--json",
-        artifact.argument(),
+        root.to_str().unwrap(),
     ]);
     (
         output.status.code(),
         serde_json::from_slice(&output.stdout).unwrap(),
     )
+}
+
+fn assert_artifact_validation(root: &Path, case: &str, expected_codes: &[&str]) {
+    let (status, report) = validate_json(root);
+    if expected_codes.is_empty() {
+        assert_eq!(status, Some(0), "{case}: {report:#}");
+        assert_eq!(report["outcome"], "valid", "{case}: {report:#}");
+    } else {
+        assert_eq!(status, Some(1), "{case}: {report:#}");
+        assert_eq!(report["outcome"], "invalid", "{case}: {report:#}");
+        let codes = diagnostic_codes(&report);
+        for expected in expected_codes {
+            assert!(
+                codes.contains(expected),
+                "{case} should report {expected}: {report:#}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1168,13 +1488,13 @@ fn result_and_single_carrier_byte_limits_make_the_set_invalid() {
 
     let oversized_result = ArtifactSet::valid();
     extend_sparse(&oversized_result.root.join("result.json"), 1_127_929_177);
-    let (status, report) = validate_json(&oversized_result);
+    let (status, report) = validate_json(&oversized_result.root);
     assert_eq!(status, Some(1));
     assert_eq!(diagnostic_codes(&report)[0], "result_limit_exceeded");
 
     let oversized_carrier = ArtifactSet::valid();
     extend_sparse(&oversized_carrier.root.join("exports/0003"), GIB + 1);
-    let (status, report) = validate_json(&oversized_carrier);
+    let (status, report) = validate_json(&oversized_carrier.root);
     assert_eq!(status, Some(1));
     assert!(
         report["diagnostics"]
@@ -1215,7 +1535,7 @@ fn distinct_carriers_together_hold_at_most_four_gibibytes() {
     result["exports"] = Value::Object(exports);
     artifact.replace_result(&result);
 
-    let (status, report) = validate_json(&artifact);
+    let (status, report) = validate_json(&artifact.root);
 
     assert_eq!(status, Some(1));
     let codes = diagnostic_codes(&report);

@@ -44,6 +44,7 @@ path = "cli.rs"
 rustix = { version = "1.1.4", features = ["event", "pty", "fs", "net", "process", "termios"] }
 serde_json = { version = "1.0.151", features = ["arbitrary_precision", "unbounded_depth"] }
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+vt100 = "0.18.1"
 
 [dev-dependencies]
 base64 = "0.22.1"

@@ -1,16 +1,19 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use super::pi_installation::{COMPLETE_HELP as PI_COMPLETE_HELP, PiFixture, quote};
 use super::{
     assert_human_doctor_detail_matches_json, private_credential_directory, run_with_env,
-    write_runner_config,
+    run_with_env_in, write_runner_config,
 };
 
 const CLAUDE_CODE_CHECK_ID: &str = "execution.harness.claude-code-stream-json-v1";
 const PI_CHECK_ID: &str = "execution.harness.pi-json-v1";
+const VERSION_PROBE: &[u8] = b"--version\n";
 const CLOSED_PROBES: &[u8] = b"--version\n--help\n";
 pub(super) const COMPLETE_HELP: &str = "Usage: claude [options] [command] [prompt]\nOptions:\n  -p, --print Print response\n  --input-format <format> Input format: stream-json\n  --output-format <format> Output format: stream-json\n  --verbose Verbose mode\n  --include-partial-messages Include chunks\n  --forward-subagent-text Forward text\n  --session-id <uuid> Use session\n  --permission-mode <mode> Permission mode\n  --setting-sources <sources> Setting sources\n  --model <model> Model\n  --effort <level> Effort\n  --bare Context via --append-system-prompt[-file]\n  --allowedTools, --allowed-tools <tools...> Allow tools\n  --mcp-config <configs...> Load MCP servers from JSON files or strings\n";
 const REQUIRED_CAPABILITIES: &str = "print_mode,stream_json_input,stream_json_output,verbose,partial_messages,forward_subagent_text,session_id,permission_mode,setting_sources,model,effort,append_system_prompt_file,mcp_config,allowed_tools";
@@ -214,6 +217,119 @@ fn doctor_reports_the_qualified_claude_code_snapshot_without_ambient_values() {
 }
 
 #[test]
+fn doctor_isolates_both_claude_code_probes() {
+    const DIRECTORY_VARIABLES: [&str; 6] = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "CLAUDE_CONFIG_DIR",
+    ];
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let caller = root.join("caller");
+    fs::create_dir(&caller).unwrap();
+
+    // Record the actual process environment before a shell can add entries to it.
+    let source = root.join("claude.rs");
+    fs::write(
+        &source,
+        format!(
+            r#"
+use std::io::Write;
+use std::path::Path;
+
+fn main() {{
+    let (log, response) = match std::env::args().nth(1).as_deref() {{
+        Some("--version") => ("version.env", "2.1.321 (Claude Code)\n"),
+        Some("--help") => ("help.env", {COMPLETE_HELP:?}),
+        _ => std::process::exit(97),
+    }};
+    let cwd = std::env::current_dir().unwrap();
+    let mut capture = std::fs::File::create_new(std::env::current_exe().unwrap().with_file_name(log)).unwrap();
+    writeln!(capture, "{{}}", cwd.display()).unwrap();
+    for name in {DIRECTORY_VARIABLES:?} {{
+        let value = std::env::var_os(name).unwrap();
+        assert!(Path::new(&value).is_dir());
+    }}
+    for (key, value) in std::env::vars() {{
+        writeln!(capture, "{{key}}={{value}}").unwrap();
+    }}
+    print!("{{response}}");
+}}
+"#,
+        ),
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compilation = Command::new(rustc)
+        .arg("-o")
+        .arg(root.join("claude"))
+        .arg(source)
+        .output()
+        .expect("compile Claude Code probe fixture");
+    assert!(
+        compilation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+
+    let caller = caller.to_str().unwrap();
+    let path = root.to_str().unwrap();
+    let mut environment = Vec::from(DIRECTORY_VARIABLES.map(|name| (name, caller)));
+    environment.extend([
+        ("PATH", path),
+        ("FORCE_COLOR", "1"),
+        ("ANTHROPIC_API_KEY", "caller credential sentinel"),
+    ]);
+    let output = run_with_env_in(
+        &[
+            "runner",
+            "doctor",
+            "--check",
+            CLAUDE_CODE_CHECK_ID,
+            "--json",
+        ],
+        &environment,
+        Path::new(caller),
+    );
+    assert_eq!(output.status.code(), Some(0), "{:?}", report(&output));
+    assert_eq!(report_code(&output), "ok");
+
+    for log in ["version.env", "help.env"] {
+        let capture = fs::read_to_string(root.join(log)).unwrap();
+        let (cwd, variables) = capture.split_once('\n').unwrap();
+        assert_ne!(cwd, caller, "{log}");
+        assert_eq!(Path::new(cwd).file_name().unwrap(), "project", "{log}");
+
+        let observed = variables
+            .lines()
+            .map(|line| line.split_once('=').unwrap())
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(variables.lines().count(), 14, "{log}: {observed:?}");
+        for (name, expected) in [
+            ("PATH", path),
+            ("FORCE_COLOR", "0"),
+            ("NO_COLOR", "1"),
+            ("DISABLE_UPDATES", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+            ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+        ] {
+            assert_eq!(observed.get(name), Some(&expected), "{log}: {name}");
+        }
+        let mut directories = BTreeSet::new();
+        for name in DIRECTORY_VARIABLES {
+            let directory = observed[name];
+            assert_ne!(directory, caller, "{log}: inherited {name}");
+            assert!(directories.insert(directory), "{log}: duplicated {name}");
+        }
+    }
+}
+
+#[test]
 fn human_doctor_reports_claude_code_policy_when_missing() {
     let missing = tempfile::tempdir().expect("missing Claude Code directory should be created");
     let human = doctor_human(missing.path(), &[CLAUDE_CODE_CHECK_ID], &[]);
@@ -265,36 +381,86 @@ fn doctor_reports_each_claude_code_installation_failure_without_fallback() {
     assert!(fallback.recorded_probes().is_empty());
 
     let missing_mcp_config_help = COMPLETE_HELP.replace("--mcp-config", "--mcp");
-    for (version, help, expected_code, expected_probes) in [
+    let missing_allowed_tools_help = COMPLETE_HELP.replace(
+        "--allowedTools, --allowed-tools <tools...>",
+        "--tools <tools...>",
+    );
+    for (version, help, expected_code, expected_probes, expected_capability) in [
         (
             "not-a-version",
             COMPLETE_HELP,
             "malformed_claude_code_version",
-            b"--version\n".as_slice(),
+            VERSION_PROBE,
+            None,
+        ),
+        (
+            "2.1.234",
+            COMPLETE_HELP,
+            "malformed_claude_code_version",
+            VERSION_PROBE,
+            None,
+        ),
+        (
+            "2.1.234-rc.1 (Claude Code)",
+            COMPLETE_HELP,
+            "malformed_claude_code_version",
+            VERSION_PROBE,
+            None,
+        ),
+        (
+            "2.1.234+build (Claude Code)",
+            COMPLETE_HELP,
+            "malformed_claude_code_version",
+            VERSION_PROBE,
+            None,
+        ),
+        (
+            "02.1.234 (Claude Code)",
+            COMPLETE_HELP,
+            "malformed_claude_code_version",
+            VERSION_PROBE,
+            None,
+        ),
+        (
+            "2.1.222 (Claude Code)",
+            COMPLETE_HELP,
+            "unsupported_claude_code_version",
+            VERSION_PROBE,
+            None,
         ),
         (
             "2.1.233 (Claude Code)",
             COMPLETE_HELP,
             "unsupported_claude_code_version",
-            b"--version\n".as_slice(),
+            VERSION_PROBE,
+            None,
         ),
         (
             "2.1.234 (Claude Code)",
             "not Claude help\n",
             "malformed_claude_code_capabilities",
             CLOSED_PROBES,
+            None,
         ),
         (
             "2.1.234 (Claude Code)",
             missing_mcp_config_help.as_str(),
             "unsupported_claude_code_capability",
             CLOSED_PROBES,
+            Some("mcp_config"),
+        ),
+        (
+            "2.1.234 (Claude Code)",
+            missing_allowed_tools_help.as_str(),
+            "unsupported_claude_code_capability",
+            CLOSED_PROBES,
+            Some("allowed_tools"),
         ),
     ] {
         let fixture = ClaudeCodeFixture::new(version, help, true);
         let output = doctor_json(fixture.path_directory(), &[CLAUDE_CODE_CHECK_ID], &[]);
-        assert_eq!(output.status.code(), Some(1), "{expected_code}");
-        assert_eq!(report_code(&output), expected_code);
+        assert_eq!(output.status.code(), Some(1), "{version}: {expected_code}");
+        assert_eq!(report_code(&output), expected_code, "{version}");
         let details = &report(&output)["checks"][0]["details"];
         assert_eq!(details["supportedRange"], ">=2.1.234 <2.2.0");
         assert_eq!(details["qualificationVersion"], "2.1.334");
@@ -304,10 +470,10 @@ fn doctor_reports_each_claude_code_installation_failure_without_fallback() {
                 version.trim_end_matches(" (Claude Code)")
             );
         }
-        if expected_code == "unsupported_claude_code_capability" {
-            assert_eq!(details["capability"], "mcp_config");
+        if let Some(capability) = expected_capability {
+            assert_eq!(details["capability"], capability);
         }
-        assert_eq!(fixture.recorded_probes(), expected_probes);
+        assert_eq!(fixture.recorded_probes(), expected_probes, "{version}");
     }
 
     let incompatible = ClaudeCodeFixture::new("2.1.233 (Claude Code)", COMPLETE_HELP, true);
@@ -317,48 +483,55 @@ fn doctor_reports_each_claude_code_installation_failure_without_fallback() {
     let output = doctor_json(Path::new(&ordered_path), &[CLAUDE_CODE_CHECK_ID], &[]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(report_code(&output), "unsupported_claude_code_version");
-    assert_eq!(incompatible.recorded_probes(), b"--version\n");
+    assert_eq!(incompatible.recorded_probes(), VERSION_PROBE);
     assert!(compatible.recorded_probes().is_empty());
 }
 
 // SC-AGENT-1
 #[test]
-fn doctor_passes_a_newer_claude_code_as_untested_and_reports_qualification() {
-    let untested = ClaudeCodeFixture::new("2.2.0 (Claude Code)", COMPLETE_HELP, true);
-    let json = doctor_json(untested.path_directory(), &[CLAUDE_CODE_CHECK_ID], &[]);
-    assert_eq!(
-        json.status.code(),
-        Some(0),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&json.stdout),
-        String::from_utf8_lossy(&json.stderr)
-    );
-    let untested_report = report(&json);
-    let check = &untested_report["checks"][0];
-    assert_eq!(check["status"], "pass");
-    assert_eq!(check["code"], "ok");
-    assert_eq!(check["details"]["qualification"], "untested");
-    assert_eq!(check["details"]["version"], "2.2.0");
-    assert_eq!(check["details"]["qualificationVersion"], "2.1.334");
-    assert_eq!(check["details"]["supportedRange"], ">=2.1.234 <2.2.0");
-    assert_eq!(untested.recorded_probes(), CLOSED_PROBES);
+fn doctor_admits_supported_and_untested_claude_code_versions() {
+    for (version, qualification) in [
+        ("2.1.234", "supported_range"),
+        ("2.1.303", "supported_range"),
+        ("2.1.334", "supported_range"),
+        ("2.1.335", "untested"),
+        ("2.2.0", "untested"),
+        ("3.0.0", "untested"),
+    ] {
+        let fixture =
+            ClaudeCodeFixture::new(&format!("{version} (Claude Code)"), COMPLETE_HELP, true);
+        let json = doctor_json(fixture.path_directory(), &[CLAUDE_CODE_CHECK_ID], &[]);
+        assert_eq!(
+            json.status.code(),
+            Some(0),
+            "{version}: stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&json.stdout),
+            String::from_utf8_lossy(&json.stderr)
+        );
+        let report = report(&json);
+        let check = &report["checks"][0];
+        assert_eq!(check["status"], "pass", "{version}");
+        assert_eq!(check["code"], "ok", "{version}");
+        assert_eq!(
+            check["details"]["qualification"], qualification,
+            "{version}"
+        );
+        assert_eq!(check["details"]["version"], version);
+        assert_eq!(check["details"]["qualificationVersion"], "2.1.334");
+        assert_eq!(check["details"]["supportedRange"], ">=2.1.234 <2.2.0");
+        assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{version}");
 
-    let human = doctor_human(untested.path_directory(), &[CLAUDE_CODE_CHECK_ID], &[]);
-    assert_eq!(human.status.code(), Some(0));
-    assert_human_doctor_detail_matches_json(
-        &human,
-        &untested_report,
-        "qualification",
-        "qualification",
-    );
-
-    let qualified = ClaudeCodeFixture::new("2.1.334 (Claude Code)", COMPLETE_HELP, true);
-    let output = doctor_json(qualified.path_directory(), &[CLAUDE_CODE_CHECK_ID], &[]);
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        report(&output)["checks"][0]["details"]["qualification"],
-        "supported_range"
-    );
+        if version == "2.2.0" {
+            let human = doctor_human(fixture.path_directory(), &[CLAUDE_CODE_CHECK_ID], &[]);
+            assert_eq!(human.status.code(), Some(0));
+            assert_human_doctor_detail_matches_json(
+                &human,
+                &report,
+                "qualification",
+                "qualification",
+            );
+        }
+    }
 
     let missing_mcp_config_help =
         COMPLETE_HELP.replace("--mcp-config <configs...>", "--mcp <configs...>");

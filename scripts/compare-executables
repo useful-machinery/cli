@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""Compare two CLI executables over the command corpus and process suite."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import difflib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from itertools import groupby, zip_longest
+from pathlib import Path
+
+
+PUBLIC_ROOT = Path(__file__).resolve().parent.parent
+COMMAND_TREE = PUBLIC_ROOT / "tests/fixtures/command-tree.txt"
+TRANSCRIPT_DIRECTORY = "USEFUL_TEST_TRANSCRIPT_DIRECTORY"
+
+# Number each variable value in order of appearance, across the whole test.
+TEMP_NAME = rb"\.tmp[a-zA-Z0-9]{6}(?![a-zA-Z0-9])"
+VARIABLE_VALUES = {
+    # Socket fixtures also use /tmp directly to stay under the Unix path limit.
+    # Disk reclaim fixtures use /dev/shm when it is a separate filesystem.
+    "temp_name": rb"(?:(?<=<temp-root>/)|(?<=/tmp/)|(?<=/dev/shm/))" + TEMP_NAME,
+    # The fixture servers bind their loopback sockets to port zero.
+    "loopback": (
+        rb'(?:(?<=127\.0\.0\.1:)|(?<="server\.address":"127\.0\.0\.1","server\.port":))'
+        rb"[0-9]{1,5}(?![0-9])"
+    ),
+    # Useful mints lowercase ULIDs when creating resources.
+    "ulid": rb"(?<![a-zA-Z0-9])[0-7][0-9a-hjkmnp-tv-z]{25}(?![a-zA-Z0-9])",
+    # The local run, attempt, and ownership records also mint version-four UUIDs.
+    "uuid": (
+        rb"(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}"
+        rb"-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![0-9a-f])"
+    ),
+    # Clock readings can appear with or without a fractional second or UTC offset.
+    "timestamp": (
+        rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        rb"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+    ),
+    # Generated mutation keys can be echoed, rendered for recovery, or reused in arguments.
+    "request_key": (
+        rb'(?:(?<="idempotencyKey":")|(?<="idempotencyKey": ")'
+        rb"|(?<=request key: )|(?<=idempotency key: ))"
+        rb"[0-9a-f]{64}(?![0-9a-f])"
+    ),
+    # Each runner connection starts a fresh telemetry span and trace.
+    "span_id": rb'(?<="span_id":")[0-9a-f]{16}(?=")',
+    "trace_id": rb'(?<="trace_id":")[0-9a-f]{32}(?=")',
+    # Pi gets a fresh tool name for each result bridge.
+    "pi_result_tool": rb"(?<![a-zA-Z0-9_])scherzo_result_[0-9a-f]{32}(?![a-zA-Z0-9_])",
+}
+
+
+def variable_pattern(rules: dict[str, bytes]) -> re.Pattern[bytes]:
+    return re.compile(
+        b"|".join(
+            b"(?P<" + name.encode("ascii") + b">" + rule + b")"
+            for name, rule in rules.items()
+        )
+    )
+
+
+VARIABLE_PATTERN = variable_pattern(VARIABLE_VALUES)
+# Terminal wrapping can put the temporary name on a separate row from its root.
+SCREEN_VARIABLE_PATTERN = variable_pattern(
+    VARIABLE_VALUES | {"temp_name": rb"(?<=/)" + TEMP_NAME}
+)
+WRAPPED_TEMP_NAME = re.compile(
+    rb"(?<=/)(?=[.a-zA-Z0-9]*\n[.a-zA-Z0-9]+/)\n?\.\n?t\n?m\n?p"
+    rb"(?:\n?[a-zA-Z0-9]){6}(?=/)"
+)
+EXCLUDED_TESTS = {
+    "claude_code_containment::quiet_bound_keeps_an_accepted_value_and_ignores_a_late_failure": (
+        "the quiet-bound interrupt produces a late stdout result frame and a stderr line"
+        " that can be read in either order"
+    ),
+    "claude_code_protocol::no_value_step_fully_drains_stderr_above_the_retention_ceiling": (
+        "stdout lifecycle frames can be read at different points while the bulk stderr stream drains"
+    ),
+    "claude_code_protocol::no_value_step_retains_stderr_and_consumes_protocol_stdout": (
+        "stdout protocol frames can be read at different points while the retained stderr stream drains"
+    ),
+    "codex_containment::stalled_approval_writes_time_out_and_contain_the_leader": (
+        "the client reports the approval frames from its last stdout read before the write stalls, "
+        "and the number of frames in that read can vary"
+    ),
+    "pi_containment::interrupt_after_agent_settled_retains_late_stderr": (
+        "the interrupt races the reading of Pi's stdout and stderr, which are reported as read"
+    ),
+    "pi_containment::interrupt_during_an_ordinary_tool_retains_late_stderr": (
+        "the interrupt races the reading of Pi's stdout and stderr, which are reported as read"
+    ),
+    "pi_containment::interrupt_during_model_streaming_retains_late_stderr": (
+        "the interrupt races the reading of Pi's stdout and stderr, which are reported as read"
+    ),
+    "pi_containment::interrupt_during_result_validation_retains_late_stderr": (
+        "the interrupt races the reading of Pi's stdout and stderr, which are reported as read"
+    ),
+    "pi_containment::interrupt_during_retry_retains_late_stderr": (
+        "the interrupt races the reading of Pi's stdout and stderr, which are reported as read"
+    ),
+    "pi_protocol::no_value_step_retains_exact_stderr_and_empty_stdout": (
+        "Pi's stderr lines and the events read from its stdout are reported as read"
+    ),
+    "runner_agent_login::a_runner_that_uses_only_its_host_asks_cloud_for_no_login": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login::a_runner_with_nothing_authorized_passes_against_a_cloud_without_the_routes": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login::installed_agent_logins_reach_their_files_and_no_output": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login::sync_shows_an_ended_assignments_grant_token_as_of_its_run_and_not_as_current": (
+        "runner sync polls until the fixture's runner is idle"
+    ),
+    "runner_agent_login_setup::a_failed_codex_removal_reports_its_cause_and_the_next_pass_finishes_it": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::a_file_in_place_of_the_runner_login_directory_is_left_when_nothing_is_authorized": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::a_host_welcome_reports_removal_once_then_a_cloud_welcome_installs_again": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::a_readiness_write_failure_is_classified_and_the_runner_keeps_serving": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::a_status_transport_failure_keeps_the_runner_serving": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::an_unknown_provider_does_not_stop_a_known_provider_from_installing": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::bedrock_declaration_checks_use_only_its_credentials_on_the_startup_schedule_and_on_sync": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::bedrock_declaration_reports_selection_and_readiness_and_survives_a_disconnected_request": (
+        "runner sync polls for the fixture's Cloud connection,"
+        " and runner show polls for the new credential mode"
+    ),
+    "runner_agent_login_setup::broken_cloud_answers_keep_the_held_login_and_fail_sync": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::codex_installation_stays_inside_the_runner_login_directory": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bearer": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::revocation_and_refusal_remove_a_held_login": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::serving_replaces_an_invalid_readiness_document": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::serving_rewrites_legacy_readiness_and_preserves_an_unknown_provider": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::cloud_delivery_leaves_service_logins_untouched_without_a_mode": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::setup_records_a_change_and_an_unanswered_check_and_is_quiet_when_unchanged": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::setup_waits_for_welcome_and_a_held_status_does_not_delay_the_session": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_agent_login_setup::temporary_files_are_swept_and_revocation_unlinks_without_following_symlinks": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_home::status_shows_the_work_roots_disk_and_a_warning_while_it_is_low": (
+        "runner show polls for the fixture's connection and disk state"
+    ),
+    "runner_login_check::a_claude_check_without_credential_mode_uses_the_delivered_login": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::claude_acceptance_is_recorded_after_a_contained_launch": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::claude_authentication_failure_leaves_the_login_delivered_and_refused": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::claude_check_uses_the_service_environment_allowed_by_credential_mode": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::claude_overload_leaves_an_unanswered_check": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::claude_removed_after_validation_leaves_an_unanswered_start_failure": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::codex_that_cannot_start_reports_a_start_failure": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_login_check::codex_turns_report_acceptance_refusal_and_overload": (
+        "runner sync polls for the fixture's Cloud connection"
+    ),
+    "runner_prune::prune_reports_and_empties_a_live_runners_build_cache": (
+        "runner prune polls for the fixture's control socket"
+    ),
+    "runner_prune::restart_under_a_one_byte_bound_prunes_the_oldest_and_spares_the_newest": (
+        "the reported age of the kept workspace advances with the wall clock while the runner restarts"
+    ),
+    "runner_status::a_runner_on_a_low_disk_declines_an_offer_before_preparing_it": (
+        "runner show polls for the fixture's disk warning"
+    ),
+    "runner_watch::terminal::runner_watch_keeps_the_last_assignment_after_a_malformed_read_and_quits": (
+        "the last alternate screen depends on whether q reaches the viewer before"
+        " a successful overview read clears the last-known banner"
+    ),
+    "runner_watch_assignment::watch_assignment_keeps_the_run_after_an_earlier_runner_refuses_the_read": (
+        "the assignment refusal and a successful overview read compete to set or clear"
+        " the last-known banner before q reaches the viewer"
+    ),
+    "workflow_status::orphaned_guarded_cancellation_is_reaped_and_retry_eligible": (
+        "the fixture kills the owner while it settles a cancellation, so the state shown"
+        " depends on how far the owner got"
+    ),
+    "workflow_view_terminal::retained_output_shows_stream_order_controls_boundary_truncation_and_empty_prefixes": (
+        "the create invocation drains an unterminated stdout line and bulk stderr"
+        " independently, so their progress records can be interleaved differently"
+    ),
+}
+REQUEST_KEY = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+# Outcome summaries use a wall clock and measured durations. Equal measurements
+# can coincide by chance, so only their positions and surrounding text compare.
+CLOCK_TIME = rb"[0-9]{2}:[0-9]{2}:[0-9]{2}"
+CLOCK_DATE = rb"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+LOG_CLOCK = re.compile(rb"(?<=\[)" + CLOCK_TIME + rb"(?=\])")
+SGR = rb"\x1b\[[0-9;]*m"
+OPTIONAL_SGR = rb"(?:" + SGR + rb")?"
+DISPLAY_CLOCK = re.compile(
+    rb"((?:created|started|settled|finished|requested|force-stop)"
+    + OPTIONAL_SGR + rb" " + OPTIONAL_SGR + rb")"
+    + CLOCK_DATE + rb" " + CLOCK_TIME + rb"Z"
+)
+DURATION = rb"[0-9]+(?:\.[0-9]+)?(?:ms|s|m)"
+DISPLAY_DURATION = re.compile(
+    rb"(?:(?<=after )|(?<=duration ))" + DURATION
+    + rb"(?=" + OPTIONAL_SGR + rb"(?:\r?$| \xc2\xb7))|"
+    + DURATION + rb"(?= total" + OPTIONAL_SGR + rb"\r?$)|"
+    rb"(?:(?<=\xc2\xb7 active \xc2\xb7 )|(?<=\xc2\xb7 running \xc2\xb7 ))"
+    + DURATION + rb"(?=\r?$)",
+    re.MULTILINE,
+)
+WRAPPED_SUMMARY_DURATION = re.compile(
+    rb"(?<!\S)(?=[0-9.ms]+\n[0-9.ms]+ total\n)"
+    rb"[0-9](?:\n?[0-9])*(?:\n?\.\n?[0-9]+)?\n?(?:m\n?s|s)(?= total\n)"
+)
+INSPECTOR_STATUS_GAP = re.compile(
+    rb"(?<= )( )[a-z-]+ \xc2\xb7 (?:required|advisory) \xc2\xb7 (" + DURATION + rb")$"
+)
+WORKFLOW_STATUS_GAP = re.compile(
+    rb"(?<= )( )(?:running|failing|cancelling|finalizing|succeeded|failed|cancelled|"
+    rb"waiting|continued|publishing|publication failed|cleanup failed|cleaning|force aborted)"
+    rb"  (" + DURATION + rb")(?=  \xe2\x94\x82|$)"
+)
+# Styled rows can put a label and its value in separate runs. Match across
+# those runs using the live and archived displays' clock and duration formats.
+SCREEN_DISPLAY_VALUE = re.compile(
+    rb"(?P<display_clock>(?<![0-9])(?:" + CLOCK_DATE + rb" )?"
+    + CLOCK_TIME + rb"(?:\.[0-9]{3}|Z)(?![0-9]))|"
+    rb"(?P<truncated_display_clock>(?<=\xe2\x86\x92 )"
+    + CLOCK_DATE + rb" [0-9]{2}(?=\xe2\x80\xa6))|"
+    rb"(?P<duration>(?<![a-zA-Z0-9_.])(?:[0-9]+d[0-9]+h|"
+    rb"(?:[0-9]+h)?[0-9]+m(?:[0-9]{2}s)?|" + DURATION + rb")(?![a-zA-Z0-9_.]))|"
+    rb"(?P<spinner>" + b"|".join(frame.encode() for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") + rb")"
+)
+TABLE_DURATION = re.compile(
+    rb"(?:(?<=  )|(?<= )(?=" + SGR + rb"))(" + OPTIONAL_SGR + rb")" + DURATION
+    + rb"(" + OPTIONAL_SGR + rb") +(?= )"
+)
+TELEMETRY_DURATION = re.compile(rb'(?<="duration_ms":)[0-9]+')
+WORKFLOW_DURATION = re.compile(rb'("durationMilliseconds"\s*:\s*)([0-9]+)')
+RUNNER_UPTIME = re.compile(rb"(?m)(^uptime:[ \t]+)" + DURATION)
+# The OS assigns process identifiers and leader start values to each fixture invocation.
+PROCESS_GROUP = re.compile(rb'("processGroupId"\s*:\s*)([0-9]+)')
+LEADER_START = re.compile(
+    rb'("kind"\s*:\s*"leader_start_identity"\s*,\s*"value"\s*:\s*")([0-9]+)(?=")'
+)
+# Disk availability comes from the host the fixture runs on.
+DISK_AVAILABLE = re.compile(rb'("available_bytes"\s*:\s*")[0-9]+(?=")')
+# Local workflow manifests capture the ephemeral fixture checkout.
+MANIFEST_DIGEST = re.compile(
+    rb'("(?:workflowManifestDigest|manifestDigest|priorManifestDigest)"\s*:\s*\{\s*'
+    rb'"algorithm"\s*:\s*"sha256"\s*,\s*"value"\s*:\s*"'
+    rb'|(?:prior_)?manifest_digest: DigestV1 \{ algorithm: "sha256", value: ")'
+    rb'([0-9a-f]{64})(?=")'
+)
+# The validation fixture embeds a different absolute sentinel path in the source each run.
+VALIDATION_DIGEST = re.compile(
+    rb'((?m:^digest: sha256:)|"digest"\s*:\s*\{\s*'
+    rb'"algorithm"\s*:\s*"sha256"\s*,\s*"value"\s*:\s*")([0-9a-f]{64})'
+)
+# Synthetic run records contain the bytes of timestamps and generated local state.
+RECORD_BYTES = re.compile(
+    rb'("totalSizeBytes"\s*:\s*|"record"\s*:\s*"[^"\n]*"\s*,\s*'
+    rb'"files"\s*:\s*[0-9]+\s*,\s*"bytes"\s*:\s*)[0-9]+'
+)
+# These two fixtures embed their absolute state paths in programs in the tree.
+VARIABLE_TREE_TESTS = {
+    "workflow_retry::a_failed_state_commit_leaves_the_run_running_and_resumable",
+    "workflow_retry::a_childs_failed_state_commit_leaves_its_parent_running_and_resumable",
+}
+TREE_DIGEST = re.compile(rb'("tree"\s*:\s*"sha256:)([0-9a-f]{64})(?=")')
+# These generated API maps can serialize their members in any order.
+UNORDERED_JSON_MAP = re.compile(
+    r'(?<!\\)"(integrationContext|integrationBindings|integrationResolution'
+    r'|bindings|resolution|exports|detail)"\s*:\s*\{'
+)
+JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
+JSON_COLON = re.compile(r"[ \t\r\n]*:[ \t\r\n]*")
+JSON_DECODER = json.JSONDecoder()
+
+
+def corpus(command_tree: Path) -> Iterator[tuple[str, ...]]:
+    lines = command_tree.read_text(encoding="utf-8").splitlines()
+    paths = dict.fromkeys([(), *(tuple(line.split()) for line in lines if line.strip())])
+    groups = {path[:length] for path in paths for length in range(len(path))}
+    groups.add(())
+    for path in paths:
+        yield (*path, "--help")
+        yield (*path, "-h")
+        yield ("help", *path)
+        yield (*path, "--no-such-option")
+        if path in groups:
+            yield path
+            yield (*path, "no-such-command")
+
+
+def corpus_environment(home: Path) -> dict[str, str]:
+    useful_home = home / "useful"
+    path = home / "path"
+    useful_home.mkdir()
+    path.mkdir()
+    return {
+        "HOME": str(home),
+        "USEFUL_HOME": str(useful_home),
+        "USEFUL_CREDENTIALS_FILE": str(useful_home / "credentials"),
+        "PATH": str(path),
+    }
+
+
+def run_corpus_invocation(
+    executable: Path, arguments: tuple[str, ...], environment: dict[str, str]
+) -> tuple[int, bytes, bytes]:
+    result = subprocess.run(
+        [executable, *arguments],
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
+    streams = [result.stdout, result.stderr]
+    for key in ("USEFUL_HOME", "PATH", "HOME"):
+        path = os.fsencode(environment[key])
+        placeholder = f"<{key}>".encode("ascii")
+        streams = [stream.replace(path, placeholder) for stream in streams]
+    return result.returncode, streams[0], streams[1]
+
+
+def report_stream_diff(stream: str, reference: bytes, candidate: bytes) -> None:
+    for line in difflib.diff_bytes(
+        difflib.unified_diff,
+        reference.splitlines(keepends=True),
+        candidate.splitlines(keepends=True),
+        fromfile=f"reference {stream}".encode(),
+        tofile=f"candidate {stream}".encode(),
+    ):
+        sys.stdout.buffer.write(line)
+        if not line.endswith(b"\n"):
+            sys.stdout.buffer.write(b"\n\\ No newline at end of line\n")
+
+
+def compare_corpus(reference: Path, candidate: Path, command_tree: Path) -> bool:
+    different = False
+    with (
+        tempfile.TemporaryDirectory(prefix="compare-reference-") as reference_home,
+        tempfile.TemporaryDirectory(prefix="compare-candidate-") as candidate_home,
+    ):
+        reference_env = corpus_environment(Path(reference_home))
+        candidate_env = corpus_environment(Path(candidate_home))
+        for arguments in corpus(command_tree):
+            reference_result = run_corpus_invocation(reference, arguments, reference_env)
+            candidate_result = run_corpus_invocation(candidate, arguments, candidate_env)
+            if reference_result == candidate_result:
+                continue
+            different = True
+            reference_status, reference_stdout, reference_stderr = reference_result
+            candidate_status, candidate_stdout, candidate_stderr = candidate_result
+            print(shlex.join(arguments) if arguments else "(no arguments)")
+            print(
+                f"Exit status: reference {reference_status}, candidate {candidate_status}",
+                flush=True,
+            )
+            report_stream_diff("stdout", reference_stdout, candidate_stdout)
+            report_stream_diff("stderr", reference_stderr, candidate_stderr)
+    return different
+
+
+def byte_string(encoded: str | dict[str, str]) -> bytes:
+    if isinstance(encoded, str):
+        return encoded.encode("utf-8")
+    return base64.b64decode(encoded["base64"], validate=True)
+
+
+def ordered_json_map(text: str, start: int, nested: bool = False) -> tuple[str, int]:
+    members = []
+    separators = []
+    cursor = start
+    while True:
+        key_start = JSON_WHITESPACE.match(text, cursor).end()
+        if text[key_start] == "}":
+            break
+        if text[key_start] != '"':
+            raise ValueError("expected a JSON map key")
+        key, key_end = JSON_DECODER.raw_decode(text, key_start)
+        colon = JSON_COLON.match(text, key_end)
+        if colon is None:
+            raise ValueError("expected a JSON map key separator")
+        value_start = colon.end()
+        _, cursor = JSON_DECODER.raw_decode(text, value_start)
+        member_end = JSON_WHITESPACE.match(text, cursor).end()
+        member = text[key_start:cursor]
+        if nested and text[value_start] == "{":
+            ordered, end = ordered_json_map(text, value_start + 1)
+            member = text[key_start:value_start + 1] + ordered + text[end:cursor]
+        members.append((key, member))
+        if text[member_end] == "}":
+            break
+        if text[member_end] != ",":
+            raise ValueError("expected a JSON map member separator")
+        next_key = JSON_WHITESPACE.match(text, member_end + 1).end()
+        separators.append(text[cursor:next_key])
+        cursor = next_key
+    if not members:
+        return text[start:cursor], cursor
+    if len({key for key, _ in members}) == len(members):
+        members.sort()
+    leading = text[start:JSON_WHITESPACE.match(text, start).end()]
+    return leading + "".join(
+        fragment
+        for (_, member), separator in zip(members, [*separators, ""], strict=True)
+        for fragment in (member, separator)
+    ), cursor
+
+
+def normalize_map_order(data: bytes) -> bytes:
+    text = data.decode("utf-8", errors="surrogateescape")
+    for match in reversed(list(UNORDERED_JSON_MAP.finditer(text))):
+        try:
+            ordered, end = ordered_json_map(
+                text, match.end(), nested=match[1] == "integrationBindings"
+            )
+        except (IndexError, ValueError):
+            # Only reorder actual JSON maps, even when an error includes a partial document.
+            continue
+        text = text[:match.end()] + ordered + text[end:]
+    return text.encode("utf-8", errors="surrogateescape")
+
+
+class StyledRow:
+    """A row's text and style for each byte, to substitute across style boundaries."""
+
+    def __init__(self, runs: list) -> None:
+        chunks = []
+        self.styles = []
+        for style, text in runs:
+            chunk = text.encode("utf-8")
+            chunks.append(chunk)
+            self.styles.extend([style] * len(chunk))
+        self.text = b"".join(chunks)
+
+    def substitute(
+        self,
+        pattern: re.Pattern[bytes],
+        replacement: Callable[[re.Match[bytes]], bytes],
+        *,
+        value_group: int = 0,
+        absorb_padding: bool = False,
+    ) -> None:
+        matches = list(pattern.finditer(self.text))
+        if not matches:
+            return
+        chunks = []
+        styles = []
+
+        def copy(start: int, end: int) -> None:
+            chunks.append(self.text[start:end])
+            styles.extend(self.styles[start:end])
+
+        def append(chunk: bytes, style: dict | None) -> None:
+            chunks.append(chunk)
+            styles.extend([style] * len(chunk))
+
+        def padding(start: int, end: int) -> None:
+            # A shift within a padded field must not hide a distinct style.
+            neighbors = self.styles[max(0, start - 1):start] + self.styles[end:end + 1]
+            for style, _ in groupby(self.styles[start:end]):
+                if style not in neighbors:
+                    append(b" ", style)
+
+        cursor = 0
+        for match in matches:
+            start, end = match.span(value_group)
+            left, right = start, end
+            if absorb_padding:
+                while left > cursor and self.text[left - 1] == ord(" "):
+                    left -= 1
+                while right < len(self.text) and self.text[right] == ord(" "):
+                    right += 1
+            copy(cursor, left)
+            padding(left, start)
+            value = replacement(match)
+            for style, group in groupby(self.styles[start:end]):
+                append(b"\n" * sum(1 for _ in group) if style is None else value, style)
+            padding(end, right)
+            cursor = right
+        copy(cursor, len(self.text))
+        self.text = b"".join(chunks)
+        self.styles = styles
+
+    def runs(self) -> list:
+        runs = []
+        start = 0
+        for style, group in groupby(self.styles):
+            end = start + sum(1 for _ in group)
+            runs.append([style, self.text[start:end].decode("utf-8")])
+            start = end
+        return runs
+
+
+class Normalizer:
+    def __init__(self, header: dict, test_name: str) -> None:
+        self.test_name = test_name
+        self.values: dict[str, dict[bytes, bytes]] = {}
+        roots = {byte_string(header[key]) for key in ("temp_dir", "canonical_temp_dir")}
+        self.paths = {
+            **dict.fromkeys(roots, b"<temp-root>"),
+            byte_string(header["executable"]): b"<executable>",
+        }
+        self.paths_pattern = self.path_pattern(self.paths)
+        # Both e2e roots share the runner's generated work directory. Its
+        # visible prefix may survive when a terminal clips the full root.
+        self.screen_paths = self.paths | {
+            parent: b"<temp-root>"
+            for root in roots
+            if os.path.basename(parent := os.path.dirname(root)).startswith(b"cli-e2e.")
+        }
+        self.screen_paths_pattern = self.path_pattern(self.screen_paths)
+
+    @staticmethod
+    def path_pattern(paths: dict[bytes, bytes]) -> re.Pattern[bytes]:
+        return re.compile(
+            b"|".join(re.escape(path) for path in sorted(paths, key=len, reverse=True))
+        )
+
+    def replace_value(self, match: re.Match[bytes]) -> bytes:
+        name = match.lastgroup
+        assert name is not None
+        return self.number_value(name, match[0])
+
+    def number_value(self, name: str, value: bytes) -> bytes:
+        values = self.values.setdefault(name, {})
+        return values.setdefault(value, f"<{name}-{len(values) + 1}>".encode("ascii"))
+
+    def normalize(self, value: str | dict[str, str]) -> bytes:
+        data = normalize_map_order(byte_string(value))
+        data = self.paths_pattern.sub(lambda match: self.paths[match[0]], data)
+        data = VARIABLE_PATTERN.sub(self.replace_value, data)
+        request_keys = self.values.get("request_key", {})
+        data = REQUEST_KEY.sub(lambda match: request_keys.get(match[0], match[0]), data)
+        data = MANIFEST_DIGEST.sub(
+            lambda match: match[1] + self.number_value("manifest_digest", match[2]),
+            data,
+        )
+        if self.test_name.startswith("workflow_validate::"):
+            data = VALIDATION_DIGEST.sub(
+                lambda match: match[1] + self.number_value("validation_digest", match[2]),
+                data,
+            )
+        if self.test_name.startswith("workflow_run_record::"):
+            data = RECORD_BYTES.sub(rb"\1<record-bytes>", data)
+        if self.test_name in VARIABLE_TREE_TESTS:
+            data = TREE_DIGEST.sub(
+                lambda match: match[1] + self.number_value("tree-digest", match[2]),
+                data,
+            )
+        data = LOG_CLOCK.sub(b"<display-clock>", data)
+        data = DISPLAY_CLOCK.sub(rb"\1<display-clock>", data)
+        data = DISPLAY_DURATION.sub(b"<duration>", data)
+        data = TELEMETRY_DURATION.sub(b"<duration>", data)
+        data = WORKFLOW_DURATION.sub(rb"\1<duration>", data)
+        data = RUNNER_UPTIME.sub(rb"\1<duration>", data)
+        data = PROCESS_GROUP.sub(
+            lambda match: match[1] + self.number_value("process-group", match[2]), data
+        )
+        data = LEADER_START.sub(
+            lambda match: match[1] + self.number_value("leader-start", match[2]), data
+        )
+        data = DISK_AVAILABLE.sub(rb"\1<disk-available>", data)
+        data = TABLE_DURATION.sub(rb"\1<duration>\2 ", data)
+        return data
+
+    def normalize_screen(self, screen: dict) -> dict:
+        def status_padding(match: re.Match[bytes]) -> bytes:
+            # Use the width of the shortest displayed duration, such as 0ms.
+            return b" " * (1 + len(match[2]) - len(b"0ms"))
+
+        rows = []
+        source_rows = screen["rows"]
+        if not screen["alternate"]:
+            source_rows = self.normalize_wrapped_primary(source_rows)
+        for index, runs in enumerate(source_rows):
+            row = StyledRow(runs)
+            row.substitute(self.screen_paths_pattern, lambda match: self.screen_paths[match[0]])
+            row.substitute(SCREEN_VARIABLE_PATTERN, self.replace_value)
+            row.substitute(LOG_CLOCK, lambda _: b"<display-clock>")
+            row.substitute(TELEMETRY_DURATION, lambda _: b"<duration>")
+            row.substitute(WORKFLOW_DURATION, lambda _: b"<duration>", value_group=2)
+            # The status ends at the same column as its timer changes width.
+            if index == 0 and screen["alternate"]:
+                row.substitute(WORKFLOW_STATUS_GAP, status_padding, value_group=1)
+            row.substitute(INSPECTOR_STATUS_GAP, status_padding, value_group=1)
+            row.substitute(
+                SCREEN_DISPLAY_VALUE,
+                lambda match: f"<{match.lastgroup}>".encode("ascii"),
+                absorb_padding=True,
+            )
+            rows.append(row.runs())
+        return {**screen, "rows": rows}
+
+    def normalize_wrapped_primary(self, rows: list) -> list:
+        # Let a variable value span a PTY wrap while keeping the row boundary and styles.
+        joined = StyledRow([run for row in rows for run in [*row, [None, "\n"]]])
+        joined.substitute(
+            WRAPPED_TEMP_NAME,
+            lambda match: self.number_value("temp_name", match[0].replace(b"\n", b"")),
+        )
+        joined.substitute(WRAPPED_SUMMARY_DURATION, lambda _: b"<duration>")
+        separated = [[]]
+        for style, value in joined.runs():
+            if style is None:
+                separated.extend([] for _ in value)
+            else:
+                separated[-1].append([style, value])
+        return separated[:-1]
+
+
+def read_transcript(path: Path) -> Iterator[dict]:
+    with path.open(encoding="utf-8") as transcript:
+        header = transcript.readline()
+        if not header:
+            raise ValueError(f"empty transcript: {path}")
+        normalizer = Normalizer(json.loads(header), path.stem)
+        normalize = normalizer.normalize
+        for line in transcript:
+            record = json.loads(line)
+            normalized = {
+                "args": tuple(normalize(argument) for argument in record["args"]),
+                "stdin": normalize(record["stdin"]) if record["stdin"] is not None else None,
+                "status": record["status"],
+                "stdout": normalize(record["stdout"]),
+                "stderr": normalize(record["stderr"]),
+            }
+            if "terminal" in record:
+                normalized["terminal"] = [
+                    normalizer.normalize_screen(screen) for screen in record["terminal"]
+                ]
+            yield normalized
+
+
+def display_invocation(record: dict) -> str:
+    arguments = record["args"]
+    return shlex.join(os.fsdecode(argument) for argument in arguments) or "(no arguments)"
+
+
+def report_terminal_diff(reference: list, candidate: list) -> None:
+    for index, (left, right) in enumerate(zip_longest(reference, candidate), start=1):
+        if left == right:
+            continue
+        if left is None or right is None:
+            missing = "reference" if left is None else "candidate"
+            print(f"Terminal screen {index}: missing from {missing}")
+            continue
+        for field in ("size", "alternate", "cursorHidden"):
+            if left[field] != right[field]:
+                print(
+                    f"Terminal screen {index} {field}: "
+                    f"reference {left[field]}, candidate {right[field]}"
+                )
+        rows = zip_longest(left["rows"], right["rows"])
+        for row, (left_runs, right_runs) in enumerate(rows, start=1):
+            if left_runs != right_runs:
+                print(f"Terminal screen {index}, row {row}:")
+                print(f"  reference {json.dumps(left_runs, ensure_ascii=False)}")
+                print(f"  candidate {json.dumps(right_runs, ensure_ascii=False)}")
+
+
+def compare_transcripts(reference: Path, candidate: Path) -> bool:
+    for directory in (reference, candidate):
+        if not directory.is_dir():
+            raise ValueError(f"not a transcript directory: {directory}")
+    reference_tests = {path.stem: path for path in reference.glob("*.jsonl")}
+    candidate_tests = {path.stem: path for path in candidate.glob("*.jsonl")}
+    different = False
+    for test in sorted(reference_tests.keys() | candidate_tests.keys()):
+        if test in EXCLUDED_TESTS:
+            continue
+        if test not in reference_tests or test not in candidate_tests:
+            missing = "candidate" if test in reference_tests else "reference"
+            print(f"{test}: missing from {missing} transcripts")
+            different = True
+            continue
+        invocations = zip_longest(
+            read_transcript(reference_tests[test]), read_transcript(candidate_tests[test])
+        )
+        for index, (left, right) in enumerate(invocations, start=1):
+            if left == right:
+                continue
+            different = True
+            if left is None:
+                print(f"{test} invocation {index}: reference missing {display_invocation(right)}")
+                continue
+            if right is None:
+                print(f"{test} invocation {index}: candidate missing {display_invocation(left)}")
+                continue
+            print(f"{test} invocation {index}: {display_invocation(left)}", flush=True)
+            if left["args"] != right["args"]:
+                print(f"Candidate invocation: {display_invocation(right)}")
+            if left["status"] != right["status"]:
+                print(f"Exit status: reference {left['status']}, candidate {right['status']}")
+            if (left["stdin"] is None) != (right["stdin"] is None):
+                missing = "reference" if left["stdin"] is None else "candidate"
+                print(f"Standard input: absent in {missing}")
+            sys.stdout.flush()
+            report_stream_diff("stdin", left["stdin"] or b"", right["stdin"] or b"")
+            report_stream_diff("stdout", left["stdout"], right["stdout"])
+            report_stream_diff("stderr", left["stderr"], right["stderr"])
+            report_terminal_diff(left.get("terminal", []), right.get("terminal", []))
+    return different
+
+
+def compare_suite(reference: Path, candidate: Path, nextest_options: list[str]) -> bool:
+    work = Path(tempfile.mkdtemp(prefix="compare-executables-")).absolute()
+    print(f"Suite logs and transcripts: {work}", file=sys.stderr, flush=True)
+    statuses = []
+    directories = [work / "reference", work / "candidate"]
+    for executable, directory in zip((reference, candidate), directories, strict=True):
+        directory.mkdir()
+        environment = dict(os.environ, **{TRANSCRIPT_DIRECTORY: str(directory)})
+        with (directory / "nextest.log").open("wb") as log:
+            run = subprocess.run(
+                [PUBLIC_ROOT / "scripts/test-e2e", executable, *nextest_options],
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        statuses.append(run.returncode)
+        print(f"{directory.name} nextest exit status: {run.returncode}", file=sys.stderr, flush=True)
+    transcript_difference = compare_transcripts(*directories)
+    return statuses[0] != statuses[1] or transcript_difference
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--command-tree", type=Path, default=COMMAND_TREE)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--corpus-only", action="store_true")
+    mode.add_argument("--transcripts", action="store_true")
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("nextest_options", metavar="NEXTEST-OPTION", nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    reference = options.reference.absolute()
+    candidate = options.candidate.absolute()
+    if (options.transcripts or options.corpus_only) and options.nextest_options:
+        parser.error("nextest options require the suite comparison")
+    try:
+        if options.transcripts:
+            return int(compare_transcripts(reference, candidate))
+        for executable in (reference, candidate):
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                parser.error(f"not an executable file: {executable}")
+        corpus_difference = compare_corpus(reference, candidate, options.command_tree)
+        if options.corpus_only:
+            return int(corpus_difference)
+        suite_difference = compare_suite(reference, candidate, options.nextest_options)
+        return int(corpus_difference or suite_difference)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

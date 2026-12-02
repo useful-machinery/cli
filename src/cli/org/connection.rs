@@ -17,7 +17,7 @@ mod reconnect;
 mod remove;
 mod repository;
 mod show;
-mod slack;
+pub(in crate::cli::org) mod slack;
 pub(in crate::cli) mod target;
 mod team;
 mod token;

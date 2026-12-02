@@ -1,6 +1,8 @@
 //! The run mirror end to end: `useful` performs a root workflow's `mirror` writes against a
 //! loopback stand-in for Linear's GraphQL API and records each under the run's `mirror/`.
 
+use crate::CandidateCommand;
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -78,9 +80,10 @@ inputs:
 /// its team, `team-auto` until it is moved, with the team's states, `STATES` until one is
 /// renamed; `IssueComments` with the same issue and its comments, none until one is added,
 /// or with HTTP 500 and a GraphQL error while it fails that read; and each mutation with
-/// `success` true, or with HTTP 500 and a GraphQL error while it fails mutations. A
-/// mutation it is told to hold stays in flight, unanswered, until it is released. It
-/// records every body in order, and the `Authorization` value each request carried.
+/// `success` true unless configured to answer otherwise. When the
+/// issue is missing, both reads return a null issue. A mutation it is told to hold stays
+/// in flight, unanswered, until it is released. It records every body in order, and the
+/// `Authorization` value each request carried.
 pub(super) struct LinearStub {
     base: String,
     state: Arc<Mutex<StubState>>,
@@ -90,13 +93,14 @@ pub(super) struct LinearStub {
 
 struct StubState {
     issue_state: String,
+    issue_missing: bool,
     team: String,
     /// The team's states by name and id.
     states: Vec<(String, String)>,
     /// The issue's comment bodies, newest first.
     comments: Vec<String>,
     failing_comments: bool,
-    failing: bool,
+    mutation_answer: MutationAnswer,
     /// The text a mutation's body holds that keeps it in flight until released, and whether
     /// one is held.
     hold: Option<String>,
@@ -106,12 +110,23 @@ struct StubState {
     authorizations: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum MutationAnswer {
+    Accepted,
+    GraphQlError,
+    Unauthorized,
+    Unsuccessful,
+    Malformed,
+    MissingSuccess,
+}
+
 impl LinearStub {
     pub(super) fn start() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(StubState {
             issue_state: "Engineering".to_owned(),
+            issue_missing: false,
             team: "team-auto".to_owned(),
             states: STATES
                 .iter()
@@ -119,7 +134,7 @@ impl LinearStub {
                 .collect(),
             comments: Vec::new(),
             failing_comments: false,
-            failing: false,
+            mutation_answer: MutationAnswer::Accepted,
             hold: None,
             held: false,
             bodies: Vec::new(),
@@ -153,7 +168,6 @@ impl LinearStub {
                 serving.authorizations.push(authorization);
                 let (status, answer) = serving.answer(&path, body);
                 drop(serving);
-                let answer = serde_json::to_vec(&answer).unwrap();
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -172,6 +186,10 @@ impl LinearStub {
     /// The state name `IssueState` answers from now on.
     pub(super) fn issue_state(&self, state: &str) {
         state.clone_into(&mut self.state.lock().unwrap().issue_state);
+    }
+
+    fn remove_issue(&self) {
+        self.state.lock().unwrap().issue_missing = true;
     }
 
     /// The team id `IssueState` answers from now on, as when a person moves the issue to
@@ -208,7 +226,15 @@ impl LinearStub {
 
     /// Whether every mutation is answered HTTP 500 with a GraphQL error.
     pub(super) fn fail_mutations(&self, failing: bool) {
-        self.state.lock().unwrap().failing = failing;
+        self.mutation_answer(if failing {
+            MutationAnswer::GraphQlError
+        } else {
+            MutationAnswer::Accepted
+        });
+    }
+
+    fn mutation_answer(&self, answer: MutationAnswer) {
+        self.state.lock().unwrap().mutation_answer = answer;
     }
 
     /// Keeps the next mutation whose body contains `text` in flight, unanswered, until
@@ -288,7 +314,7 @@ impl StubState {
         holds
     }
 
-    fn answer(&mut self, path: &str, body: Value) -> (&'static str, Value) {
+    fn answer(&mut self, path: &str, body: Value) -> (&'static str, Vec<u8>) {
         let operation = body["operationName"]
             .as_str()
             .unwrap_or_default()
@@ -300,13 +326,6 @@ impl StubState {
                 "500 Internal Server Error",
                 json!({"errors": [{"message": message}]}),
             )
-        };
-        let mutation = |field: &str| {
-            if self.failing {
-                refused("stub refuses mutations")
-            } else {
-                ("200 OK", json!({"data": {field: {"success": true}}}))
-            }
         };
         let state_id = self
             .states
@@ -324,7 +343,10 @@ impl StubState {
                 .map(|(name, id)| json!({"id": id, "name": name}))
                 .collect::<Vec<_>>()}},
         });
-        match (path, operation.as_str()) {
+        let (status, document) = match (path, operation.as_str()) {
+            ("/graphql", "IssueState" | "IssueComments") if self.issue_missing => {
+                ("200 OK", json!({"data": {"issue": null}}))
+            }
             ("/graphql", "IssueState") => ("200 OK", json!({"data": {"issue": issue}})),
             ("/graphql", "IssueComments") if self.failing_comments => {
                 refused("stub refuses the comments")
@@ -337,10 +359,28 @@ impl StubState {
                     .collect::<Vec<_>>()});
                 ("200 OK", json!({"data": {"issue": issue}}))
             }
-            ("/graphql", "CreateIssueComment") => mutation("commentCreate"),
-            ("/graphql", "UpdateIssueState") => mutation("issueUpdate"),
+            ("/graphql", "CreateIssueComment" | "UpdateIssueState") => {
+                let field = if operation == "CreateIssueComment" {
+                    "commentCreate"
+                } else {
+                    "issueUpdate"
+                };
+                match self.mutation_answer {
+                    MutationAnswer::Accepted => {
+                        ("200 OK", json!({"data": {field: {"success": true}}}))
+                    }
+                    MutationAnswer::GraphQlError => refused("stub refuses mutations"),
+                    MutationAnswer::Unauthorized => ("401 Unauthorized", json!({})),
+                    MutationAnswer::Unsuccessful => {
+                        ("200 OK", json!({"data": {field: {"success": false}}}))
+                    }
+                    MutationAnswer::Malformed => return ("200 OK", b"malformed".to_vec()),
+                    MutationAnswer::MissingSuccess => ("200 OK", json!({"data": {field: {}}})),
+                }
+            }
             _ => ("404 Not Found", json!({})),
-        }
+        };
+        (status, serde_json::to_vec(&document).unwrap())
     }
 }
 
@@ -399,7 +439,11 @@ fn create(
     ticket: &str,
     adjust: impl FnOnce(&mut Command) -> &mut Command,
 ) -> PathBuf {
-    let terminal = completed(&adjust(&mut creation(published, ticket)).output().unwrap());
+    let terminal = completed(
+        &adjust(&mut creation(published, ticket))
+            .candidate_output()
+            .unwrap(),
+    );
     PathBuf::from(terminal["runDirectory"].as_str().unwrap())
 }
 
@@ -591,6 +635,99 @@ fn a_failed_mirror_write_is_recorded_and_never_fails_the_run() {
     assert_eq!(stub.bodies(), Vec::<Value>::new());
 }
 
+#[test]
+fn mirror_write_failures_distinguish_refusal_from_unavailability() {
+    let published = engineering(true);
+    let stub = LinearStub::start();
+    let rejected = "mirror_write_rejected";
+    let unavailable = "mirror_unavailable";
+    for (index, (answer, code)) in [
+        (MutationAnswer::Unauthorized, rejected),
+        (MutationAnswer::Unsuccessful, rejected),
+        (MutationAnswer::Malformed, unavailable),
+        (MutationAnswer::MissingSuccess, unavailable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        stub.mutation_answer(answer);
+        let run = create(&published, &format!("AUTO-{}", index + 10), |command| {
+            stub.point(command)
+        });
+        assert_failed_mirror_writes(&run, code);
+    }
+    let refused = useful_test_support::RefusedPort::hold();
+    let run = create(&published, "AUTO-14", |command| {
+        stub.point(command).env(
+            "USEFUL_LINEAR_API_URL",
+            format!("http://{}", refused.address()),
+        )
+    });
+    assert_failed_mirror_writes(&run, unavailable);
+}
+
+fn assert_failed_mirror_writes(run: &Path, code: &str) {
+    assert_eq!(run_record(run)["outcome"], "landed");
+    let writes = mirror_writes(run);
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    for (_, write) in &writes {
+        assert_eq!(write["outcome"], "failed", "{write}");
+        assert_eq!(write["code"], code, "{write}");
+    }
+}
+
+#[test]
+fn an_unreadable_resolution_record_fails_each_mirror_hook_without_contacting_linear() {
+    let tree = MirroredWaitTree::publish(MIRRORED_WAIT_HEADER);
+    write_resolution(&tree.home, &tree.definition, &json!("not a record"));
+    let stub = LinearStub::start();
+
+    let run = tree.waiting(&stub, "AUTO-1");
+    let output = tree.run(&stub, &["cancel", run.to_str().unwrap(), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(run_record(&run)["outcome"], "withdrawn");
+    assert!(stub.bodies().is_empty());
+
+    let writes = mirror_writes(&run);
+    let names = writes
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "0001-start.json",
+            "0002-stage.json",
+            "0003-wait.json",
+            "0004-outcome.json"
+        ]
+    );
+    for (_, write) in &writes {
+        assert_eq!(write["outcome"], "failed", "{write}");
+        assert_eq!(write["code"], "mirror_bindings_unavailable", "{write}");
+    }
+}
+
+#[test]
+fn a_guarded_mirror_outcome_fails_when_the_issue_disappears() {
+    let tree = MirroredWaitTree::publish(MIRRORED_WAIT_HEADER);
+    let stub = LinearStub::start();
+    let run = tree.waiting(&stub, "AUTO-1");
+
+    stub.clear();
+    stub.remove_issue();
+    let output = tree.run(&stub, &["cancel", run.to_str().unwrap(), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(run_record(&run)["outcome"], "withdrawn");
+    assert_eq!(stub.operations(), ["IssueState"]);
+
+    let writes = mirror_writes(&run);
+    let (name, write) = writes.last().unwrap();
+    assert_eq!(name, "0004-outcome.json");
+    assert_eq!(write["outcome"], "failed", "{write}");
+    assert_eq!(write["code"], "mirror_issue_unavailable", "{write}");
+}
+
 /// The variable naming the file that holds the run's Linear grant token.
 const TOKEN_FILE_VARIABLE: &str = "USEFUL_LINEAR_ACCESS_TOKEN_FILE";
 
@@ -620,7 +757,7 @@ fn the_mirror_writes_with_the_first_linear_credential_the_environment_offers() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let process = command.spawn().unwrap();
+    let process = command.spawn_buffered().unwrap();
     super::poll_until(
         "the held onStart write",
         || stub.holding_mutation(),
@@ -654,6 +791,21 @@ fn the_mirror_writes_with_the_first_linear_credential_the_environment_offers() {
     });
     assert_eq!(run_record(&run)["outcome"], "landed");
     assert_eq!(stub.authorizations(), ["Bearer variable-token"; 6]);
+
+    for (index, contents) in ["", " \n\t", "grant-first\ngrant-second\n"]
+        .into_iter()
+        .enumerate()
+    {
+        stub.clear();
+        fs::write(&token_file, contents).unwrap();
+        let run = create(&published, &format!("AUTO-{}", index + 7), |command| {
+            stub.point(command)
+                .env(TOKEN_FILE_VARIABLE, &token_file)
+                .env(TOKEN_VARIABLE, "variable-token")
+        });
+        assert_eq!(run_record(&run)["outcome"], "landed");
+        assert_eq!(stub.authorizations(), ["Bearer variable-token"; 6]);
+    }
 
     stub.clear();
     let run = create(&published, "AUTO-6", |command| stub.point(command));
@@ -740,7 +892,7 @@ fn a_failed_state_commit_writes_no_outcome_to_the_mirror() {
     let run = |ticket: &str, known: Option<&Path>| {
         let output = stub
             .point(&mut creation(&published, ticket))
-            .output()
+            .candidate_output()
             .unwrap();
         let mut runs = fs::read_dir(published.runs_directory())
             .unwrap()
@@ -804,7 +956,7 @@ fn a_path_run_and_an_unmirrored_root_write_nothing() {
         "AUTO-1",
         "--json",
     ]);
-    completed(&stub.point(&mut command).output().unwrap());
+    completed(&stub.point(&mut command).candidate_output().unwrap());
     assert_eq!(run_record(&run_dir)["outcome"], "landed");
     assert!(!run_dir.join("mirror").exists());
 
@@ -817,13 +969,18 @@ fn a_path_run_and_an_unmirrored_root_write_nothing() {
     // `show` lists no mirror write for a run without `mirror/`.
     let run = run.to_str().unwrap();
     assert_eq!(
-        shown_mirror(&published.command(&["show", run]).output().unwrap()),
+        shown_mirror(
+            &published
+                .command(&["show", run])
+                .candidate_output()
+                .unwrap()
+        ),
         ["mirror: none"]
     );
     let document = shown_document(
         &published
             .command(&["show", run, "--json"])
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     assert_eq!(document["mirror"], json!([]), "{document}");
@@ -1006,7 +1163,12 @@ fn a_start_comment_is_skipped_when_the_issue_already_links_the_run() {
 
     let run_argument = run.to_str().unwrap();
     assert_eq!(
-        shown_mirror(&published.command(&["show", run_argument]).output().unwrap())[..2],
+        shown_mirror(
+            &published
+                .command(&["show", run_argument])
+                .candidate_output()
+                .unwrap()
+        )[..2],
         [
             "mirror:".to_owned(),
             format!("  0001 · start · comment {start} · skipped start_announced"),
@@ -1015,7 +1177,7 @@ fn a_start_comment_is_skipped_when_the_issue_already_links_the_run() {
     let document = shown_document(
         &published
             .command(&["show", run_argument, "--json"])
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     assert_eq!(document["mirror"][0]["outcome"], "skipped", "{document}");
@@ -1189,7 +1351,7 @@ impl MirroredWaitTree {
         adjust: impl FnOnce(&mut Command) -> &mut Command,
     ) -> Output {
         let mut command = self.command(stub, args);
-        adjust(&mut command).output().unwrap()
+        adjust(&mut command).candidate_output().unwrap()
     }
 
     /// The command `run` runs, to spawn.
@@ -1231,7 +1393,7 @@ impl MirroredWaitTree {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let live = LiveRun {
-            process: stub.point(&mut command).spawn().unwrap(),
+            process: stub.point(&mut command).spawn_buffered().unwrap(),
             release: execution.join("release-design"),
         };
         super::poll_until(
@@ -1426,16 +1588,16 @@ fn a_live_withdrawn_run_fires_its_withdrawn_outcome_once() {
         }
     }
     let release = Release(execution.join("release-design"));
-    let process = stub.point(&mut command).spawn().unwrap();
+    let process = stub.point(&mut command).spawn_buffered().unwrap();
     super::poll_until(
         "the live run's held stage",
         || execution.join("held-design").exists(),
         |held| *held,
     );
-    let withdrawn = super::poll_until(
+    let withdrawn = crate::poll_candidate(
         "the live run's withdraw",
         || {
-            tree.run(
+            tree.command(
                 &stub,
                 &["cancel", "AUTO-4", "--control", "withdraw", "--json"],
             )
@@ -1827,9 +1989,13 @@ fn ending_a_mirrored_abandoned_run_without_the_key_is_refused_before_anything_ch
     // The orphaned step process ends first; until it does, the attempt's ownership is
     // unproven and the command fails without a document.
     let path = run.to_str().unwrap();
-    let output = super::poll_until(
+    let output = crate::poll_candidate(
         "the abandoned run's refused cancel",
-        || tree.run_adjusted(&stub, &["cancel", path, "--json"], without_key),
+        || {
+            let mut command = tree.command(&stub, &["cancel", path, "--json"]);
+            without_key(&mut command);
+            command
+        },
         |output| {
             serde_json::from_slice::<Value>(&output.stdout)
                 .is_ok_and(|document| document["outcome"] != Value::Null)
@@ -1868,10 +2034,10 @@ fn resuming_an_abandoned_run_whose_withdrawal_is_recorded_without_the_key_is_ref
     let stub = LinearStub::start();
 
     let mut live = tree.held(&stub, "AUTO-5");
-    let withdrawn = super::poll_until(
+    let withdrawn = crate::poll_candidate(
         "the live run's withdraw",
         || {
-            tree.run(
+            tree.command(
                 &stub,
                 &["cancel", "AUTO-5", "--control", "withdraw", "--json"],
             )
@@ -1892,9 +2058,13 @@ fn resuming_an_abandoned_run_whose_withdrawal_is_recorded_without_the_key_is_ref
     // The orphaned step process ends first; until it does, the attempt's ownership is
     // unproven and the command fails without the refusal.
     let path = run.to_str().unwrap();
-    let output = super::poll_until(
+    let output = crate::poll_candidate(
         "the abandoned run's refused resume",
-        || tree.run_adjusted(&stub, &["resume", path, "--json"], without_key),
+        || {
+            let mut command = tree.command(&stub, &["resume", path, "--json"]);
+            without_key(&mut command);
+            command
+        },
         |output| {
             output.status.code() == Some(0)
                 || serde_json::from_slice::<Value>(&output.stdout).is_ok_and(|document| {

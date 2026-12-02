@@ -756,6 +756,8 @@ pub mod slack_integration_error;
 pub use self::slack_integration_error::SlackIntegrationError;
 pub mod slack_integration_list;
 pub use self::slack_integration_list::SlackIntegrationList;
+pub mod slack_notification_setting;
+pub use self::slack_notification_setting::SlackNotificationSetting;
 pub mod source_display_repository;
 pub use self::source_display_repository::SourceDisplayRepository;
 pub mod source_display_snapshot;

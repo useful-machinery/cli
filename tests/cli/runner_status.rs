@@ -5,9 +5,14 @@ use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Condvar, Mutex};
 
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
+
+use super::gateway::{
+    RunnerMessage, accept_runner_connection, accept_runner_connection_answering,
+    accept_runner_request, accept_runner_socket, answer_until_runner_stops, cloud_welcome,
+    cloud_welcome_with_mode, open_runner_session,
+};
+use super::runner_enrollment::{ServeProcess, StandardInput};
 
 pub(super) fn write_status_config(
     directory: &tempfile::TempDir,
@@ -156,60 +161,9 @@ impl ServeStatusFixture {
     }
 
     /// The runner's `workRoot`.
-    fn work_root(&self) -> std::path::PathBuf {
+    pub(super) fn work_root(&self) -> std::path::PathBuf {
         self.root.path().join("work")
     }
-}
-
-pub(super) fn cloud_welcome() -> Message {
-    cloud_welcome_with_mode(None)
-}
-
-pub(super) fn cloud_welcome_with_mode(mode: Option<&str>) -> Message {
-    let mut welcome = serde_json::json!({
-            "protocolVersion": 1,
-            "direction": "cloud_to_runner",
-            "messageId": "cmsg_01k0z6r1w8f4jy2m7q9v3x5abh",
-            "sentAt": "2026-07-23T00:00:00Z",
-            "type": "welcome",
-            "payloadVersion": 1,
-            "payload": {
-                "sessionId": "rsn_01k0z6r1w8f4jy2m7q9v3x5abj",
-                "pingIntervalSeconds": 10,
-                "pongTimeoutSeconds": 30,
-                "leasePolicy": {
-                    "schemaVersion": 2,
-                    "forceStopAndReapBudgetMilliseconds": 5000,
-                    "terminalReportDeliveryBudgetMilliseconds": 5000,
-                    "renewalDeliveryBudgetMilliseconds": 5000,
-                    "leaseDurationMilliseconds": 371000,
-                    "fencingMarginMilliseconds": 11000
-                }
-            }
-    });
-    if let Some(mode) = mode {
-        welcome["payload"]["registrationMode"] = mode.into();
-    }
-    Message::Text(welcome.to_string().into())
-}
-
-pub(super) fn cloud_observation_ack(message_id: &str, sequence: u64) -> Message {
-    Message::Text(
-        serde_json::json!({
-            "protocolVersion": 1,
-            "direction": "cloud_to_runner",
-            "messageId": "cmsg_01k0z6r1w8f4jy2m7q9v3x5abk",
-            "sentAt": "2026-07-23T00:00:01Z",
-            "type": "observation_ack",
-            "payloadVersion": 1,
-            "payload": {
-                "acknowledgedMessageId": message_id,
-                "acknowledgedSequence": sequence
-            }
-        })
-        .to_string()
-        .into(),
-    )
 }
 
 fn cloud_assignment_offer_with_mismatched_sources() -> Message {
@@ -282,102 +236,6 @@ fn cloud_assignment_offer_with_mismatched_sources() -> Message {
     )
 }
 
-/// The start of each of the serving runner's HTTP requests to Cloud, its
-/// agent-login setup and an admission's grant-token and source requests
-/// among them, which share the endpoint's host and port with its connection.
-const RUNNER_HTTP_REQUEST: &[u8] = b"POST /v1/runner/";
-
-/// The next connection of the serving runner other than its HTTP requests:
-/// this fake gateway has no HTTP routes and answers each of those requests
-/// 404 at once, as a Cloud without them would.
-fn accept_runner_request(listener: &TcpListener) -> std::net::TcpStream {
-    loop {
-        let (mut stream, _) = listener.accept().unwrap();
-        let request = read_request(&mut stream);
-        if !request.starts_with(RUNNER_HTTP_REQUEST) {
-            return stream;
-        }
-        let _ = stream.write_all(&http_response("404 Not Found", None, b""));
-    }
-}
-
-/// `accept_runner_request` on an async listener, leaving the request unread.
-async fn accept_runner_connection(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
-    accept_runner_connection_answering(listener, &|_request: &[u8]| {
-        http_response("404 Not Found", None, b"")
-    })
-    .await
-}
-
-/// `accept_runner_connection` for a fake gateway that has HTTP routes:
-/// `routes` is given each of the runner's HTTP requests it read, head and
-/// body, and returns the whole HTTP answer at once, 404 for a route it does
-/// not have, so no request waits for the runner's timeout.
-pub(super) async fn accept_runner_connection_answering(
-    listener: &tokio::net::TcpListener,
-    routes: &dyn Fn(&[u8]) -> Vec<u8>,
-) -> tokio::net::TcpStream {
-    loop {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut start = [0_u8; RUNNER_HTTP_REQUEST.len()];
-        let mut peeked = 0;
-        while peeked < start.len() {
-            peeked = stream.peek(&mut start).await.unwrap();
-            if peeked == 0 || !RUNNER_HTTP_REQUEST.starts_with(&start[..peeked]) {
-                break;
-            }
-        }
-        if start != RUNNER_HTTP_REQUEST {
-            return stream;
-        }
-        // The runner sends each short request whole, so reading it blocks
-        // this fake only briefly.
-        let mut stream = stream.into_std().unwrap();
-        stream.set_nonblocking(false).unwrap();
-        let request = read_request(&mut stream);
-        let _ = stream.write_all(&routes(&request));
-    }
-}
-
-#[allow(
-    clippy::result_large_err,
-    reason = "tungstenite's handshake callback requires its large error type"
-)]
-pub(super) async fn accept_runner_socket(
-    stream: tokio::net::TcpStream,
-) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
-    tokio_tungstenite::accept_hdr_async(
-        stream,
-        |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-         mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
-            assert_eq!(
-                request
-                    .headers()
-                    .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-                    .iter()
-                    .count(),
-                1
-            );
-            assert_eq!(
-                request.headers()[header::SEC_WEBSOCKET_PROTOCOL],
-                "um.runner.v1"
-            );
-            assert!(
-                request.headers()[header::AUTHORIZATION]
-                    .as_bytes()
-                    .starts_with(b"Bearer rrc_")
-            );
-            response.headers_mut().insert(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static("um.runner.v1"),
-            );
-            Ok(response)
-        },
-    )
-    .await
-    .unwrap()
-}
-
 // `runner show` with no `RUNNER` asks the control socket alone, whatever deployment and
 // organization the environment names; a status without readiness, as from a runner that
 // has set up nothing, prints no agent-login line.
@@ -439,14 +297,10 @@ fn terminal_authentication_remains_locally_inspectable() {
             .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
             .unwrap();
     });
-    let mut serve = Command::new(crate::executable())
+    let mut command = Command::new(crate::executable());
+    command
         .args(["runner", "serve", "--config", &fixture.config])
-        .env("OTEL_SDK_DISABLED", "true")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let serve_stderr = serve.stderr.take().unwrap();
+        .env("OTEL_SDK_DISABLED", "true");
     #[derive(Clone, Copy)]
     enum TerminalObservation {
         Reported,
@@ -454,38 +308,42 @@ fn terminal_authentication_remains_locally_inspectable() {
     }
     let terminal_observation = Arc::new((Mutex::new(None), Condvar::new()));
     let reader_observation = Arc::clone(&terminal_observation);
-    let stderr_reader = thread::spawn(move || {
-        let mut output = String::new();
-        for line in BufReader::new(serve_stderr).lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            output.push_str(&line);
-            output.push('\n');
-            let is_terminal_authentication = serde_json::from_str::<serde_json::Value>(&line)
-                .is_ok_and(|record| {
-                    record["event.name"].as_str() == Some("runner.gateway_connection")
-                        && record["um.connection.failure_kind"].as_str()
-                            == Some("terminal_authentication")
-                        && record["um.outcome"].as_str() == Some("failure")
-                });
-            if is_terminal_authentication {
-                let (observation, changed) = &*reader_observation;
-                let mut observation = observation.lock().unwrap();
-                if observation.is_none() {
-                    *observation = Some(TerminalObservation::Reported);
-                    changed.notify_one();
+    let serve = ServeProcess::start_with_standard_error_reader(
+        command,
+        StandardInput::Null,
+        move |serve_stderr| {
+            let mut output = String::new();
+            for line in BufReader::new(serve_stderr).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                output.push_str(&line);
+                output.push('\n');
+                let is_terminal_authentication = serde_json::from_str::<serde_json::Value>(&line)
+                    .is_ok_and(|record| {
+                        record["event.name"].as_str() == Some("runner.gateway_connection")
+                            && record["um.connection.failure_kind"].as_str()
+                                == Some("terminal_authentication")
+                            && record["um.outcome"].as_str() == Some("failure")
+                    });
+                if is_terminal_authentication {
+                    let (observation, changed) = &*reader_observation;
+                    let mut observation = observation.lock().unwrap();
+                    if observation.is_none() {
+                        *observation = Some(TerminalObservation::Reported);
+                        changed.notify_one();
+                    }
                 }
             }
-        }
-        let (observation, changed) = &*reader_observation;
-        let mut observation = observation.lock().unwrap();
-        if observation.is_none() {
-            *observation = Some(TerminalObservation::StderrClosed);
-            changed.notify_one();
-        }
-        output
-    });
+            let (observation, changed) = &*reader_observation;
+            let mut observation = observation.lock().unwrap();
+            if observation.is_none() {
+                *observation = Some(TerminalObservation::StderrClosed);
+                changed.notify_one();
+            }
+            output
+        },
+    );
     request_received.recv().unwrap();
     response_release.send(()).unwrap();
     server.join().unwrap();
@@ -512,17 +370,11 @@ fn terminal_authentication_remains_locally_inspectable() {
     };
     drop(observation);
     if let Some(wait_failure) = wait_failure {
-        let _ = serve.kill();
-        let serve_status = serve.wait().unwrap();
-        let serve_stderr = stderr_reader.join().unwrap();
+        let (serve_status, serve_stderr) = serve.stop_with_status();
         panic!("{wait_failure}: {serve_status:?}\n{serve_stderr}");
     }
     let status = run(&["runner", "show", "--config", &fixture.config]);
-    if serve.try_wait().unwrap().is_none() {
-        serve.kill().unwrap();
-    }
-    serve.wait().unwrap();
-    let serve_stderr = stderr_reader.join().unwrap();
+    let serve_stderr = serve.stop();
 
     assert!(
         status.status.success(),
@@ -551,19 +403,12 @@ fn pending_handshake_preserves_contiguous_current_boot_sequences() {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let mut current =
                     accept_runner_socket(accept_runner_connection(&listener).await).await;
-                let Some(Ok(Message::Text(current_hello))) = current.next().await else {
-                    panic!("current connection omitted hello");
-                };
-                let current_hello: serde_json::Value =
-                    serde_json::from_str(&current_hello).unwrap();
-                current.send(cloud_welcome()).await.unwrap();
-                current
-                    .send(cloud_observation_ack(
-                        current_hello["messageId"].as_str().unwrap(),
-                        current_hello["sequence"].as_u64().unwrap(),
-                    ))
+                let current_hello = current
+                    .receive_frame()
                     .await
-                    .unwrap();
+                    .expect("current connection omitted hello");
+                current.send(cloud_welcome()).await.unwrap();
+                current.acknowledge(&current_hello).await.unwrap();
 
                 // Hold the pending HTTP upgrade so any current-session frames
                 // must remain contiguous before the candidate hello is sent.
@@ -577,10 +422,10 @@ fn pending_handshake_preserves_contiguous_current_boot_sequences() {
                     .unwrap();
                 let mut latest_current_sequence = 0;
                 while latest_current_sequence < 3 {
-                    let Some(Ok(Message::Text(frame))) = current.next().await else {
-                        panic!("current connection omitted assignment observations");
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                    let frame = current
+                        .receive_frame()
+                        .await
+                        .expect("current connection omitted assignment observations");
                     latest_current_sequence =
                         latest_current_sequence.max(frame["sequence"].as_u64().unwrap());
                     if frame["type"] == "assignment_rejected" {
@@ -597,11 +442,10 @@ fn pending_handshake_preserves_contiguous_current_boot_sequences() {
                 }
 
                 let mut pending = accept_runner_socket(pending_stream).await;
-                let Some(Ok(Message::Text(pending_hello))) = pending.next().await else {
-                    panic!("pending connection omitted hello");
-                };
-                let pending_hello: serde_json::Value =
-                    serde_json::from_str(&pending_hello).unwrap();
+                let pending_hello = pending
+                    .receive_frame()
+                    .await
+                    .expect("pending connection omitted hello");
                 sequences_sent
                     .send((
                         latest_current_sequence,
@@ -610,16 +454,13 @@ fn pending_handshake_preserves_contiguous_current_boot_sequences() {
                     .unwrap();
             });
     });
-    let mut serve = Command::new(crate::executable())
+    let mut command = Command::new(crate::executable());
+    command
         .args(["runner", "serve", "--config", &fixture.config])
-        .env("OTEL_SDK_DISABLED", "true")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .env("OTEL_SDK_DISABLED", "true");
+    let serve = ServeProcess::start(command, StandardInput::Null);
     let (latest_current_sequence, pending_hello_sequence) = sequences_received.recv().unwrap();
-    serve.kill().unwrap();
-    serve.wait().unwrap();
+    serve.stop();
     server.join().unwrap();
 
     assert!(
@@ -677,7 +518,7 @@ fn a_runner_on_a_low_disk_declines_an_offer_before_preparing_it() {
                     // The offer follows the welcome and the opening's acknowledgement: the
                     // runner refuses an offer that reaches it before its handshake ends.
                     let frame = tokio::select! {
-                        frame = socket.next() => frame,
+                        frame = socket.receive_frame() => frame,
                         asked = &mut offer_asked, if welcomed && !offered => {
                             asked.unwrap();
                             offered = true;
@@ -688,22 +529,13 @@ fn a_runner_on_a_low_disk_declines_an_offer_before_preparing_it() {
                             continue;
                         }
                     };
-                    let Some(Ok(Message::Text(frame))) = frame else {
-                        panic!("the runner closed its connection before answering the offer");
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                    let frame =
+                        frame.expect("the runner closed its connection before answering the offer");
                     let hello = frame["type"] == "hello";
                     if hello {
                         socket.send(cloud_welcome()).await.unwrap();
                     }
-                    if let (Some(message_id), Some(sequence)) =
-                        (frame["messageId"].as_str(), frame["sequence"].as_u64())
-                    {
-                        socket
-                            .send(cloud_observation_ack(message_id, sequence))
-                            .await
-                            .unwrap();
-                    }
+                    socket.acknowledge(&frame).await.unwrap();
                     welcomed |= hello;
                     // The runner's first answer to the offer ends the exchange.
                     if matches!(
@@ -718,18 +550,16 @@ fn a_runner_on_a_low_disk_declines_an_offer_before_preparing_it() {
                 }
             });
     });
-    let mut serve = Command::new(crate::executable())
+    let mut command = Command::new(crate::executable());
+    command
         .args(["runner", "serve", "--config", &fixture.config])
-        .env("OTEL_SDK_DISABLED", "true")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .env("OTEL_SDK_DISABLED", "true");
+    let mut serve = ServeProcess::start(command, StandardInput::Null);
 
     poll_until(
         "a disk warning in the status",
         || {
-            if let Some(status) = serve.try_wait().unwrap() {
+            if let Some(status) = serve.exited() {
                 panic!("Runner Serve exited {status} before its status warned of its disk");
             }
             String::from_utf8(run(&["runner", "show", "--config", &fixture.config]).stdout).unwrap()
@@ -738,8 +568,7 @@ fn a_runner_on_a_low_disk_declines_an_offer_before_preparing_it() {
     );
     offer_now.send(()).unwrap();
     let answer = answer_received.recv();
-    serve.kill().unwrap();
-    serve.wait().unwrap();
+    serve.stop();
     let rejection = answer.expect("the runner answered the offer");
     server.join().unwrap();
 
@@ -1220,17 +1049,8 @@ async fn runner_drain_asks_the_serving_runner_to_post_its_own_registration() {
         }
     };
     let acknowledgements = async {
-        while let Some(Ok(Message::Text(text))) = socket.next().await {
-            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-            if let Some(id) = frame["messageId"].as_str() {
-                socket
-                    .send(cloud_observation_ack(
-                        id,
-                        frame["sequence"].as_u64().unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-            }
+        while let Some(frame) = socket.receive_frame().await {
+            socket.acknowledge(&frame).await.unwrap();
         }
     };
     let config = fixture.config.clone();
@@ -1261,8 +1081,6 @@ async fn runner_drain_asks_the_serving_runner_to_post_its_own_registration() {
         expected
     );
 }
-
-type RunnerSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
 #[tokio::test]
 async fn runner_serve_exits_successfully_after_its_idle_timeout() {
@@ -1301,33 +1119,6 @@ async fn runner_serve_exits_when_the_registration_changes_to_draining() {
         Some(draining),
     )
     .await;
-}
-
-pub(super) async fn answer_until_runner_stops(
-    mut socket: RunnerSocket,
-    welcome: Message,
-    mut update: Option<Message>,
-    welcomed_at: &mut Option<std::time::Instant>,
-) {
-    while let Some(Ok(Message::Text(text))) = socket.next().await {
-        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-        if frame["type"] == "hello" {
-            *welcomed_at = Some(monotonic_now());
-            socket.send(welcome.clone()).await.unwrap();
-        }
-        if let Some(message_id) = frame["messageId"].as_str() {
-            let sequence = frame["sequence"].as_u64().unwrap();
-            socket
-                .send(cloud_observation_ack(message_id, sequence))
-                .await
-                .unwrap();
-        }
-        if frame["type"] == "hello"
-            && let Some(update) = update.take()
-        {
-            socket.send(update).await.unwrap();
-        }
-    }
 }
 
 async fn time_until_serve_exits(
@@ -1374,26 +1165,6 @@ async fn time_until_serve_exits(
     exited_at.duration_since(welcomed_at.expect("the runner said hello"))
 }
 
-async fn open_runner_session(
-    listener: &tokio::net::TcpListener,
-) -> (RunnerSocket, serde_json::Value) {
-    let mut socket = accept_runner_socket(accept_runner_connection(listener).await).await;
-    let Some(Ok(Message::Text(text))) = socket.next().await else {
-        panic!("missing hello")
-    };
-    let hello: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(hello["type"], "hello");
-    socket.send(cloud_welcome()).await.unwrap();
-    socket
-        .send(cloud_observation_ack(
-            hello["messageId"].as_str().unwrap(),
-            hello["sequence"].as_u64().unwrap(),
-        ))
-        .await
-        .unwrap();
-    (socket, hello)
-}
-
 #[tokio::test]
 async fn reconnect_retains_the_boot_and_does_not_replay_an_old_effect_receipt() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1421,10 +1192,7 @@ async fn reconnect_retains_the_boot_and_does_not_replay_an_old_effect_receipt() 
         include_str!("../fixtures/runner-protocol/v1/valid/cloud-assignment-release.json");
     first.send(Message::Text(release.into())).await.unwrap();
     let receipt = loop {
-        let Some(Ok(Message::Text(text))) = first.next().await else {
-            panic!("missing effect receipt")
-        };
-        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let frame = first.receive_frame().await.expect("missing effect receipt");
         if frame["type"] == "effect_acknowledged" {
             break frame;
         }
@@ -1440,12 +1208,9 @@ async fn reconnect_retains_the_boot_and_does_not_replay_an_old_effect_receipt() 
     let ping = b"reconnected".as_slice();
     second.send(Message::Ping(ping.into())).await.unwrap();
     loop {
-        match second.next().await.unwrap().unwrap() {
-            Message::Text(text) => {
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_ne!(frame["type"], "effect_acknowledged");
-            }
-            Message::Pong(bytes) if bytes.as_ref() == ping => break,
+        match second.receive().await.unwrap().unwrap() {
+            RunnerMessage::Frame(frame) => assert_ne!(frame["type"], "effect_acknowledged"),
+            RunnerMessage::Control(Message::Pong(bytes)) if bytes.as_ref() == ping => break,
             other => panic!("unexpected frame {other:?}"),
         }
     }
@@ -1454,15 +1219,8 @@ async fn reconnect_retains_the_boot_and_does_not_replay_an_old_effect_receipt() 
         "../fixtures/runner-protocol/v1/invalid/cloud-run-control-answer-without-wait.json"
     );
     second.send(Message::Text(malformed.into())).await.unwrap();
-    while let Some(Ok(message)) = second.next().await {
-        match message {
-            Message::Text(text) => {
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_ne!(frame["type"], "effect_acknowledged");
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
+    while let Some(frame) = second.receive_frame().await {
+        assert_ne!(frame["type"], "effect_acknowledged");
     }
     assert!(!child.wait().await.unwrap().success());
     drop(second);

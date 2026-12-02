@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use super::{
-    OneShotServer, assert_human_doctor_detail_matches_json, private_credential_directory,
-    run_with_env, write_runner_config,
+    CandidateCommand, OneShotServer, assert_human_doctor_detail_matches_json,
+    private_credential_directory, run_with_env, write_runner_config,
 };
 
 const PI_CHECK_ID: &str = "execution.harness.pi-json-v1";
@@ -284,6 +286,107 @@ fn doctor_selects_path_pi_and_uses_only_the_two_closed_probes() {
 }
 
 #[test]
+fn doctor_isolates_the_environment_and_working_directory_of_both_probes() {
+    let directory_variables = [
+        "HOME",
+        "PI_CODING_AGENT_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ];
+    let directory = tempfile::tempdir().expect("Pi probe fixture directory");
+    let root = directory.path().canonicalize().unwrap();
+    let caller = root.join("caller");
+    fs::create_dir(&caller).unwrap();
+    let source = root.join("probe.rs");
+    // Shell interpreters add environment entries before a script can record them.
+    fs::write(
+        &source,
+        format!(
+            r#"
+use std::io::Write as _;
+
+fn main() {{
+    let (log, output) = match std::env::args().nth(1).unwrap().as_str() {{
+        "--version" => ("version.env", "0.84.2\n"),
+        "--no-approve" => ("help.env", {COMPLETE_HELP:?}),
+        _ => std::process::exit(97),
+    }};
+    let path = std::env::current_exe().unwrap().with_file_name(log);
+    let mut file = std::fs::File::create_new(path).unwrap();
+    writeln!(file, "{{}}", std::env::current_dir().unwrap().display()).unwrap();
+    for (name, value) in std::env::vars() {{
+        writeln!(file, "{{name}}={{value}}").unwrap();
+    }}
+    print!("{{output}}");
+}}
+"#,
+        ),
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compilation = Command::new(rustc)
+        .arg(&source)
+        .arg("-o")
+        .arg(root.join("pi"))
+        .output()
+        .expect("compile the Pi probe fixture");
+    assert!(
+        compilation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+
+    let output = Command::new(crate::executable())
+        .args(["runner", "doctor", "--check", PI_CHECK_ID, "--json"])
+        .current_dir(&caller)
+        .env_clear()
+        .env("PATH", &root)
+        .env("TMPDIR", &root)
+        .envs(directory_variables.map(|name| (name, &caller)))
+        .env("FORCE_COLOR", "1")
+        .env("PI_PROBE_TEST_SENTINEL", "caller only")
+        .candidate_output()
+        .expect("runner doctor should run");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(report_code(&output), "ok");
+
+    for log in ["version.env", "help.env"] {
+        let snapshot = fs::read_to_string(root.join(log)).unwrap();
+        let (cwd, environment) = snapshot.split_once('\n').unwrap();
+        let cwd = Path::new(cwd);
+        assert_ne!(cwd, caller, "{log} ran in the caller's directory");
+        let mut observed = environment
+            .lines()
+            .map(|line| line.split_once('=').unwrap())
+            .collect::<BTreeMap<_, _>>();
+        for (name, expected) in [
+            ("PATH", root.to_str().unwrap()),
+            ("PI_OFFLINE", "1"),
+            ("PI_SKIP_VERSION_CHECK", "1"),
+            ("PI_TELEMETRY", "0"),
+            ("FORCE_COLOR", "0"),
+            ("NO_COLOR", "1"),
+        ] {
+            assert_eq!(observed.remove(name), Some(expected), "{log}: {name}");
+        }
+        for name in directory_variables {
+            let value = observed
+                .remove(name)
+                .unwrap_or_else(|| panic!("{log}: missing {name}"));
+            let directory = Path::new(value);
+            assert!(directory.is_absolute(), "{log}: {name} was {directory:?}");
+            assert_ne!(directory, caller, "{log}: inherited {name}");
+        }
+        assert!(
+            observed.is_empty(),
+            "{log}: unexpected environment {observed:?}"
+        );
+    }
+}
+
+#[test]
 fn human_doctor_reports_pi_policy_when_missing_and_unsupported() {
     let missing = tempfile::tempdir().expect("missing Pi directory should be created");
     let missing_human = pi_doctor_human(missing.path(), &[]);
@@ -327,7 +430,19 @@ fn human_doctor_reports_pi_policy_when_missing_and_unsupported() {
 
 #[test]
 fn doctor_passes_a_newer_pi_as_untested_and_reports_qualification() {
-    for (version, qualification) in [("1.8.0", "untested"), ("1.7.0", "supported_range")] {
+    for (version, qualification) in [
+        ("0.85.1", "supported_range"),
+        ("0.86.1", "supported_range"),
+        ("0.87.1", "supported_range"),
+        ("1.2.0", "supported_range"),
+        ("1.3.0", "supported_range"),
+        ("1.3.1", "untested"),
+        ("1.4.0", "untested"),
+        ("1.6.1", "supported_range"),
+        ("1.7.0", "supported_range"),
+        ("1.8.0", "untested"),
+        ("2.0.0", "untested"),
+    ] {
         let fixture = PiFixture::new(version, COMPLETE_HELP, true);
         let json = pi_doctor_json(fixture.path_directory(), &[]);
         assert_eq!(json.status.code(), Some(0), "{version}");
@@ -433,69 +548,65 @@ fn doctor_reports_every_closed_installation_failure_with_exact_probe_boundaries(
         "unexecutable_pi_installation"
     );
 
-    let cases = [
+    for (versions, expected_code) in [
         (
-            "not-a-version",
-            COMPLETE_HELP,
+            [
+                "not-a-version",
+                "0.84.2-rc.1",
+                "0.084.2",
+                "0.84",
+                "1.4.0-rc.1",
+            ]
+            .as_slice(),
             "malformed_pi_version",
-            b"--version\n".as_slice(),
         ),
         (
-            "0.83.0",
-            COMPLETE_HELP,
+            [
+                "0.83.0", "0.84.1", "0.95.0", "0.99.0", "0.99.2", "0.100.0", "1.1.0", "1.2.1",
+            ]
+            .as_slice(),
             "unsupported_pi_version",
-            b"--version\n".as_slice(),
         ),
-        (
-            "0.84.1",
-            COMPLETE_HELP,
-            "unsupported_pi_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.99.2",
-            COMPLETE_HELP,
-            "unsupported_pi_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.84.2-rc.1",
-            COMPLETE_HELP,
-            "malformed_pi_version",
-            b"--version\n".as_slice(),
-        ),
-        (
-            "0.84.2",
-            "not Pi help\n",
-            "malformed_pi_capabilities",
-            CLOSED_PROBES,
-        ),
-        (
-            "0.84.2",
-            "pi - fixture\nUsage:\n  pi [options] [@files...] [messages...]\n  --mode <mode> Output mode: text, json, or rpc\n  --session-dir <dir> Directory for session storage and lookup\n  --extension, -e <path> Load extension\n  --append-system-prompt <text> Append prompt\n",
-            "unsupported_pi_capability",
-            CLOSED_PROBES,
-        ),
-        (
-            "0.84.2",
-            "pi - fixture\nUsage:\n  pi [options] [@files...] [messages...]\n  --mode <mode> Output mode: text, json, or rpc\n  --extension, -e <path> Load extension\n  --append-system-prompt <text> Append prompt\n  --approve, -a Trust project files for this run\n",
-            "unsupported_pi_capability",
-            CLOSED_PROBES,
-        ),
-    ];
+    ] {
+        for version in versions {
+            let fixture = PiFixture::new(version, COMPLETE_HELP, true);
+            let output = pi_doctor_json(fixture.path_directory(), &[]);
+            assert_eq!(output.status.code(), Some(1), "{version}");
+            assert!(output.stderr.is_empty(), "{version}");
+            assert_eq!(report_code(&output), expected_code, "{version}");
+            assert_eq!(fixture.recorded_probes(), b"--version\n", "{version}");
+        }
+    }
 
-    for (version, help, expected_code, expected_probes) in cases {
-        let fixture = PiFixture::new(version, help, true);
+    let malformed_help = PiFixture::new("0.84.2", "not Pi help\n", true);
+    let output = pi_doctor_json(malformed_help.path_directory(), &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert_eq!(report_code(&output), "malformed_pi_capabilities");
+    assert_eq!(malformed_help.recorded_probes(), CLOSED_PROBES);
+
+    for (flag, capability) in [
+        ("--mode ", "json_event_stream"),
+        ("--session-dir ", "custom_session_directory"),
+        ("--extension,", "extension_loading"),
+        ("--append-system-prompt ", "system_prompt_append"),
+        ("--approve,", "invocation_scoped_project_trust"),
+    ] {
+        let help = COMPLETE_HELP
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(flag))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fixture = PiFixture::new("0.84.2", &help, true);
         let output = pi_doctor_json(fixture.path_directory(), &[]);
 
-        assert_eq!(output.status.code(), Some(1), "{expected_code}");
-        assert!(output.stderr.is_empty(), "{expected_code}");
-        assert_eq!(report_code(&output), expected_code);
-        assert_eq!(
-            fixture.recorded_probes(),
-            expected_probes,
-            "{expected_code}"
-        );
+        assert_eq!(output.status.code(), Some(1), "{flag}");
+        assert!(output.stderr.is_empty(), "{flag}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let check = &report["checks"][0];
+        assert_eq!(check["code"], "unsupported_pi_capability", "{flag}");
+        assert_eq!(check["details"]["capability"], capability, "{flag}");
+        assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{flag}");
     }
 }
 
@@ -670,7 +781,7 @@ fn pinned_real_pi_validation_does_not_read_trust_or_execute_project_extensions()
         .current_dir(project_directory.path())
         .env("PATH", path.path())
         .env("PI_CODING_AGENT_DIR", agent_directory.path())
-        .output()
+        .candidate_output()
         .expect("runner doctor should run");
 
     assert!(output.status.success());

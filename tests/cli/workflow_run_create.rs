@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -72,7 +73,7 @@ impl Published {
 
     /// `useful workflow run ARGS` against the home.
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        self.command(args).candidate_output().unwrap()
     }
 
     /// The `useful workflow run ARGS` command against the home. The root mirrors to Linear,
@@ -213,6 +214,20 @@ fn a_definition_run_starts_the_current_revision_under_the_home() {
 
     let status = published.run(&["show", run_directory.to_str().unwrap(), "--json"]);
     assert_eq!(status.status.code(), Some(0), "{status:?}");
+    let missing_attempt = published.run(&[
+        "show",
+        run_directory.to_str().unwrap(),
+        "--attempt",
+        "0002",
+        "--json",
+    ]);
+    assert_eq!(
+        missing_attempt.status.code(),
+        Some(1),
+        "{missing_attempt:?}"
+    );
+    let miss: Value = serde_json::from_slice(&missing_attempt.stdout).unwrap();
+    assert_eq!(miss["error"]["code"], "attempt_not_found");
 
     // A stage file run by hand is an ordinary run that names no parent.
     let (_, stage) = published.created(&[
@@ -273,7 +288,7 @@ fn a_run_given_no_execution_root_executes_in_the_working_directory() {
     command
         .env("USEFUL_HOME", home.path())
         .current_dir(working.path());
-    let terminal = succeeded(&command.output().unwrap());
+    let terminal = succeeded(&command.candidate_output().unwrap());
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(
         terminal["result"]["execution"]["executionRoot"],
@@ -302,7 +317,7 @@ fn the_useful_binary_of_a_test_build_is_its_own_worker_when_none_is_supplied() {
             "AUTO-1",
         ])
         .env_remove("USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE")
-        .output()
+        .candidate_output()
         .unwrap();
     let terminal = succeeded(&output);
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
@@ -407,9 +422,19 @@ fn a_definition_run_holds_its_subjects_slot_until_released() {
 
     let (_, first) = published.created(&ticket);
     let first = first["id"].as_str().unwrap().to_owned();
+    let slot = published.slot("AUTO-1");
+    assert_eq!(fs::read_to_string(&slot).unwrap(), format!("{first}\n"));
     assert_eq!(
-        fs::read_to_string(published.slot("AUTO-1")).unwrap(),
-        format!("{first}\n")
+        fs::metadata(&slot).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(slot.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
     );
 
     // The first run exited and holds no release, so the subject is settled.
@@ -481,6 +506,45 @@ fn a_definition_run_holds_its_subjects_slot_until_released() {
         fs::read_to_string(published.slot("AUTO-1")).unwrap(),
         format!("{second}\n")
     );
+}
+
+#[test]
+fn a_subject_slot_is_free_when_its_holders_run_directory_is_gone() {
+    let published = Published::engineering();
+    let ticket = ["--input-text", "ticket", "AUTO-1"];
+    let (holder, first) = published.created(&ticket);
+    let slot = published.slot("AUTO-1");
+
+    writable(&holder);
+    fs::remove_dir_all(&holder).unwrap();
+    assert_eq!(
+        fs::read_to_string(&slot).unwrap(),
+        format!("{}\n", first["id"].as_str().unwrap())
+    );
+
+    let (_, second) = published.created(&ticket);
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(
+        fs::read_to_string(slot).unwrap(),
+        format!("{}\n", second["id"].as_str().unwrap())
+    );
+}
+
+#[test]
+fn invalid_subjects_create_neither_runs_nor_slots() {
+    let published = Published::engineering();
+    let subjects = published
+        .home
+        .definition_directory(&published.id)
+        .join("subjects");
+    for subject in ["", ".private", "a/b", &"A".repeat(129)] {
+        published.refused(
+            &published.id,
+            &["--input-text", "ticket", subject],
+            "subject_invalid",
+        );
+        assert!(!subjects.exists(), "a slot was created for {subject:?}");
+    }
 }
 
 /// A workflow file whose source root is not a tree: it sits at `main.yaml`, with no
@@ -1071,6 +1135,8 @@ mod cloud {
 /// resend, `--wait`, the definite source-admission rejection, the named inputs staged and sealed
 /// before creation and the integration context.
 mod cloud_acceptance {
+    use serde_json::{Value, json};
+
     use base64::Engine as _;
 
     use super::super::run_command::{
@@ -1207,7 +1273,7 @@ mod cloud_acceptance {
         for (name, value) in environment {
             command.env(name, value);
         }
-        let child = command.spawn().unwrap();
+        let child = command.spawn_buffered().unwrap();
         assert!(server.wait_for_request().contains("/runs HTTP/1.1"));
         assert!(
             server
@@ -1390,6 +1456,45 @@ mod cloud_acceptance {
     }
 
     #[test]
+    fn run_create_sends_integration_context_at_its_exact_limits() {
+        let exact_entries: serde_json::Map<_, _> = (0..32)
+            .map(|index| (format!("key{index:02}"), json!("")))
+            .collect();
+        let exact_key = json!({("k".repeat(64)): "v".repeat(1024)});
+        let exact_encoded = integration_context_at_encoded_limit();
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context.json");
+        let mut arguments = create_args(true);
+        let insertion = arguments.len() - 1;
+        arguments.splice(
+            insertion..insertion,
+            ["--integration-context-file", path.to_str().unwrap()],
+        );
+        for context in [Value::Object(exact_entries), exact_key, exact_encoded] {
+            fs::write(&path, serde_json::to_vec(&context).unwrap()).unwrap();
+            let (server, _credentials, credential_path) =
+                prepared_run(vec![acceptance_response(false)]);
+            let environment = deployment_environment(&server.api_url, &credential_path);
+            let output = run_with_env(&arguments, &environment);
+            assert!(output.status.success(), "{output:?}");
+            let requests = server.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(request_body(&requests[0])["integrationContext"], context);
+        }
+    }
+
+    fn integration_context_at_encoded_limit() -> Value {
+        let mut context: serde_json::Map<_, _> = (0..15)
+            .map(|index| (format!("{index:02}"), json!("v".repeat(1024))))
+            .collect();
+        context.insert("15".to_owned(), json!("v".repeat(895)));
+        let context = Value::Object(context);
+        assert_eq!(serde_json::to_vec(&context).unwrap().len(), 16 * 1024);
+        context
+    }
+
+    #[test]
     fn run_create_reads_named_text_and_json_from_standard_input() {
         for (flag, kind, input_bytes) in [
             ("--input-text-file", "text", b"stdin text".as_slice()),
@@ -1469,11 +1574,15 @@ mod cloud_acceptance {
                 serde_json::Value::String(String::new()),
             );
         }
+        let mut encoded_over = integration_context_at_encoded_limit();
+        encoded_over["15"] = json!("v".repeat(896));
         let invalid_documents = [
             br#"{"duplicate":"first","duplicate":"second"}"#.to_vec(),
             serde_json::to_vec(&too_many).unwrap(),
             serde_json::to_vec(&serde_json::json!({"": "value"})).unwrap(),
+            serde_json::to_vec(&json!({("k".repeat(65)): "value"})).unwrap(),
             serde_json::to_vec(&serde_json::json!({"key": "v".repeat(1025)})).unwrap(),
+            serde_json::to_vec(&encoded_over).unwrap(),
             br#"{"key":"\u0000"}"#.to_vec(),
         ];
         for document in invalid_documents {
@@ -1520,7 +1629,7 @@ mod cloud_acceptance {
     }
 
     #[test]
-    fn oversized_integration_context_standard_input_rejects_before_cloud_access() {
+    fn oversized_integration_context_standard_input_rejects_without_waiting_for_eof() {
         let (server, _credentials, credential_path) = prepared_run(Vec::new());
         let environment = deployment_environment(&server.api_url, &credential_path);
         let mut arguments = create_args(true);
@@ -1528,8 +1637,38 @@ mod cloud_acceptance {
         arguments.splice(insertion..insertion, ["--integration-context-file", "-"]);
         let oversized_source = vec![b' '; 128 * 1024 + 1];
 
-        let output = run_with_stdin(&arguments, &environment, &oversized_source);
+        let useful_home = IsolatedUsefulHome::new();
+        let mut command = Command::new(crate::executable());
+        command
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        useful_home.apply_unless_given(&mut command, &environment);
+        command.envs(environment.iter().copied());
+        let mut child = command.spawn_buffered().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // The writer stays open in the thread's return value until after the CLI exits.
+        let writer = thread::spawn(move || {
+            let written = stdin.write_all(&oversized_source);
+            (stdin, oversized_source, written)
+        });
+        let deadline = monotonic_now() + Duration::from_secs(10);
+        let exited = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if monotonic_now() >= deadline {
+                child.kill().unwrap();
+                break false;
+            }
+            sleep(Duration::from_millis(10));
+        };
+        let (_stdin, oversized_source, written) = writer.join().unwrap();
+        let output = child.wait_with_input(Some(&oversized_source)).unwrap();
 
+        assert!(exited, "CLI waited for EOF: {output:?}");
+        written.unwrap();
         assert_create_invalid_input(&output);
         assert!(server.finish().is_empty());
     }
@@ -1755,7 +1894,7 @@ mod cloud_acceptance {
                 "request",
                 "private argument sentinel",
             ])
-            .output()
+            .candidate_output()
             .unwrap();
 
         assert_eq!(output.status.code(), Some(2));
@@ -3010,6 +3149,44 @@ mod cloud_acceptance {
     }
 
     #[test]
+    fn source_admission_refusals_keep_the_problem_type_and_request_id() {
+        for problem in [
+            "workflow-source-unavailable",
+            "workspace-source-unavailable",
+            "workspace-membership-unproven",
+        ] {
+            let (server, _directory, credential_path) =
+                prepared_run(vec![create_problem_response(
+                    "409 Conflict",
+                    problem,
+                    Some(CREATE_REQUEST_ID),
+                )]);
+            let output = run_with_env(
+                &create_args_with_workspace_commit(true),
+                &deployment_environment(&server.api_url, &credential_path),
+            );
+            assert_eq!(output.status.code(), Some(1), "{problem}: {output:?}");
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["outcome"], "error");
+            assert!(result["runId"].is_null());
+            assert_eq!(result["error"]["code"], "admission_rejected");
+            assert_eq!(result["error"]["httpStatus"], 409);
+            assert_eq!(
+                result["error"]["problemType"],
+                format!("https://api.usefulmachinery.com/problems/{problem}")
+            );
+            assert_eq!(result["error"]["correlationId"], CREATE_REQUEST_ID);
+            assert_no_secret_output(
+                &output,
+                &["server title sentinel", "server detail sentinel"],
+            );
+            let requests = server.finish();
+            assert_eq!(requests.len(), 1, "{problem}");
+            assert!(requests[0].starts_with("POST "), "{problem}");
+        }
+    }
+
+    #[test]
     fn create_server_error_after_dispatch_remains_acceptance_unknown() {
         let (server, _directory, credential_path) = prepared_run(vec![create_problem_response(
             "503 Service Unavailable",
@@ -3154,7 +3331,7 @@ mod cloud_acceptance {
                 for (name, value) in environment {
                     command.env(name, value);
                 }
-                let child = command.spawn().unwrap();
+                let child = command.spawn_buffered().unwrap();
                 let request = server.next_request();
                 assert!(request.starts_with("POST /api/v1/organizations/"));
 
@@ -3229,7 +3406,7 @@ mod cloud_acceptance {
             for (name, value) in environment {
                 command.env(name, value);
             }
-            let child = command.spawn().unwrap();
+            let child = command.spawn_buffered().unwrap();
             let upload = storage.next_request();
             assert!(upload.starts_with("PUT "));
             assert!(useful_test_support::request_header(&upload, "authorization").is_none());

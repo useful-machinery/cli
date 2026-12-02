@@ -12,8 +12,8 @@ use useful_api::{
     ListOrganizationAuditRecordsOutcome, ListOrganizationMembershipHistoryOutcome,
     ListOrganizationMembershipsOutcome, MembershipTerminationOutcome, NameState, Organization,
     OrganizationAuditRecord, OrganizationAuditSubjectKind, OrganizationMembershipDirectoryEntry,
-    OrganizationMembershipHistoryEntry, OrganizationState, PrincipalType,
-    UpdateOrganizationMembershipOutcome, UpdateOrganizationOutcome,
+    OrganizationMembershipHistoryEntry, OrganizationState, PrincipalType, ResourceFailure,
+    SlackFailure, UpdateOrganizationMembershipOutcome, UpdateOrganizationOutcome,
 };
 
 use super::super::{membership_role, membership_state, write_page_footer};
@@ -708,6 +708,75 @@ fn write_common_organization_operation_failure(
         CommonOrganizationFailure::Unreachable(category) => {
             organization_operation_unreachable(deployment, *category)
         }
+    };
+    write_organization_operation_failure(deployment, outcome, category, &message, class, json)
+}
+
+pub(super) fn write_slack_notification_failure(
+    deployment: &str,
+    failure: &SlackFailure,
+    authentication: super::super::PrincipalAuthenticationKind,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    use ResourceFailure::*;
+
+    let (outcome, category, message, class) = match failure {
+        SlackFailure::Resource(Unauthenticated) => (
+            "unauthenticated",
+            None,
+            authentication
+                .rejected_error(
+                    "error: Slack notification settings require sign-in\n\nSign in first:\n  useful account login",
+                )
+                .to_owned(),
+            OutcomeClass::Unauthenticated,
+        ),
+        SlackFailure::Resource(Forbidden) => (
+            "forbidden",
+            None,
+            "error: only a human organization member has a Slack notification setting".to_owned(),
+            OutcomeClass::Forbidden,
+        ),
+        SlackFailure::Resource(NotFound) => (
+            "not_found",
+            None,
+            "error: the organization or your membership was not found\n\nCheck the organization reference and your access, then try again.".to_owned(),
+            OutcomeClass::GeneralFailure,
+        ),
+        SlackFailure::Resource(Conflict) => (
+            "idempotency_conflict",
+            None,
+            "error: Slack notification request identity conflicted with another request\n\nRun the command again to use a new request identity.".to_owned(),
+            OutcomeClass::GeneralFailure,
+        ),
+        SlackFailure::Resource(InvalidInput { .. }) => (
+            "invalid_input",
+            None,
+            format!("error: Slack notification request rejected by {deployment}\n\nCheck the organization reference and try again."),
+            OutcomeClass::GeneralFailure,
+        ),
+        SlackFailure::Resource(RateLimited { retry_after }) => {
+            let class = OutcomeClass::RateLimited;
+            if json {
+                write_cloud_failure_json(deployment, "rate_limited", None, *retry_after)?;
+                return Ok(class.exit_code());
+            }
+            (
+                "rate_limited",
+                None,
+                "error: Slack notification requests are rate limited\n\nWait before trying again.".to_owned(),
+                class,
+            )
+        }
+        SlackFailure::Resource(Unreachable { category }) => {
+            organization_operation_unreachable(deployment, *category)
+        }
+        SlackFailure::Resource(InvalidResponse { .. }) | SlackFailure::NotServed => (
+            "invalid_response",
+            None,
+            format!("error: invalid Slack notification response from {deployment}"),
+            OutcomeClass::Protocol,
+        ),
     };
     write_organization_operation_failure(deployment, outcome, category, &message, class, json)
 }

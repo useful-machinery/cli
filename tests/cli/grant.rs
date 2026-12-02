@@ -573,6 +573,78 @@ fn list_names_the_command_that_authorizes_a_runner_for_an_oauth_grant_with_none(
 }
 
 #[test]
+fn list_maps_native_runner_reports_to_states_and_actions() {
+    for (report_state, generation, last_use, runner_state, action) in [
+        (
+            "stale_generation",
+            Some(1),
+            None,
+            "not_delivered",
+            "sync_runner",
+        ),
+        (
+            "cloud_unavailable",
+            None,
+            None,
+            "not_delivered",
+            "sync_runner",
+        ),
+        (
+            "unsupported_target",
+            None,
+            None,
+            "not_delivered",
+            "check_target",
+        ),
+        ("delivered", Some(2), None, "unverified", "none"),
+        (
+            "delivered",
+            Some(1),
+            Some("accepted"),
+            "pending",
+            "wait_for_runner",
+        ),
+    ] {
+        let mut grant = native_grant_in_use();
+        let mut report = serde_json::json!({
+            "state": report_state,
+            "reportedAt": "2026-11-02T10:07:00Z"
+        });
+        if let Some(generation) = generation {
+            report["generation"] = generation.into();
+        }
+        if let Some(last_use) = last_use {
+            report["lastUse"] = last_use.into();
+        }
+        grant["authorizations"][0]["report"] = report;
+        let (server, _directory, credential) = prepared(vec![
+            page(&[grant], None),
+            predating_served(),
+            organization(),
+        ]);
+
+        let output = run_grant(&server, &credential, &["list", "--json"]);
+
+        assert!(
+            output.status.success(),
+            "{report_state}: {}",
+            stderr(&output)
+        );
+        let listed = json_output(&output);
+        let grant = &listed["providerCredentials"][0];
+        assert_eq!(grant["id"], NATIVE_GRANT_ID, "{listed}");
+        let authorization = &grant["authorizations"][0];
+        assert_eq!(authorization["runnerId"], RUNNER_ID, "{grant}");
+        assert_eq!(authorization["runnerState"], runner_state, "{grant}");
+        assert_eq!(authorization["nextAction"], action, "{grant}");
+        assert_eq!(
+            request_lines(&server.finish()),
+            [LIST_FIRST_PAGE, READ_SERVED, READ_ORGANIZATION]
+        );
+    }
+}
+
+#[test]
 fn show_prints_a_native_grants_exchange_and_ended_authorizations() {
     let grant = native_grant_in_use();
     let (server, _directory, credential) = prepared(vec![
@@ -3728,7 +3800,7 @@ fn run_create(
 ) -> Output {
     let output = create_command(server, credential, opener, place, args)
         .stdin(Stdio::null())
-        .output()
+        .candidate_output()
         .unwrap();
     assert_no_secret_output(&output, &[SENTINEL, TOKEN]);
     output
@@ -3867,7 +3939,7 @@ fn an_opener_that_waits_for_the_browser_to_quit_does_not_keep_the_consent_waitin
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .spawn()
+    .spawn_buffered()
     .unwrap();
 
     let (exited, exit) = mpsc::channel();
@@ -3922,6 +3994,29 @@ fn create_prints_the_url_without_opening_it_where_this_machine_has_no_browser() 
         );
         assert_eq!(request_lines(&server.finish()), [LIST_OAUTH, START_CONSENT]);
     }
+}
+
+#[test]
+fn wayland_alone_can_open_the_consent_url() {
+    let (server, _directory, credential) = prepared(vec![nothing_held(), started()]);
+    let opener = Opener::new(0);
+    let output = create_command(
+        &server,
+        &credential,
+        &opener,
+        Place::Headless,
+        &["linear", "--no-wait", "--json"],
+    )
+    .env("WAYLAND_DISPLAY", "wayland-0")
+    .stdin(Stdio::null())
+    .candidate_output()
+    .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(events(&output)[0]["authorizationUrl"], CONSENT_URL);
+    assert_eq!(opener.opened(1), [format!("1 {CONSENT_URL}")]);
+    assert_no_secret_output(&output, &[SENTINEL, TOKEN]);
+    assert_eq!(request_lines(&server.finish()), [LIST_OAUTH, START_CONSENT]);
 }
 
 #[test]
@@ -4593,7 +4688,7 @@ fn run_reconnect_consent(server: &ScriptedServer, credential: &Path, args: &[&st
         &[&["account", "credential"][..], args].concat(),
     )
     .stdin(Stdio::null())
-    .output()
+    .candidate_output()
     .unwrap();
     assert_no_secret_output(&output, &[SENTINEL, TOKEN]);
     assert!(opener.opened(0).is_empty());
@@ -4999,17 +5094,17 @@ fn run_programs(
         command.current_dir(checkout.directory);
     }
     let output = match input {
-        Input::Null => command.stdin(Stdio::null()).output().unwrap(),
+        Input::Null => command.stdin(Stdio::null()).candidate_output().unwrap(),
         Input::Typed(typed) => typed_output(&mut command, typed),
         Input::Piped(input) => {
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn()
+                .spawn_buffered()
                 .unwrap();
             child.stdin.take().unwrap().write_all(input).unwrap();
-            child.wait_with_output().unwrap()
+            child.wait_with_input(Some(input)).unwrap()
         }
     };
     assert_no_secret_output(
@@ -5149,6 +5244,124 @@ fn create_codex_signs_in_by_device_code_with_device_or_where_this_machine_has_no
             [READ_SERVED, LIST_MEMBERSHIPS, LIST_NATIVE, IMPORT_GRANT]
         );
         assert_imported(&requests[3], ORGANIZATION_ID, CODEX);
+    }
+}
+
+#[test]
+fn codex_sign_in_skips_relative_directories_and_requires_an_executable_regular_file() {
+    let (server, _directory, credential) = prepared(vec![
+        serving_every(),
+        only_acme(),
+        nothing_held(),
+        stored(CODEX, "201 Created", 1),
+    ]);
+    let opener = Opener::new(0);
+    let home = AmbientHome::new();
+    let relative = FakeProgram::codex(SignIn::Exits(87));
+    let not_executable = FakeProgram::codex(SignIn::Exits(88));
+    fs::set_permissions(
+        not_executable.bin.join("codex"),
+        Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let not_regular = tempfile::tempdir().unwrap();
+    fs::create_dir(not_regular.path().join("codex")).unwrap();
+    let executable = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
+    let path = std::env::join_paths([
+        opener.directory.path(),
+        Path::new(relative.bin.file_name().unwrap()),
+        not_regular.path(),
+        not_executable.bin.as_path(),
+        executable.bin.as_path(),
+    ])
+    .unwrap();
+    let output = run_programs(
+        &server,
+        &credential,
+        &home,
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[("PATH", path.to_str().unwrap())],
+            checkout: Some(Checkout {
+                directory: relative._directory.path(),
+                git: not_regular.path(),
+            }),
+        },
+        Place::Desktop,
+        &[GRANT_CREATE, &["codex", "--json"]].concat(),
+        Input::Null,
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(executable.recorded("arguments").unwrap(), "login\n");
+    assert!(relative.recorded("arguments").is_none());
+    assert!(not_executable.recorded("arguments").is_none());
+    assert_eq!(events(&output)[0]["outcome"], "imported");
+    assert_eq!(
+        request_lines(&server.finish()),
+        [READ_SERVED, LIST_MEMBERSHIPS, LIST_NATIVE, IMPORT_GRANT]
+    );
+}
+
+#[test]
+fn codex_uses_device_sign_in_when_ssh_or_an_empty_display_prevents_browser_use() {
+    for (environment, expected) in [
+        (
+            &[("DISPLAY", ":0"), ("SSH_CLIENT", "198.51.100.7 52000 22")][..],
+            "login --device-auth\n",
+        ),
+        (
+            &[("DISPLAY", ":0"), ("SSH_TTY", "/dev/pts/1")][..],
+            "login --device-auth\n",
+        ),
+        (
+            &[("DISPLAY", "")][..],
+            if cfg!(target_os = "linux") {
+                "login --device-auth\n"
+            } else {
+                "login\n"
+            },
+        ),
+    ] {
+        let (server, _directory, credential) = prepared(vec![
+            serving_every(),
+            only_acme(),
+            nothing_held(),
+            stored(CODEX, "201 Created", 1),
+        ]);
+        let opener = Opener::new(0);
+        let home = AmbientHome::new();
+        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
+        let output = run_programs(
+            &server,
+            &credential,
+            &home,
+            Fakes {
+                opener: &opener,
+                programs: &[&codex],
+                environment,
+                checkout: None,
+            },
+            Place::Headless,
+            &[GRANT_CREATE, &["codex", "--json"]].concat(),
+            Input::Null,
+        );
+
+        assert!(
+            output.status.success(),
+            "{environment:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            codex.recorded("arguments").unwrap(),
+            expected,
+            "{environment:?}"
+        );
+        assert_eq!(
+            request_lines(&server.finish()),
+            [READ_SERVED, LIST_MEMBERSHIPS, LIST_NATIVE, IMPORT_GRANT]
+        );
     }
 }
 
@@ -5692,7 +5905,7 @@ fn create_of_an_oauth_provider_reads_no_organization_the_variable_names() {
         )
         .env("USEFUL_ORG", variable)
         .stdin(Stdio::null())
-        .output()
+        .candidate_output()
         .unwrap();
 
         assert_eq!(
@@ -9198,4 +9411,106 @@ impl AmbientHome {
             "a temporary sign-in directory was left behind"
         );
     }
+}
+
+#[test]
+fn grant_classifies_credential_route_problems() {
+    for (status, code, slug, outcome) in [
+        (
+            "409 Conflict",
+            409,
+            "idempotency-conflict",
+            "idempotency_conflict",
+        ),
+        (
+            "409 Conflict",
+            409,
+            "credential-kind-mismatch",
+            "invalid_input",
+        ),
+        ("404 Not Found", 404, "not-found", "invalid_response"),
+        (
+            "409 Conflict",
+            409,
+            "credential-not-found",
+            "invalid_response",
+        ),
+    ] {
+        let (server, _directory, credential) = prepared(vec![
+            one(&native_grant(NATIVE_GRANT_ID, "active")),
+            problem(status, code, slug),
+        ]);
+        let output = run_grant(
+            &server,
+            &credential,
+            &[
+                "authorize",
+                NATIVE_GRANT_ID,
+                "--runner",
+                RUNNER_ID,
+                "--yes",
+                "--json",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{slug}: {output:?}");
+        assert_eq!(json_output(&output)["outcome"], outcome, "{status} {slug}");
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2, "{status} {slug}");
+        assert_eq!(request_lines(&requests)[1], AUTHORIZE_NATIVE);
+    }
+}
+
+#[test]
+fn grant_classifies_malformed_credential_answers() {
+    let oauth = || oauth_grant(OAUTH_GRANT_ID, "github", "active");
+    let mut credential = oauth();
+    credential["generation"] = 0.into();
+    let mut authorization = oauth();
+    authorization["authorizations"][0]["runnerPoolId"] = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+    let mut removal = native_grant_deauthorized();
+    removal["endedAuthorizations"][0]["removal"]["confirmedAt"] = "2026-11-06T10:00:00Z".into();
+    let mut stop = native_grant_deauthorized();
+    stop["endedAuthorizations"][0]["stop"]["runId"] = serde_json::Value::Null;
+    for (case, id, answer) in [
+        ("zero generation", OAUTH_GRANT_ID, credential),
+        ("two authorization targets", OAUTH_GRANT_ID, authorization),
+        (
+            "confirmation time while removal is pending",
+            NATIVE_GRANT_ID,
+            removal,
+        ),
+        ("stop without a run", NATIVE_GRANT_ID, stop),
+    ] {
+        let (server, _directory, credential) = prepared(vec![one(&answer)]);
+        let output = run_grant(&server, &credential, &["show", id, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+        assert_eq!(
+            json_output(&output)["outcome"],
+            "invalid_response",
+            "{case}"
+        );
+        assert_eq!(server.finish().len(), 1, "{case}");
+    }
+}
+
+#[test]
+fn grant_classifies_a_reused_consent_key() {
+    let (server, _directory, credential) = prepared(vec![
+        nothing_held(),
+        problem("409 Conflict", 409, "idempotency-conflict"),
+    ]);
+    let opener = Opener::new(0);
+    let output = run_create(
+        &server,
+        &credential,
+        &opener,
+        Place::Desktop,
+        &["linear", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let documents = events(&output);
+    assert_eq!(documents.len(), 1, "{documents:?}");
+    assert_eq!(documents[0]["outcome"], "idempotency_conflict");
+    assert!(opener.opened(0).is_empty());
+    assert_eq!(request_lines(&server.finish()), [LIST_OAUTH, START_CONSENT]);
 }

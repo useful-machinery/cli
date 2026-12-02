@@ -6,6 +6,7 @@ use super::*;
 
 use std::path::PathBuf;
 
+use super::assignment::wire_time;
 use super::organization::{LIST_CURRENT_MEMBERSHIPS, OTHER_IN_EFFECT_ID, active_memberships};
 use super::runner_administration::{
     ACTIVATION_ID, ACTIVATION_SECRET, MEMBER_ID, ORGANIZATION, ORGANIZATION_ID, POOL_ID, RUNNER_ID,
@@ -14,9 +15,10 @@ use super::runner_administration::{
 };
 use super::runner_enrollment::{
     ACTIVATION_ID as STATE_ACTIVATION_ID, CURRENT_CREDENTIAL_ID, CURRENT_SECRET, ConnectionWitness,
-    JOIN_KEY_VARIABLE, JoinHost, future_expiry, join_base, join_key_artifact, join_response_body,
-    verifier_of, write_private_json,
+    JOIN_KEY_VARIABLE, JoinHost, NonPrivateFile, future_expiry, join_base, join_key_artifact,
+    join_response_body, verifier_of, write_private_json,
 };
+use super::workflow_definition::schema;
 
 const REGISTRATION_FILE: &str = ".runner-registration.json";
 
@@ -54,9 +56,13 @@ struct SignedInCloud {
 
 impl SignedInCloud {
     fn new(before: Vec<Vec<u8>>) -> Self {
+        Self::with_enrollment(before, |url| vec![enrolled_response(url)])
+    }
+
+    fn with_enrollment(before: Vec<Vec<u8>>, responses: impl FnOnce(&str) -> Vec<Vec<u8>>) -> Self {
         let witness = ConnectionWitness::new();
         let enrollment =
-            api_test_support::ScriptedHttpServer::respond(enrolled_response(&witness.url));
+            api_test_support::ScriptedHttpServer::respond_in_sequence(responses(&witness.url));
         let mut responses = before;
         responses.push(activation_issued_for(&enrollment));
         let (api, credentials, credential_path) = prepared_runner(responses);
@@ -211,6 +217,9 @@ fn assert_enrolled_and_connected(host: &JoinHost, connection: &str, stderr: &str
         );
     }
     let record = record_document(host);
+    schema("runner-registration-v1.schema.json")
+        .validate(&record)
+        .unwrap();
     assert_eq!(record["runner"]["id"], RUNNER_ID);
     assert!(record.get("enrolledAt").is_some(), "{record}");
 }
@@ -279,7 +288,7 @@ fn personal_registers_enrolls_and_serves_a_host_with_no_state() {
 
 // `USEFUL_ORG` names the organization when `--org` does not.
 #[test]
-fn pool_resolves_the_named_pool_once_and_registers_in_it() {
+fn pool_resolves_the_named_pool_once_and_the_host_restarts_with_org_and_pool_ids() {
     let cloud = SignedInCloud::new(vec![
         current_principal_response(),
         json_http_response("200 OK", pool_list_body()),
@@ -300,6 +309,14 @@ fn pool_resolves_the_named_pool_once_and_registers_in_it() {
 
     assert_enrolled_and_connected(&host, &connection, &stderr);
     assert_eq!(record_document(&host)["organization"], ORGANIZATION);
+    let files = host_files(&host);
+    cloud.witness.settled();
+    let restarted = host.serve(&["--pool", POOL_ID, "--org", ORGANIZATION_ID], &[]);
+    assert_eq!(
+        super::runner_enrollment::connection_bearer(restarted, &cloud.witness),
+        header_value(&connection, "authorization")
+    );
+    assert_eq!(host_files(&host), files);
     let (requests, enrollment) = cloud.finish();
     assert_eq!(requests.len(), 4, "{requests:?}");
     assert!(requests[0].starts_with("GET /api/v1/me HTTP/1.1\r\n"));
@@ -545,6 +562,77 @@ fn an_ambiguous_registration_is_resent_with_the_same_key_and_completes() {
 }
 
 #[test]
+fn an_unavailable_activation_issuance_retries_only_issuance_for_the_recorded_runner() {
+    let cloud = SignedInCloud::new(vec![
+        current_principal_response(),
+        registration_created_response(),
+        http_response("503 Service Unavailable", None, b""),
+    ]);
+    let host = registration_host();
+
+    let (exit, stderr) = host.serve(&PERSONAL, &cloud.environment()).wait_for_exit();
+
+    assert_eq!(exit.code(), Some(4), "{stderr}");
+    assert_code(&stderr, "unreachable");
+    let record = record_document(&host);
+    assert_eq!(record["runner"]["id"], RUNNER_ID);
+    assert!(record.get("enrolledAt").is_none(), "{record}");
+    assert!(!host.journal.exists());
+    assert!(!host.state.exists());
+
+    let (connection, stderr) = cloud.serve_until_connected(&host, &PERSONAL);
+
+    assert_enrolled_and_connected(&host, &connection, &stderr);
+    let (requests, enrollment) = cloud.finish();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_signed_in_registration_request(&requests[1]);
+    assert_activation_and_enrollment(&requests[2], &enrollment);
+    assert_activation_and_enrollment(&requests[3], &enrollment);
+}
+
+#[test]
+fn a_staged_activation_is_resent_without_issuing_another_one() {
+    let cloud = SignedInCloud::with_enrollment(
+        vec![
+            current_principal_response(),
+            registration_created_response(),
+        ],
+        |url| {
+            vec![
+                http_response("400 Bad Request", None, b""),
+                enrolled_response(url),
+            ]
+        },
+    );
+    let host = registration_host();
+
+    let (exit, stderr) = host.serve(&PERSONAL, &cloud.environment()).wait_for_exit();
+
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(host.journal.is_file());
+    assert!(!host.state.exists());
+
+    let (connection, stderr) = cloud.serve_until_connected(&host, &PERSONAL);
+
+    assert_enrolled_and_connected(&host, &connection, &stderr);
+    let api = cloud.api.finish();
+    let enrollments = cloud.enrollment.finish();
+    assert_eq!(api.len(), 3, "{api:?}");
+    assert_signed_in_registration_request(&api[1]);
+    assert_eq!(enrollments.len(), 2, "{enrollments:?}");
+    for enrollment in &enrollments {
+        assert_activation_and_enrollment(&api[2], enrollment);
+    }
+    assert_eq!(request_body(&enrollments[0]), request_body(&enrollments[1]));
+    let idempotency = header_value(&enrollments[0], "idempotency-key");
+    assert!(!idempotency.is_empty());
+    assert_eq!(
+        header_value(&enrollments[1], "idempotency-key"),
+        idempotency
+    );
+}
+
+#[test]
 fn a_refused_registration_exits_with_forbidden_and_leaves_nothing() {
     let (server, _credentials, credential_path) = prepared_runner(vec![
         current_principal_response(),
@@ -573,7 +661,7 @@ fn a_refused_registration_exits_with_forbidden_and_leaves_nothing() {
 
 /// A registration record for `RUNNER_ID` in the personal pool of
 /// `ORGANIZATION`, complete unless `enrolled` is false.
-fn personal_record(enrolled: bool) -> serde_json::Value {
+pub(super) fn personal_record(enrolled: bool) -> serde_json::Value {
     let mut record = serde_json::json!({
         "schemaVersion": 1,
         "deployment": "https://api.usefulmachinery.com/",
@@ -581,19 +669,13 @@ fn personal_record(enrolled: bool) -> serde_json::Value {
         "target": {"kind": "personal"},
         "principalId": MEMBER_ID,
         "idempotencyKey": "registration-idempotency",
-        "stagedAt": "2026-11-13T12:00:00Z",
+        "stagedAt": wire_time(time::Duration::seconds(-5)),
         "runner": {"id": RUNNER_ID, "organizationId": ORGANIZATION_ID, "poolId": POOL_ID}
     });
     if enrolled {
-        record["enrolledAt"] = "2026-11-13T12:00:05Z".into();
+        record["enrolledAt"] = wire_time(time::Duration::ZERO).into();
     }
     record
-}
-
-fn create_state_directory(host: &JoinHost) {
-    let directory = host.state.parent().unwrap();
-    fs::create_dir(directory).unwrap();
-    fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
 }
 
 /// Writes `record` on `host`, whose state directory exists.
@@ -644,7 +726,7 @@ impl SignedInSilentCloud {
 /// The host documents a start must leave as they were: the state, the
 /// registration record and the enrollment journal, each when present. The
 /// service's own files beside them are not among them.
-fn host_files(host: &JoinHost) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+pub(super) fn host_files(host: &JoinHost) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     [host.state.clone(), record_path(host), host.journal.clone()]
         .into_iter()
         .map(|path| {
@@ -654,7 +736,7 @@ fn host_files(host: &JoinHost) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         .collect()
 }
 
-fn assert_code(stderr: &str, code: &str) {
+pub(super) fn assert_code(stderr: &str, code: &str) {
     assert!(
         stderr.lines().any(|line| line == format!("code: {code}")),
         "{stderr}"
@@ -662,6 +744,114 @@ fn assert_code(stderr: &str, code: &str) {
 }
 
 const PERSONAL: [&str; 4] = ["--personal", "--org", ORGANIZATION, "--allow-insecure-http"];
+
+#[test]
+fn a_pending_registration_with_an_untrusted_replay_is_kept_without_resending() {
+    let cloud = SignedInSilentCloud::new();
+    let (api, _credentials, credential_path) = prepared_runner(vec![current_principal_response()]);
+    let recent = wire_time(time::Duration::ZERO);
+    let stale = wire_time(time::Duration::days(-7));
+    for (principal, deployment, staged, environment) in [
+        (
+            "prn_01k0z6r1w8f4jy2m7q9v3x5abd",
+            api.api_url.as_str(),
+            &recent,
+            deployment_environment(&api.api_url, &credential_path),
+        ),
+        (
+            MEMBER_ID,
+            "https://api.example.test/",
+            &recent,
+            cloud.environment(),
+        ),
+        (
+            MEMBER_ID,
+            cloud.cloud.api_url.as_str(),
+            &stale,
+            cloud.environment(),
+        ),
+    ] {
+        let host = registration_host();
+        host.prepare_state_directory();
+        let mut record = personal_record(false);
+        record.as_object_mut().unwrap().remove("runner");
+        record["principalId"] = principal.into();
+        record["deployment"] = deployment.into();
+        record["stagedAt"] = staged.as_str().into();
+        write_record(&host, &record);
+        let files = host_files(&host);
+
+        let (exit, stderr) = host.serve(&PERSONAL, &environment).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{record}: {stderr}");
+        assert_code(&stderr, "registration_unresolved");
+        assert_eq!(host_files(&host), files, "{record}");
+    }
+    let requests = api.finish();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("GET /api/v1/me HTTP/1.1\r\n"));
+    cloud.cloud.assert_untouched();
+}
+
+#[test]
+fn a_truncated_or_nonconforming_registration_record_is_refused_and_kept() {
+    let cloud = SignedInSilentCloud::new();
+    let validator = schema("runner-registration-v1.schema.json");
+    let mut unknown_member = personal_record(false);
+    unknown_member["runnerName"] = "test-runner".into();
+    let mut enrolled_without_runner = personal_record(true);
+    enrolled_without_runner
+        .as_object_mut()
+        .unwrap()
+        .remove("runner");
+    let mut personal_with_pool = personal_record(false);
+    personal_with_pool["target"]["pool"] = "builders".into();
+    let invalid = [unknown_member, enrolled_without_runner, personal_with_pool].map(|record| {
+        assert!(!validator.is_valid(&record), "{record}");
+        serde_json::to_vec(&record).unwrap()
+    });
+    for bytes in std::iter::once(b"{\"schemaVersion\": 1,".to_vec()).chain(invalid) {
+        let host = registration_host();
+        host.prepare_state_directory();
+        let path = record_path(&host);
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let files = host_files(&host);
+
+        let (exit, stderr) = host.serve(&PERSONAL, &cloud.environment()).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+        // A record read as valid and enrolled would fail on its missing state instead.
+        assert!(!stderr.contains("registration_state_missing"), "{stderr}");
+        assert_eq!(host_files(&host), files, "{stderr}");
+    }
+    cloud.cloud.assert_untouched();
+}
+
+#[test]
+fn a_shared_or_linked_registration_record_is_refused_and_kept() {
+    let cloud = SignedInSilentCloud::new();
+    let address = cloud.cloud.listener.local_addr().unwrap();
+    let connection_url = format!("ws://{address}/v1/runner/connect");
+    for access in NonPrivateFile::CASES {
+        let host = registered_host(&connection_url);
+        let path = record_path(&host);
+        let files = host_files(&host);
+        let record = fs::read(&path).unwrap();
+        let alternate = access.apply(&path);
+
+        let (exit, stderr) = host.serve(&PERSONAL, &cloud.environment()).wait_for_exit();
+
+        assert_eq!(exit.code(), Some(1), "{access:?}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{access:?}: {stderr}");
+        assert_eq!(host_files(&host), files, "{access:?}");
+        if let Some(alternate) = alternate {
+            assert_eq!(fs::read(alternate).unwrap(), record, "{access:?}");
+        }
+    }
+    cloud.cloud.assert_untouched();
+}
 
 #[test]
 fn a_registered_host_starts_again_with_its_options_and_no_sign_in_as_the_same_runner() {
@@ -717,6 +907,7 @@ fn a_registered_host_started_with_another_target_fails_and_sends_nothing() {
         let (exit, stderr) = host.serve(arguments, environment).wait_for_exit();
 
         assert_eq!(exit.code(), Some(1), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
         assert_code(&stderr, "registration_target_conflict");
         assert_eq!(host_files(&host), files, "{arguments:?}");
     }
@@ -759,6 +950,7 @@ fn a_host_enrolled_with_an_activation_refuses_a_signed_in_mode() {
     let (exit, stderr) = host.serve(&PERSONAL, &cloud.environment()).wait_for_exit();
 
     assert_eq!(exit.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
     assert_code(&stderr, "registration_target_conflict");
     assert_eq!(host_files(&host), files);
     cloud.cloud.assert_untouched();
@@ -787,12 +979,12 @@ fn a_signed_in_start_beside_a_staged_join_and_a_join_beside_a_record_are_unresol
     let cloud = SignedInSilentCloud::new();
 
     let staged_join = JoinHost::new(&join_key_artifact(&join_base, &future_expiry()));
-    create_state_directory(&staged_join);
+    staged_join.prepare_state_directory();
     staged_join.write_join_journal(&join_base, CURRENT_SECRET);
     let recorded = JoinHost::new(&join_key_artifact(&join_base, &future_expiry()));
     let mut pending = personal_record(false);
     pending.as_object_mut().unwrap().remove("runner");
-    create_state_directory(&recorded);
+    recorded.prepare_state_directory();
     write_record(&recorded, &pending);
     let key_file = recorded.key_file.to_string_lossy().into_owned();
 
@@ -809,6 +1001,7 @@ fn a_signed_in_start_beside_a_staged_join_and_a_join_beside_a_record_are_unresol
         let (exit, stderr) = host.serve(arguments, environment).wait_for_exit();
 
         assert_eq!(exit.code(), Some(1), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains(CURRENT_SECRET), "{stderr}");
         assert_code(&stderr, "registration_unresolved");
         assert_eq!(host_files(host), files, "{arguments:?}");
         assert!(!host.state.exists());
@@ -820,7 +1013,7 @@ fn a_signed_in_start_beside_a_staged_join_and_a_join_beside_a_record_are_unresol
 #[test]
 fn a_complete_record_without_state_fails_and_sends_nothing() {
     let host = registration_host();
-    create_state_directory(&host);
+    host.prepare_state_directory();
     write_record(&host, &personal_record(true));
     let files = host_files(&host);
     let cloud = SignedInSilentCloud::new();
@@ -839,7 +1032,8 @@ fn an_enrolled_host_completes_its_record_and_removes_the_consumed_activation() {
     let witness = ConnectionWitness::new();
     let host = registration_host();
     host.write_enrolled_state(&witness.url);
-    write_record(&host, &personal_record(false));
+    let pending = personal_record(false);
+    write_record(&host, &pending);
     // The activation journal whose credential the state already holds, as an
     // interrupted registration leaves it.
     write_private_json(
@@ -859,7 +1053,7 @@ fn an_enrolled_host_completes_its_record_and_removes_the_consumed_activation() {
             "credentialSecretVerifier": verifier_of(CURRENT_SECRET),
             "idempotencyKey": "0".repeat(64),
             "replaceCredential": false,
-            "stagedAt": "2026-11-13T12:00:02Z"
+            "stagedAt": wire_time(time::Duration::seconds(-3))
         }),
     );
     let state = fs::read(&host.state).unwrap();
@@ -876,7 +1070,7 @@ fn an_enrolled_host_completes_its_record_and_removes_the_consumed_activation() {
     );
     assert_eq!(fs::read(&host.state).unwrap(), state);
     assert!(!host.journal.exists());
-    let mut expected = personal_record(false);
+    let mut expected = pending;
     let record = record_document(&host);
     assert!(record.get("enrolledAt").is_some(), "{record}");
     expected["enrolledAt"] = record["enrolledAt"].clone();

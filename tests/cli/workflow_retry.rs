@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 use std::fs;
 use std::io::Read;
 use std::net::TcpListener;
@@ -7,7 +8,7 @@ use std::process::Stdio;
 
 use rustix::process::{Pid, Signal, kill_process};
 
-use super::workflow_continue::GIT_CONTINUATION_SOURCE;
+use super::workflow_continue::{GIT_CONTINUATION_SOURCE, completed, status_document, wait_tree};
 use super::workflow_run::{
     CHILD_TREE_DECIDE, INHERITED_SOURCE_COMMIT, RunBundle, TreeBundle,
     assert_attempt_resources_released, assert_executor_fault_before_execution,
@@ -15,6 +16,7 @@ use super::workflow_run::{
     failed_source_revision_run, git, initialize_git_repository, isolated_command, run, run_record,
     run_with_unusable_tui, signal_bundle, spawn_held_child_tree, workflow_run_schema,
 };
+use super::workflow_run_control::{live_run_held_at_design, run_control};
 
 fn retry_args(run_directory: &Path, execution_root: &Path, options: &[&str]) -> Vec<String> {
     let mut args = vec![
@@ -58,7 +60,7 @@ fn initial_failed_run(bundle: &RunBundle, name: &str) -> PathBuf {
     args.insert(args.len() - 1, "--json".to_owned());
     let output = isolated_command(&args)
         .env("RETRY_PHASE", "initial")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -92,7 +94,7 @@ fn show_selects_one_attempt_of_a_local_run_and_refuses_wait() {
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(retried.status.success(), "{retried:?}");
 
@@ -147,7 +149,7 @@ fn retry_acquires_after_pre_rename_publication_crash() {
         run_directory.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(status.status.success());
     let snapshot: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -163,7 +165,7 @@ fn retry_acquires_after_pre_rename_publication_crash() {
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         output.status.success(),
@@ -187,7 +189,7 @@ fn retry_uses_the_immutable_bundle_current_environment_and_fresh_attempt() {
     let unavailable_root = bundle.result("unavailable-execution");
     let rejected = isolated_command(&retry_args(&run_directory, &unavailable_root, &["--json"]))
         .env("RETRY_PHASE", "retry")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(rejected.status.code(), Some(1));
     assert!(rejected.stderr.is_empty());
@@ -211,7 +213,7 @@ fn retry_uses_the_immutable_bundle_current_environment_and_fresh_attempt() {
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
 
     assert!(
@@ -256,7 +258,7 @@ fn retry_uses_the_immutable_bundle_current_environment_and_fresh_attempt() {
         bundle.execution_root(),
         &["--json"],
     ))
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(rejected.status.code(), Some(1));
     assert!(rejected.stderr.is_empty());
@@ -330,7 +332,7 @@ steps:
     );
     let initial = isolated_command(&args)
         .env("RETRY_PHASE", "initial")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(initial.status.code(), Some(1));
     fs::write(&request, b"changed-request").unwrap();
@@ -344,7 +346,7 @@ steps:
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         retry.status.success(),
@@ -474,7 +476,7 @@ fn plain_retry_streams_a_human_run_and_rejection() {
         &["--plain", "--color", "never"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
@@ -504,7 +506,7 @@ fn concurrent_retry_is_a_nonblocking_typed_rejection() {
         .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-exit")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut event = [0_u8; 1];
@@ -539,6 +541,92 @@ fn concurrent_retry_is_a_nonblocking_typed_rejection() {
 }
 
 #[test]
+fn a_retry_refuses_a_fifo_in_an_inherited_value_carrier() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  produce:
+    kind: cmd
+    command: {argv: [sh, -c, 'printf ready > prior.txt']}
+    outputs:
+      value: {kind: text, from: path, path: prior.txt}
+  consume:
+    kind: cmd
+    inputs:
+      prior: {ref: outputs.produce.value}
+    command: {argv: [sh, -c, 'test -f ready && test "$(cat "$USEFUL_STEP_INPUTS/values/prior")" = ready']}
+"#,
+    );
+    let run = initial_failed_run(&bundle, "fifo-carrier");
+    let run = fs::canonicalize(run).unwrap();
+    let carrier = run.join("attempts/000001/values/steps/produce/value");
+    let value = fs::read(&carrier).unwrap();
+    let permissions = fs::metadata(&carrier).unwrap().permissions();
+    fs::remove_file(&carrier).unwrap();
+    nix::unistd::mkfifo(&carrier, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    fs::write(bundle.execution_root().join("ready"), "").unwrap();
+    let state_path = run.join("state.json");
+    let before = fs::read(&state_path).unwrap();
+
+    // The closed driver timeout also catches a blocking open of the FIFO.
+    let output = run_control(None, "retry", &run, &["--from", "consume"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fs::read(state_path).unwrap(), before);
+    assert!(!run.join("attempts/000002").exists());
+
+    // With the carrier a file again the same retry runs, so the FIFO alone refused it.
+    fs::remove_file(&carrier).unwrap();
+    fs::write(&carrier, value).unwrap();
+    fs::set_permissions(&carrier, permissions).unwrap();
+    let result = completed(&run_control(None, "retry", &run, &["--from", "consume"]));
+    assert_eq!(result["outcome"], "succeeded", "{result}");
+    assert_eq!(result["attemptNumber"], 2, "{result}");
+}
+
+#[test]
+fn a_resume_refuses_a_damaged_retained_definition_without_settling_the_owner() {
+    let bundle = wait_tree();
+    let (mut live, run) = live_run_held_at_design(&bundle, "abandoned-damaged-definition");
+    live.process.kill().unwrap();
+    live.process.wait().unwrap();
+    fs::write(&live.release, "").unwrap();
+
+    let retained = run.join("workflow/files/0001");
+    let permissions = fs::metadata(&retained).unwrap().permissions();
+    fs::set_permissions(&retained, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&retained, "junk").unwrap();
+    fs::set_permissions(&retained, permissions).unwrap();
+    let state_path = run.join("state.json");
+    let before = fs::read(&state_path).unwrap();
+
+    let output = run_control(None, "resume", &run, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fs::read(state_path).unwrap(), before);
+    let status = status_document(&run);
+    let attempts = status["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{status}");
+    assert_eq!(attempts[0]["state"], "running", "{status}");
+    assert!(!run.join("attempts/000002").exists());
+}
+
+#[test]
+fn a_retry_can_claim_an_empty_attempt_directory() {
+    let bundle = RunBundle::new(
+        "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [test, -f, ready]}\n",
+    );
+    let run = initial_failed_run(&bundle, "empty-attempt");
+    let next_attempt = run.join("attempts/000002");
+    fs::create_dir(&next_attempt).unwrap();
+    fs::write(bundle.execution_root().join("ready"), "").unwrap();
+
+    let output = run_control(None, "retry", &run, &["--from", "work"]);
+    let result = completed(&output);
+    assert_eq!(result["outcome"], "succeeded", "{result}");
+    assert_eq!(result["attemptNumber"], 2, "{result}");
+    assert!(next_attempt.join("result/result.json").is_file());
+}
+
+#[test]
 fn ownership_unproven_rejection_preserves_the_predecessor() {
     let bundle = environment_retry_bundle();
     let run_directory = initial_failed_run(&bundle, "ownership-unproven");
@@ -553,7 +641,7 @@ fn ownership_unproven_rejection_preserves_the_predecessor() {
 
     let output = isolated_command(&retry_args(&run_directory, &alternate_root, &["--json"]))
         .env("RETRY_PHASE", "retry")
-        .output()
+        .candidate_output()
         .unwrap();
 
     assert_eq!(output.status.code(), Some(1));
@@ -575,6 +663,49 @@ fn ownership_unproven_rejection_preserves_the_predecessor() {
         state_before
     );
     assert!(!run_directory.join("attempts/000002").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn retry_leaves_a_process_group_with_a_mismatched_start_identity_alive() {
+    use super::workflow_run::process_is_live;
+
+    let bundle = environment_retry_bundle();
+    let run_directory = initial_failed_run(&bundle, "mismatched-start-identity");
+    let mut process = tokio::process::Command::new("sh")
+        .args(["-c", "read -r unused"])
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_raw(i32::try_from(process.id().unwrap()).unwrap()).unwrap();
+    assert!(process_is_live(pid));
+
+    let mut state = read_state(&run_directory);
+    let guard = &mut state["attempts"][0]["processGuards"][0];
+    guard["state"] = serde_json::json!("released");
+    guard["processGroupId"] = serde_json::json!(pid.as_raw_pid());
+    assert_eq!(guard["liveness"]["kind"], "leader_start_identity");
+    guard["liveness"]["value"] = serde_json::json!("forged-start-identity");
+    write_state(&run_directory, &state);
+
+    let output = isolated_command(&retry_args(
+        &run_directory,
+        bundle.execution_root(),
+        &["--json"],
+    ))
+    .env("RETRY_PHASE", "retry")
+    .candidate_output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "succeeded", "{result}");
+    assert!(
+        process_is_live(pid),
+        "unrelated process {pid:?} was stopped"
+    );
+    process.kill().await.unwrap();
 }
 
 #[test]
@@ -633,7 +764,7 @@ fn retry_reapplies_the_retained_agent_profile_replacement_after_the_document_is_
     );
     let initial = isolated_command(&args)
         .env("RETRY_PHASE", "initial")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(initial.status.code(), Some(1));
     let read_result = |attempt: &str| -> serde_json::Value {
@@ -658,7 +789,7 @@ fn retry_reapplies_the_retained_agent_profile_replacement_after_the_document_is_
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         retry.status.success(),
@@ -700,7 +831,7 @@ fn retry_warns_about_a_reused_execution_root_without_inspecting_it() {
         &["--plain", "--color", "never"],
     ))
     .env("RETRY_PHASE", "initial")
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(fresh.status.code(), Some(1));
     assert!(
@@ -717,7 +848,7 @@ fn retry_warns_about_a_reused_execution_root_without_inspecting_it() {
         &["--plain", "--color", "never"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         reused.status.success(),
@@ -765,7 +896,7 @@ fn retry_all_without_an_execution_root_reruns_every_step_in_the_previous_root() 
         "--json".to_owned(),
     ])
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(retried.status.success(), "{retried:?}");
     let terminal: serde_json::Value = serde_json::from_slice(&retried.stdout).unwrap();
@@ -829,7 +960,7 @@ fn retry_git_capture_keeps_the_recorded_baseline_after_head_advances() {
     initial.insert(initial.len() - 1, "--json".to_owned());
     let first = isolated_command(&initial)
         .env("PHASE", "initial")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(
         first.status.code(),
@@ -855,7 +986,7 @@ fn retry_git_capture_keeps_the_recorded_baseline_after_head_advances() {
         &["--json"],
     ))
     .env("PHASE", "continuation")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         retried.status.success(),
@@ -888,7 +1019,7 @@ fn a_retry_of_a_tree_run_rejects_a_modified_copy() {
     let destination = bundle.result("tree-retry");
     let output = isolated_command(&bundle.args(&destination))
         .env("RETRY_PHASE", "initial")
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(
         output.status.code(),
@@ -910,7 +1041,7 @@ fn a_retry_of_a_tree_run_rejects_a_modified_copy() {
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(rejected.status.code(), Some(1));
     let rejection: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
@@ -930,7 +1061,7 @@ fn a_retry_of_a_tree_run_rejects_a_modified_copy() {
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(
         output.status.success(),
@@ -958,7 +1089,7 @@ fn a_retry_sees_the_source_revision_the_run_was_created_with() {
         &["--json"],
     ))
     .env("USEFUL_SOURCE_COMMIT_OID", INHERITED_SOURCE_COMMIT)
-    .output()
+    .candidate_output()
     .unwrap();
 
     assert_second_attempt_saw_the_source_revision(&output, &observed);
@@ -975,10 +1106,10 @@ fn retrying_a_parent_runs_its_workflow_step_as_the_next_child() {
     fs::remove_file(bundle.execution_root().join("hold")).unwrap();
 
     let first = destination.join("children/design/000001");
-    super::poll_until(
+    crate::poll_candidate(
         "the killed parent's attempt is retryable",
         || {
-            run(&retry_args(
+            isolated_command(&retry_args(
                 &destination,
                 bundle.execution_root(),
                 &["--json"],
@@ -1015,9 +1146,9 @@ fn killed_parent(name: &str) -> (TreeBundle, PathBuf) {
 }
 
 fn resumed(destination: &Path) -> serde_json::Value {
-    let output = super::poll_until(
+    let output = crate::poll_candidate(
         "the killed parent's attempt is resumable",
-        || run(&resume_args(destination)),
+        || isolated_command(&resume_args(destination)),
         |output| output.status.success(),
     );
     let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1059,9 +1190,9 @@ fn resuming_an_abandoned_parent_retries_its_running_child_in_place() {
 fn resuming_an_abandoned_parent_adopts_its_exited_child() {
     let (bundle, destination) = killed_parent("abandoned-exited");
     let child = destination.join("children/design/000001");
-    super::poll_until(
+    crate::poll_candidate(
         "the killed parent's child is retryable",
-        || run(&retry_args(&child, bundle.execution_root(), &["--json"])),
+        || isolated_command(&retry_args(&child, bundle.execution_root(), &["--json"])),
         |output| output.status.success(),
     );
     assert_eq!(run_record(&child)["outcome"], "planned");
@@ -1085,9 +1216,9 @@ fn resuming_an_abandoned_parent_records_its_adopted_childs_failure() {
     let child = destination.join("children/design/000001");
     // Without its verdict the retried `decide` exits 1, so the child's result is `failed`.
     fs::remove_file(bundle.execution_root().join("verdict-input")).unwrap();
-    super::poll_until(
+    crate::poll_candidate(
         "the killed parent's child fails its retry",
-        || run(&retry_args(&child, bundle.execution_root(), &["--json"])),
+        || isolated_command(&retry_args(&child, bundle.execution_root(), &["--json"])),
         |_| run_record(&child)["outcome"] == "failed",
     );
     let published: serde_json::Value = serde_json::from_slice(
@@ -1189,6 +1320,7 @@ fn a_failed_state_commit_leaves_the_run_running_and_resumable() {
     let child = run_record(&destination.join("children/design/000001"));
     assert_eq!(child["state"], "exited");
     assert_eq!(child["outcome"], "planned");
+    assert!(!destination.join("children/build").exists());
 
     fs::rename(&aside, &state).unwrap();
     let (output, status) = super::workflow_status::status_json(&destination);
@@ -1344,7 +1476,7 @@ steps:
         &["--json"],
     ))
     .env("RETRY_PHASE", "retry")
-    .output()
+    .candidate_output()
     .unwrap();
     let terminal = super::workflow_continue::completed(&output);
     assert_eq!(terminal["outcome"], "succeeded");

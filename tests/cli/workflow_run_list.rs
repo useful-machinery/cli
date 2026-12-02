@@ -1,3 +1,4 @@
+use crate::CandidateCommand;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,26 @@ use super::{
 /// `useful workflow run list ARGS` as `OPERATOR` against `home`.
 fn list(home: &Home, args: &[&str]) -> Output {
     list_at(Path::new(home.path()), args)
+}
+
+pub(super) fn assert_run_listing(home: &Home, id: &str, error: Option<&str>) {
+    let output = list(home, &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let listing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let listed = ids(listing["runs"].as_array().unwrap());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    if let Some(code) = error {
+        assert!(!listed.contains(&id), "{listing}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(id) && line.contains(code)),
+            "{id}: expected {code}, got {stderr}"
+        );
+    } else {
+        assert!(listed.contains(&id), "{listing}");
+        assert!(!stderr.contains(id), "{stderr}");
+    }
 }
 
 /// `useful workflow run list ARGS` as `OPERATOR` against the home at `home`, as that path spells
@@ -116,7 +137,7 @@ fn list_shows_the_live_runs_or_with_all_every_run() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_buffered()
             .unwrap(),
         release: execution.join("release-design"),
     };
@@ -506,7 +527,7 @@ pub(super) fn shown_plain(run: &Path) -> String {
         "show".to_owned(),
         run.to_string_lossy().into_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
@@ -524,7 +545,7 @@ fn show_prints_the_edges_a_run_took() {
     let destination = bundle.result("shown-edges");
     chained(
         &isolated_command(&bundle.args(&destination))
-            .output()
+            .candidate_output()
             .unwrap(),
     );
     let run = fs::canonicalize(&destination).unwrap();

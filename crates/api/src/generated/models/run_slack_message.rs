@@ -148,6 +148,8 @@ pub enum Reason {
     NoMember,
     #[serde(rename = "no_integration")]
     NoIntegration,
+    #[serde(rename = "notifications_off")]
+    NotificationsOff,
     #[serde(rename = "recipient_unresolved")]
     RecipientUnresolved,
     #[serde(rename = "recipient_ambiguous")]

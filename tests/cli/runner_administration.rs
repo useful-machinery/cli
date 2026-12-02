@@ -685,7 +685,7 @@ fn post_dispatch_interrupt_and_termination_report_unknown_without_retry() {
         for (name, value) in &environment {
             command.env(name, value);
         }
-        let child = command.spawn().unwrap();
+        let child = command.spawn_buffered().unwrap();
 
         let resolution = server.next_request();
         let deletion = server.next_request();
@@ -1920,7 +1920,7 @@ fn enrollment_gone_reports_that_the_commit_did_not_complete() {
         "--config",
         config_path.to_str().unwrap(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -2580,12 +2580,19 @@ fn pool_update_sends_the_rename_and_reports_the_renamed_pool() {
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["outcome"], "renamed");
     assert_eq!(result["pool"]["name"], "renamed");
-    let request = server.finish().pop().unwrap();
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    let request = &requests[1];
+    assert_eq!(
+        header_value(request, "content-type"),
+        "application/merge-patch+json"
+    );
+    assert!(!header_value(request, "idempotency-key").is_empty());
     assert!(request.starts_with(&format!(
         "PATCH /api/v1/organizations/{ORGANIZATION}/runner-pools/{POOL_ID} HTTP/1.1\r\n"
     )));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(request_body(&request)).unwrap(),
+        serde_json::from_str::<serde_json::Value>(request_body(request)).unwrap(),
         serde_json::json!({"name": "renamed"})
     );
 }
@@ -4296,5 +4303,98 @@ fn pool_list_reads_one_page_and_returns_its_continuation() {
             format!("{base} HTTP/1.1"),
             format!("{base} HTTP/1.1")
         ]
+    );
+}
+
+#[test]
+fn runner_pool_classifies_an_unknown_forbidden_reason() {
+    let problem = problem_http_response(
+        "403 Forbidden",
+        serde_json::json!({
+            "type": "https://api.usefulmachinery.com/problems/forbidden",
+            "title": "Forbidden",
+            "status": 403,
+            "reason": "a-later-reason"
+        }),
+    );
+    let (server, _directory, credential) =
+        prepared_runner(vec![json_http_response("200 OK", pool_body()), problem]);
+    let output = run_with_env(
+        &[
+            "runner",
+            "pool",
+            "update",
+            POOL_ID,
+            "--name",
+            "renamed",
+            "--org",
+            ORGANIZATION,
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &deployment_environment(&server.api_url, &credential),
+    );
+    assert_no_secret_output(&output, &[TOKEN]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["outcome"], "forbidden");
+    assert_eq!(server.finish().len(), 2);
+}
+
+#[test]
+fn runner_pool_classifies_id_like_names_and_bounds_their_lookup() {
+    let mut pool = pool_body();
+    pool["name"] = "rpl_example".into();
+    let (server, _directory, credential) = prepared_runner(vec![
+        json_http_response("200 OK", serde_json::json!({"items": [pool]})),
+        pool_status_unavailable_response(),
+    ]);
+    let show = |server: &ScriptedServer, credential: &str| {
+        run_with_env(
+            &[
+                "runner",
+                "pool",
+                "show",
+                "rpl_example",
+                "--org",
+                ORGANIZATION,
+                "--json",
+                "--allow-insecure-http",
+            ],
+            &deployment_environment(&server.api_url, credential),
+        )
+    };
+    let output = show(&server, &credential);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["outcome"], "found");
+    assert_eq!(document["pool"]["name"], "rpl_example");
+    let requests = server.finish();
+    let pool_list = format!("GET /api/v1/organizations/{ORGANIZATION}/runner-pools?limit=200");
+    assert_pool_then_status_requests(&requests);
+    assert_eq!(request_lines(&requests)[0], format!("{pool_list} HTTP/1.1"));
+
+    let (server, _directory, credential) = prepared_runner(
+        (1..=10)
+            .map(|page| {
+                json_http_response(
+                    "200 OK",
+                    serde_json::json!({
+                        "items": [pool_body()], "nextCursor": format!("more-{page}")
+                    }),
+                )
+            })
+            .collect(),
+    );
+    let output = show(&server, &credential);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["outcome"], "lookup_limit_reached");
+    let requests = server.finish();
+    assert_eq!(requests.len(), 10);
+    assert_eq!(request_lines(&requests)[0], format!("{pool_list} HTTP/1.1"));
+    assert_eq!(
+        request_lines(&requests)[9],
+        format!("{pool_list}&cursor=more-9 HTTP/1.1")
     );
 }

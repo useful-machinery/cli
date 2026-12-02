@@ -1,3 +1,72 @@
 [profile.default]
 test-threads = 4
 slow-timeout = { period = "60s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# These cases each write a 256 MiB cache and run alone because both can use the same mount.
+# Recovery can use two 30 s readings. On a shared filesystem, an independently confirmed
+# change in free space can force one fresh trial.
+filter = "test(=runner_disk_reclaim::a_held_step_reclaims_its_cache_then_starts_the_next_step_on_the_same_attempt) | test(=runner_disk_reclaim::cancelling_the_step_held_for_reclaim_never_runs_its_command)"
+threads-required = "num-test-threads"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# Starting 128 held runs sequentially took 72.4 s alone on 8-core Linux.
+filter = "test(=runner_tree_wait::declines_the_129th_waiting_assignment_and_still_applies_an_event)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The step is held until 65 s after acceptance and took 71.9 s in the focused Linux run.
+filter = "test(=runner_lease::renews_on_causal_time_and_acknowledges_a_replayed_grant)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The acknowledged renewal expired and reported in 62.0 s in the focused Linux run.
+filter = "test(=runner_lease::retries_acknowledged_renewal_and_registers_artifacts_before_interruption)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The unacknowledged renewal expired and reported in 62.1 s in the focused Linux run.
+filter = "test(=runner_lease::never_retries_an_unacknowledged_renewal_on_the_same_session)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The start is held until 61 s after acceptance and took 62.8 s in the focused Linux run.
+filter = "test(=runner_lease::refuses_a_start_after_the_local_cancellation_deadline)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The step exits 30 s after lease cancellation starts and took 92.1 s in the focused Linux run.
+filter = "test(=runner_lease::a_step_can_exit_cleanly_thirty_seconds_into_lease_cancellation)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# Keeping user cancellation open until lease loss took 72.2 s in the focused Linux run.
+filter = "test(=runner_lease::lease_loss_interrupts_a_run_already_cancelling_at_the_users_request)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# Local lease cancellation and continuation took 63.7 s in the focused Linux run.
+filter = "test(=runner_tree_handover::missing_renewal_grant_preserves_a_held_wait_for_continuation)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# Unanswered retirement uses the 60 s budget and took 60.5 s in the focused Linux run.
+filter = "test(=runner_ephemeral::ephemeral_retirement_stops_at_its_budget_with_an_unanswered_request)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# An unfinished socket frame uses the 60 s receive deadline and took 60.2 s on Linux.
+filter = "test(=pi_result_bridge::unfinished_socket_frame_fails_at_the_receive_deadline)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The host check uses its 60 s bound and took 75.4 s with the descendant observation on Linux.
+filter = "test(=workflow_continue::a_host_check_timeout_holds_the_wait_and_stops_its_descendants)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+# The runner gives an assignment answer one second. Building this one, cut to the response
+# limit, took 0.56 s alone in a debug build on 8-core Linux, so it runs alone and asks again.
+filter = "test(=runner_control_run_view::assignment_reports_steps_that_do_not_fit_in_the_answer)"
+threads-required = "num-test-threads"

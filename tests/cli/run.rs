@@ -623,6 +623,14 @@ pub(super) mod continuation_command_tests {
         for (step, code) in [
             ("admission-version", "expected_run_version_conflict"),
             ("admission-workspace", "retained_workspace_unavailable"),
+            (
+                "violation:continuation_attempt_unavailable",
+                "continuation_attempt_unavailable",
+            ),
+            (
+                "conflict:definition-run-not-continuable",
+                "definition_run_not_continuable",
+            ),
         ] {
             let (output, requests) = execute(&[step], &args());
             assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -639,6 +647,18 @@ pub(super) mod continuation_command_tests {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("retained_workspace_unavailable"));
+    }
+
+    #[test]
+    fn an_unknown_continuation_violation_is_a_generic_refusal() {
+        let (output, requests) = execute(&["violation:future_admission_rule"], &args());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST "));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], "error");
+        assert_eq!(result["code"], "submission_failed");
+        assert_eq!(result["diagnostic"], serde_json::Value::Null);
     }
 
     #[test]
@@ -793,6 +813,12 @@ mod retry_command_tests {
                             &body,
                         ))
                     }
+                    "rate-limited-for-a-minute" => Some(http_response_with_headers(
+                        "429 Too Many Requests",
+                        Some("application/problem+json"),
+                        &[("Retry-After", "60")],
+                        br#"{"type":"https://api.usefulmachinery.com/problems/rate-limited","title":"Too Many Requests","status":429}"#,
+                    )),
                     other => {
                         let (status, title) = match other {
                             "unauthorized" => ("401 Unauthorized", "Unauthorized"),
@@ -1144,6 +1170,37 @@ mod retry_command_tests {
                     .all(|request| request.starts_with("GET "))
             );
         }
+    }
+
+    #[test]
+    fn retry_after_beyond_the_timeout_keeps_the_last_receipt() {
+        let mut command = args().to_vec();
+        command.extend(["--timeout", "2s"]);
+        let started = crate::monotonic_now();
+        let (output, requests) = execute(
+            &[("pending", None), ("rate-limited-for-a-minute", None)],
+            &command,
+        );
+        let elapsed = crate::monotonic_now().duration_since(started);
+        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], "timed_out");
+        assert_eq!(result["requestId"], REQUEST_ID);
+        assert_eq!(result["receipt"], receipt("pending", None));
+        assert!(matches!(requests.as_slice(), [post, get]
+            if post.starts_with("POST ") && get.starts_with("GET ")));
+    }
+
+    #[test]
+    fn retry_reports_an_unknown_conflict_without_replaying() {
+        let (output, requests) = execute(&[("future-conflict", None)], &args());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], "error");
+        assert_eq!(result["code"], "submission_failed");
+        assert_eq!(result["requestId"], serde_json::Value::Null);
+        assert!(matches!(requests.as_slice(), [post] if post.starts_with("POST ")));
     }
 
     #[cfg(target_os = "linux")]
@@ -4640,7 +4697,7 @@ fn input_set_mutation_commands_upload_seal_and_delete_with_fresh_requests() {
             "--org",
             ORGANIZATION,
         ])
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(unconfirmed.status.code(), Some(2));
 
@@ -5405,7 +5462,7 @@ fn retained_inputs_download_accepts_a_relative_destination() {
         command.env(name, value);
     }
 
-    let output = command.output().unwrap();
+    let output = command.candidate_output().unwrap();
 
     assert!(output.status.success());
     assert_eq!(
@@ -5452,7 +5509,7 @@ fn retained_inputs_json_download_rejects_an_unrepresentable_destination_before_t
         command.env(name, value);
     }
 
-    let output = command.output().unwrap();
+    let output = command.candidate_output().unwrap();
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -5638,7 +5695,7 @@ fn retained_input_deletion_requires_confirmation_and_sends_one_idempotent_reques
             "--org",
             ORGANIZATION,
         ])
-        .output()
+        .candidate_output()
         .unwrap();
     assert_eq!(unconfirmed.status.code(), Some(2));
 
@@ -6470,7 +6527,7 @@ fn workflow_validation_rejection() -> serde_json::Value {
         "diagnostic": {"stage": "workflow_tree_publication",
             "declineCause": "workflow_tree_publication_refused",
             "validationCode": "child_workflow_nested", "validationLocation": "step_workflow",
-            "validationPath": "workflow.yaml", "validationStep": "parts"}
+            "validationPath": "workflow.yaml", "validationStep": "\u{1b}[2Jparts"}
     })
 }
 
@@ -6479,13 +6536,15 @@ const WORKFLOW_VALIDATION_FACTS: [(&str, &str); 4] = [
     ("validation code", "child_workflow_nested"),
     ("validation location", "step_workflow"),
     ("validation path", "workflow.yaml"),
-    ("validation step", "parts"),
+    ("validation step", r"\x1b[2Jparts"),
 ];
 
 #[test]
 fn run_show_json_keeps_workflow_validation_diagnostic() {
     let mut body = run_body_with_state("rejected");
-    body["rejection"] = workflow_validation_rejection();
+    let rejection = workflow_validation_rejection();
+    body["rejection"] = rejection.clone();
+    body["rejection"]["recoveryReason"] = serde_json::json!("workspace_not_found");
     for json in [true, false] {
         let (server, _directory, credential_path) = prepared_run(path_run_responses(body.clone()));
         let environment = deployment_environment(&server.api_url, &credential_path);
@@ -6502,7 +6561,7 @@ fn run_show_json_keeps_workflow_validation_diagnostic() {
         );
         if json {
             let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(result["run"]["rejection"], body["rejection"]);
+            assert_eq!(result["run"]["rejection"], rejection);
         } else {
             let text = String::from_utf8(output.stdout).unwrap();
             for (label, value) in WORKFLOW_VALIDATION_FACTS {
@@ -6516,6 +6575,8 @@ fn run_show_json_keeps_workflow_validation_diagnostic() {
                 !text.contains("workflow_tree_publication"),
                 "runner diagnostic rendered in {text}"
             );
+            assert!(!text.contains("workspace_not_found"), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text:?}");
         }
         assert_eq!(server.finish().len(), 2);
     }
@@ -6615,15 +6676,22 @@ fn run_show_prints_grant_required_providers_with_their_commands() {
     );
 }
 
-#[test]
-fn run_show_distinguishes_pending_creation_and_creation_rejection() {
-    let pending_response = http_response_with_headers(
+fn pending_run_creation() -> Vec<u8> {
+    let location = format!("/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}");
+    http_response_with_headers(
         "202 Accepted",
         Some("application/json"),
-        &[("Cache-Control", "private, no-store")],
+        &[
+            ("Cache-Control", "private, no-store"),
+            ("Location", &location),
+        ],
         &serde_json::to_vec(&serde_json::json!({"runId": RUN_ID})).unwrap(),
-    );
-    let (output, server) = run_show_with_response(pending_response);
+    )
+}
+
+#[test]
+fn run_show_distinguishes_pending_creation_and_creation_rejection() {
+    let (output, server) = run_show_with_response(pending_run_creation());
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let pending: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -6652,6 +6720,55 @@ fn run_show_distinguishes_pending_creation_and_creation_rejection() {
     assert_eq!(rejected["diagnostics"][0]["code"], "creation_rejected");
     assert_eq!(rejected["runId"], RUN_ID);
     server.finish();
+}
+
+#[test]
+fn run_show_renders_the_latest_placement_decline() {
+    for cause in [Some("disk\u{1b}[2Jlow"), None] {
+        let mut decline = serde_json::json!({
+            "code": "runner_unable", "reason": "source_service_unavailable",
+            "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "declinedAt": "2026-08-10T12:04:00Z",
+            "diagnostic": {"stage": "decline_stage_sentinel", "transportError": "decline_transport_sentinel"}
+        });
+        if let Some(cause) = cause {
+            decline["diagnostic"]["declineCause"] = serde_json::json!(cause);
+        }
+        let mut run = run_body_with_state("queued");
+        run["observation"] = serde_json::json!({
+            "observedAt": "2026-08-10T12:05:00Z", "placement": null,
+            "assignment": null, "lastTransition": null, "lastDecline": decline,
+        });
+        let plain = run_show_plain(run.clone());
+        let section = plain
+            .lines()
+            .skip_while(|line| *line != "last placement decline:")
+            .skip(1)
+            .take_while(|line| line.starts_with("  "))
+            .collect::<Vec<_>>();
+        assert!(
+            section.starts_with(&[
+                "  code: runner_unable",
+                "  reason: source_service_unavailable"
+            ]),
+            "{plain}"
+        );
+        assert_eq!(
+            section
+                .iter()
+                .find_map(|line| line.strip_prefix("  cause: ")),
+            cause.map(|_| r"disk\x1b[2Jlow"),
+            "{plain}"
+        );
+        assert!(!plain.contains("decline_stage_sentinel"), "{plain}");
+        assert!(!plain.contains("decline_transport_sentinel"), "{plain}");
+
+        let (output, server) = run_show_with_responses(path_run_responses(run));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["run"]["observation"]["lastDecline"], decline);
+        assert_eq!(server.finish().len(), 2);
+    }
 }
 
 #[test]
@@ -6753,6 +6870,70 @@ fn show_wait_emits_terminal_json_for_every_execution_outcome() {
             "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID} HTTP/1.1\r\n"
         )));
     }
+}
+
+#[test]
+fn show_wait_polls_each_nonterminal_state_and_a_pending_creation() {
+    let mut responses = vec![pending_run_creation()];
+    responses.extend(
+        ["queued", "assigning", "preparing", "assigned", "running"]
+            .map(|state| run_response(run_body_with_state(state))),
+    );
+    responses.push(run_response(released_wait()));
+    let mut cancelling = run_body_with_state("cancelling");
+    cancelling["cancellation"] = serde_json::json!({
+        "mode": "graceful", "gracefulRequestId": CANCELLATION_ID, "forceRequestId": null,
+    });
+    responses.push(run_response(cancelling));
+    responses.extend(path_run_responses(run_body_with_state("succeeded")));
+    let home = tempfile::tempdir().unwrap();
+    let (output, requests) = workflow_run_cloud::show_in_cloud(
+        RUN_ID,
+        &["--wait", "--timeout", "10s", "--json"],
+        responses,
+        home.path(),
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = workflow_run_cloud::document(&output);
+    assert_eq!(result["outcome"], "shown");
+    assert_eq!(result["run"]["state"], "succeeded");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let observations = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("Run observation: "))
+        .map(|line| line.split(" · ").next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        observations,
+        [
+            "creation pending",
+            "queued",
+            "assigning",
+            "preparing",
+            "assigned",
+            "running",
+            "waiting",
+            "cancelling",
+            "succeeded",
+        ]
+    );
+    let read = format!("GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}");
+    let routes: Vec<_> = requests
+        .iter()
+        .map(|request| workflow_run_cloud::route(request))
+        .collect();
+    assert_eq!(routes.len(), observations.len() + 1);
+    assert!(
+        routes[..observations.len()]
+            .iter()
+            .all(|route| *route == read)
+    );
+    assert!(
+        routes
+            .last()
+            .unwrap()
+            .starts_with(&format!("{read}/slack-messages"))
+    );
 }
 
 #[test]
@@ -7913,6 +8094,37 @@ pub(crate) mod workflow_run_show {
             "{output:?}"
         );
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn show_checks_attempt_and_timeout_usage_before_run_lookup() {
+        let base = [
+            "workflow",
+            "run",
+            "show",
+            RUN_ID,
+            "--org",
+            ORGANIZATION,
+            "--json",
+        ];
+        for invalid in ["0", "+1", "-1", "1.0", "18446744073709551616", ""] {
+            let output = run(&[&base[..], &["--attempt", invalid]].concat());
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "--attempt {invalid:?}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{output:?}");
+        }
+        for invalid in ["0s", "0", "1.5s", "abc"] {
+            let output = run(&[&base[..], &["--wait", "--timeout", invalid]].concat());
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "--timeout {invalid:?}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{output:?}");
+        }
     }
 }
 
@@ -9753,6 +9965,20 @@ mod workflow_run_cloud {
                 ),
                 "control_too_large",
             ),
+            (
+                problem_http_response(
+                    "404 Not Found",
+                    serde_json::json!({"type": "https://api.usefulmachinery.com/problems/not-found", "title": "Not Found", "status": 404}),
+                ),
+                "not_found",
+            ),
+            (
+                problem_http_response(
+                    "410 Gone",
+                    serde_json::json!({"type": "https://api.usefulmachinery.com/problems/a-retired-control", "title": "Gone", "status": 410}),
+                ),
+                "protocol_error",
+            ),
         ] {
             let (output, requests) = in_cloud(
                 "answer",
@@ -9763,6 +9989,7 @@ mod workflow_run_cloud {
             );
             assert_eq!(output.status.code(), Some(1), "{code}: {output:?}");
             assert_eq!(requests.len(), 2, "{code}");
+            assert_eq!(route(&requests[1]), controls_route());
             let refused = document(&output);
             assert_eq!(refused["outcome"], "refused", "{refused}");
             assert_eq!(refused["exitStatus"], 1);
@@ -9899,6 +10126,72 @@ mod workflow_run_cloud {
             "{missed}"
         );
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cloud_control_leaves_report_unnamed_conflicts_without_replaying() {
+        let home = tempfile::tempdir().unwrap();
+        let run_read = format!("GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}");
+        let release_route =
+            format!("POST /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}/claim-release");
+        let control_route = controls_route();
+        for (leaf, args, waiting, mutation) in [
+            (
+                "answer",
+                &["--question", "scope", "--text", "Only the API"][..],
+                Some("answer"),
+                &control_route,
+            ),
+            ("approve", &[][..], Some("approval"), &control_route),
+            (
+                "hand-back",
+                &["--notes", "Split the migration"][..],
+                Some("approval"),
+                &control_route,
+            ),
+            ("retry", &[][..], Some("repair"), &control_route),
+            ("unpause", &[][..], Some("stop"), &control_route),
+            (
+                "pause",
+                &["--before", "review", "--reason", "hold"][..],
+                None,
+                &control_route,
+            ),
+            ("cancel", &[][..], Some("answer"), &control_route),
+            ("release", &[][..], None, &release_route),
+        ] {
+            let mut responses = Vec::new();
+            let mut expected_routes = Vec::new();
+            if let Some(waiting) = waiting {
+                responses.push(run_response(waiting_run(Some(waiting))));
+                expected_routes.push(run_read.as_str());
+            }
+            responses.push(conflict("future-conflict"));
+            expected_routes.push(mutation.as_str());
+            let (output, requests) = in_cloud(
+                leaf,
+                RUN_ID,
+                &[args, &["--json"]].concat(),
+                responses,
+                home.path(),
+            );
+            assert_eq!(output.status.code(), Some(1), "{leaf}: {output:?}");
+            let result = document(&output);
+            assert_eq!(result["command"], format!("useful workflow run {leaf}"));
+            assert_eq!(result["outcome"], "refused", "{leaf}: {result}");
+            assert_eq!(
+                result["diagnostics"][0]["code"], "conflict",
+                "{leaf}: {result}"
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| route(request))
+                    .collect::<Vec<_>>(),
+                expected_routes,
+                "{leaf}"
+            );
+        }
     }
 
     // `cancel` of a Cloud run whose read carries no wait sends one graceful cancellation request

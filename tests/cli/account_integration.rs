@@ -411,7 +411,7 @@ fn connect_of_a_served_oauth_provider_begins_its_consent_after_the_served_read()
         ],
     )
     .stdin(Stdio::null())
-    .output()
+    .candidate_output()
     .unwrap();
     assert_no_secret_output(&output, &[SENTINEL, TOKEN]);
     let requests = asked(&server.finish());
@@ -1261,5 +1261,55 @@ fn reconnect_reads_a_file_as_the_token_and_never_makes_one() {
                 stderr(&output)
             );
         }
+    }
+}
+
+#[test]
+fn account_integration_classifies_token_route_problems() {
+    for (status, code, slug, outcome) in [
+        (
+            "409 Conflict",
+            409,
+            "idempotency-conflict",
+            "idempotency_conflict",
+        ),
+        (
+            "409 Conflict",
+            409,
+            "credential-kind-mismatch",
+            "invalid_response",
+        ),
+        (
+            "404 Not Found",
+            404,
+            "credential-exists",
+            "invalid_response",
+        ),
+        (
+            "503 Service Unavailable",
+            503,
+            "provider-unavailable",
+            "provider_unavailable",
+        ),
+    ] {
+        let (server, _directory, credential) = prepared(vec![
+            serving_with(true),
+            tokens(&[]),
+            problem(status, code, slug),
+        ]);
+        let output = run_with_input(
+            &server,
+            &credential,
+            &["connect", "mergify", "--json"],
+            KNOWN_TOKEN.as_bytes(),
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(1), "{slug}: {output:?}");
+        assert_eq!(one_document(&output)["outcome"], outcome, "{status} {slug}");
+        assert_eq!(
+            lines(&asked(&server.finish())),
+            [READ_SERVED, LIST_MEMBER_TOKENS, STORE_MEMBER_TOKEN],
+            "{status} {slug}"
+        );
     }
 }

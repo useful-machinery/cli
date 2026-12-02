@@ -1,6 +1,9 @@
+use crate::CandidateCommand;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::net::TcpListener;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -21,7 +24,9 @@ use super::workflow_run::{
     isolated_command, run, run_record, run_with_branch, signal_bundle, spawn_held_child_tree,
     tree_finalizer_signal_bundle,
 };
-use super::workflow_view::workflow_view_schema;
+use super::workflow_run_control::{PublishedWaitTree, refused, run_control};
+use super::workflow_run_list::assert_run_listing;
+use super::workflow_view::{view_args, workflow_view_schema};
 
 fn successful_bundle() -> RunBundle {
     RunBundle::new(
@@ -54,7 +59,7 @@ fn status_args(run_directory: &Path, options: &[&str]) -> Vec<String> {
 
 fn status(run_directory: &Path, options: &[&str]) -> std::process::Output {
     isolated_command(&status_args(run_directory, options))
-        .output()
+        .candidate_output()
         .unwrap()
 }
 
@@ -243,7 +248,7 @@ fn assert_live_finalization_status(args: &[String], run_directory: &Path, tree_r
         .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-exit")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut ready = [0_u8; 1];
@@ -526,6 +531,30 @@ fn status_json_reports_invalid_committed_pending_result() {
 }
 
 #[test]
+fn a_pending_publication_that_cannot_finish_is_refused_and_unchanged() {
+    // An effective root finishes the publication in a directory without write permission.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+
+    let (_bundle, run_directory) = completed_run("read-only-pending-publication");
+    let mut state = read_state(&run_directory);
+    state["attempts"][0]["result"] =
+        serde_json::json!({"status": "not_published", "reason": "publication_pending"});
+    write_state(&run_directory, &state);
+    let before = fs::read(run_directory.join("state.json")).unwrap();
+
+    let permissions = fs::metadata(&run_directory).unwrap().permissions();
+    fs::set_permissions(&run_directory, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = status(&run_directory, &["--json"]);
+    fs::set_permissions(&run_directory, permissions).unwrap();
+
+    let error = show_error(&output, "publication_finalization_failed");
+    assert!(status_schema().is_valid(&error), "{error}");
+    assert_eq!(fs::read(run_directory.join("state.json")).unwrap(), before);
+}
+
+#[test]
 fn status_json_and_plain_are_closed_read_only_snapshots() {
     let (_bundle, run_directory) = completed_run("settled");
     let run_before = fs::read(run_directory.join("local-run.json")).unwrap();
@@ -697,7 +726,7 @@ fn active_owner_has_retry_precedence_and_status_does_not_signal_work() {
         .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-exit")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_buffered()
         .unwrap();
     let (mut control, _) = listener.accept().unwrap();
     let mut event = [0_u8; 1];
@@ -902,6 +931,23 @@ fn status_distinguishes_interrupted_abandoned_and_unproven_ownership() {
     let plain = status(&run_directory, &[]);
     assert!(plain.status.success());
     assert!(!plain.stdout.is_empty());
+
+    // The same unreleased guard can't own work on a different boot.
+    let attempt = &mut state["attempts"][0];
+    let host = serde_json::json!({
+        "kind": "host_boot",
+        "value": "22222222-2222-4222-8222-222222222222"
+    });
+    assert_ne!(attempt["owner"]["executionHost"], host);
+    attempt["owner"]["executionHost"] = host.clone();
+    attempt["processGuards"][0]["executionHost"] = host;
+    write_state(&run_directory, &state);
+
+    let (output, previous_boot) = status_json(&run_directory);
+    assert!(output.status.success(), "{output:?}");
+    assert!(status_schema().is_valid(&previous_boot), "{previous_boot}");
+    assert_eq!(previous_boot["recovery"]["status"], "abandoned");
+    assert_eq!(previous_boot["retry"]["eligible"], true);
 }
 
 #[test]
@@ -971,7 +1017,7 @@ fn show_usage_errors_return_two_without_a_document() {
         vec!["workflow", "run", "show", "--run-dir", "/tmp/run"],
     ] {
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        let output = isolated_command(&args).output().unwrap();
+        let output = isolated_command(&args).candidate_output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
@@ -1005,6 +1051,201 @@ fn invalid_run_directory_is_structured_and_missing_lock_is_not_created() {
     let unavailable: serde_json::Value = serde_json::from_slice(&unavailable.stdout).unwrap();
     assert_eq!(unavailable["error"]["code"], "run_directory_unavailable");
     assert!(unavailable.get("runDirectory").is_none());
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RunFileDamage {
+    Truncated,
+    UnknownMember,
+    UnknownSchemaVersion,
+    Oversized,
+    Symlink,
+    Missing,
+    UnknownWaitKind,
+    InvalidSubject,
+}
+
+impl RunFileDamage {
+    pub(super) fn with(self, path: &Path, check: impl FnOnce()) {
+        let original = fs::read(path).unwrap();
+        let permissions = fs::metadata(path).unwrap().permissions();
+        let link_target =
+            matches!(self, Self::Symlink).then(|| tempfile::NamedTempFile::new().unwrap());
+        let replace_member = |name: &str, value: serde_json::Value| {
+            let mut json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            json[name] = value;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+        };
+        match self {
+            Self::Symlink => {
+                let target = link_target.as_ref().unwrap().path();
+                fs::rename(path, target).unwrap();
+                symlink(target, path).unwrap();
+            }
+            Self::Missing => fs::remove_file(path).unwrap(),
+            Self::Oversized => {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_len(65 * 1024 * 1024)
+                    .unwrap();
+            }
+            Self::Truncated => {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::write(path, &original[..original.len() / 2]).unwrap();
+            }
+            Self::UnknownMember => replace_member("unknownMember", serde_json::json!(true)),
+            Self::UnknownSchemaVersion => replace_member("schemaVersion", serde_json::json!(99)),
+            Self::UnknownWaitKind => replace_member("kind", serde_json::json!("unknown")),
+            Self::InvalidSubject => replace_member("subject", serde_json::json!("AUTO 1")),
+        }
+
+        check();
+
+        if let Some(link_target) = link_target {
+            assert_eq!(fs::read(link_target.path()).unwrap(), original);
+            fs::remove_file(path).unwrap();
+            fs::rename(link_target.path(), path).unwrap();
+        } else {
+            fs::write(path, original).unwrap();
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum RunFile {
+    Directory,
+    Regular(Vec<u8>),
+    Link(PathBuf),
+}
+
+pub(super) fn run_files(root: &Path) -> BTreeMap<PathBuf, RunFile> {
+    fn visit(directory: &Path, files: &mut BTreeMap<PathBuf, RunFile>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            let file = if kind.is_dir() {
+                visit(&path, files);
+                RunFile::Directory
+            } else if kind.is_symlink() {
+                RunFile::Link(fs::read_link(&path).unwrap())
+            } else {
+                assert!(kind.is_file(), "{path:?}");
+                RunFile::Regular(fs::read(&path).unwrap())
+            };
+            files.insert(path, file);
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    visit(root, &mut files);
+    files
+}
+
+#[test]
+fn each_reader_refuses_a_damaged_run_document_and_writes_nothing() {
+    use RunFileDamage::{
+        InvalidSubject, Missing, Oversized, Symlink, Truncated, UnknownMember, UnknownSchemaVersion,
+    };
+
+    let published = PublishedWaitTree::new();
+    let (directory, id, _) = published.run("blocked");
+    let recorded = run_control(
+        None,
+        "answer",
+        &directory,
+        &["--text", "record it", "--record-only"],
+    );
+    assert!(recorded.status.success(), "{recorded:?}");
+    let control: serde_json::Value = serde_json::from_slice(&recorded.stdout).unwrap();
+    let control = control["control"]["path"].as_str().unwrap();
+    let view_schema = workflow_view_schema();
+
+    for document in [
+        "local-run.json",
+        "state.json",
+        "run.json",
+        "wait.json",
+        control,
+        "workflow/manifest.json",
+    ] {
+        let mut damages = vec![Truncated, UnknownMember, Oversized, Symlink];
+        let path = directory.join(document);
+        if matches!(
+            document,
+            "local-run.json" | "state.json" | "run.json" | "workflow/manifest.json"
+        ) {
+            damages.push(UnknownSchemaVersion);
+        }
+        if document == "run.json" {
+            damages.extend([Missing, InvalidSubject]);
+        }
+        for damage in damages {
+            damage.with(&path, || {
+                let before = run_files(&directory);
+                let case = format!("{document} {damage:?}");
+                let invalid = "run_directory_invalid";
+                let missing = matches!(damage, Missing);
+                let manifest = document == "workflow/manifest.json";
+
+                let shown = status(&directory, &["--json"]);
+                if manifest || missing {
+                    assert!(shown.status.success(), "{case}: {shown:?}");
+                } else {
+                    show_error(&shown, invalid);
+                }
+                let list_error = match document {
+                    "run.json" if missing => Some("run_record_missing"),
+                    "run.json" | "wait.json" => Some(invalid),
+                    _ => None,
+                };
+                assert_run_listing(&published.home, &id, list_error);
+
+                let viewed = run(&view_args(&directory, &["--json"]));
+                let view: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
+                let view_error = match document {
+                    "local-run.json" | "state.json" => Some(invalid),
+                    "workflow/manifest.json" => Some("retained_workflow_invalid"),
+                    _ => None,
+                };
+                assert!(view_schema.is_valid(&view), "{case}: {view}");
+                if let Some(code) = view_error {
+                    assert_eq!(viewed.status.code(), Some(1), "{case}: {viewed:?}");
+                    assert_eq!(view["error"]["code"], code, "{case}: {view}");
+                } else {
+                    assert!(viewed.status.success(), "{case}: {viewed:?}");
+                    assert_eq!(view["result"]["outcome"], "waiting", "{case}: {view}");
+                }
+
+                if !manifest {
+                    let code = if missing {
+                        "run_record_missing"
+                    } else {
+                        invalid
+                    };
+                    for (verb, args) in [
+                        ("answer", &["--text", "new answer"][..]),
+                        ("cancel", &[][..]),
+                    ] {
+                        refused(&run_control(None, verb, &directory, args), verb, code);
+                    }
+                }
+                if document == "state.json" {
+                    for (verb, args) in [("retry", &["--from", "design"][..]), ("resume", &[][..])]
+                    {
+                        let output = run_control(None, verb, &directory, args);
+                        assert_eq!(output.status.code(), Some(1), "{case}: {verb}");
+                    }
+                }
+                assert!(run_files(&directory) == before, "{case}: run files changed");
+            });
+        }
+    }
 }
 
 #[test]
@@ -1068,7 +1309,7 @@ fn status_and_view_read_a_parent_and_its_child_runs() {
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(view.status.success(), "{view:?}");
     let view: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
@@ -1093,18 +1334,36 @@ fn status_and_view_read_a_parent_and_its_child_runs() {
 #[test]
 fn a_child_whose_parent_was_killed_reports_an_abandoned_attempt() {
     let (_bundle, destination, mut parent) = spawn_held_child_tree("killed-parent");
+    let child = destination.join("children/design/000001");
+    // The command has started before the child commits `decide` running. The kill waits for
+    // that commit, so the status the killed parent leaves is the same on every run.
+    super::poll_until(
+        "the child commits decide running",
+        || read_json(&child.join("state.json"))["attempts"][0]["progress"]["steps"].clone(),
+        |steps| {
+            steps.as_array().is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|step| step["id"] == "decide" && step["state"] == "running")
+            })
+        },
+    );
     let pid = Pid::from_raw(i32::try_from(parent.id()).unwrap()).unwrap();
     kill_process(pid, Signal::KILL).unwrap();
     assert!(!parent.wait().unwrap().success());
 
-    let child = destination.join("children/design/000001");
     assert_eq!(run_record(&child)["state"], "running");
-    let (output, result) = super::poll_until(
+    let args = status_args(&child, &["--json"]);
+    let output = crate::poll_candidate(
         "the child's attempt is abandoned",
-        || status_json(&child),
-        |(_, result)| result["recovery"]["status"] == "abandoned",
+        || isolated_command(&args),
+        |output| {
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            result["recovery"]["status"] == "abandoned"
+        },
     );
     assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(status_schema().is_valid(&result), "{result}");
 }
 
@@ -1158,7 +1417,7 @@ fn status_and_view_report_a_waiting_run() {
         "--color".to_owned(),
         "never".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(view.status.success(), "{view:?}");
     assert!(
@@ -1173,7 +1432,7 @@ fn status_and_view_report_a_waiting_run() {
         destination.to_string_lossy().into_owned(),
         "--json".to_owned(),
     ])
-    .output()
+    .candidate_output()
     .unwrap();
     assert!(view.status.success(), "{view:?}");
     let view: serde_json::Value = serde_json::from_slice(&view.stdout).unwrap();
@@ -1197,7 +1456,7 @@ pub(super) fn signed_out(mut command: std::process::Command) -> std::process::Ou
             "USEFUL_CREDENTIALS_FILE",
             directory.path().join("credentials.json"),
         )
-        .output()
+        .candidate_output()
         .unwrap()
 }
 
@@ -1210,7 +1469,7 @@ fn run_under_home(home: &Home, args: &[&str]) -> std::process::Output {
         .collect::<Vec<_>>();
     isolated_command(&args)
         .env("USEFUL_HOME", home.path())
-        .output()
+        .candidate_output()
         .unwrap()
 }
 

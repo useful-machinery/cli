@@ -1,6 +1,8 @@
 //! Nested workflow runs: a root `workflow` step whose child declares `workflow` steps of its
 //! own runs that child's stages and loops its edges inside the step.
 
+use crate::CandidateCommand;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,8 +11,9 @@ use super::workflow_continue::{
 };
 use super::workflow_definition::Home;
 use super::workflow_run::{
-    INHERITED_SOURCE_COMMIT, TreeBundle, given_source_revision, isolated_command, progress_records,
-    run_record, source_revision_options, workflow_run_schema,
+    INHERITED_SOURCE_COMMIT, TreeBundle, assert_run_view_accepts, given_source_revision,
+    isolated_command, progress_records, result_step, run_record, source_revision_options,
+    workflow_run_schema,
 };
 use super::workflow_run_control::{
     attempt_result, control_command, failed_stage_line, plain_status, summary_row,
@@ -155,7 +158,7 @@ pub(super) fn nested_tree() -> TreeBundle {
 /// `useful workflow run create` of the nested tree over parts `a` and `b`, with both test
 /// variables set in the launching environment.
 pub(super) fn create_nested(bundle: &TreeBundle, name: &str) -> std::process::Output {
-    nested_command(bundle, name).output().unwrap()
+    nested_command(bundle, name).candidate_output().unwrap()
 }
 
 /// The command `create_nested` runs, to spawn.
@@ -248,6 +251,65 @@ fn a_nested_workflow_runs_its_stages_and_loops_its_edges_inside_the_parents_step
     );
 }
 
+#[test]
+fn a_skipped_child_export_is_unavailable_in_the_parent() {
+    let bundle = TreeBundle::new(
+        "schemaVersion: 1
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on:
+      planned: exit.landed
+      failed: exit.failed
+exports:
+  pr: {ref: outputs.design.pr}
+",
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+inputs:
+  go: {kind: text, default: "no"}
+outcomes: [planned, failed]
+outcome:
+  from: outputs.decide.verdict
+  onFailure: failed
+steps:
+  decide:
+    kind: cmd
+    command: {argv: [sh, -c, 'printf planned > verdict.txt']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+  maybe:
+    kind: cmd
+    condition: {equals: [{ref: inputs.go}, {value: "yes"}]}
+    command: {argv: [sh, -c, 'printf 7 > pr.txt']}
+    outputs:
+      pr: {kind: text, from: path, path: pr.txt}
+exports:
+  pr: {ref: outputs.maybe.pr}
+"#,
+    );
+    let destination = bundle.result("parent");
+    let output = isolated_command(&bundle.args(&destination))
+        .candidate_output()
+        .unwrap();
+    let terminal = completed(&output);
+    assert_eq!(result_step(&terminal, "design")["state"], "succeeded");
+    let child = attempt_result(&destination.join("children/design/000001"), 1);
+    assert_eq!(
+        child["exports"]["pr"],
+        serde_json::json!({"state": "unavailable", "reason": "source_skipped"})
+    );
+    assert_eq!(
+        terminal["result"]["exports"]["pr"],
+        serde_json::json!({"state": "unavailable", "reason": "source_failed"})
+    );
+    assert_run_view_accepts(&destination);
+}
+
 // Every child run's step, a nested run's stages and the later attempts its edge starts
 // included, sees the revision the root was created with, whatever the launching
 // environment holds.
@@ -258,7 +320,7 @@ fn a_child_runs_steps_see_the_source_revision_the_root_was_created_with() {
     let options = options.iter().map(String::as_str).collect::<Vec<_>>();
     let output = isolated_command(&nested_args(&bundle, "source", &options))
         .env("USEFUL_SOURCE_COMMIT_OID", INHERITED_SOURCE_COMMIT)
-        .output()
+        .candidate_output()
         .unwrap();
     let terminal = completed(&output);
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
@@ -352,7 +414,7 @@ fn a_stage_of_a_tree_receives_the_names_of_the_roots_declared_integrations() {
             .env("GH_TOKEN_FILE", "/local/gh-token")
             .env("GITLAB_TOKEN", "local-gitlab-token")
             .env("ROOT_ONLY", "root-only")
-            .output()
+            .candidate_output()
             .unwrap();
         let terminal = completed(&output);
         assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
@@ -1041,7 +1103,7 @@ fn an_interrupted_nested_stage_leaves_the_root_in_the_carried_repair_wait() {
         .unwrap();
     super::poll_until(
         "the nested stage's held step",
-        || execution.join("held-work-a").exists() && crate::run_is_owned(&destination),
+        || execution.join("held-work-a").exists() && crate::probe_run_ownership(&destination),
         |held| *held,
     );
     let run = fs::canonicalize(&destination).unwrap();
@@ -1205,7 +1267,7 @@ fn a_plain_steps_nested_run_waits_at_its_two_element_path_and_continues_in_place
         args.len() - 1..args.len() - 1,
         ["--input-text", "part", "b"].map(str::to_owned),
     );
-    let terminal = completed(&isolated_command(&args).output().unwrap());
+    let terminal = completed(&isolated_command(&args).candidate_output().unwrap());
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
     let run = fs::canonicalize(bundle.result("plain")).unwrap();
     let nested = run.join("children/outer/000001");
@@ -1750,6 +1812,71 @@ fn a_carried_answer_waits_again_when_the_question_changes() {
 }
 
 #[test]
+fn a_nested_step_that_asks_after_receiving_an_answer_takes_its_own_answer() {
+    let bundle = decision_tree();
+    bundle.write_source(
+        "part.yaml",
+        &DECISION_TREE_PART.replace(
+            "      applied: exit.checked",
+            "      applied: exit.checked\n      blocked:\n        wait: answer\n        then: applyDecision",
+        ),
+    );
+    let decision = asking_tree_stage("applyDecision", "applied, blocked, failed", "applied");
+    bundle.write_source(
+        "decision.yaml",
+        &format!(
+            "{decision}      questions:\n        kind: text\n        from: path\n        path: questions.txt\nexports:\n  questions:\n    ref: outputs.decide.questions\n"
+        ),
+    );
+    let execution = bundle.execution_root();
+    fs::write(execution.join("verdict-prepareChange-b"), "blocked").unwrap();
+    fs::write(execution.join("verdict-applyDecision-b"), "blocked").unwrap();
+    let question = "Which revision should be applied?";
+    fs::write(execution.join("question-applyDecision-b"), question).unwrap();
+    let name = "second-answer";
+    let first = completed(&create_nested(&bundle, name));
+    assert_eq!(first["outcome"], "waiting", "{first}");
+    let run = fs::canonicalize(bundle.result(name)).unwrap();
+    let nested = nested_run(&run, 2);
+    let (wait, nested_wait) = carried_waits(&run, 2);
+    assert_eq!(wait["kind"], "answer");
+    assert_eq!(
+        wait["step"],
+        serde_json::json!(["outer", {"item": 2}, "prepareChange"])
+    );
+    assert_eq!(nested_wait["then"], "applyDecision");
+
+    let answer = |text| {
+        completed(&super::workflow_run_control::run_control(
+            None,
+            "answer",
+            &run,
+            &["--question", "1", "--text", text],
+        ))
+    };
+    let second = answer("first choice");
+    assert_eq!(second["outcome"], "waiting", "{second}");
+    let (wait, nested_wait) = carried_waits(&run, 2);
+    assert_eq!(wait["kind"], "answer");
+    assert_eq!(
+        wait["step"],
+        serde_json::json!(["outer", {"item": 2}, "applyDecision"])
+    );
+    assert_eq!(wait["payload"]["questions"], question);
+    assert_eq!(nested_wait["then"], "applyDecision");
+    let seen = execution.join("answers-applyDecision-b");
+    assert_eq!(read_json(&seen), serde_json::json!({"1": "first choice"}));
+
+    fs::remove_file(execution.join("verdict-applyDecision-b")).unwrap();
+    let last = answer("second choice");
+    assert_eq!(last["outcome"], "succeeded", "{last}");
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(read_json(&seen), serde_json::json!({"1": "second choice"}));
+    assert_eq!(attempt_count(&nested), 3);
+    assert_eq!(ordinals_of(nested.parent().unwrap()), ["000001"]);
+}
+
+#[test]
 fn a_carried_answer_does_not_reach_a_step_that_bypasses_its_wait() {
     let bundle = decision_tree();
     let home = Home::new();
@@ -1964,7 +2091,7 @@ fn stopped_before_check(
     name: &str,
 ) -> (std::path::PathBuf, serde_json::Value) {
     let args = nested_args(bundle, name, &["--pause-before", "check"]);
-    let terminal = completed(&isolated_command(&args).output().unwrap());
+    let terminal = completed(&isolated_command(&args).candidate_output().unwrap());
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
     (fs::canonicalize(bundle.result(name)).unwrap(), terminal)
 }
@@ -2149,7 +2276,7 @@ fn a_withdrawal_is_honored_at_the_next_nested_step_boundary() {
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null())
-    .spawn()
+    .spawn_buffered()
     .unwrap();
     /// Lets the held stage go if the test ends early, so its process never sleeps on.
     struct Release(std::path::PathBuf);
@@ -2164,13 +2291,9 @@ fn a_withdrawal_is_honored_at_the_next_nested_step_boundary() {
         || execution.join("held-ask-a").exists(),
         |held| *held,
     );
-    let withdrawn = super::poll_until(
+    let withdrawn = crate::poll_candidate(
         "the live run's withdraw",
-        || {
-            command(&["cancel", "AUTO-7", "--control", "withdraw", "--json"])
-                .output()
-                .unwrap()
-        },
+        || command(&["cancel", "AUTO-7", "--control", "withdraw", "--json"]),
         |output| output.status.code() == Some(0),
     );
     let document = last_document(&withdrawn);
@@ -2252,7 +2375,7 @@ fn kill_while_held(mut command: std::process::Command, run: &Path, execution: &P
         .unwrap();
     super::poll_until(
         "the nested stage's held step",
-        || execution.join(format!("held-{held}")).exists() && crate::run_is_owned(run),
+        || execution.join(format!("held-{held}")).exists() && crate::probe_run_ownership(run),
         |held| *held,
     );
     live.kill().unwrap();
@@ -2264,9 +2387,9 @@ fn kill_while_held(mut command: std::process::Command, run: &Path, execution: &P
 /// `useful workflow run resume RUN --json` of the abandoned `run`, once the killed process's lock
 /// is released and its orphaned step gone.
 fn resumed_once_abandoned(run: &Path) -> std::process::Output {
-    super::poll_until(
+    crate::poll_candidate(
         "the abandoned run's resume",
-        || super::workflow_continue::resume(run),
+        || super::workflow_continue::resume_command(run),
         |output| output.status.success(),
     )
 }
@@ -2438,7 +2561,7 @@ fn publish_and_wait_for_a_carried_answer(
         "--json".to_owned(),
     ]);
     create.env("USEFUL_HOME", home.path());
-    let terminal = completed(&create.output().unwrap());
+    let terminal = completed(&create.candidate_output().unwrap());
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
     let predecessor = std::path::PathBuf::from(terminal["runDirectory"].as_str().unwrap());
     (bundle, home, predecessor)
@@ -2603,7 +2726,7 @@ fn an_upgrade_carries_a_nested_host_wait_and_starts_its_nested_run_afresh() {
         "--json".to_owned(),
     ]);
     create.env("USEFUL_HOME", home.path());
-    let terminal = completed(&create.output().unwrap());
+    let terminal = completed(&create.candidate_output().unwrap());
     assert_eq!(terminal["wait"]["kind"], "host", "{terminal}");
     let predecessor = std::path::PathBuf::from(terminal["runDirectory"].as_str().unwrap());
     let predecessor_record = run_record(&predecessor);
@@ -2709,7 +2832,9 @@ steps:
     );
     fs::write(bundle.execution_root().join("root.txt"), b"").unwrap();
     let directory = bundle.result("child-workspace");
-    let output = isolated_command(&bundle.args(&directory)).output().unwrap();
+    let output = isolated_command(&bundle.args(&directory))
+        .candidate_output()
+        .unwrap();
     assert_eq!(completed(&output)["outcome"], "succeeded");
     assert_eq!(run_record(&directory)["outcome"], "succeeded");
     assert!(

@@ -2866,3 +2866,28 @@ fn a_project_without_a_pool_set_is_read_as_its_single_pool() {
     );
     server.finish();
 }
+
+#[test]
+fn project_classifies_an_invalid_archive_time() {
+    let mut project = archived_project_body();
+    project["archivedAt"] = "yesterday".into();
+    let (server, _directory, credential_path) =
+        prepared_project(vec![json_http_response("200 OK", project)]);
+    let output = run_project(
+        &[
+            "project",
+            "show",
+            PROJECT_ID,
+            "--org",
+            ORGANIZATION,
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &server,
+        &credential_path,
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["outcome"], "invalid_response");
+    assert_eq!(server.finish().len(), 1);
+}

@@ -9,14 +9,17 @@
     reason = "integration tests use panic shortcuts to express assertion failures"
 )]
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -42,10 +45,28 @@ mod artifact_remote;
 mod artifact_validate;
 #[path = "cli/auth_login.rs"]
 mod auth_login;
+#[cfg(target_os = "linux")]
+#[path = "cli/claude_code_containment.rs"]
+mod claude_code_containment;
 #[path = "cli/claude_code_installation.rs"]
 mod claude_code_installation;
+#[path = "cli/claude_code_launch.rs"]
+mod claude_code_launch;
+#[path = "cli/claude_code_protocol.rs"]
+mod claude_code_protocol;
+#[path = "cli/claude_code_result_tool.rs"]
+mod claude_code_result_tool;
+#[cfg(target_os = "linux")]
+#[path = "cli/codex_containment.rs"]
+mod codex_containment;
 #[path = "cli/codex_installation.rs"]
 mod codex_installation;
+#[path = "cli/codex_launch.rs"]
+mod codex_launch;
+#[path = "cli/codex_protocol.rs"]
+mod codex_protocol;
+#[path = "cli/codex_result.rs"]
+mod codex_result;
 #[path = "cli/connection.rs"]
 mod connection;
 #[path = "cli/delegation.rs"]
@@ -60,6 +81,8 @@ mod grant;
 mod identities;
 #[path = "cli/invitation.rs"]
 mod invitation;
+#[path = "cli/notification.rs"]
+mod notification;
 #[path = "cli/org_integration.rs"]
 mod org_integration;
 #[path = "cli/organization.rs"]
@@ -68,8 +91,17 @@ mod organization;
 mod organization_audit;
 #[path = "cli/organization_deletion.rs"]
 mod organization_deletion;
+#[cfg(target_os = "linux")]
+#[path = "cli/pi_containment.rs"]
+mod pi_containment;
 #[path = "cli/pi_installation.rs"]
 mod pi_installation;
+#[path = "cli/pi_launch.rs"]
+mod pi_launch;
+#[path = "cli/pi_protocol.rs"]
+mod pi_protocol;
+#[path = "cli/pi_result_bridge.rs"]
+mod pi_result_bridge;
 #[path = "cli/project.rs"]
 mod project;
 #[path = "cli/publication.rs"]
@@ -82,28 +114,91 @@ mod run_command;
 mod runner_administration;
 #[path = "cli/runner_agent_login.rs"]
 mod runner_agent_login;
+#[path = "cli/runner_agent_login_setup.rs"]
+mod runner_agent_login_setup;
+#[path = "cli/runner_artifact_delivery.rs"]
+mod runner_artifact_delivery;
+#[path = "cli/runner_control.rs"]
+mod runner_control;
+#[path = "cli/runner_control_answers.rs"]
+mod runner_control_answers;
+#[path = "cli/runner_control_run_view.rs"]
+mod runner_control_run_view;
+#[path = "cli/runner_conversations.rs"]
+mod runner_conversations;
+#[path = "cli/runner_disk_reclaim.rs"]
+mod runner_disk_reclaim;
+#[path = "cli/runner_doctor.rs"]
+mod runner_doctor;
 #[path = "cli/runner_enrollment.rs"]
 mod runner_enrollment;
 #[path = "cli/runner_ephemeral.rs"]
 mod runner_ephemeral;
+#[path = "cli/runner_execution_evidence.rs"]
+mod runner_execution_evidence;
+#[path = "cli/runner_grant_tokens.rs"]
+mod runner_grant_tokens;
+#[path = "cli/runner_harness.rs"]
+mod runner_harness;
 #[path = "cli/runner_home.rs"]
 mod runner_home;
+#[path = "cli/runner_lease.rs"]
+mod runner_lease;
+#[path = "cli/runner_login_check.rs"]
+mod runner_login_check;
+#[path = "cli/runner_protocol_corpus.rs"]
+mod runner_protocol_corpus;
 #[path = "cli/runner_prune.rs"]
 mod runner_prune;
+#[path = "cli/runner_reconnect.rs"]
+mod runner_reconnect;
 #[path = "cli/runner_registration.rs"]
 mod runner_registration;
+#[path = "cli/runner_run_inputs.rs"]
+mod runner_run_inputs;
+#[path = "cli/runner_serve_loop.rs"]
+mod runner_serve_loop;
+#[path = "cli/runner_session.rs"]
+mod runner_session;
+#[path = "cli/runner_source.rs"]
+mod runner_source;
 #[path = "cli/runner_status.rs"]
 mod runner_status;
+#[path = "cli/runner_telemetry.rs"]
+mod runner_telemetry;
+#[path = "cli/runner_tree_credentials.rs"]
+mod runner_tree_credentials;
+#[path = "cli/runner_tree_handover.rs"]
+mod runner_tree_handover;
+#[path = "cli/runner_tree_run.rs"]
+mod runner_tree_run;
+#[path = "cli/runner_tree_wait.rs"]
+mod runner_tree_wait;
 #[path = "cli/runner_watch.rs"]
 mod runner_watch;
+#[cfg(target_os = "linux")]
+#[path = "cli/runner_watch_assignment.rs"]
+mod runner_watch_assignment;
+#[path = "cli/runner_work_root.rs"]
+mod runner_work_root;
+#[path = "cli/runner_workflow_git.rs"]
+mod runner_workflow_git;
 #[path = "cli/service_principal.rs"]
 mod service_principal;
+#[path = "cli/terminal_screen.rs"]
+mod terminal_screen;
+#[path = "cli/workflow_conditions.rs"]
+mod workflow_conditions;
 #[path = "cli/workflow_continue.rs"]
 mod workflow_continue;
 #[path = "cli/workflow_definition.rs"]
 mod workflow_definition;
 #[path = "cli/workflow_doctor.rs"]
 mod workflow_doctor;
+#[path = "cli/workflow_finalizers.rs"]
+mod workflow_finalizers;
+#[path = "cli/workflow_git.rs"]
+mod workflow_git;
 #[path = "cli/workflow_mirror.rs"]
 mod workflow_mirror;
 #[path = "cli/workflow_nested.rs"]
@@ -120,23 +215,249 @@ mod workflow_run_control;
 mod workflow_run_create;
 #[path = "cli/workflow_run_list.rs"]
 mod workflow_run_list;
+#[path = "cli/workflow_run_progress.rs"]
+mod workflow_run_progress;
 #[path = "cli/workflow_run_record.rs"]
 mod workflow_run_record;
+#[path = "cli/workflow_run_summary.rs"]
+mod workflow_run_summary;
+#[cfg(target_os = "linux")]
+#[path = "cli/workflow_run_terminal.rs"]
+mod workflow_run_terminal;
+#[cfg(target_os = "linux")]
+#[path = "cli/workflow_run_terminal_inspector.rs"]
+mod workflow_run_terminal_inspector;
+#[cfg(target_os = "linux")]
+#[path = "cli/workflow_run_terminal_keys.rs"]
+mod workflow_run_terminal_keys;
+#[cfg(target_os = "linux")]
+#[path = "cli/workflow_run_terminal_log.rs"]
+mod workflow_run_terminal_log;
+#[path = "cli/workflow_scheduling.rs"]
+mod workflow_scheduling;
 #[path = "cli/workflow_schema.rs"]
 mod workflow_schema;
 #[path = "cli/workflow_status.rs"]
 mod workflow_status;
+#[path = "cli/workflow_step_environment.rs"]
+mod workflow_step_environment;
+#[path = "cli/workflow_step_launch.rs"]
+mod workflow_step_launch;
+#[path = "cli/workflow_step_outputs.rs"]
+mod workflow_step_outputs;
+#[cfg(target_os = "linux")]
+#[path = "cli/workflow_step_stop.rs"]
+mod workflow_step_stop;
+#[path = "cli/workflow_step_workspaces.rs"]
+mod workflow_step_workspaces;
 #[path = "cli/workflow_validate.rs"]
 mod workflow_validate;
 #[path = "cli/workflow_view.rs"]
 mod workflow_view;
+#[cfg(target_os = "linux")]
+#[path = "cli/workflow_view_terminal.rs"]
+mod workflow_view_terminal;
 
+#[path = "support/assignment.rs"]
+mod assignment;
 #[path = "support/candidate.rs"]
 mod candidate;
+#[path = "support/claude_code_harness.rs"]
+mod claude_code_harness;
+#[path = "support/codex_harness.rs"]
+mod codex_harness;
+#[path = "support/gateway.rs"]
+mod gateway;
+#[path = "support/harness.rs"]
+mod harness;
+#[path = "support/run_records.rs"]
+mod run_records;
+#[cfg(target_os = "linux")]
+#[path = "support/terminal.rs"]
+mod terminal;
 
 fn executable() -> &'static std::path::Path {
     static EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     EXECUTABLE.get_or_init(|| candidate::resolve().expect("resolve the candidate executable"))
+}
+
+fn isolated_candidate_command() -> Command {
+    let mut command = Command::new(executable());
+    command.env_clear();
+    // The HTTP client needs the sandbox's CA bundle even for loopback HTTP.
+    if let Some(bundle) = std::env::var_os("SSL_CERT_FILE") {
+        command.env("SSL_CERT_FILE", bundle);
+    }
+    command
+}
+
+fn transcript_directory() -> Option<&'static Path> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            // The launcher puts the recording input beside its TMPDIR symlink.
+            let input = std::env::temp_dir()
+                .parent()?
+                .join(".useful-test-transcript-directory");
+            match fs::read(input) {
+                Ok(directory) => Some(std::ffi::OsString::from_vec(directory).into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => panic!("read test transcript directory: {error}"),
+            }
+        })
+        .as_deref()
+}
+
+trait CandidateCommand {
+    fn candidate_output(&mut self) -> io::Result<Output>;
+    fn spawn_buffered(&mut self) -> io::Result<BufferedCandidate>;
+}
+
+impl CandidateCommand for Command {
+    fn candidate_output(&mut self) -> io::Result<Output> {
+        let output = self.output()?;
+        record_command(self, None, &output);
+        Ok(output)
+    }
+
+    fn spawn_buffered(&mut self) -> io::Result<BufferedCandidate> {
+        let child = self.spawn()?;
+        let arguments =
+            transcript_directory().map(|_| self.get_args().map(OsStr::to_owned).collect());
+        Ok(BufferedCandidate { child, arguments })
+    }
+}
+
+#[derive(Debug)]
+struct BufferedCandidate {
+    child: Child,
+    arguments: Option<Vec<OsString>>,
+}
+
+impl BufferedCandidate {
+    fn wait_with_output(self) -> io::Result<Output> {
+        self.wait_with_input(None)
+    }
+
+    /// Collects buffered streams after the fixture has supplied any known stdin bytes.
+    fn wait_with_input(self, stdin: Option<&[u8]>) -> io::Result<Output> {
+        let output = self.child.wait_with_output()?;
+        if let Some(arguments) = self.arguments {
+            record_output(arguments.iter().map(OsString::as_os_str), stdin, &output);
+        }
+        Ok(output)
+    }
+
+    fn record(&mut self, output: &Output) {
+        if let Some(arguments) = self.arguments.take() {
+            record_output(arguments.iter().map(OsString::as_os_str), None, output);
+        }
+    }
+}
+
+impl Deref for BufferedCandidate {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl DerefMut for BufferedCandidate {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+fn record_command(command: &Command, stdin: Option<&[u8]>, output: &Output) {
+    record_output(command.get_args(), stdin, output);
+}
+
+fn record_output<'a>(
+    arguments: impl Iterator<Item = &'a OsStr>,
+    stdin: Option<&[u8]>,
+    output: &Output,
+) {
+    record_invocation(
+        arguments,
+        stdin,
+        output.status,
+        &output.stdout,
+        &output.stderr,
+        None,
+    );
+}
+
+fn record_invocation<'a>(
+    arguments: impl Iterator<Item = &'a OsStr>,
+    stdin: Option<&[u8]>,
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+    terminal: Option<Vec<serde_json::Value>>,
+) {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn byte_string(bytes: &[u8]) -> serde_json::Value {
+        use base64::Engine as _;
+
+        match std::str::from_utf8(bytes) {
+            Ok(text) => serde_json::Value::String(text.to_owned()),
+            Err(_) => serde_json::json!({
+                "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+            }),
+        }
+    }
+
+    let Ok(test_name) = std::env::var("NEXTEST_TEST_NAME") else {
+        return;
+    };
+    let Some(directory) = transcript_directory() else {
+        return;
+    };
+
+    let _write_guard = WRITE_LOCK.lock().expect("lock test transcript");
+    let path = directory.join(format!("{test_name}.jsonl"));
+    let mut transcript = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open test transcript");
+    if transcript.metadata().expect("stat test transcript").len() == 0 {
+        let temporary = std::env::temp_dir();
+        let canonical = temporary
+            .canonicalize()
+            .expect("resolve test temporary root");
+        let header = serde_json::json!({
+            "temp_dir": byte_string(temporary.as_os_str().as_encoded_bytes()),
+            "canonical_temp_dir": byte_string(canonical.as_os_str().as_encoded_bytes()),
+            "executable": byte_string(executable().as_os_str().as_encoded_bytes()),
+        });
+        writeln!(transcript, "{header}").expect("write test transcript header");
+    }
+
+    let arguments: Vec<_> = arguments
+        .map(|argument| byte_string(argument.as_encoded_bytes()))
+        .collect();
+    let status = match status.code() {
+        Some(code) => serde_json::json!({ "code": code }),
+        None => {
+            serde_json::json!({ "signal": status.signal().expect("terminating signal") })
+        }
+    };
+    let mut record = serde_json::json!({
+        "args": arguments,
+        "stdin": stdin.map(byte_string),
+        "status": status,
+        "stdout": byte_string(stdout),
+        "stderr": byte_string(stderr),
+    });
+    if let Some(screens) = terminal {
+        record["terminal"] = serde_json::Value::Array(screens);
+    }
+    writeln!(transcript, "{record}").expect("write test transcript record");
 }
 
 fn fixture_root() -> &'static Path {
@@ -225,13 +546,21 @@ fn sleep(interval: std::time::Duration) {
 /// failed poll reports its last observation before the suite-level hang backstop takes ownership.
 fn poll_until<T: std::fmt::Debug>(
     description: &str,
+    observe: impl FnMut() -> T,
+    condition: impl FnMut(&T) -> bool,
+) -> T {
+    poll_until_with_timeout(description, Duration::from_secs(30), observe, condition)
+}
+
+fn poll_until_with_timeout<T: std::fmt::Debug>(
+    description: &str,
+    timeout: Duration,
     mut observe: impl FnMut() -> T,
     mut condition: impl FnMut(&T) -> bool,
 ) -> T {
     const POLL_INTERVAL: Duration = Duration::from_millis(10);
-    const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    let deadline = monotonic_now() + POLL_TIMEOUT;
+    let deadline = monotonic_now() + timeout;
     loop {
         let observation = observe();
         if condition(&observation) {
@@ -239,11 +568,32 @@ fn poll_until<T: std::fmt::Debug>(
         }
         if monotonic_now() >= deadline {
             panic!(
-                "{description} did not complete within {POLL_TIMEOUT:?}; last observed state: {observation:?}"
+                "{description} did not complete within {timeout:?}; last observed state: {observation:?}"
             );
         }
         sleep(POLL_INTERVAL);
     }
+}
+
+/// Records the candidate observation that completed a fixture poll.
+fn poll_candidate(
+    description: &str,
+    mut command: impl FnMut() -> Command,
+    ready: impl FnMut(&Output) -> bool,
+) -> Output {
+    let mut last_command = None;
+    let output = poll_until(
+        description,
+        || {
+            let mut command = command();
+            let output = command.output().unwrap();
+            last_command = Some(command);
+            output
+        },
+        ready,
+    );
+    record_command(&last_command.unwrap(), None, &output);
+    output
 }
 
 const ECHO_IDEMPOTENCY_KEY: &str = api_test_support::REQUEST_IDEMPOTENCY_KEY_ECHO;
@@ -322,7 +672,7 @@ fn run_with_stdin(args: &[&str], environment: &[(&str, &str)], standard_input: &
     for (name, value) in environment {
         command.env(name, value);
     }
-    let mut child = command.spawn().unwrap();
+    let mut child = command.spawn_buffered().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     match stdin.write_all(standard_input) {
         Ok(()) => {}
@@ -330,7 +680,7 @@ fn run_with_stdin(args: &[&str], environment: &[(&str, &str)], standard_input: &
         Err(error) => panic!("write CLI standard input: {error}"),
     }
     drop(stdin);
-    child.wait_with_output().unwrap()
+    child.wait_with_input(Some(standard_input)).unwrap()
 }
 
 fn run_with_env_in(args: &[&str], environment: &[(&str, &str)], current_dir: &Path) -> Output {
@@ -374,7 +724,7 @@ fn run_with_env_from(
         command.current_dir(current_dir);
     }
 
-    command.output().expect("useful should run")
+    command.candidate_output().expect("useful should run")
 }
 
 fn assert_human_doctor_detail_matches_json(
@@ -954,14 +1304,70 @@ fn insecure_http_flag_is_scoped_to_networked_leaf_commands() {
 }
 
 #[test]
-fn partial_deployment_override_fails_before_auth_dispatch() {
-    let output = run_with_env(
-        &["account", "show", "--json"],
-        &[("USEFUL_API_URL", "https://api.fixture.example")],
-    );
+fn deployment_overrides_are_complete_and_well_formed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let issuer = format!("{api_url}/auth/");
+    let overrides = [
+        ("USEFUL_API_URL", api_url.as_str()),
+        ("USEFUL_AUTH_ISSUER", issuer.as_str()),
+        ("USEFUL_AUTH_AUDIENCE", "https://api.fixture.example"),
+        ("USEFUL_AUTH_CLIENT_ID", "fixture-public-client"),
+    ];
+    let args = ["account", "logout", "--json", "--allow-insecure-http"];
+    let assert_refused = |environment: &[(&str, &str)]| {
+        let output = run_with_env(&args, environment);
+        assert_eq!(output.status.code(), Some(1), "{environment:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{environment:?}");
+    };
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    // Every nonempty proper subset of the deployment variables must be refused.
+    for mask in 1..(1 << overrides.len()) - 1 {
+        let environment: Vec<_> = overrides
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, entry)| (mask & (1 << index) != 0).then_some(entry))
+            .collect();
+        assert_refused(&environment);
+    }
+    for url in [
+        "not a URL",
+        "file:///tmp/api",
+        "https://user@example.test/api",
+        "https://example.test/api?query",
+        "https://example.test/api#fragment",
+    ] {
+        for index in [0, 1] {
+            let mut environment = overrides;
+            environment[index].1 = url;
+            assert_refused(&environment);
+        }
+    }
+    for index in [2, 3] {
+        let mut environment = overrides;
+        environment[index].1 = "";
+        assert_refused(&environment);
+    }
+
+    // Route a stray HTTPS connection to the listener without overriding the deployment.
+    let default_environment = [
+        ("HTTPS_PROXY", api_url.as_str()),
+        ("https_proxy", api_url.as_str()),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+    ];
+    for (environment, expected) in [
+        (&overrides[..], api_url.as_str()),
+        (&default_environment[..], "https://api.usefulmachinery.com"),
+    ] {
+        let output = run_with_env(&args, environment);
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["deployment"], expected);
+        assert_eq!(result["revocation"], "not_applicable");
+    }
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
 }
 
 #[test]
@@ -1024,9 +1430,11 @@ fn structured_status_preserves_authenticated_actions_without_interpreting_them()
             "id": "prn_fixture",
             "type": "human",
             "state": "active",
-            "displayName": "Ada Lovelace"
+            "displayName": "Ada Lovelace",
+            "futurePrincipalField": {"recognized": false}
         },
-        "actions": actions
+        "actions": actions,
+        "futureEnvelopeField": ["ignored"]
     }))
     .unwrap();
     let server = OneShotServer::respond("200 OK", Some("application/json"), &body);
@@ -1075,6 +1483,15 @@ fn structured_status_preserves_authenticated_actions_without_interpreting_them()
     assert_eq!(
         crate::header_value(&request, "authorization"),
         "Bearer unique-authenticated-synthetic-token"
+    );
+    let mut accepted_media_types = header_value(&request, "accept")
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    accepted_media_types.sort_unstable();
+    assert_eq!(
+        accepted_media_types,
+        ["application/json", "application/problem+json"]
     );
 }
 
@@ -1250,10 +1667,17 @@ fn status_without_a_credential_still_contacts_the_server_without_authorization()
 
 #[test]
 fn status_reports_a_refused_account_as_forbidden_and_keeps_the_sign_in() {
-    let body = br#"{"type":"https://api.usefulmachinery.com/problems/forbidden","title":"Forbidden","status":403}"#;
+    let actions = serde_json::json!([{"id": "future.action", "details": {"opaque": true}}]);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "type": "https://api.usefulmachinery.com/problems/forbidden",
+        "title": "Forbidden",
+        "status": 403,
+        "actions": actions
+    }))
+    .unwrap();
     for json in [true, false] {
         let server =
-            OneShotServer::respond("403 Forbidden", Some("application/problem+json"), body);
+            OneShotServer::respond("403 Forbidden", Some("application/problem+json"), &body);
         let credential_directory = private_credential_directory();
         let credential_path = credential_directory.path().join("credentials.json");
         write_credential_fixture(
@@ -1279,7 +1703,8 @@ fn status_reports_a_refused_account_as_forbidden_and_keeps_the_sign_in() {
                 serde_json::json!({
                     "schemaVersion": 1,
                     "state": "forbidden",
-                    "deployment": server.api_url
+                    "deployment": server.api_url,
+                    "actions": actions
                 })
             );
             assert!(output.stderr.is_empty());
@@ -1393,6 +1818,69 @@ fn expired_status_credential_is_refreshed_and_rotated_before_api_use() {
         stored["credentials"][0]["refreshToken"],
         "unique-rotated-status-refresh-token"
     );
+}
+
+#[test]
+fn a_credential_expiring_within_the_margin_is_refreshed_first() {
+    const SAVED_ACCESS: &str = "margin-saved-access-token";
+    const ROTATED_ACCESS: &str = "margin-rotated-access-token";
+    for (seconds_remaining, should_refresh) in [(10, true), (120, false)] {
+        let principal = json_http_response(
+            "200 OK",
+            serde_json::json!({
+                "principal": {"id": "prn_margin", "type": "human", "state": "active"}
+            }),
+        );
+        let responses = if should_refresh {
+            vec![
+                auth_login::issued_token_response(ROTATED_ACCESS, "margin-rotated-refresh-token"),
+                principal,
+            ]
+        } else {
+            vec![principal]
+        };
+        let server = ScriptedServer::respond(responses);
+        let directory = private_credential_directory();
+        let path = directory.path().join("credentials.json");
+        let expires_at = assignment::wire_time(time::Duration::seconds(seconds_remaining));
+        write_credential_fixture_for_deployment(
+            &path,
+            &server.api_url,
+            &server.issuer,
+            SAVED_ACCESS,
+            &expires_at,
+        );
+        let mut environment = deployment_environment_with_issuer(
+            &server.api_url,
+            &server.issuer,
+            path.to_str().unwrap(),
+        )
+        .to_vec();
+        environment.push(("USEFUL_ORG", "acme"));
+
+        let output = run_with_env(
+            &["account", "show", "--json", "--allow-insecure-http"],
+            &environment,
+        );
+
+        assert!(output.status.success(), "{seconds_remaining}s: {output:?}");
+        let requests = server.finish();
+        let access = if should_refresh {
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].starts_with("POST /auth/oauth/token HTTP/1.1\r\n"));
+            assert_eq!(request_form(&requests[0])["grant_type"], "refresh_token");
+            ROTATED_ACCESS
+        } else {
+            assert_eq!(requests.len(), 1);
+            SAVED_ACCESS
+        };
+        let status = requests.last().unwrap();
+        assert!(status.starts_with("GET /api/v1/me HTTP/1.1\r\n"));
+        assert_eq!(
+            header_value(status, "authorization"),
+            format!("Bearer {access}")
+        );
+    }
 }
 
 #[test]
@@ -1564,6 +2052,86 @@ fn terminal_refresh_rejection_removes_session_and_checks_anonymously() {
     let stored: serde_json::Value =
         serde_json::from_slice(&fs::read(&credential_path).unwrap()).unwrap();
     assert!(stored["credentials"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn terminal_refresh_rejection_keeps_a_sign_in_replaced_meanwhile() {
+    let unauthorized = problem_http_response(
+        "401 Unauthorized",
+        serde_json::json!({
+            "type": "https://api.usefulmachinery.com/problems/unauthorized",
+            "title": "Unauthorized",
+            "status": 401
+        }),
+    );
+    let mut server = ScriptedServer::start(
+        vec![
+            unauthorized.clone(),
+            json_http_response(
+                "400 Bad Request",
+                serde_json::json!({"error": "invalid_grant"}),
+            ),
+            unauthorized,
+        ],
+        Some(1),
+    );
+    let directory = private_credential_directory();
+    let path = directory.path().join("credentials.json");
+    write_credential_fixture_with_refresh_token(
+        &path,
+        &server.api_url,
+        &server.issuer,
+        "old-access-token",
+        "2999-01-01T00:00:00Z",
+        "old-refresh-token",
+    );
+    let child = isolated_candidate_command()
+        .args(["account", "show", "--json", "--allow-insecure-http"])
+        .envs(deployment_environment_with_issuer(
+            &server.api_url,
+            &server.issuer,
+            path.to_str().unwrap(),
+        ))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+
+    let rejected = server.next_request();
+    assert_eq!(
+        header_value(&rejected, "authorization"),
+        "Bearer old-access-token"
+    );
+    let exchange = server.next_request();
+    assert!(exchange.starts_with("POST /auth/oauth/token HTTP/1.1\r\n"));
+    assert_eq!(
+        request_form(&exchange)["refresh_token"],
+        "old-refresh-token"
+    );
+
+    // Replace the sign-in before the issuer refuses the old refresh token.
+    let replacement = directory.path().join("replacement.json");
+    write_credential_fixture_with_refresh_token(
+        &replacement,
+        &server.api_url,
+        &server.issuer,
+        "replacement-access-token",
+        "2999-01-01T00:00:00Z",
+        "replacement-refresh-token",
+    );
+    let expected = fs::read(&replacement).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    server.release_paused_response();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "unauthenticated");
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /api/v1/me HTTP/1.1\r\n"));
+    assert!(useful_test_support::request_header(&requests[0], "authorization").is_none());
+    assert_eq!(fs::read(&path).unwrap(), expected);
 }
 
 #[test]
@@ -1879,19 +2447,84 @@ fn unreachable_status_uses_unavailable_exit_code() {
 }
 
 #[test]
-fn connection_failure_uses_unavailable_exit_code_and_status() {
-    let refused = api_test_support::RefusedPort::hold();
-    let api_url = format!("http://{}", refused.address());
+fn status_does_not_follow_a_redirect() {
+    let redirect_target = TcpListener::bind("127.0.0.1:0").unwrap();
+    redirect_target.set_nonblocking(true).unwrap();
+    let location = format!("http://{}/redirect", redirect_target.local_addr().unwrap());
+    let server = ScriptedServer::respond(vec![http_response_with_headers(
+        "302 Found",
+        None,
+        &[("Location", &location)],
+        &[],
+    )]);
     let credential_directory = private_credential_directory();
     let credential_path = credential_directory.path().join("credentials.json");
-    let credential_path_string = credential_path.to_str().unwrap();
-    let environment = deployment_environment(&api_url, credential_path_string);
+    let access_token = "unique-redirect-synthetic-token";
+    write_credential_fixture(
+        &credential_path,
+        &server.api_url,
+        access_token,
+        "2999-01-01T00:00:00Z",
+    );
+    let stored = fs::read(&credential_path).unwrap();
 
     let output = run_with_env(
         &["account", "show", "--json", "--allow-insecure-http"],
-        &environment,
+        &deployment_environment(&server.api_url, credential_path.to_str().unwrap()),
     );
 
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_no_secret_output(&output, &[access_token, "unique-fixture-refresh-token"]);
+    assert_eq!(fs::read(&credential_path).unwrap(), stored);
+    assert!(matches!(redirect_target.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    let requests = server.finish();
+    assert_eq!(
+        header_value(&requests[0], "authorization"),
+        format!("Bearer {access_token}")
+    );
+}
+
+fn run_saved_credential_status(api_url: &str, access_token: &str) -> Output {
+    let credential_directory = private_credential_directory();
+    let credential_path = credential_directory.path().join("credentials.json");
+    write_credential_fixture(
+        &credential_path,
+        api_url,
+        access_token,
+        "2999-01-01T00:00:00Z",
+    );
+    let mut environment =
+        deployment_environment(api_url, credential_path.to_str().unwrap()).to_vec();
+    environment.push(("USEFUL_ORG", "acme"));
+    run_with_env(
+        &["account", "show", "--json", "--allow-insecure-http"],
+        &environment,
+    )
+}
+
+#[test]
+fn status_bounds_the_body_before_reporting_a_status() {
+    for status in ["200 OK", "503 Service Unavailable"] {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let principal = br#"{"principal":{"id":"prn_fixture","type":"human","state":"active"}}"#;
+        let body_len = 1024 * 1024 + 1;
+        response.extend_from_slice(principal);
+        response.resize(response.len() + body_len - principal.len(), b' ');
+        let server = ScriptedServer::respond(vec![response]);
+
+        let output = run_saved_credential_status(&server.api_url, "oversized-body-fixture-token");
+
+        assert_eq!(output.status.code(), Some(1), "HTTP {status}: {output:?}");
+        assert!(output.stdout.is_empty(), "HTTP {status}: {output:?}");
+        server.finish();
+    }
+}
+
+fn assert_unreachable_status(output: &Output, api_url: &str, category: &str) {
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
@@ -1899,10 +2532,90 @@ fn connection_failure_uses_unavailable_exit_code_and_status() {
             "schemaVersion": 1,
             "state": "unreachable",
             "deployment": api_url,
-            "category": "connection"
+            "category": category
         })
     );
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn status_holds_the_whole_exchange_to_one_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let partial_body_url = format!("http://{}/api", listener.local_addr().unwrap());
+    let (release, held) = mpsc::channel::<()>();
+    let partial_body_server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        // Spend half the deadline reaching the body to distinguish a single exchange
+        // deadline from a fresh body-read timeout.
+        sleep(Duration::from_secs(10));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 128\r\n\r\n{")
+            .unwrap();
+        let _ = held.recv();
+    });
+
+    let silent = thread::spawn(|| {
+        let peer = api_test_support::SilentHttpPeer::hold().unwrap();
+        let api_url = peer.api_url.trim_end_matches('/');
+        let started = monotonic_now();
+        let output = run_saved_credential_status(api_url, "silent-peer-fixture-token");
+        (
+            api_url.to_owned(),
+            output,
+            monotonic_now().duration_since(started),
+        )
+    });
+    let partial_body = thread::spawn(move || {
+        let started = monotonic_now();
+        let output = run_saved_credential_status(&partial_body_url, "stalled-body-fixture-token");
+        (
+            partial_body_url,
+            output,
+            monotonic_now().duration_since(started),
+        )
+    });
+
+    for (case, check) in [("silent peer", silent), ("stalled body", partial_body)] {
+        let (api_url, output, elapsed) = check.join().unwrap();
+        assert_unreachable_status(&output, &api_url, "timeout");
+        assert!(
+            (Duration::from_secs(20)..Duration::from_secs(29)).contains(&elapsed),
+            "{case} took {elapsed:?}"
+        );
+    }
+    release.send(()).unwrap();
+    partial_body_server.join().unwrap();
+}
+
+#[test]
+fn status_classifies_closed_connections_and_failed_handshakes() {
+    let refused = api_test_support::RefusedPort::hold();
+    let refused_url = format!("http://{}", refused.address());
+    let output = run_saved_credential_status(&refused_url, "refused-connection-fixture-token");
+    assert_unreachable_status(&output, &refused_url, "connection");
+
+    // The scripted server reads the HTTP request, then closes without replying.
+    let closed = ScriptedServer::respond(vec![Vec::new()]);
+    let output = run_saved_credential_status(&closed.api_url, "closed-connection-fixture-token");
+    assert_unreachable_status(&output, &closed.api_url, "connection");
+    closed.finish();
+
+    let plain_http_peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_url = format!("https://{}/api", plain_http_peer.local_addr().unwrap());
+    let (release, held) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = plain_http_peer.accept().unwrap();
+        // Reply before reading. The TLS client cannot send an HTTP request to this peer.
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let _ = held.recv();
+    });
+    let output = run_saved_credential_status(&tls_url, "failed-handshake-fixture-token");
+    assert_unreachable_status(&output, &tls_url, "tls");
+    release.send(()).unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -1943,12 +2656,35 @@ fn account_show_refuses_unsafe_saved_credentials_before_any_request() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
-    for case in ["symlink", "readable-by-group", "public-parent"] {
+    let issuer = format!("{api}/auth/");
+    for case in [
+        "symlink",
+        "readable-by-group",
+        "public-parent",
+        "lock-symlink",
+        "oversized-token",
+        "unknown-version",
+        "unknown-member",
+    ] {
         let directory = private_credential_directory();
         let path = directory.path().join("credentials.json");
         let saved = directory.path().join("saved");
-        write_credential_fixture(&path, &api, "unsafe-file-token", "2999-01-01T00:00:00Z");
-        let original = fs::read(&path).unwrap();
+        let lock = directory.path().join("credentials.json.lock");
+        let token = if case == "oversized-token" {
+            format!(
+                "unsafe-file-token{}",
+                "x".repeat(65_537 - "unsafe-file-token".len())
+            )
+        } else {
+            "unsafe-file-token".to_owned()
+        };
+        write_credential_fixture_for_deployment(
+            &path,
+            &api,
+            &issuer,
+            &token,
+            "2999-01-01T00:00:00Z",
+        );
         match case {
             "symlink" => {
                 fs::rename(&path, &saved).unwrap();
@@ -1957,49 +2693,163 @@ fn account_show_refuses_unsafe_saved_credentials_before_any_request() {
             "readable-by-group" => {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap()
             }
-            _ => fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap(),
+            "public-parent" => {
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            "lock-symlink" => {
+                fs::write(&saved, b"other private file").unwrap();
+                fs::set_permissions(&saved, fs::Permissions::from_mode(0o600)).unwrap();
+                std::os::unix::fs::symlink(&saved, &lock).unwrap();
+            }
+            "unknown-version" | "unknown-member" => {
+                let mut contents: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                if case == "unknown-version" {
+                    contents["schemaVersion"] = 2.into();
+                } else {
+                    contents["unknown"] = true.into();
+                }
+                fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+            }
+            "oversized-token" => {}
+            _ => panic!("unrecognized fixture case {case}"),
         }
-        let output = run_with_env(
-            &["account", "show", "--json", "--allow-insecure-http"],
-            &deployment_environment(&api, path.to_str().unwrap()),
-        );
-        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("unsafe-file-token"));
-        assert_eq!(fs::read(&path).unwrap(), original);
-        if case == "symlink" {
-            assert_eq!(fs::read_link(&path).unwrap(), saved);
+        let original = fs::read(&path).unwrap();
+        let environment = deployment_environment_with_issuer(&api, &issuer, path.to_str().unwrap());
+        for command in ["show", "logout"] {
+            let output = run_with_env(
+                &["account", command, "--json", "--allow-insecure-http"],
+                &environment,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{case}, {command}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{case}, {command}");
+            assert_no_secret_output(&output, &["unsafe-file-token"]);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            if case == "symlink" {
+                assert_eq!(fs::read_link(&path).unwrap(), saved);
+                assert_eq!(fs::read(&saved).unwrap(), original);
+            }
+            if case == "lock-symlink" {
+                assert_eq!(fs::read_link(&lock).unwrap(), saved);
+                assert_eq!(fs::read(&saved).unwrap(), b"other private file");
+            }
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
         }
-        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 }
 
 #[test]
-fn protocol_failure_emits_no_status_and_does_not_leak_credentials() {
-    let body = br#"{"unique":"unique-malformed-response-secret"}"#;
-    let server = OneShotServer::respond("200 OK", Some("text/plain"), body);
-    let credential_directory = private_credential_directory();
-    let credential_path = credential_directory.path().join("credentials.json");
-    write_credential_fixture(
-        &credential_path,
-        &server.api_url,
-        "unique-protocol-synthetic-token",
-        "2999-01-01T00:00:00Z",
-    );
-    let credential_path_string = credential_path.to_str().unwrap();
-    let environment = deployment_environment(&server.api_url, credential_path_string);
+fn credentials_default_to_the_home_directory() {
+    let server = ScriptedServer::respond(vec![
+        auth_login::device_authorization_response("home-device-code", "ABCD-EFGH"),
+        auth_login::issued_token_response("home-access-token", "home-refresh-token"),
+        json_http_response(
+            "200 OK",
+            serde_json::json!({
+                "principal": {"id": "prn_home", "type": "human", "state": "active"}
+            }),
+        ),
+    ]);
+    let home = private_credential_directory();
+    let useful_home = private_credential_directory();
+    let environment = deployment_environment_with_issuer(&server.api_url, &server.issuer, "");
 
-    let output = run_with_env(
-        &["account", "show", "--json", "--allow-insecure-http"],
-        &environment,
-    );
+    let output = isolated_candidate_command()
+        .args([
+            "account",
+            "login",
+            "--force",
+            "--json",
+            "--allow-insecure-http",
+        ])
+        .envs(
+            environment
+                .into_iter()
+                .filter(|(name, _)| *name != CREDENTIALS_FILE_VARIABLE),
+        )
+        .env("HOME", home.path())
+        .env(USEFUL_HOME_VARIABLE, useful_home.path())
+        .candidate_output()
+        .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("unique-protocol-synthetic-token"));
-    assert!(!stderr.contains("unique-malformed-response-secret"));
-    server.finish();
+    assert!(output.status.success(), "{output:?}");
+    let directory = home.path().join(".useful");
+    let path = directory.join("credentials.json");
+    assert_eq!(
+        fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        stored["credentials"][0]["refreshToken"],
+        "home-refresh-token"
+    );
+    assert!(!useful_home.path().join("credentials.json").exists());
+    assert_eq!(server.finish().len(), 3);
+}
+
+#[test]
+fn status_protocol_failure_emits_no_status_and_does_not_leak_credentials() {
+    let token = "unique-protocol-synthetic-token";
+    let body_marker = "unique-malformed-response-secret";
+    let wrong_media_type = serde_json::json!({
+        "principal": {"id": "prn_fixture", "type": "human", "state": "active"},
+        "extra": body_marker
+    });
+    let foreign_forbidden = serde_json::json!({
+        "type": "https://example.invalid/problems/foreign",
+        "title": body_marker,
+        "status": 403
+    });
+    let not_found = serde_json::json!({
+        "type": "https://api.usefulmachinery.com/problems/not-found",
+        "title": body_marker,
+        "status": 404
+    });
+    for (status, media_type, body) in [
+        (
+            "200 OK",
+            "text/plain",
+            serde_json::to_vec(&wrong_media_type).unwrap(),
+        ),
+        (
+            "200 OK",
+            "application/json",
+            body_marker.as_bytes().to_vec(),
+        ),
+        (
+            "403 Forbidden",
+            "application/problem+json",
+            serde_json::to_vec(&foreign_forbidden).unwrap(),
+        ),
+        (
+            "404 Not Found",
+            "application/problem+json",
+            serde_json::to_vec(&not_found).unwrap(),
+        ),
+    ] {
+        let server = OneShotServer::respond(status, Some(media_type), &body);
+
+        let output = run_saved_credential_status(&server.api_url, token);
+
+        assert_eq!(output.status.code(), Some(1), "HTTP {status}: {output:?}");
+        assert!(output.stdout.is_empty(), "HTTP {status}: {output:?}");
+        assert_no_secret_output(
+            &output,
+            &[token, "unique-fixture-refresh-token", body_marker],
+        );
+        server.finish();
+    }
 }
 
 #[test]
@@ -2186,6 +3036,51 @@ fn logout_removes_local_session_when_revocation_is_unconfirmed() {
         serde_json::from_slice(&fs::read(&credential_path).unwrap()).unwrap();
     assert!(stored["credentials"].as_array().unwrap().is_empty());
     server.finish();
+}
+
+#[test]
+fn logout_without_a_file_creates_only_private_lock_files() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let issuer = format!("{api}/auth/");
+    let directory = private_credential_directory();
+    let path = directory.path().join("credentials.json");
+    let environment = deployment_environment_with_issuer(&api, &issuer, path.to_str().unwrap());
+
+    let output = run_with_env(
+        &["account", "logout", "--json", "--allow-insecure-http"],
+        &environment,
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["credentialRemoved"], false);
+    assert_eq!(result["revocation"], "not_applicable");
+    let mut files: Vec<_> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            assert_eq!(
+                entry.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            entry.file_name().into_string().unwrap()
+        })
+        .collect();
+    files.sort_unstable();
+    let [file_lock, refresh_lock] = files.as_slice() else {
+        panic!("expected only the two lock files, found {files:?}");
+    };
+    assert_eq!(file_lock, "credentials.json.lock");
+    let digest = refresh_lock
+        .strip_prefix("credentials.json.refresh.")
+        .and_then(|name| name.strip_suffix(".lock"))
+        .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
 }
 
 #[test]
@@ -2445,26 +3340,26 @@ fn runner_doctor_does_not_load_human_configuration() {
     assert!(output.stderr.is_empty());
 }
 
-/// Records `state` for `codex` in the readiness document in `directory`, the
-/// directory of the runner's state.
-fn record_codex_readiness(directory: &Path, state: &str) {
+fn record_runner_readiness(directory: &Path, providers: &[serde_json::Value]) {
     let path = directory.join(".runner-agent-logins.json");
     fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "updatedAt": "2026-11-12T01:00:00Z",
-            "providers": [
-                {"provider": "codex", "state": state},
-                {"provider": "github", "state": "not_delivered"},
-                {"provider": "gitlab", "state": "not_delivered"},
-                {"provider": "linear", "state": "not_delivered"},
-            ],
+            "providers": providers,
         }))
         .expect("encode readiness document"),
     )
     .expect("write readiness document");
     fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("protect readiness document");
+}
+
+fn record_codex_readiness(directory: &Path, state: &str) {
+    record_runner_readiness(
+        directory,
+        &[serde_json::json!({"provider": "codex", "state": state})],
+    );
 }
 
 #[test]
@@ -2773,12 +3668,25 @@ fn unknown_commands_are_usage_errors() {
 }
 
 fn run_is_owned(run: &Path) -> bool {
-    let Ok(output) = workflow_run::isolated_command(&[])
+    ownership_is_active(run_ownership_command(run).candidate_output())
+}
+
+// Fixture readiness probes may run a different number of times before ownership is acquired.
+fn probe_run_ownership(run: &Path) -> bool {
+    ownership_is_active(run_ownership_command(run).output())
+}
+
+fn run_ownership_command(run: &Path) -> Command {
+    let mut command = workflow_run::isolated_command(&[]);
+    command
         .args(["workflow", "run", "show"])
         .arg(run)
-        .arg("--json")
-        .output()
-    else {
+        .arg("--json");
+    command
+}
+
+fn ownership_is_active(output: io::Result<Output>) -> bool {
+    let Ok(output) = output else {
         return false;
     };
     output.status.success()
