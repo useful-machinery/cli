@@ -35,7 +35,7 @@ impl ClaudeCodeEffort {
 /// The model a login check asks for, which has no workflow profile: the least expensive
 /// current Anthropic model that accepts an effort, since the adapter always passes
 /// `--effort`, and the one the live Claude Code smoke pins against the qualification
-/// version `CLAUDE_CODE_STREAM_JSON_V1_QUALIFICATION_VERSION` (2.1.334). A login whose
+/// version `CLAUDE_CODE_STREAM_JSON_V1_QUALIFICATION_VERSION` (2.1.335). A login whose
 /// account may not use it is refused, as the provider classifies that `unauthorized`.
 pub(crate) const LOGIN_CHECK_MODEL: &str = "claude-sonnet-5";
 /// The lowest effort the adapter accepts.
