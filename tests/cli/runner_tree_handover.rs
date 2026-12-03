@@ -16,7 +16,10 @@ use super::gateway::RunnerWelcome;
 use super::monotonic_now;
 use super::run_records::{RecordReply, RecordRoute, RunRecordStore, TreeFile};
 use super::runner_prune::{assert_pruned, backdate, kept_assignment, kept_boot, prune};
-use super::runner_tree_wait::wait_for_wait;
+use super::runner_tree_wait::{
+    ANSWER_CONTROL, QUESTIONS_SCHEMA, QUESTIONS_WORKFLOW, control_from_fixture, control_wait,
+    send_control, wait_for_wait,
+};
 use super::runner_work_root::OWNER;
 
 const ROOT: &str = "workflow.yaml";
@@ -1169,14 +1172,14 @@ async fn apply_control(
     assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
 }
 
-fn assert_wait_count(session: &AssignmentSession, offer: &Value, count: usize) {
+fn assert_wait_count(session: &AssignmentSession, offer: &Value, kind: &str, count: usize) {
     let waits: BTreeSet<_> = session
         .observed
         .iter()
         .filter(|frame| {
             frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
                 && frame["type"] == "tree_progress"
-                && frame["payload"]["wait"]["kind"] == "repair"
+                && frame["payload"]["wait"]["kind"] == kind
         })
         .map(|frame| frame["payload"]["wait"]["since"].as_str().unwrap())
         .collect();
@@ -1213,7 +1216,7 @@ async fn resume_nested_wait(
     }
     apply_control(&mut session, &next, &wait, "retry", 41).await;
     finish_landed(&mut session, &next).await;
-    assert_wait_count(&session, &next, 1);
+    assert_wait_count(&session, &next, "repair", 1);
     assert_eq!(fixture.calls(), expected_calls);
 }
 
@@ -1314,7 +1317,7 @@ async fn second_handover_uses_the_stored_nested_retry_without_waiting_again() {
 
     let last = start_replacement(&fixture, &mut session, &replacement, &kept.request, 60).await;
     finish_landed(&mut session, &last).await;
-    assert_wait_count(&session, &last, 0);
+    assert_wait_count(&session, &last, "repair", 0);
     assert_eq!(fixture.calls(), "prepare\nwork\nfix\nwork\n");
 }
 
@@ -1340,7 +1343,6 @@ async fn a_replacement_reapplies_the_retry_when_the_predecessor_could_not_store_
             .any(|commit| { commit["attemptId"] == replacement["payload"]["attemptId"] })
     );
     fixture.records.resume_record_requests(RecordRoute::Commit);
-    fs::remove_file(gate).unwrap();
 
     let last = handover_from(&replacement, &released.record, 60, &[]);
     let first_attempt = fixture.offer["payload"]["attemptNumber"].as_u64().unwrap();
@@ -1348,13 +1350,130 @@ async fn a_replacement_reapplies_the_retry_when_the_predecessor_could_not_store_
         .records
         .authorize_restore_from_attempt(&last, &released.record, first_attempt);
     session.restart().await;
+    // Keep the predecessor's fix held until its process exits.
+    fs::remove_file(gate).unwrap();
     session.start_numbered(&last, 61).await;
     let wait = wait_for_wait(&mut session, &last, "repair").await;
     assert_eq!(wait["since"], released.wait["since"], "{wait}");
     apply_control(&mut session, &last, &wait, "retry", 41).await;
     finish_landed(&mut session, &last).await;
-    assert_wait_count(&session, &last, 1);
+    assert_wait_count(&session, &last, "repair", 1);
     assert_eq!(fixture.calls(), "prepare\nwork\nfix\nwork\n");
+}
+
+const NESTED_ANSWER_PART: &[u8] = b"schemaVersion: 1
+environmentPassthrough: [TREE_HANDOVER_CALLS]
+outcomes: [checked, failed]
+steps:
+  prepare:
+    kind: workflow
+    workflow: prepare.yaml
+    on: {succeeded: ask, failed: exit.failed}
+  ask:
+    kind: workflow
+    workflow: questions.yaml
+    on: {succeeded: {wait: answer, runner: release, then: finish}, failed: exit.failed}
+  finish:
+    kind: workflow
+    workflow: finish.yaml
+    inputs:
+      answers: {ref: controls.answers}
+    on: {succeeded: exit.checked, failed: exit.failed}
+";
+
+enum NestedAnswerWorkspaces {
+    Isolated,
+    IsolatedFinish,
+    SharedRoot,
+}
+
+async fn handover_nested_answer(workspaces: NestedAnswerWorkspaces, expected_prepares: &[&str]) {
+    let mut prepare = std::str::from_utf8(NESTED_PREPARE).unwrap().to_owned();
+    let mut questions = QUESTIONS_WORKFLOW.to_owned();
+    if matches!(workspaces, NestedAnswerWorkspaces::Isolated) {
+        questions = questions.replace("    kind: cmd\n", "    kind: cmd\n    workspace: new\n");
+    } else {
+        prepare = prepare.replace("    workspace: new\n", "");
+    }
+    let (finish_workspace, check_draft) =
+        if matches!(workspaces, NestedAnswerWorkspaces::SharedRoot) {
+            prepare = prepare.replace("echo prepare", "printf ready > draft; echo prepare");
+            ("", "          test \"$(cat draft)\" = ready\n")
+        } else {
+            ("    workspace: new\n", "")
+        };
+    let finish = format!(
+        r#"schemaVersion: 1
+environmentPassthrough: [TREE_HANDOVER_CALLS]
+inputs:
+  answers: {{kind: json, optional: true}}
+steps:
+  write:
+    kind: cmd
+{finish_workspace}    inputs:
+      answers: {{ref: inputs.answers}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+{check_draft}          printf 'finish %s\n' "$(cat "$USEFUL_STEP_INPUTS/values/answers")" >> "$TREE_HANDOVER_CALLS"
+"#
+    );
+    let fixture = ReleaseFixture::from_files(&[
+        (ROOT, NESTED_ROOT),
+        ("part.yaml", NESTED_ANSWER_PART),
+        ("prepare.yaml", prepare.as_bytes()),
+        ("questions.yaml", questions.as_bytes()),
+        ("questions.schema.json", QUESTIONS_SCHEMA.as_bytes()),
+        ("finish.yaml", finish.as_bytes()),
+    ])
+    .await;
+    let mut session = fixture.connect().await;
+    session.start(&fixture.offer).await;
+    let released = released_run(&mut session, &fixture.offer, &fixture.records, "answer").await;
+    assert_eq!(released.wait["step"], json!(["outer", "ask"]));
+    assert_eq!(released.wait["release"], json!({"resumesFrom": "outer"}));
+    assert_eq!(fixture.calls(), "prepare\n");
+
+    let next =
+        start_replacement(&fixture, &mut session, &fixture.offer, &released.record, 20).await;
+    let wait = wait_for_wait(&mut session, &next, "answer").await;
+    assert_eq!(wait["since"], released.wait["since"], "{wait}");
+    let mut answer = control_from_fixture(ANSWER_CONTROL);
+    answer["wait"] = control_wait(&wait);
+    answer["answers"] = json!([{"question": "scope", "text": "Yes."}]);
+    let applied = send_control(&mut session, &next, 41, answer).await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+
+    finish_landed(&mut session, &next).await;
+    assert_wait_count(&session, &next, "answer", 1);
+    let calls = fixture.calls();
+    let mut calls = calls.lines();
+    let finish = calls.next_back().unwrap().strip_prefix("finish ").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(finish).unwrap(),
+        json!({"scope": "Yes."})
+    );
+    assert_eq!(calls.collect::<Vec<_>>(), expected_prepares);
+}
+
+// SC-CLOUDWAIT-14
+#[tokio::test]
+async fn handover_of_a_nested_answer_skips_prepare_with_isolated_workspaces() {
+    handover_nested_answer(NestedAnswerWorkspaces::Isolated, &["prepare"]).await;
+}
+
+// SC-CLOUDWAIT-14
+#[tokio::test]
+async fn handover_of_a_nested_answer_skips_prepare_with_an_isolated_finish() {
+    handover_nested_answer(NestedAnswerWorkspaces::IsolatedFinish, &["prepare"]).await;
+}
+
+// SC-CLOUDWAIT-14
+#[tokio::test]
+async fn handover_of_a_nested_answer_rebuilds_files_needed_by_finish() {
+    handover_nested_answer(NestedAnswerWorkspaces::SharedRoot, &["prepare", "prepare"]).await;
 }
 
 const RETRY_BUILD: &[u8] = br#"schemaVersion: 1

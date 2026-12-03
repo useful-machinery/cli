@@ -92,6 +92,7 @@ enum Selection {
         target: String,
         reason: ContinuationReasonV1,
         kind: WaitKind,
+        carried: bool,
     },
     /// A wait a `control.withdraw` resolved.
     Withdraw { wait: String },
@@ -105,6 +106,25 @@ enum Selection {
     /// An ended run `retry` continues with neither `--from` nor `--all`: from the stage it
     /// stood at, read under the continuation's lock.
     Ended,
+}
+
+impl Selection {
+    fn replay_wait_target(&self) -> Option<&str> {
+        match self {
+            Self::Wait {
+                target,
+                reason,
+                kind,
+                carried,
+                ..
+            } if (*kind != WaitKind::Answer || *carried)
+                && super::child_recovery::replays_wait(*kind, *reason) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The documents of a resume that creates no attempt.
@@ -1070,21 +1090,17 @@ async fn prepare_child_recoveries(
     cancellation: &CancellationSource,
     output: (&useful_execution::PresentationConfig, ExecutionLeaf),
 ) -> Result<ChildRecoveries, Unprepared> {
-    let repair_target = match child.selection {
-        Selection::Wait {
-            target,
-            kind: WaitKind::Repair | WaitKind::Host,
-            reason: ContinuationReasonV1::Retry,
-            ..
-        } if child.replaying => Some(target.as_str()),
-        _ => None,
+    let waiting_target = if child.replaying {
+        child.selection.replay_wait_target()
+    } else {
+        None
     };
     let replayed = if child.replaying {
         super::child_recovery::prepare_replay_visits(
             pending,
             admitted,
             child.from,
-            repair_target,
+            waiting_target,
             cancellation,
             output,
         )
@@ -1093,7 +1109,7 @@ async fn prepare_child_recoveries(
         ChildReplayVisits::new()
     };
     let primary = prepare_child_recovery(child, pending, admitted, cancellation, output).await?;
-    Ok(ChildRecoveries { primary, replayed }.queue_waiting_child(repair_target))
+    Ok(ChildRecoveries { primary, replayed }.queue_waiting_child(waiting_target))
 }
 
 async fn prepare_child_recovery(
@@ -1129,12 +1145,12 @@ async fn prepare_child_recovery(
             (
                 Selection::Wait {
                     target,
-                    reason: ContinuationReasonV1::Retry,
-                    kind: WaitKind::Repair | WaitKind::Host,
+                    reason,
+                    kind,
                     ..
                 },
                 _,
-            ) => {
+            ) if selection.replay_wait_target().is_some() => {
                 if !changed_child && from == std::slice::from_ref(target) {
                     let repair = super::child_recovery::Repair {
                         parent: pending,
@@ -1144,16 +1160,15 @@ async fn prepare_child_recovery(
                         replaying_workspace: true,
                         deferred_inputs: pending.effective_from_steps(from) != from,
                     };
-                    if let Some(recovery) = super::child_recovery::prepare_wait(
-                        repair,
-                        ContinuationReasonV1::Retry,
-                        cancellation,
-                        output,
-                    )
-                    .await?
+                    if let Some(recovery) =
+                        super::child_recovery::prepare_wait(repair, *reason, cancellation, output)
+                            .await?
                     {
                         return Ok(Some(recovery));
                     }
+                }
+                if *kind == WaitKind::Answer {
+                    return Ok(None);
                 }
                 let wait = pending.wait().map_err(Unprepared::Diagnosed)?;
                 let item = wait.as_ref().and_then(|wait| {
@@ -1203,23 +1218,13 @@ async fn prepare_child_recovery(
             .await
         }
         (Some(recovery), _) => Ok(Some(recovery)),
-        (
-            None,
-            Selection::Wait {
-                target,
-                reason,
-                kind,
-                ..
-            },
-        ) if !changed_child => {
+        (None, Selection::Wait { target, reason, .. }) if !changed_child => {
             let repair = super::child_recovery::Repair {
                 parent: pending,
                 admitted,
                 target,
                 explicit_root,
-                replaying_workspace: replaying
-                    && matches!(kind, WaitKind::Repair | WaitKind::Host)
-                    && *reason == ContinuationReasonV1::Retry,
+                replaying_workspace: replaying && selection.replay_wait_target().is_some(),
                 deferred_inputs: false,
             };
             super::child_recovery::prepare_wait(repair, *reason, cancellation, output).await
@@ -1366,6 +1371,7 @@ async fn probe(
             wait: wait.id(),
             target: wait.then.clone(),
             kind: wait.kind,
+            carried: wait.is_carried(),
             reason: if wait.kind == useful_execution::WaitKind::Host {
                 ContinuationReasonV1::Host
             } else {
@@ -1391,6 +1397,7 @@ async fn probe(
                 target,
                 reason,
                 kind: wait.kind,
+                carried: wait.is_carried(),
             }))
         }
         WaitInspection::Continued { edge } => Ok(Probed::Continue(Selection::Edge(edge))),

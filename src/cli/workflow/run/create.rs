@@ -3613,7 +3613,7 @@ fn carried_outcome(
 ) -> ChildRunOutcome {
     match outcome {
         ChildRunOutcome::Waiting { wait, interruption } => {
-            // The root judges its own handover, which starts the nested workflow afresh.
+            // The root judges its own handover independently of the nested continuation.
             let carried =
                 carried_wait_record(&wait, directory, root, step).is_some_and(|carried| {
                     parent.record_carried(step, carried, wait.release.is_some())

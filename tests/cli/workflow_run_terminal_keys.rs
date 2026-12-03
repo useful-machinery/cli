@@ -326,6 +326,9 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
         terminal.wait_for("return from the boundary check", |screen| !has_help(screen));
     }
 
+    // The terminal can deliver the heading before the last help group is drawn.
+    let running_help_is_drawn =
+        |screen: &Screen| has_help(screen) && screen.contains("→ cancel run");
     for (rows, cols) in [WIDE, MINIMUM] {
         if (rows, cols) != WIDE {
             terminal.resize(rows, cols);
@@ -341,7 +344,7 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
             &["↑/k up", "↓/j down", "↵ open", "^C cancel run", "? help"],
         );
         terminal.press(b"?");
-        let help = checkpoint(&mut terminal, "split help groups", has_help);
+        let help = checkpoint(&mut terminal, "split help groups", running_help_is_drawn);
         assert_help(&help, false);
         assert_eq!(footer(&help), footer(&split));
         // The final j would also move the selection if ? dismissed the overlay.
@@ -379,7 +382,7 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
             screen.contains("paused · 1 line behind") || screen.contains("● 1 behind")
         });
         terminal.press(b"?");
-        let help = checkpoint(&mut terminal, "full-log help groups", has_help);
+        let help = checkpoint(&mut terminal, "full-log help groups", running_help_is_drawn);
         assert_help(&help, true);
         assert_eq!(footer(&help), footer(&full_log));
         terminal.press(b"j\r12gbfllxF?F");

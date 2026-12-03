@@ -707,6 +707,16 @@ pub(super) async fn prepare_replay(
     }))
 }
 
+pub(super) fn replays_wait(kind: WaitKind, reason: ContinuationReasonV1) -> bool {
+    matches!(
+        (kind, reason),
+        (
+            WaitKind::Repair | WaitKind::Host,
+            ContinuationReasonV1::Retry
+        ) | (WaitKind::Answer, ContinuationReasonV1::Resume)
+    )
+}
+
 /// The child recovery of a continuation that a resolved wait starts at `target` with
 /// `reason`: for a wait the root carries from a nested run, the continuation of that nested
 /// run in place; for a `control.retry` of the run's own repair or host wait, or the host
@@ -725,8 +735,7 @@ pub(super) async fn prepare_wait(
         Some(wait)
             if wait.is_carried()
                 && repair.replaying_workspace
-                && !(matches!(wait.kind, WaitKind::Repair | WaitKind::Host)
-                    && reason == ContinuationReasonV1::Retry) =>
+                && !replays_wait(wait.kind, reason) =>
         {
             Ok(None)
         }

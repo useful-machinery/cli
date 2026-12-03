@@ -8708,8 +8708,9 @@ fn read_carried_attempt_waits(
 /// Pairs each nested wait with the root copy that carried or replayed it. Replays can only
 /// read the chain of resolved waits immediately before the running root attempt, passing
 /// over failed, cancelled or interrupted root attempts without a wait copy. A carrier can
-/// replay once per nested run. A prior pairing by identity also uses the carrier. Reports a
-/// replay reason only if the requested latest attempt entered a wait and paired by replay.
+/// replay once per nested run. After pairing by identity, it can only replay when a moved
+/// entry reruns the waiting step. Reports a replay reason only if the requested latest
+/// attempt entered a wait and paired by replay.
 fn pair_nested_waits(
     carried: &CarriedAttemptWaits,
     nested: &OwnedFd,
@@ -8734,7 +8735,20 @@ fn pair_nested_waits(
         }
     }
 
-    let mut paired = BTreeSet::new();
+    #[derive(Clone, Copy)]
+    enum Pairing {
+        Identity {
+            root_attempt: u64,
+            nested_attempt: u64,
+        },
+        Replay,
+    }
+    let state = read_optional_state(nested)?;
+    let recorded = |number: u64| {
+        let index = usize::try_from(number.checked_sub(1)?).ok()?;
+        state.as_ref()?.attempts.get(index)
+    };
+    let mut paired = BTreeMap::new();
     let mut waits = Vec::new();
     let mut replay = None;
     for number in 1..=through_attempt {
@@ -8749,40 +8763,70 @@ fn pair_nested_waits(
             .waits
             .iter()
             .find(|(_, carrier, _)| same_step(carrier) && carrier.since == wait.since);
-        let resolution = if let Some((_, carrier, resolution)) = exact {
-            paired.insert(carrier.id());
+        let resolution = if let Some((root_attempt, carrier, resolution)) = exact {
+            let identity = Pairing::Identity {
+                root_attempt: *root_attempt,
+                nested_attempt: number,
+            };
+            let pairing = paired.entry(carrier.id()).or_insert(identity);
+            if matches!(pairing, Pairing::Identity { .. }) {
+                *pairing = identity;
+            }
             resolution.clone()
         } else if matches!(wait.step.as_slice(), [Value::String(_)])
-            && let Some((carrier, resolution, reason)) =
-                chain.iter().find_map(|(_, carrier, resolution)| {
-                    if !same_step(carrier)
-                        || carrier.nested_then.as_deref() != Some(wait.then.as_str())
-                    {
-                        return None;
-                    }
-                    let Some(resolution @ WaitResolution::Control(control)) = resolution else {
-                        return None;
-                    };
-                    let reason = match (wait.kind, control.event.as_str()) {
-                        (super::wait::WaitKind::Answer, super::wait::CONTROL_ANSWER)
-                            if super::wait::wait_questions(&carrier.payload)
-                                == super::wait::wait_questions(&wait.payload) =>
+            && let Some((carrier_attempt, carrier, resolution, reason)) =
+                chain
+                    .iter()
+                    .find_map(|(carrier_attempt, carrier, resolution)| {
+                        if !same_step(carrier)
+                            || carrier.nested_then.as_deref() != Some(wait.then.as_str())
                         {
-                            ContinuationReasonV1::Resume
+                            return None;
                         }
-                        (super::wait::WaitKind::Repair, super::wait::CONTROL_RETRY) => {
-                            ContinuationReasonV1::Retry
-                        }
-                        _ => return None,
-                    };
-                    Some((carrier, resolution, reason))
-                })
-            && paired.insert(carrier.id())
+                        let Some(resolution @ WaitResolution::Control(control)) = resolution else {
+                            return None;
+                        };
+                        let reason = match (wait.kind, control.event.as_str()) {
+                            (super::wait::WaitKind::Answer, super::wait::CONTROL_ANSWER)
+                                if super::wait::wait_questions(&carrier.payload)
+                                    == super::wait::wait_questions(&wait.payload) =>
+                            {
+                                ContinuationReasonV1::Resume
+                            }
+                            (super::wait::WaitKind::Repair, super::wait::CONTROL_RETRY) => {
+                                ContinuationReasonV1::Retry
+                            }
+                            _ => return None,
+                        };
+                        Some((*carrier_attempt, carrier, resolution, reason))
+                    })
         {
-            if number == through_attempt {
-                replay = Some(reason);
+            let id = carrier.id();
+            let can_replay = match paired.get(&id).copied() {
+                None => true,
+                Some(Pairing::Replay) => false,
+                Some(Pairing::Identity {
+                    root_attempt,
+                    nested_attempt,
+                }) => {
+                    let after_identity = nested_attempt + 1;
+                    root_attempt == carrier_attempt
+                        && matches!(waits.last(), Some((last, _, Some(_))) if *last == nested_attempt)
+                        && recorded(after_identity).is_some_and(continuation_changed_entry)
+                        && (after_identity..number).all(|skipped| {
+                            recorded(skipped).is_some_and(can_skip_attempt_without_wait)
+                        })
+                }
+            };
+            if can_replay {
+                paired.insert(id, Pairing::Replay);
+                if number == through_attempt {
+                    replay = Some(reason);
+                }
+                Some(resolution.clone())
+            } else {
+                None
             }
-            Some(resolution.clone())
         } else {
             None
         };

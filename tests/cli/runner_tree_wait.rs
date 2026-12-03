@@ -118,7 +118,7 @@ steps:
     kind: cmd
     command: {argv: [sh, -ec, 'printf done > "$TREE_WAIT_WRITTEN"']}
 "#;
-const QUESTIONS_WORKFLOW: &str = r#"schemaVersion: 1
+pub(super) const QUESTIONS_WORKFLOW: &str = r#"schemaVersion: 1
 steps:
   work:
     kind: cmd
@@ -129,7 +129,7 @@ steps:
 exports:
   questions: {ref: outputs.work.questions}
 "#;
-const QUESTIONS_SCHEMA: &str =
+pub(super) const QUESTIONS_SCHEMA: &str =
     r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array"}"#;
 const TRY_WORKFLOW: &str = r#"schemaVersion: 1
 environmentPassthrough: [TREE_WAIT_WRITTEN]
@@ -175,7 +175,7 @@ steps:
 
 const WAIT_EVENT: &str =
     include_str!("../fixtures/runner-protocol/v1/valid/cloud-run-wait-event.json");
-const ANSWER_CONTROL: &str =
+pub(super) const ANSWER_CONTROL: &str =
     include_str!("../fixtures/runner-protocol/v1/valid/cloud-run-control-answer.json");
 const LIFT_CONTROL: &str =
     include_str!("../fixtures/runner-protocol/v1/valid/cloud-run-control-lift.json");
@@ -231,7 +231,7 @@ fn wait_id(wait: &Value) -> String {
     )
 }
 
-fn control_wait(wait: &Value) -> Value {
+pub(super) fn control_wait(wait: &Value) -> Value {
     json!({"kind": wait["kind"], "since": wait["since"]})
 }
 
@@ -260,7 +260,7 @@ async fn send_wait_event(
     applied
 }
 
-fn control_from_fixture(fixture: &str) -> Value {
+pub(super) fn control_from_fixture(fixture: &str) -> Value {
     let frame: Value = serde_json::from_str(fixture).unwrap();
     frame["payload"]["control"].clone()
 }
@@ -273,7 +273,7 @@ fn approval(wait: &Value) -> Value {
     control
 }
 
-async fn send_control(
+pub(super) async fn send_control(
     session: &mut AssignmentSession,
     offer: &Value,
     number: u64,

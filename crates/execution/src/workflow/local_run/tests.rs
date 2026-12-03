@@ -3043,6 +3043,95 @@ fn nested_wait_replay_passes_over_unsuccessful_root_attempts_without_a_wait() {
 }
 
 #[test]
+fn nested_wait_replay_requires_a_moved_entry_after_pairing_by_identity() {
+    let fixture = tree_fixture();
+    let prefix = [json!("second")];
+    let mut original = answer_wait_record();
+    original.step = vec![json!("prepareChange")];
+    original.then = "applyDecision".to_owned();
+    let carrier = WaitRecord::carried(&original, &prefix, "second", None).unwrap();
+    let (root, record, _root_writable) = predecessor_waiting_on(&fixture, "root", &carrier);
+    let control = ControlEvent {
+        source: "um".to_owned(),
+        event: crate::workflow::wait::CONTROL_ANSWER.to_owned(),
+        run: record.id,
+        by: "saeed".to_owned(),
+        at: "2026-11-06T16:31:00Z".to_owned(),
+        wait: Some(carrier.id()),
+        payload: json!({"complete": true, "answers": {"1": "keep"}})
+            .as_object()
+            .cloned(),
+    };
+    crate::workflow::wait::append_control(&root, &control).unwrap();
+    let begin = |path: &Path| {
+        acquired(path)
+            .begin(
+                &fixture.admitted,
+                vec!["first".to_owned()],
+                ContinuationDefinitionMode::Inherited,
+                ContinuationReasonV1::Resume,
+                None,
+            )
+            .unwrap()
+    };
+    let root_owner = begin(&root);
+    root_owner
+        .update_run_record(RunState::Running, 2, None)
+        .unwrap();
+
+    let mut repeated = original.clone();
+    repeated.since = "2026-11-06T16:32:00Z".to_owned();
+    let mut different = repeated.clone();
+    different
+        .payload
+        .insert("questions".into(), json!("replace the cache?"));
+    let move_entry = |owner: &LocalAttemptOwner| {
+        owner
+            .state
+            .update(|state| {
+                let continuation = current_attempt_mut(state)?.continuation.as_mut().unwrap();
+                continuation.request.from_steps = vec!["second".to_owned()];
+                Ok(())
+            })
+            .unwrap();
+    };
+    for (name, wait, moved, expected) in [
+        ("same-entry", &repeated, false, None),
+        ("different-questions", &different, true, None),
+        (
+            "moved-entry",
+            &repeated,
+            true,
+            Some(ContinuationReasonV1::Resume),
+        ),
+    ] {
+        let (nested, _, _nested_writable) = predecessor_waiting_on(&fixture, name, &original);
+        let second = begin(&nested);
+        if moved {
+            move_entry(&second);
+        }
+        settle_waiting_before_second_on(&second, wait);
+        drop(second);
+        assert_eq!(
+            crate::replayed_nested_wait(&root, &nested, &prefix).unwrap(),
+            expected,
+            "{name}"
+        );
+        if expected.is_some() {
+            let third = begin(&nested);
+            move_entry(&third);
+            let mut third_wait = repeated.clone();
+            third_wait.since = "2026-11-06T16:33:00Z".to_owned();
+            settle_waiting_before_second_on(&third, &third_wait);
+            assert_eq!(
+                crate::replayed_nested_wait(&root, &nested, &prefix).unwrap(),
+                None
+            );
+        }
+    }
+}
+
+#[test]
 fn root_wait_replays_only_compatible_resolutions() {
     use crate::workflow::wait::{
         CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_HAND_BACK, CONTROL_RETRY, WaitKind,
