@@ -29,7 +29,7 @@
         "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abt"
       },
       "release": {
-        "permitted": true
+        "resumesFrom": "finish"
       }
     },
     "reportedAt": "2026-07-23T00:00:06Z"

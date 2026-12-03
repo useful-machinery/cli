@@ -196,6 +196,7 @@ fn engineering_tree_validates_with_digest_files_triggers_and_bindings() {
     assert_eq!(report["programs"], json!(["scripts"]));
     assert_eq!(report["requiresTools"], json!(["git", "gh", "python3"]));
     assert!(report.get("slack").is_none());
+    assert!(report.get("runnerLoss").is_none());
     assert_eq!(
         report["triggers"],
         json!({
@@ -304,6 +305,37 @@ fn tree_validation_reports_the_slack_block_as_declared() {
     let output = validate(tree.path(), true);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(report(&output)["slack"], json!({"onStep": declared_hooks}));
+}
+
+#[test]
+fn tree_validation_reports_the_runner_loss_declaration() {
+    let root = include_str!("../fixtures/workflow/v1/valid/root-runner-loss.yaml");
+    let tree = Tree::with(root, DESIGN_WORKFLOW);
+
+    let output = validate(tree.path(), true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        report(&output)["runnerLoss"],
+        json!({"handling": "abandon", "afterSeconds": 900})
+    );
+
+    let human = validate(tree.path(), false);
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let stdout = String::from_utf8(human.stdout).expect("human output should be UTF-8");
+    let runner_loss = stdout
+        .lines()
+        .find(|line| line.starts_with("runnerLoss:"))
+        .expect("runner loss report line");
+    assert!(runner_loss.contains("abandon"), "{runner_loss}");
+    assert!(runner_loss.contains("15m"), "{runner_loss}");
+
+    tree.write(
+        "workflow.yaml",
+        &root.replace("  handling: abandon\n  after: 15m", "  handling: keep"),
+    );
+    let output = validate(tree.path(), true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(report(&output)["runnerLoss"], json!({"handling": "keep"}));
 }
 
 #[test]
@@ -556,6 +588,27 @@ fn valid_report(directory: &str) -> Value {
     report(&output)
 }
 
+#[test]
+fn validate_reports_the_roots_github_repositories_only_when_declared() {
+    let declared = Tree::with(
+        &declaring_integrations("  integrations: {github: {repositories: [acme/api, acme/web]}}\n"),
+        DESIGN_WORKFLOW,
+    );
+    assert_eq!(
+        valid_report(declared.path())["requiresIntegrations"]["github"],
+        json!({"as": "any", "repositories": ["acme/api", "acme/web"]})
+    );
+
+    let omitted = Tree::with(
+        &declaring_integrations("  integrations: {github: {}}\n"),
+        DESIGN_WORKFLOW,
+    );
+    assert_eq!(
+        valid_report(omitted.path())["requiresIntegrations"]["github"],
+        json!({"as": "any"})
+    );
+}
+
 fn integrations_lines(directory: &str) -> Vec<String> {
     let output = validate(directory, false);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -674,56 +727,6 @@ fn validate_reports_the_roots_own_as_for_each_integration() {
         valid_report(overridden.path())["requiresIntegrations"],
         json!({"linear": {"as": "any"}})
     );
-}
-
-// A root that declares the token services `mergify` and `buildkite` reports each with the `as` that
-// applies to it, and otherwise validates and publishes as the plain tree does, the digest apart.
-#[test]
-fn a_root_declaring_token_services_reports_them_and_publishes() {
-    let declared = Tree::with(
-        &declaring_integrations("  integrations: {mergify: {as: org}, buildkite: {}}\n"),
-        DESIGN_WORKFLOW,
-    );
-    let mut declared_report = valid_report(declared.path());
-    let mut plain_report = valid_report(Tree::engineering().path());
-    assert_eq!(
-        declared_report["requiresIntegrations"],
-        json!({"buildkite": {"as": "any"}, "mergify": {"as": "org"}})
-    );
-    for report in [&mut declared_report, &mut plain_report] {
-        let object = report.as_object_mut().unwrap();
-        object.remove("digest");
-        object.remove("tree");
-        object.remove("requiresIntegrations");
-    }
-    assert_eq!(declared_report, plain_report);
-
-    let home = Home::new();
-    let published = home.publish(&declared, &["--bindings", &declared.engineering_bindings()]);
-    assert_eq!(published["revision"]["n"], 1);
-    assert_eq!(published["definition"]["current"], 1);
-}
-
-// A stage file may override a token service the root declares, and overriding
-// one the root does not declare is `integration_undeclared`.
-#[test]
-fn a_stage_file_overrides_a_token_service_only_when_the_root_declares_it() {
-    let overriding =
-        format!("{DESIGN_WORKFLOW}requires:\n  integrations:\n    mergify: {{as: org}}\n");
-    let tree = Tree::with(
-        &declaring_integrations("  integrations: {mergify: {}}\n"),
-        &overriding,
-    );
-    let output = validate(tree.path(), true);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-
-    let (code, location) = single_rejection(
-        &declaring_integrations("  integrations: {buildkite: {}}\n"),
-        &overriding,
-    );
-    assert_eq!(code, "integration_undeclared");
-    assert_eq!(location["path"], "design.yaml");
-    assert_eq!(location["integration"], "mergify");
 }
 
 fn report_digest(output: &std::process::Output) -> String {
@@ -3539,10 +3542,36 @@ impl FakeGateway {
         slug: &str,
         workflow: Value,
     ) {
+        self.queue_keyed_problem(line, status, slug, workflow, None);
+    }
+
+    /// As [`Self::refuse_next_keyed_with`], the problem narrowed by `reason`.
+    pub(super) fn refuse_next_keyed_for(
+        &self,
+        line: &'static str,
+        status: u16,
+        slug: &'static str,
+        workflow: Value,
+        reason: &'static str,
+    ) {
+        self.queue_keyed_problem(line, status, slug, workflow, Some(reason));
+    }
+
+    fn queue_keyed_problem(
+        &self,
+        line: &str,
+        status: u16,
+        slug: &str,
+        workflow: Value,
+        reason: Option<&str>,
+    ) {
         let mut problem =
             json!({"type": format!("{PROBLEMS}{slug}"), "title": "Unavailable", "status": status});
         if !workflow.is_null() {
             problem["workflow"] = workflow;
+        }
+        if let Some(reason) = reason {
+            problem["reason"] = json!(reason);
         }
         self.queue_keyed_answer(super::problem_http_response(line, problem));
     }
@@ -4962,6 +4991,65 @@ fn publish_cloud_reports_the_integration_a_refusal_names() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(report(&output)["cloud"]["workflow"], alone);
 }
+
+// A refusal about a repository the root's `github` requirement names shows that repository,
+// and one that asks for the requirement's repositories says where to name them and carries
+// its reason in `--json`.
+#[test]
+fn publish_cloud_reports_the_repository_scope_a_refusal_names() {
+    let home = Home::new();
+    let tree = Tree::nested();
+    let bindings = tree.nested_bindings();
+    let gateway = FakeGateway::new();
+    let named = json!({"integration": "github", "repository": "acme/web"});
+    let required = json!({"integration": "github"});
+
+    gateway.refuse_next_keyed_with(
+        "422 Unprocessable Entity",
+        422,
+        "binding-unresolved",
+        named.clone(),
+    );
+    let (output, _) = gateway.run(&home, &cloud_publish_args(&tree, Some(&bindings), &[]));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contains_all(&stderr, &["binding-unresolved", "github", "acme/web"]);
+    assert!(!stderr.contains(REPOSITORIES_KEY), "{stderr}");
+
+    gateway.refuse_next_keyed_for(
+        "422 Unprocessable Entity",
+        422,
+        "binding-unresolved",
+        required.clone(),
+        "repositories-required",
+    );
+    let (output, _) = gateway.run(&home, &cloud_publish_args(&tree, Some(&bindings), &[]));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contains_all(&stderr, &["binding-unresolved", "github", REPOSITORIES_KEY]);
+
+    gateway.refuse_next_keyed_for(
+        "422 Unprocessable Entity",
+        422,
+        "binding-unresolved",
+        required.clone(),
+        "repositories-required",
+    );
+    let (output, _) = gateway.run(
+        &home,
+        &cloud_publish_args(&tree, Some(&bindings), &["--json"]),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refused = report(&output);
+    assert_eq!(refused["cloud"]["workflow"], required, "{refused}");
+    assert_eq!(
+        refused["cloud"]["reason"], "repositories-required",
+        "{refused}"
+    );
+}
+
+/// Where a root workflow names the repositories its `github` requirement needs.
+const REPOSITORIES_KEY: &str = "requires.integrations.github.repositories";
 
 #[test]
 fn publish_on_project_resends_a_lost_publication_once_and_publishes_executable_bits() {
@@ -6755,6 +6843,26 @@ fn definition_leaves_list_show_and_change_cloud_definitions() {
     let (output, _) = target("enable", true);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(report(&output)["workflow"]["startCheck"], "integration");
+
+    // A refusal that asks for the `github` requirement's repositories says where to name
+    // them, and carries its reason in `--json`.
+    for as_json in [false, true] {
+        gateway.refuse_next_keyed_for(
+            "409 Conflict",
+            409,
+            "definition-not-startable",
+            json!({"startCheck": "integration", "integration": "github"}),
+            "repositories-required",
+        );
+        let (output, _) = target("enable", as_json);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        if as_json {
+            assert_eq!(report(&output)["reason"], "repositories-required");
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_contains_all(&stderr, &["definition-not-startable", REPOSITORIES_KEY]);
+        }
+    }
 
     let (output, requests) = definition(&["update", &first, "--run-as", CLOUD_PRINCIPAL, "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");

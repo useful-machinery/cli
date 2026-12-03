@@ -562,7 +562,9 @@ fn observed_executions<Deadline>(
                 _ => target,
             };
             (
-                open.and_then(|open| settles(open, ExecutionSettlement::Cancelled(detail.code))),
+                open.zip(detail.live_reason()).and_then(|(open, reason)| {
+                    settles(open, ExecutionSettlement::Cancelled(reason))
+                }),
                 None,
             )
         }

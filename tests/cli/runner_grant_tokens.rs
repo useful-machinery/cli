@@ -26,9 +26,7 @@ const MERGIFY: &[&str] = &["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"];
 const EXAMPLE: &[&str] = &["EXAMPLE_ACCESS_TOKEN", "EXAMPLE_ACCESS_TOKEN_FILE"];
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 const AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
-const TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
 const GITHUB_TOKEN: &str = "synthetic-workflow-github-token";
-const MERGIFY_TOKEN: &str = "synthetic-workflow-mergify-token";
 const EXAMPLE_TOKEN: &str = "synthetic-workflow-example-token";
 const UNSET: &str = "<unset>";
 
@@ -246,11 +244,17 @@ fn issued_side(issuer: &str) -> &'static str {
     }
 }
 
+/// The token route's refusal, which names why a credential needs attention.
 fn refusal(reason: &str) -> Vec<u8> {
-    source_response(
-        "409 Conflict",
-        json!({"schemaVersion": 1, "reason": reason}),
-    )
+    source_response("409 Conflict", token_refusal(reason))
+}
+
+fn token_refusal(reason: &str) -> Value {
+    let mut refusal = json!({"schemaVersion": 2, "reason": reason});
+    if reason == "needs_attention" {
+        refusal["credentialReason"] = "expired".into();
+    }
+    refusal
 }
 
 fn github_issued() -> RunnerHttpReply {
@@ -262,11 +266,6 @@ fn github_issued() -> RunnerHttpReply {
         time::Duration::hours(1),
         600,
     )
-}
-
-fn token_services() -> RunnerHttpReply {
-    let body = include_str!("../fixtures/runner-credential-providers/v1/token-services.json");
-    source_response("200 OK", serde_json::from_str(body).unwrap()).into()
 }
 
 fn login_directory(session: &AssignmentSession) -> PathBuf {
@@ -314,7 +313,6 @@ fn github_readiness(session: &AssignmentSession) -> Value {
 
 #[tokio::test]
 async fn declared_integrations_offer_their_token_and_file_names() {
-    const CLOUDFLARE: &[&str] = &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN_FILE"];
     let grants = [
         ("github", GITHUB, GITHUB_TOKEN, GRANT_ID),
         (
@@ -332,34 +330,22 @@ async fn declared_integrations_offer_their_token_and_file_names() {
             "synthetic-workflow-linear-token",
             GRANT_ID,
         ),
-        ("mergify", MERGIFY, MERGIFY_TOKEN, TOKEN_ID),
-        (
-            "buildkite",
-            &["BUILDKITE_API_TOKEN", "BUILDKITE_API_TOKEN_FILE"],
-            "synthetic-workflow-buildkite-token",
-            TOKEN_ID,
-        ),
-        (
-            "cloudflare",
-            CLOUDFLARE,
-            "synthetic-workflow-cloudflare-token",
-            TOKEN_ID,
-        ),
     ];
     let providers: Value = serde_json::from_str(include_str!(
         "../fixtures/runner-credential-providers/v1/credential-providers.json"
     ))
     .unwrap();
-    let (oauth, services): (Vec<_>, Vec<_>) = providers["providers"]
+    let oauth: Vec<_> = providers["providers"]
         .as_array()
         .unwrap()
         .iter()
-        .cloned()
-        .partition(|row| {
+        .filter(|row| {
             grants
                 .iter()
-                .any(|(provider, _, _, issuer)| row["provider"] == *provider && *issuer == GRANT_ID)
-        });
+                .any(|(provider, _, _, _)| row["provider"] == *provider)
+        })
+        .cloned()
+        .collect();
     let observed: Vec<_> = NATIVE_LOGIN_NAMES
         .iter()
         .copied()
@@ -379,19 +365,19 @@ async fn declared_integrations_offer_their_token_and_file_names() {
         .unwrap();
     }
 
-    for declare_cloudflare in [true, false] {
+    {
         let integrations: Vec<_> = [("claude_code", "member"), ("codex", "member")]
             .into_iter()
-            .chain(grants.iter().filter_map(|(provider, _, _, issuer)| {
-                (declare_cloudflare || *provider != "cloudflare")
-                    .then_some((*provider, issued_side(issuer)))
-            }))
+            .chain(
+                grants
+                    .iter()
+                    .map(|(provider, _, _, issuer)| (*provider, issued_side(issuer))),
+            )
             .collect();
         let requests = Requests::default();
         let log = tempfile::NamedTempFile::new().unwrap();
         let offered_login = Arc::new(Mutex::new(LoginOffer::Unsupported));
         let cloud = offered_login.clone();
-        let (oauth, services) = (oauth.clone(), services.clone());
         let workflow = Workflow::with_script(
             &integrations,
             &[],
@@ -406,7 +392,6 @@ async fn declared_integrations_offer_their_token_and_file_names() {
                 &requests,
                 move |request| match request.route.as_str() {
                     OAUTH_PROVIDERS => Some(oauth_list(&oauth)),
-                    TOKEN_PROVIDERS => Some(oauth_list(&services)),
                     ACCESS_TOKEN => {
                         let name = request.body["provider"].as_str().unwrap();
                         let (provider, _, token, issuer) = grants
@@ -431,9 +416,6 @@ async fn declared_integrations_offer_their_token_and_file_names() {
                 },
                 |runner| {
                     runner.stderr(log.reopen().unwrap());
-                    for name in CLOUDFLARE {
-                        runner.env_remove(name);
-                    }
                 },
             )
             .await;
@@ -775,19 +757,16 @@ async fn oauth_refusals_keep_no_file_and_record_the_readiness_state() {
             .connect(
                 &requests,
                 move |request| match request.route.as_str() {
-                    OAUTH_PROVIDERS if list_refused => {
-                        Some(refusal("assignment_not_current").into())
-                    }
-                    OAUTH_PROVIDERS => Some(oauth_list(&[oauth_entry("github", GITHUB)])),
-                    ACCESS_TOKEN => Some(
+                    OAUTH_PROVIDERS if list_refused => Some(
                         source_response(
-                            status,
-                            reason.map_or(
-                                Value::Null,
-                                |reason| json!({"schemaVersion": 1, "reason": reason}),
-                            ),
+                            "409 Conflict",
+                            json!({"schemaVersion": 1, "reason": "assignment_not_current"}),
                         )
                         .into(),
+                    ),
+                    OAUTH_PROVIDERS => Some(oauth_list(&[oauth_entry("github", GITHUB)])),
+                    ACCESS_TOKEN => Some(
+                        source_response(status, reason.map_or(Value::Null, token_refusal)).into(),
                     ),
                     _ => None,
                 },
@@ -1286,6 +1265,9 @@ async fn narrowed_steps_hide_logins_and_forwarded_logins_follow_the_offer_mode()
 #[tokio::test]
 async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() {
     const BUILDKITE_NAMES: &[&str] = &["BUILDKITE_API_TOKEN", "BUILDKITE_API_TOKEN_FILE"];
+    // The forwarded names of the three providers have a pick; the two retired
+    // services' names are ordinary variables with none.
+    const PROVIDERS: usize = 3;
     let names = [
         "GH_TOKEN",
         "GITLAB_TOKEN",
@@ -1317,7 +1299,6 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
                             ],
                         ),
                     ])),
-                    TOKEN_PROVIDERS => Some(token_services()),
                     ACCESS_TOKEN => Some(match request.body["provider"].as_str().unwrap() {
                         "github" if request.body["side"] == "member" => {
                             refusal("unauthorized").into()
@@ -1338,18 +1319,7 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
                             time::Duration::hours(1),
                             600,
                         ),
-                        "mergify" if request.body["side"] == "member" => {
-                            refusal("unauthorized").into()
-                        }
-                        "mergify" => issued(
-                            "mergify",
-                            TOKEN_ID,
-                            MERGIFY_TOKEN,
-                            2,
-                            time::Duration::hours(1),
-                            600,
-                        ),
-                        "linear" | "buildkite" => refusal("unauthorized").into(),
+                        "linear" => refusal("unauthorized").into(),
                         provider => panic!("unexpected provider {provider}"),
                     }),
                     CREDENTIAL_SOURCES => Some(match pending.lock().unwrap().take() {
@@ -1394,7 +1364,7 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
                         reports.iter().any(|report| {
                             report.body["picks"]
                                 .as_array()
-                                .is_some_and(|picks| picks.len() == names.len())
+                                .is_some_and(|picks| picks.len() == PROVIDERS)
                         })
                     },
                 )
@@ -1402,7 +1372,7 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
                 .find(|report| {
                     report.body["picks"]
                         .as_array()
-                        .is_some_and(|picks| picks.len() == names.len())
+                        .is_some_and(|picks| picks.len() == PROVIDERS)
                 })
                 .unwrap();
                 (complete_report, values)
@@ -1413,7 +1383,9 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
         let pick = |integration, source| {
             json!({
                 "workflowPath": "workflow.yaml",
+                "kind": "integration",
                 "integration": integration,
+                "replacedIntegration": null,
                 "requirement": "any",
                 "ordinal": 0,
                 "step": null,
@@ -1425,15 +1397,13 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
         github["authorizationId"] = AUTHORIZATION_ID.into();
         let mut gitlab = pick("gitlab.com", "credential");
         gitlab["credentialId"] = GRANT_ID.into();
-        let mut mergify = pick("mergify", "token");
-        mergify["credentialId"] = TOKEN_ID.into();
         assert_eq!(
             complete_report.body,
             json!({
-                "schemaVersion": 2,
+                "schemaVersion": 3,
                 "bootId": accepted["bootId"],
                 "assignmentId": assignment_id(offer),
-                "picks": [pick("buildkite", "host"), github, gitlab, pick("linear", "host"), mergify]
+                "picks": [github, gitlab, pick("linear", "host")]
             })
         );
         assert_eq!(
@@ -1442,20 +1412,17 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
                 GITHUB_TOKEN,
                 "synthetic-workflow-gitlab-token",
                 "service-linear",
-                MERGIFY_TOKEN,
+                "service-mergify",
                 "service-buildkite"
             ]
         );
         let asked = requests.matching(ACCESS_TOKEN);
-        for provider in ["github", "mergify"] {
-            assert!(
-                asked
-                    .iter()
-                    .any(|request| request.body["provider"] == provider
-                        && request.body["side"] == "any"),
-                "missing any-side request for {provider}: {asked:?}"
-            );
-        }
+        assert!(
+            asked.iter().any(
+                |request| request.body["provider"] == "github" && request.body["side"] == "any"
+            ),
+            "missing any-side request for github: {asked:?}"
+        );
         release_step_gate(&gate);
         session.finish(offer, "succeeded").await;
         session.wait_for_idle().await;

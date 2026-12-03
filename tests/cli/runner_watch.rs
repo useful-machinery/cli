@@ -378,9 +378,15 @@ pub(super) mod terminal {
     // leaves it with exit 0.
     #[test]
     fn runner_watch_draws_the_overview_and_quits_on_q_having_sent_only_reads() {
-        let screen = watch_overview_and_quit(fixture("valid/overview-response.json"));
+        let screen = watch_overview_and_quit(fixture("valid/overview-cloud-wait-response.json"));
         assert!(screen.row(0).contains("0.83.0"), "{screen:?}");
         assert!(screen.row(3).contains("codex ✓ unverified"), "{screen:?}");
+        assert!(
+            screen
+                .rows()
+                .any(|row| row.contains("Cloud") && row.contains("fetch-dependencies")),
+            "{screen:?}"
+        );
         assert!(screen.row(5).contains("ASSIGNMENTS"), "{screen:?}");
         let selected = screen.cell(6, 1).unwrap();
         assert_eq!(selected.contents(), "▸", "{screen:?}");
@@ -443,12 +449,10 @@ pub(super) mod terminal {
             .unwrap()
             .remove("item");
         overview["assignments"][1]["subject"] = "AUTO-644".into();
-        overview["assignments"][1]["lease"]["timeLeftMilliseconds"] = 51_000.into();
         let mut approval = overview["assignments"][1].clone();
         approval["assignmentId"] = "asn_01k0z6r1w8f4jy2m7q9v3x5abj".into();
         approval["runId"] = "run_01k0z6r1w8f4jy2m7q9v3x5abj".into();
         approval.as_object_mut().unwrap().remove("subject");
-        approval.as_object_mut().unwrap().remove("lease");
         approval["wait"] = json!({"kind": "approval", "step": ["review"]});
         overview["assignments"]
             .as_array_mut()
@@ -472,13 +476,10 @@ pub(super) mod terminal {
             &["last failure network", "attempt 3", "next in 4s"],
         );
         let (working, row) = row_with(&screen, "AUTO-751");
-        assert_facts(
-            &row,
-            &["●", "engineering", "running", "18m", "lease ok 42s"],
-        );
+        assert_facts(&row, &["●", "engineering", "running", "18m"]);
         assert_facts(&screen.row(working + 1), &["build › implement", "+2 more"]);
         let (external, row) = row_with(&screen, "AUTO-644");
-        assert_facts(&row, &["◌", "waiting", "lease renewing 51s"]);
+        assert_facts(&row, &["◌", "waiting"]);
         assert!(!row.contains('●'), "{row:?}");
         assert_facts(
             &screen.row(external + 1),
@@ -572,8 +573,10 @@ pub(super) mod terminal {
     fn runner_watch_recent_entry_keeps_the_result_and_duration_when_narrow() {
         let mut answer = overview_document();
         let mut recent = answer["overview"]["recentAssignments"][2].take();
+        let cause = "runner_session_shutdown";
         recent["subject"] = "AUTO-733".into();
         recent["workflowPath"] = "workflows/engineering.yaml".into();
+        recent["interruptionCause"] = cause.into();
         recent["heldMilliseconds"] = 41_000.into();
         answer["overview"]["recentAssignments"] = json!([recent]);
 
@@ -582,10 +585,10 @@ pub(super) mod terminal {
         let mut terminal = watch.spawn_at(20, 64);
         wait_until_watching(&mut terminal, &server);
         let narrow = terminal.wait_for("recent interruption cause", |screen| {
-            screen.contains("execution_lease_expired") && screen.contains("?")
+            screen.contains(cause) && screen.contains("?")
         });
         let (_, row) = row_with(&narrow, "AUTO-733");
-        assert_facts(&row, &["interrupted", "execution_lease_expired", "41s"]);
+        assert_facts(&row, &["interrupted", cause, "41s"]);
         assert!(!row.contains("engineering"), "{row:?}");
         terminal.record_screen();
 
@@ -601,7 +604,7 @@ pub(super) mod terminal {
         });
         let (_, row) = row_with(&side_by_side, "AUTO-733");
         assert_facts(&row, &["engineering", "interrupted", "41s"]);
-        assert!(!row.contains("execution_lease_expired"), "{row:?}");
+        assert!(!row.contains(cause), "{row:?}");
         terminal.press(b"q");
         finish(terminal, 0);
     }

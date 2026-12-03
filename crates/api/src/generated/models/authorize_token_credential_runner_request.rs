@@ -15,17 +15,23 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// AuthorizeTokenCredentialRunnerRequest : The runner an owner authorizes to use one token credential.
+/// AuthorizeTokenCredentialRunnerRequest : The runner or pool an owner authorizes to use one token credential. Supply exactly one target.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizeTokenCredentialRunnerRequest {
     /// A runner registration of an organization the token may be authorized in.
-    #[serde(rename = "runnerId")]
-    pub runner_id: String,
+    #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// A pool of an organization the token may be authorized in.
+    #[serde(rename = "runnerPoolId", skip_serializing_if = "Option::is_none")]
+    pub runner_pool_id: Option<String>,
 }
 
 impl AuthorizeTokenCredentialRunnerRequest {
-    /// The runner an owner authorizes to use one token credential.
-    pub fn new(runner_id: String) -> AuthorizeTokenCredentialRunnerRequest {
-        AuthorizeTokenCredentialRunnerRequest { runner_id }
+    /// The runner or pool an owner authorizes to use one token credential. Supply exactly one target.
+    pub fn new() -> AuthorizeTokenCredentialRunnerRequest {
+        AuthorizeTokenCredentialRunnerRequest {
+            runner_id: None,
+            runner_pool_id: None,
+        }
     }
 }

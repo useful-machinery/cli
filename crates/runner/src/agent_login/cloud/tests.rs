@@ -9,7 +9,6 @@ use crate::runner_http::test_server::{self, RecordedRequest};
 
 const AGENT_LOGIN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-const INTEGRATION_TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
 const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
 const MATERIAL: &str = r#"{"tokens":{"access_token":"sentinel-agent-login-material"}}"#;
 
@@ -227,15 +226,27 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
         })
     };
     let at = OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap();
-    let used = |outcome| Some(LastUse { outcome, at });
+    let used = |outcome| {
+        Some(LastUse {
+            outcome,
+            at,
+            resets_at: None,
+        })
+    };
+    let exhausted = Some(LastUse {
+        outcome: UseOutcome::Exhausted,
+        at,
+        resets_at: Some(at + time::Duration::hours(1)),
+    });
     let at = Some("2026-11-12T02:20:00Z");
-    for (installed, state, last_use, stated, stated_at) in [
+    for (installed, state, last_use, stated, stated_at, stated_reset) in [
         (
             installed(),
             Some(AgentLoginState::Ready),
             used(UseOutcome::Refused),
             Some("refused"),
             at,
+            None,
         ),
         (
             installed(),
@@ -243,20 +254,53 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
             used(UseOutcome::Accepted),
             Some("accepted"),
             at,
+            None,
         ),
-        (installed(), Some(AgentLoginState::Ready), None, None, None),
+        (
+            installed(),
+            Some(AgentLoginState::Ready),
+            exhausted,
+            Some("exhausted"),
+            at,
+            Some("2026-11-12T03:20:00Z"),
+        ),
+        (
+            installed(),
+            Some(AgentLoginState::Ready),
+            used(UseOutcome::Exhausted),
+            Some("exhausted"),
+            at,
+            None,
+        ),
+        (
+            installed(),
+            Some(AgentLoginState::Ready),
+            None,
+            None,
+            None,
+            None,
+        ),
         (
             installed(),
             Some(AgentLoginState::StaleGeneration),
-            used(UseOutcome::Refused),
+            exhausted,
+            None,
             None,
             None,
         ),
-        (installed(), None, used(UseOutcome::Refused), None, None),
+        (
+            installed(),
+            None,
+            used(UseOutcome::Refused),
+            None,
+            None,
+            None,
+        ),
         (
             None,
             Some(AgentLoginState::Ready),
             used(UseOutcome::Refused),
+            None,
             None,
             None,
         ),
@@ -289,6 +333,11 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
         assert_eq!(
             entry.get("lastUseAt").and_then(serde_json::Value::as_str),
             stated_at,
+            "{entry}"
+        );
+        assert_eq!(
+            entry.get("resetsAt").and_then(serde_json::Value::as_str),
+            stated_reset,
             "{entry}"
         );
         assert_eq!(entry.get("state").is_some(), state.is_some(), "{entry}");
@@ -478,6 +527,279 @@ fn answer_grant_token(
     result
 }
 
+fn secret_fixture(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/../../tests/fixtures/runner-credential-secret/v1/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+fn secret_request(side: IntegrationAs) -> SecretRequest {
+    let request: serde_json::Value = serde_json::from_str(&secret_fixture("request.json")).unwrap();
+    SecretRequest {
+        boot_id: request["bootId"].as_str().unwrap().to_owned(),
+        assignment_id: request["assignmentId"].as_str().unwrap().to_owned(),
+        key: "DEPLOY_KEY".to_owned(),
+        side,
+    }
+}
+
+fn answer_secret(
+    status: &str,
+    body: &str,
+    side: IntegrationAs,
+) -> Result<IssuedSecret, SecretFailure> {
+    let (endpoint, _request, server) =
+        test_server::respond_once(status, &test_server::broker_headers("", body), body);
+    let answer = client(&endpoint).secret(&secret_request(side));
+    server.join().unwrap();
+    answer
+}
+
+#[test]
+fn a_secret_request_posts_the_pinned_body_and_reads_the_issued_secret() {
+    let issued = secret_fixture("issued.json");
+    let (endpoint, request, server) =
+        test_server::respond_once("200 OK", &test_server::broker_headers("", &issued), &issued);
+    let secret = client(&endpoint)
+        .secret(&secret_request(IntegrationAs::Any))
+        .unwrap();
+    let request = request.recv().unwrap();
+    server.join().unwrap();
+    assert!(
+        request
+            .head
+            .starts_with("POST /v1/runner/credentials/secret HTTP/1.1\r\n")
+    );
+    assert_eq!(
+        header(&request, "authorization"),
+        Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&secret_fixture("request.json")).unwrap(),
+    );
+    assert_eq!(secret.key, "DEPLOY_KEY");
+    assert_eq!(secret.side, IssuedTokenSide::Member);
+    assert_eq!(secret.secret_id, "itk_00000000000000000000000001");
+    assert_eq!(secret.version, 2);
+    assert_eq!(secret.value.as_bytes(), b"test");
+    assert_eq!(
+        secret.expires_at,
+        OffsetDateTime::from_unix_timestamp(1_794_607_200).unwrap()
+    );
+    assert_eq!(secret.refresh_after, Duration::from_secs(300));
+}
+
+fn secret_route_refusal(reason: &str) -> String {
+    format!(r#"{{"schemaVersion": 1, "reason": "{reason}"}}"#)
+}
+
+#[test]
+fn a_secret_refusal_names_the_reason_or_refuses_an_invalid_answer() {
+    let pinned = secret_fixture("refusal.json");
+    assert_eq!(
+        answer_secret("409 Conflict", &pinned, IntegrationAs::Any).unwrap_err(),
+        SecretFailure::Refused(SecretRefusal::NeedsAttention),
+    );
+    for (reason, refusal) in [
+        ("unauthorized", SecretRefusal::Unauthorized),
+        ("revoked", SecretRefusal::Revoked),
+        (
+            "assignment_not_current",
+            SecretRefusal::AssignmentNotCurrent,
+        ),
+        ("unavailable", SecretRefusal::Unavailable),
+    ] {
+        assert_eq!(
+            answer_secret(
+                "409 Conflict",
+                &secret_route_refusal(reason),
+                IntegrationAs::Any
+            )
+            .unwrap_err(),
+            SecretFailure::Refused(refusal),
+        );
+    }
+    for body in [
+        secret_route_refusal("provider_unavailable"),
+        // A credential reason accompanies `needs_attention` and nothing else, and a
+        // secret's is `expired` alone.
+        secret_route_refusal("needs_attention"),
+        pinned.replace("needs_attention", "revoked"),
+        pinned.replace("expired", "exhausted"),
+        pinned.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 2"#),
+        pinned.replace(
+            r#""reason": "needs_attention""#,
+            r#""reason": "needs_attention", "other": true"#,
+        ),
+    ] {
+        assert_eq!(
+            answer_secret("409 Conflict", &body, IntegrationAs::Any).unwrap_err(),
+            SecretFailure::Cloud(CloudFailure::InvalidResponse),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        answer_secret("404 Not Found", "", IntegrationAs::Any).unwrap_err(),
+        SecretFailure::NoRoute
+    );
+}
+
+fn provider_key_request(side: IntegrationAs) -> GrantTokenRequest {
+    let request: serde_json::Value =
+        serde_json::from_str(&secret_fixture("provider-key-request.json")).unwrap();
+    GrantTokenRequest {
+        boot_id: request["bootId"].as_str().unwrap().to_owned(),
+        assignment_id: request["assignmentId"].as_str().unwrap().to_owned(),
+        provider: GrantProvider::token_service("anthropic").unwrap(),
+        side,
+    }
+}
+
+fn answer_provider_key(
+    status: &str,
+    body: &str,
+    side: IntegrationAs,
+) -> Result<IssuedToken, GrantTokenFailure> {
+    let (endpoint, _request, server) =
+        test_server::respond_once(status, &test_server::broker_headers("", body), body);
+    let answer = client(&endpoint).grant_token(&provider_key_request(side));
+    server.join().unwrap();
+    answer
+}
+
+// A coding agent's key is asked over the route that issues a secret, named by its key
+// service and never by a key, and is read as that service's integration token.
+#[test]
+fn a_key_service_request_posts_its_provider_to_the_secret_route_and_reads_the_issued_key() {
+    let issued = secret_fixture("issued-provider-key.json");
+    let (endpoint, request, server) =
+        test_server::respond_once("200 OK", &test_server::broker_headers("", &issued), &issued);
+    let key = client(&endpoint)
+        .grant_token(&provider_key_request(IntegrationAs::Any))
+        .unwrap();
+    let request = request.recv().unwrap();
+    server.join().unwrap();
+    assert!(
+        request
+            .head
+            .starts_with("POST /v1/runner/credentials/secret HTTP/1.1\r\n")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&secret_fixture("provider-key-request.json"))
+            .unwrap(),
+    );
+    assert_eq!(
+        key.issuer,
+        Issuer::IntegrationToken("itk_00000000000000000000000002".to_owned())
+    );
+    assert_eq!(key.side, IssuedTokenSide::Org);
+    assert_eq!(key.generation, 2);
+    assert_eq!(key.access_token.as_bytes(), b"test");
+    assert_eq!(key.refresh_after, Duration::from_secs(300));
+}
+
+#[test]
+fn a_key_service_refusal_maps_to_the_token_failure_and_names_why_a_key_needs_attention() {
+    for (body, failure) in [
+        (
+            secret_fixture("provider-key-refusal.json"),
+            GrantTokenFailure::NeedsAttention(CredentialReason::Exhausted),
+        ),
+        (
+            secret_fixture("provider-key-refusal.json").replace("exhausted", "refused"),
+            GrantTokenFailure::NeedsAttention(CredentialReason::Refused),
+        ),
+        (
+            secret_route_refusal("unauthorized"),
+            GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized),
+        ),
+        (
+            secret_route_refusal("revoked"),
+            GrantTokenFailure::Refused(GrantTokenRefusal::Revoked),
+        ),
+        (
+            secret_route_refusal("assignment_not_current"),
+            GrantTokenFailure::Refused(GrantTokenRefusal::AssignmentNotCurrent),
+        ),
+        (
+            secret_route_refusal("unavailable"),
+            GrantTokenFailure::Refused(GrantTokenRefusal::ProviderUnavailable),
+        ),
+        (
+            secret_route_refusal("needs_attention"),
+            GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
+        ),
+    ] {
+        assert_eq!(
+            answer_provider_key("409 Conflict", &body, IntegrationAs::Any).unwrap_err(),
+            failure,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        answer_provider_key("404 Not Found", "", IntegrationAs::Any).unwrap_err(),
+        GrantTokenFailure::NoRoute
+    );
+}
+
+// A secret's answer cannot satisfy a key request, nor a key's a secret request.
+#[test]
+fn a_secret_route_answer_must_carry_the_discriminator_that_was_asked() {
+    let secret = secret_fixture("issued.json");
+    let key = secret_fixture("issued-provider-key.json");
+    for body in [
+        secret.clone(),
+        key.replace("anthropic", "openai"),
+        key.replace("itk_", "pgr_"),
+        key.replace(r#""version": 2"#, r#""version": 0"#),
+        key.replace(r#""tokenId""#, r#""secretId""#),
+    ] {
+        assert_eq!(
+            answer_provider_key("200 OK", &body, IntegrationAs::Any).unwrap_err(),
+            GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        answer_provider_key("200 OK", &key, IntegrationAs::Member).unwrap_err(),
+        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
+    );
+    assert_eq!(
+        answer_secret("200 OK", &key, IntegrationAs::Any).unwrap_err(),
+        SecretFailure::Cloud(CloudFailure::InvalidResponse),
+    );
+}
+
+#[test]
+fn a_secret_answer_must_match_the_requested_key_and_side_and_the_closed_schema() {
+    let valid = secret_fixture("issued.json");
+    for (body, side) in [
+        (
+            valid.replace("DEPLOY_KEY", "SIGNING_KEY"),
+            IntegrationAs::Any,
+        ),
+        (valid.clone(), IntegrationAs::Org),
+        (
+            valid.replace(r#""version": 2"#, r#""version": 0"#),
+            IntegrationAs::Any,
+        ),
+        (
+            valid.replace(r#""version": 2"#, r#""version": 2, "other": true"#),
+            IntegrationAs::Any,
+        ),
+        (valid.replace("itk_", "pgr_"), IntegrationAs::Any),
+    ] {
+        assert_eq!(
+            answer_secret("200 OK", &body, side).unwrap_err(),
+            SecretFailure::Cloud(CloudFailure::InvalidResponse),
+        );
+    }
+}
+
 #[test]
 fn a_grant_token_request_posts_the_pinned_body_and_reads_the_issued_token() {
     let issued = grant_token_fixture("issued.json");
@@ -543,12 +865,11 @@ fn a_grant_token_refusal_yields_exactly_the_reason_cloud_names() {
             &pinned
         )
         .unwrap_err(),
-        GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)
+        GrantTokenFailure::NeedsAttention(CredentialReason::Expired)
     );
     for (reason, refusal) in [
         ("unauthorized", GrantTokenRefusal::Unauthorized),
         ("revoked", GrantTokenRefusal::Revoked),
-        ("needs_attention", GrantTokenRefusal::NeedsAttention),
         (
             "provider_unavailable",
             GrantTokenRefusal::ProviderUnavailable,
@@ -558,7 +879,7 @@ fn a_grant_token_refusal_yields_exactly_the_reason_cloud_names() {
             GrantTokenRefusal::AssignmentNotCurrent,
         ),
     ] {
-        let body = format!(r#"{{"schemaVersion":1,"reason":"{reason}"}}"#);
+        let body = format!(r#"{{"schemaVersion":2,"reason":"{reason}"}}"#);
         assert_eq!(
             answer_grant_token(
                 "409 Conflict",
@@ -569,16 +890,46 @@ fn a_grant_token_refusal_yields_exactly_the_reason_cloud_names() {
             GrantTokenFailure::Refused(refusal)
         );
     }
-    let unknown = r#"{"schemaVersion":1,"reason":"reconnect_required"}"#;
-    assert_eq!(
-        answer_grant_token(
+    for (label, reason) in [
+        ("refused", CredentialReason::Refused),
+        ("exhausted", CredentialReason::Exhausted),
+        ("scope_missing", CredentialReason::ScopeMissing),
+        (
+            "unverified_authority",
+            CredentialReason::UnverifiedAuthority,
+        ),
+    ] {
+        let body = format!(
+            r#"{{"schemaVersion":2,"reason":"needs_attention","credentialReason":"{label}"}}"#
+        );
+        let failure = answer_grant_token(
             "409 Conflict",
-            &test_server::broker_headers("", unknown),
-            unknown
+            &test_server::broker_headers("", &body),
+            &body,
         )
-        .unwrap_err(),
-        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
-    );
+        .unwrap_err();
+        assert_eq!(failure, GrantTokenFailure::NeedsAttention(reason));
+        assert_eq!(failure.refusal(), Some(GrantTokenRefusal::NeedsAttention));
+    }
+    for invalid in [
+        r#"{"schemaVersion":2,"reason":"reconnect_required"}"#,
+        r#"{"schemaVersion":2,"reason":"needs_attention"}"#,
+        r#"{"schemaVersion":2,"reason":"needs_attention","credentialReason":"unknown"}"#,
+        r#"{"schemaVersion":2,"reason":"revoked","credentialReason":"expired"}"#,
+        r#"{"schemaVersion":2,"reason":"revoked","credentialReason":null}"#,
+        r#"{"schemaVersion":1,"reason":"revoked"}"#,
+    ] {
+        assert_eq!(
+            answer_grant_token(
+                "409 Conflict",
+                &test_server::broker_headers("", invalid),
+                invalid
+            )
+            .unwrap_err(),
+            GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -917,103 +1268,6 @@ fn a_token_request_for_a_configured_provider_names_its_id_and_reads_only_its_ans
     );
 }
 
-fn answer_token_services(
-    status: &str,
-    headers: &str,
-    body: &str,
-) -> Result<Vec<ListedProvider>, GrantProvidersFailure> {
-    let (endpoint, _request, server) = test_server::respond_once(status, headers, body);
-    let result = client(&endpoint).token_services(&grant_providers_request());
-    server.join().unwrap();
-    result
-}
-
-#[test]
-fn a_token_service_list_request_posts_the_pinned_body_and_reads_each_token_service() {
-    let pinned = grant_providers_fixture("token-services.json");
-    let (endpoint, request, server) =
-        test_server::respond_once("200 OK", &test_server::broker_headers("", &pinned), &pinned);
-
-    let services = client(&endpoint)
-        .token_services(&grant_providers_request())
-        .unwrap();
-
-    let request = request.recv().unwrap();
-    server.join().unwrap();
-    assert!(
-        request
-            .head
-            .starts_with("POST /v1/runner/credentials/token-providers HTTP/1.1\r\n")
-    );
-    assert_eq!(
-        header(&request, "authorization"),
-        Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
-        serde_json::from_str::<serde_json::Value>(&grant_providers_fixture("request.json"))
-            .unwrap()
-    );
-    assert_eq!(
-        services,
-        [
-            listed("mergify", "MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"),
-            listed(
-                "buildkite",
-                "BUILDKITE_API_TOKEN",
-                "BUILDKITE_API_TOKEN_FILE"
-            ),
-        ]
-    );
-}
-
-#[test]
-fn a_token_service_list_is_no_route_assignment_not_current_or_invalid_as_cloud_answers_it() {
-    assert_eq!(
-        answer_token_services("404 Not Found", "", ""),
-        Err(GrantProvidersFailure::NoRoute)
-    );
-    let refusal = grant_providers_fixture("refusal.json");
-    assert_eq!(
-        answer_token_services(
-            "409 Conflict",
-            &test_server::broker_headers("", &refusal),
-            &refusal
-        ),
-        Err(GrantProvidersFailure::AssignmentNotCurrent)
-    );
-    assert_eq!(
-        answer_token_services("503 Service Unavailable", "", ""),
-        Err(GrantProvidersFailure::Cloud(CloudFailure::Status(503)))
-    );
-
-    let valid = grant_providers_fixture("token-services.json");
-    let mut bodies = vec![
-        valid.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 2"#),
-        valid.replace(
-            r#""provider": "mergify","#,
-            r#""provider": "mergify", "integrationTokenId": "x","#,
-        ),
-        // A repeated id.
-        valid.replace(r#""provider": "buildkite""#, r#""provider": "mergify""#),
-    ];
-    // An id of the runner's three is never a token service.
-    for id in ["github", "gitlab.com", "linear"] {
-        bodies.push(valid.replace(
-            r#""provider": "buildkite""#,
-            &format!(r#""provider": "{id}""#),
-        ));
-    }
-    for body in &bodies {
-        assert_ne!(*body, valid);
-        assert_eq!(
-            answer_token_services("200 OK", &test_server::broker_headers("", body), body),
-            Err(GrantProvidersFailure::Cloud(CloudFailure::InvalidResponse)),
-            "{body}"
-        );
-    }
-}
-
 fn answer_credential_providers(
     status: &str,
     headers: &str,
@@ -1061,17 +1315,6 @@ fn a_credential_provider_list_request_posts_the_pinned_body_and_reads_every_row(
                 "linear",
                 "USEFUL_LINEAR_ACCESS_TOKEN",
                 "USEFUL_LINEAR_ACCESS_TOKEN_FILE"
-            ),
-            listed("mergify", "MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"),
-            listed(
-                "buildkite",
-                "BUILDKITE_API_TOKEN",
-                "BUILDKITE_API_TOKEN_FILE"
-            ),
-            listed(
-                "cloudflare",
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_API_TOKEN_FILE"
             ),
         ]
     );
@@ -1123,13 +1366,13 @@ fn a_credential_provider_list_is_no_route_assignment_not_current_or_invalid_as_c
         valid.replace(r#""schemaVersion": 1"#, r#""schemaVersion": 2"#),
         // An unknown member.
         valid.replace(
-            r#""provider": "mergify","#,
-            r#""provider": "mergify", "kind": "token_service","#,
+            r#""provider": "github","#,
+            r#""provider": "github", "kind": "oauth","#,
         ),
         // A repeated id.
-        valid.replace(r#""provider": "buildkite""#, r#""provider": "mergify""#),
+        valid.replace(r#""provider": "linear""#, r#""provider": "github""#),
         // An id that is not a provider id.
-        valid.replace(r#""provider": "buildkite""#, r#""provider": "Buildkite""#),
+        valid.replace(r#""provider": "github""#, r#""provider": "GitHub""#),
     ];
     for body in &bodies {
         assert_ne!(*body, valid);
@@ -1139,91 +1382,6 @@ fn a_credential_provider_list_is_no_route_assignment_not_current_or_invalid_as_c
             "{body}"
         );
     }
-}
-
-#[test]
-fn a_token_request_for_a_token_service_reads_only_an_integration_tokens_answer() {
-    let mergify = GrantTokenRequest {
-        provider: GrantProvider::token_service("mergify").unwrap(),
-        side: IntegrationAs::Org,
-        ..grant_token_request()
-    };
-    let issued = grant_token_fixture("issued-integration-token.json");
-    let (endpoint, request, server) =
-        test_server::respond_once("200 OK", &test_server::broker_headers("", &issued), &issued);
-
-    let token = client(&endpoint).grant_token(&mergify).unwrap();
-
-    let request = request.recv().unwrap();
-    server.join().unwrap();
-    let mut expected =
-        serde_json::from_str::<serde_json::Value>(&grant_token_fixture("request.json")).unwrap();
-    expected["provider"] = "mergify".into();
-    expected["side"] = "org".into();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
-        expected
-    );
-    assert_eq!(
-        token.issuer,
-        Issuer::IntegrationToken(INTEGRATION_TOKEN_ID.to_owned())
-    );
-    assert_eq!(token.side, IssuedTokenSide::Org);
-    assert_eq!(token.generation, 2);
-    assert_eq!(
-        token.access_token.as_bytes(),
-        b"synthetic-integration-token"
-    );
-
-    // A grant's ID is not a token service's.
-    let grant = issued.replace(INTEGRATION_TOKEN_ID, GRANT_ID);
-    let (endpoint, _request, server) =
-        test_server::respond_once("200 OK", &test_server::broker_headers("", &grant), &grant);
-    assert_eq!(
-        client(&endpoint).grant_token(&mergify).unwrap_err(),
-        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
-    );
-    server.join().unwrap();
-
-    // And an integration token's ID is no other provider's.
-    let integration = grant_token_fixture("issued.json").replace(GRANT_ID, INTEGRATION_TOKEN_ID);
-    assert_eq!(
-        answer_grant_token(
-            "200 OK",
-            &test_server::broker_headers("", &integration),
-            &integration
-        )
-        .unwrap_err(),
-        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
-    );
-    let example = GrantTokenRequest {
-        provider: GrantProvider::listed("example").unwrap(),
-        ..grant_token_request()
-    };
-    let configured = integration.replace(r#""provider": "gitlab.com""#, r#""provider": "example""#);
-    let (endpoint, _request, server) = test_server::respond_once(
-        "200 OK",
-        &test_server::broker_headers("", &configured),
-        &configured,
-    );
-    assert_eq!(
-        client(&endpoint).grant_token(&example).unwrap_err(),
-        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
-    );
-    server.join().unwrap();
-
-    // The runner's three are never token services, and a token service is
-    // never a configured provider of the same id.
-    for id in ["github", "gitlab.com", "linear", "Mergify", ""] {
-        assert_eq!(GrantProvider::token_service(id), None, "{id}");
-    }
-    assert_ne!(
-        GrantProvider::token_service("mergify"),
-        GrantProvider::listed("mergify")
-    );
-    let service = GrantProvider::token_service("mergify").unwrap();
-    assert_eq!(service.cloud_id(), "mergify");
-    assert_eq!(service.agent_login_provider(), None);
 }
 
 /// What `request` is answered with `body`.
@@ -1278,26 +1436,49 @@ fn a_grant_token_answer_requires_a_concrete_side_matching_its_issuer() {
 }
 
 #[test]
-fn an_integration_token_answer_can_name_either_side_and_must_match_a_specific_request() {
+fn only_a_configured_oauth_provider_can_answer_with_an_organization_grant() {
+    let issued = grant_token_fixture("issued-organization-credential.json");
     let mut request = GrantTokenRequest {
-        provider: GrantProvider::token_service("mergify").unwrap(),
+        provider: GrantProvider::listed("jira").unwrap(),
         ..grant_token_request()
     };
-    let org = grant_token_fixture("issued-integration-token.json");
-    let member = org.replace(r#""side": "org""#, r#""side": "member""#);
-    assert_eq!(
-        answer_token_request(&request, &org).unwrap().side,
-        IssuedTokenSide::Org
-    );
-    assert_eq!(
-        answer_token_request(&request, &member).unwrap().side,
-        IssuedTokenSide::Member
-    );
+    let issuer_id = "pgr_01k0z6r1w8f4jy2m7q9v3x5abd";
+    for side in [IntegrationAs::Any, IntegrationAs::Org] {
+        request.side = side;
+        let token = answer_token_request(&request, &issued).unwrap();
+        assert_eq!(token.issuer, Issuer::Grant(issuer_id.to_owned()));
+        assert_eq!(token.side, IssuedTokenSide::Org);
+        assert_eq!(token.generation, 2);
+        assert_eq!(
+            token.access_token.as_bytes(),
+            b"synthetic-organization-credential"
+        );
+    }
     request.side = IntegrationAs::Member;
+    let invalid = GrantTokenFailure::Cloud(CloudFailure::InvalidResponse);
     assert_eq!(
-        answer_token_request(&request, &org).unwrap_err(),
-        GrantTokenFailure::Cloud(CloudFailure::InvalidResponse)
+        answer_token_request(&request, &issued).unwrap_err(),
+        invalid
     );
+
+    request.side = IntegrationAs::Any;
+    let connection = issued.replace(issuer_id, CONNECTION_AUTHORIZATION_ID);
+    assert_eq!(
+        answer_token_request(&request, &connection).unwrap_err(),
+        invalid
+    );
+    for provider in ["github", "gitlab.com", "linear"] {
+        request.provider = GrantProvider::listed(provider).unwrap();
+        let answer = issued.replace(
+            r#""provider": "jira""#,
+            &format!(r#""provider": "{provider}""#),
+        );
+        assert_eq!(
+            answer_token_request(&request, &answer).unwrap_err(),
+            invalid,
+            "{provider}"
+        );
+    }
 }
 
 #[test]
@@ -1328,7 +1509,7 @@ fn a_github_answer_is_read_as_issued_under_the_connection_authorization_or_grant
         Issuer::Grant(GRANT_ID.to_owned())
     );
     // An ID of neither kind is not `github`'s.
-    for id in [INTEGRATION_TOKEN_ID, AGENT_LOGIN, "cna_short"] {
+    for id in ["itk_01k0z6r1w8f4jy2m7q9v3x5abc", AGENT_LOGIN, "cna_short"] {
         assert_eq!(
             answer_token_request(&github, &issued_for("github", id)).unwrap_err(),
             GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
@@ -1369,32 +1550,20 @@ fn a_connection_authorizations_answer_is_invalid_for_any_provider_but_github() {
             "{id}"
         );
     }
-    // A token service's answer names an integration token and nothing else.
-    let mergify = GrantTokenRequest {
-        provider: GrantProvider::token_service("mergify").unwrap(),
-        ..grant_token_request()
-    };
-    let integration = grant_token_fixture("issued-integration-token.json");
-    for id in [GRANT_ID, CONNECTION_AUTHORIZATION_ID] {
-        assert_eq!(
-            answer_token_request(&mergify, &integration.replace(INTEGRATION_TOKEN_ID, id))
-                .unwrap_err(),
-            GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
-            "{id}"
-        );
-    }
 }
 
 const BOOT: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abe";
 const ASSIGNMENT: &str = "asn_01k0z6r1w8f4jy2m7q9v3x5abc";
 
 const CREDENTIAL_PICKS_FIXTURE: &str =
-    include_str!("../../../../../tests/fixtures/runner-credential-sources/v2/request.json");
+    include_str!("../../../../../tests/fixtures/runner-credential-sources/v3/request.json");
 
 fn credential_picks_request() -> CredentialPicksRequest {
     let installation = |path: &str, requirement| CredentialPick {
         workflow_path: Some(path.to_owned()),
+        kind: CredentialPickKind::Integration,
         integration: "github".to_owned(),
+        replaced_integration: None,
         requirement: Some(requirement),
         ordinal: 0,
         step: None,
@@ -1411,7 +1580,9 @@ fn credential_picks_request() -> CredentialPicksRequest {
             installation("release.yaml", IntegrationAs::Org),
             CredentialPick {
                 workflow_path: Some("build.yaml".to_owned()),
+                kind: CredentialPickKind::Integration,
                 integration: "github".to_owned(),
+                replaced_integration: None,
                 requirement: Some(IntegrationAs::Any),
                 ordinal: 1,
                 step: Some("write".to_owned()),
@@ -1419,6 +1590,19 @@ fn credential_picks_request() -> CredentialPicksRequest {
                     credential_id: Some(GRANT_ID.to_owned()),
                 },
                 reason: Some(CredentialPickReason::PreferredCredentialAvailable),
+            },
+            CredentialPick {
+                workflow_path: Some("build.yaml".to_owned()),
+                kind: CredentialPickKind::Secret,
+                integration: "GH_TOKEN".to_owned(),
+                replaced_integration: Some("github".to_owned()),
+                requirement: Some(IntegrationAs::Any),
+                ordinal: 0,
+                step: None,
+                source: CredentialPickSource::Secret {
+                    credential_id: "itk_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                },
+                reason: None,
             },
         ],
     }
@@ -1452,11 +1636,9 @@ fn a_credential_source_report_posts_the_closed_body_and_a_204_records_it() {
         Some(format!("Bearer {}", test_credential().bearer_value()).as_str())
     );
     assert_eq!(header(&request, "content-type"), Some("application/json"));
-    let expected: String = CREDENTIAL_PICKS_FIXTURE
-        .lines()
-        .map(|line| line.trim().replace("\": ", "\":"))
-        .collect();
-    assert_eq!(request.body, expected);
+    let expected: serde_json::Value = serde_json::from_str(CREDENTIAL_PICKS_FIXTURE).unwrap();
+    let actual: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(actual, expected);
 }
 
 #[test]

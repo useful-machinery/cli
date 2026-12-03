@@ -14,11 +14,11 @@ use crate::exit_code::ExitCode;
 
 /// The options of a leaf that starts an authorization session, whose `--json` writes one
 /// document per state.
-pub(super) type Options =
+pub(in crate::cli::org) type Options =
     CommonArgs<super::super::super::StreamingJson, PrincipalAuthenticationArgs>;
 
 /// The provider operations used while starting, observing or removing a connection.
-pub(super) trait Provider: Sized {
+pub(in crate::cli::org) trait Provider: Sized {
     const NAME: &'static str;
     const AUTHORIZATION_CONTEXT: &'static str;
     const LIFECYCLE_CONTEXT: &'static str;
@@ -80,7 +80,7 @@ struct Recovery {
 /// Starts an authorization session in `organization`, connecting a new workspace, or with
 /// `connection` reauthorizing that connection, and waits for it up to `timeout` unless
 /// `--no-wait` was given.
-pub(super) fn authorize<P: Provider>(
+pub(super) fn authorize<P: Provider + 'static>(
     deployment: Deployment,
     options: Options,
     organization: String,
@@ -88,6 +88,30 @@ pub(super) fn authorize<P: Provider>(
     start_options: P::StartOptions,
     no_wait: bool,
     timeout: Option<Duration>,
+) -> super::super::super::CommandResult {
+    authorize_with_stop::<P>(
+        deployment,
+        options,
+        organization,
+        connection,
+        start_options,
+        (no_wait, timeout),
+        status_output::<P>,
+    )
+}
+
+/// Starts and observes a consent with recovery output for its command.
+pub(in crate::cli::org) fn authorize_with_stop<P: Provider>(
+    deployment: Deployment,
+    options: Options,
+    organization: String,
+    connection: Option<String>,
+    start_options: P::StartOptions,
+    (no_wait, timeout): (bool, Option<Duration>),
+    stop_output: impl Fn(&Deployment, &str, &str, Option<&str>, bool) -> anyhow::Result<()>
+    + Clone
+    + Send
+    + 'static,
 ) -> super::super::super::CommandResult {
     let key = useful_support::generate_idempotency_key()
         .with_context(|| format!("generate {} authorization request key", P::NAME))?;
@@ -100,8 +124,17 @@ pub(super) fn authorize<P: Provider>(
     let signal_deployment = deployment.clone();
     let signal_organization = organization.clone();
     let json = options.json;
-    let timeout_deployment = signal_deployment.clone();
-    let timeout_organization = signal_organization.clone();
+    let report_stop = move |signal, recovery: &Recovery| {
+        stop_output(
+            &signal_deployment,
+            &signal_organization,
+            stop_outcome(signal),
+            recovery.session.as_deref(),
+            json,
+        )?;
+        Ok(signal)
+    };
+    let report_timeout = report_stop.clone();
     super::super::super::execute_mutation_with_signals_and_deferred_timeout(
         P::AUTHORIZATION_CONTEXT,
         recovery,
@@ -158,21 +191,9 @@ pub(super) fn authorize<P: Provider>(
             if !snapshot.dispatched {
                 return Ok(signal);
             }
-            stopped::<P>(
-                &signal_deployment,
-                &signal_organization,
-                &snapshot.recovery,
-                signal,
-                json,
-            )
+            report_stop(signal, &snapshot.recovery)
         },
-        {
-            let d = timeout_deployment;
-            let org = timeout_organization;
-            move |snapshot| {
-                stopped::<P>(&d, &org, &snapshot.recovery, ExitCode::GeneralFailure, json)
-            }
-        },
+        move |snapshot| report_timeout(ExitCode::GeneralFailure, &snapshot.recovery),
     )
 }
 
@@ -182,23 +203,6 @@ fn finish<R>(
 ) -> super::super::super::CommandResult {
     super::super::super::complete_operation(control, || output().map_err(Into::into))
 }
-fn stopped<P: Provider>(
-    d: &Deployment,
-    org: &str,
-    recovery: &Recovery,
-    signal: ExitCode,
-    json: bool,
-) -> super::super::super::CommandResult {
-    status_output::<P>(
-        d,
-        org,
-        stop_outcome(signal),
-        recovery.session.as_deref(),
-        json,
-    )?;
-    Ok(signal)
-}
-
 fn stop_outcome(signal: ExitCode) -> &'static str {
     if signal == ExitCode::GeneralFailure {
         "timed_out"

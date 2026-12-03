@@ -1,7 +1,7 @@
 //! The names `useful account credential list` and `show` print for the account each grant is held
 //! for: an organization by its slug, a linked identity by its email or subject.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 
 use useful_api::{
@@ -38,22 +38,18 @@ pub(super) fn named(
     })
 }
 
-/// The slug of each organization a native grant of `grants` is for, where the member's
-/// organization read resolves it; the grant's account is printed by ID otherwise.
-pub(super) fn organization_slugs(
+/// The slug of each named organization the member can read. Output uses the ID when
+/// the member's organization read fails.
+pub(super) fn organization_slugs<'a>(
     api: &MemberGrantApi,
-    grants: &[MemberGrant],
+    organization_ids: impl IntoIterator<Item = &'a str>,
 ) -> BTreeMap<String, String> {
+    let mut seen = BTreeSet::new();
     let mut slugs = BTreeMap::new();
-    for organization_id in grants
-        .iter()
-        .filter(|grant| grant.kind == MemberGrantKind::ProviderCredentialKindNative)
-        .filter_map(|grant| grant.organization_id.as_deref())
-    {
-        if slugs.contains_key(organization_id) {
-            continue;
-        }
-        if let Ok(slug) = api.organization_slug(organization_id) {
+    for organization_id in organization_ids {
+        if seen.insert(organization_id)
+            && let Ok(slug) = api.organization_slug(organization_id)
+        {
             slugs.insert(organization_id.to_owned(), slug);
         }
     }

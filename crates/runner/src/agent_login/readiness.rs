@@ -98,6 +98,7 @@ impl HostDeclarationReadiness {
             (Some(outcome), Some(at)) => Some(LastUse {
                 outcome,
                 at: parse_rfc3339(&at)?,
+                resets_at: None,
             }),
             _ => return None,
         };
@@ -147,8 +148,7 @@ pub(crate) struct GrantReadiness {
 }
 
 /// What a `delivered` OAuth provider's token was issued under: a grant, or for
-/// `github` a connection authorization, never an integration token, since a
-/// token service has no entry.
+/// `github` a connection authorization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IssuedGrant {
     /// The grant or the connection authorization, by its ID.
@@ -240,6 +240,7 @@ impl GrantReadiness {
             || entry.installed_path.is_some()
             || entry.last_use.is_some()
             || entry.last_use_at.is_some()
+            || entry.resets_at.is_some()
         {
             return None;
         }
@@ -311,11 +312,12 @@ pub(crate) struct LoginReadiness {
 pub(crate) use crate::control_protocol::AgentLoginUse as UseOutcome;
 
 /// The last use of an installed login: how the provider answered it, and
-/// when the runner noted it.
+/// when the runner noted it and the reported reset of a usage limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LastUse {
     pub(crate) outcome: UseOutcome,
     pub(crate) at: OffsetDateTime,
+    pub(crate) resets_at: Option<OffsetDateTime>,
 }
 
 /// The agent login an entry concerns.
@@ -508,6 +510,12 @@ impl ReadinessDocument {
                 last_use: last_use.map(|last_use| last_use.outcome),
                 last_use_at: last_use
                     .map(|last_use| format_time(last_use.at))
+                    .transpose()
+                    .ok()?,
+                resets_at: last_use
+                    .filter(|last_use| last_use.outcome == UseOutcome::Exhausted)
+                    .and_then(|last_use| last_use.resets_at)
+                    .map(format_time)
                     .transpose()
                     .ok()?,
                 source: login.source,
@@ -721,11 +729,17 @@ fn recorded_from_wire(entry: WireEntry) -> Option<Recorded> {
         Some(checked_at) => Some(parse_rfc3339(checked_at)?),
         None => None,
     };
+    let resets_at = match (entry.last_use, entry.resets_at.as_deref()) {
+        (_, None) => None,
+        (Some(UseOutcome::Exhausted), Some(at)) => Some(parse_rfc3339(at)?),
+        _ => return None,
+    };
     let last_use = match (entry.last_use, entry.last_use_at.as_deref(), &login) {
         (None, None, _) => None,
         (Some(outcome), Some(at), Some(RecordedLogin::Installed(_))) => Some(LastUse {
             outcome,
             at: parse_rfc3339(at)?,
+            resets_at,
         }),
         _ => return None,
     };
@@ -777,6 +791,8 @@ struct WireEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_use_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_at: Option<String>,
@@ -801,6 +817,7 @@ impl WireEntry {
             selected: EarlierSelection,
             last_use: None,
             last_use_at: None,
+            resets_at: None,
             run_id: None,
             ended_at: None,
             source: None,
@@ -825,6 +842,7 @@ impl WireEntry {
             earlier_selection: EarlierSelection,
             last_use: self.last_use,
             last_use_at: self.last_use_at,
+            resets_at: self.resets_at,
             run_id: self.run_id,
             ended_at: self.ended_at,
             source: self.source,

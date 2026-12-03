@@ -20,10 +20,28 @@ pub(super) const QUANTITY_LIMIT_REACHED: &str =
     "https://api.usefulmachinery.com/problems/quantity-limit-reached";
 pub(super) const PROVIDER_UNAVAILABLE: &str =
     "https://api.usefulmachinery.com/problems/provider-unavailable";
+pub(super) const PROVIDER_CREDENTIALS_OFF: &str =
+    "https://api.usefulmachinery.com/problems/provider-credentials-off";
+pub(super) const PROVIDER_ROW_INVALID: &str =
+    "https://api.usefulmachinery.com/problems/provider-row-invalid";
+pub(super) const PROVIDER_ROW_EXISTS: &str =
+    "https://api.usefulmachinery.com/problems/provider-row-exists";
+pub(super) const PROVIDER_ROW_REVISION_CONFLICT: &str =
+    "https://api.usefulmachinery.com/problems/provider-row-revision-conflict";
+pub(super) const PROVIDER_ROW_HAS_CREDENTIALS: &str =
+    "https://api.usefulmachinery.com/problems/provider-row-has-credentials";
+pub(super) const PROVIDER_ROW_UNTESTABLE: &str =
+    "https://api.usefulmachinery.com/problems/provider-row-untestable";
 pub(super) const IDENTITY_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/identity-not-found";
 pub(super) const GRANT_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-not-found";
+pub(super) const GRANT_RUNNER_NOT_FOUND: &str =
+    "https://api.usefulmachinery.com/problems/credential-runner-not-found";
+pub(super) const GRANT_ALREADY_AUTHORIZED: &str =
+    "https://api.usefulmachinery.com/problems/credential-already-authorized";
+pub(super) const GRANT_AUTHORIZATION_NOT_FOUND: &str =
+    "https://api.usefulmachinery.com/problems/credential-authorization-not-found";
 pub(super) const GRANT_SESSION_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-session-not-found";
 pub(super) const GRANT_SESSION_CONFLICT: &str =

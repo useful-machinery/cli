@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,7 @@ PUBLIC_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = PUBLIC_ROOT / "scripts/package-release-archive"
 VERIFY = PUBLIC_ROOT / "scripts/verify-release-package"
 VERIFY_ISOLATED = PUBLIC_ROOT / "scripts/verify-release-package-isolated"
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = "aarch64-apple-darwin"
 VERSION = "1.2.3"
 DEVELOPMENT_VERSION = "0.0.0-dev"
 TEST_VARIABLE = "USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE"
@@ -136,8 +138,24 @@ def create_source(root: Path) -> tuple[Path, Path, Path]:
     return scripts / PACKAGE.name, scripts / VERIFY_ISOLATED.name, root / "useful"
 
 
+def elf64(machine: int, program_types: tuple[int, ...]) -> bytes:
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"  # ELF64, little-endian, version 1
+    struct.pack_into("<HHI", header, 16, 3, machine, 1)  # ET_DYN, e_machine, e_version
+    struct.pack_into("<Q", header, 32, len(header))  # e_phoff
+    struct.pack_into("<HHH", header, 52, len(header), 56, len(program_types))
+    return bytes(header) + b"".join(
+        struct.pack("<I52x", program_type) for program_type in program_types
+    )
+
+
 def archive(
-    package_script: Path, binary: Path, output: Path, version: str = VERSION
+    package_script: Path,
+    binary: Path,
+    output: Path,
+    version: str = VERSION,
+    *,
+    target: str = TARGET,
 ) -> Path:
     run(
         [
@@ -147,16 +165,21 @@ def archive(
             "--output",
             output,
             "--target",
-            TARGET,
+            target,
             "--version",
             version,
         ]
     )
-    return output / f"useful-{version}-{TARGET}.tar.gz"
+    return output / f"useful-{version}-{target}.tar.gz"
 
 
 def verify(
-    verifier: Path, archive_path: Path, version: str = VERSION, *, check: bool = True
+    verifier: Path,
+    archive_path: Path,
+    version: str = VERSION,
+    *,
+    target: str = TARGET,
+    check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
     return run(
         [
@@ -164,7 +187,7 @@ def verify(
             "--archive",
             archive_path,
             "--target",
-            TARGET,
+            target,
             "--version",
             version,
         ],
@@ -176,6 +199,62 @@ def expect_verification_failure(verifier: Path, archive_path: Path, description:
     result = verify(verifier, archive_path, check=False)
     if result.returncode == 0:
         fail(f"{description} unexpectedly passed release-package verification")
+
+
+def check_gnu_targets_refused(
+    package_script: Path, verifier: Path, binary: Path, archive_path: Path, root: Path
+) -> None:
+    failures = []
+    for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+        output = root / f"dist-{target}"
+        package_result = run(
+            [
+                package_script,
+                "--binary",
+                binary,
+                "--output",
+                output,
+                "--target",
+                target,
+                "--version",
+                VERSION,
+            ],
+            check=False,
+        )
+        verify_result = verify(verifier, archive_path, target=target, check=False)
+        if package_result.returncode == 0 or target.encode() not in package_result.stderr:
+            failures.append(f"packager did not refuse {target}: {package_result.stderr!r}")
+        if verify_result.returncode == 0 or target.encode() not in verify_result.stderr:
+            failures.append(f"verifier did not refuse {target}: {verify_result.stderr!r}")
+    if failures:
+        fail("\n".join(failures))
+
+
+def check_foreign_musl_archives(
+    package_script: Path, verifier: Path, binary: Path, root: Path
+) -> None:
+    if platform.machine() in ("aarch64", "arm64"):
+        target, machine, other_machine = "x86_64-unknown-linux-musl", 62, 183
+    else:
+        target, machine, other_machine = "aarch64-unknown-linux-musl", 183, 62
+
+    cases = (
+        ("static-pie", elf64(machine, (1, 2)), None),  # PT_LOAD, PT_DYNAMIC
+        ("interpreter", elf64(machine, (1, 3)), b"PT_INTERP"),
+        ("wrong-machine", elf64(other_machine, (1,)), b"e_machine"),
+        ("non-elf", b"not an ELF file", b"ELF64"),
+        # Nothing executes this archive, so the scan is its only test-build refusal.
+        ("test-build", elf64(machine, (1,)) + TEST_VARIABLE.encode(), TEST_VARIABLE.encode()),
+    )
+    for name, contents, expected_error in cases:
+        binary.write_bytes(contents)
+        binary.chmod(0o755)
+        archive_path = archive(package_script, binary, root / f"dist-{name}", target=target)
+        result = verify(verifier, archive_path, target=target, check=expected_error is None)
+        if expected_error is not None and (
+            result.returncode == 0 or expected_error not in result.stderr
+        ):
+            fail(f"{name} did not fail verification on {expected_error!r}: {result.stderr!r}")
 
 
 def main() -> None:
@@ -190,6 +269,7 @@ def main() -> None:
         if first.read_bytes() != second.read_bytes():
             fail("equivalent release packages are not deterministic")
         verify(verifier, first)
+        check_gnu_targets_refused(package_script, verifier, binary, first, root)
 
         write_binary(binary, "missing-command")
         missing_command = archive(package_script, binary, root / "dist-missing-command")
@@ -234,6 +314,8 @@ def main() -> None:
             package_script, binary, root / "dist-development-test-build", DEVELOPMENT_VERSION
         )
         verify(verifier, development_test_build, DEVELOPMENT_VERSION)
+
+        check_foreign_musl_archives(package_script, verifier, binary, root)
 
     print("CLI release-package authoring checks passed.")
 

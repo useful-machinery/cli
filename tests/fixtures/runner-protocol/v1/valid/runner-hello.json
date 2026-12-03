@@ -9,7 +9,13 @@
   "type": "hello",
   "payloadVersion": 1,
   "payload": {
-    "credentialRoutes": 2,
-    "runnerVersion": "0.2.0"
+    "credentialRoutes": 4,
+    "runnerVersion": "0.2.0",
+    "heldAssignments": [
+      {
+        "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abh",
+        "state": "running"
+      }
+    ]
   }
 }

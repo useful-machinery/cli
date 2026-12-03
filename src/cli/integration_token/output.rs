@@ -1,7 +1,7 @@
-//! How a token service's token is printed: the record's view, which every command that shows a
-//! token prints, the report of a token connected, replaced, shown or revoked, and a refusal with
-//! its remedy. Only the record's named fields are printed, so nothing an answer adds beyond the
-//! model, a token least of all, reaches output.
+//! How a token service's token or a secret is printed: the record's view, which every command
+//! that shows one prints, the report of one connected, replaced, shown or revoked, and a refusal
+//! with its remedy. Only the record's named fields are printed, so nothing an answer adds beyond
+//! the model, a stored value least of all, reaches output.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -10,10 +10,11 @@ use anyhow::Context;
 use serde::{Serialize, Serializer};
 
 use super::super::ApiFailureReport;
+use crate::cli::account::grant::authorization::TokenAuthorizationView;
 use crate::exit_code::ExitCode;
 use useful_api::{
     CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
-    IntegrationToken, IntegrationTokenAuthorization,
+    IntegrationToken, IntegrationTokenKind, IntegrationTokenName,
 };
 use useful_execution::visible_text;
 use useful_support::NextAction;
@@ -55,15 +56,35 @@ fn write_owner(
     }
 }
 
-/// A token's record as a command prints it: its ID, service, owner, state and any next action,
-/// organization, version, who connected it and when, and the runners it is authorized for.
+/// What a record of `kind` is called in a report.
+const fn noun(kind: IntegrationTokenKind) -> &'static str {
+    match kind {
+        IntegrationTokenKind::Service => "token credential",
+        IntegrationTokenKind::Secret => "secret",
+    }
+}
+
+/// [`noun`] at the start of a sentence.
+const fn title(kind: IntegrationTokenKind) -> &'static str {
+    match kind {
+        IntegrationTokenKind::Service => "Token credential",
+        IntegrationTokenKind::Secret => "Secret",
+    }
+}
+
+/// A record as a command prints it: its ID, a token's service or a secret's key, owner, state
+/// and, for a token, any next action, organization, version, who connected it and when, a
+/// secret's expiry, and the runners it is authorized for.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<CredentialReason>,
     id: &'a str,
-    service: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
     owner: CredentialOwner,
     state: CredentialState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,30 +99,9 @@ struct TokenView<'a> {
     connected_by_name: Option<&'a str>,
     connected_at: &'a str,
     created_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<&'a str>,
     authorizations: Vec<TokenAuthorizationView<'a>>,
-}
-
-/// A runner a token is authorized for.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TokenAuthorizationView<'a> {
-    id: &'a str,
-    runner_id: &'a str,
-    runner_name: &'a str,
-    organization_id: &'a str,
-    created_at: &'a str,
-}
-
-impl<'a> TokenAuthorizationView<'a> {
-    fn new(authorization: &'a IntegrationTokenAuthorization) -> Self {
-        Self {
-            id: &authorization.id,
-            runner_id: &authorization.runner_id,
-            runner_name: &authorization.runner_name,
-            organization_id: &authorization.organization_id,
-            created_at: &authorization.created_at,
-        }
-    }
 }
 
 impl<'a> TokenView<'a> {
@@ -119,13 +119,19 @@ impl<'a> TokenView<'a> {
                 .as_deref()
                 .map(|id| OrganizationView::new(Some(id), slug)),
         };
+        let (service, key) = match &token.name {
+            IntegrationTokenName::Service(service) => (Some(service.as_str()), None),
+            IntegrationTokenName::Key(key) => (None, Some(key.as_str())),
+        };
         Self {
             id: &token.id,
-            service: &token.provider,
+            service,
+            key,
             owner: token.owner,
             state: token.state,
             reason: token.reason,
-            next_action: (token.state == CredentialState::CredentialStateNeedsAttention)
+            next_action: (service.is_some()
+                && token.state == CredentialState::CredentialStateNeedsAttention)
                 .then_some(NextAction::Reconnect),
             custody: token.custody,
             audience: token.audience,
@@ -135,6 +141,7 @@ impl<'a> TokenView<'a> {
             connected_by_name,
             connected_at: &token.connected_at,
             created_at: &token.created_at,
+            expires_at: token.expires_at.as_deref(),
             authorizations: token
                 .authorizations
                 .iter()
@@ -149,19 +156,40 @@ impl<'a> TokenView<'a> {
         write_owner(output, self.owner, self.organization.as_ref())
     }
 
+    const fn kind(&self) -> IntegrationTokenKind {
+        if self.key.is_some() {
+            IntegrationTokenKind::Secret
+        } else {
+            IntegrationTokenKind::Service
+        }
+    }
+
+    /// Writes the line that names the record: a token's service or a secret's key.
+    fn write_name(&self, output: &mut impl Write) -> io::Result<()> {
+        if let Some(service) = self.service {
+            writeln!(output, "service: {service}")?;
+        }
+        if let Some(key) = self.key {
+            writeln!(output, "key: {key}")?;
+        }
+        Ok(())
+    }
+
     /// Writes the view's lines of a human report. What Cloud names, a slug, a person and a
     /// runner, is another party's text and is printed visibly; the member's own token is said to
     /// be theirs.
     fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         writeln!(output, "credential: {}", self.id)?;
-        writeln!(output, "service: {}", self.service)?;
+        self.write_name(output)?;
         writeln!(output, "state: {}", self.state)?;
         if let Some(reason) = self.reason {
             writeln!(output, "reason: {reason}")?;
         }
-        if let Some(action) = self.next_action {
+        if let Some(expiry) = self.expires_at {
+            writeln!(output, "expires at: {}", visible_text(expiry))?;
+        }
+        if let (Some(action), Some(service)) = (self.next_action, self.service) {
             let action = action.as_str();
-            let service = self.service;
             if let Some(organization) = self
                 .organization
                 .as_ref()
@@ -194,12 +222,7 @@ impl<'a> TokenView<'a> {
             writeln!(output, "runners: none")?;
         }
         for authorization in &self.authorizations {
-            writeln!(
-                output,
-                "runner: {} ({})",
-                visible_text(authorization.runner_name),
-                authorization.runner_id
-            )?;
+            authorization.write_target(output, "")?;
         }
         Ok(())
     }
@@ -261,7 +284,7 @@ impl ListedToken {
             return Ok(ExitCode::Success);
         }
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "✓ Token credential shown.")?;
+        writeln!(stdout, "✓ {} shown.", title(view.kind()))?;
         view.write_human(&mut stdout)?;
         writeln!(stdout, "deployment: {deployment}")?;
         stdout.flush()?;
@@ -297,8 +320,9 @@ impl Tokens {
     /// Writes each token's section of a human report.
     pub(in crate::cli) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         for token in &self.0 {
-            writeln!(output, "\n── token credential ──")?;
-            token.view().write_human(output)?;
+            let view = token.view();
+            writeln!(output, "\n── {} ──", noun(view.kind()))?;
+            view.write_human(output)?;
         }
         Ok(())
     }
@@ -310,8 +334,8 @@ impl Serialize for Tokens {
     }
 }
 
-/// The one document `connect`, `reconnect` and `show` print for a token service: the token
-/// connected, replaced or shown, or the refusal that stored nothing.
+/// The one document `connect`, `reconnect` and `show` print for a token service or a secret: the
+/// record connected, replaced or shown, or the refusal that stored nothing.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenResult<'a> {
@@ -361,15 +385,21 @@ pub(super) fn write_connected(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Token credential {outcome}.")?;
+    writeln!(stdout, "✓ {} {outcome}.", title(view.kind()))?;
     view.write_human(&mut stdout)?;
     writeln!(stdout, "deployment: {deployment}")?;
     if replaced {
-        writeln!(
-            stdout,
-            "\nA runner authorized for this token credential takes the new version at its next request, \
-             within five minutes on a running assignment."
-        )?;
+        match view.kind() {
+            IntegrationTokenKind::Service => writeln!(
+                stdout,
+                "\nA runner authorized for this token credential takes the new version at its next request, \
+                 within five minutes on a running assignment."
+            )?,
+            IntegrationTokenKind::Secret => writeln!(
+                stdout,
+                "\nA runner authorized for this secret can receive the new version at its next request."
+            )?,
+        }
     }
     stdout.flush()?;
     Ok(ExitCode::Success)
@@ -408,7 +438,10 @@ struct RevokedResult<'a> {
     outcome: &'static str,
     #[serde(rename = "credentialId")]
     integration_token_id: &'a str,
-    service: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
     owner: CredentialOwner,
     state: CredentialState,
     custody: CredentialCustody,
@@ -418,7 +451,7 @@ struct RevokedResult<'a> {
 }
 
 /// Reports `token`, of the organization `slug` names where one was named, which `disconnect`
-/// erased from Cloud; it stays valid at the service.
+/// erased from Cloud; a token stays valid at its service.
 pub(in crate::cli) fn write_revoked(
     deployment: &str,
     token: &IntegrationToken,
@@ -433,6 +466,7 @@ pub(in crate::cli) fn write_revoked(
             outcome: "revoked",
             integration_token_id: view.id,
             service: view.service,
+            key: view.key,
             owner: view.owner,
             state: CredentialState::CredentialStateRevoked,
             custody: view.custody,
@@ -442,18 +476,23 @@ pub(in crate::cli) fn write_revoked(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Token credential revoked.")?;
+    writeln!(stdout, "✓ {} revoked.", title(view.kind()))?;
     writeln!(stdout, "credential: {}", view.id)?;
-    writeln!(stdout, "service: {}", view.service)?;
+    view.write_name(&mut stdout)?;
     writeln!(stdout, "state: revoked")?;
     view.write_owner(&mut stdout)?;
     writeln!(stdout, "custody: {}", view.custody)?;
     writeln!(stdout, "audience: {}", view.audience)?;
     writeln!(stdout, "deployment: {deployment}")?;
-    writeln!(
-        stdout,
-        "\nThis does not end the token at the service. To end it, revoke it there."
-    )?;
+    match view.kind() {
+        IntegrationTokenKind::Service => writeln!(
+            stdout,
+            "\nThis does not end the token at the service. To end it, revoke it there."
+        )?,
+        IntegrationTokenKind::Secret => {
+            writeln!(stdout, "\nRevocation erases the secret from Cloud.")?;
+        }
+    }
     stdout.flush()?;
     Ok(ExitCode::Success)
 }

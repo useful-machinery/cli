@@ -122,6 +122,8 @@ pub enum EventType {
     RunLinearLifecycleUpdateEventTypeRunCancelled,
     #[serde(rename = "run.interrupted")]
     RunLinearLifecycleUpdateEventTypeRunInterrupted,
+    #[serde(rename = "run.runner_unreachable")]
+    RunLinearLifecycleUpdateEventTypeRunRunnerUnreachable,
     #[serde(rename = "run.rejected")]
     RunLinearLifecycleUpdateEventTypeRunRejected,
     #[serde(rename = "step.started")]

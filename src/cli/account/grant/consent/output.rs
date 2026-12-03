@@ -22,7 +22,8 @@ use useful_api::{
 #[serde(rename_all = "camelCase")]
 pub(in crate::cli) struct GrantView<'a> {
     id: &'a str,
-    identity_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity_id: Option<&'a str>,
     provider: &'a str,
     scopes: &'a [String],
     state: GrantState,
@@ -44,7 +45,7 @@ impl<'a> GrantView<'a> {
     pub(in crate::cli) fn new(grant: &'a Grant) -> Self {
         Self {
             id: &grant.id,
-            identity_id: &grant.identity_id,
+            identity_id: grant.identity_id.as_deref(),
             provider: grant_provider(grant),
             scopes: &grant.scopes,
             state: grant.state,
@@ -61,7 +62,9 @@ impl<'a> GrantView<'a> {
 
     pub(in crate::cli) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         writeln!(output, "credential: {}", self.id)?;
-        writeln!(output, "identity: {}", self.identity_id)?;
+        if let Some(identity_id) = self.identity_id {
+            writeln!(output, "identity: {identity_id}")?;
+        }
         writeln!(output, "provider: {}", self.provider)?;
         if self.scopes.is_empty() {
             writeln!(output, "scopes: none")?;
@@ -136,6 +139,7 @@ pub(in crate::cli) fn report(deployment: &str, failure: &GrantFailure) -> ApiFai
 pub(in crate::cli) struct ConsentProvider<'a> {
     pub(in crate::cli) name: &'a str,
     pub(in crate::cli) title: &'a str,
+    pub(in crate::cli) organization_id: Option<&'a str>,
     pub(in crate::cli) reconnects: Option<&'a str>,
 }
 
@@ -153,6 +157,7 @@ impl<'a> ConsentProvider<'a> {
         .unwrap_or(Self {
             name: provider,
             title: provider,
+            organization_id: None,
             reconnects: None,
         })
     }
@@ -162,7 +167,13 @@ impl<'a> ConsentProvider<'a> {
     fn command(self) -> String {
         match self.reconnects {
             Some(grant) => format!("useful account credential reconnect {grant}"),
-            None => format!("useful account credential connect {}", self.name),
+            None => {
+                let mut command = format!("useful account credential connect {}", self.name);
+                if let Some(id) = self.organization_id {
+                    command.push_str(&format!(" --org {id}"));
+                }
+                command
+            }
         }
     }
 
@@ -175,16 +186,19 @@ impl ConsentProvider<'static> {
     pub(in crate::cli) const GITHUB: Self = Self {
         name: "github",
         title: "GitHub",
+        organization_id: None,
         reconnects: None,
     };
     pub(in crate::cli) const GITLAB_COM: Self = Self {
         name: "gitlab.com",
         title: "GitLab.com",
+        organization_id: None,
         reconnects: None,
     };
     pub(in crate::cli) const LINEAR: Self = Self {
         name: "linear",
         title: "Linear",
+        organization_id: None,
         reconnects: None,
     };
 }
@@ -249,6 +263,7 @@ impl<'a> ConsentEvent<'a> {
 pub(super) struct SessionView<'a> {
     id: &'a str,
     provider: ConsentProvider<'a>,
+    organization: Option<&'a str>,
     status: GrantSessionStatus,
     authorization_url: Option<&'a str>,
     expires_at: &'a str,
@@ -259,7 +274,11 @@ pub(super) struct SessionView<'a> {
 impl<'a> SessionView<'a> {
     /// The session `consent` started or polled. It keeps the consent's provider, and its title,
     /// when the session names it, as a consent begun by provider always does.
-    pub(super) fn new(session: &'a GrantSession, consent: ConsentProvider<'a>) -> Self {
+    pub(super) fn new(
+        session: &'a GrantSession,
+        consent: ConsentProvider<'a>,
+        organization: Option<&'a str>,
+    ) -> Self {
         Self {
             id: &session.id,
             provider: if session.provider == consent.name {
@@ -267,6 +286,7 @@ impl<'a> SessionView<'a> {
             } else {
                 ConsentProvider::of_session(&session.provider)
             },
+            organization,
             status: session.status,
             authorization_url: session.authorization_url.as_deref(),
             expires_at: &session.expires_at,
@@ -401,6 +421,9 @@ impl<'a> SessionView<'a> {
     /// the other choice that follows is the step, and for another provider it is a consent as
     /// another user.
     fn remedy(&self) -> String {
+        if let Some(organization) = self.organization {
+            return organization_remedy(self.provider, organization);
+        }
         let ConsentProvider { name, title, .. } = self.provider;
         match self.reason {
             Some(GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch) => {
@@ -472,6 +495,7 @@ const fn reason_code(reason: GrantSessionReason) -> &'static str {
 pub(super) fn write_consent_failure(
     deployment: &str,
     provider: ConsentProvider<'_>,
+    organization: Option<&str>,
     session_id: Option<&str>,
     failure: &GrantFailure,
     json: bool,
@@ -479,6 +503,20 @@ pub(super) fn write_consent_failure(
     let mut report = report(deployment, failure);
     let mut alternative = None;
     match (failure, session_id) {
+        (GrantFailure::Forbidden, None) if organization.is_some() => {
+            report.summary =
+                "! Only an owner can connect the organization's OAuth credential.".to_owned();
+            report.remedy = "Ask an owner of the organization to connect it.".to_owned();
+        }
+        (GrantFailure::NotFound, None) if organization.is_some() => {
+            report.summary = "error: organization not found".to_owned();
+            report.remedy = "Check the organization named by --org.".to_owned();
+        }
+        (GrantFailure::ConsentInProgress, _) if organization.is_some() => {
+            report.remedy =
+                "Finish the pending consent or wait for it to expire before trying again."
+                    .to_owned();
+        }
         (GrantFailure::NotFound, None) => {
             report.summary = "error: linked identity not found".to_owned();
             "List your linked identities:\n  useful account identity list"
@@ -486,7 +524,10 @@ pub(super) fn write_consent_failure(
         }
         (GrantFailure::NotFound, Some(_)) => {
             report.summary = "error: OAuth credential consent not found".to_owned();
-            report.remedy = provider.remedy();
+            report.remedy = organization.map_or_else(
+                || provider.remedy(),
+                |organization| organization_remedy(provider, organization),
+            );
         }
         (GrantFailure::InvalidInput, _) => "Check the provider.".clone_into(&mut report.remedy),
         (GrantFailure::ProviderUnavailable, _) => {
@@ -499,6 +540,18 @@ pub(super) fn write_consent_failure(
         _ => {}
     }
     write_refusal_naming(deployment, session_id, &report, alternative, json)
+}
+
+fn organization_remedy(provider: ConsentProvider<'_>, organization: &str) -> String {
+    let leaf = if provider.reconnects.is_some() {
+        "reconnect"
+    } else {
+        "connect"
+    };
+    format!(
+        "Run useful org credential {leaf} {} --org {organization} again.",
+        provider.name
+    )
 }
 
 /// Reports a refusal as a consent's result: on standard output as its JSON event, or on
@@ -589,6 +642,7 @@ pub(in crate::cli) fn write_not_reconnected(
 /// Reports a wait that stopped before the consent settled; the consent itself continues.
 pub(super) fn write_consent_stopped(
     deployment: &str,
+    organization: Option<&str>,
     session_id: Option<&str>,
     outcome: &'static str,
     json: bool,
@@ -608,10 +662,17 @@ pub(super) fn write_consent_stopped(
     if let Some(id) = session_id {
         writeln!(stderr, "session: {id}")?;
     }
-    writeln!(
-        stderr,
-        "\nList your credentials before starting another consent:\n  useful account credential list"
-    )?;
+    if let Some(organization) = organization {
+        writeln!(
+            stderr,
+            "\nList the organization's credentials before starting another consent:\n  useful org credential list --org {organization}"
+        )?;
+    } else {
+        writeln!(
+            stderr,
+            "\nList your credentials before starting another consent:\n  useful account credential list"
+        )?;
+    }
     Ok(())
 }
 

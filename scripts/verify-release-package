@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Extract and exercise one native Useful Machinery release archive in isolation."""
+"""Verify one native Useful Machinery release archive in isolation."""
 
 from __future__ import annotations
 
 import argparse
 import gzip
 import os
+import platform
 import re
 import stat
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -18,8 +21,8 @@ from typing import NoReturn, Sequence
 TARGETS = frozenset(
     {
         "aarch64-apple-darwin",
-        "aarch64-unknown-linux-gnu",
-        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "x86_64-unknown-linux-musl",
     }
 )
 VERSION_RE = re.compile(
@@ -27,6 +30,10 @@ VERSION_RE = re.compile(
 )
 DEVELOPMENT_VERSION = "0.0.0-dev"
 TEST_VARIABLE_RE = re.compile(rb"USEFUL_TEST_[A-Z0-9_]*")
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+ELF64_HEADER_SIZE = 64
+ELF64_PROGRAM_HEADER_SIZE = 56
+PT_INTERP = 3
 COMMAND_TIMEOUT_SECONDS = 10
 ENVIRONMENT_DIRECTORIES = ("home", "path", "tmp", "work")
 RUNTIME_CACHE_DIRECTORIES = (Path(".cache"), Path(".cache/rosetta"))
@@ -93,6 +100,28 @@ def extract_archive(archive_path: Path, destination: Path, package: str) -> Path
         fail(f"release archive is malformed: {error}")
 
     return destination / package
+
+
+def verify_static_elf(contents: bytes, architecture: str) -> None:
+    if len(contents) < ELF64_HEADER_SIZE or contents[:7] != b"\x7fELF\x02\x01\x01":
+        fail("packaged executable is not little-endian ELF64")
+    (machine,) = struct.unpack_from("<H", contents, 18)
+    if machine != ELF_MACHINE[architecture]:
+        fail(f"packaged executable ELF e_machine {machine} does not match {architecture}")
+
+    (table_offset,) = struct.unpack_from("<Q", contents, 32)  # e_phoff
+    entry_size, entry_count = struct.unpack_from("<HH", contents, 54)  # e_phentsize, e_phnum
+    if entry_count and (
+        table_offset < ELF64_HEADER_SIZE
+        or entry_size != ELF64_PROGRAM_HEADER_SIZE
+        or table_offset + entry_size * entry_count > len(contents)
+        or entry_count == 0xFFFF  # Extended numbering uses a section header.
+    ):
+        fail("packaged executable has an invalid or unsupported ELF program header table")
+    for index in range(entry_count):
+        (program_type,) = struct.unpack_from("<I", contents, table_offset + index * entry_size)
+        if program_type == PT_INTERP:
+            fail("packaged executable has a PT_INTERP dynamic loader")
 
 
 def help_command_inventory(help_text: str) -> set[str]:
@@ -172,20 +201,22 @@ def verify(
     if archive.absolute().is_relative_to(source_root):
         fail("release archive is inside the unavailable source root")
 
+    musl = target.endswith("-unknown-linux-musl")
+    architecture = target.split("-", 1)[0]
+    host_machine = platform.machine() if musl else ""
+    host_architecture = "aarch64" if host_machine == "arm64" else host_machine
+    can_execute = not musl or (sys.platform == "linux" and host_architecture == architecture)
+
+    expected_paths = ["LICENSE", "README.md"]
+    if can_execute:
+        expected_paths.extend(["docs/workflow-v1.md", "schemas/workflow-v1.schema.json"])
     expected_files: dict[str, bytes] = {}
-    for relative in (
-        "LICENSE",
-        "README.md",
-        "docs/workflow-v1.md",
-        "schemas/workflow-v1.schema.json",
-    ):
+    for relative in expected_paths:
         path = expected_root / relative
         if path.is_symlink() or not path.is_file():
             fail(f"expected source asset is not a regular file: {path}")
         expected_files[relative] = path.read_bytes()
 
-    expected_reference = expected_files["docs/workflow-v1.md"]
-    expected_schema = expected_files["schemas/workflow-v1.schema.json"]
     package = f"useful-{version}-{target}"
 
     with tempfile.TemporaryDirectory(prefix="scherzo-release-package-") as temporary:
@@ -202,13 +233,22 @@ def verify(
             fail("packaged executable mode differs")
         # Every test-fixtures seam reads a USEFUL_TEST_ variable; an optimized build
         # without the feature names none. Refuse before executing the binary.
+        contents = binary.read_bytes() if musl or version != DEVELOPMENT_VERSION else b""
         if version != DEVELOPMENT_VERSION:
-            test_variable = TEST_VARIABLE_RE.search(binary.read_bytes())
+            test_variable = TEST_VARIABLE_RE.search(contents)
             if test_variable is not None:
                 fail(
                     "packaged executable is a test build that reads "
                     f"{test_variable.group().decode('ascii')}"
                 )
+        if musl:
+            verify_static_elf(contents, architecture)
+            if not can_execute:
+                print(
+                    f"Verified package layout and static ELF64 executable for {target}. "
+                    f"Execution skipped on {sys.platform}/{host_machine}: {archive}"
+                )
+                return
 
         environment_root = temporary_root / "environment"
         for relative in ENVIRONMENT_DIRECTORIES:
@@ -233,11 +273,15 @@ def verify(
             if command not in commands:
                 fail(f"packaged workflow help does not expose {command}")
 
+        expected_reference = expected_files["docs/workflow-v1.md"]
+        expected_schema = expected_files["schemas/workflow-v1.schema.json"]
         if run(binary, ["workflow", "reference"], environment_root) != expected_reference:
             fail("packaged workflow reference differs from allocated source")
         if run(binary, ["workflow", "schema"], environment_root) != expected_schema:
             fail("packaged workflow schema differs from allocated source")
         require_empty_environment(environment_root)
+
+    print(f"Verified packaged Workflow V1 authoring assets: {archive}")
 
 
 def main() -> None:
@@ -259,7 +303,6 @@ def main() -> None:
         )
     except VerificationError as error:
         raise SystemExit(f"verify-release-package: {error}") from error
-    print(f"Verified packaged Workflow V1 authoring assets: {arguments.archive}")
 
 
 if __name__ == "__main__":

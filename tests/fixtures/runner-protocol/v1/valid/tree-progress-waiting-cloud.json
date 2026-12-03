@@ -30,13 +30,8 @@
         "outcome": "succeeded"
       },
       "release": {
-        "permitted": false,
-        "executionRootSteps": [
-          {
-            "id": "build",
-            "child": "unit"
-          }
-        ]
+        "resumesFrom": "build",
+        "handBackResumesFrom": "review"
       }
     },
     "reportedAt": "2026-07-23T00:00:06Z"

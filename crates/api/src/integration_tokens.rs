@@ -1,13 +1,15 @@
-//! The integration tokens of the member and of an organization, and the token services the
-//! deployment serves, as operations of the member grant client, whose session and failure
-//! the grant commands hold.
+//! The stored credentials of the member and of an organization, as operations of the member
+//! grant client, whose session and failure the grant commands hold: a token service's token,
+//! which is a coding agent's API key, named by its service, and a secret, named by its key.
+//! Here too are the token services the deployment serves.
 //!
-//! A record decodes leniently into the generated models, which name no token, and a generated
-//! error is never formatted. The token travels only in a request body built here from the
+//! A record decodes leniently into the generated models, which name no value, and a generated
+//! error is never formatted. The value travels only in a request body built here from the
 //! caller's bytes, in storage zeroized once the body is serialized.
 use reqwest::StatusCode;
 use zeroize::Zeroize as _;
 
+use super::connection_authorizations::{CredentialAuthorizationTarget, valid_target};
 use super::generated::{apis, models};
 use super::member_grants::{
     MemberGrantApi, MemberGrantFailure, MemberGrantProvider, ORGANIZATION_PROBLEMS,
@@ -16,9 +18,144 @@ use super::member_grants::{
 };
 use super::resource::{ProblemRow, classify_problem_error, confirmed_delete, serialize_body};
 
-pub type IntegrationToken = models::TokenCredential;
-pub type IntegrationTokenList = models::TokenCredentialList;
 pub type IntegrationTokenAuthorization = models::TokenCredentialAuthorization;
+
+/// Which stored credential a record is: a token service's token or a secret. Each has its own
+/// routes, and one never answers for the other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntegrationTokenKind {
+    Service,
+    Secret,
+}
+
+impl IntegrationTokenKind {
+    /// The path segment of this kind's routes below its owner.
+    const fn segment(self) -> &'static str {
+        match self {
+            Self::Service => "token-credentials",
+            Self::Secret => "secrets",
+        }
+    }
+}
+
+/// What a stored credential is named by: a token service's id, or a secret's key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IntegrationTokenName {
+    Service(String),
+    Key(String),
+}
+
+impl IntegrationTokenName {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Service(name) | Self::Key(name) => name,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> IntegrationTokenKind {
+        match self {
+            Self::Service(_) => IntegrationTokenKind::Service,
+            Self::Key(_) => IntegrationTokenKind::Secret,
+        }
+    }
+}
+
+/// A stored credential's record, of either kind; it never carries the value. `expires_at` is a
+/// secret's alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntegrationToken {
+    pub id: String,
+    pub name: IntegrationTokenName,
+    pub state: models::CredentialState,
+    pub reason: Option<models::CredentialReason>,
+    pub owner: models::CredentialOwner,
+    pub custody: models::CredentialCustody,
+    pub audience: models::CredentialAudience,
+    pub organization_id: Option<String>,
+    pub version: i64,
+    pub connected_by: String,
+    pub connected_at: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub authorizations: Vec<IntegrationTokenAuthorization>,
+}
+
+impl IntegrationToken {
+    #[must_use]
+    pub const fn kind(&self) -> IntegrationTokenKind {
+        self.name.kind()
+    }
+}
+
+impl From<models::TokenCredential> for IntegrationToken {
+    fn from(record: models::TokenCredential) -> Self {
+        Self {
+            id: record.id,
+            name: IntegrationTokenName::Service(record.provider),
+            state: record.state,
+            reason: record.reason,
+            owner: record.owner,
+            custody: record.custody,
+            audience: record.audience,
+            organization_id: record.organization_id,
+            version: record.version,
+            connected_by: record.connected_by,
+            connected_at: record.connected_at,
+            created_at: record.created_at,
+            expires_at: None,
+            authorizations: record.authorizations,
+        }
+    }
+}
+
+impl From<models::Secret> for IntegrationToken {
+    fn from(record: models::Secret) -> Self {
+        Self {
+            id: record.id,
+            name: IntegrationTokenName::Key(record.key),
+            state: record.state,
+            reason: record.reason,
+            owner: record.owner,
+            custody: record.custody,
+            audience: record.audience,
+            organization_id: record.organization_id,
+            version: record.version,
+            connected_by: record.connected_by,
+            connected_at: record.connected_at,
+            created_at: record.created_at,
+            expires_at: record.expires_at,
+            authorizations: record
+                .authorizations
+                .into_iter()
+                .map(secret_authorization)
+                .collect(),
+        }
+    }
+}
+
+fn secret_authorization(
+    authorization: models::SecretAuthorization,
+) -> IntegrationTokenAuthorization {
+    IntegrationTokenAuthorization {
+        id: authorization.id,
+        runner_id: Some(authorization.runner_id),
+        runner_name: Some(authorization.runner_name),
+        runner_pool_id: None,
+        runner_pool_name: None,
+        runners: None,
+        organization_id: authorization.organization_id,
+        created_at: authorization.created_at,
+    }
+}
+
+/// One page of an owner's unrevoked stored credentials of one kind, oldest first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntegrationTokenList {
+    pub items: Vec<IntegrationToken>,
+    pub next_cursor: Option<String>,
+}
 
 /// Whose integration tokens an operation acts on: the member's own, or the organization's that
 /// an ID or a slug names.
@@ -33,13 +170,15 @@ const TOKEN_EXISTS: &str = "https://api.usefulmachinery.com/problems/credential-
 const TOKEN_NOT_FOUND: &str = "https://api.usefulmachinery.com/problems/credential-not-found";
 const TOKEN_RUNNER_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-runner-not-found";
+const TOKEN_POOL_NOT_FOUND: &str =
+    "https://api.usefulmachinery.com/problems/credential-runner-pool-not-found";
 const TOKEN_ALREADY_AUTHORIZED: &str =
     "https://api.usefulmachinery.com/problems/credential-already-authorized";
 const TOKEN_AUTHORIZATION_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-authorization-not-found";
 
 /// The problems only the integration-token routes answer.
-static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
+static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 7] = [
     (
         StatusCode::BAD_REQUEST,
         TOKEN_INVALID,
@@ -59,6 +198,11 @@ static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
         StatusCode::NOT_FOUND,
         TOKEN_RUNNER_NOT_FOUND,
         MemberGrantFailure::IntegrationTokenRunnerNotFound,
+    ),
+    (
+        StatusCode::NOT_FOUND,
+        TOKEN_POOL_NOT_FOUND,
+        MemberGrantFailure::RunnerPoolNotFound,
     ),
     (
         StatusCode::CONFLICT,
@@ -139,6 +283,7 @@ pub(crate) fn served_token_services(
     let mut services: Vec<ServedTokenService> = Vec::new();
     for item in list.items {
         if item.kind != "token"
+            || item.organization_id.is_some()
             || !token_service_id(&item.provider)
             || services.iter().any(|kept| kept.name == item.provider)
         {
@@ -155,6 +300,16 @@ pub(crate) fn served_token_services(
 /// Whether `name` can name a token service: a provider id that no built-in provider has.
 fn token_service_id(name: &str) -> bool {
     valid_provider_id(name) && MemberGrantProvider::from_wire(name).is_none()
+}
+
+/// Whether a key is an ASCII environment variable name of at most 64 bytes.
+pub fn valid_secret_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    key.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 impl MemberGrantApi {
@@ -176,40 +331,61 @@ impl MemberGrantApi {
         }))
     }
 
-    /// The URL of the owner's tokens, or of what `segments` name below them.
+    /// The URL of the owner's stored credentials of `kind`, or of what `segments` name below
+    /// them.
     fn integration_token_route(
         &self,
         owner: IntegrationTokenOwner<'_>,
+        kind: IntegrationTokenKind,
         segments: &[&str],
     ) -> String {
         let mut path = match owner {
             IntegrationTokenOwner::Member => vec!["me"],
             IntegrationTokenOwner::Organization(reference) => vec!["organizations", reference],
         };
-        path.push("token-credentials");
+        path.push(kind.segment());
         path.extend_from_slice(segments);
         self.route(path)
     }
 
-    /// One page of the owner's unrevoked tokens, oldest first.
+    /// One page of the owner's unrevoked stored credentials of `kind`, oldest first.
     pub fn integration_tokens(
         &self,
         owner: IntegrationTokenOwner<'_>,
+        kind: IntegrationTokenKind,
         limit: Option<i32>,
         cursor: Option<&str>,
     ) -> Result<IntegrationTokenList, MemberGrantFailure> {
-        let page = match owner {
-            IntegrationTokenOwner::Member => {
-                apis::principals_api::list_token_credentials(&self.configuration, limit, cursor)
+        let configuration = &self.configuration;
+        let page = match (owner, kind) {
+            (IntegrationTokenOwner::Member, IntegrationTokenKind::Service) => {
+                apis::principals_api::list_token_credentials(configuration, limit, cursor)
+                    .map(token_page)
                     .map_err(|error| classify_problem_error(error, owner.problems()))
             }
-            IntegrationTokenOwner::Organization(reference) => {
+            (IntegrationTokenOwner::Member, IntegrationTokenKind::Secret) => {
+                apis::principals_api::list_secrets(configuration, limit, cursor)
+                    .map(secret_page)
+                    .map_err(|error| classify_problem_error(error, owner.problems()))
+            }
+            (IntegrationTokenOwner::Organization(reference), IntegrationTokenKind::Service) => {
                 apis::organizations_api::list_organization_token_credentials(
-                    &self.configuration,
+                    configuration,
                     reference,
                     limit,
                     cursor,
                 )
+                .map(token_page)
+                .map_err(|error| classify_problem_error(error, owner.problems()))
+            }
+            (IntegrationTokenOwner::Organization(reference), IntegrationTokenKind::Secret) => {
+                apis::organizations_api::list_organization_secrets(
+                    configuration,
+                    reference,
+                    limit,
+                    cursor,
+                )
+                .map(secret_page)
                 .map_err(|error| classify_problem_error(error, owner.problems()))
             }
         }?;
@@ -219,49 +395,74 @@ impl MemberGrantApi {
         Ok(page)
     }
 
-    /// Stores the owner's token of the token service `provider`, as the next version of the
-    /// one the owner holds when `replace` is set. `token` is read from the caller's
-    /// zeroizing storage and is sent, never kept.
+    /// Stores the owner's token of a token service or secret under a key, as `name` says, as
+    /// the next version of the one the owner holds when `replace` is set. `expires_at` is a
+    /// secret's alone. `token` is read from the caller's zeroizing storage and is sent, never
+    /// kept.
     pub fn store_integration_token(
         &self,
         owner: IntegrationTokenOwner<'_>,
-        provider: &str,
+        name: &IntegrationTokenName,
         token: &[u8],
         replace: bool,
+        expires_at: Option<&str>,
         key: &str,
     ) -> Result<IntegrationToken, MemberGrantFailure> {
         let token = std::str::from_utf8(token).map_err(|_| MemberGrantFailure::InvalidInput)?;
-        let mut model =
-            models::StoreTokenCredentialRequest::new(provider.to_owned(), token.to_owned());
-        model.replace = replace.then_some(true);
-        let body = serialize_body(&model);
-        model.token.zeroize();
-        let record: IntegrationToken = self.post(
-            &self.integration_token_route(owner, &[]),
-            key,
-            &body?,
-            &[StatusCode::CREATED, StatusCode::OK],
-            owner.problems(),
-        )?;
-        if record.provider != provider || !valid_token(&record, owner) {
+        let route = self.integration_token_route(owner, name.kind(), &[]);
+        let statuses = [StatusCode::CREATED, StatusCode::OK];
+        let record: IntegrationToken = match name {
+            IntegrationTokenName::Service(provider) => {
+                if expires_at.is_some() {
+                    return Err(MemberGrantFailure::InvalidInput);
+                }
+                let mut model =
+                    models::StoreTokenCredentialRequest::new(provider.clone(), token.to_owned());
+                model.replace = replace.then_some(true);
+                let body = serialize_body(&model);
+                model.token.zeroize();
+                self.post::<models::TokenCredential>(
+                    &route,
+                    key,
+                    &body?,
+                    &statuses,
+                    owner.problems(),
+                )?
+                .into()
+            }
+            IntegrationTokenName::Key(secret_key) => {
+                let mut model =
+                    models::StoreSecretRequest::new(secret_key.clone(), token.to_owned());
+                model.replace = replace.then_some(true);
+                model.expires_at = expires_at.map(str::to_owned);
+                let body = serialize_body(&model);
+                model.value.zeroize();
+                self.post::<models::Secret>(&route, key, &body?, &statuses, owner.problems())?
+                    .into()
+            }
+        };
+        if record.name != *name || !valid_token(&record, owner) {
             return Err(invalid());
         }
         Ok(record)
     }
 
-    /// Authorizes one runner for one of the owner's tokens.
+    /// Authorizes one runner or pool for one of the owner's tokens.
     pub fn authorize_integration_token(
         &self,
         owner: IntegrationTokenOwner<'_>,
+        kind: IntegrationTokenKind,
         token_id: &str,
-        runner_id: &str,
+        target: CredentialAuthorizationTarget<'_>,
         key: &str,
     ) -> Result<IntegrationTokenAuthorization, MemberGrantFailure> {
-        let body = serialize_body(&models::AuthorizeTokenCredentialRunnerRequest::new(
-            runner_id.to_owned(),
-        ))?;
+        let (runner_id, runner_pool_id) = target.ids();
+        let body = serialize_body(&models::AuthorizeTokenCredentialRunnerRequest {
+            runner_id: runner_id.map(str::to_owned),
+            runner_pool_id: runner_pool_id.map(str::to_owned),
+        })?;
         let authorization: IntegrationTokenAuthorization = self.post(
-            &self.integration_token_route(owner, &[token_id, "authorizations"]),
+            &self.integration_token_route(owner, kind, &[token_id, "authorizations"]),
             key,
             &body,
             &[StatusCode::CREATED],
@@ -273,7 +474,8 @@ impl MemberGrantApi {
                 owner.names(Some(&authorization.organization_id))
             }
         };
-        if authorization.runner_id != runner_id
+        if authorization.runner_id.as_deref() != runner_id
+            || authorization.runner_pool_id.as_deref() != runner_pool_id
             || !organization
             || !valid_authorization(&authorization)
         {
@@ -286,13 +488,18 @@ impl MemberGrantApi {
     pub fn deauthorize_integration_token(
         &self,
         owner: IntegrationTokenOwner<'_>,
+        kind: IntegrationTokenKind,
         token_id: &str,
         authorization_id: &str,
         key: &str,
     ) -> Result<(), MemberGrantFailure> {
         confirmed_delete(
             &self.configuration,
-            &self.integration_token_route(owner, &[token_id, "authorizations", authorization_id]),
+            &self.integration_token_route(
+                owner,
+                kind,
+                &[token_id, "authorizations", authorization_id],
+            ),
             key,
             owner.problems(),
         )
@@ -302,12 +509,13 @@ impl MemberGrantApi {
     pub fn revoke_integration_token(
         &self,
         owner: IntegrationTokenOwner<'_>,
+        kind: IntegrationTokenKind,
         token_id: &str,
         key: &str,
     ) -> Result<(), MemberGrantFailure> {
         confirmed_delete(
             &self.configuration,
-            &self.integration_token_route(owner, &[token_id]),
+            &self.integration_token_route(owner, kind, &[token_id]),
             key,
             owner.problems(),
         )
@@ -351,11 +559,28 @@ impl MemberGrantApi {
 /// directory gives one, and the next page's cursor.
 type DirectoryPage = (Vec<(String, Option<String>)>, Option<String>);
 
-/// A token record of `owner`: its ID, a token service's name, its owner and organization,
-/// a version from 1, who stored it and when, and its authorizations.
+fn token_page(page: models::TokenCredentialList) -> IntegrationTokenList {
+    IntegrationTokenList {
+        items: page.items.into_iter().map(Into::into).collect(),
+        next_cursor: page.next_cursor,
+    }
+}
+
+fn secret_page(page: models::SecretList) -> IntegrationTokenList {
+    IntegrationTokenList {
+        items: page.items.into_iter().map(Into::into).collect(),
+        next_cursor: page.next_cursor,
+    }
+}
+
+/// A record of `owner`: its ID, a token service's name or a secret's key, its owner and
+/// organization, a version from 1, who stored it and when, and its authorizations.
 fn valid_token(token: &IntegrationToken, owner: IntegrationTokenOwner<'_>) -> bool {
     useful_support::valid_typed_id(&token.id, "itk_")
-        && token_service_id(&token.provider)
+        && match &token.name {
+            IntegrationTokenName::Service(name) => token_service_id(name),
+            IntegrationTokenName::Key(key) => valid_secret_key(key),
+        }
         && token.owner == owner.credential_owner()
         && owner.names(token.organization_id.as_deref())
         && token.version >= 1
@@ -367,7 +592,13 @@ fn valid_token(token: &IntegrationToken, owner: IntegrationTokenOwner<'_>) -> bo
 
 fn valid_authorization(authorization: &IntegrationTokenAuthorization) -> bool {
     useful_support::valid_typed_id(&authorization.id, "ita_")
-        && useful_support::valid_typed_id(&authorization.runner_id, "rnr_")
+        && valid_target(
+            authorization.runner_id.as_deref(),
+            authorization.runner_name.as_deref(),
+            authorization.runner_pool_id.as_deref(),
+            authorization.runner_pool_name.as_deref(),
+            authorization.runners.as_deref(),
+        )
         && useful_support::valid_typed_id(&authorization.organization_id, "org_")
         && !authorization.created_at.is_empty()
 }
@@ -443,7 +674,7 @@ mod tests {
     fn record(owner: IntegrationTokenOwner<'_>, members: &serde_json::Value) -> serde_json::Value {
         let mut record = serde_json::json!({
             "id": TOKEN_ID,
-            "provider": "mergify",
+            "provider": "anthropic",
             "owner": "member",
             "state": "active",
             "custody": "stored",
@@ -471,15 +702,58 @@ mod tests {
         record
     }
 
-    /// The path, below the fixture's `/api`, of the owner's tokens.
-    fn route(owner: IntegrationTokenOwner<'_>) -> String {
+    /// The same record as a secret under `DEPLOY_KEY`.
+    fn secret_record(
+        owner: IntegrationTokenOwner<'_>,
+        members: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut record = record(owner, members);
+        let fields = record.as_object_mut().unwrap();
+        fields.remove("provider");
+        if !members.as_object().unwrap().contains_key("key") {
+            fields.insert("key".to_owned(), "DEPLOY_KEY".into());
+        }
+        record
+    }
+
+    /// The record a token credential answer decodes to.
+    fn token(answer: serde_json::Value) -> IntegrationToken {
+        serde_json::from_value::<models::TokenCredential>(answer)
+            .unwrap()
+            .into()
+    }
+
+    /// The record a secret answer decodes to.
+    fn secret(answer: serde_json::Value) -> IntegrationToken {
+        serde_json::from_value::<models::Secret>(answer)
+            .unwrap()
+            .into()
+    }
+
+    fn service() -> IntegrationTokenName {
+        IntegrationTokenName::Service("anthropic".to_owned())
+    }
+
+    fn secret_key() -> IntegrationTokenName {
+        IntegrationTokenName::Key("DEPLOY_KEY".to_owned())
+    }
+
+    /// The path, below the fixture's `/api`, of the owner's stored credentials of `kind`.
+    fn route(owner: IntegrationTokenOwner<'_>, kind: IntegrationTokenKind) -> String {
+        let segment = match kind {
+            IntegrationTokenKind::Service => "token-credentials",
+            IntegrationTokenKind::Secret => "secrets",
+        };
         match owner {
-            IntegrationTokenOwner::Member => "/api/v1/me/token-credentials".to_owned(),
+            IntegrationTokenOwner::Member => format!("/api/v1/me/{segment}"),
             IntegrationTokenOwner::Organization(reference) => {
-                format!("/api/v1/organizations/{reference}/token-credentials")
+                format!("/api/v1/organizations/{reference}/{segment}")
             }
         }
     }
+
+    const KINDS: [IntegrationTokenKind; 2] =
+        [IntegrationTokenKind::Service, IntegrationTokenKind::Secret];
 
     const OWNERS: [IntegrationTokenOwner<'static>; 3] = [
         IntegrationTokenOwner::Member,
@@ -499,28 +773,30 @@ mod tests {
         let answer = serde_json::json!({"items": [
             {"provider": "github", "kind": "oauth", "displayName": "GitHub"},
             {"provider": "codex", "kind": "native", "displayName": "Codex"},
-            {"provider": "mergify", "kind": "token", "displayName": "Mergify"},
+            {"provider": "anthropic", "kind": "token", "displayName": "Anthropic API key"},
             {"provider": "Bad_Name", "kind": "token"},
             {"provider": "linear", "kind": "token"},
             {"provider": "claude_code", "kind": "token"},
-            {"provider": "buildkite", "kind": "token", "displayName": "Build\u{1b}[31mkite"},
+            {"provider": "openai", "kind": "token", "displayName": "Open\u{1b}[31mAI"},
         ]});
         let bytes = answer.to_string().into_bytes();
         let providers = vec![
             ServedGrantProvider {
                 name: "github".to_owned(),
                 kind: MemberGrantKind::ProviderCredentialKindOAuth,
+                organization_id: None,
                 display_name: Some("GitHub".to_owned()),
             },
             ServedGrantProvider {
                 name: "codex".to_owned(),
                 kind: MemberGrantKind::ProviderCredentialKindNative,
+                organization_id: None,
                 display_name: Some("Codex".to_owned()),
             },
         ];
         let token_services = vec![
-            token_service("mergify", Some("Mergify")),
-            token_service("buildkite", None),
+            token_service("anthropic", Some("Anthropic API key")),
+            token_service("openai", None),
         ];
         assert_eq!(served(&bytes), Ok(providers.clone()));
         assert_eq!(served_token_services(&bytes), Ok(token_services.clone()));
@@ -558,25 +834,95 @@ mod tests {
             for (replace, status) in [(false, "201 Created"), (true, "200 OK")] {
                 let answer = record(owner, &serde_json::json!({}));
                 let (got, request) = exchange(json(status, true, &answer), |api| {
-                    api.store_integration_token(owner, "mergify", TOKEN.as_bytes(), replace, KEY)
+                    api.store_integration_token(
+                        owner,
+                        &service(),
+                        TOKEN.as_bytes(),
+                        replace,
+                        None,
+                        KEY,
+                    )
                 });
-                assert_eq!(
-                    got,
-                    Ok(serde_json::from_value(answer).unwrap()),
-                    "{owner:?} {status}"
-                );
+                assert_eq!(got, Ok(token(answer)), "{owner:?} {status}");
                 assert!(
-                    request.starts_with(&format!("POST {} HTTP/1.1\r\n", route(owner))),
+                    request.starts_with(&format!(
+                        "POST {} HTTP/1.1\r\n",
+                        route(owner, IntegrationTokenKind::Service)
+                    )),
                     "{request}"
                 );
                 assert_eq!(header(&request, "idempotency-key"), Some(KEY));
-                let mut want = serde_json::json!({"provider": "mergify", "token": TOKEN});
+                let mut want = serde_json::json!({"provider": "anthropic", "token": TOKEN});
                 if replace {
                     want["replace"] = true.into();
                 }
                 assert_eq!(body(&request), want, "{owner:?} {status}");
             }
         }
+    }
+
+    #[test]
+    fn a_secret_store_sends_its_key_value_and_expiry_to_the_secret_route() {
+        for owner in OWNERS {
+            for (replace, status, expiry) in [
+                (false, "201 Created", None),
+                (true, "200 OK", Some("2035-01-01T00:00:00Z")),
+            ] {
+                let mut answer = secret_record(owner, &serde_json::json!({}));
+                if let Some(expiry) = expiry {
+                    answer["expiresAt"] = expiry.into();
+                }
+                let (got, request) = exchange(json(status, true, &answer), |api| {
+                    api.store_integration_token(
+                        owner,
+                        &secret_key(),
+                        TOKEN.as_bytes(),
+                        replace,
+                        expiry,
+                        KEY,
+                    )
+                });
+                let stored = got.unwrap();
+                assert_eq!(stored, secret(answer), "{owner:?} {status}");
+                assert_eq!(stored.expires_at.as_deref(), expiry);
+                assert!(
+                    request.starts_with(&format!(
+                        "POST {} HTTP/1.1\r\n",
+                        route(owner, IntegrationTokenKind::Secret)
+                    )),
+                    "{request}"
+                );
+                let mut want = serde_json::json!({"key": "DEPLOY_KEY", "value": TOKEN});
+                if replace {
+                    want["replace"] = true.into();
+                }
+                if let Some(expiry) = expiry {
+                    want["expiresAt"] = expiry.into();
+                }
+                assert_eq!(body(&request), want, "{owner:?} {status}");
+            }
+        }
+        // A secret answered under another key is not what was stored.
+        let other = secret_record(
+            IntegrationTokenOwner::Member,
+            &serde_json::json!({"key": "OTHER_KEY"}),
+        );
+        let (got, _) = exchange(json("201 Created", true, &other), |api| {
+            api.store_integration_token(
+                IntegrationTokenOwner::Member,
+                &secret_key(),
+                TOKEN.as_bytes(),
+                false,
+                None,
+                KEY,
+            )
+        });
+        assert_eq!(
+            got,
+            Err(MemberGrantFailure::InvalidResponse {
+                credential_rejected: false
+            })
+        );
     }
 
     #[test]
@@ -588,7 +934,7 @@ mod tests {
         let by_slug = IntegrationTokenOwner::Organization("acme");
         let by_id = IntegrationTokenOwner::Organization(ORG_ID);
         for (owner, members, valid) in [
-            (member, serde_json::json!({"provider": "buildkite"}), false),
+            (member, serde_json::json!({"provider": "openai"}), false),
             (
                 member,
                 serde_json::json!({"owner": "organization", "organizationId": ORG_ID}),
@@ -617,14 +963,10 @@ mod tests {
         ] {
             let answer = record(owner, &members);
             let (got, _) = exchange(json("201 Created", true, &answer), |api| {
-                api.store_integration_token(owner, "mergify", TOKEN.as_bytes(), false, KEY)
+                api.store_integration_token(owner, &service(), TOKEN.as_bytes(), false, None, KEY)
             });
             if valid {
-                assert_eq!(
-                    got,
-                    Ok(serde_json::from_value(answer).unwrap()),
-                    "{members}"
-                );
+                assert_eq!(got, Ok(token(answer)), "{members}");
             } else {
                 assert_eq!(got, invalid, "{owner:?} {members}");
             }
@@ -633,19 +975,36 @@ mod tests {
 
     #[test]
     fn each_list_sends_its_limit_and_cursor_and_yields_the_page_and_its_next_cursor() {
-        for owner in OWNERS {
-            let page = serde_json::json!({
-                "items": [record(owner, &serde_json::json!({}))],
-                "nextCursor": "tokens-3"
-            });
+        for (owner, kind) in OWNERS
+            .into_iter()
+            .flat_map(|owner| KINDS.map(|kind| (owner, kind)))
+        {
+            let (item, listed) = match kind {
+                IntegrationTokenKind::Service => {
+                    let item = record(owner, &serde_json::json!({}));
+                    (item.clone(), token(item))
+                }
+                IntegrationTokenKind::Secret => {
+                    let item = secret_record(owner, &serde_json::json!({}));
+                    (item.clone(), secret(item))
+                }
+            };
+            let page = serde_json::json!({"items": [item], "nextCursor": "tokens-3"});
             let (got, request) = exchange(json("200 OK", false, &page), |api| {
-                api.integration_tokens(owner, Some(200), Some("tokens-2"))
+                api.integration_tokens(owner, kind, Some(200), Some("tokens-2"))
             });
-            assert_eq!(got, Ok(serde_json::from_value(page).unwrap()), "{owner:?}");
+            assert_eq!(
+                got,
+                Ok(IntegrationTokenList {
+                    items: vec![listed],
+                    next_cursor: Some("tokens-3".to_owned()),
+                }),
+                "{owner:?} {kind:?}"
+            );
             assert!(
                 request.starts_with(&format!(
                     "GET {}?limit=200&cursor=tokens-2 HTTP/1.1\r\n",
-                    route(owner)
+                    route(owner, kind)
                 )),
                 "{request}"
             );
@@ -653,13 +1012,56 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_token_authorization_requires_exactly_one_target() {
+        let owner = IntegrationTokenOwner::Member;
+        let token = record(owner, &serde_json::json!({}));
+        let mut both = token["authorizations"][0].clone();
+        both["runnerPoolId"] = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+        both["runnerPoolName"] = "builders".into();
+        both["runners"] = serde_json::json!([]);
+        let mut pool = both.clone();
+        pool.as_object_mut().unwrap().remove("runnerId");
+        pool.as_object_mut().unwrap().remove("runnerName");
+        let mut neither = token["authorizations"][0].clone();
+        neither.as_object_mut().unwrap().remove("runnerId");
+        neither.as_object_mut().unwrap().remove("runnerName");
+        for (authorization, valid) in [(both, false), (neither, false), (pool, true)] {
+            let mut token = token.clone();
+            token["authorizations"][0] = authorization;
+            let page = serde_json::json!({"items": [token]});
+            let (got, _) = exchange(json("200 OK", false, &page), |api| {
+                api.integration_tokens(owner, IntegrationTokenKind::Service, None, None)
+            });
+            if valid {
+                assert!(got.is_ok(), "{got:?}");
+            } else {
+                assert_eq!(
+                    got,
+                    Err(MemberGrantFailure::InvalidResponse {
+                        credential_rejected: false
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
     fn authorize_deauthorize_and_revoke_send_the_contracts_routes_each_under_its_key() {
         let no_content = || response("204 No Content", None, true, &[]);
-        for owner in OWNERS {
-            let tokens = route(owner);
+        for (owner, kind) in OWNERS
+            .into_iter()
+            .flat_map(|owner| KINDS.map(|kind| (owner, kind)))
+        {
+            let tokens = route(owner, kind);
             let authorization = record(owner, &serde_json::json!({}))["authorizations"][0].clone();
             let (got, request) = exchange(json("201 Created", true, &authorization), |api| {
-                api.authorize_integration_token(owner, TOKEN_ID, RUNNER_ID, KEY)
+                api.authorize_integration_token(
+                    owner,
+                    kind,
+                    TOKEN_ID,
+                    CredentialAuthorizationTarget::Runner(RUNNER_ID),
+                    KEY,
+                )
             });
             assert_eq!(got, Ok(serde_json::from_value(authorization).unwrap()));
             assert!(
@@ -672,7 +1074,7 @@ mod tests {
             assert_eq!(body(&request), serde_json::json!({"runnerId": RUNNER_ID}));
 
             let (got, request) = exchange(no_content(), |api| {
-                api.deauthorize_integration_token(owner, TOKEN_ID, AUTHORIZATION_ID, KEY)
+                api.deauthorize_integration_token(owner, kind, TOKEN_ID, AUTHORIZATION_ID, KEY)
             });
             assert_eq!(got, Ok(()));
             assert!(
@@ -684,7 +1086,7 @@ mod tests {
             assert_eq!(header(&request, "idempotency-key"), Some(KEY));
 
             let (got, request) = exchange(no_content(), |api| {
-                api.revoke_integration_token(owner, TOKEN_ID, KEY)
+                api.revoke_integration_token(owner, kind, TOKEN_ID, KEY)
             });
             assert_eq!(got, Ok(()));
             assert!(
@@ -701,8 +1103,9 @@ mod tests {
         let (got, _) = exchange(json("201 Created", true, &other), |api| {
             api.authorize_integration_token(
                 IntegrationTokenOwner::Member,
+                IntegrationTokenKind::Service,
                 TOKEN_ID,
-                "rnr_01k0z6r1w8f4jy2m7q9v3x5xyz",
+                CredentialAuthorizationTarget::Runner("rnr_01k0z6r1w8f4jy2m7q9v3x5xyz"),
                 KEY,
             )
         });
@@ -750,8 +1153,12 @@ mod tests {
                 (503, "provider-unavailable", F::ProviderUnavailable),
                 (403, "forbidden", F::Forbidden),
                 (409, "idempotency-conflict", F::IdempotencyConflict),
+                (
+                    404,
+                    "credential-runner-pool-not-found",
+                    F::RunnerPoolNotFound,
+                ),
                 // Provider-only refusals are outside the token credential routes' contract.
-                (404, "credential-runner-pool-not-found", invalid.clone()),
                 (409, "credential-kind-mismatch", invalid.clone()),
                 (404, "credential-exists", invalid.clone()),
             ] {

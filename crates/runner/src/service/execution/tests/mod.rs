@@ -5,16 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use crate::service::assignment::AssignmentCancel;
 use crate::service::assignment::test_support::{
-    accepted_roots, align_fixture_capacity, prepare_offered, queued_assignment_reports,
-    start_offered, wait_for_reports,
+    accepted_roots, align_fixture_capacity, finished_reports, prepare_offered,
+    queued_assignment_reports, start_offered, wait_for_reports, wait_for_terminal,
 };
-use crate::service::lease_clock::{LeaseTimerRelease, controlled_lease_clock};
+use crate::service::assignment::{AssignmentCancel, AssignmentObservation};
 use crate::service::source::test_support::fixture_source_broker;
 use crate::service::test_support::{
-    controlled_sleeper, fixture_run_view, require_internal_worker_executable, run_fixture_git,
-    sleep_request, step_execution_transition, tree_fixture, with_watchdog,
+    fixture_run_view, require_internal_worker_executable, run_fixture_git,
+    step_execution_transition, tree_fixture, with_watchdog,
 };
 use crate::service::{Sleeper, TokioSleeper};
 use useful_execution::{
@@ -22,7 +21,10 @@ use useful_execution::{
     RecoveryFailureKind, SettledExecution, StartGateReading, StartedExecution, StepFailureKind,
     StepFence, StepStartGate,
 };
-use useful_runner_protocol::{MAXIMUM_ORDINARY_FRAME_BYTES, RunnerEnvelope, RunnerFrame};
+use useful_runner_protocol::{
+    AssignmentAnswer, AssignmentAnswerAnswer, HeldAssignmentState, MAXIMUM_ORDINARY_FRAME_BYTES,
+    RunnerEnvelope,
+};
 
 #[test]
 fn git_capture_diagnostic_is_sibling_only_for_the_matching_failed_node() {
@@ -63,6 +65,7 @@ fn git_capture_diagnostic_is_sibling_only_for_the_matching_failed_node() {
         },
         "asn_01k0z6r1w8f4jy2m7q9v3x5abh".to_owned(),
         "atm_01k0z6r1w8f4jy2m7q9v3x5abk".to_owned(),
+        "2026-07-23T00:00:00Z",
     );
     let bytes = useful_runner_protocol::encode_runner_frame(&frame).unwrap();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
@@ -225,710 +228,6 @@ fn collapse_causes_are_variant_based_and_ignore_error_text() {
     }
 }
 
-const LEASE_RENEWAL_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-
-fn lease_authority(basis: LeaseInstant) -> LeaseAuthority {
-    LeaseAuthority {
-        sequence: 4,
-        basis,
-        renewal_request: basis.checked_add(Duration::from_secs(2)).unwrap(),
-        cancellation_start: basis.checked_add(Duration::from_secs(4)).unwrap(),
-        force_stop_start: basis.checked_add(Duration::from_secs(5)).unwrap(),
-        force_stop_end: basis.checked_add(Duration::from_secs(8)).unwrap(),
-        local_expiry: basis.checked_add(Duration::from_secs(12)).unwrap(),
-        terminal_report_delivery_budget: Duration::from_secs(7),
-        // Two repeats fit between the request at 2 s and cancellation at 4 s.
-        renewal_retry_interval: LEASE_RENEWAL_RETRY_INTERVAL,
-        revoked: false,
-    }
-}
-
-struct SupervisedLeaseFixture {
-    result: tokio::sync::oneshot::Sender<&'static str>,
-    task: tokio::task::JoinHandle<LeaseExecution<&'static str>>,
-    waits: tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
-    cancellation: CancellationSource,
-    lease_loss: LeaseLoss,
-    fence: PostStopFence,
-    guards: AssignmentProcessGuards,
-    _authority: tokio::sync::watch::Sender<LeaseAuthority>,
-    _infrastructure_interruption: tokio::sync::watch::Sender<Option<InfrastructureInterruption>>,
-}
-
-struct SupervisedExecution<Output> {
-    task: tokio::task::JoinHandle<LeaseExecution<Output>>,
-    cancellation: CancellationSource,
-    lease_loss: LeaseLoss,
-    fence: PostStopFence,
-    guards: AssignmentProcessGuards,
-    authority: tokio::sync::watch::Sender<LeaseAuthority>,
-    infrastructure_interruption: tokio::sync::watch::Sender<Option<InfrastructureInterruption>>,
-    outbox: ObservationOutbox,
-}
-
-fn supervise_execution<Execution, Output>(
-    lease_clock: LeaseClock,
-    authority: LeaseAuthority,
-    execution: Execution,
-) -> SupervisedExecution<Output>
-where
-    Execution: Future<Output = Output> + Send + 'static,
-    Output: Send + 'static,
-{
-    supervise_execution_with_guards(
-        lease_clock,
-        authority,
-        execution,
-        AssignmentProcessGuards::new(),
-    )
-}
-
-fn supervise_execution_with_guards<Execution, Output>(
-    lease_clock: LeaseClock,
-    authority: LeaseAuthority,
-    execution: Execution,
-    guards: AssignmentProcessGuards,
-) -> SupervisedExecution<Output>
-where
-    Execution: Future<Output = Output> + Send + 'static,
-    Output: Send + 'static,
-{
-    let cancellation = CancellationSource::new();
-    let lease_loss = LeaseLoss::new(cancellation.clone(), RunEvent::default());
-    let observed_lease_loss = lease_loss.clone();
-    let outbox = ObservationOutbox::new();
-    let observed_outbox = outbox.clone();
-    let fence = PostStopFence::with_workflow_git(None);
-    let observed_fence = fence.clone();
-    let observed_guards = guards.clone();
-    let causal_lease = CausalLease::new(authority.basis);
-    let (authority_sender, authority_updates) = tokio::sync::watch::channel(authority);
-    let (infrastructure_interruption, infrastructure_updates) = tokio::sync::watch::channel(None);
-    let observed_infrastructure_interruption = infrastructure_interruption.clone();
-    let task = tokio::spawn(async move {
-        run_under_lease(
-            execution,
-            &lease_loss,
-            &lease_clock,
-            authority_updates,
-            infrastructure_updates,
-            None,
-            &causal_lease,
-            &outbox,
-            "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
-            &fence,
-            &guards,
-        )
-        .await
-    });
-    SupervisedExecution {
-        task,
-        cancellation,
-        lease_loss: observed_lease_loss,
-        fence: observed_fence,
-        guards: observed_guards,
-        authority: authority_sender,
-        infrastructure_interruption: observed_infrastructure_interruption,
-        outbox: observed_outbox,
-    }
-}
-
-fn supervised_lease_fixture() -> SupervisedLeaseFixture {
-    let (lease_clock, _control, waits) = controlled_lease_clock();
-    let basis = lease_clock.now().unwrap();
-    let (result_sender, result) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(lease_clock, lease_authority(basis), async {
-        result.await.expect("fixture result")
-    });
-    SupervisedLeaseFixture {
-        result: result_sender,
-        task: supervised.task,
-        waits,
-        cancellation: supervised.cancellation,
-        lease_loss: supervised.lease_loss,
-        fence: supervised.fence,
-        guards: supervised.guards,
-        _authority: supervised.authority,
-        _infrastructure_interruption: supervised.infrastructure_interruption,
-    }
-}
-
-async fn lease_wait_request(
-    waits: &mut tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
-    expected: Duration,
-) -> LeaseTimerRelease {
-    loop {
-        let (duration, release) = waits
-            .recv()
-            .await
-            .expect("controlled lease clock closed before the expected timer");
-        if duration == expected {
-            return release;
-        }
-    }
-}
-
-fn assert_forced_containment(
-    cancellation: &CancellationSource,
-    fence: &PostStopFence,
-    guards: &AssignmentProcessGuards,
-) {
-    assert_eq!(
-        cancellation.cancellation_reason(),
-        Some(CancellationReason::ExecutionLeaseExpired)
-    );
-    assert!(fence.is_fenced());
-    assert!(guards.forced_containment_started());
-}
-
-fn unavailable_timer_fixture() -> (LeaseClock, LeaseAuthority) {
-    let (lease_clock, control, _waits) = controlled_lease_clock();
-    let authority = lease_authority(lease_clock.now().unwrap());
-    control.make_timer_unavailable();
-    (lease_clock, authority)
-}
-
-async fn lease_clock_failure_outcome<Output: Send + 'static>(
-    task: tokio::task::JoinHandle<LeaseExecution<Output>>,
-) -> LeaseExecution<Output> {
-    with_watchdog(task)
-        .await
-        .expect("timer failure supervision timed out")
-        .expect("timer failure supervision task failed")
-}
-
-async fn assert_lease_clock_failure<Output: Send + 'static>(
-    supervised: SupervisedExecution<Output>,
-) {
-    assert!(matches!(
-        lease_clock_failure_outcome(supervised.task).await,
-        LeaseExecution::LeaseClockFailed {
-            quiescent: true,
-            ..
-        }
-    ));
-    assert_forced_containment(
-        &supervised.cancellation,
-        &supervised.fence,
-        &supervised.guards,
-    );
-}
-
-#[tokio::test]
-async fn lease_renewal_continues_while_command_launch_is_stalled() {
-    let (lease_clock, _control, mut waits) = controlled_lease_clock();
-    let basis = lease_clock.now().unwrap();
-    let (launch_started, started) = tokio::sync::oneshot::channel();
-    let (release_launch, released) = std::sync::mpsc::channel();
-    let execution = async move {
-        spawn_isolated_command_launch(move || {
-            let _ = launch_started.send(());
-            let _ = released.recv();
-            "launch-completed"
-        })
-        .await
-        .expect("blocking launch task failed")
-    };
-    let supervised = supervise_execution(lease_clock, lease_authority(basis), execution);
-
-    started.await.expect("blocking launch did not start");
-    let notification = supervised.outbox.notification();
-    lease_wait_request(&mut waits, Duration::from_secs(2))
-        .await
-        .release();
-    let renewal = with_watchdog(async {
-        loop {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            if let Some(renewal) = supervised
-                .outbox
-                .pending(&BTreeSet::new(), 4)
-                .into_iter()
-                .find(|pending| {
-                    matches!(
-                        pending.observation,
-                        AssignmentObservation::LeaseRenewalRequested { .. }
-                    )
-                })
-            {
-                break renewal;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("lease renewal was delayed by the blocking launch");
-    let renewal_frame = renewal.observation.runner_frame(RunnerEnvelope {
-        message_id: "rmsg_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        runner_id: "rnr_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned(),
-        boot_id: "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
-        sequence: 9,
-        sent_at: "2026-07-23T00:00:02Z".to_owned(),
-    });
-    assert!(matches!(
-        renewal_frame,
-        RunnerFrame::ExecutionLeaseRenewalRequested {
-            current_lease_sequence: 4,
-            ..
-        }
-    ));
-
-    release_launch.send(()).unwrap();
-    assert!(matches!(
-        with_watchdog(supervised.task)
-            .await
-            .expect("lease supervision timed out")
-            .expect("lease supervision task failed"),
-        LeaseExecution::Completed {
-            output: "launch-completed",
-            ..
-        }
-    ));
-}
-
-fn pending_renewal_requests(outbox: &ObservationOutbox) -> Vec<u64> {
-    outbox
-        .pending(&BTreeSet::new(), 32)
-        .into_iter()
-        .filter(|pending| {
-            matches!(
-                pending.observation,
-                AssignmentObservation::LeaseRenewalRequested {
-                    current_lease_sequence: 4,
-                    ..
-                }
-            )
-        })
-        .map(|pending| pending.id)
-        .collect()
-}
-
-async fn wait_for_renewal_requests(outbox: &ObservationOutbox, count: usize) -> Vec<u64> {
-    let notification = outbox.notification();
-    with_watchdog(async {
-        loop {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let requests = pending_renewal_requests(outbox);
-            if requests.len() >= count {
-                break requests;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("the lease supervision did not ask for the next lease")
-}
-
-#[tokio::test]
-async fn unanswered_renewal_is_asked_again_each_lead_from_the_first_basis() {
-    let (lease_clock, _control, mut waits) = controlled_lease_clock();
-    let basis = lease_clock.now().unwrap();
-    let (result, released) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(lease_clock, lease_authority(basis), async {
-        released.await.expect("fixture result")
-    });
-
-    lease_wait_request(&mut waits, Duration::from_secs(2))
-        .await
-        .release();
-    let first = wait_for_renewal_requests(&supervised.outbox, 1).await;
-    assert_eq!(first.len(), 1);
-
-    // Still in the outbox, the request is the transport's to deliver: none is added.
-    with_watchdog(lease_wait_request(&mut waits, LEASE_RENEWAL_RETRY_INTERVAL))
-        .await
-        .expect("the supervision armed no repeat a retry interval after the request")
-        .release();
-    let repeat = with_watchdog(lease_wait_request(&mut waits, LEASE_RENEWAL_RETRY_INTERVAL))
-        .await
-        .expect("the supervision armed no further repeat while the request was retained");
-    assert_eq!(pending_renewal_requests(&supervised.outbox), first);
-    assert_eq!(supervised.cancellation.cancellation_reason(), None);
-
-    // Acknowledged and unanswered, it is asked again for the same lease.
-    supervised.outbox.acknowledge_observation(first[0]);
-    repeat.release();
-    let second = wait_for_renewal_requests(&supervised.outbox, 1).await;
-    assert_eq!(second.len(), 1);
-    assert_ne!(second, first);
-    assert_eq!(supervised.cancellation.cancellation_reason(), None);
-
-    result.send("completed-unrenewed").unwrap();
-    assert!(matches!(
-        with_watchdog(supervised.task)
-            .await
-            .expect("lease supervision timed out")
-            .expect("lease supervision task failed"),
-        LeaseExecution::Completed {
-            output: "completed-unrenewed",
-            infrastructure_interruption: None,
-        }
-    ));
-    assert_eq!(supervised.cancellation.cancellation_reason(), None);
-}
-
-#[tokio::test]
-async fn sixty_second_lease_grace_allows_clean_exit_after_thirty_seconds() {
-    let (lease_clock, _control, _lease_waits) = controlled_lease_clock();
-    let basis = lease_clock.now().unwrap();
-    let (execution_sleeper, mut execution_sleeps) = controlled_sleeper();
-    let workflow_sleeper = Arc::clone(&execution_sleeper);
-    let supervised = supervise_execution(
-        lease_clock,
-        LeaseAuthority {
-            sequence: 1,
-            basis,
-            renewal_request: basis,
-            cancellation_start: basis,
-            force_stop_start: basis.checked_add(Duration::from_secs(60)).unwrap(),
-            force_stop_end: basis.checked_add(Duration::from_secs(65)).unwrap(),
-            local_expiry: basis.checked_add(Duration::from_secs(72)).unwrap(),
-            terminal_report_delivery_budget: Duration::from_secs(7),
-            renewal_retry_interval: Duration::from_secs(30),
-            revoked: false,
-        },
-        async move {
-            workflow_sleeper.sleep(Duration::from_secs(30)).await;
-            "clean-exit"
-        },
-    );
-
-    assert_eq!(
-        with_watchdog(supervised.cancellation.wait_for_cancellation())
-            .await
-            .expect("lease cancellation was not requested"),
-        CancellationReason::ExecutionLeaseExpired
-    );
-    sleep_request(&mut execution_sleeps, Duration::from_secs(30))
-        .await
-        .release();
-
-    assert!(matches!(
-        with_watchdog(supervised.task)
-            .await
-            .expect("lease supervision timed out")
-            .expect("lease supervision task failed"),
-        LeaseExecution::Completed {
-            output: "clean-exit",
-            ..
-        }
-    ));
-    assert!(!supervised.fence.is_fenced());
-    assert!(!supervised.guards.forced_containment_started());
-}
-
-#[tokio::test]
-async fn runner_shutdown_is_retained_separately_from_sticky_user_cancellation() {
-    let (lease_clock, _control, _waits) = controlled_lease_clock();
-    let basis = lease_clock.now().unwrap();
-    let (result_sender, result) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(lease_clock, lease_authority(basis), async {
-        result.await.expect("fixture result")
-    });
-    assert!(
-        supervised
-            .cancellation
-            .request_cancellation(CancellationReason::UserRequest)
-    );
-    supervised
-        .infrastructure_interruption
-        .send_replace(Some(InfrastructureInterruption::RunnerShutdown));
-    result_sender.send("user-stopped").unwrap();
-
-    assert!(matches!(
-        with_watchdog(supervised.task)
-            .await
-            .expect("shutdown supervision timed out")
-            .expect("shutdown supervision task failed"),
-        LeaseExecution::Completed {
-            output: "user-stopped",
-            infrastructure_interruption: Some(InfrastructureInterruption::RunnerShutdown),
-            ..
-        }
-    ));
-    assert_eq!(
-        supervised.cancellation.cancellation_reason(),
-        Some(CancellationReason::UserRequest)
-    );
-}
-
-#[tokio::test]
-async fn lease_loss_is_retained_separately_from_sticky_user_cancellation() {
-    let mut fixture = supervised_lease_fixture();
-    assert!(
-        fixture
-            .cancellation
-            .request_cancellation(CancellationReason::UserRequest)
-    );
-    lease_wait_request(&mut fixture.waits, Duration::from_secs(2))
-        .await
-        .release();
-    lease_wait_request(&mut fixture.waits, Duration::from_secs(2))
-        .await
-        .release();
-    let _force_stop = lease_wait_request(&mut fixture.waits, Duration::from_secs(1)).await;
-    fixture.result.send("user-stopped").unwrap();
-
-    assert!(matches!(
-        with_watchdog(fixture.task)
-            .await
-            .expect("lease-loss supervision timed out")
-            .expect("lease-loss supervision task failed"),
-        LeaseExecution::Completed {
-            output: "user-stopped",
-            infrastructure_interruption: Some(InfrastructureInterruption::ExecutionLeaseExpired),
-            ..
-        }
-    ));
-    assert_eq!(
-        fixture.cancellation.cancellation_reason(),
-        Some(CancellationReason::UserRequest)
-    );
-    assert_eq!(
-        fixture.lease_loss.reason(),
-        Some(LeaseLossReason::RenewalUnreachable)
-    );
-}
-
-#[tokio::test]
-async fn supervision_started_after_cancellation_deadline_names_start_late() {
-    let (clock, control, _waits) = controlled_lease_clock();
-    let authority = lease_authority(clock.now().unwrap());
-    control.advance(Duration::from_secs(5));
-    let supervised = supervise_execution(clock, authority, async {});
-    with_watchdog(supervised.task).await.unwrap().unwrap();
-    assert_eq!(
-        supervised.lease_loss.reason(),
-        Some(LeaseLossReason::StartLate)
-    );
-}
-
-#[tokio::test]
-async fn unnumberable_renewal_request_names_unreachable() {
-    let (clock, _control, mut waits) = controlled_lease_clock();
-    let mut authority = lease_authority(clock.now().unwrap());
-    authority.sequence = u64::MAX;
-    let (done, wait) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(clock, authority, wait);
-    lease_wait_request(&mut waits, Duration::from_secs(2))
-        .await
-        .release();
-    with_watchdog(supervised.cancellation.wait_for_cancellation())
-        .await
-        .unwrap();
-    done.send(()).unwrap();
-    with_watchdog(supervised.task).await.unwrap().unwrap();
-    assert_eq!(
-        supervised.lease_loss.reason(),
-        Some(LeaseLossReason::RenewalUnreachable)
-    );
-}
-
-#[tokio::test]
-async fn closed_authority_channel_names_authority_missing() {
-    let (clock, _control, _waits) = controlled_lease_clock();
-    let authority = lease_authority(clock.now().unwrap());
-    let (done, wait) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(clock, authority, wait);
-    drop(supervised.authority);
-    with_watchdog(supervised.cancellation.wait_for_cancellation())
-        .await
-        .unwrap();
-    done.send(()).unwrap();
-    with_watchdog(supervised.task).await.unwrap().unwrap();
-    assert_eq!(
-        supervised.lease_loss.reason(),
-        Some(LeaseLossReason::AuthorityMissing)
-    );
-}
-
-#[tokio::test]
-async fn renewal_deadline_preserves_earlier_cloud_revocation() {
-    let mut fixture = supervised_lease_fixture();
-    lease_wait_request(&mut fixture.waits, Duration::from_secs(2))
-        .await
-        .release();
-    let deadline = lease_wait_request(&mut fixture.waits, Duration::from_secs(2)).await;
-    fixture.lease_loss.lose(LeaseLossReason::RevokedByCloud);
-    deadline.release();
-    let _force_stop = lease_wait_request(&mut fixture.waits, Duration::from_secs(1)).await;
-    fixture.result.send("revoked").unwrap();
-    with_watchdog(fixture.task).await.unwrap().unwrap();
-    assert_eq!(
-        fixture.lease_loss.reason(),
-        Some(LeaseLossReason::RevokedByCloud)
-    );
-}
-
-#[tokio::test]
-async fn lease_timer_failure_contains_without_accepting_ready_progress() {
-    let (lease_clock, authority) = unavailable_timer_fixture();
-    let (result_sender, result) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(lease_clock, authority, async {
-        result.await.expect("fixture result")
-    });
-
-    let loss = supervised.lease_loss.clone();
-    assert_lease_clock_failure(supervised).await;
-    assert!(result_sender.send("ready-late").is_err());
-    assert_eq!(loss.reason(), Some(LeaseLossReason::ClockFailed));
-}
-
-#[tokio::test]
-async fn persistent_lease_timer_failure_waits_for_observed_quiescence() {
-    let (lease_clock, authority) = unavailable_timer_fixture();
-    let quiescent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let guards = AssignmentProcessGuards::new();
-    guards.use_quiescence_fixture(Arc::clone(&quiescent));
-    let completion_quiescent = Arc::clone(&quiescent);
-    let (result_sender, result) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution_with_guards(
-        lease_clock,
-        authority,
-        async move {
-            result.await.expect("fixture result");
-            completion_quiescent.store(true, std::sync::atomic::Ordering::Release);
-        },
-        guards,
-    );
-
-    assert_eq!(
-        with_watchdog(supervised.cancellation.wait_for_cancellation())
-            .await
-            .expect("timer failure did not begin containment"),
-        CancellationReason::ExecutionLeaseExpired
-    );
-    result_sender
-        .send(())
-        .expect("timer failure dropped execution before quiescence");
-    assert_lease_clock_failure(supervised).await;
-}
-
-#[tokio::test]
-async fn exact_stop_boundary_fences_before_a_ready_late_result() {
-    let mut fixture = supervised_lease_fixture();
-    lease_wait_request(&mut fixture.waits, Duration::from_secs(2))
-        .await
-        .release();
-    lease_wait_request(&mut fixture.waits, Duration::from_secs(2))
-        .await
-        .release();
-    assert_eq!(
-        with_watchdog(fixture.cancellation.wait_for_cancellation())
-            .await
-            .expect("lease cancellation was not requested"),
-        CancellationReason::ExecutionLeaseExpired
-    );
-    let stop_boundary = lease_wait_request(&mut fixture.waits, Duration::from_secs(1)).await;
-    fixture.result.send("late-success").unwrap();
-    stop_boundary.release();
-
-    let result = with_watchdog(fixture.task)
-        .await
-        .expect("lease supervision timed out")
-        .expect("lease supervision task failed");
-    assert!(fixture.fence.is_fenced());
-    assert!(fixture.guards.forced_containment_started());
-    assert!(matches!(
-        result,
-        LeaseExecution::Completed {
-            output: "late-success",
-            infrastructure_interruption: Some(InfrastructureInterruption::ExecutionLeaseExpired),
-        }
-    ));
-}
-
-#[tokio::test]
-async fn overlong_suspend_contains_before_ready_completion() {
-    let (lease_clock, control, mut waits) = controlled_lease_clock();
-    let basis = lease_clock.now().unwrap();
-    let (result_sender, result) = tokio::sync::oneshot::channel();
-    let supervised = supervise_execution(lease_clock, lease_authority(basis), async {
-        result.await.expect("fixture result")
-    });
-
-    lease_wait_request(&mut waits, Duration::from_secs(2))
-        .await
-        .release();
-    let _delayed_cancellation_wake = lease_wait_request(&mut waits, Duration::from_secs(2)).await;
-    control.simulate_suspend(Duration::from_secs(4));
-    result_sender.send("ready-after-suspend").unwrap();
-
-    let outcome = with_watchdog(supervised.task)
-        .await
-        .expect("lease supervision timed out")
-        .expect("lease supervision task failed");
-    assert!(matches!(outcome, LeaseExecution::Completed { .. }));
-    assert_eq!(
-        supervised.lease_loss.reason(),
-        Some(LeaseLossReason::RenewalUnreachable)
-    );
-    assert_eq!(
-        supervised.cancellation.cancellation_reason(),
-        Some(CancellationReason::ExecutionLeaseExpired),
-        "the first runner action after a suspend past force-stop start must cancel"
-    );
-    assert!(
-        supervised.fence.is_fenced(),
-        "the first runner action after a suspend past force-stop start must fence output"
-    );
-    assert!(
-        supervised.guards.forced_containment_started(),
-        "the first runner action after a suspend past force-stop start must contain processes"
-    );
-}
-
-#[tokio::test]
-async fn force_reap_accepts_exact_boundary_and_rejects_late_completion() {
-    let mut exact = supervised_lease_fixture();
-    for duration in [
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Duration::from_secs(1),
-    ] {
-        lease_wait_request(&mut exact.waits, duration)
-            .await
-            .release();
-    }
-    let reap_boundary = lease_wait_request(&mut exact.waits, Duration::from_secs(3)).await;
-    exact.result.send("exact-boundary").unwrap();
-    reap_boundary.release();
-
-    assert!(matches!(
-        with_watchdog(exact.task)
-            .await
-            .expect("lease supervision timed out")
-            .expect("lease supervision task failed"),
-        LeaseExecution::Completed {
-            output: "exact-boundary",
-            ..
-        }
-    ));
-
-    let mut late = supervised_lease_fixture();
-    for duration in [
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Duration::from_secs(1),
-        Duration::from_secs(3),
-    ] {
-        lease_wait_request(&mut late.waits, duration)
-            .await
-            .release();
-    }
-    assert!(matches!(
-        with_watchdog(late.task)
-            .await
-            .expect("late lease supervision timed out")
-            .expect("late lease supervision task failed"),
-        LeaseExecution::ContainmentDeadline
-    ));
-    assert!(late.result.send("one-unit-late").is_err());
-}
-
 #[test]
 fn recovery_agent_allocation_failure_retains_harness_stderr_without_native_session() {
     let observer = RunnerExecutionObserver::new(
@@ -936,7 +235,7 @@ fn recovery_agent_allocation_failure_retains_harness_stderr_without_native_sessi
         "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         4,
         ObservationOutbox::new(),
-        PostStopFence::with_workflow_git(None),
+        CaptureCancellation::default(),
         CancellationSource::new(),
         RunnerInvocationEvidence {
             recovery_agent_steps: BTreeSet::from(["verify".to_owned()]),
@@ -1003,7 +302,7 @@ async fn recovery_cancellation_preserves_bounded_invocation_evidence() {
         "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         4,
         outbox.clone(),
-        PostStopFence::with_workflow_git(None),
+        CaptureCancellation::default(),
         CancellationSource::new(),
         RunnerInvocationEvidence::default(),
         RunEvent::default(),
@@ -1139,7 +438,7 @@ async fn observer_retains_encoding_fault_and_stops_emitting_transitions() {
         "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         2,
         outbox.clone(),
-        PostStopFence::with_workflow_git(None),
+        CaptureCancellation::default(),
         CancellationSource::new(),
         RunnerInvocationEvidence::default(),
         RunEvent::default(),
@@ -1172,107 +471,6 @@ async fn observer_retains_encoding_fault_and_stops_emitting_transitions() {
     );
     assert_eq!(observer.last_sequence(), 0);
     assert!(outbox.pending(&BTreeSet::new(), 2).is_empty());
-}
-
-#[tokio::test]
-async fn post_stop_fence_rejects_late_success_but_allows_lease_terminal() {
-    let outbox = ObservationOutbox::new();
-    let fence = PostStopFence::with_workflow_git(None);
-    let observer = RunnerExecutionObserver::new(
-        "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        2,
-        outbox.clone(),
-        fence.clone(),
-        CancellationSource::new(),
-        RunnerInvocationEvidence::default(),
-        RunEvent::default(),
-    );
-    fence.fence();
-    observer
-        .observe(ExecutionObservation::Transition(Box::new(
-            TransitionObservation {
-                event: TransitionEvent::Workflow {
-                    sequence: Default::default(),
-                    from: WorkflowState::Executing {
-                        gate: SchedulingGate::Open,
-                    },
-                    to: Box::new(WorkflowState::Succeeded),
-                },
-                step: None,
-                executions: ObservedExecutions::default(),
-            },
-        )))
-        .await;
-    assert_eq!(observer.last_sequence(), 0);
-    assert!(outbox.pending(&BTreeSet::new(), 1).is_empty());
-
-    let lease_terminal = TransitionObservation {
-        event: TransitionEvent::Workflow {
-            sequence: Default::default(),
-            from: WorkflowState::Executing {
-                gate: SchedulingGate::Cancelling {
-                    reason: CancellationReason::ExecutionLeaseExpired,
-                    prior_issue: None,
-                },
-            },
-            to: Box::new(WorkflowState::Cancelled {
-                reason: CancellationReason::ExecutionLeaseExpired,
-            }),
-        },
-        step: None,
-        executions: ObservedExecutions::default(),
-    };
-    assert!(is_lease_loss_terminal_transition(&lease_terminal));
-}
-
-#[tokio::test]
-async fn post_stop_fence_rearms_lease_loss_at_finalization_boundary() {
-    let cancellation = CancellationSource::new();
-    assert!(cancellation.request_cancellation(CancellationReason::ExecutionLeaseExpired));
-    assert!(cancellation.fixture_begin_finalization_arm());
-
-    let fence = PostStopFence::with_workflow_git(None);
-    fence.fence();
-    let observer = RunnerExecutionObserver::new(
-        "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        1,
-        ObservationOutbox::new(),
-        fence,
-        cancellation.clone(),
-        RunnerInvocationEvidence::default(),
-        RunEvent::default(),
-    );
-    observer
-        .observe(ExecutionObservation::Transition(Box::new(
-            TransitionObservation {
-                event: TransitionEvent::Workflow {
-                    sequence: Default::default(),
-                    from: WorkflowState::Executing {
-                        gate: SchedulingGate::Cancelling {
-                            reason: CancellationReason::ExecutionLeaseExpired,
-                            prior_issue: None,
-                        },
-                    },
-                    to: Box::new(WorkflowState::Finalizing {
-                        trigger: FinalizationTrigger::Cancelled,
-                        gate: FinalizationGate::Open,
-                        primary_issue: None,
-                    }),
-                },
-                step: None,
-                executions: ObservedExecutions::default(),
-            },
-        )))
-        .await;
-    assert!(cancellation.fixture_complete_finalization_arm());
-
-    assert_eq!(
-        cancellation.cancellation_reason(),
-        Some(CancellationReason::ExecutionLeaseExpired),
-        "lease loss must close the newly committed finalization gate even after the post-stop observation fence",
-    );
 }
 
 #[test]
@@ -1411,7 +609,7 @@ fn step_execution_observer(
         "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         32,
         outbox,
-        PostStopFence::with_workflow_git(None),
+        CaptureCancellation::default(),
         CancellationSource::new(),
         RunnerInvocationEvidence::default(),
         run_event,
@@ -1795,14 +993,6 @@ async fn step_execution_outcome_follows_the_settlement_kind() {
         (
             target(1),
             (StepStateKind::Cancelling, StepStateKind::Cancelled),
-            cancelled("execution_lease_expired"),
-            ExecutionSettlement::Cancelled(CancellationReason::ExecutionLeaseExpired),
-            "timeout",
-            Some("step_execution_timeout"),
-        ),
-        (
-            target(1),
-            (StepStateKind::Cancelling, StepStateKind::Cancelled),
             cancelled("user_request"),
             ExecutionSettlement::Cancelled(CancellationReason::UserRequest),
             "cancelled",
@@ -1995,13 +1185,20 @@ impl StepStartGate for ReportingStartGate {
 /// fixture repository commits it as `workflow.yaml` and the offer names that commit and
 /// carries the capacity it resolves to.
 fn single_workflow_fixture(workflow: &str) -> tree_fixture::Fixture {
+    single_workflow_fixture_with_recorder(workflow, None)
+}
+
+fn single_workflow_fixture_with_recorder(
+    workflow: &str,
+    recorder: Option<Arc<crate::telemetry::Recorder>>,
+) -> tree_fixture::Fixture {
     require_internal_worker_executable();
     let mut fixture = tree_fixture::fixture_sourced(
         tree_fixture::TREE_DIGEST,
         "exited",
         "null",
         &[],
-        None,
+        recorder,
         |dependencies| dependencies,
         fixture_source_broker,
         tree_fixture::TREE_FILES,
@@ -2106,9 +1303,12 @@ async fn a_single_workflow_runs_first_step_waits_at_a_low_disk_gate_until_cancel
     assert!(!marker.exists(), "the held step's command ran");
 }
 
-async fn step_fence_fixture() -> (tree_fixture::Fixture, Arc<StepFence>, PathBuf) {
-    let mut fixture = single_workflow_fixture(
+async fn step_fence_fixture(
+    recorder: Option<Arc<crate::telemetry::Recorder>>,
+) -> (tree_fixture::Fixture, Arc<StepFence>, PathBuf) {
+    let mut fixture = single_workflow_fixture_with_recorder(
         "schemaVersion: 1\nsteps:\n  task:\n    kind: cmd\n    command:\n      argv: [sh, -c, 'touch started; while [ ! -f release ]; do sleep 0.01; done']\n",
+        recorder,
     );
     let fence_path = fixture._temporary.path().join("step-fence");
     std::fs::File::create(&fence_path).unwrap();
@@ -2125,6 +1325,167 @@ async fn wait_for_file(path: &Path) {
     while !path.is_file() {
         TokioSleeper.sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn a_running_workflow_completes_offline_and_reports_success_on_reconnect() {
+    let (mut fixture, _) = finish_workflow_offline(None).await;
+    let held = fixture.manager.held_assignments();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].state, HeldAssignmentState::Finishing);
+    fixture
+        .manager
+        .accept_welcome(
+            &held,
+            &[AssignmentAnswer {
+                assignment_id: fixture.offer.assignment_id.clone(),
+                answer: AssignmentAnswerAnswer::Continue,
+            }],
+        )
+        .unwrap();
+    let reports = with_watchdog(finished_reports(&mut fixture.manager))
+        .await
+        .expect("the runner did not report the workflow outcome on reconnect");
+    assert!(reports.iter().any(|report| {
+        matches!(report, ExecutionReport::Finished { outcome, .. } if outcome["outcome"] == "succeeded")
+    }), "{reports:#?}");
+}
+
+#[tokio::test]
+async fn a_cloud_stop_retires_the_finished_workflows_report_once() {
+    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
+    let (mut fixture, workspace) = finish_workflow_offline(Some(recorder)).await;
+    let held = fixture.manager.held_assignments();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].state, HeldAssignmentState::Finishing);
+    let stop = [AssignmentAnswer {
+        assignment_id: fixture.offer.assignment_id.clone(),
+        answer: AssignmentAnswerAnswer::Stop,
+    }];
+    assert!(
+        !capture
+            .events()
+            .iter()
+            .any(|event| event["event.name"] == "runner.run")
+    );
+    fixture.manager.accept_welcome(&held, &stop).unwrap();
+    // A replayed welcome must not close the event a second time.
+    fixture.manager.accept_welcome(&held, &stop).unwrap();
+    wait_for_assignment_cleanup(&mut fixture).await;
+    assert!(workspace.is_dir());
+    assert!(
+        queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id).is_empty()
+    );
+    assert_eq!(
+        capture
+            .events()
+            .iter()
+            .filter(|event| event["event.name"] == "runner.run")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_cloud_drop_removes_the_finished_workflows_workspace_and_report() {
+    let (mut fixture, workspace) = finish_workflow_offline(None).await;
+    assert!(workspace.is_dir());
+    assert!(
+        queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id)
+            .iter()
+            .any(|report| matches!(report, ExecutionReport::Finished { .. }))
+    );
+    let held = fixture.manager.held_assignments();
+    assert_eq!(held[0].state, HeldAssignmentState::Finishing);
+    drop_workflow_on_welcome(&mut fixture, &held);
+    wait_for_assignment_cleanup(&mut fixture).await;
+    assert!(!workspace.exists());
+    assert!(
+        queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id).is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_cloud_drop_removes_the_running_workflows_workspace_after_its_job_ends() {
+    let (mut fixture, fence, workspace) = step_fence_fixture(None).await;
+    start_offered(&mut fixture.manager, &fixture.offer)
+        .with_step_fence(Some(fence))
+        .spawn();
+    with_watchdog(wait_for_file(&workspace.join("started")))
+        .await
+        .expect("the command did not start");
+    fixture.manager.finish_transport();
+
+    let held = fixture.manager.held_assignments();
+    assert_eq!(held[0].state, HeldAssignmentState::Running);
+    drop_workflow_on_welcome(&mut fixture, &held);
+    wait_for_assignment_cleanup(&mut fixture).await;
+    assert!(!workspace.exists());
+    assert!(
+        queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id).is_empty()
+    );
+}
+
+fn drop_workflow_on_welcome(
+    fixture: &mut tree_fixture::Fixture,
+    held: &[useful_runner_protocol::HeldAssignmentEntry],
+) {
+    fixture
+        .manager
+        .accept_welcome(
+            held,
+            &[AssignmentAnswer {
+                assignment_id: fixture.offer.assignment_id.clone(),
+                answer: AssignmentAnswerAnswer::Drop,
+            }],
+        )
+        .unwrap();
+}
+
+async fn wait_for_assignment_cleanup(fixture: &mut tree_fixture::Fixture) {
+    with_watchdog(async {
+        while !fixture.manager.held_assignments().is_empty() {
+            TokioSleeper.sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the assignment did not release its slot");
+}
+
+async fn finish_workflow_offline(
+    recorder: Option<Arc<crate::telemetry::Recorder>>,
+) -> (tree_fixture::Fixture, PathBuf) {
+    let (mut fixture, fence, workspace) = step_fence_fixture(recorder).await;
+    start_offered(&mut fixture.manager, &fixture.offer)
+        .with_step_fence(Some(fence))
+        .spawn();
+
+    with_watchdog(wait_for_file(&workspace.join("started")))
+        .await
+        .expect("the command did not start");
+    fixture.manager.finish_transport();
+    assert_eq!(fixture.manager.held_assignments().len(), 1);
+    release_fenced_command(&mut fixture, &workspace).await;
+    // Close the fixture's separate artifact registration without consuming its final report.
+    with_watchdog(wait_for_terminal(&mut fixture.manager))
+        .await
+        .expect("the terminal report was not queued");
+    with_watchdog(async {
+        while fixture
+            .manager
+            .held_assignments()
+            .first()
+            .map(|held| held.state)
+            != Some(HeldAssignmentState::Finishing)
+        {
+            TokioSleeper.sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the workflow did not finish while offline");
+    // The old grace abandoned the report after five seconds.
+    TokioSleeper.sleep(Duration::from_millis(5250)).await;
+    (fixture, workspace)
 }
 
 async fn release_fenced_command(fixture: &mut tree_fixture::Fixture, workspace: &Path) {
@@ -2145,7 +1506,7 @@ async fn release_fenced_command(fixture: &mut tree_fixture::Fixture, workspace: 
 
 #[tokio::test]
 async fn a_single_workflow_holds_the_step_fence_while_its_command_runs() {
-    let (mut fixture, fence, workspace) = step_fence_fixture().await;
+    let (mut fixture, fence, workspace) = step_fence_fixture(None).await;
     start_offered(&mut fixture.manager, &fixture.offer)
         .with_step_fence(Some(Arc::clone(&fence)))
         .spawn();
@@ -2163,7 +1524,7 @@ async fn a_single_workflow_holds_the_step_fence_while_its_command_runs() {
 
 #[tokio::test]
 async fn a_single_workflow_waits_for_the_step_fence_before_starting_its_command() {
-    let (mut fixture, fence, workspace) = step_fence_fixture().await;
+    let (mut fixture, fence, workspace) = step_fence_fixture(None).await;
     let exclusion = fence.try_exclude().unwrap().unwrap();
     let started = workspace.join("started");
     let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();

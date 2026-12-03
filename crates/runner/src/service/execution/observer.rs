@@ -6,7 +6,7 @@ pub(super) struct RunnerExecutionObserver {
     attempt_id: String,
     transition_budget: usize,
     outbox: ObservationOutbox,
-    post_stop_fence: PostStopFence,
+    assignment_stop: CaptureCancellation,
     cancellation: CancellationSource,
     invocation_evidence: RunnerInvocationEvidence,
     run_event: RunEvent,
@@ -91,7 +91,7 @@ impl RunnerExecutionObserver {
         attempt_id: String,
         transition_budget: usize,
         outbox: ObservationOutbox,
-        post_stop_fence: PostStopFence,
+        assignment_stop: CaptureCancellation,
         cancellation: CancellationSource,
         invocation_evidence: RunnerInvocationEvidence,
         run_event: RunEvent,
@@ -101,7 +101,7 @@ impl RunnerExecutionObserver {
             attempt_id,
             transition_budget,
             outbox,
-            post_stop_fence,
+            assignment_stop,
             cancellation,
             invocation_evidence,
             run_event,
@@ -300,9 +300,6 @@ fn step_execution_end(
 ) -> (telemetry::Outcome, Option<&'static str>) {
     match settlement {
         ExecutionSettlement::Succeeded => (telemetry::Outcome::Success, None),
-        ExecutionSettlement::Cancelled(CancellationReason::ExecutionLeaseExpired) => {
-            (telemetry::Outcome::Timeout, Some("step_execution_timeout"))
-        }
         ExecutionSettlement::Cancelled(_) => (telemetry::Outcome::Cancelled, None),
         ExecutionSettlement::Failed(kind) => (
             telemetry::Outcome::Failure,
@@ -432,19 +429,11 @@ impl ExecutionObserver<RunnerExecutionInstant> for RunnerExecutionObserver {
                     observer
                         .cancellation
                         .cancellation_reason()
-                        .filter(|reason| {
-                            matches!(
-                                reason,
-                                CancellationReason::RunnerShutdown
-                                    | CancellationReason::ExecutionLeaseExpired
-                            )
-                        })
+                        .filter(|reason| matches!(reason, CancellationReason::RunnerShutdown))
                 }
                 _ => None,
             };
-            let fence = observer.post_stop_fence.lock();
-            if *fence && !is_lease_loss_terminal_transition(&transition) {
-                drop(fence);
+            if observer.assignment_stop.is_cancelled() {
                 if let Some(reason) = phase_cancellation {
                     observer.cancellation.request_cancellation(reason);
                 }
@@ -635,15 +624,15 @@ impl ExecutionObserver<RunnerExecutionInstant> for RunnerExecutionObserver {
                         )
                     })
             });
-            let enqueued = observer.outbox.enqueue(AssignmentObservation::Execution {
-                assignment_id: observer.assignment_id.clone(),
-                attempt_id: observer.attempt_id.clone(),
-                report: ExecutionReport::Transition {
+            let enqueued = observer.outbox.enqueue_execution(
+                &observer.assignment_id,
+                &observer.attempt_id,
+                ExecutionReport::Transition {
                     execution_event_sequence: sequence,
                     workflow_event,
                     diagnostic,
                 },
-            });
+            );
             if let Err(error) = enqueued {
                 state.fault = Some(ObserverFault::Outbox(error));
                 return;

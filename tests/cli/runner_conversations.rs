@@ -162,7 +162,7 @@ async fn welcome(socket: &mut RunnerSession, opening: &Value) {
         registration_mode: Some("enabled"),
         ..RunnerWelcome::default()
     };
-    socket.send(welcome.message()).await.unwrap();
+    socket.send(welcome.continuing(opening)).await.unwrap();
     socket.acknowledge(opening).await.unwrap();
 }
 

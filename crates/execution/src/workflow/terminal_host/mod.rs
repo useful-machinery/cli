@@ -53,10 +53,9 @@ use super::admission::{CancellationReason, CancellationSource};
 use super::document::{FailurePolicy, Output as WorkflowOutput};
 use super::observation::{CommandOutputSource, ObservedStepTransition};
 use super::presentation::{
-    PresentationFailure, PresentationFailureOperation, cancellation_reason,
-    canonical_blocked_detail, canonical_failure_detail, finalization_trigger, header_timestamp,
-    human_duration, recovery_progress_detail, shell_quote, shell_quote_visible_argument, step_kind,
-    visible_text,
+    PresentationFailure, PresentationFailureOperation, canonical_blocked_detail,
+    canonical_failure_detail, finalization_trigger, header_timestamp, human_duration,
+    recovery_progress_detail, shell_quote, shell_quote_visible_argument, step_kind, visible_text,
 };
 use super::presentation_feed::{
     AcceptedRecordOrder, AgentPresentationHarness, AgentPresentationObservationKind,

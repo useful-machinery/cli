@@ -1,6 +1,6 @@
 //! `useful account credential`: what Useful Machinery may do as the member at other providers, a
-//! grant of either kind over the grants resource, and the member's token of a token service,
-//! which a leaf reaches through `integration_token`. The resources admit only active humans, so
+//! grant of either kind over the grants resource, and the member's token of a token service or
+//! stored secret, which a leaf reaches through `integration_token`. The resources admit only active humans, so
 //! every leaf takes a human session only.
 
 mod accounts;
@@ -9,7 +9,7 @@ pub(in crate::cli) mod authorize;
 pub(in crate::cli) mod browser;
 pub(super) mod codex_login;
 pub(in crate::cli) mod confirmation;
-pub(super) mod consent;
+pub(in crate::cli) mod consent;
 mod create;
 pub(in crate::cli) mod deauthorize;
 mod list;
@@ -27,19 +27,21 @@ mod show;
 
 use std::collections::BTreeSet;
 
-use crate::cli::{
-    CommandFailure, HttpOptions,
-    context::{self, OrgArgs},
-};
 use anyhow::Context;
+
+use crate::cli::{
+    CommandFailure, HttpOptions, PrincipalAuthenticationArgs,
+    context::{self, OrgArgs},
+    entity::PoolArg,
+};
 use clap::{Args, Subcommand};
 
-use super::super::integration_token;
+use super::super::integration_token::{self, SecretTarget};
 use crate::exit_code::ExitCode;
 use useful_api::{
-    CredentialOwner, GrantApi, GrantFailure, IntegrationToken, IntegrationTokenOwner,
-    MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantKind,
-    MemberGrantProvider, MemberGrantState,
+    CredentialOwner, GrantApi, GrantFailure, IntegrationToken, IntegrationTokenKind,
+    IntegrationTokenName, IntegrationTokenOwner, MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi,
+    MemberGrantFailure, MemberGrantKind, MemberGrantProvider, MemberGrantState,
 };
 use useful_human_auth::Deployment;
 
@@ -54,8 +56,7 @@ pub(super) const ABOUT: &str = "Manage what Useful Machinery may do as you at ot
 /// authorization: the other choice the consent's report, the plan of `connect --workflow` and the
 /// `connect` and `reconnect` steps of `github` name wherever the member's own GitHub sign-in is
 /// missing, failed or cannot be made. Nothing takes it for the member.
-const ACT_AS_GITHUB_APP: &str =
-    "useful org credential authorize github --runner RUNNER --project PROJECT --runs all";
+const ACT_AS_GITHUB_APP: &str = "useful org credential authorize github --runner RUNNER --runs all";
 
 /// [`ACT_AS_GITHUB_APP`] where `provider` is `github`, and nothing for any other provider.
 fn github_app_alternative(provider: &str) -> Option<&'static str> {
@@ -173,9 +174,10 @@ fn with_api<T, F: super::super::JsonOutputKind>(
 /// The command group of the member's integrations, which a remedy names.
 const GROUP: &str = "useful account credential";
 
-const GRANT_HELP: &str = "Provider you hold one credential of, a credential's ID, or a token service you hold a credential for";
+const GRANT_HELP: &str = "Provider you hold one credential of, a credential's ID including itk_ for secrets, or a token service you hold a credential for";
 // As the `useful runner` commands word a runner they take by ID or name.
 pub(in crate::cli) const RUNNER_HELP: &str = "Runner ID or exact name";
+const POOL_HELP: &str = "Runner pool ID or exact name in the organization in effect, or in the native credential's organization";
 
 /// A grant as a command names it: its ID, `pgr_` for an OAuth grant and `agl_` for a native
 /// one, or the wire name of a provider the member holds one grant of, which is any provider
@@ -184,6 +186,7 @@ pub(in crate::cli) const RUNNER_HELP: &str = "Runner ID or exact name";
 enum GrantArg {
     Id(String),
     Provider(String),
+    Secret(SecretTarget),
 }
 
 impl GrantArg {
@@ -192,7 +195,7 @@ impl GrantArg {
     fn token_service(&self) -> Option<&str> {
         match self {
             Self::Provider(name) if MemberGrantProvider::from_wire(name).is_none() => Some(name),
-            Self::Id(_) | Self::Provider(_) => None,
+            Self::Id(_) | Self::Provider(_) | Self::Secret(_) => None,
         }
     }
 
@@ -201,6 +204,7 @@ impl GrantArg {
     fn native(&self) -> bool {
         match self {
             Self::Id(id) => id.starts_with("agl_"),
+            Self::Secret(_) => false,
             Self::Provider(provider) => {
                 MemberGrantProvider::from_wire(provider).is_some_and(|provider| {
                     provider.kind() == MemberGrantKind::ProviderCredentialKindNative
@@ -211,6 +215,9 @@ impl GrantArg {
 }
 
 fn parse_grant(value: &str) -> Result<GrantArg, String> {
+    if useful_support::valid_typed_id(value, "itk_") {
+        return Ok(GrantArg::Secret(SecretTarget::Id(value.to_owned())));
+    }
     if useful_support::valid_typed_id(value, "pgr_")
         || useful_support::valid_typed_id(value, "agl_")
     {
@@ -222,11 +229,18 @@ fn parse_grant(value: &str) -> Result<GrantArg, String> {
         return Ok(GrantArg::Provider(value.to_owned()));
     }
     Err(
-        "credential must be an exact pgr_ or agl_ identifier, as useful account credential list prints it, or a \
+        "credential must be an exact pgr_, agl_ or itk_ identifier, as useful account credential list prints it, or a \
          provider name: claude_code, or a lowercase letter followed by at most 62 lowercase \
          letters, digits, dots and hyphens, such as github"
             .to_owned(),
     )
+}
+
+/// What a command acts on: the secret `--secret KEY` names where given, else `CREDENTIAL`.
+fn selected(grant: Option<GrantArg>, secret: Option<String>) -> Option<GrantArg> {
+    secret
+        .map(|key| GrantArg::Secret(SecretTarget::Key(key)))
+        .or(grant)
 }
 
 /// The grant a `GrantArg` names, or the IDs of the several unrevoked grants of the provider it
@@ -242,6 +256,7 @@ fn resolve(api: &MemberGrantApi, grant: &GrantArg) -> Result<Resolved, MemberGra
     let provider = match grant {
         GrantArg::Id(id) => return api.get(id).map(|grant| Resolved::Grant(Box::new(grant))),
         GrantArg::Provider(provider) => provider.as_str(),
+        GrantArg::Secret(_) => return Err(MemberGrantFailure::GrantNotFound),
     };
     let mut held: Vec<_> = every_grant(api)?
         .into_iter()
@@ -298,7 +313,7 @@ fn every_grant(api: &MemberGrantApi) -> Result<Vec<MemberGrant>, MemberGrantFail
 }
 
 /// What a name finds: a grant, or the several unrevoked grants of the provider it names, as
-/// [`resolve`] answers; or the member's token of the token service it names.
+/// [`resolve`] answers; or the member's token of the token service it names, or the secret.
 enum Found {
     Grant(Resolved),
     Token(Box<IntegrationToken>),
@@ -309,6 +324,11 @@ enum Found {
 /// service among the member's tokens, once the served read names a token service, so that
 /// against a deployment that serves none no token list is read. Not found is `credential_not_found`.
 fn lookup(api: &MemberGrantApi, name: &GrantArg) -> Result<Found, MemberGrantFailure> {
+    if let GrantArg::Secret(target) = name {
+        return integration_token::held_secret(api, IntegrationTokenOwner::Member, target)?
+            .map(|secret| Found::Token(Box::new(secret)))
+            .ok_or(MemberGrantFailure::IntegrationTokenNotFound);
+    }
     match (resolve(api, name), name.token_service()) {
         (Err(MemberGrantFailure::GrantNotFound), Some(service)) => {
             if integration_token::served(api)?.is_empty() {
@@ -334,7 +354,7 @@ pub(in crate::cli) fn replayed<T>(
 }
 
 /// What a mutating leaf acts on: a grant of either kind, or the member's token of a token
-/// service. The helpers below read of it only its ID, the kind its statement depends on, its
+/// service or secret. The helpers below read of it only its ID, the kind its statement depends on, its
 /// authorizations in force and the organizations whose runners it may serve.
 pub(in crate::cli) enum Subject {
     Grant(Box<MemberGrant>),
@@ -356,11 +376,19 @@ impl Subject {
         }
     }
 
-    /// The provider of the grant, or the token service of the token.
+    /// The provider of the grant, the token service of the token or the key of the secret.
     pub(in crate::cli) fn provider(&self) -> &str {
         match self {
             Self::Grant(grant) => grant.provider.as_str(),
-            Self::Token(token) => &token.provider,
+            Self::Token(token) => token.name.as_str(),
+        }
+    }
+
+    /// The kind of the stored record, for a token or a secret.
+    pub(in crate::cli) fn token_kind(&self) -> Option<IntegrationTokenKind> {
+        match self {
+            Self::Grant(_) => None,
+            Self::Token(token) => Some(token.kind()),
         }
     }
 
@@ -368,9 +396,19 @@ impl Subject {
     pub(in crate::cli) const fn kind(&self) -> confirmation::Kind {
         match self {
             Self::Grant(grant) => confirmation::Kind::Grant(grant.kind),
-            Self::Token(token) => match token.owner {
-                CredentialOwner::CredentialOwnerMember => confirmation::Kind::Token,
-                CredentialOwner::CredentialOwnerOrganization => confirmation::Kind::OrgToken,
+            Self::Token(token) => match (token.kind(), token.owner) {
+                (IntegrationTokenKind::Service, CredentialOwner::CredentialOwnerMember) => {
+                    confirmation::Kind::Token
+                }
+                (IntegrationTokenKind::Service, CredentialOwner::CredentialOwnerOrganization) => {
+                    confirmation::Kind::OrgToken
+                }
+                (IntegrationTokenKind::Secret, CredentialOwner::CredentialOwnerMember) => {
+                    confirmation::Kind::Secret
+                }
+                (IntegrationTokenKind::Secret, CredentialOwner::CredentialOwnerOrganization) => {
+                    confirmation::Kind::OrgSecret
+                }
             },
         }
     }
@@ -379,7 +417,10 @@ impl Subject {
     pub(in crate::cli) fn holder(&self) -> Holder<'_> {
         match self {
             Self::Grant(grant) => Holder::Grant(&grant.id),
-            Self::Token(token) => Holder::IntegrationToken(&token.id),
+            Self::Token(token) => match token.kind() {
+                IntegrationTokenKind::Service => Holder::IntegrationToken(&token.id),
+                IntegrationTokenKind::Secret => Holder::Secret(&token.id),
+            },
         }
     }
 
@@ -400,22 +441,25 @@ impl Subject {
             Self::Token(token) => token
                 .authorizations
                 .iter()
-                .map(|authorization| InForce {
-                    id: &authorization.id,
-                    runner_id: &authorization.runner_id,
-                    organization_id: &authorization.organization_id,
+                .filter_map(|authorization| {
+                    Some(InForce {
+                        id: &authorization.id,
+                        runner_id: authorization.runner_id.as_deref()?,
+                        organization_id: &authorization.organization_id,
+                    })
                 })
                 .collect(),
         }
     }
 
-    /// The organizations whose runners alone it may serve: a native grant's and an
-    /// organization's token's; `None` for those of every organization the member is an active
-    /// member of, which an OAuth grant and the member's token serve.
+    /// The organizations whose runners alone it may serve. Deployment OAuth grants and
+    /// the member's tokens can serve any organization of which the member is active.
     fn serving(&self) -> Option<BTreeSet<String>> {
         match self {
-            Self::Grant(grant) => (grant.kind == MemberGrantKind::ProviderCredentialKindNative)
-                .then(|| grant.organization_id.iter().cloned().collect()),
+            Self::Grant(grant) => grant
+                .organization_id
+                .as_ref()
+                .map(|id| BTreeSet::from([id.clone()])),
             Self::Token(token) => (token.owner == CredentialOwner::CredentialOwnerOrganization)
                 .then(|| token.organization_id.iter().cloned().collect()),
         }
@@ -425,15 +469,23 @@ impl Subject {
     pub(in crate::cli) fn named(&self) -> String {
         match self {
             Self::Grant(grant) => format!("credential {}", grant.id),
-            Self::Token(token) => format!("{} token credential {}", token.provider, token.id),
+            Self::Token(token) => match &token.name {
+                IntegrationTokenName::Service(service) => {
+                    format!("{service} token credential {}", token.id)
+                }
+                IntegrationTokenName::Key(key) => format!("secret {key} ({})", token.id),
+            },
         }
     }
 
-    /// How a command line names it: a grant by its ID, a token by its service.
+    /// How a command line names it: a grant or a secret by its ID, a token by its service.
     fn argument(&self) -> &str {
         match self {
             Self::Grant(grant) => &grant.id,
-            Self::Token(token) => &token.provider,
+            Self::Token(token) => match &token.name {
+                IntegrationTokenName::Service(service) => service,
+                IntegrationTokenName::Key(_) => &token.id,
+            },
         }
     }
 }
@@ -456,6 +508,9 @@ fn read_subject(
                 output::write_ambiguous(api_url, &provider, &ids, example, json, false)?,
             ),
             Ok(Found::Token(token)) => Ok(Subject::Token(token)),
+            Err(failure) if matches!(name, GrantArg::Secret(_)) => {
+                Err(output::secret_failure(api_url, &failure, json)?)
+            }
             Err(failure) => Err(output::failure(api_url, &failure, json)?),
         },
     )
@@ -510,56 +565,94 @@ fn state_then_act<C: Stated, T>(
     }
     match with_api(deployment, options, |api| act(api, subject))? {
         Ok(value) => write(api_url, subject, value, json),
+        Err(failure) if subject.token_kind() == Some(IntegrationTokenKind::Secret) => {
+            output::secret_failure(api_url, &failure, json)
+        }
         Err(failure) => output::failure(api_url, &failure, json),
     }
 }
 
-/// The grant and organization selected for a personal pool operation. Only authorization
-/// needs to look up the current pool. Ending it uses the grant's authorization in force.
-struct PoolSelection {
-    grant: Box<MemberGrant>,
+#[derive(Clone, Copy)]
+enum PoolTarget<'a> {
+    Named(&'a PoolArg),
+    Personal,
+}
+
+impl<'a> PoolTarget<'a> {
+    fn from_args(pool: Option<&'a PoolArg>, personal: bool) -> Option<Self> {
+        pool.map(Self::Named).or(personal.then_some(Self::Personal))
+    }
+
+    const fn is_personal(self) -> bool {
+        matches!(self, Self::Personal)
+    }
+
+    const fn argument(self) -> &'static str {
+        match self {
+            Self::Named(_) => "--pool POOL",
+            Self::Personal => "--personal-pool",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Named(_) => "runner pool",
+            Self::Personal => "your personal pool",
+        }
+    }
+}
+
+/// The credential and organization selected for a pool operation.
+struct PoolSelection<'a> {
+    subject: Subject,
     organization: String,
+    target: PoolTarget<'a>,
     asks: bool,
 }
 
-impl PoolSelection {
+impl<'a> PoolSelection<'a> {
     fn read<C: Stated>(
         action: confirmation::PoolAction,
         deployment: &Deployment,
         options: &Options,
         name: &GrantArg,
         org: &OrgArgs,
+        target: PoolTarget<'a>,
         yes: bool,
     ) -> Result<Result<Self, ExitCode>, CommandFailure> {
+        let personal = target.is_personal();
         let asks = match confirmation::asks_with::<C>(
             yes,
             options.json,
-            || action.lines::<C>(None),
-            action.action(),
+            || action.lines::<C>(None, personal),
+            action.action(personal),
         )? {
             Ok(asks) => asks,
             Err(exit) => return Ok(Err(exit)),
         };
-        let grant = match read_subject(deployment, options, name, |id| {
-            format!("{} {id} --personal-pool --yes", C::COMMAND)
+        let subject = match read_subject(deployment, options, name, |id| {
+            format!("{} {id} {} --yes", C::COMMAND, target.argument())
         })? {
-            Ok(Subject::Grant(grant)) => grant,
-            Ok(Subject::Token(_)) => {
+            Ok(Subject::Token(token)) if token.kind() == IntegrationTokenKind::Secret => {
                 return Err(CommandFailure::with_exit_code(
-                    anyhow::anyhow!(
-                        "a token credential is authorized for a runner, not for a personal pool; use --runner RUNNER"
-                    ),
+                    anyhow::anyhow!("choose --runner RUNNER to authorize a secret"),
                     ExitCode::UsageError,
                 ));
             }
+            Ok(subject) => subject,
             Err(exit) => return Ok(Err(exit)),
         };
-        let organization = match grant.kind {
-            MemberGrantKind::ProviderCredentialKindNative => grant
-                .organization_id
-                .clone()
-                .context("native credential omitted organizationId")?,
-            MemberGrantKind::ProviderCredentialKindOAuth => {
+        let organization = match &subject {
+            Subject::Grant(grant)
+                if grant.organization_id.is_some()
+                    || grant.kind == MemberGrantKind::ProviderCredentialKindNative =>
+            {
+                grant
+                    .organization_id
+                    .clone()
+                    .context("native credential omitted organizationId")?
+            }
+            _ => {
                 let named = org.named_in_process()?;
                 match organization::resolve(
                     deployment,
@@ -581,17 +674,41 @@ impl PoolSelection {
             }
         };
         Ok(Ok(Self {
-            grant,
+            subject,
             organization,
+            target,
             asks,
         }))
     }
 
-    fn authorization(&self) -> Option<&useful_api::MemberGrantAuthorization> {
-        self.grant.authorizations.iter().find(|authorization| {
-            authorization.runner_pool_id.is_some()
-                && authorization.organization_id == self.organization
-        })
+    fn pool_id(
+        &self,
+        deployment: &Deployment,
+        options: &Options,
+    ) -> anyhow::Result<Result<String, ExitCode>> {
+        match self.target {
+            PoolTarget::Personal => {
+                runner_choice::personal_pool(deployment, options, &self.organization)
+            }
+            PoolTarget::Named(pool) => {
+                let auth = PrincipalAuthenticationArgs::default();
+                match super::super::runner::with_api(
+                    deployment,
+                    options.http.transport_policy(),
+                    &auth,
+                    |api| pool.resolve_id(api, &self.organization),
+                )? {
+                    Ok(id) => Ok(Ok(id)),
+                    Err(failure) => super::super::runner::write_failure(
+                        deployment,
+                        &failure,
+                        &auth,
+                        options.json,
+                    )
+                    .map(Err),
+                }
+            }
+        }
     }
 
     fn confirm<C: Stated>(
@@ -599,16 +716,19 @@ impl PoolSelection {
         action: confirmation::PoolAction,
         heading: std::fmt::Arguments<'_>,
     ) -> anyhow::Result<Result<(), ExitCode>> {
-        confirmation::state(heading, &action.lines::<C>(Some(self.grant.kind)))?;
+        confirmation::state(
+            heading,
+            &action.lines::<C>(Some(self.subject.kind()), self.target.is_personal()),
+        )?;
         confirmation::go_on(self.asks)
     }
 }
 
-/// `--org` selects an OAuth grant's personal pool.
-fn check_pool_org(org: &OrgArgs, personal_pool: bool) -> Result<(), CommandFailure> {
-    if org.given() && !personal_pool {
+/// `--org` scopes pool selection.
+fn check_pool_org(org: &OrgArgs, target: Option<PoolTarget<'_>>) -> Result<(), CommandFailure> {
+    if org.given() && target.is_none() {
         return Err(CommandFailure::with_exit_code(
-            anyhow::anyhow!("--org requires --personal-pool"),
+            anyhow::anyhow!("--org requires --pool or --personal-pool"),
             ExitCode::UsageError,
         ));
     }

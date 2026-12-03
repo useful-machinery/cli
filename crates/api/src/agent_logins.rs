@@ -29,6 +29,7 @@ impl AgentLoginReportLastUse {
         match self {
             Self::CredentialReportLastUseAccepted => "accepted",
             Self::CredentialReportLastUseRefused => "refused",
+            Self::CredentialReportLastUseExhausted => "exhausted",
         }
     }
 }
@@ -79,6 +80,11 @@ pub(crate) fn valid_authorization_record(
                     .last_use_at
                     .as_deref()
                     .is_none_or(|time| !time.is_empty() && report.last_use.is_some())
+                && report.resets_at.as_deref().is_none_or(|time| {
+                    !time.is_empty()
+                        && report.last_use
+                            == Some(AgentLoginReportLastUse::CredentialReportLastUseExhausted)
+                })
         })
 }
 

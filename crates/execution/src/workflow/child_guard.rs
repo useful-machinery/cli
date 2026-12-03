@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
@@ -56,6 +56,8 @@ const EXEC_FAILURE_FILE: &str = "exec.failure";
 const STATUS_FILE: &str = "status";
 const WORKER_FAILURE_FILE: &str = "worker.failure";
 const ACTIVITY_LOCK_FILE: &str = ".activity.lock";
+/// Passed by the runner to its tree commands so their workflow guards use the same lock.
+pub const RUNNER_CHILDREN_LOCK_ENVIRONMENT: &str = "USEFUL_RUNNER_CHILDREN_LOCK";
 const TEMPORARY_DIRECTORY_PREFIX: &str = "scherzo-child-guard-v1-";
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const UNREADY_GUARD_GRACE: Duration = Duration::from_secs(1);
@@ -127,10 +129,17 @@ struct LaunchManifest {
     program: Vec<u8>,
     arguments: Vec<Vec<u8>>,
     streaming_standard_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children_lock_path: Option<Vec<u8>>,
 }
 
 impl LaunchManifest {
-    fn new(program: &Path, arguments: &[OsString], streaming_standard_input: bool) -> Self {
+    fn new(
+        program: &Path,
+        arguments: &[OsString],
+        streaming_standard_input: bool,
+        children_lock_path: Option<&Path>,
+    ) -> Self {
         Self {
             program: program.as_os_str().as_bytes().to_vec(),
             arguments: arguments
@@ -138,6 +147,7 @@ impl LaunchManifest {
                 .map(|argument| argument.as_bytes().to_vec())
                 .collect(),
             streaming_standard_input,
+            children_lock_path: children_lock_path.map(|path| path.as_os_str().as_bytes().to_vec()),
         }
     }
 
@@ -172,7 +182,7 @@ impl Drop for ActivityLease {
 
 pub(crate) type ChildGuardCancellation = CancellationFlag;
 
-pub(crate) struct StoppedChildGuard {
+pub struct StoppedChildGuard {
     child: Child,
     identity: AuthenticatedProcessGroup,
     owner_control: Option<File>,
@@ -185,6 +195,7 @@ impl StoppedChildGuard {
         program: &Path,
         arguments: &[OsString],
         environment: &[(OsString, OsString)],
+        children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
         configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
     ) -> io::Result<Self> {
@@ -193,6 +204,7 @@ impl StoppedChildGuard {
             arguments,
             environment,
             false,
+            children_lock_path,
             cancellation,
             configure,
         )?;
@@ -203,6 +215,7 @@ impl StoppedChildGuard {
         program: &Path,
         arguments: &[OsString],
         environment: &[(OsString, OsString)],
+        children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
         configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
     ) -> io::Result<(Self, tokio::net::UnixStream)> {
@@ -211,6 +224,7 @@ impl StoppedChildGuard {
             arguments,
             environment,
             true,
+            children_lock_path,
             cancellation,
             configure,
         )?;
@@ -230,6 +244,7 @@ impl StoppedChildGuard {
         arguments: &[OsString],
         environment: &[(OsString, OsString)],
         streaming_standard_input: bool,
+        children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
         configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
     ) -> io::Result<(Self, Option<tokio::net::UnixStream>)> {
@@ -248,7 +263,12 @@ impl StoppedChildGuard {
                 })
             })
             .transpose()?;
-        let manifest = LaunchManifest::new(program, arguments, streaming_standard_input);
+        let manifest = LaunchManifest::new(
+            program,
+            arguments,
+            streaming_standard_input,
+            children_lock_path,
+        );
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
         fs::write(staging.path().join(MANIFEST_FILE), manifest_bytes)?;
 
@@ -365,6 +385,34 @@ impl StoppedChildGuard {
         &self.identity
     }
 
+    /// Starts a runner-supervised command with its own process-group guard.
+    /// Call on a blocking thread with an entered Tokio runtime.
+    pub fn spawn_released_command(
+        program: &Path,
+        arguments: &[OsString],
+        environment: &[(OsString, OsString)],
+        children_lock_path: &Path,
+        stdout: Stdio,
+    ) -> io::Result<Self> {
+        let cancellation = ChildGuardCancellation::default();
+        let mut child = Self::spawn_cancellable(
+            program,
+            arguments,
+            environment,
+            Some(children_lock_path),
+            &cancellation,
+            |command| {
+                command.stdout(stdout);
+                Ok(())
+            },
+        )?;
+        if let Err(error) = child.continue_execution_cancellable(&cancellation) {
+            let _ = child.force_stop_blocking();
+            return Err(error);
+        }
+        Ok(child)
+    }
+
     pub(crate) fn continue_execution_cancellable(
         &mut self,
         cancellation: &ChildGuardCancellation,
@@ -395,15 +443,15 @@ impl StoppedChildGuard {
         }
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
     }
 
-    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
     }
 
-    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let guard_status = self.child.wait().await?;
         if !guard_status.success() {
             return Err(io::Error::other("child process guard failed"));
@@ -434,6 +482,11 @@ impl StoppedChildGuard {
             let _ = control.flush();
         }
         termination
+    }
+
+    /// Signals the guarded group and leaves the worker to collect its exit status.
+    pub fn kill_group(&self) {
+        let _ = terminate_authenticated_process_group(&self.identity);
     }
 
     fn finish_forced_stop(&self, termination: AuthenticatedSignalResult) -> io::Result<()> {
@@ -605,9 +658,42 @@ pub fn run_internal_worker() -> ExecutionOutcome {
     }
 }
 
+fn hold_children_lock(manifest: &LaunchManifest) -> Result<Option<File>, ()> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    manifest
+        .children_lock_path
+        .as_deref()
+        .map(|path| {
+            let path = Path::new(OsStr::from_bytes(path));
+            if !path.is_absolute() {
+                return Err(());
+            }
+            let file = open(
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(File::from)
+            .map_err(|_| ())?;
+            if !file.metadata().map_err(|_| ())?.is_file() {
+                return Err(());
+            }
+            fs4::FileExt::lock_shared(&file).map_err(|_| ())?;
+            Ok(file)
+        })
+        .transpose()
+}
+
 fn run_guard_worker() -> Result<(), ()> {
     let root = internal_root()?;
-    read_manifest(&root)?;
+    let manifest = read_manifest(&root)?;
+    // Own the lock in the guard, before the leader can run. CLOEXEC prevents
+    // either the leader or the launched program from inheriting it.
+    let children_lock = hold_children_lock(&manifest)?;
+    // A runner with an unquiesced group must remain fenced even past the
+    // usual cleanup deadline. A runner startup supplies its own deadline.
+    let reap_timeout = children_lock.is_none().then_some(WORKER_BOUNDARY_TIMEOUT);
     let executable = crate::process::internal_worker_executable().map_err(|_| ())?;
     let exec_boundary = with_staging_socket(&root, EXEC_BOUNDARY_SOCKET, |socket| {
         UnixListener::bind(socket)
@@ -661,7 +747,7 @@ fn run_guard_worker() -> Result<(), ()> {
     let inspector = SystemProcessIdentityInspector;
     let mut continuation = [0_u8; 1];
     if io::stdin().lock().read_exact(&mut continuation).is_err() {
-        cleanup_owned_group(&root, &identity, &mut leader, &inspector)?;
+        cleanup_owned_group(&root, &identity, &mut leader, &inspector, reap_timeout)?;
         cleanup_owner_staging(&root);
         return Err(());
     }
@@ -671,18 +757,21 @@ fn run_guard_worker() -> Result<(), ()> {
             AuthenticatedSignalResult::Signalled
         )
     {
-        cleanup_owned_group(&root, &identity, &mut leader, &inspector)?;
+        cleanup_owned_group(&root, &identity, &mut leader, &inspector, reap_timeout)?;
         return Err(());
     }
     let mut exec_failure = Vec::new();
     if exec_boundary.read_to_end(&mut exec_failure).is_err() || !exec_failure.is_empty() {
         if !exec_failure.is_empty() {
-            write_atomic(&root.join(EXEC_FAILURE_FILE), &exec_failure)?;
+            let _ = write_atomic(&root.join(EXEC_FAILURE_FILE), &exec_failure);
         }
-        cleanup_owned_group(&root, &identity, &mut leader, &inspector)?;
+        cleanup_owned_group(&root, &identity, &mut leader, &inspector, reap_timeout)?;
         return Err(());
     }
-    write_atomic(&root.join(RELEASED_FILE), b"released\n")?;
+    if write_atomic(&root.join(RELEASED_FILE), b"released\n").is_err() {
+        cleanup_owned_group(&root, &identity, &mut leader, &inspector, reap_timeout)?;
+        return Err(());
+    }
 
     let (owner_event, owner_events) = mpsc::channel();
     drop(std::thread::spawn(move || {
@@ -695,7 +784,14 @@ fn run_guard_worker() -> Result<(), ()> {
         let _ = owner_event.send(event);
     }));
 
-    monitor_guarded_child(&root, &identity, &mut leader, &owner_events, &inspector)
+    monitor_guarded_child(
+        &root,
+        &identity,
+        &mut leader,
+        &owner_events,
+        &inspector,
+        reap_timeout,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -710,10 +806,11 @@ fn monitor_guarded_child(
     leader: &mut std::process::Child,
     owner_events: &mpsc::Receiver<OwnerEvent>,
     inspector: &impl ProcessIdentityInspector,
+    reap_timeout: Option<Duration>,
 ) -> Result<(), ()> {
     loop {
         if let Ok(owner_event) = owner_events.try_recv() {
-            cleanup_owned_group(root, identity, leader, inspector)?;
+            cleanup_owned_group(root, identity, leader, inspector, reap_timeout)?;
             if owner_event == OwnerEvent::Lost {
                 cleanup_owner_staging(root);
             }
@@ -728,7 +825,7 @@ fn monitor_guarded_child(
             ProcessIdentityObservation::Exact {
                 leader: LeaderState::Zombie,
             } => {
-                let status = cleanup_owned_group(root, identity, leader, inspector)?;
+                let status = cleanup_owned_group(root, identity, leader, inspector, reap_timeout)?;
                 write_atomic(
                     &root.join(STATUS_FILE),
                     status.into_raw().to_string().as_bytes(),
@@ -737,7 +834,7 @@ fn monitor_guarded_child(
             }
             ProcessIdentityObservation::Exact { .. } => {}
             ProcessIdentityObservation::Absent | ProcessIdentityObservation::Unavailable => {
-                cleanup_owned_group(root, identity, leader, inspector)?;
+                cleanup_owned_group(root, identity, leader, inspector, reap_timeout)?;
                 return Err(());
             }
         }
@@ -881,10 +978,11 @@ fn cleanup_owned_group(
     identity: &AuthenticatedProcessGroup,
     leader: &mut std::process::Child,
     inspector: &impl ProcessIdentityInspector,
+    reap_timeout: Option<Duration>,
 ) -> Result<ExitStatus, ()> {
     terminate_owned_group(identity, inspector)?;
     let status = leader.wait().map_err(|_| ())?;
-    reap_owned_process_group(identity.process_group()).map_err(|_| ())?;
+    reap_owned_process_group(identity.process_group(), reap_timeout).map_err(|_| ())?;
     write_atomic(&root.join(QUIESCED_FILE), b"quiesced\n")?;
     Ok(status)
 }
@@ -918,7 +1016,9 @@ fn cleanup_adopted_group(
     termination: AuthenticatedSignalResult,
 ) -> io::Result<()> {
     match termination {
-        AuthenticatedSignalResult::Signalled => reap_owned_process_group(identity.process_group()),
+        AuthenticatedSignalResult::Signalled => {
+            reap_owned_process_group(identity.process_group(), Some(WORKER_BOUNDARY_TIMEOUT))
+        }
         AuthenticatedSignalResult::Absent
             if process_group_is_quiescent(identity.process_group()) =>
         {
@@ -942,10 +1042,10 @@ fn cleanup_adopted_group(
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn reap_owned_process_group(process_group: Pid) -> io::Result<()> {
+fn reap_owned_process_group(process_group: Pid, timeout: Option<Duration>) -> io::Result<()> {
     let started = useful_support::monotonic_now();
     while !process_group_is_quiescent(process_group) {
-        if useful_support::elapsed(started) >= WORKER_BOUNDARY_TIMEOUT {
+        if timeout.is_some_and(|timeout| useful_support::elapsed(started) >= timeout) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "guarded process group did not exit",
@@ -957,7 +1057,7 @@ fn reap_owned_process_group(process_group: Pid) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn reap_owned_process_group(_process_group: Pid) -> io::Result<()> {
+fn reap_owned_process_group(_process_group: Pid, _timeout: Option<Duration>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "authenticated child process guards are unavailable",
@@ -1020,6 +1120,7 @@ mod tests {
     use std::process::Command as StdCommand;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, host_scaled_timeout};
 
     #[cfg(target_os = "linux")]
     use super::super::process_group::capture_process_group_identity;
@@ -1074,6 +1175,7 @@ mod tests {
             Path::new("/bin/sh"),
             &arguments,
             &[],
+            None,
             &cancellation,
             |_| Ok(()),
         )
@@ -1235,6 +1337,7 @@ mod tests {
                 OsString::from("TEST_SENTINEL"),
                 OsString::from("private-sentinel"),
             )],
+            None,
             &cancellation,
             |_| Ok(()),
         )
@@ -1261,6 +1364,122 @@ mod tests {
         assert_eq!(output, b"received:exact input\n");
     }
 
+    #[test]
+    #[ignore = "launched only as a guarded process that waits for cleanup"]
+    fn children_lock_cleanup_fixture() {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn stopped_cleanup_fixture(
+        children_lock_path: Option<&Path>,
+        cancellation: &ChildGuardCancellation,
+    ) -> StoppedChildGuard {
+        let arguments = [
+            OsString::from("--exact"),
+            OsString::from("workflow::child_guard::tests::children_lock_cleanup_fixture"),
+            OsString::from("--ignored"),
+        ];
+        StoppedChildGuard::spawn_cancellable(
+            &std::env::current_exe().unwrap(),
+            &arguments,
+            &[],
+            children_lock_path,
+            cancellation,
+            |_| Ok(()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn guard_holds_children_lock_until_owner_loss_cleanup_reaps_the_group() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        struct ResumeOnDrop(Pid);
+
+        impl Drop for ResumeOnDrop {
+            fn drop(&mut self) {
+                let _ = kill_process(self.0, Signal::CONT);
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("children.lock");
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        let cancellation = ChildGuardCancellation::default();
+        let mut guard = stopped_cleanup_fixture(Some(&lock_path), &cancellation);
+        let group = guard.identity().process_group();
+        guard.continue_execution_cancellable(&cancellation).unwrap();
+
+        fs4::FileExt::try_lock_shared(&contender).unwrap();
+        fs4::FileExt::unlock(&contender).unwrap();
+        assert!(matches!(
+            fs4::FileExt::try_lock(&contender),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+
+        // Keep the group alive across EOF until the worker can resume cleanup.
+        let worker = Pid::from_raw(i32::try_from(guard.child.id().unwrap()).unwrap()).unwrap();
+        kill_process(worker, Signal::STOP).unwrap();
+        let resume = ResumeOnDrop(worker);
+        assert!(
+            waitpid(Some(worker), WaitOptions::UNTRACED)
+                .unwrap()
+                .unwrap()
+                .1
+                .stopped()
+        );
+        drop(guard.owner_control.take().unwrap());
+        assert!(!process_group_is_quiescent(group));
+        assert!(matches!(
+            fs4::FileExt::try_lock(&contender),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(resume);
+
+        let status = host_scaled_timeout(
+            "owner-loss guard exit",
+            FIXTURE_WAIT_BASE,
+            guard.child.wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!status.success());
+        assert!(process_group_is_quiescent(group));
+        fs4::FileExt::try_lock(&contender).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guard_reaps_the_group_when_it_cannot_record_release() {
+        let cancellation = ChildGuardCancellation::default();
+        let mut guard = stopped_cleanup_fixture(None, &cancellation);
+        fs::create_dir(guard.staging.path().join(RELEASED_FILE)).unwrap();
+        assert!(guard.continue_execution_cancellable(&cancellation).is_err());
+
+        let status = host_scaled_timeout(
+            "guard exit after release write failure",
+            FIXTURE_WAIT_BASE,
+            guard.child.wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!status.success());
+        let group = guard.identity().process_group();
+        if !process_group_is_quiescent(group) {
+            let _ = terminate_authenticated_process_group(guard.identity());
+            panic!("guard exited without reaping its group");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn owner_death_before_registration_never_executes_user_code() {
@@ -1279,6 +1498,7 @@ mod tests {
                 marker.as_os_str().as_bytes().to_vec(),
             ],
             streaming_standard_input: false,
+            children_lock_path: None,
         };
         fs::write(
             staging.path().join(MANIFEST_FILE),
@@ -1355,6 +1575,7 @@ mod tests {
             program: b"/bin/true".to_vec(),
             arguments: vec![],
             streaming_standard_input: false,
+            children_lock_path: None,
         };
         fs::write(
             staging.path().join(MANIFEST_FILE),
@@ -1534,6 +1755,7 @@ mod tests {
             &std::env::current_exe().unwrap(),
             &arguments,
             &environment,
+            None,
             &cancellation,
             |_| Ok(()),
         )
@@ -1783,6 +2005,7 @@ mod tests {
                 &std::env::current_exe().unwrap(),
                 &arguments,
                 &environment,
+                None,
                 &cancellation,
                 |_| Ok(()),
             )
@@ -1892,6 +2115,7 @@ mod tests {
                 &mut leader,
                 &owner_events,
                 &UnavailableInspector,
+                Some(WORKER_BOUNDARY_TIMEOUT),
             )
             .is_err()
         );

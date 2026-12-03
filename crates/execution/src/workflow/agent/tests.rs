@@ -283,6 +283,64 @@ fn validation_fatals_map_to_the_closed_agent_failure_causes() {
     );
 }
 
+#[test]
+fn credential_failure_requires_a_refused_login_or_a_usage_limit() {
+    use CredentialFailureReason::{Exhausted, Refused};
+
+    let reset = Some(1_800_000_000);
+    for (class, resets_at, expected) in [
+        ("unauthorized", reset, Some((Refused, None))),
+        ("usage_limit_exceeded", reset, Some((Exhausted, reset))),
+        ("usage_limit_exceeded", None, Some((Exhausted, None))),
+        ("rate_limited", reset, Some((Exhausted, reset))),
+        ("rate_limited", None, None),
+        ("context_window_exceeded", reset, None),
+        ("overloaded", reset, None),
+        ("bad_request", reset, None),
+        ("server_error", reset, None),
+        ("sandbox_error", reset, None),
+        ("stream_disconnected", reset, None),
+        ("other", reset, None),
+    ] {
+        let cause = AgentFailureCause::HarnessFailed {
+            detail: AgentHarnessFailureDetail::Classified {
+                canonical: CanonicalHarnessFailure::ModelError,
+                diagnostic: HarnessFailureDiagnostic::from_code(class, None)
+                    .with_limit_reset(resets_at),
+            },
+        };
+        assert_eq!(
+            cause.credential_failure(),
+            expected.map(|(reason, resets_at)| CredentialFailure { reason, resets_at }),
+            "{class} with reset {resets_at:?}",
+        );
+    }
+
+    assert_eq!(
+        AgentFailureCause::HarnessFailed {
+            detail: AgentHarnessFailureDetail::ModelError,
+        }
+        .credential_failure(),
+        None,
+    );
+    assert_eq!(AgentFailureCause::MissingResult.credential_failure(), None);
+
+    let billing = AgentFailureCause::HarnessFailed {
+        detail: AgentHarnessFailureDetail::Classified {
+            canonical: CanonicalHarnessFailure::ModelError,
+            diagnostic: HarnessFailureDiagnostic::from_code("billing_error", None),
+        },
+    };
+    assert_eq!(billing.credential_failure(), None);
+
+    let outcome = failed_agent_outcome(billing);
+    assert_eq!(outcome.harness_login_outcome(), None);
+    assert_eq!(
+        outcome.api_key_outcome(),
+        Some(HarnessLoginOutcome::Exhausted { resets_at: None }),
+    );
+}
+
 #[tokio::test]
 async fn observations_are_repeatable_ordered_and_never_terminal() {
     let first = run_observation_transcript().await;

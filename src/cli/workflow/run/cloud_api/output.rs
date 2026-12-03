@@ -7,7 +7,10 @@ use useful_api::{
     ProjectReadinessBlocker, Publication, PublicationState, Run, RunArtifactDelivery,
     RunCancellationReceipt, RunHeldRunState, RunObservation, RunPublicationHandoffState,
 };
-use useful_execution::visible_text;
+use useful_execution::{
+    CredentialFacts, CredentialRepairer, CredentialWaitReason, credential_wait_summary,
+    visible_text,
+};
 
 use crate::exit_code::ExitCode;
 
@@ -418,9 +421,6 @@ fn write_cancel_context(
             if let Some(fault) = interruption.executor_fault.as_ref() {
                 writeln!(out, "executor fault: {}", super::enum_text(fault)?)?;
             }
-            if let Some(reason) = interruption.lease_loss.as_ref() {
-                writeln!(out, "lease loss: {}", super::enum_text(reason)?)?;
-            }
             writeln!(
                 out,
                 "stop confirmed: {}",
@@ -517,14 +517,16 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
         return Ok(());
     };
     for pick in picks {
-        let integration = visible_text(&pick.integration);
+        write!(out, "credential")?;
         if let Some(path) = &pick.workflow_path {
-            write!(out, "credential {} {integration}", visible_text(path))?;
-            if let Some(requirement) = &pick.requirement {
-                write!(out, " {}", super::enum_text(requirement)?)?;
-            }
-        } else {
-            write!(out, "credential {integration}")?;
+            write!(out, " {}", visible_text(path))?;
+        }
+        if super::enum_text(&pick.kind)? == "secret" {
+            write!(out, " secret")?;
+        }
+        write!(out, " {}", visible_text(&pick.integration))?;
+        if let Some(requirement) = &pick.requirement {
+            write!(out, " {}", super::enum_text(requirement)?)?;
         }
 
         write!(out, ": ")?;
@@ -575,11 +577,33 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
                     None => whose.to_owned(),
                 }
             }
+            ("secret", _, _) => {
+                let side = pick.side.as_ref().map(super::enum_text).transpose()?;
+                match side.as_deref() {
+                    Some("org") => "the organization's secret",
+                    Some("member") => "member secret",
+                    _ => "secret",
+                }
+                .to_owned()
+            }
             _ => visible_text(&source),
         };
         write!(out, "{what}")?;
-        if let Some(version) = pick.token_version {
+        if source != "secret"
+            && let Some(version) = pick.token_version
+        {
             write!(out, ", token v{version}")?;
+        }
+        if source == "secret" {
+            if let Some(version) = pick.token_version {
+                write!(out, ", version {version}")?;
+            }
+            if let Some(principal) = &pick.connected_by {
+                write!(out, ", stored by {}", visible_text(principal))?;
+            }
+            if let Some(provider) = &pick.replaced_integration {
+                write!(out, " in place of {}", visible_text(provider))?;
+            }
         }
         if let Some(reason) = &pick.reason {
             write!(out, " ({})", super::enum_text(reason)?)?;
@@ -670,6 +694,73 @@ pub(crate) fn write_rejection(out: &mut impl Write, run: &Run) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+/// The credential facts and repair actions under the local or Cloud run's wait line.
+pub(crate) fn write_credential_wait(
+    out: &mut impl Write,
+    facts: &CredentialFacts,
+    member: Option<&str>,
+    run: &str,
+    local: bool,
+) -> io::Result<()> {
+    use CredentialRepairer::{Host, Member, Org};
+    use CredentialWaitReason::{Exhausted, Missing};
+
+    let summary = credential_wait_summary(facts, member);
+    // Hold the shared summary's placeholder retry until after the repair actions.
+    let summary = summary
+        .strip_suffix(" Run `useful workflow run retry RUN` to retry now.")
+        .unwrap_or(&summary);
+    writeln!(out, "  credential: {}", visible_text(summary))?;
+
+    let provider = visible_text(facts.provider.as_str());
+    for repairer in &facts.repairers {
+        match (repairer, facts.reason) {
+            (Member, Missing) => {
+                writeln!(out, "    useful account credential connect {provider}")?;
+                writeln!(
+                    out,
+                    "    useful account credential authorize {provider} --runner RUNNER --yes"
+                )?;
+            }
+            // The organization connects GitLab as `gitlab`, and nothing it connects is a
+            // coding agent's login, so no command is printed for one.
+            (Org, Missing) => match facts.provider.as_str() {
+                "claude_code" | "codex" => {}
+                "gitlab.com" => writeln!(
+                    out,
+                    "    An organization owner can run `useful org credential connect gitlab`."
+                )?,
+                _ => writeln!(
+                    out,
+                    "    An organization owner can run `useful org credential connect {provider}`."
+                )?,
+            },
+            (Host, _) => writeln!(out, "    Sign in to {provider} on the runner's host.")?,
+            (Member | Org, Exhausted) => {}
+            (Member, _) => writeln!(out, "    useful account credential reconnect {provider}")?,
+            (Org, _) => writeln!(
+                out,
+                "    An organization owner can run `useful org credential reconnect CREDENTIAL`."
+            )?,
+        }
+    }
+    let run = visible_text(run);
+    if facts.reason == Exhausted && facts.resets_at.is_some() {
+        if local {
+            writeln!(
+                out,
+                "    After the reset, continue with `useful workflow run resume {run}`."
+            )?;
+        } else {
+            writeln!(out, "    The run resumes automatically at that time.")?;
+        }
+    }
+    writeln!(
+        out,
+        "    Rerun the step now with `useful workflow run retry {run}`."
+    )
 }
 
 /// A runner-reported scalar as the run commands print it, normalized for the terminal so a

@@ -1,4 +1,9 @@
 mod cloud_retained;
+mod stage_walk;
+pub(super) use stage_walk::current_stage_workspace;
+pub use stage_walk::dispatched_child_run;
+use stage_walk::{StageWalk, stage_history};
+mod workspace_replay;
 pub(crate) use cloud_retained::retain_cloud_completed_steps;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use cloud_retained::retain_cloud_workflow_evidence;
@@ -44,14 +49,17 @@ use super::artifact::{
     RetainedFileCaptureDeclaration,
 };
 use super::cancellation::MAXIMUM_CANCELLATION_GRACE;
+use super::continuation::{
+    StepStart, StepStartHistory, StepTiming, VisitEntry, WorkspaceEntry, wrote_workspace,
+};
 use super::coordinator::{
     ClassifiedCommitError, CommitFailure, CommitFailureClass, CommitPort, CommittedActionKind,
     CommittedReduction, CoordinationDiagnostic,
 };
 use super::definition_store::WorkflowHome;
 use super::diagnostic::{StepDiagnostic, StepDiagnosticLog};
-use super::document::FailurePolicy;
-use super::evidence::{NodeDetail, NonExecutionCode};
+use super::document::{DeclaredWorkspace, FailurePolicy};
+use super::evidence::{FailurePhase, NodeDetail, NonExecutionCode};
 use super::execution_root::AdmittedExecutionRoot;
 use super::force_abort_evidence::{
     FirstForceAbortPhase, finalization_cancellation_matches_force_phase,
@@ -78,7 +86,8 @@ use super::resolution::{ResolvedWorkflow, resolve_retained};
 use super::run_record::{RunState, WorkflowRunRecord};
 use super::runtime::{
     ActiveStepInvocation, EnteredWait, ExecutionSeed, FinalizationSummary, InheritedDisposition,
-    InheritedStepSeed, RevalidatedStepSeed, StepState, TargetExecutionNumber, WorkflowState,
+    InheritedStepSeed, ReplayedOrdinaryDisposition, ReplayedOrdinaryFailure, RevalidatedStepSeed,
+    StepState, TargetExecutionNumber, WorkflowState,
 };
 use super::schema_common::{
     is_canonical_absolute_path, is_canonical_relative_path, is_lowercase_hex, lowercase_hex,
@@ -88,8 +97,11 @@ use super::step_runtime::StepFailureCause;
 use super::step_workspace::{StepWorkspaces, WORKSPACES_DIRECTORY};
 use super::tree::{ValidatedTree, validate_workflow_tree};
 use super::tree_copy::{self, FileOperationError, TreeCopyError, file_locator, write_tree_copy};
+use super::validated::{StepWorkspace, ValidatedStep};
 use super::value::CapturedValue;
-use super::wait::{ControlEvent, ExternalEvent, RuleError, RunEvent, WaitRecord, fan_out_element};
+use super::wait::{
+    ControlEvent, ExternalEvent, RuleError, RunEvent, WaitKind, WaitRecord, fan_out_element,
+};
 use super::workspace_snapshot::{
     WorkspaceSnapshotSettlementV1, WorkspaceSnapshotV1, capture_settlement_snapshot,
     capture_start_snapshot, compare_continuation_snapshots,
@@ -108,6 +120,7 @@ const ATTEMPTS_DIRECTORY: &str = "attempts";
 const INVOCATIONS_DIRECTORY: &str = "invocations";
 const VALUES_DIRECTORY: &str = "values";
 pub(super) const PRIVATE_DIRECTORY: &str = ".private";
+const RETAINED_CHECKOUTS_DIRECTORY: &str = "retained-checkouts";
 const CHILDREN_DIRECTORY: &str = "children";
 /// The wait record of a waiting run, at the root and under the attempt.
 const WAIT_RECORD_FILE: &str = "wait.json";
@@ -726,19 +739,46 @@ struct ManifestAttachmentV1 {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct LocalRunStateV1 {
+pub(super) struct LocalRunStateV2 {
     pub(super) schema_version: u8,
     pub(super) local_run_id: String,
     pub(super) revision: u64,
     pub(super) current_attempt_number: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_walk: Option<StageWalk>,
     pub(super) attempts: Vec<LocalAttemptV1>,
     diagnostics: Vec<LocalDiagnosticV1>,
+}
+
+impl LocalRunStateV2 {
+    /// A full retry starts every step afresh. Only that attempt and its continuations
+    /// describe the execution whose workspace and step results can be replayed.
+    fn replay_attempts(&self) -> &[LocalAttemptV1] {
+        let start = self
+            .attempts
+            .iter()
+            .rposition(|attempt| attempt.trigger == AttemptTriggerV1::ExplicitRetry)
+            .unwrap_or(0);
+        &self.attempts[start..]
+    }
+    fn workspace_source_attempt(&self) -> Result<&LocalAttemptV1, LocalRunDirectoryError> {
+        let attempts = self.replay_attempts();
+        attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.supplied_workspace)
+            .or_else(|| attempts.first())
+            .ok_or(LocalRunDirectoryError::StateInvalid)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LocalAttemptV1 {
     attempt_id: String,
+    /// An explicitly supplied checkout starts here, independently of workspace creators from earlier visits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    supplied_workspace: bool,
     pub(super) attempt_number: u64,
     pub(super) trigger: AttemptTriggerV1,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -748,6 +788,9 @@ pub(super) struct LocalAttemptV1 {
     pub(super) state: AttemptStateV1,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) continuation: Option<super::publication::ContinuationRecordV1>,
+    /// Limited routing counts to clear before a rebuilding attempt starts.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    edge_counts_to_reset: BTreeSet<String>,
     /// The backward or limited edge a `continued` attempt took; no other
     /// attempt has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -944,8 +987,23 @@ pub(super) struct AttemptStepV1 {
     /// kept through recovery executions and after the node ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) started_at: Option<String>,
+    /// The commit that settled an execution or verified an inherited result in this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) recovery: Option<DurableStepRecoveryV1>,
+}
+
+impl AttemptStepV1 {
+    pub(super) fn replays_failure_from(&self, previous: &Self, definition: &ValidatedStep) -> bool {
+        self.id == previous.id
+            && self.started_at.is_none()
+            && self.state == AttemptStepStateV1::Failed
+            && previous.state == AttemptStepStateV1::Failed
+            && self.detail == previous.detail
+            && self.failure_class == previous.failure_class
+            && !previous.wrote_starting_workspace(definition)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1150,6 +1208,26 @@ pub(super) struct DurableStepRecoveryV1 {
     pub(super) termination: Option<super::publication::RecoveryTerminationV1>,
 }
 
+impl AttemptStepV1 {
+    fn wrote_starting_workspace(&self, step: &ValidatedStep) -> bool {
+        self.used_starting_workspace(step, false)
+    }
+
+    fn used_starting_workspace(&self, step: &ValidatedStep, include_readers: bool) -> bool {
+        self.started_at.is_some()
+            && uses_starting_workspace(step, self.ran_recovery_handler(), include_readers)
+    }
+
+    fn ran_recovery_handler(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|recovery| {
+            recovery.rounds.iter().any(|round| round.handler.is_some())
+                || recovery.active.as_ref().is_some_and(|active| {
+                    active.role == super::publication::RecoveryInvocationRoleV1::RecoveryHandler
+                })
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DurableRecoveryHandlerKindV1 {
@@ -1286,6 +1364,13 @@ pub(super) struct DurableFinalizerV1 {
     pub(super) role: AttemptNodeRoleV1,
     pub(super) failure_policy: FailurePolicy,
     pub(super) state: AttemptStepStateV1,
+    /// Whether the finalizer started. Earlier records do not distinguish the two kinds of cancellation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) outputs: Option<Vec<RetainedOutputV1>>,
     #[serde(
@@ -1344,6 +1429,10 @@ impl AttemptStepStateV1 {
             self,
             Self::Starting | Self::Running | Self::CapturingOutputs | Self::Cancelling
         )
+    }
+
+    const fn can_settle_after_start(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -1496,7 +1585,9 @@ impl LocalStatusErrorCode {
     pub const fn message(self) -> &'static str {
         match self {
             Self::RunDirectoryUnavailable => "The run directory is unavailable.",
-            Self::RunDirectoryInvalid => "The run directory does not contain valid V1 state.",
+            Self::RunDirectoryInvalid => {
+                "The run directory does not contain state this release of useful can read."
+            }
             Self::RecoverySchemaUnsupported => {
                 "The run uses an unsupported recovery summary schema version."
             }
@@ -1765,7 +1856,15 @@ impl PendingLocalRetry {
         self,
         admitted: &AdmittedWorkflow,
     ) -> Result<LocalAttemptOwner, LocalRetryBeginError> {
-        begin_local_retry(self, admitted, &SystemLocalRecoveryAuthority)
+        begin_local_retry(self, admitted, &SystemLocalRecoveryAuthority, false)
+    }
+
+    /// A full retry on a local host can retain its own reproducible starting source.
+    pub fn begin_with_workspace_source(
+        self,
+        admitted: &AdmittedWorkflow,
+    ) -> Result<LocalAttemptOwner, LocalRetryBeginError> {
+        begin_local_retry(self, admitted, &SystemLocalRecoveryAuthority, true)
     }
 }
 
@@ -1819,13 +1918,22 @@ pub enum FailedAttemptRestart {
     FinalizerOnly,
 }
 
+/// Where a continuation can run with the workspaces its selected steps use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedWorkspace {
+    Ready,
+    NeedsExecutionRoot { needs_starting_source: bool },
+    Unavailable,
+}
+
 pub struct PendingLocalContinuation {
     normalized: PathBuf,
     root: OwnedFd,
     lock: File,
     run: LocalRunV1,
-    state: LocalRunStateV1,
-    lost_workspaces: BTreeSet<String>,
+    state: LocalRunStateV2,
+    missing_workspaces: BTreeSet<String>,
+    step_starts: StepStartHistory,
     prior_execution_root: PathBuf,
     prior_workflow: ResolvedWorkflow,
     initial_workflow: ResolvedWorkflow,
@@ -1834,6 +1942,15 @@ pub struct PendingLocalContinuation {
     quiescence: super::publication::ContinuationQuiescenceV1,
     tree: Option<ManifestTreeV1>,
     source_revision: Option<SourceRevisionProvenance>,
+    /// The effective workspace selection, prepared from the requested steps before admission.
+    workspace_entry: WorkspaceEntry,
+    supplied_workspace: bool,
+    edge_stage_start: Option<usize>,
+    /// Started edge stages whose results cannot be inherited when the walk moves back.
+    restarted_stages: BTreeSet<String>,
+    /// A completed child opened solely to reconstruct inherited workspace effects.
+    completed_child_replay: bool,
+    visit_entry: VisitEntry,
     /// Whether `begin` keeps the root wait record it removes (`keep_resolved_wait`).
     keep_resolved_wait: bool,
 }
@@ -1841,6 +1958,54 @@ pub struct PendingLocalContinuation {
 impl PendingLocalContinuation {
     pub fn run_directory(&self) -> &Path {
         &self.normalized
+    }
+
+    /// Claims a completed stage to replay effects in the parent's reconstructed checkout.
+    /// The caller must also verify that the parent selected and owns this child.
+    pub fn acquire_completed_child_replay(
+        requested: &Path,
+    ) -> Result<LocalContinuationOpen, LocalRunDirectoryError> {
+        acquire_local_continuation_inner(requested, None, true)
+    }
+
+    /// After handover selection, only work that may run in the replay can require
+    /// restoring the original files. Recorded values can populate new workspaces.
+    pub fn replay_needs_starting_source(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+    ) -> bool {
+        let Ok(partition) = self.graph_partition(workflow, from, &BTreeSet::new()) else {
+            return false;
+        };
+        let copy_root = self.tree_copy().map(|(root, _)| root);
+        if matches!(
+            workflow.definition.scheduling,
+            super::validated::Scheduling::Edges { .. }
+        ) && let [entry] = self.effective_from_steps(from)
+            && workflow.definition.steps.contains_key(entry)
+        {
+            return super::continuation::stage_needs_incoming(
+                &workflow.definition,
+                entry,
+                copy_root.as_deref(),
+            );
+        }
+        let selected = super::continuation::replay_steps(
+            &workflow.definition,
+            &partition,
+            self.effective_from_steps(from),
+        );
+        workspace_replay::needs_source(workflow, selected.iter(), copy_root.as_deref())
+    }
+
+    /// Materializes a private execution root for replay. If the workflow needs shared
+    /// files, reads the pinned Git objects without modifying the operator checkout.
+    pub fn materialize_workspace_replay(
+        &self,
+        needs_starting_source: bool,
+    ) -> Result<Option<PathBuf>, LocalRunDirectoryError> {
+        workspace_replay::materialize(self, needs_starting_source)
     }
 
     /// Declares that the attempt `begin` starts continues from the run's wait, which a control
@@ -1911,7 +2076,7 @@ impl PendingLocalContinuation {
             return Ok(None);
         };
         let element = wait.fan_out_element().map(|(_, item)| item);
-        Ok(latest_child_run(&self.normalized, step)?
+        Ok(dispatched_child_run(&self.normalized, step)?
             .filter(|(_, _, item)| *item == element)
             .map(|(directory, _, item)| (directory, item)))
     }
@@ -2261,6 +2426,43 @@ impl PendingLocalContinuation {
             .and_then(|prior| prior.taken_edge.as_ref())
     }
 
+    /// A settled replay that has yet to start its continuation. The attempt's copy is
+    /// enough to recover the selection when the original command was interrupted.
+    pub fn replayed_wait(
+        &self,
+    ) -> Result<Option<(String, ContinuationReasonV1)>, LocalRunDirectoryError> {
+        let Some(record) = read_optional_run_record(&self.root)? else {
+            return Ok(None);
+        };
+        let number = self.prior_attempt_number();
+        if record.state != RunState::Running
+            || !self.state.attempts.last().is_some_and(|attempt| {
+                matches!(
+                    attempt.state,
+                    AttemptStateV1::Waiting | AttemptStateV1::Continued
+                ) && continuation_changed_entry(attempt)
+            })
+            || self.wait()?.is_some()
+        {
+            return Ok(None);
+        }
+        let resolved = resolved_attempt_waits(
+            &self.normalized,
+            &record,
+            &self.root,
+            Some(&self.state),
+            number.saturating_add(1),
+            None,
+            None,
+        )?;
+        Ok(match (resolved.latest_replay, resolved.waits.last()) {
+            (Some(reason), Some((attempt, wait, _))) if *attempt == number => {
+                Some((wait.then.clone(), reason))
+            }
+            _ => None,
+        })
+    }
+
     /// The steps the prior attempt left starting, running or capturing outputs when its
     /// process died, in the prior attempt's order; none when the prior attempt is
     /// terminal.
@@ -2281,6 +2483,22 @@ impl PendingLocalContinuation {
             })
             .map(|step| step.id.clone())
             .collect()
+    }
+
+    /// The ordinary steps a stage must execute when its parent resumes an abandoned attempt.
+    /// An unstarted step still needs to run, and completed steps can supply inherited outputs.
+    /// If only finalization remained, select the whole stage, as a stage retry would.
+    pub fn abandoned_stage_restart(&self) -> Vec<String> {
+        let unfinished = self
+            .state
+            .attempts
+            .last()
+            .map_or_else(Vec::new, |prior| self.unfinished_ordinary_steps(prior));
+        if unfinished.is_empty() {
+            self.prior_workflow.definition.presentation_order.clone()
+        } else {
+            unfinished
+        }
     }
 
     /// The run's tree copy and its manifest record, for a run admitted from a
@@ -2408,6 +2626,83 @@ impl PendingLocalContinuation {
         Ok(())
     }
 
+    /// Only the original run on this host has this attempt's directory binding.
+    /// Files inside the directory can change freely.
+    pub fn retained_execution_root_available(&self) -> bool {
+        let Ok(private) = open_directory_at(&self.root, PRIVATE_DIRECTORY) else {
+            return false;
+        };
+        let Ok(attempt) = current_attempt(&self.state) else {
+            return false;
+        };
+        let Ok(checkouts) = open_directory_at(&private, RETAINED_CHECKOUTS_DIRECTORY) else {
+            return false;
+        };
+        let Some(expected) = read_regular_file_bounded(&checkouts, &attempt.attempt_id, 256)
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<super::execution_root::DirectoryIdentity>(&bytes).ok()
+            })
+        else {
+            return false;
+        };
+        open_directory_path(self.prior_execution_root())
+            .and_then(|root| super::execution_root::directory_identity(&root))
+            .is_ok_and(|actual| actual == expected)
+    }
+
+    /// A stage can inherit a checkout created inside an earlier sibling run.
+    pub fn retained_workspace(
+        &mut self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+    ) -> RetainedWorkspace {
+        let original = self.retained_execution_root_available();
+        let (Some(range), [step]) = (self.visit_range(from), from) else {
+            if original {
+                return RetainedWorkspace::Ready;
+            }
+            if let WorkspaceEntry::Retained(available) = &mut self.workspace_entry
+                && available
+                    .iter()
+                    .any(|workspace| matches!(workspace, StepWorkspace::Established { .. }))
+            {
+                available.remove(&StepWorkspace::Starting);
+                return RetainedWorkspace::NeedsExecutionRoot {
+                    needs_starting_source: self.replay_needs_starting_source(workflow, from),
+                };
+            }
+            return RetainedWorkspace::Unavailable;
+        };
+        let tree = self.tree_copy().map(|(path, _)| path);
+        if super::continuation::stage_needs_incoming(&workflow.definition, step, tree.as_deref()) {
+            match self.checkout_at(Some(range.boundary), self.prior_execution_root()) {
+                Ok(Some(path)) if path != self.prior_execution_root() => (),
+                Ok(Some(_)) if original => (),
+                _ => return RetainedWorkspace::Unavailable,
+            }
+        }
+        if original {
+            RetainedWorkspace::Ready
+        } else {
+            RetainedWorkspace::NeedsExecutionRoot {
+                needs_starting_source: false,
+            }
+        }
+    }
+
+    /// A changed definition can remove an earlier writer from the selected workspace.
+    pub fn replacement_displaces_start(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+    ) -> bool {
+        self.edge_stage_start.is_some()
+            || self
+                .graph_partition(workflow, from, &BTreeSet::new())
+                .is_ok_and(|plan| plan.shared_root_displaced)
+    }
+
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn quiescence_counts(&self) -> (u64, u64, u64) {
         (
@@ -2430,15 +2725,9 @@ impl PendingLocalContinuation {
         workflow: &ResolvedWorkflow,
         from: &[String],
     ) -> Option<Vec<String>> {
-        super::continuation::partition(
-            &workflow.definition,
-            from,
-            &self.unfinished_steps(),
-            &self.lost_workspaces,
-            &BTreeSet::new(),
-        )
-        .ok()
-        .map(|partition| partition.reexecuted)
+        self.graph_partition(workflow, from, &BTreeSet::new())
+            .ok()
+            .map(|partition| partition.reexecuted)
     }
 
     /// The mapped inputs this run's continuation, admitted as `admitted`, would give the
@@ -2567,6 +2856,28 @@ impl PendingLocalContinuation {
         }
     }
 
+    /// The steps a continuation of this waiting run starts from once its wait, which
+    /// continues at `then`, is resolved. An edge-scheduled continuation names `then` alone
+    /// and re-executes every unfinished step with it. A dataflow run waits at a failed step,
+    /// and the steps the wait left unstarted are not all its dependents, so its continuation
+    /// names `then` with every other ordinary step the waiting attempt left other than
+    /// `succeeded`, `skipped` or `inherited`: none of them has a result to inherit.
+    pub fn wait_restart(&self, then: &str) -> Vec<String> {
+        let mut steps = match (
+            &self.prior_workflow.definition.scheduling,
+            self.state.attempts.last(),
+        ) {
+            (super::validated::Scheduling::Dataflow, Some(prior)) => {
+                self.unfinished_ordinary_steps(prior)
+            }
+            _ => Vec::new(),
+        };
+        if !steps.iter().any(|step| step == then) {
+            steps.insert(0, then.to_owned());
+        }
+        steps
+    }
+
     /// Every ordinary step of the definition that governed `prior`, in presentation order,
     /// that `prior` left other than `succeeded`, `skipped` or `inherited`.
     fn unfinished_ordinary_steps(&self, prior: &LocalAttemptV1) -> Vec<String> {
@@ -2589,8 +2900,8 @@ impl PendingLocalContinuation {
             .collect()
     }
 
-    /// The steps the prior attempt left neither succeeded nor inherited, which an
-    /// edge-scheduled continuation re-executes.
+    /// The steps the prior attempt left neither succeeded nor inherited, together with
+    /// started edge stages that the selected entry needs to rerun.
     fn unfinished_steps(&self) -> BTreeSet<String> {
         self.state
             .attempts
@@ -2603,27 +2914,312 @@ impl PendingLocalContinuation {
                     AttemptStepStateV1::Succeeded | AttemptStepStateV1::Inherited
                 )
             })
-            .map(|step| step.id.clone())
+            .map(|step| &step.id)
+            .chain(&self.restarted_stages)
+            .cloned()
             .collect()
     }
 
-    /// Judge the handover against the selected steps and the workflows they can start.
-    pub async fn handover_violations(
-        &self,
+    /// Prepare the effective selection before admission. An invalid request still
+    /// receives the usual admission diagnostics. Return whether to start a fresh child.
+    pub async fn select_handover(
+        &mut self,
         workflow: &ResolvedWorkflow,
-        partition: &super::continuation::Partition,
-    ) -> Result<Vec<super::continuation::AdmissionViolation>, tokio::task::JoinError> {
+        from: &[String],
+    ) -> Result<bool, LocalRunDirectoryError> {
+        if matches!(
+            workflow.definition.scheduling,
+            super::validated::Scheduling::Dataflow
+        ) {
+            self.workspace_entry = WorkspaceEntry::RebuildDataflow;
+            return Ok(false);
+        }
+        let [requested] = from else {
+            return Ok(false);
+        };
+        if !workflow.definition.steps.contains_key(requested) {
+            return Ok(false);
+        }
+        let boundary = self.visit_range(from).map_or(0, |range| range.boundary);
         let copy_root = self.tree_copy().map(|(root, _)| root);
+        let run_directory = self.normalized.clone();
         let definition = workflow.definition.clone();
-        let partition = partition.clone();
-        tokio::task::spawn_blocking(move || {
-            super::continuation::handover_violations(
+        let digest = workflow.content_digest.value.clone();
+        let step = requested.clone();
+        let selection = tokio::task::spawn_blocking(move || {
+            let history = stage_history(&run_directory, false, Some(&digest))?;
+            Ok(super::continuation::edge_handover(
                 &definition,
-                &[partition],
+                &step,
+                &history,
+                boundary,
                 copy_root.as_deref(),
-            )
+            ))
         })
         .await
+        .map_err(|_| LocalRunDirectoryError::StateWriteUnavailable)??;
+        self.edge_stage_start = Some(selection.start);
+        let fresh_child = selection.requested_uses_execution_root || selection.entry != *requested;
+        self.workspace_entry = WorkspaceEntry::Stages(vec![selection.entry]);
+        self.restarted_stages = selection.restarted;
+        Ok(fresh_child)
+    }
+
+    /// Select the contributing visits of a completed child. Its ordinary loop
+    /// decides which completed results apply when it reaches their entry.
+    pub async fn select_completed_child_replay(
+        &mut self,
+    ) -> Result<Option<Vec<String>>, LocalRunDirectoryError> {
+        if !self.completed_child_replay {
+            return Ok(None);
+        }
+        let workflow = &self.prior_workflow.definition;
+        if matches!(workflow.scheduling, super::validated::Scheduling::Dataflow) {
+            let exit = stage_walk::own_workspace_exit(workflow, &self.state)?;
+            let from = if let Some(creator) = exit {
+                checkout_replay_entry(workflow, creator).to_vec()
+            } else {
+                let readers = self.step_starts.starting_workspace_readers(workflow);
+                let writers = workflow.steps.iter().filter_map(|(id, node)| {
+                    (node.common().workspace == StepWorkspace::Starting
+                        && self.step_starts.wrote_workspace(id, node))
+                    .then_some(id)
+                });
+                let contributors = readers.chain(writers).collect::<BTreeSet<_>>();
+                workflow
+                    .presentation_order
+                    .iter()
+                    .filter(|id| contributors.contains(id))
+                    .cloned()
+                    .collect()
+            };
+            if from.is_empty()
+                && exit.is_none()
+                && !self.completed_attempt_has_workspace_finalizers()
+            {
+                return Ok(None);
+            }
+            self.workspace_entry = WorkspaceEntry::RebuildDataflow;
+            return Ok(Some(from));
+        }
+        let directory = self.normalized.clone();
+        let history = tokio::task::spawn_blocking(move || stage_history(&directory, true, None))
+            .await
+            .map_err(|_| LocalRunDirectoryError::StateWriteUnavailable)??;
+        let mut contributing = history
+            .contributors(history.0.len(), |_| true)
+            .filter(|(_, id)| workflow.steps.contains_key(*id));
+        let from = match contributing.next() {
+            Some((index, first)) => {
+                self.edge_stage_start = Some(index);
+                self.restarted_stages.insert(first.to_owned());
+                self.restarted_stages
+                    .extend(contributing.map(|(_, id)| id.to_owned()));
+                vec![first.to_owned()]
+            }
+            None if self.completed_attempt_has_workspace_finalizers()
+                || stage_walk::own_workspace_exit(workflow, &self.state)?.is_some() =>
+            {
+                Vec::new()
+            }
+            None => return Ok(None),
+        };
+        self.workspace_entry = WorkspaceEntry::Stages(from.clone());
+        Ok(Some(from))
+    }
+
+    /// A fresh child visit represents the same work only if the seed contributes
+    /// neither completed steps nor a settled failure or exit to its execution.
+    pub fn completed_replay_runs_every_step(&self, from: &[String]) -> bool {
+        !from.is_empty()
+            && self
+                .state
+                .attempts
+                .last()
+                .is_some_and(|attempt| attempt.state != AttemptStateV1::WorkflowFailed)
+            && self
+                .partition(&self.prior_workflow, from)
+                .is_ok_and(|plan| {
+                    plan.reexecuted.len() == self.prior_workflow.definition.steps.len()
+                })
+    }
+
+    fn completed_attempt_has_workspace_finalizers(&self) -> bool {
+        self.state.attempts.last().is_some_and(|prior| {
+            finalizers_used_current_workspace(prior, &self.prior_workflow.definition, true)
+        })
+    }
+
+    fn graph_partition(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        reusable: &BTreeSet<String>,
+    ) -> Result<super::continuation::Partition, Vec<String>> {
+        ReplayGraph {
+            prior: self.state.attempts.last(),
+            step_starts: &self.step_starts,
+            unfinished: self.unfinished_steps(),
+            completed_child_replay: self.completed_child_replay,
+            serial: self.maximum_parallel_steps == 1,
+        }
+        .partition(
+            workflow,
+            self.effective_from_steps(from),
+            &self.workspace_entry,
+            &self.missing_workspaces,
+            reusable,
+        )
+    }
+}
+
+/// A new checkout consumes recorded inputs. An ordinary creator is an explicit
+/// replay root; a finalizer runs even when all ordinary results are inherited.
+fn checkout_replay_entry<'a>(
+    workflow: &'a super::validated::ValidatedWorkflow,
+    creator: &str,
+) -> &'a [String] {
+    workflow
+        .steps
+        .get_key_value(creator)
+        .map_or(&[], |(id, _)| std::slice::from_ref(id))
+}
+
+/// The same replay graph selects work at entry and tells a parent whether that
+/// work will consume its incoming files.
+struct ReplayGraph<'a> {
+    prior: Option<&'a LocalAttemptV1>,
+    step_starts: &'a StepStartHistory,
+    unfinished: BTreeSet<String>,
+    completed_child_replay: bool,
+    serial: bool,
+}
+
+impl ReplayGraph<'_> {
+    fn partition(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        workspace_entry: &WorkspaceEntry,
+        missing: &BTreeSet<String>,
+        reusable: &BTreeSet<String>,
+    ) -> Result<super::continuation::Partition, Vec<String>> {
+        let mut entry = from.to_vec();
+        let mut unavailable = if matches!(workspace_entry, WorkspaceEntry::RebuildDataflow) {
+            workflow
+                .definition
+                .steps
+                .iter()
+                .filter(|(_, step)| step.common().workspace_use == DeclaredWorkspace::New)
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            missing.clone()
+        };
+        let dataflow = matches!(
+            workflow.definition.scheduling,
+            super::validated::Scheduling::Dataflow
+        );
+        let mut reconsidered = BTreeSet::new();
+        let mut shared_root_displaced = false;
+        loop {
+            let mut plan =
+                self.partition_at(workflow, &entry, &unavailable, reusable, &reconsidered)?;
+            if !dataflow {
+                return Ok(plan);
+            }
+            let previous_count = unavailable.len();
+            let previous_reconsidered = reconsidered.len();
+            let replay = self.step_starts.dataflow_workspace_replay(
+                workflow,
+                &plan,
+                &unavailable,
+                workspace_entry,
+                self.serial,
+            );
+            for workspace in replay.displaced {
+                match workspace {
+                    StepWorkspace::Starting => shared_root_displaced = true,
+                    StepWorkspace::Established { by } => {
+                        unavailable.insert(by);
+                    }
+                }
+            }
+            reconsidered.extend(replay.consumers);
+            if entry == replay.roots
+                && previous_count == unavailable.len()
+                && previous_reconsidered == reconsidered.len()
+            {
+                plan.shared_root_displaced = shared_root_displaced;
+                return Ok(plan);
+            }
+            entry = replay.roots;
+        }
+    }
+
+    fn partition_at(
+        &self,
+        workflow: &ResolvedWorkflow,
+        effective: &[String],
+        unavailable: &BTreeSet<String>,
+        reusable: &BTreeSet<String>,
+        reconsidered: &BTreeSet<String>,
+    ) -> Result<super::continuation::Partition, Vec<String>> {
+        let prior = self.prior;
+        let settled_failures = self.completed_child_replay
+            && prior.is_some_and(|attempt| attempt.state == AttemptStateV1::WorkflowFailed)
+            && (effective.is_empty()
+                || matches!(
+                    workflow.definition.scheduling,
+                    super::validated::Scheduling::Dataflow
+                ));
+        let mut partition =
+            if self.completed_child_replay && effective.is_empty() && reconsidered.is_empty() {
+                let not_reached = prior
+                    .into_iter()
+                    .flat_map(|prior| &prior.progress.steps)
+                    .filter(|step| step_was_not_reached(step))
+                    .map(|step| step.id.as_str())
+                    .collect();
+                super::continuation::Partition::finalizers_only(&workflow.definition, &not_reached)
+            } else {
+                super::continuation::partition(
+                    &workflow.definition,
+                    effective,
+                    &self.unfinished,
+                    unavailable,
+                    reusable,
+                    &self.step_starts.recovery_writers(&workflow.definition),
+                    reconsidered,
+                )?
+            };
+        if settled_failures {
+            let non_inheritable = prior
+                .into_iter()
+                .flat_map(|attempt| &attempt.progress.steps)
+                .filter(|step| {
+                    !matches!(
+                        step.state,
+                        AttemptStepStateV1::Succeeded
+                            | AttemptStepStateV1::Inherited
+                            | AttemptStepStateV1::Skipped
+                    )
+                })
+                .map(|step| step.id.as_str())
+                .collect();
+            partition.replay_uninherited(&workflow.definition, &non_inheritable);
+        }
+        Ok(partition)
+    }
+}
+
+impl PendingLocalContinuation {
+    /// The edge walk's selected entry, or the requested roots of the dataflow plan.
+    pub fn effective_from_steps<'a>(&'a self, from: &'a [String]) -> &'a [String] {
+        match &self.workspace_entry {
+            WorkspaceEntry::Stages(steps) => steps,
+            _ => from,
+        }
     }
 
     pub fn partition(
@@ -2657,26 +3253,21 @@ impl PendingLocalContinuation {
                     .cloned(),
             );
         }
-        let partition = super::continuation::partition(
-            &workflow.definition,
-            from,
-            &self.unfinished_steps(),
-            &self.lost_workspaces,
-            &reusable,
-        )
-        .map_err(|invalid| {
-            let mut violations = if invalid.is_empty() {
-                vec![super::continuation::AdmissionViolation::InvalidFrom { id: String::new() }]
-            } else {
-                invalid
-                    .into_iter()
-                    .map(|id| super::continuation::AdmissionViolation::InvalidFrom { id })
-                    .collect::<Vec<_>>()
-            };
-            super::continuation::sort_violations(&mut violations, &workflow.definition);
-            violations.dedup();
-            violations
-        })?;
+        let partition = self
+            .graph_partition(workflow, from, &reusable)
+            .map_err(|invalid| {
+                let mut violations = if invalid.is_empty() {
+                    vec![super::continuation::AdmissionViolation::InvalidFrom { id: String::new() }]
+                } else {
+                    invalid
+                        .into_iter()
+                        .map(|id| super::continuation::AdmissionViolation::InvalidFrom { id })
+                        .collect::<Vec<_>>()
+                };
+                super::continuation::sort_violations(&mut violations, &workflow.definition);
+                violations.dedup();
+                violations
+            })?;
         let states: BTreeMap<String, super::continuation::PriorState> = prior
             .progress
             .steps
@@ -2755,6 +3346,9 @@ impl PendingLocalContinuation {
     /// the edge is counted, first rewrites `run.json` with the new attempt count and the
     /// edge's count incremented, so a process that ends before the attempt exists has still
     /// taken the count once.
+    /// A handover that rebuilds the execution root claims its attempt before clearing the
+    /// reachable limited-edge counts. Its state records the reset for recovery before any
+    /// step can run.
     ///
     /// `mode` names the attempt's definition: `Inherited` requires `admitted` to be the prior
     /// attempt's, `Replaced` retains `admitted` under the new attempt's directory, and `Run`
@@ -2765,8 +3359,8 @@ impl PendingLocalContinuation {
         admitted: &AdmittedWorkflow,
         from: Vec<String>,
         mode: ContinuationDefinitionMode,
-        reason: super::publication::ContinuationReasonV1,
-        edge: Option<super::publication::ContinuationEdgeV1>,
+        mut reason: super::publication::ContinuationReasonV1,
+        mut edge: Option<super::publication::ContinuationEdgeV1>,
     ) -> Result<LocalAttemptOwner, LocalRunDirectoryError> {
         verify_retry_lock_identity(&self.root, &self.lock)?;
         // The wait the attempt continues from, read before anything changes and before
@@ -2802,13 +3396,17 @@ impl PendingLocalContinuation {
             None
         };
         let super::continuation::Partition {
+            from_steps,
             reexecuted,
             revalidated,
             inherited,
             rebuilt,
+            ..
         } = self
             .partition(admitted.workflow(), &from)
             .map_err(|_| LocalRunDirectoryError::StateConflict)?;
+        let workspace_replay_after =
+            self.workspace_replay_order(admitted, &reexecuted, &revalidated);
         // Admission completed each optional or defaulted input the run lacks; complete the
         // projection the same way, so only that completion and the run's own values match.
         let projected = self
@@ -2817,20 +3415,10 @@ impl PendingLocalContinuation {
         if super::admission::complete_inputs(admitted.workflow(), projected) != *admitted.inputs() {
             return Err(LocalRunDirectoryError::StateConflict);
         }
-        let executed_git = admitted
-            .workflow()
-            .definition
-            .finalizers
-            .values()
-            .any(|node| super::admission::has_git_output(&node.body))
-            || reexecuted.iter().chain(&revalidated).any(|id| {
-                admitted
-                    .workflow()
-                    .definition
-                    .steps
-                    .get(id)
-                    .is_some_and(super::admission::has_git_output)
-            });
+        let executed_git = super::continuation::uses_git_capture(
+            &admitted.workflow().definition,
+            reexecuted.iter().chain(&revalidated),
+        );
         match (executed_git, self.git_baseline(), admitted.git_capture()) {
             (true, Some(baseline), Some(capture)) if capture.uses_local_baseline(&baseline) => {}
             (true, _, _) => return Err(LocalRunDirectoryError::StateConflict),
@@ -2843,6 +3431,46 @@ impl PendingLocalContinuation {
             .attempts
             .last()
             .ok_or(LocalRunDirectoryError::StateInvalid)?;
+        // The next attempt clears run.json's outcome before it binds the seed.
+        let completed_edge_exit = if self.completed_child_replay
+            && from.is_empty()
+            && matches!(
+                admitted.workflow().definition.scheduling,
+                super::validated::Scheduling::Edges { .. }
+            ) {
+            Some(
+                read_run_record(&self.root)?
+                    .outcome
+                    .ok_or(LocalRunDirectoryError::StateInvalid)?,
+            )
+        } else {
+            None
+        };
+        let replayed_ordinary_failure = if self.completed_child_replay
+            && prior.state == AttemptStateV1::WorkflowFailed
+            && (from.is_empty()
+                || matches!(
+                    admitted.workflow().definition.scheduling,
+                    super::validated::Scheduling::Dataflow
+                )) {
+            Some(self.replayed_ordinary_failure(prior, admitted.workflow())?)
+        } else {
+            None
+        };
+        let mut reset_edge_counts = BTreeSet::new();
+        if !self.restarted_stages.is_empty()
+            && let [entry] = self.effective_from_steps(&from)
+        {
+            reset_edge_counts = super::continuation::reachable_limited_edges(
+                &admitted.workflow().definition,
+                entry,
+            );
+            // A pending edge belongs to the previous walk. Reentering it early
+            // starts with a fresh routing budget.
+            if edge.take().is_some() {
+                reason = super::publication::ContinuationReasonV1::Resume;
+            }
+        }
         let next = prior
             .attempt_number
             .checked_add(1)
@@ -2969,7 +3597,7 @@ impl PendingLocalContinuation {
         };
         let record = super::publication::ContinuationRecordV1 {
             request: super::publication::ContinuationRequestV1 {
-                from_steps: from.clone(),
+                from_steps: from,
                 definition: match replacement_path {
                     Some(path) => super::publication::ContinuationRequestedDefinitionV1::Replaced {
                         replaced:
@@ -2985,7 +3613,7 @@ impl PendingLocalContinuation {
                     .then(|| admitted.execution().root().to_string_lossy().into_owned()),
                 expected_run_version: None,
             },
-            from_steps: from,
+            from_steps,
             reexecuted_steps: reexecuted,
             inherited_steps: inherited_steps
                 .iter()
@@ -3024,7 +3652,10 @@ impl PendingLocalContinuation {
             definition,
             timestamp(useful_support::utc_now())?,
         )?;
+        let stage_walk = self.continued_walk(admitted.workflow(), &record.request.from_steps);
         attempt.continuation = Some(record);
+        attempt.supplied_workspace = self.supplied_workspace;
+        attempt.edge_counts_to_reset.clone_from(&reset_edge_counts);
         for (entry, original) in inherited_steps {
             let step = attempt
                 .progress
@@ -3050,16 +3681,21 @@ impl PendingLocalContinuation {
             }
             step.outputs = Some(outputs);
         }
+        // A process can stop after claiming a handover but before applying the reset.
+        // An attempt that never started has spent none of the replacement budget.
+        reset_run_record_edges(&self.root, &prior.edge_counts_to_reset)?;
         if let Some(edge) = edge.as_ref().filter(|edge| edge.counted) {
             count_run_record_edge(&self.root, next, &edge.key())?;
         }
         let store = self.state_store()?;
+        bind_attempt_checkout(&store.private, &attempt, admitted)?;
         store.update(|state| {
             let cause = abandoned_attempt_cause(state, next - 1);
             let previous = current_attempt_mut(state)?;
             if previous.attempt_number != next - 1 {
                 return Err(LocalRunDirectoryError::StateConflict);
             }
+            previous.edge_counts_to_reset.clear();
             if abandoned {
                 for guard in &mut previous.process_guards {
                     guard.state = ProcessGuardStateV1::Quiesced;
@@ -3068,9 +3704,11 @@ impl PendingLocalContinuation {
                 settle_interrupted_attempt(previous, cause, started, abandonment)?;
             }
             state.current_attempt_number = next;
+            state.stage_walk = stage_walk;
             state.attempts.push(attempt);
             Ok(())
         })?;
+        reset_run_record_edges(&self.root, &reset_edge_counts)?;
         remove_root_wait_record(&self.root)?;
         let name = attempt_directory_name(next).ok_or(LocalRunDirectoryError::StateInvalid)?;
         let finalizers = Arc::from(fresh_finalizer_progress(admitted)?);
@@ -3088,13 +3726,82 @@ impl PendingLocalContinuation {
             finalizers,
             state: store,
             resumed_wait,
+            workspace_replay_after,
+            completed_edge_exit,
+            replayed_ordinary_failure,
         })
+    }
+
+    fn replayed_ordinary_failure(
+        &self,
+        prior: &LocalAttemptV1,
+        workflow: &ResolvedWorkflow,
+    ) -> Result<ReplayedOrdinaryFailure, LocalRunDirectoryError> {
+        use super::validated::WorkflowNodeRole;
+
+        let archive = super::archived_attempt::load_local_archived_attempt(&self.normalized, None)
+            .map_err(|_| LocalRunDirectoryError::StateInvalid)?;
+        let states = prior
+            .progress
+            .steps
+            .iter()
+            .filter(|step| {
+                !workflow
+                    .definition
+                    .steps
+                    .get(&step.id)
+                    .is_some_and(|node| step.wrote_starting_workspace(node))
+            })
+            .filter_map(|step| {
+                let state = match step.detail.as_ref()? {
+                    NodeDetail::Failed(detail) => ReplayedOrdinaryDisposition::Failed {
+                        detail: detail.clone(),
+                        class: step.failure_class,
+                    },
+                    NodeDetail::Blocked(detail) => {
+                        ReplayedOrdinaryDisposition::Blocked(detail.clone())
+                    }
+                    NodeDetail::NotRun(detail) => ReplayedOrdinaryDisposition::NotRun(*detail),
+                    _ => return None,
+                };
+                Some((step.id.clone(), state))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let primary_issue = archive.projection.primary_issue.filter(|issue| {
+            issue.node.role == WorkflowNodeRole::Step && states.contains_key(&issue.node.id)
+        });
+        Ok(ReplayedOrdinaryFailure {
+            states,
+            primary_issue,
+        })
+    }
+
+    fn workspace_replay_order(
+        &self,
+        admitted: &AdmittedWorkflow,
+        reexecuted: &[String],
+        revalidated: &[String],
+    ) -> BTreeMap<String, Vec<String>> {
+        let workflow = &admitted.workflow().definition;
+        if !matches!(workflow.scheduling, super::validated::Scheduling::Dataflow) {
+            return BTreeMap::new();
+        }
+        let selected: BTreeSet<_> = reexecuted
+            .iter()
+            .chain(revalidated)
+            .map(String::as_str)
+            .collect();
+        self.step_starts.workspace_replay_order(
+            workflow,
+            &selected,
+            self.maximum_parallel_steps == 1,
+        )
     }
 }
 
 fn store_from_locked_snapshot(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
 ) -> Result<Arc<StateStore>, LocalRunDirectoryError> {
     let root = Arc::new(dup(root).map_err(|_| LocalRunDirectoryError::StateInvalid)?);
     let private = Arc::new(open_directory_at(&root, PRIVATE_DIRECTORY)?);
@@ -3110,7 +3817,7 @@ fn store_from_locked_snapshot(
 /// process's abandonment, with `settledAt` now and its process guards quiesced.
 fn settle_unsettled_attempt(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     prior: &LocalAttemptV1,
 ) -> Result<(), LocalRunDirectoryError> {
     let snapshot = capture_settlement_snapshot(
@@ -3129,7 +3836,7 @@ fn settle_unsettled_attempt(
 }
 
 fn effective_skipped_sources(
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     prior_attempt_number: u64,
     inherited: &[String],
     states: &BTreeMap<String, super::continuation::PriorState>,
@@ -3262,6 +3969,9 @@ pub struct LocalAttemptOwner {
     /// The root wait record `begin` removed for a continuation that keeps it
     /// (`PendingLocalContinuation::keep_resolved_wait`); `None` otherwise.
     resumed_wait: Option<WaitRecord>,
+    workspace_replay_after: BTreeMap<String, Vec<String>>,
+    completed_edge_exit: Option<String>,
+    replayed_ordinary_failure: Option<ReplayedOrdinaryFailure>,
 }
 
 pub type InitialLocalRun = LocalAttemptOwner;
@@ -3271,6 +3981,18 @@ pub struct LocalAttemptOwnershipReleased {
 }
 
 impl LocalAttemptOwner {
+    /// The step's failure comes from the preceding attempt, without a new invocation.
+    pub fn replays_ordinary_failure(&self, id: &str) -> bool {
+        self.replayed_ordinary_failure
+            .as_ref()
+            .is_some_and(|failure| {
+                matches!(
+                    failure.states.get(id),
+                    Some(ReplayedOrdinaryDisposition::Failed { .. })
+                )
+            })
+    }
+
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn create(
         requested: &Path,
@@ -3290,6 +4012,23 @@ impl LocalAttemptOwner {
             requested,
             admitted,
             record,
+            false,
+            &mut NoopInitialPublicationObserver,
+        )
+    }
+
+    /// Creates a local run, recording a reproducible starting root. Child runs record
+    /// only an empty start. Runner-owned runs use `create_with_record`.
+    pub fn create_with_workspace_source(
+        requested: &Path,
+        admitted: &AdmittedWorkflow,
+        record: Option<&WorkflowRunRecord>,
+    ) -> Result<Self, LocalRunDirectoryError> {
+        create_with_observer(
+            requested,
+            admitted,
+            record,
+            true,
             &mut NoopInitialPublicationObserver,
         )
     }
@@ -3375,6 +4114,15 @@ impl LocalAttemptOwner {
             Some(record),
             || predecessor.run.git_baseline.clone(),
             |staging| {
+                if predecessor.prior_execution_root() == admitted.execution().root()
+                    && predecessor.retained_execution_root_available()
+                {
+                    bind_attempt_checkout(
+                        staging.private,
+                        current_attempt(&predecessor.state)?,
+                        admitted,
+                    )?;
+                }
                 stage_successor_import(
                     predecessor,
                     &predecessor_id,
@@ -3403,8 +4151,7 @@ impl LocalAttemptOwner {
             })?;
         }
         let bytes = encode_json(record)?;
-        write_new_immutable_file(&self.attempt_directory, WAIT_RECORD_FILE, &bytes)?;
-        sync_directory(&self.attempt_directory)?;
+        self.write_wait_copy(&bytes)?;
         write_through_private(
             &self.state.private,
             WAIT_RECORD_TEMPORARY_FILE,
@@ -3415,6 +4162,57 @@ impl LocalAttemptOwner {
             RenameFlags::empty(),
         )?;
         sync_directory(&self.state.root)
+    }
+
+    /// Records a replayed wait in the attempt's directory alone and settles it as continued.
+    pub fn record_replayed_wait(&self, record: &WaitRecord) -> Result<(), LocalRunDirectoryError> {
+        if !record.is_valid() {
+            return Err(LocalRunDirectoryError::WaitRecordInvalid);
+        }
+        self.write_wait_copy(&encode_json(record)?)?;
+        self.state.update(|state| {
+            let attempt = current_attempt_mut(state)?;
+            if attempt.state != AttemptStateV1::Waiting {
+                return Err(LocalRunDirectoryError::StateConflict);
+            }
+            attempt.state = AttemptStateV1::Continued;
+            Ok(())
+        })
+    }
+
+    fn write_wait_copy(&self, bytes: &[u8]) -> Result<(), LocalRunDirectoryError> {
+        write_new_immutable_file(&self.attempt_directory, WAIT_RECORD_FILE, bytes)?;
+        sync_directory(&self.attempt_directory)
+    }
+
+    /// Whether the live attempt's root wait replays an earlier resolution, before it
+    /// writes either the attempt copy or a root wait record.
+    pub fn replay_wait(
+        &self,
+        wait: &WaitRecord,
+    ) -> Result<Option<ContinuationReasonV1>, LocalRunDirectoryError> {
+        let Some(record) = read_optional_run_record(&self.state.root)? else {
+            return Ok(None);
+        };
+        let state = read_state(&self.state.root)?;
+        if wait.is_carried()
+            || !state
+                .attempts
+                .last()
+                .is_some_and(continuation_changed_entry)
+        {
+            return Ok(None);
+        }
+        let resolved = resolved_attempt_waits(
+            &self.normalized,
+            &record,
+            &self.state.root,
+            Some(&state),
+            self.attempt_number(),
+            None,
+            Some(wait),
+        )?;
+        Ok(resolved.latest_replay)
     }
 
     /// The record of the wait this attempt continues from, as `begin` removed it, when the
@@ -3434,6 +4232,16 @@ impl LocalAttemptOwner {
     /// `AdmittedWorkflow::with_tree_copy` binds.
     pub fn tree_copy_directory(&self) -> PathBuf {
         run_tree_copy_directory(&self.normalized)
+    }
+
+    /// The stage visits that determine where a released wait can resume.
+    pub async fn stage_history(
+        &self,
+    ) -> Result<super::continuation::StageHistory, LocalRunDirectoryError> {
+        let directory = self.normalized.clone();
+        tokio::task::spawn_blocking(move || stage_history(&directory, false, None))
+            .await
+            .map_err(|_| LocalRunDirectoryError::StateWriteUnavailable)?
     }
 
     pub fn private_directory(&self) -> &Path {
@@ -3604,7 +4412,11 @@ impl LocalAttemptOwner {
 
     pub fn process_guard_registry(&self) -> ProcessGuardRegistry {
         let state: Arc<dyn DurableProcessGuardStore> = self.state.clone();
-        ProcessGuardRegistry::durable(state)
+        let registry = ProcessGuardRegistry::durable(state);
+        match std::env::var_os(super::child_guard::RUNNER_CHILDREN_LOCK_ENVIRONMENT) {
+            Some(path) => registry.with_children_lock(PathBuf::from(path)),
+            None => registry,
+        }
     }
 
     pub async fn execution_seed(
@@ -3615,6 +4427,9 @@ impl LocalAttemptOwner {
         let state = Arc::clone(&self.state);
         let attempt_number = self.attempt_number;
         let resumed_wait = self.resumed_wait.clone();
+        let workspace_replay_after = self.workspace_replay_after.clone();
+        let completed_edge_exit = self.completed_edge_exit.clone();
+        let replayed_ordinary_failure = self.replayed_ordinary_failure.clone();
         tokio::task::spawn_blocking(move || {
             let seed = load_execution_seed(
                 &state.root,
@@ -3622,7 +4437,10 @@ impl LocalAttemptOwner {
                 attempt_number,
                 &admitted,
                 &artifacts,
-            )?;
+            )?
+            .with_workspace_replay_order(workspace_replay_after)
+            .with_completed_edge_exit(completed_edge_exit)
+            .with_replayed_ordinary_failure(replayed_ordinary_failure);
             // A continuation of a resolved wait carries it, so an interruption before any
             // step has started keeps it.
             Ok(match resumed_wait {
@@ -3765,7 +4583,7 @@ fn record_state_persistence_failure(
 
 /// The cause an unsettled `attempt_number` is settled `interrupted` with: the state
 /// persistence failure its owner recorded before it stopped, or the owner's loss.
-fn abandoned_attempt_cause(state: &LocalRunStateV1, attempt_number: u64) -> InterruptionCauseV1 {
+fn abandoned_attempt_cause(state: &LocalRunStateV2, attempt_number: u64) -> InterruptionCauseV1 {
     if state.diagnostics.iter().any(|diagnostic| {
         diagnostic.attempt_number == attempt_number
             && diagnostic.code == DiagnosticCodeV1::StatePersistenceFailure
@@ -3903,7 +4721,7 @@ type PendingRecoveryInvocation = (u64, String);
 struct StateStore {
     root: Arc<OwnedFd>,
     private: Arc<OwnedFd>,
-    current: Mutex<LocalRunStateV1>,
+    current: Mutex<LocalRunStateV2>,
     pending_recovery_invocations:
         Mutex<BTreeMap<PendingRecoveryInvocationKey, PendingRecoveryInvocation>>,
 }
@@ -3948,6 +4766,7 @@ impl StateStore {
                     return Err(LocalRunDirectoryError::StateConflict);
                 }
                 attempt.started_at.get_or_insert_with(|| now.clone());
+                attempt.edge_counts_to_reset.clear();
                 if let Some(diagnostic) = commit.diagnostic {
                     let code = match diagnostic {
                         CoordinationDiagnostic::TransitionCapacityExceeded => {
@@ -3962,6 +4781,24 @@ impl StateStore {
                     )?;
                     append_diagnostic(state, attempt_number, code)?;
                     return Ok(());
+                }
+            }
+            if let Some(walk) = &mut state.stage_walk {
+                let attempt = state
+                    .attempts
+                    .last()
+                    .ok_or(LocalRunDirectoryError::StateInvalid)?;
+                for action in &commit.actions {
+                    if action.kind == CommittedActionKind::StartStep
+                        && let Some(id) = &action.step
+                        && attempt
+                            .progress
+                            .steps
+                            .iter()
+                            .any(|step| step.id == *id && step.started_at.is_none())
+                    {
+                        walk.start(id, attempt_number);
+                    }
                 }
             }
             let attempt = current_attempt_mut(state)?;
@@ -4037,14 +4874,14 @@ impl StateStore {
 
     fn update(
         &self,
-        mutate: impl FnOnce(&mut LocalRunStateV1) -> Result<(), LocalRunDirectoryError>,
+        mutate: impl FnOnce(&mut LocalRunStateV2) -> Result<(), LocalRunDirectoryError>,
     ) -> Result<(), LocalRunDirectoryError> {
         self.update_with_observer(mutate, &mut NoopStateCommitObserver)
     }
 
     fn update_with_observer(
         &self,
-        mutate: impl FnOnce(&mut LocalRunStateV1) -> Result<(), LocalRunDirectoryError>,
+        mutate: impl FnOnce(&mut LocalRunStateV2) -> Result<(), LocalRunDirectoryError>,
         observer: &mut impl StateCommitObserver,
     ) -> Result<(), LocalRunDirectoryError> {
         let mut current = lock_state(&self.current)?;
@@ -4061,6 +4898,10 @@ impl StateStore {
     }
 }
 
+/// The entry to keep for `step`, which starts in `attempt` without entering the shared root
+/// anew: the one recorded at its latest earlier start, `None` inside when that start
+/// recorded none. A child continued in another root was rebuilt there to the step's entry,
+/// so the outer `None` leaves that start to be observed as any other.
 impl DurableProcessGuardStore for StateStore {
     fn register(
         &self,
@@ -4134,8 +4975,8 @@ impl DurableProcessGuardStore for StateStore {
 }
 
 fn lock_state(
-    state: &Mutex<LocalRunStateV1>,
-) -> Result<MutexGuard<'_, LocalRunStateV1>, LocalRunDirectoryError> {
+    state: &Mutex<LocalRunStateV2>,
+) -> Result<MutexGuard<'_, LocalRunStateV2>, LocalRunDirectoryError> {
     state
         .lock()
         .map_err(|_| LocalRunDirectoryError::StateConflict)
@@ -4155,6 +4996,7 @@ fn create_with_observer(
     requested: &Path,
     admitted: &AdmittedWorkflow,
     record: Option<&WorkflowRunRecord>,
+    retain_workspace_source: bool,
     observer: &mut impl InitialPublicationObserver,
 ) -> Result<InitialLocalRun, LocalRunDirectoryError> {
     let published = publish_run_directory(
@@ -4171,6 +5013,17 @@ fn create_with_observer(
                 staging.run.local_run_id.clone(),
                 staging.run.created_at.clone(),
             )?;
+            bind_attempt_checkout(staging.private, current_attempt(&state)?, admitted)?;
+            if retain_workspace_source {
+                let child = record.is_some_and(|record| record.parent.is_some());
+                workspace_replay::retain_source(
+                    staging.root,
+                    staging.private,
+                    admitted,
+                    child,
+                    current_attempt(&state)?,
+                )?;
+            }
             Ok(StagedRunContent {
                 state,
                 controls: false,
@@ -4205,6 +5058,9 @@ fn create_with_observer(
         finalizers: Arc::from(fresh_finalizer_progress(admitted)?),
         state,
         resumed_wait: None,
+        workspace_replay_after: BTreeMap::new(),
+        completed_edge_exit: None,
+        replayed_ordinary_failure: None,
     })
 }
 
@@ -4212,13 +5068,14 @@ fn create_with_observer(
 struct RunStaging<'a> {
     root: &'a OwnedFd,
     attempts: &'a OwnedFd,
+    private: &'a OwnedFd,
     run: &'a LocalRunV1,
 }
 
 /// What one kind of run stages beyond the shared layout: its `state.json`, whether it holds
 /// `controls/`, `events/` and a root `wait.json`, and what its creator keeps of the staging.
 struct StagedRunContent<Kept> {
-    state: LocalRunStateV1,
+    state: LocalRunStateV2,
     controls: bool,
     events: bool,
     wait: bool,
@@ -4231,7 +5088,7 @@ struct PublishedRunDirectory<Kept> {
     root: OwnedFd,
     private: OwnedFd,
     lock: File,
-    state: LocalRunStateV1,
+    state: LocalRunStateV2,
     kept: Kept,
 }
 
@@ -4310,6 +5167,7 @@ fn publish_run_directory<Kept>(
     let content = stage(RunStaging {
         root: &run_staging,
         attempts: &attempts,
+        private: &private,
         run: &run,
     })?;
     validate_state(&content.state)?;
@@ -4388,8 +5246,13 @@ fn stage_successor_import(
         copy_entry(&predecessor.root, WAIT_RECORD_FILE, staging.root)?;
     }
     Ok(StagedRunContent {
-        state: LocalRunStateV1 {
-            schema_version: 1,
+        state: LocalRunStateV2 {
+            schema_version: 2,
+            stage_walk: predecessor
+                .state
+                .stage_walk
+                .as_ref()
+                .map(StageWalk::imported),
             local_run_id: staging.run.local_run_id.clone(),
             revision: 1,
             current_attempt_number: predecessor.state.current_attempt_number,
@@ -4411,7 +5274,7 @@ fn stage_successor_import(
 /// the predecessor's digests. An attempt that ran under a replacement keeps its own locator.
 fn relocate_run_definitions(
     run: &LocalRunV1,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     predecessor_id: &str,
 ) -> Result<(Vec<LocalAttemptV1>, Option<u64>), LocalRunDirectoryError> {
     let mut holder = None;
@@ -4513,6 +5376,7 @@ pub(crate) fn create_child(
         item,
         admitted,
         record,
+        false,
     )
 }
 
@@ -4521,6 +5385,8 @@ pub(crate) fn create_child(
 /// create `children/<step>/<NNNNNN>/` while the attempt runs.
 #[derive(Clone)]
 pub struct ChildRunParent {
+    state: Arc<StateStore>,
+    attempt_number: u64,
     root: Arc<OwnedFd>,
     normalized: PathBuf,
     record: WorkflowRunRecord,
@@ -4533,15 +5399,24 @@ impl ChildRunParent {
     }
 
     /// `create_child` under this parent: the child of `step`, or of its fan-out element
-    /// `item`, counted from 1.
+    /// `item`, counted from 1. A local child can record a reproducible empty start.
     pub fn create_child(
         &self,
         step: &str,
         item: Option<u64>,
         admitted: &AdmittedWorkflow,
         record: &WorkflowRunRecord,
+        retain_workspace_source: bool,
     ) -> Result<InitialLocalRun, LocalRunDirectoryError> {
-        create_child_under(&self.root, &self.normalized, step, item, admitted, record)
+        create_child_under(
+            &self.root,
+            &self.normalized,
+            step,
+            item,
+            admitted,
+            record,
+            retain_workspace_source,
+        )
     }
 
     /// Whether a withdrawal recorded for this run is pending, read under the run lock its
@@ -4575,6 +5450,8 @@ impl LocalAttemptOwner {
     /// holds no `run.json` has none.
     pub fn child_run_parent(&self) -> Result<ChildRunParent, LocalRunDirectoryError> {
         Ok(ChildRunParent {
+            state: Arc::clone(&self.state),
+            attempt_number: self.attempt_number,
             root: Arc::clone(&self.state.root),
             normalized: self.normalized.clone(),
             record: read_run_record(&self.state.root)?,
@@ -4624,6 +5501,7 @@ fn create_child_under(
     item: Option<u64>,
     admitted: &AdmittedWorkflow,
     record: &WorkflowRunRecord,
+    retain_workspace_source: bool,
 ) -> Result<InitialLocalRun, LocalRunDirectoryError> {
     let parent_record = read_run_record(parent_root)?;
     let tree = admitted
@@ -4663,7 +5541,12 @@ fn create_child_under(
     }
     let name = attempt_directory_name(next_ordinal_in(&directory)?)
         .ok_or(LocalRunDirectoryError::StateInvalid)?;
-    InitialLocalRun::create_with_record(&child_directory.join(name), admitted, Some(record))
+    let requested = child_directory.join(name);
+    if retain_workspace_source {
+        InitialLocalRun::create_with_workspace_source(&requested, admitted, Some(record))
+    } else {
+        InitialLocalRun::create_with_record(&requested, admitted, Some(record))
+    }
 }
 
 /// The ordinal `create_child` gives `step`'s next child run: one past the highest ordinal
@@ -5150,7 +6033,7 @@ fn initial_state(
     run: &LocalRunV1,
     local_run_id: String,
     created_at: String,
-) -> Result<LocalRunStateV1, LocalRunDirectoryError> {
+) -> Result<LocalRunStateV2, LocalRunDirectoryError> {
     let attempt = fresh_attempt(
         admitted,
         INITIAL_ATTEMPT_NUMBER,
@@ -5159,8 +6042,9 @@ fn initial_state(
         attempt_definition_for_run(run),
         created_at,
     )?;
-    Ok(LocalRunStateV1 {
-        schema_version: 1,
+    Ok(LocalRunStateV2 {
+        schema_version: 2,
+        stage_walk: StageWalk::for_workflow(admitted.workflow()),
         local_run_id,
         revision: 1,
         current_attempt_number: INITIAL_ATTEMPT_NUMBER,
@@ -5250,7 +6134,7 @@ impl StateStore {
 }
 
 fn inherited_retained_outputs<Output>(
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     current_attempt_number: u64,
     node: &str,
     outputs: &super::runtime::OutputSet<Output>,
@@ -6026,6 +6910,42 @@ where
         if retained.len() != finalizer_count || retained.len() != finalizers.len() {
             return Err(LocalRunDirectoryError::StateConflict);
         }
+        let timing = match &mut attempt.finalization {
+            Some(AttemptFinalizationV1::Progress(progress)) => {
+                update_progress_nodes(
+                    &mut progress.finalizers,
+                    &[],
+                    &runtime.steps,
+                    retained_outputs,
+                    now,
+                )?;
+                progress
+                    .finalizers
+                    .iter()
+                    .map(|node| {
+                        (
+                            node.id.as_str(),
+                            (
+                                Some(node.started_at.is_some()),
+                                &node.started_at,
+                                &node.settled_at,
+                            ),
+                        )
+                    })
+                    .collect()
+            }
+            Some(AttemptFinalizationV1::Complete(complete)) => complete
+                .finalizers
+                .iter()
+                .map(|node| {
+                    (
+                        node.id.as_str(),
+                        (node.started, &node.started_at, &node.settled_at),
+                    )
+                })
+                .collect(),
+            None => BTreeMap::new(),
+        };
         complete.finalizers = finalizers
             .iter()
             .map(|expected| {
@@ -6037,6 +6957,13 @@ where
                 {
                     return Err(LocalRunDirectoryError::StateConflict);
                 }
+                let (started, started_at, settled_at) = timing
+                    .get(expected.id.as_str())
+                    .copied()
+                    .unwrap_or((Some(false), &None, &None));
+                finalizer.started = started;
+                finalizer.started_at.clone_from(started_at);
+                finalizer.settled_at.clone_from(settled_at);
                 finalizer.outputs = retained_outputs
                     .get(&(AttemptNodeRoleV1::Finalizer, finalizer.id.clone()))
                     .cloned()
@@ -6117,8 +7044,8 @@ where
     )
 }
 
-/// Projects the runtime state onto the durable nodes at a commit made at `now`. A node
-/// that becomes active records `now` as its start once and keeps it.
+/// Projects the runtime state onto the durable nodes, recording the commit times when a
+/// node first becomes active and when it settles after starting.
 fn update_progress_nodes<Cause, Output>(
     nodes: &mut [AttemptStepV1],
     revalidated: &[String],
@@ -6137,6 +7064,7 @@ fn update_progress_nodes<Cause, Output>(
                 disposition: InheritedDisposition::Succeeded,
                 ..
             } if node.state == AttemptStepStateV1::Pending && revalidated.contains(&node.id) => {
+                node.settled_at = Some(now.to_owned());
                 Some(
                     retained
                         .ok_or(LocalRunDirectoryError::StateConflict)?
@@ -6164,6 +7092,11 @@ fn update_progress_nodes<Cause, Output>(
         };
         if next_state.is_in_flight() {
             node.started_at.get_or_insert_with(|| now.to_owned());
+        } else if node.state.is_in_flight()
+            && next_state.can_settle_after_start()
+            && node.started_at.is_some()
+        {
+            node.settled_at = Some(now.to_owned());
         }
         node.state = next_state;
         if node.outputs.is_none() {
@@ -6410,6 +7343,9 @@ where
                 role: AttemptNodeRoleV1::Finalizer,
                 failure_policy: finalizer.failure_policy,
                 state,
+                started: None,
+                started_at: None,
+                settled_at: None,
                 outputs: Some(Vec::new()),
                 detail,
                 diagnostic: attempt_step_diagnostic(&finalizer.disposition)?,
@@ -6569,7 +7505,7 @@ fn settle_interrupted_attempt(
 }
 
 fn append_diagnostic(
-    state: &mut LocalRunStateV1,
+    state: &mut LocalRunStateV2,
     attempt_number: u64,
     code: DiagnosticCodeV1,
 ) -> Result<(), LocalRunDirectoryError> {
@@ -6579,7 +7515,7 @@ fn append_diagnostic(
 /// Appends a `code` diagnostic for `attempt_number`, carrying the class and OS error number
 /// of the commit `failure` a `state_persistence_failure` names.
 fn append_diagnostic_of(
-    state: &mut LocalRunStateV1,
+    state: &mut LocalRunStateV2,
     attempt_number: u64,
     code: DiagnosticCodeV1,
     failure: Option<CommitFailure>,
@@ -6607,7 +7543,7 @@ fn append_diagnostic_of(
     Ok(())
 }
 
-fn current_attempt(state: &LocalRunStateV1) -> Result<&LocalAttemptV1, LocalRunDirectoryError> {
+fn current_attempt(state: &LocalRunStateV2) -> Result<&LocalAttemptV1, LocalRunDirectoryError> {
     let attempt = state
         .attempts
         .last()
@@ -6619,7 +7555,7 @@ fn current_attempt(state: &LocalRunStateV1) -> Result<&LocalAttemptV1, LocalRunD
 }
 
 fn current_attempt_mut(
-    state: &mut LocalRunStateV1,
+    state: &mut LocalRunStateV2,
 ) -> Result<&mut LocalAttemptV1, LocalRunDirectoryError> {
     let attempt = state
         .attempts
@@ -6661,8 +7597,8 @@ fn retained_file_name(ordinal: u64) -> Result<String, LocalRunDirectoryError> {
 fn replace_state(
     root: &OwnedFd,
     private: &OwnedFd,
-    current: &mut LocalRunStateV1,
-    next: LocalRunStateV1,
+    current: &mut LocalRunStateV2,
+    next: LocalRunStateV2,
     observer: &mut impl StateCommitObserver,
 ) -> Result<(), LocalRunDirectoryError> {
     let bytes = encode_json(&next)?;
@@ -6811,7 +7747,7 @@ fn read_optional_run_record(
 }
 
 /// The run's `state.json`, or `None` for a run root without one.
-fn read_optional_state(root: &OwnedFd) -> Result<Option<LocalRunStateV1>, LocalRunDirectoryError> {
+fn read_optional_state(root: &OwnedFd) -> Result<Option<LocalRunStateV2>, LocalRunDirectoryError> {
     read_if_present(root, STATE_FILE, read_state)
 }
 
@@ -6845,10 +7781,17 @@ fn rewrite_run_record(
         return Ok(());
     };
     change(&mut record)?;
+    write_run_record(root, &record)
+}
+
+fn write_run_record(
+    root: &OwnedFd,
+    record: &WorkflowRunRecord,
+) -> Result<(), LocalRunDirectoryError> {
     if !record.is_valid() {
         return Err(LocalRunDirectoryError::StateInvalid);
     }
-    let bytes = encode_json(&record)?;
+    let bytes = encode_json(record)?;
     let private = open_directory_at(root, PRIVATE_DIRECTORY)?;
     write_through_private(
         &private,
@@ -6860,6 +7803,24 @@ fn rewrite_run_record(
         RenameFlags::empty(),
     )?;
     sync_directory(root)
+}
+
+fn reset_run_record_edges(
+    root: &OwnedFd,
+    keys: &BTreeSet<String>,
+) -> Result<(), LocalRunDirectoryError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(mut record) = read_optional_run_record(root)? else {
+        return Ok(());
+    };
+    let prior_len = record.edges.len();
+    record.edges.retain(|key, _| !keys.contains(key));
+    if record.edges.len() == prior_len {
+        return Ok(());
+    }
+    write_run_record(root, &record)
 }
 
 /// Rewrites the run record for the attempt a counted edge starts: `running`, `attempts` the
@@ -7093,8 +8054,8 @@ fn recorded_event_resolution(
 
 /// Probes the run at `requested` without taking its lock: a lock a live process holds is
 /// `Locked`; otherwise the run record, the root wait record and the events decide: the
-/// controls for a rule on source `um`; for a `host` wait the controls a `repair` wait is
-/// read by and, only when none resolves it, the host condition `conditions` evaluates;
+/// controls for a rule on source `um`; for a `host` or `credential` wait the controls a
+/// `repair` wait is read by and, only when none resolves it, its observed condition;
 /// for a `cloud` rule the deliveries recorded for this wait under `events/`; and
 /// for a rule on any other source the events `conditions` observes now, never the controls.
 /// Nothing is written.
@@ -7157,13 +8118,16 @@ pub fn inspect_wait(
             successor: record.successor.clone(),
         }));
     };
-    let resolved = if wait.kind == super::wait::WaitKind::Host {
-        // A `control.retry` or `control.withdraw` naming the wait resolves it before the
-        // host condition is asked; the condition holds the wait or observes `host.healthy`,
-        // and it is never unavailable.
+    let resolved = if matches!(wait.kind, WaitKind::Host | WaitKind::Credential) {
+        // A `control.retry` or `control.withdraw` naming the wait resolves it before
+        // the condition is asked.
         match control_resolution(&normalized, &record.id, &wait)? {
             Ok(None) => {
-                let events = conditions.observe_host(&normalized, &wait)?;
+                let events = if wait.kind == WaitKind::Host {
+                    conditions.observe_host(&normalized, &wait)?
+                } else {
+                    conditions.observe_credential(&record.id, &wait)
+                };
                 super::wait::evaluate(&wait.rule, &record.id, &wait, &events)
                     .map(|event| event.cloned().map(ResolvedBy::External))
             }
@@ -7299,7 +8263,7 @@ fn withdrawal_pending_for_reader(
 fn withdrawal_unhonored_in(
     normalized: &Path,
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
 ) -> Result<bool, LocalRunDirectoryError> {
     let open = state.attempts.last().is_some_and(|latest| {
         !latest.state.is_terminal() || latest.state == AttemptStateV1::Continued
@@ -7373,7 +8337,7 @@ fn end_running_run(
     normalized: &Path,
     root: &OwnedFd,
     lock: File,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     outcome: &str,
 ) -> Result<(), LocalRunDirectoryError> {
     verify_retry_lock_identity(root, &lock)?;
@@ -7481,6 +8445,8 @@ pub struct AttemptControls {
     /// agent-profile replacement that step's child resolves with, from the latest earlier
     /// resolved wait however many attempts back.
     pub replacement: Option<(String, Value)>,
+    /// The step this attempt continues after a credential wait was resolved by a retry.
+    pub retried_credential_step: Option<String>,
 }
 
 pub fn attempt_controls(
@@ -7501,12 +8467,30 @@ pub fn attempt_controls(
         state.as_ref(),
         attempt_number,
         reason,
-    )?;
+        None,
+    )?
+    .waits;
     for (_, wait, resolution) in &waits {
         resolved.record_answers(&wait.then, wait, resolution.as_ref());
     }
-    resolved.continue_latest(&waits, attempt_number);
+    let changed_entry = state
+        .as_ref()
+        .and_then(|state| {
+            state
+                .attempts
+                .iter()
+                .find(|attempt| attempt.attempt_number == attempt_number)
+        })
+        .is_some_and(continuation_changed_entry);
+    resolved.continue_latest(&waits, attempt_number, changed_entry);
     Ok(resolved)
+}
+
+fn continuation_changed_entry(attempt: &LocalAttemptV1) -> bool {
+    attempt
+        .continuation
+        .as_ref()
+        .is_some_and(|record| record.from_steps != record.request.from_steps)
 }
 
 /// Whether the latest attempt of `nested` entered a wait that replays a resolution from
@@ -7566,7 +8550,7 @@ impl AttemptControls {
         for (_, wait, resolution) in &waits {
             resolved.record_answers(&wait.then, wait, resolution.as_ref());
         }
-        resolved.continue_latest(&waits, attempt_number);
+        resolved.continue_latest(&waits, attempt_number, false);
         Ok(resolved)
     }
 
@@ -7596,7 +8580,12 @@ impl AttemptControls {
     /// it, if anything: the agent-profile replacement of a `control.retry`, of which the host
     /// condition carries none, and, for the attempt `attempt_number` immediately after it, the
     /// `wait.<field>` values `continued_wait_fields` derives and the element it resumes at.
-    fn continue_latest(&mut self, waits: &[ResolvedAttemptWait], attempt_number: u64) {
+    fn continue_latest(
+        &mut self,
+        waits: &[ResolvedAttemptWait],
+        attempt_number: u64,
+        changed_entry: bool,
+    ) {
         let Some((number, wait, Some(resolution))) = waits.last() else {
             return;
         };
@@ -7610,14 +8599,19 @@ impl AttemptControls {
         {
             self.replacement = Some((target.clone(), profiles.clone()));
         }
-        // Only the attempt that continues the wait reads its resolution's fields and resumes its
-        // fan-out at the recorded element; one reaching the step after a later attempt ended
-        // without a wait (a backward or limited edge, an abandoned attempt) has no
-        // `wait.<field>` and starts at the first element.
-        if number + 1 != attempt_number {
+        // Only the attempt continuing the wait reads its resolution's fields. If workspace
+        // replay starts earlier, an operator retry returning to the same step still gives it
+        // its fields. It reruns prior fan-out elements to reconstruct their writes.
+        let replays_retry = matches!(resolution, WaitResolution::Control(_))
+            && retried_in_place(wait, resolution, &target);
+        if number + 1 != attempt_number || (changed_entry && !replays_retry) {
             return;
         }
-        if let Some((step, item)) = fan_out_element(&wait.step)
+        if wait.kind == WaitKind::Credential && replays_retry {
+            self.retried_credential_step = Some(target.clone());
+        }
+        if !changed_entry
+            && let Some((step, item)) = fan_out_element(&wait.step)
             && step == target
         {
             self.controls.resume_item = Some((target.clone(), item));
@@ -7633,13 +8627,12 @@ enum WaitResolution {
     Control(ControlEvent),
     /// The Cloud event delivered for this external wait.
     Event(ExternalEvent),
-    /// The host condition: a `host` wait copy that no control resolved, followed by an
-    /// attempt whose continuation reason is `host`. It carries no payload.
+    /// A `host` or `credential` condition. It carries no payload.
     Condition,
 }
 
 impl WaitResolution {
-    /// The text fields of the control or event payload. A host condition carries none.
+    /// The text fields of the control or recorded event payload.
     fn fields(&self) -> impl Iterator<Item = (String, String)> + '_ {
         let payload = match self {
             Self::Control(control) => control.payload.as_ref(),
@@ -7655,6 +8648,19 @@ impl WaitResolution {
 
 /// An earlier attempt's number, its wait copy and what resolved the wait, if anything.
 type ResolvedAttemptWait = (u64, WaitRecord, Option<WaitResolution>);
+
+#[derive(Default)]
+struct ResolvedRootWaits {
+    waits: Vec<ResolvedAttemptWait>,
+    latest_replay: Option<ContinuationReasonV1>,
+}
+
+fn can_skip_attempt_without_wait(attempt: &LocalAttemptV1) -> bool {
+    matches!(
+        attempt.state,
+        AttemptStateV1::Interrupted | AttemptStateV1::Cancelled | AttemptStateV1::WorkflowFailed
+    )
+}
 
 #[derive(Default)]
 struct CarriedAttemptWaits {
@@ -7683,19 +8689,14 @@ fn read_carried_attempt_waits(
         state.as_ref(),
         root_attempt.saturating_add(1),
         reason,
-    )?;
+        None,
+    )?
+    .waits;
     let skippable_attempts = state
         .iter()
         .flat_map(|state| &state.attempts)
-        .filter_map(|attempt| {
-            matches!(
-                attempt.state,
-                AttemptStateV1::Interrupted
-                    | AttemptStateV1::Cancelled
-                    | AttemptStateV1::WorkflowFailed
-            )
-            .then_some(attempt.attempt_number)
-        })
+        .filter(|attempt| can_skip_attempt_without_wait(attempt))
+        .map(|attempt| attempt.attempt_number)
         .collect();
     Ok(CarriedAttemptWaits {
         root_attempt,
@@ -7804,15 +8805,15 @@ fn continued_step<'a>(wait: &'a WaitRecord, resolution: &WaitResolution) -> &'a 
 }
 
 /// Whether `resolution` retries `wait` in place at `step`, the step it continues at: a
-/// `control.retry` of a `repair` or `host` wait entered at that step, or the host
-/// condition.
+/// `control.retry` of a `repair`, `host` or `credential` wait entered at that step, or
+/// its resolved condition.
 fn retried_in_place(wait: &WaitRecord, resolution: &WaitResolution, step: &str) -> bool {
     let retried = match resolution {
         WaitResolution::Control(control) => {
             control.event == super::wait::CONTROL_RETRY
                 && matches!(
                     wait.kind,
-                    super::wait::WaitKind::Repair | super::wait::WaitKind::Host
+                    WaitKind::Repair | WaitKind::Host | WaitKind::Credential
                 )
         }
         WaitResolution::Condition => true,
@@ -7824,12 +8825,11 @@ fn retried_in_place(wait: &WaitRecord, resolution: &WaitResolution, step: &str) 
 /// The `wait.<field>` values the attempt continuing the last of `waits`, the earlier attempts'
 /// resolved wait copies in attempt order, starts with at the step that wait continues at: the
 /// string fields of the control or recorded event that resolved it. When it was retried in place
-/// (`retried_in_place`: a `control.retry` of a `repair` or `host` wait entered at the step it
-/// continues at, or the host condition, whose layer is empty), the fields are laid over the
+/// (`retried_in_place`), the fields are laid over the
 /// ones the attempt that entered the wait had there, found the same way from the copy of the
 /// attempt immediately before it, resolved and continuing at the same step, and so on back; a
 /// retried step thus keeps the fields of the control that first started it, under each retry's
-/// own, through any number of host waits in a row. Any other wait or control keeps nothing
+/// own, through successive retries. Any other wait or control keeps nothing
 /// earlier.
 fn continued_wait_fields(waits: &[ResolvedAttemptWait]) -> BTreeMap<String, String> {
     let mut layers = Vec::new();
@@ -7857,31 +8857,66 @@ fn continued_wait_fields(waits: &[ResolvedAttemptWait]) -> BTreeMap<String, Stri
     fields
 }
 
+/// The resolutions a handover can replay for an equivalent root wait.
+fn root_wait_replay_reason(
+    wait: &WaitRecord,
+    prior: &WaitRecord,
+    resolution: &WaitResolution,
+) -> Option<ContinuationReasonV1> {
+    if wait.is_carried()
+        || prior.is_carried()
+        || wait.kind != prior.kind
+        || wait.step != prior.step
+        || wait.then != prior.then
+        || wait.on_hand_back != prior.on_hand_back
+    {
+        return None;
+    }
+    let elsewhere = wait.step.first().and_then(Value::as_str) != Some(&wait.then);
+    match (wait.kind, resolution) {
+        (super::wait::WaitKind::Answer, WaitResolution::Control(control))
+            if elsewhere
+                && control.event == super::wait::CONTROL_ANSWER
+                && super::wait::wait_questions(&wait.payload)
+                    == super::wait::wait_questions(&prior.payload) =>
+        {
+            Some(ContinuationReasonV1::Resume)
+        }
+        (super::wait::WaitKind::Repair, WaitResolution::Control(control))
+            if elsewhere && control.event == super::wait::CONTROL_RETRY =>
+        {
+            Some(ContinuationReasonV1::Retry)
+        }
+        (_, WaitResolution::Event(_)) if wait.rule == prior.rule => {
+            Some(ContinuationReasonV1::Resume)
+        }
+        _ => None,
+    }
+}
+
 /// Each wait copy of the attempts before `attempt_number` of the run at `root`, in attempt
-/// order, with what resolved it: the control, read by `controls_rule` (a `host` wait's by the
-/// repair rule), the first matching event delivered to a Cloud wait's identity, or, for a
-/// `host` wait copy, the host condition when the attempt right after it records continuation
-/// reason `host` in `state.json` or, not recorded yet, is attempt `attempt_number` with
-/// `reason` `host`. An imported attempt's copy is resolved by a control naming any run of the
+/// order, with what resolved it: the control read by `controls_rule`, the first matching
+/// event delivered to a Cloud wait's identity, or, for a `host` or `credential` wait copy,
+/// the condition when the next attempt's reason is `host` or `resume` respectively. Read
+/// that reason from `state.json` or from `reason` for the attempt about to begin. An
+/// imported attempt's copy is resolved by a control naming any run of the
 /// lineage: the run it was recorded under, copied with it, a successor that carried the wait
-/// and recorded the control, or this run.
+/// and recorded the control, or this run. A moved-entry attempt can also replay the most
+/// recent resolution once. `entered` is a candidate copy of `attempt_number` not yet written.
 fn resolved_attempt_waits(
     normalized: &Path,
     record: &WorkflowRunRecord,
     root: &OwnedFd,
-    state: Option<&LocalRunStateV1>,
+    state: Option<&LocalRunStateV2>,
     attempt_number: u64,
     reason: Option<super::publication::ContinuationReasonV1>,
-) -> Result<Vec<ResolvedAttemptWait>, LocalRunDirectoryError> {
+    entered: Option<&WaitRecord>,
+) -> Result<ResolvedRootWaits, LocalRunDirectoryError> {
     let controls = super::wait::read_controls(normalized)?;
     let deliveries = super::wait::read_run_events(normalized)?;
     let recorded = |number: u64| {
-        state.and_then(|state| {
-            state
-                .attempts
-                .iter()
-                .find(|attempt| attempt.attempt_number == number)
-        })
+        let index = usize::try_from(number.checked_sub(1)?).ok()?;
+        state?.attempts.get(index)
     };
     let imported = |number: u64| recorded(number).is_some_and(|attempt| attempt.imported.is_some());
     // The continuation reason of attempt `number`: recorded, or the caller's for the attempt
@@ -7894,9 +8929,14 @@ fn resolved_attempt_waits(
         None if number == attempt_number => reason,
         None => None,
     };
-    let mut waits = Vec::new();
-    for number in 1..attempt_number {
-        let Some(wait) = read_attempt_wait_record(root, number)? else {
+    let mut history = ResolvedRootWaits::default();
+    for number in 1..=attempt_number {
+        let copy = if number == attempt_number {
+            entered.cloned()
+        } else {
+            read_attempt_wait_record(root, number)?
+        };
+        let Some(wait) = copy else {
             continue;
         };
         // The copy of a wait an imported attempt entered was resolved under some run of the
@@ -7924,7 +8964,7 @@ fn resolved_attempt_waits(
             }
             .cloned()
         });
-        let resolution = match control {
+        let mut resolution = match control {
             Some(control) => Some(WaitResolution::Control(control)),
             None if wait.rule.source == super::wait::CLOUD_SOURCE => {
                 recorded_event_resolution(&deliveries, &record.id, &wait)
@@ -7932,17 +8972,33 @@ fn resolved_attempt_waits(
                     .flatten()
                     .map(WaitResolution::Event)
             }
-            None if wait.kind == super::wait::WaitKind::Host
-                && reason_of(number.saturating_add(1))
-                    == Some(super::publication::ContinuationReasonV1::Host) =>
+            None if matches!(
+                (wait.kind, reason_of(number.saturating_add(1))),
+                (WaitKind::Host, Some(ContinuationReasonV1::Host))
+                    | (WaitKind::Credential, Some(ContinuationReasonV1::Resume))
+            ) =>
             {
                 Some(WaitResolution::Condition)
             }
             None => None,
         };
-        waits.push((number, wait, resolution));
+        let replay = if resolution.is_none()
+            && history.latest_replay.is_none()
+            && recorded(number).is_some_and(continuation_changed_entry)
+            && let Some((previous, prior, Some(resolved))) = history.waits.last()
+            && (previous + 1..number)
+                .all(|skipped| recorded(skipped).is_some_and(can_skip_attempt_without_wait))
+            && let Some(reason) = root_wait_replay_reason(&wait, prior, resolved)
+        {
+            resolution = Some(resolved.clone());
+            Some(reason)
+        } else {
+            None
+        };
+        history.latest_replay = replay;
+        history.waits.push((number, wait, resolution));
     }
-    Ok(waits)
+    Ok(history)
 }
 
 /// Ends the nested run at `nested` with `outcome` as `end_waiting` ends a waiting run, when it
@@ -8223,7 +9279,7 @@ pub struct RunListing {
 
 /// Lists every `workflows/<definition id>/runs/<run id>/` under `home` and every entry of
 /// the home's own `runs/` that holds a `run.json`, with its root wait record, taking no
-/// lock and writing nothing. A missing `workflows/` or `runs/` directory lists nothing. An
+/// lock and writing nothing. A replay checkout beside a run is passed by. A missing `workflows/` or `runs/` directory lists nothing. An
 /// entry of the home's `runs/` with no `run.json` is a run with no record, which a caller
 /// named with `--run-dir`, and is passed by.
 pub fn list_runs(home: &WorkflowHome) -> Result<RunListing, LocalRunDirectoryError> {
@@ -8238,7 +9294,9 @@ pub fn list_runs(home: &WorkflowHome) -> Result<RunListing, LocalRunDirectoryErr
     for definition in home_definitions(home)? {
         let runs = home.runs_directory(&definition);
         for entry in sorted_entries(&runs)? {
-            read(runs.join(entry));
+            if !workspace_replay::is_replay_checkout(&entry) {
+                read(runs.join(entry));
+            }
         }
     }
     let home_runs = home.home_runs_directory();
@@ -8536,11 +9594,175 @@ fn read_run_with_size(root: &OwnedFd) -> Result<(LocalRunV1, u64), LocalRunDirec
     ))
 }
 
-fn read_state(root: &OwnedFd) -> Result<LocalRunStateV1, LocalRunDirectoryError> {
+fn read_state(root: &OwnedFd) -> Result<LocalRunStateV2, LocalRunDirectoryError> {
     read_state_with_size(root).map(|(state, _)| state)
 }
 
-fn read_state_with_size(root: &OwnedFd) -> Result<(LocalRunStateV1, u64), LocalRunDirectoryError> {
+fn recorded_step_start(attempt_number: u64, step: &AttemptStepV1) -> Option<StepStart> {
+    let started = OffsetDateTime::parse(step.started_at.as_deref()?, &Rfc3339).ok()?;
+    Some((attempt_number, started))
+}
+
+fn recorded_step_timing(attempt_number: u64, step: &AttemptStepV1) -> Option<StepTiming> {
+    let settled_at = step
+        .settled_at
+        .as_deref()
+        .and_then(|settled| OffsetDateTime::parse(settled, &Rfc3339).ok());
+    let start = if step.state == AttemptStepStateV1::Inherited {
+        (attempt_number, settled_at?)
+    } else {
+        recorded_step_start(attempt_number, step)?
+    };
+    Some(StepTiming {
+        verified: step.state == AttemptStepStateV1::Inherited,
+        start,
+        settled_at,
+    })
+}
+
+/// Consecutive attempts with the same recorded checkout and run lineage share
+/// one starting workspace. A changed checkout begins a separate history.
+fn starting_root_generations(state: &LocalRunStateV2) -> BTreeMap<u64, u64> {
+    let mut current = None;
+    state
+        .attempts
+        .iter()
+        .map(|attempt| {
+            let root = (
+                &attempt.execution_root,
+                attempt.imported.as_ref().map(|imported| &imported.run),
+            );
+            let generation = match current {
+                Some((previous, generation)) if previous == root && !attempt.supplied_workspace => {
+                    generation
+                }
+                _ => attempt.attempt_number,
+            };
+            current = Some((root, generation));
+            (attempt.attempt_number, generation)
+        })
+        .collect()
+}
+
+fn child_wrote_execution_root(
+    directory: PathBuf,
+    budget: &mut RetainedReadBudget,
+) -> Result<bool, LocalRunDirectoryError> {
+    child_used_execution_root(directory, budget, false, None)
+}
+
+fn child_used_execution_root(
+    directory: PathBuf,
+    budget: &mut RetainedReadBudget,
+    include_readers: bool,
+    execution_root: Option<&Path>,
+) -> Result<bool, LocalRunDirectoryError> {
+    let mut pending = vec![directory];
+    while let Some(directory) = pending.pop() {
+        let (_, root) = open_run_root(&directory)?;
+        let run = read_run(&root)?;
+        let state = read_state(&root)?;
+        validate_run_state_pair(&run, &state)?;
+        let mut workflows = BTreeMap::new();
+        let mut definitions = BTreeMap::new();
+        let source = state.workspace_source_attempt()?.attempt_number;
+        for attempt in state
+            .replay_attempts()
+            .iter()
+            .filter(|attempt| attempt.attempt_number >= source)
+        {
+            let definition = resolve_attempt_definition(&run, &state, attempt, &definitions)?;
+            definitions.insert(attempt.attempt_number, definition.clone());
+            if attempt.imported.is_some()
+                || execution_root.is_some_and(|root| root != Path::new(&attempt.execution_root))
+            {
+                continue;
+            }
+            let workflow = cached_attempt_workflow(&mut workflows, definition, || {
+                load_attempt_retained_execution_with_budget(&root, &run, &state, attempt, budget)
+                    .map(|(workflow, _, _)| workflow)
+            })?;
+            if attempt.progress.steps.iter().any(|step| {
+                workflow.definition.steps.get(&step.id).is_some_and(|node| {
+                    !matches!(node, ValidatedStep::Workflow(_))
+                        && step.used_starting_workspace(node, include_readers)
+                })
+            }) || (finalizers_used_current_workspace(
+                attempt,
+                &workflow.definition,
+                include_readers,
+            ) && state
+                .finalizer_stage_workspace(&directory, attempt.attempt_number, budget)?
+                .is_none())
+            {
+                return Ok(true);
+            }
+        }
+        pending.extend(
+            state
+                .stage_children(&directory, source)?
+                .into_iter()
+                .map(|child| child.directory),
+        );
+    }
+    Ok(false)
+}
+
+fn uses_starting_workspace(step: &ValidatedStep, ran_handler: bool, include_readers: bool) -> bool {
+    let common = step.common();
+    common.workspace == StepWorkspace::Starting
+        && (wrote_workspace(step, ran_handler)
+            || (include_readers && common.workspace_use == DeclaredWorkspace::Read))
+}
+
+fn finalizers_used_current_workspace(
+    attempt: &LocalAttemptV1,
+    workflow: &super::validated::ValidatedWorkflow,
+    include_readers: bool,
+) -> bool {
+    finalizers_that_could_have_run(attempt)
+        .into_iter()
+        .any(|id| {
+            workflow.finalizers.get(id).is_some_and(|finalizer| {
+                uses_starting_workspace(&finalizer.body, false, include_readers)
+            })
+        })
+}
+
+fn finalizers_that_could_have_run(attempt: &LocalAttemptV1) -> Vec<&str> {
+    match &attempt.finalization {
+        Some(AttemptFinalizationV1::Progress(progress)) => progress
+            .finalizers
+            .iter()
+            .filter(|node| {
+                node.started_at.is_some()
+                    && !matches!(&node.detail, Some(NodeDetail::Failed(detail))
+                        if matches!(detail.phase, FailurePhase::Start | FailurePhase::Condition))
+            })
+            .map(|node| node.id.as_str())
+            .collect(),
+        Some(AttemptFinalizationV1::Complete(complete)) => complete
+            .finalizers
+            .iter()
+            .filter(|node| match (&node.state, &node.detail) {
+                (AttemptStepStateV1::Succeeded, _) => true,
+                // An older cancellation without start evidence may have left writes.
+                (AttemptStepStateV1::Cancelled, _) => node.started.unwrap_or(true),
+                (AttemptStepStateV1::Failed, Some(NodeDetail::Failed(detail))) => {
+                    matches!(
+                        detail.phase,
+                        FailurePhase::Execution | FailurePhase::OutputCapture
+                    )
+                }
+                _ => false,
+            })
+            .map(|node| node.id.as_str())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+fn read_state_with_size(root: &OwnedFd) -> Result<(LocalRunStateV2, u64), LocalRunDirectoryError> {
     let bytes = read_regular_file(root, STATE_FILE)?;
     let size = u64::try_from(bytes.len()).map_err(|_| LocalRunDirectoryError::StateInvalid)?;
     Ok((
@@ -8840,6 +10062,48 @@ pub fn acquire_local_continuation(
     acquire_local_continuation_bridged(requested, None)
 }
 
+/// Inspect the selected checkout before the retaining runner accepts a continuation.
+pub fn retained_tree_workspace(
+    run_directory: &Path,
+    root: &Path,
+    requested: &[String],
+) -> Result<RetainedWorkspace, LocalRunDirectoryError> {
+    let mut pending = match acquire_local_continuation(run_directory)? {
+        LocalContinuationOpen::Acquired(pending) => pending,
+        LocalContinuationOpen::Rejected(rejection) => {
+            // The regular command diagnoses settled eligibility or applies pending controls.
+            return Ok(match rejection.reason() {
+                RetryIneligibilityReason::RunLocked
+                | RetryIneligibilityReason::OwnershipUnproven => RetainedWorkspace::Unavailable,
+                _ => RetainedWorkspace::Ready,
+            });
+        }
+    };
+    if root != pending.prior_execution_root() {
+        return Ok(RetainedWorkspace::Unavailable);
+    }
+    let from = if requested.is_empty() {
+        pending
+            .wait()?
+            .map_or_else(|| pending.abandoned_steps(), |wait| vec![wait.then])
+    } else {
+        requested.to_vec()
+    };
+    let definition = pending.previous_definition().clone();
+    let workspace = pending.retained_workspace(&definition, &from);
+    // Local replay may rebuild a missing named checkout in place. The retaining
+    // runner is preferred only when it can still supply the selected checkout.
+    if (matches!(workspace, RetainedWorkspace::NeedsExecutionRoot { .. })
+        || !pending.missing_workspaces.is_empty())
+        && !pending
+            .graph_partition(&definition, &from, &BTreeSet::new())
+            .is_ok_and(|plan| plan.rebuilt.is_empty())
+    {
+        return Ok(RetainedWorkspace::Unavailable);
+    }
+    Ok(workspace)
+}
+
 /// `acquire_local_continuation` for a process that chains attempts: `bridge` is the run's
 /// controls lock the attempt that ended `continued` took before it released the run lock, so a
 /// withdrawal that arrives in between waits for this acquisition. It is dropped as soon as the
@@ -8847,6 +10111,14 @@ pub fn acquire_local_continuation(
 pub fn acquire_local_continuation_bridged(
     requested: &Path,
     bridge: Option<ControlsLock>,
+) -> Result<LocalContinuationOpen, LocalRunDirectoryError> {
+    acquire_local_continuation_inner(requested, bridge, false)
+}
+
+fn acquire_local_continuation_inner(
+    requested: &Path,
+    bridge: Option<ControlsLock>,
+    completed_child_replay: bool,
 ) -> Result<LocalContinuationOpen, LocalRunDirectoryError> {
     // Unlike retry's status-retry loop, continuation fails closed on lock contention.
     let (normalized, root) = open_run_root(requested)?;
@@ -8876,8 +10148,20 @@ pub fn acquire_local_continuation_bridged(
     let prior_execution_root = PathBuf::from(&prior.execution_root);
     let recovery = recovery_status(prior, false);
     let successor = run_successor(&root)?;
+    if completed_child_replay
+        && (!child_attempt_can_replay(prior)
+            || successor.is_some()
+            || read_optional_run_record(&root)?.is_none_or(|record| {
+                record.state != RunState::Exited
+                    || record.attempts != prior.attempt_number
+                    || record.parent.is_none()
+            }))
+    {
+        return Err(LocalRunDirectoryError::StateConflict);
+    }
     if let LocalRetryEligibility::Ineligible(reason) =
         retry_eligibility(prior.state, &recovery, false, successor.is_some())
+        && !(completed_child_replay && reason == RetryIneligibilityReason::LatestAttemptSucceeded)
     {
         return Ok(LocalContinuationOpen::Rejected(retry_rejection(
             normalized,
@@ -8904,17 +10188,45 @@ pub fn acquire_local_continuation_bridged(
     // The state claim is authoritative. A crash may have left only a prepared
     // next-attempt directory; remove that orphan under the lock after quiescence.
     cleanup_unclaimed_attempt_directory(&root, &state)?;
-    let lost_workspaces = lost_workspaces(&root, &state, prior)?;
     let mut retained_read_budget = RetainedReadBudget::default();
-    let (prior_workflow, _, _) = load_attempt_retained_execution_with_budget(
-        &root,
-        &run,
-        &state,
-        prior,
-        &mut retained_read_budget,
-    )?;
+    let initial_definition = attempt_definition_for_run(&run);
+    let prior_definition = resolved_attempt_definition(&run, &state, prior)?;
     let (initial_workflow, inputs, maximum_parallel_steps, tree, source_revision) =
         load_retained_execution_with_budget(&root, &run, &mut retained_read_budget)?;
+    let prior_workflow = if prior_definition == initial_definition {
+        initial_workflow.clone()
+    } else {
+        load_attempt_retained_execution_with_budget(
+            &root,
+            &run,
+            &state,
+            prior,
+            &mut retained_read_budget,
+        )?
+        .0
+    };
+    let workspaces = open_optional_directory(&root, WORKSPACES_DIRECTORY)?;
+    let mut available = BTreeSet::from([StepWorkspace::Starting]);
+    let mut missing_workspaces = BTreeSet::new();
+    let index = LocalRunStateIndex::new(&state)?;
+    for (id, step) in &prior_workflow.definition.steps {
+        if step.common().workspace_use != DeclaredWorkspace::New {
+            continue;
+        }
+        if index.disposition(prior.attempt_number, id) == Some(InheritedDisposition::Succeeded)
+            && workspaces
+                .as_ref()
+                .is_some_and(|dir| open_directory_at(dir, id).is_ok())
+        {
+            available.insert(StepWorkspace::Established { by: id.clone() });
+        } else {
+            missing_workspaces.insert(id.clone());
+        }
+    }
+    let mut workflows = BTreeMap::from([
+        (initial_definition, Arc::new(initial_workflow.clone())),
+        (prior_definition, Arc::new(prior_workflow.clone())),
+    ]);
     validate_retained_outputs_against_definition(prior, &prior_workflow)?;
     verify_retained_output_evidence(&root, &state, prior.attempt_number)?;
     authenticate_retained_output_producers(
@@ -8922,7 +10234,14 @@ pub fn acquire_local_continuation_bridged(
         &run,
         &state,
         prior,
-        &initial_workflow,
+        &mut workflows,
+        &mut retained_read_budget,
+    )?;
+    let step_starts = workspace_visit_history(
+        &root,
+        &run,
+        &state,
+        &mut workflows,
         &mut retained_read_budget,
     )?;
     Ok(LocalContinuationOpen::Acquired(Box::new(
@@ -8934,43 +10253,79 @@ pub fn acquire_local_continuation_bridged(
             state,
             prior_execution_root,
             prior_workflow,
-            lost_workspaces,
+            missing_workspaces,
+            step_starts,
             initial_workflow,
             inputs,
             maximum_parallel_steps,
             quiescence,
             tree,
             source_revision,
+            workspace_entry: WorkspaceEntry::Retained(available),
+            supplied_workspace: false,
+            edge_stage_start: None,
+            restarted_stages: BTreeSet::new(),
+            completed_child_replay,
+            visit_entry: VisitEntry::default(),
             keep_resolved_wait: false,
         },
     )))
 }
 
-/// Keep the successful prior step ids whose directories are absent. The continuation's
-/// definition decides which of them establish workspaces.
-fn lost_workspaces(
+/// Bind each visit to the workspace its own definition resolved. An interrupted visit
+/// can leave writes, and replacement definitions can move a step to another workspace.
+fn workspace_visit_history(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
-    prior: &LocalAttemptV1,
-) -> Result<BTreeSet<String>, LocalRunDirectoryError> {
-    let index = LocalRunStateIndex::new(state)?;
-    let workspaces = open_optional_directory(root, WORKSPACES_DIRECTORY)?;
-    let mut lost = BTreeSet::new();
-    for step in &prior.progress.steps {
-        if !matches!(
-            index.disposition(prior.attempt_number, &step.id),
-            Some(InheritedDisposition::Succeeded)
-        ) {
+    run: &LocalRunV1,
+    state: &LocalRunStateV2,
+    workflows: &mut RetainedWorkflows,
+    budget: &mut RetainedReadBudget,
+) -> Result<StepStartHistory, LocalRunDirectoryError> {
+    let mut definitions = BTreeMap::new();
+    let starting_generations = starting_root_generations(state);
+    let mut history = StepStartHistory::on_starting_root(
+        starting_generations[&current_attempt(state)?.attempt_number],
+    );
+    for attempt in state.replay_attempts() {
+        let definition = resolve_attempt_definition(run, state, attempt, &definitions)?;
+        definitions.insert(attempt.attempt_number, definition.clone());
+        let mut starts = attempt
+            .progress
+            .steps
+            .iter()
+            .filter_map(|step| Some((step, recorded_step_timing(attempt.attempt_number, step)?)))
+            .collect::<Vec<_>>();
+        starts.sort_by_key(|(_, timing)| timing.order());
+        if starts.is_empty() {
             continue;
         }
-        if let Some(directory) = &workspaces
-            && read_if_present(directory, &step.id, |_| Ok(()))?.is_some()
-        {
-            continue;
+        let workflow = cached_attempt_workflow(workflows, definition, || {
+            load_attempt_retained_execution_with_budget(root, run, state, attempt, budget)
+                .map(|(workflow, _, _)| workflow)
+        })?;
+        history.record_definition(attempt.attempt_number, workflow);
+        for (step, timing) in starts {
+            let Some(node) = workflow.definition.steps.get(&step.id) else {
+                continue;
+            };
+            // An inherited reader actually verified its files here. An inherited
+            // workspace creator or writer did not perform its recorded effect again.
+            if step.state == AttemptStepStateV1::Inherited
+                && node.common().workspace_use != DeclaredWorkspace::Read
+            {
+                continue;
+            }
+            let ran_handler = step.ran_recovery_handler();
+            history.record(
+                &step.id,
+                timing,
+                node,
+                starting_generations[&attempt.attempt_number],
+                ran_handler,
+            );
         }
-        lost.insert(step.id.clone());
     }
-    Ok(lost)
+    Ok(history)
 }
 
 fn open_retry_lock(root: &OwnedFd) -> Result<File, LocalRunDirectoryError> {
@@ -9063,28 +10418,28 @@ fn open_locked_retry(
     })))
 }
 
-fn cached_producer_workflow(
-    workflows: &mut BTreeMap<AttemptDefinitionV1, ResolvedWorkflow>,
+type RetainedWorkflows = BTreeMap<AttemptDefinitionV1, Arc<ResolvedWorkflow>>;
+
+fn cached_attempt_workflow(
+    workflows: &mut RetainedWorkflows,
     definition: AttemptDefinitionV1,
     load: impl FnOnce() -> Result<ResolvedWorkflow, LocalRunDirectoryError>,
-) -> Result<&ResolvedWorkflow, LocalRunDirectoryError> {
+) -> Result<&Arc<ResolvedWorkflow>, LocalRunDirectoryError> {
     Ok(match workflows.entry(definition) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(load()?),
+        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Arc::new(load()?)),
     })
 }
 
 fn authenticate_retained_output_producers(
     root: &OwnedFd,
     run: &LocalRunV1,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     attempt: &LocalAttemptV1,
-    initial_workflow: &ResolvedWorkflow,
+    workflows: &mut RetainedWorkflows,
     budget: &mut RetainedReadBudget,
 ) -> Result<(), LocalRunDirectoryError> {
     let index = LocalRunStateIndex::new(state)?;
-    let mut workflows =
-        BTreeMap::from([(attempt_definition_for_run(run), initial_workflow.clone())]);
     let mut verified_attempts = BTreeSet::new();
     for output in attempt_retained_outputs(attempt) {
         let Some(producer) = output.producer() else {
@@ -9110,7 +10465,7 @@ fn authenticate_retained_output_producers(
             return Err(LocalRunDirectoryError::StateInvalid);
         }
         let definition = resolved_attempt_definition(run, state, producer_attempt)?;
-        let workflow = cached_producer_workflow(&mut workflows, definition, || {
+        let workflow = cached_attempt_workflow(workflows, definition, || {
             load_attempt_retained_execution_with_budget(root, run, state, producer_attempt, budget)
                 .map(|(workflow, _, _)| workflow)
         })?;
@@ -9167,7 +10522,7 @@ fn attempt_retained_outputs(attempt: &LocalAttemptV1) -> Vec<&RetainedOutputV1> 
 
 fn cleanup_unreferenced_retained_values(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     attempt_number: u64,
 ) -> Result<(), LocalRunDirectoryError> {
     let attempts = open_directory_at(root, ATTEMPTS_DIRECTORY)?;
@@ -9338,7 +10693,7 @@ pub(super) fn required_inherited_outputs(
 
 fn load_execution_seed(
     root: &OwnedFd,
-    current: &Mutex<LocalRunStateV1>,
+    current: &Mutex<LocalRunStateV2>,
     attempt_number: u64,
     admitted: &AdmittedWorkflow,
     artifacts: &ArtifactStaging,
@@ -9374,7 +10729,7 @@ fn load_execution_seed(
             .ok_or(LocalRunDirectoryError::StateInvalid)?;
         let definition = resolved_attempt_definition(&run, &state, producer_attempt)?;
         let producer_workflow =
-            cached_producer_workflow(&mut producer_workflows, definition, || {
+            cached_attempt_workflow(&mut producer_workflows, definition, || {
                 load_attempt_retained_execution_with_budget(
                     root,
                     &run,
@@ -9539,40 +10894,40 @@ fn load_revalidated_steps(
             kept.outputs.insert(name.to_owned(), value);
             kept.producers.insert(name.to_owned(), producer);
         }
-        let (references, mut unchanged) =
-            super::continuation::revalidation_basis(&admitted.workflow().definition, id);
-        let mut reproduced = BTreeMap::new();
-        for (producer, names) in references {
-            if index
-                .step(attempt.attempt_number, &producer)
-                .is_some_and(|step| step.state == AttemptStepStateV1::Inherited)
-            {
-                unchanged.insert(producer);
-                continue;
-            }
-            let previous = index.step(prior.attempt_number, &producer);
-            let mut values = BTreeMap::new();
-            for name in names {
-                let Some(retained) =
-                    previous.and_then(|step| completed_step_output(prior, step, &name))
-                else {
-                    // A missing value cannot be reproduced by a new execution.
-                    unchanged.insert(producer.clone());
-                    break;
-                };
+        let node = &admitted.workflow().definition.steps[id];
+        let mut visited = previous;
+        let mut observed_at = prior;
+        let mut same_definition = true;
+        while let Some(NodeDetail::Inherited(detail)) = &visited.detail {
+            same_definition &= !detail.definition_changed;
+            observed_at = index
+                .attempt(detail.prior_attempt_number)
+                .ok_or(LocalRunDirectoryError::StateInvalid)?;
+            visited = index
+                .step(observed_at.attempt_number, id)
+                .ok_or(LocalRunDirectoryError::StateInvalid)?;
+        }
+        let mut references = BTreeSet::new();
+        super::continuation::check_body_references(node, &mut references);
+        let mut inputs = BTreeMap::new();
+        for source in references {
+            let value = index
+                .step(observed_at.attempt_number, &source.node.id)
+                .and_then(|producer| completed_step_output(observed_at, producer, &source.output));
+            if let Some(retained) = value {
                 let (_, value) = load(&retained)?;
-                values.insert(name, value);
+                inputs.insert(source, value);
             }
-            if !unchanged.contains(&producer) {
-                reproduced.insert(producer, values);
-            }
+        }
+        if !same_definition {
+            continue;
         }
         seeds.insert(
             id.clone(),
             RevalidatedStepSeed {
                 kept,
-                reproduced,
-                unchanged,
+                inputs,
+                input_sources: visited.input_sources.clone(),
             },
         );
     }
@@ -9601,6 +10956,7 @@ fn resumed_entered_wait(record: &WaitRecord) -> Result<EnteredWait, LocalRunDire
         on_hand_back: record.on_hand_back.clone(),
         rule: None,
         interrupted: None,
+        credential: None,
         kept: None,
         counted: false,
     })
@@ -9625,7 +10981,7 @@ struct LocalRunStateIndex<'a> {
 }
 
 impl<'a> LocalRunStateIndex<'a> {
-    fn new(state: &'a LocalRunStateV1) -> Result<Self, LocalRunDirectoryError> {
+    fn new(state: &'a LocalRunStateV2) -> Result<Self, LocalRunDirectoryError> {
         let mut steps = Vec::with_capacity(state.attempts.len());
         let mut dispositions = Vec::with_capacity(state.attempts.len());
         for (index, attempt) in state.attempts.iter().enumerate() {
@@ -9716,7 +11072,7 @@ fn state_attempt_index(attempt_number: u64) -> Option<usize> {
 
 fn load_retained_value(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     producer_workflow: &ResolvedWorkflow,
     artifacts: &ArtifactStaging,
     node: &str,
@@ -9966,7 +11322,7 @@ fn own_output_producer(
 /// the carrier's size and digest; a carrier that does not match is `StateInvalid`.
 fn read_retained_carrier(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     output: &RetainedOutputV1,
 ) -> Result<Vec<u8>, LocalRunDirectoryError> {
     let carrier = output
@@ -9986,7 +11342,7 @@ fn read_retained_carrier(
 
 fn open_retained_carrier(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     output: &RetainedOutputV1,
 ) -> Result<RetainedCarrierProducer, LocalRunDirectoryError> {
     let producer = output
@@ -10039,7 +11395,7 @@ fn open_retained_carrier(
 
 pub(super) fn verify_retained_output_evidence(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     attempt_number: u64,
 ) -> Result<(), LocalRunDirectoryError> {
     let attempts = open_directory_at(root, ATTEMPTS_DIRECTORY)?;
@@ -10251,7 +11607,7 @@ pub(super) fn load_retained_execution_with_budget(
 pub(super) fn load_attempt_retained_execution_with_budget(
     root: &OwnedFd,
     run: &LocalRunV1,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     selected: &LocalAttemptV1,
     budget: &mut RetainedReadBudget,
 ) -> Result<(ResolvedWorkflow, ResolvedInputs, usize), LocalRunDirectoryError> {
@@ -10282,8 +11638,17 @@ pub(super) fn load_attempt_retained_execution_with_budget(
 
 fn resolved_attempt_definition(
     run: &LocalRunV1,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     selected: &LocalAttemptV1,
+) -> Result<AttemptDefinitionV1, LocalRunDirectoryError> {
+    resolve_attempt_definition(run, state, selected, &BTreeMap::new())
+}
+
+fn resolve_attempt_definition(
+    run: &LocalRunV1,
+    state: &LocalRunStateV2,
+    selected: &LocalAttemptV1,
+    resolved: &BTreeMap<u64, AttemptDefinitionV1>,
 ) -> Result<AttemptDefinitionV1, LocalRunDirectoryError> {
     let Some(mut definition) = selected.definition.as_ref() else {
         return Ok(attempt_definition_for_run(run));
@@ -10298,6 +11663,14 @@ fn resolved_attempt_definition(
                 return Ok(definition.clone());
             }
             AttemptDefinitionLocatorV1::PriorAttempt { attempt_number } => {
+                if let Some(prior) = resolved.get(&attempt_number) {
+                    if definition.digest != prior.digest
+                        || definition.manifest_digest != prior.manifest_digest
+                    {
+                        return Err(LocalRunDirectoryError::StateInvalid);
+                    }
+                    return Ok(prior.clone());
+                }
                 let prior = state
                     .attempts
                     .iter()
@@ -10632,7 +12005,7 @@ pub(super) struct StableLocalRunSnapshot {
     pub(super) run_directory: PathBuf,
     pub(super) root: OwnedFd,
     pub(super) run: LocalRunV1,
-    pub(super) state: LocalRunStateV1,
+    pub(super) state: LocalRunStateV2,
     pub(super) retained_json_bytes: u64,
     pub(super) lock_held: bool,
 }
@@ -10810,7 +12183,7 @@ fn status_snapshot(
     run_directory: PathBuf,
     run: Value,
     record: Option<Value>,
-    state: LocalRunStateV1,
+    state: LocalRunStateV2,
     lock_held: bool,
 ) -> Result<LocalRunStatusSnapshot, ()> {
     let current = state.attempts.last().ok_or(())?;
@@ -10829,16 +12202,29 @@ fn status_snapshot(
         })
         .collect();
     let mut state_value = serde_json::to_value(&state).map_err(|_| ())?;
+    state_value.as_object_mut().ok_or(())?.remove("stageWalk");
     for attempt in state_value
         .get_mut("attempts")
         .and_then(Value::as_array_mut)
         .ok_or(())?
     {
-        attempt
-            .as_object_mut()
-            .ok_or(())?
-            .entry("forceAbort")
-            .or_insert(Value::Null);
+        let attempt_fields = attempt.as_object_mut().ok_or(())?;
+        attempt_fields.entry("forceAbort").or_insert(Value::Null);
+        attempt_fields.remove("suppliedWorkspace");
+        for step in attempt["progress"]["steps"].as_array_mut().ok_or(())? {
+            let step = step.as_object_mut().ok_or(())?;
+            step.remove("settledAt");
+        }
+        if let Some(finalization) = attempt.get_mut("finalization") {
+            let complete = finalization["complete"] == true;
+            for finalizer in finalization["finalizers"].as_array_mut().ok_or(())? {
+                let finalizer = finalizer.as_object_mut().ok_or(())?;
+                finalizer.remove("settledAt");
+                if complete {
+                    finalizer.remove("startedAt");
+                }
+            }
+        }
     }
     Ok(LocalRunStatusSnapshot {
         run_directory,
@@ -10898,6 +12284,7 @@ fn begin_local_retry(
     pending: PendingLocalRetry,
     admitted: &AdmittedWorkflow,
     authority: &impl LocalQuiescenceAuthority,
+    retain_workspace_source: bool,
 ) -> Result<LocalAttemptOwner, LocalRetryBeginError> {
     verify_retry_lock_identity(&pending.root, &pending.lock)?;
     if admitted.workflow().content_digest.algorithm.as_str()
@@ -10940,6 +12327,7 @@ fn begin_local_retry(
         pending.definition.clone(),
     )?;
     quiesce_retried_attempt(&pending.normalized, prior, authority)?;
+    reset_run_record_edges(&pending.root, &prior.edge_counts_to_reset)?;
     let abandonment_snapshot = (!prior.state.is_terminal()).then(|| {
         capture_settlement_snapshot(
             Path::new(&prior.execution_root),
@@ -10949,12 +12337,25 @@ fn begin_local_retry(
 
     cleanup_unclaimed_attempt_directory(&pending.root, &current)?;
     let attempt_directory = create_or_verify_attempt_directory(&pending.root, next_attempt_number)?;
+    bind_attempt_checkout(&pending.state.private, &next_attempt, admitted)?;
+    if retain_workspace_source {
+        let child =
+            read_optional_run_record(&pending.root)?.is_some_and(|run| run.parent.is_some());
+        workspace_replay::retain_source(
+            &pending.root,
+            &pending.state.private,
+            admitted,
+            child,
+            &next_attempt,
+        )?;
+    }
     pending.state.update(|state| {
         if state.current_attempt_number != prior.attempt_number {
             return Err(LocalRunDirectoryError::StateConflict);
         }
         let cause = abandoned_attempt_cause(state, prior.attempt_number);
         let current_attempt = current_attempt_mut(state)?;
+        current_attempt.edge_counts_to_reset.clear();
         if !current_attempt.state.is_terminal() {
             for guard in &mut current_attempt.process_guards {
                 guard.state = ProcessGuardStateV1::Quiesced;
@@ -10967,6 +12368,7 @@ fn begin_local_retry(
                 abandonment_snapshot.clone(),
             )?;
         }
+        state.stage_walk = StageWalk::for_workflow(admitted.workflow());
         state.current_attempt_number = next_attempt_number;
         state.attempts.push(next_attempt.clone());
         Ok(())
@@ -10991,6 +12393,9 @@ fn begin_local_retry(
         finalizers: Arc::from(fresh_finalizer_progress(admitted)?),
         state: pending.state,
         resumed_wait: None,
+        workspace_replay_after: BTreeMap::new(),
+        completed_edge_exit: None,
+        replayed_ordinary_failure: None,
     })
 }
 
@@ -11044,6 +12449,20 @@ fn retry_attempt(
     )
 }
 
+fn bind_attempt_checkout(
+    private: &OwnedFd,
+    attempt: &LocalAttemptV1,
+    admitted: &AdmittedWorkflow,
+) -> Result<(), LocalRunDirectoryError> {
+    let root = admitted.execution().root_identity().directory();
+    let identity = super::execution_root::directory_identity(root)
+        .map_err(|error| file_error(root, ".", "identify retained checkout", error))?;
+    let checkouts = create_or_open_directory(private, RETAINED_CHECKOUTS_DIRECTORY)?;
+    write_or_verify_immutable_file(&checkouts, &attempt.attempt_id, &encode_json(&identity)?)?;
+    sync_directory(&checkouts)?;
+    sync_directory(private)
+}
+
 fn fresh_attempt(
     admitted: &AdmittedWorkflow,
     attempt_number: u64,
@@ -11074,6 +12493,7 @@ fn fresh_attempt(
         })
         .collect::<Result<Vec<_>, LocalRunDirectoryError>>()?;
     Ok(LocalAttemptV1 {
+        supplied_workspace: false,
         attempt_id: generate_uuid()?,
         attempt_number,
         trigger,
@@ -11081,6 +12501,7 @@ fn fresh_attempt(
         definition: Some(definition),
         state: AttemptStateV1::Created,
         continuation: None,
+        edge_counts_to_reset: BTreeSet::new(),
         taken_edge: None,
         imported: None,
         execution_root,
@@ -11163,6 +12584,7 @@ fn fresh_progress_node(
         failure_class: None,
         input_sources: Vec::new(),
         started_at: None,
+        settled_at: None,
         recovery: None,
     })
 }
@@ -11170,7 +12592,7 @@ fn fresh_progress_node(
 // Continue must inspect the entire retained history, not just the latest attempt.
 // No signal is issued until every same-host identity has been classified.
 fn quiesce_run(
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
     authority: &impl LocalQuiescenceAuthority,
 ) -> Result<super::publication::ContinuationQuiescenceV1, (Vec<String>, OwnershipUnprovenReason)> {
     let guards = state
@@ -11321,7 +12743,7 @@ fn process_inspection_unproven(guard_ids: Vec<String>) -> (Vec<String>, Ownershi
 
 fn cleanup_unclaimed_attempt_directory(
     root: &OwnedFd,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
 ) -> Result<(), LocalRunDirectoryError> {
     let next = state
         .current_attempt_number
@@ -11555,8 +12977,8 @@ fn decode_run(bytes: &[u8]) -> Result<LocalRunV1, LocalRunDirectoryError> {
     Ok(run)
 }
 
-fn decode_state(bytes: &[u8]) -> Result<LocalRunStateV1, LocalRunDirectoryError> {
-    let document = decode_schema_one_value(bytes)?;
+fn decode_state(bytes: &[u8]) -> Result<LocalRunStateV2, LocalRunDirectoryError> {
+    let document = decode_schema_value(bytes, 2)?;
     dispatch_durable_recovery_versions(&document)?;
     let state =
         serde_json::from_value(document).map_err(|source| LocalRunDirectoryError::Json {
@@ -11603,7 +13025,7 @@ fn decode_schema_one<Document>(bytes: &[u8]) -> Result<Document, LocalRunDirecto
 where
     Document: for<'de> Deserialize<'de>,
 {
-    serde_json::from_value(decode_schema_one_value(bytes)?).map_err(|source| {
+    serde_json::from_value(decode_schema_value(bytes, 1)?).map_err(|source| {
         LocalRunDirectoryError::Json {
             operation: "decode document",
             source,
@@ -11611,7 +13033,10 @@ where
     })
 }
 
-fn decode_schema_one_value(bytes: &[u8]) -> Result<Value, LocalRunDirectoryError> {
+fn decode_schema_value(
+    bytes: &[u8],
+    expected_version: u64,
+) -> Result<Value, LocalRunDirectoryError> {
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) || !bytes.ends_with(b"\n") {
         return Err(LocalRunDirectoryError::DocumentFramingInvalid);
     }
@@ -11628,7 +13053,7 @@ fn decode_schema_one_value(bytes: &[u8]) -> Result<Value, LocalRunDirectoryError
     if value
         .get("schemaVersion")
         .and_then(Value::as_u64)
-        .is_none_or(|version| version != 1)
+        .is_none_or(|version| version != expected_version)
     {
         return Err(LocalRunDirectoryError::StateSchemaInvalid);
     }
@@ -11764,7 +13189,7 @@ fn local_git_baseline(baseline: &GitBaselineV1) -> Option<LocalGitBaseline> {
 
 fn validate_run_state_pair(
     run: &LocalRunV1,
-    state: &LocalRunStateV1,
+    state: &LocalRunStateV2,
 ) -> Result<(), LocalRunDirectoryError> {
     if state.local_run_id != run.local_run_id {
         return Err(LocalRunDirectoryError::StateInvalid);
@@ -11926,8 +13351,8 @@ fn validate_manifest_tree(tree: &ManifestTreeV1) -> Result<(), LocalRunDirectory
     Ok(())
 }
 
-fn validate_state(state: &LocalRunStateV1) -> Result<(), LocalRunDirectoryError> {
-    if state.schema_version != 1 {
+fn validate_state(state: &LocalRunStateV2) -> Result<(), LocalRunDirectoryError> {
+    if state.schema_version != 2 {
         return Err(LocalRunDirectoryError::StateSchemaInvalid);
     }
     if !is_canonical_uuid(&state.local_run_id) {
@@ -11946,6 +13371,9 @@ fn validate_state(state: &LocalRunStateV1) -> Result<(), LocalRunDirectoryError>
         != Some(state.current_attempt_number)
     {
         return Err(LocalRunDirectoryError::StateAttemptIndexInvalid);
+    }
+    if let Some(walk) = &state.stage_walk {
+        walk.validate(state)?;
     }
     if state.diagnostics.len() > MAXIMUM_DIAGNOSTICS {
         return Err(LocalRunDirectoryError::StateDiagnosticsLimitInvalid);
@@ -12129,7 +13557,11 @@ fn validate_attempt_step<'a>(
     }
     if !attempt_step_detail_valid(step.role, step.state, step.detail.as_ref())
         || !attempt_step_diagnostic_valid(step.state, step.diagnostic.as_ref())
-        || !attempt_step_started_at_valid(step.state, step.started_at.as_deref())
+        || !attempt_step_timing_valid(
+            step.state,
+            step.started_at.as_deref(),
+            step.settled_at.as_deref(),
+        )
         || !attempt_step_input_sources_valid(step.state, &step.input_sources)
     {
         return Err(LocalRunDirectoryError::AttemptStepDetailInvalid);
@@ -12158,7 +13590,7 @@ fn validate_attempt_step<'a>(
             return false;
         };
         !ordinary_node_cancellation_matches(
-            cancellation_reason(detail.code),
+            detail.code,
             ordinary_cancellation,
             CancellationReasonV1::ForceAbort,
             first_force_abort_phase,
@@ -12312,15 +13744,27 @@ fn validate_attempt_continuation(
         .filter(|step| step.state == AttemptStepStateV1::Inherited)
         .collect::<Vec<_>>();
     let Some(continuation) = &attempt.continuation else {
-        return (attempt.trigger != AttemptTriggerV1::Continuation && inherited.is_empty())
-            .then_some(())
-            .ok_or(LocalRunDirectoryError::AttemptContinuationInvalid);
+        return (attempt.trigger != AttemptTriggerV1::Continuation
+            && !attempt.supplied_workspace
+            && inherited.is_empty()
+            && attempt.edge_counts_to_reset.is_empty())
+        .then_some(())
+        .ok_or(LocalRunDirectoryError::AttemptContinuationInvalid);
     };
     if attempt.trigger != AttemptTriggerV1::Continuation
         || continuation.workspace.preparation
             != super::publication::ContinuationPreparationV1::Ready
         || !super::result_metadata::validate_continuation_record(continuation)
         || continuation.workspace.execution_root != attempt.execution_root
+        || (!attempt.edge_counts_to_reset.is_empty()
+            && (attempt.started_at.is_some()
+                || continuation.edge.is_some()
+                || continuation.from_steps.len() != 1))
+        || attempt.progress.steps.iter().any(|step| {
+            step.state == AttemptStepStateV1::Inherited
+                && step.settled_at.is_some()
+                && !continuation.revalidated_steps.contains(&step.id)
+        })
         || !super::result_metadata::matches_partition_steps(
             continuation,
             attempt.progress.steps.iter().map(|step| {
@@ -12348,6 +13792,23 @@ fn validate_attempt_continuation(
     if requested_execution_root != continuation.workspace.execution_root
         || continuation.workspace.prior_execution_root != prior.execution_root
         || continuation.workspace.prior_settlement_snapshot != prior.settlement_snapshot
+        || (continuation.request.from_steps.is_empty()
+            && (!child_attempt_can_replay(prior)
+                || (continuation.revalidated_steps.is_empty()
+                    && continuation.reexecuted_steps.iter().any(|id| {
+                        !state_index
+                            .step(prior.attempt_number, id)
+                            .is_some_and(|step| {
+                                step_was_not_reached(step)
+                                    || (prior.state == AttemptStateV1::WorkflowFailed
+                                        && matches!(
+                                            step.state,
+                                            AttemptStepStateV1::Failed
+                                                | AttemptStepStateV1::Blocked
+                                                | AttemptStepStateV1::NotRun
+                                        ))
+                            })
+                    }))))
     {
         return Err(LocalRunDirectoryError::AttemptContinuationInvalid);
     }
@@ -12468,6 +13929,17 @@ fn validate_attempt_continuation(
         }
     }
     Ok(())
+}
+
+fn child_attempt_can_replay(attempt: &LocalAttemptV1) -> bool {
+    matches!(
+        attempt.state,
+        AttemptStateV1::Succeeded | AttemptStateV1::WorkflowFailed
+    )
+}
+
+fn step_was_not_reached(step: &AttemptStepV1) -> bool {
+    matches!(&step.detail, Some(NodeDetail::NotRun(detail)) if detail.code == NonExecutionCode::NotReached)
 }
 
 fn retained_output_payload_matches(
@@ -12655,9 +14127,10 @@ fn validate_attempt_finalization<'a>(
                             finalizer.state,
                             finalizer.diagnostic.as_ref(),
                         )
-                        || !attempt_step_started_at_valid(
+                        || !attempt_step_timing_valid(
                             finalizer.state,
                             finalizer.started_at.as_deref(),
+                            finalizer.settled_at.as_deref(),
                         )
                         // A finalizer's body takes no `firstOf`.
                         || !finalizer.input_sources.is_empty()
@@ -12780,7 +14253,7 @@ fn retained_finalization_cancellation_detail_valid(
         return true;
     };
     finalization_node_cancellation_matches(
-        cancellation_reason(detail.code),
+        detail.code,
         cancellation.map(|cancellation| cancellation.reason),
         CancellationReasonV1::ForceAbort,
         force_abort,
@@ -12854,6 +14327,21 @@ pub(super) fn validate_retained_outputs_against_definition(
     attempt: &LocalAttemptV1,
     workflow: &ResolvedWorkflow,
 ) -> Result<(), LocalRunDirectoryError> {
+    if !attempt.edge_counts_to_reset.is_empty() {
+        let Some([entry]) = attempt
+            .continuation
+            .as_ref()
+            .map(|continuation| continuation.from_steps.as_slice())
+        else {
+            return Err(LocalRunDirectoryError::StateInvalid);
+        };
+        if !workflow.definition.steps.contains_key(entry)
+            || super::continuation::reachable_limited_edges(&workflow.definition, entry)
+                != attempt.edge_counts_to_reset
+        {
+            return Err(LocalRunDirectoryError::StateInvalid);
+        }
+    }
     if attempt.definition.is_none() {
         return Ok(());
     }
@@ -13123,6 +14611,12 @@ fn retained_value_relative_path(role: AttemptNodeRoleV1, node: &str, output: &st
 fn durable_finalizer_valid(finalizer: &DurableFinalizerV1) -> bool {
     attempt_step_detail_valid(finalizer.role, finalizer.state, finalizer.detail.as_ref())
         && attempt_step_diagnostic_valid(finalizer.state, finalizer.diagnostic.as_ref())
+        && (finalizer.started_at.is_none() || finalizer.started == Some(true))
+        && attempt_step_timing_valid(
+            finalizer.state,
+            finalizer.started_at.as_deref(),
+            finalizer.settled_at.as_deref(),
+        )
         && matches!(
             finalizer.state,
             AttemptStepStateV1::Succeeded
@@ -13146,14 +14640,21 @@ fn attempt_step_diagnostic_valid(
     })
 }
 
-/// A node that left `pending` in its attempt may carry the canonical UTC time it did;
-/// a pending or inherited node never does.
-fn attempt_step_started_at_valid(state: AttemptStepStateV1, started_at: Option<&str>) -> bool {
+/// An inherited result may settle at revalidation without starting a command.
+fn attempt_step_timing_valid(
+    state: AttemptStepStateV1,
+    started_at: Option<&str>,
+    settled_at: Option<&str>,
+) -> bool {
     started_at.is_none_or(|started_at| {
         !matches!(
             state,
             AttemptStepStateV1::Pending | AttemptStepStateV1::Inherited
         ) && valid_timestamp(started_at)
+    }) && settled_at.is_none_or(|settled_at| {
+        (state == AttemptStepStateV1::Inherited
+            || started_at.is_some() && state.can_settle_after_start())
+            && valid_timestamp(settled_at)
     })
 }
 

@@ -2,35 +2,39 @@ use anyhow::Context;
 use clap::Args;
 
 use super::super::super::{ApiFailureReport, integration_token, with_human_session_api};
-use crate::exit_code::ExitCode;
+use crate::{cli::entity::PoolArg, exit_code::ExitCode};
 use useful_api::{
-    HttpTransportPolicy, IntegrationTokenAuthorization, IntegrationTokenOwner, MemberGrantApi,
-    MemberGrantAuthorization, MemberGrantFailure, MemberGrantKind,
+    CredentialAuthorizationTarget, HttpTransportPolicy, IntegrationTokenAuthorization,
+    IntegrationTokenOwner, MemberGrantApi, MemberGrantAuthorization, MemberGrantFailure,
+    MemberGrantKind,
 };
 use useful_human_auth::Deployment;
 
-use super::authorization::{AuthorizationView, MadeView, write_authorized};
+use super::authorization::{MadeView, TokenAuthorizationView, write_authorized};
 use super::confirmation::{self, Confirmation, Kind, NATIVE_AUTHORIZE, Stated, Statement};
 use super::runner_choice::{self, Acting};
 use super::{
-    GRANT_HELP, GrantArg, Options, RUNNER_HELP, RunnerArgs, Subject, every_grant, output, replayed,
-    state_then_act, subject_and_runner, unrevoked,
+    GRANT_HELP, GrantArg, Options, POOL_HELP, PoolTarget, RUNNER_HELP, RunnerArgs, Subject,
+    every_grant, output, replayed, state_then_act, subject_and_runner, unrevoked,
 };
 
 pub(super) const ABOUT: &str =
-    "Authorize your personal pool for a credential, or a runner for one or all credentials";
+    "Authorize a pool for a credential, or a runner for one or all credentials";
 
 /// The remedy for a Codex grant authorized for another runner, which `useful account credential
 /// authorize` reports: a Codex grant serves one runner, and another sign-in cannot make a second
 /// grant for another runner, since a held grant is refused or replaced in place.
 pub(in crate::cli) const MOVE_CODEX_GRANT: &str = "A Codex credential serves one runner at a time. To move it to this runner, end its authorization for the other, which `useful account credential show CREDENTIAL` names, then authorize this one:\n  useful account credential deauthorize CREDENTIAL --runner RUNNER --yes";
 
-/// Select one grant and a runner or personal pool. With `--all`, authorize only a runner.
+/// Select one credential and a runner or pool. With `--all`, authorize only a runner.
 #[derive(Debug, Args)]
-#[group(id = "target", args = ["grant", "all"], required = true, multiple = false)]
+#[group(id = "target", args = ["grant", "all", "secret"], required = true, multiple = false)]
 pub(in crate::cli) struct Command {
     #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
     grant: Option<GrantArg>,
+
+    #[arg(long, value_name = "KEY", value_parser = crate::cli::integration_token::parse_key, conflicts_with = "grant", help = crate::cli::integration_token::SECRET_HELP)]
+    secret: Option<String>,
 
     #[arg(
         long,
@@ -41,7 +45,11 @@ pub(in crate::cli) struct Command {
     #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
     runner: Option<String>,
 
-    #[arg(long, conflicts_with_all = ["runner", "all"], help = "Select your personal runner pool")]
+    #[arg(long, value_name = "POOL", conflicts_with_all = ["runner", "personal_pool", "all", "secret"],
+        help = POOL_HELP)]
+    pool: Option<PoolArg>,
+
+    #[arg(long, conflicts_with_all = ["runner", "all", "secret"], help = "Select your personal runner pool")]
     personal_pool: bool,
 
     #[command(flatten)]
@@ -83,6 +91,14 @@ impl Stated for Command {
                  receive your token",
             ],
         ),
+        (
+            Kind::Secret,
+            &[
+                "an eligible run on the runner whose actor is you can be issued the secret when \
+                 a workflow requires its key with side member or any",
+                "only steps in a workflow requiring the key receive your secret",
+            ],
+        ),
     ]);
     const ACTION: &'static str = "to authorize the runner";
     const ASKS: bool = true;
@@ -99,7 +115,7 @@ impl Made {
         match self {
             Self::Grant(authorization) => MadeView::grant(authorization),
             Self::Token(authorization) => {
-                Ok(MadeView::Runner(AuthorizationView::of_token(authorization)))
+                Ok(MadeView::Token(TokenAuthorizationView::new(authorization)))
             }
         }
     }
@@ -147,9 +163,10 @@ const fn refuses_one_subject(failure: &MemberGrantFailure) -> bool {
 
 impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> crate::cli::CommandResult {
-        super::check_pool_org(&self.org, self.personal_pool)?;
-        if self.personal_pool {
-            return self.run_pool(deployment);
+        let pool = PoolTarget::from_args(self.pool.as_ref(), self.personal_pool);
+        super::check_pool_org(&self.org, pool)?;
+        if let Some(pool) = pool {
+            return self.run_pool(deployment, pool);
         }
         self.run_runner(deployment).map_err(Into::into)
     }
@@ -161,10 +178,12 @@ impl Command {
             named: self.runner.as_deref(),
             yes: self.confirmation.yes,
         };
-        let grant = match (&self.grant, self.all) {
-            (Some(grant), false) => grant,
-            _ => return self.run_all(deployment, &runner),
-        };
+        if self.all {
+            return self.run_all(deployment, &runner);
+        }
+        let grant = super::selected(self.grant.clone(), self.secret.clone())
+            .context("choose a credential or --secret KEY")?;
+        let grant = &grant;
         let target = match subject_and_runner::<Self>(
             deployment,
             options,
@@ -195,12 +214,16 @@ impl Command {
         )
     }
 
-    fn run_pool(&self, deployment: &Deployment) -> crate::cli::CommandResult {
+    fn run_pool(
+        &self,
+        deployment: &Deployment,
+        target: PoolTarget<'_>,
+    ) -> crate::cli::CommandResult {
         let action = confirmation::PoolAction::Authorize;
         let name = self
             .grant
             .as_ref()
-            .context("personal pool authorization requires a credential")?;
+            .context("pool authorization requires a credential")?;
         let options = &self.options;
         let selection = match super::PoolSelection::read::<Self>(
             action,
@@ -208,22 +231,23 @@ impl Command {
             options,
             name,
             &self.org,
+            target,
             self.confirmation.yes,
         )? {
             Ok(selection) => selection,
             Err(exit) => return Ok(exit),
         };
-        let grant = &selection.grant;
-        let pool = match runner_choice::personal_pool(deployment, options, &selection.organization)?
-        {
+        let pool = match selection.pool_id(deployment, options)? {
             Ok(pool) => pool,
             Err(exit) => return Ok(exit),
         };
+        let subject = &selection.subject;
         if let Err(exit) = selection.confirm::<Self>(
             action,
             format_args!(
-                "Authorizing your personal pool {pool} for credential {}:",
-                grant.id
+                "Authorizing {} {pool} for {}:",
+                target.description(),
+                subject.named(),
             ),
         )? {
             return Ok(exit);
@@ -232,21 +256,16 @@ impl Command {
             .context("generate credential authorization request key")?;
         let api_url = deployment.fingerprint().api_url();
         let answer = super::with_api(deployment, options, |api| {
-            replayed(|| {
-                api.authorize(
-                    &grant.id,
-                    useful_api::GrantAuthorizationTarget::PersonalPool(&pool),
-                    &key,
-                )
-            })
+            authorize_target(
+                api,
+                IntegrationTokenOwner::Member,
+                subject,
+                CredentialAuthorizationTarget::Pool(&pool),
+                &key,
+            )
         })?;
         Ok(match answer {
-            Ok(authorization) => write_authorized(
-                api_url,
-                super::Holder::Grant(&grant.id),
-                Made::Grant(authorization).view()?,
-                options.json,
-            )?,
+            Ok(made) => write(api_url, subject, &made, options.json)?,
             Err(failure) => output::pool_report(api_url, &failure).write(api_url, options.json)?,
         })
     }
@@ -330,6 +349,11 @@ impl Command {
                         .map(|token| Subject::Token(Box::new(token))),
                 );
             }
+            subjects.extend(
+                integration_token::every_secret(api, IntegrationTokenOwner::Member)?
+                    .into_iter()
+                    .map(|secret| Subject::Token(Box::new(secret))),
+            );
             Ok(subjects)
         })?;
         let subjects = match read {
@@ -437,19 +461,30 @@ pub(in crate::cli) fn authorize(
     runner_id: &str,
     key: &str,
 ) -> Result<Made, MemberGrantFailure> {
+    authorize_target(
+        api,
+        owner,
+        subject,
+        CredentialAuthorizationTarget::Runner(runner_id),
+        key,
+    )
+}
+
+fn authorize_target(
+    api: &MemberGrantApi,
+    owner: IntegrationTokenOwner<'_>,
+    subject: &Subject,
+    target: CredentialAuthorizationTarget<'_>,
+    key: &str,
+) -> Result<Made, MemberGrantFailure> {
     match subject {
-        Subject::Grant(grant) => replayed(|| {
-            api.authorize(
-                &grant.id,
-                useful_api::GrantAuthorizationTarget::Runner(runner_id),
-                key,
-            )
-        })
-        .map(Made::Grant),
-        Subject::Token(token) => {
-            replayed(|| api.authorize_integration_token(owner, &token.id, runner_id, key))
-                .map(Made::Token)
+        Subject::Grant(grant) => {
+            replayed(|| api.authorize(&grant.id, target, key)).map(Made::Grant)
         }
+        Subject::Token(token) => replayed(|| {
+            api.authorize_integration_token(owner, token.kind(), &token.id, target, key)
+        })
+        .map(Made::Token),
     }
 }
 

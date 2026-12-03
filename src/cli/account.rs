@@ -29,6 +29,7 @@ mod identity;
 mod invitation;
 mod login;
 mod logout;
+mod notification;
 mod restore;
 mod service;
 mod show;
@@ -69,6 +70,8 @@ enum AccountCommand {
     Login(login::Command),
     #[command(about = logout::ABOUT)]
     Logout(logout::Command),
+    #[command(about = notification::ABOUT)]
+    Notification(notification::Command),
     #[command(about = restore::ABOUT, after_help = restore::AFTER_HELP)]
     Restore(restore::Command),
     #[command(about = service::ABOUT)]
@@ -214,6 +217,7 @@ impl Command {
             Some(AccountCommand::Logout(command)) => {
                 execute_sign_in_leaf(command, logout::Command::execute)
             }
+            Some(AccountCommand::Notification(command)) => command.execute(),
             Some(AccountCommand::Restore(command)) => command.execute(),
             Some(AccountCommand::Service(command)) => command.execute(),
             Some(AccountCommand::Show(command)) => {

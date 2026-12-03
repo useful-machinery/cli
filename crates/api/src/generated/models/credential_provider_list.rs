@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CredentialProviderList : The providers this deployment serves credentials for, OAuth providers first, each named once.
+/// CredentialProviderList : The credential providers available to the member, OAuth providers first. An organization provider's id is scoped to its organization.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialProviderList {
     #[serde(rename = "items")]
@@ -23,7 +23,7 @@ pub struct CredentialProviderList {
 }
 
 impl CredentialProviderList {
-    /// The providers this deployment serves credentials for, OAuth providers first, each named once.
+    /// The credential providers available to the member, OAuth providers first. An organization provider's id is scoped to its organization.
     pub fn new(items: Vec<models::ServedCredentialProvider>) -> CredentialProviderList {
         CredentialProviderList { items }
     }

@@ -81,101 +81,38 @@ jobs:
             workflow::step_runtime::tests::command_uses_contained_cwd_literal_argv_and_isolates_parent_environment \
             --target aarch64-apple-darwin
 
-  verify_release:
-    name: Verify release candidate
+  candidate_macos:
+    name: macOS candidate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs:
-      - check
-      - check_macos
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: macos-15
+    timeout-minutes: 45
     permissions:
       contents: read
-    outputs:
-      candidate_mirror: ${{ steps.verify.outputs.candidate_mirror }}
-      complete: ${{ steps.verify.outputs.complete }}
-      execute: ${{ steps.verify.outputs.execute }}
-      impact: ${{ steps.verify.outputs.impact }}
-      release: ${{ steps.verify.outputs.release }}
-      source_revision: ${{ steps.verify.outputs.source_revision }}
-      tag: ${{ steps.verify.outputs.tag }}
-      version: ${{ steps.verify.outputs.version }}
     steps:
-      - name: Check out current workflow source
+      - name: Check out pushed source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-          fetch-tags: false
-          persist-credentials: false
-      - name: Fetch current main and stable tags
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch --force --no-tags origin \
-            main:refs/remotes/origin/main
-          git fetch --force --tags origin
-      - name: Verify exact candidate
-        id: verify
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ./scripts/verify-release-candidate \
-            --repository . \
-            --workflow-commit "$GITHUB_SHA" \
-            --github-repository "$GITHUB_REPOSITORY" \
-            --output "$RUNNER_TEMP/verified-candidate" \
-            --github-output "$GITHUB_OUTPUT"
-      - name: Summarize proposed release
-        if: steps.verify.outputs.release == 'true'
-        shell: bash
-        env:
-          IMPACT: ${{ steps.verify.outputs.impact }}
-          TAG: ${{ steps.verify.outputs.tag }}
-        run: |
-          set -euo pipefail
-          {
-            printf "## Proposed CLI release \`%s\`\n\n" "$TAG"
-            printf "Impact: \`%s\`\n\n" "$IMPACT"
-            cat "$RUNNER_TEMP/verified-candidate/rendered-notes.md"
-          } >>"$GITHUB_STEP_SUMMARY"
-
-  build_release:
-    name: Build ${{ matrix.target }}
-    if: >-
-      needs.verify_release.outputs.execute == 'true' &&
-      needs.verify_release.outputs.complete == 'false'
-    needs: verify_release
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - name: Check out allocated source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.verify_release.outputs.candidate_mirror }}
+          ref: ${{ github.sha }}
           fetch-depth: 1
-          fetch-tags: false
           persist-credentials: false
-      - name: Verify candidate checkout
+      - name: Read candidate identity
         shell: bash
-        env:
-          CANDIDATE_MIRROR: ${{ needs.verify_release.outputs.candidate_mirror }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_MIRROR"
+          source_revision=$(git log -1 --format='%(trailers:key=Source-Revision,valueonly)')
+          version=$(git log -1 --format='%(trailers:key=Useful-Version,valueonly)')
+          if [[ ! "$source_revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Source-Revision trailer must contain one lowercase Git commit ID." >&2
+            exit 1
+          fi
+          if [[ ! "$version" =~ ^0[.](0|[1-9][0-9]*)[.]0$ ]]; then
+            echo "Useful-Version trailer must contain one canonical 0.N.0 release version." >&2
+            exit 1
+          fi
+          {
+            printf 'USEFUL_BUILD_IDENTITY=%s\n' "$source_revision"
+            printf 'USEFUL_VERSION=%s\n' "$version"
+          } >>"$GITHUB_ENV"
       - name: Install pinned Rust toolchain
         shell: bash
         run: |
@@ -191,27 +128,21 @@ jobs:
           fi
           rustup toolchain install "$rust_version" \
             --profile minimal \
-            --target "${{ matrix.target }}"
+            --target aarch64-apple-darwin
           echo "RUSTUP_TOOLCHAIN=$rust_version" >>"$GITHUB_ENV"
       - name: Build release binary
         shell: bash
-        env:
-          USEFUL_RELEASE_COMMIT: ${{ needs.verify_release.outputs.candidate_mirror }}
-          USEFUL_VERSION: ${{ needs.verify_release.outputs.version }}
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "${{ matrix.target }}"
+          cargo build --locked --release --target aarch64-apple-darwin
       - name: Verify release identity
         shell: bash
-        env:
-          EXPECTED_BUILD_IDENTITY: ${{ needs.verify_release.outputs.candidate_mirror }}
-          EXPECTED_VERSION: ${{ needs.verify_release.outputs.version }}
         run: |
           set -euo pipefail
-          binary="target/${{ matrix.target }}/release/useful"
-          test "$("$binary" --version)" = "useful $EXPECTED_VERSION"
+          binary="target/aarch64-apple-darwin/release/useful"
+          test "$("$binary" --version)" = "useful $USEFUL_VERSION"
           version_json=$("$binary" version --json)
-          python3 - "$version_json" "$EXPECTED_VERSION" "$EXPECTED_BUILD_IDENTITY" <<'PY'
+          python3 - "$version_json" "$USEFUL_VERSION" "$USEFUL_BUILD_IDENTITY" <<'PY'
           import json
           import sys
 
@@ -231,8 +162,7 @@ jobs:
       - name: Package and verify deterministic release archive
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.verify_release.outputs.version }}
+          TARGET: aarch64-apple-darwin
         run: |
           set -euo pipefail
           release_dist="$RUNNER_TEMP/scherzo-release-dist"
@@ -242,102 +172,19 @@ jobs:
               --binary "target/$TARGET/release/useful" \
               --output "$release_dist" \
               --target "$TARGET" \
-              --version "$VERSION"
+              --version "$USEFUL_VERSION"
           )
           ./scripts/verify-release-package-isolated \
             --archive "$archive" \
             --target "$TARGET" \
-            --version "$VERSION"
+            --version "$USEFUL_VERSION"
           mkdir -p dist
           cp "$archive" dist/
       - name: Upload release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-${{ matrix.target }}
+          name: useful-cli-aarch64-apple-darwin
           path: dist/*.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-
-  reconcile_release:
-    name: Publish ${{ needs.verify_release.outputs.tag }}
-    if: >-
-      needs.verify_release.outputs.execute == 'true' &&
-      needs.verify_release.outputs.complete == 'false'
-    needs:
-      - verify_release
-      - build_release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: cli-release
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - name: Check out current workflow source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          fetch-tags: false
-          persist-credentials: false
-      - name: Fetch current main and stable tags
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch --force --no-tags origin \
-            main:refs/remotes/origin/main
-          git fetch --force --tags origin
-      - name: Download release archives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-      - name: Create exact checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import hashlib
-          import os
-          from pathlib import Path
-
-          root = Path("dist")
-          archives = sorted(root.glob("*.tar.gz"), key=lambda path: os.fsencode(path.name))
-          if len(archives) != 3:
-              raise SystemExit(f"expected three native archives, found {len(archives)}")
-          lines = []
-          for archive in archives:
-              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-              lines.append(f"{digest}  {archive.name}\n")
-          (root / "SHA256SUMS").write_text("".join(lines), encoding="ascii")
-          PY
-      - name: Inspect exact candidate release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ./scripts/reconcile-release inspect \
-            --repository . \
-            --workflow-commit "$GITHUB_SHA" \
-            --github-repository "$GITHUB_REPOSITORY" \
-            --dist dist
-      - name: Attest exact release assets
-        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
-        with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
-      - name: Reconcile exact GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ./scripts/reconcile-release apply \
-            --repository . \
-            --workflow-commit "$GITHUB_SHA" \
-            --github-repository "$GITHUB_REPOSITORY" \
-            --dist dist

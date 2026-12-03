@@ -6,15 +6,20 @@ use crate::exit_code::ExitCode;
 use useful_api::{IntegrationTokenOwner, MemberGrantKind};
 use useful_human_auth::Deployment;
 
-use super::confirmation::{Confirmation, Kind, NATIVE_REVOKE, Stated, Statement, TOKEN_REVOKE};
+use super::confirmation::{
+    Confirmation, Kind, NATIVE_REVOKE, SECRET_REVOKE, Stated, Statement, TOKEN_REVOKE,
+};
 use super::{GRANT_HELP, GrantArg, Options, Subject, act_on, output, replayed};
 
 pub(super) const ABOUT: &str = "Revoke one of your credentials everywhere";
 
 #[derive(Debug, Args)]
 pub(in crate::cli) struct Command {
-    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
-    grant: GrantArg,
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP, required_unless_present = "secret")]
+    grant: Option<GrantArg>,
+
+    #[arg(long, value_name = "KEY", value_parser = crate::cli::integration_token::parse_key, conflicts_with = "grant", help = crate::cli::integration_token::SECRET_HELP)]
+    secret: Option<String>,
 
     #[command(flatten)]
     confirmation: Confirmation<Self>,
@@ -40,6 +45,7 @@ impl Stated for Command {
             NATIVE_REVOKE,
         ),
         (Kind::Token, TOKEN_REVOKE),
+        (Kind::Secret, SECRET_REVOKE),
     ]);
     const ACTION: &'static str = "to revoke the credential";
 }
@@ -48,12 +54,14 @@ impl Command {
     /// Revokes what `CREDENTIAL` names: a grant, or the member's token of a token
     /// service.
     pub(super) fn run(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
+        let grant = super::selected(self.grant.clone(), self.secret.clone())
+            .context("choose a credential or --secret KEY")?;
         let key = useful_support::generate_idempotency_key()
             .context("generate credential revocation request key")?;
         act_on::<Self, _>(
             deployment,
             &self.options,
-            &self.grant,
+            &grant,
             |subject| format!("Revoking {}:", subject.named()),
             |api, subject| match subject {
                 Subject::Grant(grant) => {
@@ -69,7 +77,12 @@ impl Command {
                 // A token's runners are issued it no more; nothing is read after.
                 Subject::Token(token) => {
                     replayed(|| {
-                        api.revoke_integration_token(IntegrationTokenOwner::Member, &token.id, &key)
+                        api.revoke_integration_token(
+                            IntegrationTokenOwner::Member,
+                            token.kind(),
+                            &token.id,
+                            &key,
+                        )
                     })?;
                     Ok(None)
                 }

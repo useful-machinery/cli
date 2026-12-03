@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "key": "DEPLOY_KEY",
+  "side": "member",
+  "secretId": "itk_00000000000000000000000001",
+  "version": 2,
+  "value": "test",
+  "expiresAt": "2026-11-13T22:00:00Z",
+  "refreshAfterSeconds": 300
+}

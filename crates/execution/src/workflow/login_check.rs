@@ -64,14 +64,15 @@ const CHECK_DIAGNOSTIC_BYTES: NonZeroU64 = match NonZeroU64::new(64 * 1024) {
 /// step's cancellation grace allows at its shortest.
 const FORCE_GRACE: Duration = MINIMUM_CANCELLATION_GRACE;
 
-/// What a login check found: the provider accepted or refused the login, or the check
-/// gave no answer, which says nothing of the login.
+/// What a login check found about the provider's login.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HarnessLoginCheck {
     /// The turn completed.
     Accepted,
     /// The turn failed with the harness error `unauthorized`.
     Refused,
+    /// The turn reached a usage limit, with its reset in Unix seconds when known.
+    Exhausted { resets_at: Option<u64> },
     /// Anything else, with why.
     NoAnswer(HarnessLoginCheckCause),
 }
@@ -292,6 +293,9 @@ fn judge(outcome: &AgentOutcome) -> HarnessLoginCheck {
     match outcome.harness_login_outcome() {
         Some(HarnessLoginOutcome::Accepted) => HarnessLoginCheck::Accepted,
         Some(HarnessLoginOutcome::Refused) => HarnessLoginCheck::Refused,
+        Some(HarnessLoginOutcome::Exhausted { resets_at }) => {
+            HarnessLoginCheck::Exhausted { resets_at }
+        }
         None => HarnessLoginCheck::NoAnswer(match outcome {
             AgentOutcome::Failed(failure) => failure_cause(failure.cause()),
             // Only the bound cancels the check's invocation, and a completed one is accepted.

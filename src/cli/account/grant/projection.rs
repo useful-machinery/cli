@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use serde::Serialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use useful_api::{
     AgentLoginReportState, Grant, GrantReport, MemberGrant, MemberGrantAuthorization,
@@ -50,15 +51,19 @@ pub(in crate::cli) struct GrantRunner<'a> {
     pub(in crate::cli) conflict: bool,
 }
 
-impl GrantRunner<'_> {
+impl<'a> GrantRunner<'a> {
     pub(in crate::cli) fn status(&self, grant: &MemberGrant) -> CredentialStatus {
-        if self.conflict && grant.state == MemberGrantState::CredentialStateActive {
+        if self.conflict && grant.state != MemberGrantState::CredentialStateRevoked {
             return CredentialStatus {
                 runner_state: RunnerCredentialState::NotDelivered,
                 next_action: NextAction::ResolveRunnerConflict,
             };
         }
         status_from_report(grant, Some(self.report))
+    }
+
+    pub(in crate::cli) fn resets_at(&self) -> Option<&'a str> {
+        self.report.and_then(|report| report.resets_at.as_deref())
     }
 }
 
@@ -101,7 +106,7 @@ fn status_from_report(
 ) -> CredentialStatus {
     if grant.kind == MemberGrantKind::ProviderCredentialKindNative {
         return native_status(
-            grant.state == MemberGrantState::CredentialStateActive,
+            grant.state != MemberGrantState::CredentialStateRevoked,
             grant.generation,
             authorization,
         );
@@ -169,6 +174,19 @@ fn native_status(
                             Some("refused") => {
                                 (RunnerCredentialState::Refused, NextAction::Reconnect)
                             }
+                            Some("exhausted")
+                                if report
+                                    .resets_at
+                                    .as_deref()
+                                    .and_then(reset_time)
+                                    .is_none_or(|reset| reset > useful_support::utc_now()) =>
+                            {
+                                (RunnerCredentialState::Exhausted, NextAction::WaitForReset)
+                            }
+                            // Past its reset, no use has confirmed the login yet.
+                            Some("exhausted") => {
+                                (RunnerCredentialState::Unverified, NextAction::None)
+                            }
                             Some(_) => (RunnerCredentialState::Ready, NextAction::None),
                         }
                     }
@@ -208,9 +226,9 @@ const NOT_CONNECTED: CredentialStatus = CredentialStatus {
 /// The providers a workflow can use a credential of, grant providers first: the baseline of
 /// [`providers`], named whether or not the deployment serves them.
 pub(in crate::cli) const PROVIDERS: [Provider<'static>; 5] = [
-    Provider::Grant("github"),
-    Provider::Grant("gitlab.com"),
-    Provider::Grant("linear"),
+    Provider::Grant("github", None),
+    Provider::Grant("gitlab.com", None),
+    Provider::Grant("linear", None),
     Provider::CodingAgent("claude_code"),
     Provider::CodingAgent("codex"),
 ];
@@ -222,16 +240,19 @@ pub(in crate::cli) const PROVIDERS: [Provider<'static>; 5] = [
 pub(in crate::cli) fn providers(served: &[ServedGrantProvider]) -> Vec<Provider<'_>> {
     let (oauth, agents): (Vec<_>, Vec<_>) = PROVIDERS
         .into_iter()
-        .partition(|provider| matches!(provider, Provider::Grant(_)));
+        .partition(|provider| matches!(provider, Provider::Grant(..)));
     let others = served.iter().filter(|served| {
         served.kind == MemberGrantKind::ProviderCredentialKindOAuth
-            && !PROVIDERS
-                .iter()
-                .any(|provider| provider.name() == served.name)
+            && !PROVIDERS.iter().any(|provider| {
+                provider.name() == served.name
+                    && provider.organization_id() == served.organization_id.as_deref()
+            })
     });
     oauth
         .into_iter()
-        .chain(others.map(|served| Provider::Grant(&served.name)))
+        .chain(
+            others.map(|served| Provider::Grant(&served.name, served.organization_id.as_deref())),
+        )
         .chain(agents)
         .collect()
 }
@@ -239,36 +260,54 @@ pub(in crate::cli) fn providers(served: &[ServedGrantProvider]) -> Vec<Provider<
 /// A provider by its wire name: one an OAuth grant is made for, or a coding agent.
 #[derive(Clone, Copy)]
 pub(in crate::cli) enum Provider<'a> {
-    Grant(&'a str),
+    Grant(&'a str, Option<&'a str>),
     CodingAgent(&'a str),
 }
 
 impl<'a> Provider<'a> {
     /// The provider whose grant a kind a workflow calls for names; `gitlab` is
-    /// GitLab.com. A token service has none.
-    pub(in crate::cli) const fn of_kind(kind: CredentialKind) -> Option<Self> {
-        Some(match kind {
-            CredentialKind::Github => Self::Grant("github"),
-            CredentialKind::Gitlab => Self::Grant("gitlab.com"),
-            CredentialKind::Linear => Self::Grant("linear"),
+    /// GitLab.com.
+    pub(in crate::cli) const fn of_kind(kind: CredentialKind) -> Self {
+        match kind {
+            CredentialKind::Github => Self::Grant("github", None),
+            CredentialKind::Gitlab => Self::Grant("gitlab.com", None),
+            CredentialKind::Linear => Self::Grant("linear", None),
             CredentialKind::ClaudeCode => Self::CodingAgent("claude_code"),
             CredentialKind::Codex => Self::CodingAgent("codex"),
-            CredentialKind::Mergify | CredentialKind::Buildkite | CredentialKind::Cloudflare => {
-                return None;
-            }
-        })
+        }
     }
 
     pub(in crate::cli) const fn name(self) -> &'a str {
         match self {
-            Self::Grant(name) | Self::CodingAgent(name) => name,
+            Self::Grant(name, _) | Self::CodingAgent(name) => name,
         }
+    }
+
+    pub(in crate::cli) const fn organization_id(self) -> Option<&'a str> {
+        match self {
+            Self::Grant(_, organization_id) => organization_id,
+            Self::CodingAgent(_) => None,
+        }
+    }
+
+    pub(super) fn has_grant(self, grant: &MemberGrant) -> bool {
+        self.name() == grant.provider.as_str()
+            && (matches!(self, Self::CodingAgent(_))
+                || self.organization_id() == grant.organization_id.as_deref())
     }
 
     /// The status of this provider when the member has nothing unrevoked for it.
     pub(in crate::cli) fn not_connected(self) -> MemberStatus {
+        self.not_connected_with_organization(None)
+    }
+
+    /// Where the organization was read, use its slug in the connect command.
+    pub(super) fn not_connected_with_organization(self, slug: Option<&str>) -> MemberStatus {
         let subject = match self {
-            Self::Grant(provider) => Subject::Grant { provider },
+            Self::Grant(provider, organization_id) => Subject::Grant {
+                provider,
+                organization: slug.or(organization_id),
+            },
             Self::CodingAgent(provider) => Subject::CodingAgent { provider },
         };
         MemberStatus::new(NOT_CONNECTED, subject)
@@ -279,7 +318,10 @@ impl<'a> Provider<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::cli) enum Subject<'a> {
     /// A provider grant, or a grant provider the member has none for, by its provider.
-    Grant { provider: &'a str },
+    Grant {
+        provider: &'a str,
+        organization: Option<&'a str>,
+    },
     /// An OAuth grant of the member's, by its ID, which names it whatever else they hold of
     /// its provider, and its provider.
     OAuthGrant { id: &'a str, provider: &'a str },
@@ -306,9 +348,17 @@ pub(in crate::cli) struct MemberStatus {
 
 impl MemberStatus {
     pub(in crate::cli) fn new(status: CredentialStatus, subject: Subject<'_>) -> Self {
+        Self::with_reset(status, subject, None)
+    }
+
+    pub(in crate::cli) fn with_reset(
+        status: CredentialStatus,
+        subject: Subject<'_>,
+        resets_at: Option<&str>,
+    ) -> Self {
         Self {
             status,
-            step: member_step(status.next_action, subject),
+            step: member_step(status.next_action, subject, resets_at),
         }
     }
 
@@ -338,22 +388,38 @@ impl MemberStatus {
 }
 
 /// The command or step a member's next action names. Waiting for a runner names none.
-fn member_step(next_action: NextAction, subject: Subject<'_>) -> Option<String> {
+fn member_step(
+    next_action: NextAction,
+    subject: Subject<'_>,
+    resets_at: Option<&str>,
+) -> Option<String> {
     match (next_action, subject) {
+        (NextAction::WaitForReset, _) => resets_at
+            .filter(|value| reset_time(value).is_some())
+            .map(|value| format!("wait until {value}")),
         (NextAction::Reconnect, Subject::AgentLogin { provider, .. }) => Some(format!(
             "sign in again with `useful account credential reconnect {provider}`"
         )),
         (
             NextAction::Reconnect,
-            Subject::Grant { provider } | Subject::OAuthGrant { provider, .. },
+            Subject::Grant { provider, .. } | Subject::OAuthGrant { provider, .. },
         ) => Some(naming_the_app(
             provider,
             format!("consent again with `useful account credential reconnect {provider}`"),
         )),
-        (NextAction::Connect, Subject::Grant { provider }) => Some(naming_the_app(
-            provider,
-            format!("consent with `useful account credential connect {provider}`"),
-        )),
+        (
+            NextAction::Connect,
+            Subject::Grant {
+                provider,
+                organization,
+            },
+        ) => {
+            let mut command = format!("useful account credential connect {provider}");
+            if let Some(organization) = organization {
+                command.push_str(&format!(" --org {organization}"));
+            }
+            Some(naming_the_app(provider, format!("consent with `{command}`")))
+        }
         (NextAction::Connect, Subject::CodingAgent { provider }) => {
             Some(format!("sign in with `useful account credential connect {provider}`"))
         }
@@ -380,6 +446,10 @@ fn member_step(next_action: NextAction, subject: Subject<'_>) -> Option<String> 
         ),
         _ => None,
     }
+}
+
+fn reset_time(value: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339).ok()
 }
 
 /// `step`, the member's own sign-in to `provider`, and for `github` the other choice, acting as
@@ -441,6 +511,44 @@ mod tests {
             report["lastUse"] = last_use.into();
         }
         report
+    }
+
+    #[test]
+    fn exhausted_native_authorization_waits_for_reset() {
+        const AHEAD: &str = "2099-12-01T12:00:00Z";
+        const PASSED: &str = "2000-12-01T12:00:00Z";
+        for (state, reset, expected) in [
+            (
+                "needs_attention",
+                Some(AHEAD),
+                status("exhausted", NextAction::WaitForReset),
+            ),
+            (
+                "needs_attention",
+                None,
+                status("exhausted", NextAction::WaitForReset),
+            ),
+            // No use has confirmed the login since its limit reset.
+            (
+                "active",
+                Some(PASSED),
+                status("unverified", NextAction::None),
+            ),
+        ] {
+            let mut exhausted = report("delivered", Some(3), Some("exhausted"));
+            if let Some(reset) = reset {
+                exhausted["resetsAt"] = reset.into();
+            }
+            let grant = native(state, Some(exhausted));
+            assert_eq!(
+                serde_json::to_value(grant_authorization_status(
+                    &grant,
+                    grant.authorizations.first()
+                ))
+                .unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

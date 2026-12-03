@@ -558,6 +558,7 @@ pub(crate) fn materialize_agent_invocation<Sink>(
     step: &ValidatedAgentStep,
     upstream_outputs: &BTreeMap<ResolvedOutputSource, CapturedValue>,
     finalization_context: Option<&[u8]>,
+    environment: EnvironmentSnapshot,
     cancellation: CancellationSource,
     process_guards: ProcessGuardRegistry,
     observation_sink: Sink,
@@ -627,7 +628,6 @@ where
         &identity,
         admitted_step,
     )?;
-    let environment = admitted.node_environment(identity.step());
     let login_variable = carried_login_variable(admitted_step, &environment);
     let invocation = admitted_agent_invocation(
         admitted_step,
@@ -673,6 +673,7 @@ pub(crate) fn materialize_recovery_agent_invocation<Sink>(
     identity: AgentInvocationIdentity,
     step_name: &str,
     context_path: &Path,
+    environment: EnvironmentSnapshot,
     cancellation: CancellationSource,
     process_guards: ProcessGuardRegistry,
     accounting: &InvocationAccountingLog,
@@ -735,12 +736,10 @@ where
     let (lifecycle, view, diagnostic_session) =
         allocate_diagnostic_session(lifecycle, view, diagnostic_sessions, &identity, harness)?;
     accounting.record_native_session(&identity, harness.profile(), &diagnostic_session);
-    let environment = admitted
-        .recovery_handler_environment(step_name)
-        .with_variable(
-            RECOVERY_CONTEXT_VARIABLE.into(),
-            context_path.as_os_str().to_owned(),
-        );
+    let environment = environment.with_variable(
+        RECOVERY_CONTEXT_VARIABLE.into(),
+        context_path.as_os_str().to_owned(),
+    );
     let login_variable = carried_login_variable(harness, &environment);
     let prompt = AgentPrompt::new(
         Arc::from(RECOVERY_AGENT_INSTRUCTIONS),

@@ -141,7 +141,8 @@
       "required": ["runId", "state"],
       "properties": {
         "runId": { "type": "string", "pattern": "^run_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
-        "state": { "enum": ["working", "waiting"] }
+        "state": { "enum": ["working", "waiting"] },
+        "waitingForCloudSince": { "type": "string", "format": "date-time" }
       }
     },
     "status": {
@@ -241,13 +242,14 @@
         },
         "lastUse": {
           "description": "How the provider answered the last use of the login installed, as the readiness document records it.",
-          "enum": ["accepted", "refused"]
+          "enum": ["accepted", "refused", "exhausted"]
         },
         "lastUseAt": {
           "description": "When that last use was, as the readiness document records it; absent where a serving process that predates it answers.",
           "type": "string",
           "format": "date-time"
         },
+        "resetsAt": { "type": "string", "format": "date-time" },
         "source": {
           "description": "Where the coding agent's login comes from, as the readiness document records it; absent where it records none, and where a serving process that predates it answers.",
           "enum": ["host", "credential"]
@@ -257,8 +259,11 @@
         "generation": ["credentialId", "installedAt"],
         "installedAt": ["generation"],
         "lastUse": ["generation"],
-        "lastUseAt": ["lastUse"]
-      }
+        "lastUseAt": ["lastUse"],
+        "resetsAt": ["lastUse"]
+      },
+      "if": { "required": ["resetsAt"] },
+      "then": { "properties": { "lastUse": { "const": "exhausted" } } }
     },
     "brokeredAgentLogin": {
       "description": "An OAuth provider's entry as the readiness document records it.",
@@ -571,19 +576,11 @@
         },
         "heldMilliseconds": { "type": "integer", "minimum": 0 },
         "continuesEarlierAttempt": { "type": "boolean" },
-        "lease": {
-          "description": "The time Cloud granted the running assignment; absent before the start and after the end.",
-          "type": "object",
-          "required": ["health", "timeLeftMilliseconds"],
-          "properties": {
-            "health": { "description": "One of ok, renewing, expiring or revoked.", "type": "string" },
-            "timeLeftMilliseconds": { "type": "integer", "minimum": 0 }
-          }
-        },
         "subject": { "type": "string" },
         "runUrl": { "type": "string" },
         "position": { "$ref": "#/$defs/overviewStepPath" },
         "wait": { "$ref": "#/$defs/overviewWait" },
+        "cloudWait": { "$ref": "#/$defs/overviewCloudWait" },
         "runningSteps": {
           "description": "The steps running now; absent when there is none.",
           "type": "array",
@@ -634,7 +631,7 @@
       "properties": {
         "at": { "type": "string", "format": "date-time" },
         "kind": {
-          "description": "One of connected, connection_failed, credential_reloaded, credential_reload_failed, agent_logins_set_up, lease_lost, run_continued, workspaces_found, observation_refused, telemetry_dropped, disk_space_low, disk_space_recovered, disk_low_offer_declined, disk_reclaimed, disk_reclaim_short or stopping.",
+          "description": "One of connected, connection_failed, credential_reloaded, credential_reload_failed, agent_logins_set_up, run_continued, workspaces_found, observation_refused, telemetry_dropped, disk_space_low, disk_space_recovered, disk_low_offer_declined, disk_reclaimed, disk_reclaim_short or stopping.",
           "type": "string"
         },
         "count": {
@@ -698,6 +695,24 @@
         "step": { "type": "string" },
         "item": { "type": "integer", "minimum": 0 },
         "ordinal": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "overviewCloudWait": {
+      "type": "object",
+      "required": ["since", "steps"],
+      "properties": {
+        "since": { "type": "string", "format": "date-time" },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["workflowPath", "step"],
+            "properties": {
+              "workflowPath": { "type": "string" },
+              "step": { "type": "string" }
+            }
+          }
+        }
       }
     },
     "overviewStepPath": {

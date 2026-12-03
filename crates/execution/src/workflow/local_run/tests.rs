@@ -558,7 +558,8 @@ fn initial_publication_retains_the_staging_lock_and_immutable_execution_bytes() 
     let run_path = fixture.run_path("retained");
     let mut observer = AssertLockedPublication { observed: false };
 
-    let run = create_with_observer(&run_path, &fixture.admitted, None, &mut observer).unwrap();
+    let run =
+        create_with_observer(&run_path, &fixture.admitted, None, false, &mut observer).unwrap();
 
     assert!(observer.observed);
     assert_eq!(run.run_directory(), fs::canonicalize(&run_path).unwrap());
@@ -1526,6 +1527,14 @@ impl crate::workflow::wait::ConditionSource for ScriptedConditions {
     ) -> Result<Vec<crate::workflow::wait::ExternalEvent>, LocalRunDirectoryError> {
         panic!("the host condition was asked for {}", wait.id())
     }
+
+    fn observe_credential(
+        &self,
+        _run_id: &str,
+        _wait: &WaitRecord,
+    ) -> Vec<crate::workflow::wait::ExternalEvent> {
+        Vec::new()
+    }
 }
 
 const QUEUED_PULL_REQUEST: &str = "https://github.com/useful-machinery/platform/pull/3958";
@@ -2311,6 +2320,270 @@ fn acquired(run_path: &Path) -> Box<PendingLocalContinuation> {
     }
 }
 
+#[tokio::test]
+async fn retained_runner_needs_the_selected_checkout_unless_the_step_creates_it() {
+    let fixture = AdmittedFixture::build(
+        "schemaVersion: 1\nsteps:\n  setup: {kind: cmd, workspace: new, command: {argv: [sh, -c, 'exit 0']}}\n  design: {kind: cmd, dependsOn: [setup], command: {argv: [sh, -c, 'exit 1']}}\n",
+        ResolvedInputs::default(),
+        1024,
+        EnvironmentSnapshot::new([("PATH", std::env::var_os("PATH").unwrap())]),
+        false,
+        Some(&[]),
+    );
+    let path = fixture.run_path("run");
+    let _writable = WritableTreeCopyOnDrop(path.clone());
+    let record = tree_record(&fixture, None);
+    let run = InitialLocalRun::create_with_record(&path, &fixture.admitted, Some(&record)).unwrap();
+    let admitted = fixture
+        .admitted
+        .clone()
+        .with_step_workspaces(run.step_workspaces())
+        .unwrap();
+    execute_with_stops(admitted, &run).await;
+    run.update_run_record(RunState::Exited, 1, Some("failed"))
+        .unwrap();
+    drop(run);
+    let execution = acquired(&path).prior_execution_root().to_path_buf();
+    let retained =
+        |step: &str| retained_tree_workspace(&path, &execution, &[step.to_owned()]).unwrap();
+    assert_eq!(retained("design"), RetainedWorkspace::Ready);
+    let retired_root = fixture.run_path("lost-outer");
+    fs::rename(&execution, &retired_root).unwrap();
+    assert_eq!(
+        retained("design"),
+        RetainedWorkspace::NeedsExecutionRoot {
+            needs_starting_source: false
+        }
+    );
+    assert_eq!(retained("absent"), RetainedWorkspace::Unavailable);
+    fs::rename(&retired_root, &execution).unwrap();
+    fs::rename(
+        path.join("workspaces/setup"),
+        fixture.run_path("lost-checkout"),
+    )
+    .unwrap();
+    assert_eq!(retained("design"), RetainedWorkspace::Unavailable);
+    assert_eq!(retained("setup"), RetainedWorkspace::Ready);
+}
+
+fn replay_git(root: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Replay Fixture",
+            "-c",
+            "user.email=replay@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn init_replay_repository(root: &Path) {
+    replay_git(root, &["init", "--quiet", "--template="]);
+    fs::write(root.join("tracked"), b"original\n").unwrap();
+    symlink("tracked", root.join("alias")).unwrap();
+    replay_git(root, &["add", "."]);
+    replay_git(root, &["commit", "--quiet", "-m", "original"]);
+}
+
+#[test]
+fn local_workspace_replay_reconstructs_the_pinned_starting_commit() {
+    let fixture = tree_fixture();
+    let run_path = fixture.run_path("starting-source");
+    let _writable = WritableTreeCopyOnDrop(run_path.clone());
+    let root = &fixture.execution_root;
+    init_replay_repository(root);
+    let starting_commit = replay_git(root, &["rev-parse", "HEAD"]);
+    let record = tree_record(&fixture, None);
+    let run =
+        InitialLocalRun::create_with_workspace_source(&run_path, &fixture.admitted, Some(&record))
+            .unwrap();
+    assert_eq!(
+        directory_names(
+            &run_path
+                .join(PRIVATE_DIRECTORY)
+                .join(workspace_replay::SOURCES_DIRECTORY)
+        )
+        .len(),
+        1
+    );
+
+    fs::write(root.join("tracked"), b"new-commit\n").unwrap();
+    replay_git(root, &["commit", "--quiet", "-am", "new commit"]);
+    fs::write(root.join("partial"), b"partial\n").unwrap();
+    settle_as_workflow_failed(&run);
+    drop(run);
+
+    let pending = acquired(&run_path);
+    let replay = pending.materialize_workspace_replay(true).unwrap().unwrap();
+    assert!(!paths_overlap(&run_path, &replay));
+    assert!(!paths_overlap(root, &replay));
+    assert_eq!(fs::read(replay.join("alias")).unwrap(), b"original\n");
+    assert_eq!(
+        fs::read_link(replay.join("alias")).unwrap(),
+        Path::new("tracked")
+    );
+    assert_eq!(replay_git(&replay, &["rev-parse", "HEAD"]), starting_commit);
+    assert!(!replay.join("partial").exists());
+    fs::write(replay.join("alias"), b"replayed\n").unwrap();
+    assert_eq!(fs::read(root.join("tracked")).unwrap(), b"new-commit\n");
+    assert_eq!(fs::read(root.join("partial")).unwrap(), b"partial\n");
+
+    let git = root.join(".git");
+    fs::rename(&git, root.join("retired-git")).unwrap();
+    assert_eq!(pending.materialize_workspace_replay(true).unwrap(), None);
+    // The published checkout owns its pin even after the source object store disappears.
+    assert_eq!(replay_git(&replay, &["show", "HEAD:tracked"]), "original");
+    drop(pending);
+
+    let portable = fixture.run_path("portable-starting-source");
+    create_portable_record(&run_path, &portable).unwrap();
+    let manifest = fs::read_to_string(portable.join("record.json")).unwrap();
+    assert!(!manifest.contains(workspace_replay::SOURCES_DIRECTORY));
+    assert!(!manifest.contains(PRIVATE_DIRECTORY));
+}
+
+#[test]
+fn local_workspace_replay_preserves_git_checkout_permissions() {
+    use crate::workflow::workspace_snapshot::WorkspaceReplaySource;
+
+    for (directory_mode, file_mode, executable_mode) in
+        [(0o775, 0o664, 0o775), (0o700, 0o600, 0o700)]
+    {
+        let fixture = tree_fixture();
+        let root = &fixture.execution_root;
+        init_replay_repository(root);
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::write(root.join("bin/run"), b"#!/bin/sh\n").unwrap();
+        fs::write(root.join("other"), b"data\n").unwrap();
+        for (path, mode) in [
+            ("", 0o1750),
+            ("bin", directory_mode),
+            ("tracked", file_mode),
+            ("other", file_mode),
+            ("bin/run", executable_mode),
+        ] {
+            fs::set_permissions(root.join(path), Permissions::from_mode(mode)).unwrap();
+        }
+        // macOS applies the creating process's umask to a symlink as well.
+        #[cfg(target_os = "macos")]
+        rustix::fs::chmodat(
+            open_directory_path(root).unwrap(),
+            "alias",
+            Mode::from_raw_mode(executable_mode.try_into().unwrap()),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+        replay_git(root, &["add", "."]);
+        replay_git(
+            root,
+            &["commit", "--quiet", "-m", "executable and directory"],
+        );
+        let admitted = fixture.admitted.execution().root_identity();
+        let source = WorkspaceReplaySource::capture(admitted).expect("uniform Git checkout modes");
+        let target = tempfile::tempdir().unwrap();
+        let destination = target.path().canonicalize().unwrap();
+        source
+            .materialize(
+                [admitted.provenance_path()],
+                &destination,
+                &open_directory_path(&destination).unwrap(),
+            )
+            .unwrap();
+        for path in ["", "bin", "tracked", "other", "bin/run", "alias"] {
+            let mode = |base: &Path| {
+                fs::symlink_metadata(base.join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777
+            };
+            assert_eq!(mode(root), mode(&destination), "{path}");
+        }
+        fs::set_permissions(
+            root.join("other"),
+            Permissions::from_mode(file_mode ^ 0o020),
+        )
+        .unwrap();
+        assert!(WorkspaceReplaySource::capture(admitted).is_none());
+        fs::set_permissions(root.join("other"), Permissions::from_mode(file_mode)).unwrap();
+        // The sticky bit stands for every special bit: a Nix build sandbox refuses
+        // to set the set-user-ID and set-group-ID bits.
+        fs::set_permissions(
+            root.join("bin/run"),
+            Permissions::from_mode(executable_mode | 0o1000),
+        )
+        .unwrap();
+        assert!(WorkspaceReplaySource::capture(admitted).is_none());
+    }
+}
+
+#[test]
+fn local_workspace_replay_reconstructs_an_empty_start_after_the_root_is_removed() {
+    let fixture = tree_fixture();
+    let run_path = fixture.run_path("empty-source");
+    let _writable = WritableTreeCopyOnDrop(run_path.clone());
+    let root = &fixture.execution_root;
+    fs::set_permissions(root, Permissions::from_mode(0o750)).unwrap();
+    let record = tree_record(&fixture, None);
+    let run =
+        InitialLocalRun::create_with_workspace_source(&run_path, &fixture.admitted, Some(&record))
+            .unwrap();
+    settle_as_workflow_failed(&run);
+    drop(run);
+    fs::remove_dir(root).unwrap();
+
+    let pending = acquired(&run_path);
+    let replay = pending.materialize_workspace_replay(true).unwrap().unwrap();
+    assert!(directory_names(&replay).is_empty());
+    assert_eq!(mode(&replay), 0o750);
+    assert!(!root.exists());
+}
+
+// A replay checkout is published beside its run, where a definition's runs are listed.
+#[test]
+fn workspace_replay_checkout_beside_a_definitions_run_is_not_listed_as_a_run() {
+    let fixture = tree_fixture();
+    init_replay_repository(&fixture.execution_root);
+    let home_root = fixture.run_path("home");
+    let home = WorkflowHome::from_lookup(|name| {
+        (name == "USEFUL_HOME").then(|| home_root.clone().into_os_string())
+    })
+    .unwrap();
+    let runs = home.runs_directory(HOME_DEFINITION);
+    fs::create_dir_all(&runs).unwrap();
+    let record = tree_record(&fixture, Some((HOME_DEFINITION.to_owned(), 1)));
+    let directory = runs.join(&record.id);
+    let _writable = WritableTreeCopyOnDrop(directory.clone());
+    let run =
+        InitialLocalRun::create_with_workspace_source(&directory, &fixture.admitted, Some(&record))
+            .unwrap();
+    settle_as_workflow_failed(&run);
+    drop(run);
+    let replay = acquired(&directory)
+        .materialize_workspace_replay(true)
+        .unwrap()
+        .unwrap();
+    assert!(replay.starts_with(runs.canonicalize().unwrap()));
+
+    let listing = list_runs(&home).unwrap();
+    assert_eq!(
+        listing
+            .runs
+            .iter()
+            .map(|run| run.record.id.as_str())
+            .collect::<Vec<_>>(),
+        [record.id.as_str()]
+    );
+    assert!(listing.unreadable.is_empty(), "{:?}", listing.unreadable);
+}
+
 fn file_contents(directory: &Path) -> BTreeMap<String, Vec<u8>> {
     directory_names(directory)
         .into_iter()
@@ -2767,6 +3040,169 @@ fn nested_wait_replay_passes_over_unsuccessful_root_attempts_without_a_wait() {
             "{state:?}"
         );
     }
+}
+
+#[test]
+fn root_wait_replays_only_compatible_resolutions() {
+    use crate::workflow::wait::{
+        CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_HAND_BACK, CONTROL_RETRY, WaitKind,
+    };
+
+    let mut answer = answer_wait_record();
+    answer.step = vec![json!("first")];
+    let control = |event: &str| {
+        WaitResolution::Control(ControlEvent {
+            source: "um".to_owned(),
+            event: event.to_owned(),
+            run: UNKNOWN_RUN_ID.to_owned(),
+            by: "saeed".to_owned(),
+            at: "2026-11-06T16:31:00Z".to_owned(),
+            wait: Some(answer.id()),
+            payload: None,
+        })
+    };
+    let answered = control(CONTROL_ANSWER);
+    let mut repeated = answer.clone();
+    repeated.since = "2026-11-06T16:32:00Z".to_owned();
+    assert_eq!(
+        root_wait_replay_reason(&repeated, &answer, &answered),
+        Some(ContinuationReasonV1::Resume)
+    );
+
+    let mut other_questions = repeated.clone();
+    other_questions
+        .payload
+        .insert("questions".into(), json!("replace the cache?"));
+    let mut another_kind = repeated.clone();
+    another_kind.kind = WaitKind::Repair;
+    let mut another_step = repeated.clone();
+    another_step.step = vec![json!("second")];
+    let mut another_target = repeated.clone();
+    another_target.then = "another".to_owned();
+    let mut another_hand_back = repeated.clone();
+    another_hand_back.on_hand_back = Some("first".to_owned());
+    for different in [
+        other_questions,
+        another_kind,
+        another_step,
+        another_target,
+        another_hand_back,
+    ] {
+        assert_eq!(
+            root_wait_replay_reason(&different, &answer, &answered),
+            None
+        );
+    }
+
+    let approving = control(CONTROL_APPROVE);
+    let hand_back = control(CONTROL_HAND_BACK);
+    let mut approval = repeated.clone();
+    approval.kind = WaitKind::Approval;
+    assert_eq!(
+        root_wait_replay_reason(&approval, &approval, &approving),
+        None
+    );
+    assert_eq!(
+        root_wait_replay_reason(&approval, &approval, &hand_back),
+        None
+    );
+
+    let retry = control(CONTROL_RETRY);
+    let mut repair = repair_wait_naming(json!(["first"]), json!("children/first/000001"));
+    repair.then = "second".to_owned();
+    assert_eq!(
+        root_wait_replay_reason(&repair, &repair, &retry),
+        Some(ContinuationReasonV1::Retry)
+    );
+    repair.then = "first".to_owned();
+    assert_eq!(root_wait_replay_reason(&repair, &repair, &retry), None);
+    repeated.then = "first".to_owned();
+    assert_eq!(
+        root_wait_replay_reason(&repeated, &repeated, &answered),
+        None
+    );
+
+    let mut external = repeated;
+    external.kind = WaitKind::External;
+    let event = WaitResolution::Event(queue_settled("merged"));
+    assert_eq!(
+        root_wait_replay_reason(&external, &external, &event),
+        Some(ContinuationReasonV1::Resume)
+    );
+    let mut different_rule = external.clone();
+    different_rule.rule = stop_wait_record().rule;
+    assert_eq!(
+        root_wait_replay_reason(&different_rule, &external, &event),
+        None
+    );
+}
+
+#[test]
+fn root_wait_replay_requires_a_moved_entry_and_spends_the_resolution_once() {
+    let fixture = tree_fixture();
+    let mut wait = answer_wait_record();
+    wait.step = vec![json!("first")];
+    let (path, record, _writable) = predecessor_waiting_on(&fixture, "root-replay", &wait);
+    let control = ControlEvent {
+        source: "um".to_owned(),
+        event: crate::workflow::wait::CONTROL_ANSWER.to_owned(),
+        run: record.id.clone(),
+        by: "saeed".to_owned(),
+        at: "2026-11-06T16:31:00Z".to_owned(),
+        wait: Some(wait.id()),
+        payload: json!({"complete": true, "answers": {"1": "keep"}})
+            .as_object()
+            .cloned(),
+    };
+    crate::workflow::wait::append_control(&path, &control).unwrap();
+    let owner = acquired(&path)
+        .begin(
+            &fixture.admitted,
+            vec!["first".to_owned()],
+            ContinuationDefinitionMode::Inherited,
+            ContinuationReasonV1::Resume,
+            None,
+        )
+        .unwrap();
+    let (normalized, root) = open_run_root(&path).unwrap();
+    let mut state = read_state(&root).unwrap();
+    let replay = |state: &LocalRunStateV2, number, copy: &WaitRecord| {
+        resolved_attempt_waits(
+            &normalized,
+            &record,
+            &root,
+            Some(state),
+            number,
+            None,
+            Some(copy),
+        )
+        .unwrap()
+        .latest_replay
+    };
+    wait.since = "2026-11-06T16:32:00Z".to_owned();
+    assert_eq!(replay(&state, 2, &wait), None);
+    let moved = state.attempts[1].continuation.as_mut().unwrap();
+    moved.request.from_steps = vec!["second".to_owned()];
+    assert_eq!(replay(&state, 2, &wait), Some(ContinuationReasonV1::Resume));
+
+    let mut third = state.attempts[1].clone();
+    third.attempt_number = 3;
+    state.attempts.push(third);
+    state.attempts[1].state = AttemptStateV1::Continued;
+    assert_eq!(replay(&state, 3, &wait), None);
+    for skipped in [
+        AttemptStateV1::Cancelled,
+        AttemptStateV1::Interrupted,
+        AttemptStateV1::WorkflowFailed,
+    ] {
+        state.attempts[1].state = skipped;
+        assert_eq!(replay(&state, 3, &wait), Some(ContinuationReasonV1::Resume));
+    }
+
+    owner.write_wait_copy(&encode_json(&wait).unwrap()).unwrap();
+    state.attempts[1].state = AttemptStateV1::Waiting;
+    wait.since = "2026-11-06T16:33:00Z".to_owned();
+    assert_eq!(replay(&state, 3, &wait), None);
 }
 
 #[test]
@@ -4064,7 +4500,7 @@ fn view_steps_fixture() -> AdmittedFixture {
 async fn running_steps_run(
     fixture: &AdmittedFixture,
     name: &str,
-) -> (PathBuf, LocalRunStateV1, WritableTreeCopyOnDrop) {
+) -> (PathBuf, LocalRunStateV2, WritableTreeCopyOnDrop) {
     let run_path = fixture.run_path(name);
     let writable = WritableTreeCopyOnDrop(run_path.clone());
     let record = tree_record(fixture, None);
@@ -4098,7 +4534,7 @@ async fn running_steps_run(
 }
 
 /// Stages `run`'s settled attempt as one in flight, each step as `stage` leaves it; a step
-/// it leaves unsettled keeps no detail or output.
+/// it leaves unsettled keeps no detail, output or settlement time.
 fn stage_running(run: &InitialLocalRun, stage: impl Fn(&mut AttemptStepV1)) {
     run.state
         .update(|state| {
@@ -4114,6 +4550,7 @@ fn stage_running(run: &InitialLocalRun, stage: impl Fn(&mut AttemptStepV1)) {
                 if step.state == AttemptStepStateV1::Pending || step.state.is_in_flight() {
                     step.detail = None;
                     step.outputs = Some(Vec::new());
+                    step.settled_at = None;
                 }
             }
             Ok(())
@@ -4767,7 +5204,7 @@ fn closed_durable_documents_reject_versions_fields_nulls_and_corruption() {
     ));
 
     let mut value = serde_json::to_value(&state).unwrap();
-    value["schemaVersion"] = Value::from(99);
+    value["schemaVersion"] = Value::from(1);
     let corrupt_state = json_bytes(value);
     assert_eq!(
         decode_state(&corrupt_state).unwrap_err(),
@@ -4961,7 +5398,7 @@ fn atomic_state_crash_boundaries_expose_only_complete_snapshots() {
     let fixture = AdmittedFixture::new();
     let run = InitialLocalRun::create(&fixture.run_path("atomic"), &fixture.admitted).unwrap();
     let before = read_state(run.root_handle()).unwrap();
-    let mutate = |state: &mut LocalRunStateV1| {
+    let mutate = |state: &mut LocalRunStateV2| {
         append_diagnostic(
             state,
             INITIAL_ATTEMPT_NUMBER,
@@ -5019,7 +5456,7 @@ fn failed_state_commit_classifies_its_cause_without_path_or_message() {
 
     let fixture = AdmittedFixture::new();
     let run = InitialLocalRun::create(&fixture.run_path("classified"), &fixture.admitted).unwrap();
-    let mutate = |state: &mut LocalRunStateV1| {
+    let mutate = |state: &mut LocalRunStateV2| {
         append_diagnostic(
             state,
             INITIAL_ATTEMPT_NUMBER,
@@ -5374,6 +5811,9 @@ fn a_failed_nodes_diagnostic_reads_back_and_is_refused_anywhere_else() {
                 role: AttemptNodeRoleV1::Finalizer,
                 failure_policy: FailurePolicy::Required,
                 state: AttemptStepStateV1::Failed,
+                started: None,
+                started_at: None,
+                settled_at: None,
                 outputs: Some(Vec::new()),
                 detail: Some(NodeDetail::Failed(harness_failure_detail())),
                 diagnostic: Some(rate_limited_diagnostic()),
@@ -5481,7 +5921,7 @@ impl DurableProcessGuardStore for GuardRegistrationRefusal {
 }
 
 #[tokio::test]
-async fn a_finalizer_refused_at_launch_records_its_diagnostic_when_finalization_completes() {
+async fn continuation_keeps_finalizer_timing_and_launch_diagnostic_after_completion() {
     let fixture = AdmittedFixture::from_source(
         "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [\"/bin/sh\", \"-c\", \"exit 0\"]}\nfinalizers:\n  cleanup:\n    kind: cmd\n    command: {argv: [\"/bin/sh\", \"-c\", \"exit 0\"]}\n",
     );
@@ -5538,6 +5978,8 @@ async fn a_finalizer_refused_at_launch_records_its_diagnostic_when_finalization_
     };
     assert_eq!(cleanup.id, "cleanup");
     assert_eq!(cleanup.state, AttemptStepStateV1::Failed);
+    assert!(cleanup.started_at.is_some());
+    assert!(cleanup.settled_at.is_some());
     let Some(NodeDetail::Failed(detail)) = &cleanup.detail else {
         panic!("the finalizer should carry a failure: {:?}", cleanup.detail);
     };
@@ -5558,13 +6000,14 @@ async fn a_finalizer_refused_at_launch_records_its_diagnostic_when_finalization_
 }
 
 #[test]
-fn a_nodes_start_reads_back_and_is_refused_where_the_node_never_started() {
+fn continuation_step_timing_reads_back_and_rejects_invalid_evidence() {
     let fixture = AdmittedFixture::from_source(
         "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command:\n      argv: [\"false\"]\n",
     );
     let run = InitialLocalRun::create(&fixture.run_path("started-at"), &fixture.admitted).unwrap();
     let pending = serde_json::to_value(read_state(run.root_handle()).unwrap()).unwrap();
     let started = "2025-10-24T20:00:00.123456Z";
+    let step_settled = "2025-10-24T20:00:01Z";
     run.state
         .update(|state| {
             let attempt = current_attempt_mut(state)?;
@@ -5577,6 +6020,7 @@ fn a_nodes_start_reads_back_and_is_refused_where_the_node_never_started() {
             step.state = AttemptStepStateV1::Failed;
             step.detail = Some(NodeDetail::Failed(harness_failure_detail()));
             step.started_at = Some(started.to_owned());
+            step.settled_at = Some(step_settled.to_owned());
             attempt.result = AttemptResultV1::NotPublished {
                 reason: ResultAbsentReasonV1::PublicationPending,
             };
@@ -5591,10 +6035,19 @@ fn a_nodes_start_reads_back_and_is_refused_where_the_node_never_started() {
     let failed = serde_json::to_value(&state).unwrap();
     let step = "/attempts/0/progress/steps/0";
     assert_eq!(failed.pointer(step).unwrap()["startedAt"], started);
+    assert_eq!(failed.pointer(step).unwrap()["settledAt"], step_settled);
     assert_eq!(decode_state(&json_bytes(failed.clone())).unwrap(), state);
 
-    // A state an earlier `useful` wrote records no start and still reads.
+    // Older records may have only a start, or neither timestamp.
     let mut earlier = failed.clone();
+    earlier
+        .pointer_mut(step)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("settledAt")
+        .unwrap();
+    assert!(decode_state(&json_bytes(earlier.clone())).is_ok());
     earlier
         .pointer_mut(step)
         .unwrap()
@@ -5605,13 +6058,17 @@ fn a_nodes_start_reads_back_and_is_refused_where_the_node_never_started() {
     let earlier = decode_state(&json_bytes(earlier)).unwrap();
     assert_eq!(earlier.attempts[0].progress.steps[0].started_at, None);
 
-    let refused = |document: &Value, started_at: &str| {
+    let refused = |document: &Value, field: &str, time: &str| {
         let mut document = document.clone();
-        document.pointer_mut(step).unwrap()["startedAt"] = json!(started_at);
+        document.pointer_mut(step).unwrap()[field] = json!(time);
         decode_state(&json_bytes(document)).unwrap_err()
     };
     assert_eq!(
-        refused(&pending, started),
+        refused(&pending, "startedAt", started),
+        LocalRunDirectoryError::AttemptStepDetailInvalid
+    );
+    assert_eq!(
+        refused(&pending, "settledAt", step_settled),
         LocalRunDirectoryError::AttemptStepDetailInvalid
     );
     for invalid in [
@@ -5620,16 +6077,18 @@ fn a_nodes_start_reads_back_and_is_refused_where_the_node_never_started() {
         "yesterday",
         "",
     ] {
-        assert_eq!(
-            refused(&failed, invalid),
-            LocalRunDirectoryError::AttemptStepDetailInvalid,
-            "{invalid}"
-        );
+        for field in ["startedAt", "settledAt"] {
+            assert_eq!(
+                refused(&failed, field, invalid),
+                LocalRunDirectoryError::AttemptStepDetailInvalid,
+                "{invalid}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_nodes_start_is_recorded_once_when_it_becomes_active() {
+fn continuation_records_step_start_and_settlement_only_once() {
     let fixture = AdmittedFixture::from_source(
         "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n  after:\n    kind: cmd\n    dependsOn: [work]\n    command:\n      argv: [\"true\"]\n",
     );
@@ -5662,14 +6121,23 @@ fn a_nodes_start_is_recorded_once_when_it_becomes_active() {
         )
     };
     let first = "2025-10-24T20:00:00Z";
-    for (state, now) in [
-        (StepState::Starting, first),
-        (StepState::Running, "2025-10-24T20:00:01Z"),
-        (StepState::CapturingOutputs, "2025-10-24T20:00:02Z"),
+    let settled = "2025-10-24T20:00:03Z";
+    let succeeded = StepState::Succeeded {
+        outputs: BTreeMap::new(),
+    };
+    let outputs = BTreeMap::from([((AttemptNodeRoleV1::Step, "work".to_owned()), Vec::new())]);
+    for (state, now, expected_settlement) in [
+        (StepState::Starting, first, None),
+        (StepState::Running, "2025-10-24T20:00:01Z", None),
+        (StepState::CapturingOutputs, "2025-10-24T20:00:02Z", None),
+        (succeeded.clone(), settled, Some(settled)),
+        (succeeded, "2025-10-24T20:00:04Z", Some(settled)),
     ] {
-        update_progress_nodes(&mut nodes, &[], &runtime(state), &BTreeMap::new(), now).unwrap();
+        update_progress_nodes(&mut nodes, &[], &runtime(state), &outputs, now).unwrap();
         assert_eq!(nodes[0].started_at.as_deref(), Some(first));
+        assert_eq!(nodes[0].settled_at.as_deref(), expected_settlement);
         assert_eq!(nodes[1].started_at, None);
+        assert_eq!(nodes[1].settled_at, None);
     }
 }
 
@@ -6377,6 +6845,7 @@ fn inherited_seed_loads_required_values_and_preserves_full_durable_references() 
     .unwrap();
     assert_eq!(durable_nodes[0].outputs.as_ref(), Some(&retained));
     assert_eq!(durable_nodes[0].started_at, None);
+    assert_eq!(durable_nodes[0].settled_at, None);
     assert!(
         !run.run_directory()
             .join("attempts/000002/values/steps/first/message")
@@ -6972,6 +7441,70 @@ fn attempt_definition_locator_resolves_attempt_retention_without_run_fallback() 
 }
 
 #[test]
+fn continuation_keeps_finalizer_start_evidence_on_cancellation() {
+    use crate::workflow::document::FinalizationTrigger;
+    use crate::workflow::evidence::CancellationDetail;
+    use crate::workflow::runtime::{FinalizationSummary, FinalizerResult, initialize};
+    use crate::workflow::test_support::step_clock::TestInstant;
+
+    let fixture = AdmittedFixture::from_source(
+        r#"schemaVersion: 1
+steps:
+  work: {kind: cmd, command: {argv: ["true"]}}
+finalizers:
+  active: {kind: cmd, command: {argv: ["true"]}}
+  pending: {kind: cmd, after: [active], command: {argv: ["true"]}}
+"#,
+    );
+    let run =
+        InitialLocalRun::create(&fixture.run_path("finalizer-start"), &fixture.admitted).unwrap();
+    let mut state = read_state(run.root_handle()).unwrap();
+    let attempt = current_attempt_mut(&mut state).unwrap();
+    let now = attempt.created_at.clone();
+    let mut nodes = run.finalizers.to_vec();
+    let active = nodes.iter_mut().find(|node| node.id == "active").unwrap();
+    active.state = AttemptStepStateV1::Running;
+    active.started_at = Some(now.clone());
+    attempt.finalization = Some(AttemptFinalizationV1::Progress(
+        AttemptFinalizationProgressV1 {
+            complete: false,
+            trigger: FinalizationTriggerV1::Cancelled,
+            finalizers: nodes,
+            cancellation: None,
+            force_abort: false,
+        },
+    ));
+
+    let reason = CancellationReason::UserRequest;
+    let detail = CancellationDetail::new(reason);
+    let mut runtime =
+        initialize::<(), StepFailureCause, CapturedValue, TestInstant>(&fixture.admitted, None)
+            .state;
+    runtime.workflow = WorkflowState::Cancelled { reason };
+    for step in runtime.steps.values_mut() {
+        step.state = StepState::Cancelled { detail };
+    }
+    runtime.finalization_summary = Some(FinalizationSummary {
+        trigger: FinalizationTrigger::Cancelled,
+        finalizers: run
+            .finalizers
+            .iter()
+            .map(|node| FinalizerResult {
+                finalizer: node.id.clone(),
+                failure_policy: node.failure_policy,
+                disposition: StepState::Cancelled { detail },
+            })
+            .collect(),
+        cancellation: None,
+        force_abort: false,
+    });
+    for _ in 0..2 {
+        update_step_progress(attempt, &runtime, &run.finalizers, &BTreeMap::new(), &now).unwrap();
+        assert_eq!(finalizers_that_could_have_run(attempt), ["active"]);
+    }
+}
+
+#[test]
 fn finalizer_retry_uses_fresh_identity_and_omits_prior_finalization_bytes() {
     let fixture = AdmittedFixture::from_source(
         "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command:\n      argv: [\"false\"]\nfinalizers:\n  cleanup:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n",
@@ -7016,6 +7549,9 @@ fn finalizer_retry_uses_fresh_identity_and_omits_prior_finalization_bytes() {
                         role: AttemptNodeRoleV1::Finalizer,
                         failure_policy: FailurePolicy::Required,
                         state: AttemptStepStateV1::Succeeded,
+                        started: None,
+                        started_at: None,
+                        settled_at: None,
                         outputs: Some(Vec::new()),
                         detail: None,
                         diagnostic: None,
@@ -7555,7 +8091,7 @@ fn continuation_claim_rechecks_immutable_source_and_execution_policy() {
 }
 
 #[test]
-fn producer_workflow_cache_reads_a_shared_closure_once() {
+fn attempt_workflow_cache_reads_a_shared_closure_once() {
     let fixture = AdmittedFixture::new();
     let path = fixture.run_path("shared-producer-closure-cache");
     let run = InitialLocalRun::create(&path, &fixture.admitted).unwrap();
@@ -7566,7 +8102,7 @@ fn producer_workflow_cache_reads_a_shared_closure_once() {
     let mut workflows = BTreeMap::new();
 
     for _ in 0..16 {
-        let loaded = cached_producer_workflow(&mut workflows, definition.clone(), || {
+        let loaded = cached_attempt_workflow(&mut workflows, definition.clone(), || {
             loads.set(loads.get() + 1);
             Ok(workflow.clone())
         })
@@ -7748,6 +8284,8 @@ fn continuation_admission_follows_skipped_disposition_through_inherited_history(
         &BTreeSet::new(),
         &BTreeSet::new(),
         &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
     )
     .unwrap();
     let violations = super::super::continuation::check_inheritance(
@@ -7818,8 +8356,9 @@ fn continuation_quiescence_covers_prior_attempts_and_ignores_foreign_host_ids() 
         ])),
         terminations: std::cell::Cell::new(0),
     };
-    let state = LocalRunStateV1 {
-        schema_version: 1,
+    let state = LocalRunStateV2 {
+        schema_version: 2,
+        stage_walk: None,
         local_run_id: "fixture".to_owned(),
         revision: 0,
         current_attempt_number: 2,
@@ -7869,8 +8408,9 @@ fn continuation_quiescence_rejects_unproven_identity_before_any_signal() {
     let mut second = attempt.process_guards[0].clone();
     second.guard_id = "22222222-2222-4222-8222-222222222222".to_owned();
     attempt.process_guards.push(second);
-    let state = LocalRunStateV1 {
-        schema_version: 1,
+    let state = LocalRunStateV2 {
+        schema_version: 2,
+        stage_walk: None,
         local_run_id: "fixture".to_owned(),
         revision: 0,
         current_attempt_number: 1,
@@ -8230,6 +8770,9 @@ fn settle_as_force_cancelled_with_finalizer(
                         role: AttemptNodeRoleV1::Finalizer,
                         failure_policy: FailurePolicy::Required,
                         state: AttemptStepStateV1::Cancelled,
+                        started: None,
+                        started_at: None,
+                        settled_at: None,
                         outputs: Some(Vec::new()),
                         detail: Some(NodeDetail::Cancellation(
                             super::super::evidence::CancellationDetail::new(
@@ -10333,6 +10876,7 @@ fn record_child(
         None,
         &fixture.admitted,
         &record,
+        false,
     )
     .unwrap();
     WritableTreeCopyOnDrop(child.run_directory().into())

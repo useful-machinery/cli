@@ -70,7 +70,9 @@
       "status": "settled",
       "coveredBy": [
         "tests/cli/account_integration.rs",
-        "tests/cli/org_integration.rs"
+        "tests/cli/account_secret.rs",
+        "tests/cli/org_integration.rs",
+        "tests/cli/org_secret.rs"
       ]
     },
     {
@@ -109,6 +111,24 @@
       "area": "other",
       "status": "settled",
       "uncovered": "LinearEvaluationEvent has no CLI caller."
+    },
+    {
+      "path": "crates/api/src/organization_provider_credentials",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/org_oauth_credential.rs"
+      ],
+      "uncovered": "The refusal of a credential answered from another provider scope or with a member identity stays in process."
+    },
+    {
+      "path": "crates/api/src/organization_provider_rows",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/org_provider.rs"
+      ],
+      "uncovered": "The refusal kinds and statuses that gate a problem's optional members stay in process."
     },
     {
       "path": "crates/api/src/organizations",
@@ -194,6 +214,15 @@
         "tests/cli/connection.rs",
         "tests/cli/workflow_doctor.rs"
       ]
+    },
+    {
+      "path": "crates/api/src/webhooks.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/project/webhook.rs"
+      ],
+      "uncovered": "The run identity a run.runner_unreachable delivery requires stays in crate tests."
     },
     {
       "path": "crates/api/src/workflow_definitions",
@@ -1193,7 +1222,6 @@
       "coveredBy": [
         "tests/cli/runner_control.rs",
         "tests/cli/runner_grant_tokens.rs",
-        "tests/cli/runner_lease.rs",
         "tests/cli/runner_reconnect.rs",
         "tests/cli/runner_run_inputs.rs",
         "tests/cli/runner_serve_loop.rs",
@@ -1203,16 +1231,7 @@
         "tests/cli/runner_work_root.rs",
         "tests/cli/runner_workflow_git.rs"
       ],
-      "uncovered": "Exact lease and fencing boundaries, private manager state and injected faults in checkout, launch, cleanup and reporting stay in crate tests. Low-disk admission of a continuation or beside a waiting run and per-cause run and phase telemetry stay in crate tests. A final report acknowledged before its run settles keeps the run's subject in recentAssignments, an ordering the Gateway cannot force."
-    },
-    {
-      "path": "crates/runner/src/service/assignment/causal_lease.rs",
-      "area": "runner-sessions",
-      "status": "settled",
-      "coveredBy": [
-        "tests/cli/runner_lease.rs"
-      ],
-      "uncovered": "Deadline ordering against an injected clock and outbox fencing stays in crate tests."
+      "uncovered": "Exact fencing boundaries, private manager state and injected faults in checkout, launch, cleanup and reporting stay in crate tests. Low-disk admission of a continuation or beside a waiting run and per-cause run and phase telemetry stay in crate tests. A final report acknowledged before its run settles keeps the run's subject in recentAssignments, an ordering the Gateway cannot force."
     },
     {
       "path": "crates/runner/src/service/assignment/events.rs",
@@ -1336,11 +1355,10 @@
         "tests/cli/runner_reconnect.rs",
         "tests/cli/runner_session.rs",
         "tests/cli/runner_conversations.rs",
-        "tests/cli/runner_lease.rs",
         "tests/cli/runner_artifact_delivery.rs",
         "tests/cli/runner_status.rs"
       ],
-      "uncovered": "Stalled and failed outbound writes, timer ordering and lease-clock failure classification require controlled transport and clocks. Progress-counter overflow and the complete private cause-to-error mapping require synthetic counter state and access to the cause enum. Connection telemetry also stays in process, apart from the registration-mode records the reconnect test reads: the protocol log's records of a decline, a failed close send and a failed read, and the effect-acknowledgement events."
+      "uncovered": "Stalled and failed outbound writes and timer ordering require controlled transport and clocks. Progress-counter overflow and the complete private cause-to-error mapping require synthetic counter state and access to the cause enum. Connection telemetry also stays in process, apart from the registration-mode records the reconnect test reads: the protocol log's records of a decline, a failed close send and a failed read, and the effect-acknowledgement events."
     },
     {
       "path": "crates/runner/src/service/control",
@@ -1396,7 +1414,6 @@
       "area": "runner-sessions",
       "status": "settled",
       "coveredBy": [
-        "tests/cli/runner_lease.rs",
         "tests/cli/runner_serve_loop.rs",
         "tests/cli/runner_session.rs",
         "tests/cli/runner_tree_run.rs",
@@ -1412,12 +1429,11 @@
         "tests/cli/runner_artifact_delivery.rs",
         "tests/cli/runner_disk_reclaim.rs",
         "tests/cli/runner_execution_evidence.rs",
-        "tests/cli/runner_lease.rs",
         "tests/cli/runner_session.rs",
         "tests/cli/runner_telemetry.rs",
         "tests/cli/workflow_run.rs"
       ],
-      "uncovered": "Injected lease clocks and timers, suspend handling and exact-instant boundaries, internal cause slugs, unreachable sequences, fence and observer internals, the guard registry, publication-failure retention and the recorder-less case stay in process. So do the step fence's kernel lock between two useful processes and the recovery agent handler's stderr shape, which matches a target's."
+      "uncovered": "Injected timers, suspend handling and exact-instant boundaries, internal cause slugs, unreachable sequences, fence and observer internals, the guard registry, publication-failure retention and the recorder-less case stay in process. So do the step fence's kernel lock between two useful processes and the recovery agent handler's stderr shape, which matches a target's."
     },
     {
       "path": "crates/runner/src/service/history",
@@ -1440,15 +1456,6 @@
       "uncovered": "The hourly pass, the exact selection order under a synthetic clock and injected per-workspace removal failures stay in crate tests."
     },
     {
-      "path": "crates/runner/src/service/lease_clock",
-      "area": "runner-sessions",
-      "status": "settled",
-      "coveredBy": [
-        "tests/cli/runner_lease.rs"
-      ],
-      "uncovered": "The real-time lease tests observe renewal and expiry. CLOCK_BOOTTIME, native timer-driver cases and suspend stay in process."
-    },
-    {
       "path": "crates/runner/src/service/mod.rs",
       "area": "runner-sessions",
       "status": "settled",
@@ -1461,7 +1468,6 @@
         "tests/cli/runner_enrollment.rs",
         "tests/cli/runner_ephemeral.rs",
         "tests/cli/runner_home.rs",
-        "tests/cli/runner_lease.rs",
         "tests/cli/runner_prune.rs",
         "tests/cli/runner_reconnect.rs",
         "tests/cli/runner_serve_loop.rs",
@@ -1470,7 +1476,7 @@
         "tests/cli/runner_telemetry.rs",
         "tests/cli/runner_work_root.rs"
       ],
-      "uncovered": "The 5 min login setup interval, exact lease boundaries, and scheduling and fault injection inside the serve loop stay in crate tests. Per-cause connection, run and acknowledgement telemetry and the runner.disk_space and runner.step_execution records around reclaim stay in crate tests. The ignored serving_owner_fixture and the keepalive fixture self-test support in-crate tests."
+      "uncovered": "The 5 min login setup interval and scheduling and fault injection inside the serve loop stay in crate tests. Per-cause connection, run and acknowledgement telemetry and the runner.disk_space and runner.step_execution records around reclaim stay in crate tests. The ignored serving_owner_fixture and the keepalive fixture self-test support in-crate tests."
     },
     {
       "path": "crates/runner/src/service/registration_drain",
@@ -1530,7 +1536,6 @@
       "status": "settled",
       "coveredBy": [
         "tests/cli/runner_control.rs",
-        "tests/cli/runner_lease.rs",
         "tests/cli/runner_reconnect.rs",
         "tests/cli/runner_run_inputs.rs",
         "tests/cli/runner_serve_loop.rs",
@@ -1542,7 +1547,7 @@
         "tests/cli/runner_work_root.rs",
         "tests/cli/runner_workflow_git.rs"
       ],
-      "uncovered": "Direct staged-record adoption, unreadable or oversized records, outbox refusals, scripted-child faults, exact fence and control ordering, claim-release counting, per-cause run attributes, the 64 MiB log cap, the 256-character overview subject defense, the 30 s and 120 s evaluation intervals and the 60 s command bound, and the final record-delivery bound against a silent Cloud stay in crate tests. The disk gate and step fence a gated tree's commands receive pass between two useful processes and stay in crate tests. The ignored tree_serving_owner_fixture supports the in-crate abrupt-owner-death test."
+      "uncovered": "Direct staged-record adoption, unreadable or oversized records, outbox refusals, scripted-child faults, exact fence and control ordering, claim-release counting, per-cause run attributes, the 64 MiB log cap, the 256-character overview subject defense, the 30 s and 120 s evaluation intervals and the 60 s command bound, and the final record delivery's wait for a silent Cloud stay in crate tests. The disk gate and step fence a gated tree's commands receive pass between two useful processes and stay in crate tests. The ignored tree_serving_owner_fixture supports the in-crate abrupt-owner-death test."
     },
     {
       "path": "crates/runner/src/service/tree_run/record_delivery.rs",
@@ -1716,6 +1721,17 @@
       "uncovered": "The executable comparator holds option help prose; the process suite does not compare option help by semantic identity. The grammar checker's self-tests on synthetic trees stay in process."
     },
     {
+      "path": "src/cli/integration_token",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/account_integration.rs",
+        "tests/cli/account_secret.rs",
+        "tests/cli/org_integration.rs",
+        "tests/cli/org_secret.rs"
+      ]
+    },
+    {
       "path": "src/cli/migration_tests",
       "area": "other",
       "status": "settled",
@@ -1740,6 +1756,15 @@
       "coveredBy": [
         "tests/cli/organization.rs"
       ]
+    },
+    {
+      "path": "src/cli/project/webhook.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/project/webhook.rs"
+      ],
+      "uncovered": "Selecting every lifecycle event type, and run.runner_unreachable on create and update, stays in crate tests."
     },
     {
       "path": "src/cli/runner",

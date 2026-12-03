@@ -74,6 +74,10 @@ pub enum Kind {
     RunSettled,
     #[serde(rename = "step_hook")]
     StepHook,
+    #[serde(rename = "credential_wait")]
+    CredentialWait,
+    #[serde(rename = "runner_unreachable")]
+    RunnerUnreachable,
 }
 
 impl Default for Kind {

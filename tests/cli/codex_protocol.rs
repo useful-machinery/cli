@@ -227,8 +227,30 @@ impl Replay {
     #[track_caller]
     fn assert_failed_step(&self, code: &str, phase: &str, diagnostic: Option<&Value>) {
         assert_exit(&self.output, 1);
-        let step = &self.result["steps"][0];
         assert_eq!(self.result["outcome"], "failed", "{}", self.result);
+        self.assert_step_failure(code, phase, diagnostic);
+    }
+
+    /// A refused login or a reported limit fails the step during execution and leaves the
+    /// run waiting for the credential.
+    #[track_caller]
+    fn assert_credential_wait(&self, reason: &str, diagnostic: Value) {
+        assert_exit(&self.output, 0);
+        assert_eq!(self.result["outcome"], "waiting", "{}", self.result);
+        assert_eq!(self.result["credentialWaitStep"], "answer");
+        let report: Value = serde_json::from_slice(&self.output.stdout).unwrap();
+        let wait = &report["wait"];
+        assert_eq!(wait["kind"], "credential", "{wait}");
+        let credential = &wait["payload"]["credential"];
+        assert_eq!(credential["provider"], "codex", "{wait}");
+        assert_eq!(credential["reason"], reason, "{wait}");
+        self.assert_step_failure("harness_failed", "execution", Some(&diagnostic));
+        self.assert_rejection(None);
+    }
+
+    #[track_caller]
+    fn assert_step_failure(&self, code: &str, phase: &str, diagnostic: Option<&Value>) {
+        let step = &self.result["steps"][0];
         assert_eq!(step["state"], "failed", "{step}");
         assert_eq!(step["detail"]["code"], code, "{step}");
         assert_eq!(step["detail"]["phase"], phase, "{step}");
@@ -999,7 +1021,12 @@ fn codex_error_info_maps_to_closed_diagnostics_without_provider_text() {
             native_error(info.clone(), false),
             terminal_with_error("failed", info),
         ]);
-        run.assert_harness_failure("execution", diagnostic(class, failure, status));
+        let diagnostic = diagnostic(class, failure, status);
+        match class {
+            "unauthorized" => run.assert_credential_wait("refused", diagnostic),
+            "usage_limit_exceeded" => run.assert_credential_wait("exhausted", diagnostic),
+            _ => run.assert_harness_failure("execution", diagnostic),
+        }
         assert_eq!(run.diagnostics("error").len(), 2);
         run.assert_provider_message_private();
     }
@@ -1051,7 +1078,7 @@ fn early_failure_and_denial_interruption_keep_their_classification() {
         native_error(json!("unauthorized"), false),
         terminal_with_error("failed", json!("unauthorized")),
     ]);
-    run.assert_harness_failure("execution", diagnostic("unauthorized", "model_error", None));
+    run.assert_credential_wait("refused", diagnostic("unauthorized", "model_error", None));
     assert_eq!(run.diagnostics("warning").len(), 1);
     assert!(run.diagnostics("error").is_empty());
     run.assert_provider_message_private();

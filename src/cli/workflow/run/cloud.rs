@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use serde::Serialize;
 use useful_api::{
-    HttpClient, Run, RunApi, RunClaimRelease, RunContinuationRequestRunner, RunControl,
-    RunControlAnswer, RunControlKind, RunControlRequest, RunControlSubmission, RunControlWait,
-    RunFailure, RunRead, RunState, RunSubjectClaim,
+    HttpClient, Run, RunApi, RunClaimRelease, RunControl, RunControlAnswer, RunControlKind,
+    RunControlRequest, RunControlSubmission, RunControlWait, RunFailure, RunRead, RunState,
+    RunSubjectClaim,
 };
 use useful_execution::{ContinuingControl, WaitKind};
 use useful_human_auth::Deployment;
@@ -66,7 +66,7 @@ fn missed(found: InCloud, command: &'static str, json: bool) -> Missed {
     })
 }
 
-/// The hook of a request that is not the lookup's first: its failure is its own.
+/// The hook of a request after a required read: its failure is its own.
 fn unmissed() -> Missed {
     Box::new(|_, _| Ok(None))
 }
@@ -108,6 +108,7 @@ fn wait_kind(wait: &RunControlWait) -> WaitKind {
         "approval" => WaitKind::Approval,
         "repair" => WaitKind::Repair,
         "host" => WaitKind::Host,
+        "credential" => WaitKind::Credential,
         "stop" => WaitKind::Stop,
         "external" => WaitKind::External,
         "children" => WaitKind::Children,
@@ -337,8 +338,8 @@ impl CloudRun {
         self.send(leaf, command, reads, |_| Ok(control))
     }
 
-    /// Ends the Cloud run the lookup found: with `force` the force cancellation request, sent
-    /// unread, whose 404 is the lookup's miss; otherwise the run is read, and one whose
+    /// Ends the Cloud run the lookup found: with `force` the force cancellation request,
+    /// whose 404 is the lookup's miss; otherwise the run is read, and one whose
     /// progress carries a wait is sent a withdrawal, carried to its runner, and any other the
     /// graceful cancellation request, which also follows a withdrawal Cloud refuses
     /// `run_not_live` or `control_unsupported`. Whichever is sent goes under
@@ -357,7 +358,10 @@ impl CloudRun {
         }
         let read = |api: &RunApi<'_>| api.get(&self.organization, &self.run_id);
         let wait = match found.first_read(&self.authentication, &self.http, read)? {
-            Ok(run) => current_wait(&run).0,
+            Ok(run) => {
+                super::cloud_api::warn_unreachable_runner(&run, false);
+                current_wait(&run).0
+            }
             Err(Unread::Missed(miss)) => return self.write_missed(CANCEL_COMMAND, miss),
             Err(Unread::Failed(failure)) => return self.write_failure(CANCEL_COMMAND, &failure),
         };
@@ -382,8 +386,8 @@ impl CloudRun {
     }
 
     /// Sends the cancellation request of `cancel` under `key` and reports it in the document
-    /// of the `cancel` operation; a forced one is the run's first request, so its 404, or
-    /// nobody signed in to send it, is the lookup's miss.
+    /// of the `cancel` operation. For force, the run read is best-effort, so a 404 from
+    /// the request or nobody signed in to send it is the lookup's miss.
     fn cancellation(self, found: InCloud, cancel: Cancel, key: String) -> cli::CommandResult {
         let (force, json) = (cancel.force, self.json);
         let deployment = found.deployment.clone();
@@ -406,27 +410,26 @@ impl CloudRun {
     }
 
     /// The continuation of the Cloud run the lookup found from `steps`, none for
-    /// `resume`: the request `useful workflow run retry --from` sends, unread, so its
-    /// 404, or nobody signed in to send it, is the lookup's miss, reported as `command`.
+    /// `resume`. A 404 from the request, or nobody signed in to send it, is the
+    /// lookup's miss, reported as `command`.
     pub(super) fn continue_from(
         mut self,
         command: &'static str,
         steps: Vec<String>,
         expected_version: Option<i64>,
         wait: RunWaitArgs,
-        runner: Option<RunContinuationRequestRunner>,
     ) -> cli::CommandResult {
         let Some(found) = self.found.take() else {
             return Err(anyhow!("the Cloud run to continue was not looked up").into());
         };
         let deployment = found.deployment.clone();
         let missed = missed(found, command, self.json);
-        self.continuation(steps, expected_version, wait, runner)
-            .submit(deployment, missed)
+        self.continuation(steps, expected_version, wait)
+            .submit(deployment, missed, true)
     }
 
-    /// The retry of every step of the Cloud run the lookup found, sent unread and followed
-    /// within `timeout`: its 404, or nobody signed in to send it, is the lookup's miss.
+    /// The retry of every step of the Cloud run the lookup found, followed within
+    /// `timeout`: its 404, or nobody signed in to send it, is the lookup's miss.
     pub(super) fn rerun(
         mut self,
         expected_version: Option<i64>,
@@ -448,11 +451,11 @@ impl CloudRun {
 
     /// `useful workflow run retry` with neither `--from` nor `--all` of the Cloud run the
     /// lookup found: reads the run; one that waits is sent the carried `retry` for its wait,
-    /// refused `wait_kind_mismatch` unless the wait is for repair; one that ended other than
-    /// `succeeded` is continued from the first step its progress's position names, as `retry
-    /// --from` continues it, and refused `continuation_step_required` when it names none; a
-    /// succeeded run is refused `latest_attempt_succeeded` and any other `run_not_waiting`,
-    /// nothing sent, each naming the run's state and the verbs that apply.
+    /// refused `wait_kind_mismatch` unless the wait is for repair. A run that ended other than
+    /// `succeeded`, or a running one whose runner is unreachable, is continued from the first
+    /// step its progress's position names and refused `continuation_step_required` when it
+    /// names none. A succeeded run is refused `latest_attempt_succeeded` and any other
+    /// `run_not_waiting`, each naming the run's state and the verbs that apply.
     pub(super) fn retry(
         mut self,
         expected_version: Option<i64>,
@@ -470,10 +473,12 @@ impl CloudRun {
             Err(Unread::Failed(failure)) => return self.write_failure(RETRY_COMMAND, &failure),
         };
         let (current, standing) = current_wait(&read);
-        let RunRead::Materialized(run) = read else {
+        let RunRead::Materialized(run) = &read else {
             return self.refuse_retry("run_not_waiting", standing);
         };
-        if let Some(current) = current {
+        let take = run.state == RunState::Running
+            && super::cloud_api::unreachable_assignment(run).is_some();
+        if !take && let Some(current) = current {
             return self.post(
                 &found.deployment,
                 None,
@@ -484,22 +489,25 @@ impl CloudRun {
             );
         }
         match run.state {
+            RunState::Running if take => {}
             RunState::Failed | RunState::Cancelled | RunState::Interrupted | RunState::Rejected => {
-                match positioned_step(&run) {
-                    Some(step) => self
-                        .continuation(vec![step], expected_version, wait, None)
-                        .submit(found.deployment, unmissed()),
-                    None => self.write_refusal(
-                        RETRY_COMMAND,
-                        "continuation_step_required",
-                        "The run reports no step it stood at; name the steps to rerun with --from STEP, or rerun every step with --all.",
-                        ExitCode::GeneralFailure,
-                    ),
-                }
             }
-            RunState::Succeeded => self.refuse_retry("latest_attempt_succeeded", standing),
-            _ => self.refuse_retry("run_not_waiting", standing),
+            RunState::Succeeded => return self.refuse_retry("latest_attempt_succeeded", standing),
+            _ => return self.refuse_retry("run_not_waiting", standing),
+        };
+        let Some(step) = positioned_step(run) else {
+            return self.write_refusal(
+                RETRY_COMMAND,
+                "continuation_step_required",
+                "The run reports no step it stood at; name the steps to rerun with --from STEP, or rerun every step with --all.",
+                ExitCode::GeneralFailure,
+            );
+        };
+        if take {
+            super::cloud_api::warn_unreachable_runner(&read, true);
         }
+        self.continuation(vec![step], expected_version, wait)
+            .submit(found.deployment, unmissed(), false)
     }
 
     /// The continuation request of this run from `steps`.
@@ -508,13 +516,11 @@ impl CloudRun {
         steps: Vec<String>,
         expected_version: Option<i64>,
         wait: RunWaitArgs,
-        runner: Option<RunContinuationRequestRunner>,
     ) -> ContinuationSubmission {
         ContinuationSubmission::new(
             (self.organization, self.run_id),
             steps,
             expected_version,
-            runner,
             wait,
             CommonArgs::new(self.json, self.authentication, self.http),
         )

@@ -85,6 +85,7 @@ pub(super) enum CommitAvailability {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CredentialBrokerFailure {
     Unavailable,
+    Unreachable,
     RepositoryUnavailable,
     Fenced,
     InvalidResponse,
@@ -259,7 +260,7 @@ struct WorkflowGitRevocationRequest<'a> {
 impl From<runner_http::Failure> for CredentialBrokerFailure {
     fn from(failure: runner_http::Failure) -> Self {
         match failure {
-            runner_http::Failure::Unavailable => Self::Unavailable,
+            runner_http::Failure::Unavailable => Self::Unreachable,
             runner_http::Failure::Cancelled => Self::Fenced,
             runner_http::Failure::InvalidResponse => Self::InvalidResponse,
         }
@@ -329,6 +330,13 @@ impl HttpSourceCredentialBroker {
             runner_http::REQUEST_TIMEOUT,
             cancellation,
         )?;
+        // A proxy can report an outage before a private broker answer reaches the runner.
+        if response.retry_after.is_none()
+            && (response.status.is_server_error()
+                || response.status == StatusCode::TOO_MANY_REQUESTS)
+        {
+            return Err(CredentialBrokerFailure::Unreachable);
+        }
         // Every source-broker answer is private, including those without a
         // body.
         if !response.private_no_store {
@@ -819,12 +827,116 @@ pub(super) fn checkout(
     source_root: &Path,
     private_root: &Path,
 ) -> Result<MaterializedCheckout, MaterializationFailure> {
+    checkout_with(
+        CheckoutAccess::Preparation(broker.as_ref()),
+        environment,
+        assignment_id,
+        request,
+        cancellation,
+        source_root,
+        private_root,
+    )
+}
+
+pub(super) fn checkout_for_repair(
+    broker: &dyn SourceCredentialBroker,
+    environment: &EnvironmentSnapshot,
+    assignment_id: &str,
+    request: &MaterializationRequest,
+    cancellation: &CaptureCancellation,
+    source_root: &Path,
+    private_root: &Path,
+) -> Result<MaterializedCheckout, MaterializationFailure> {
+    let mut checkout = checkout_with(
+        CheckoutAccess::Active(broker),
+        environment,
+        assignment_id,
+        request,
+        cancellation,
+        source_root,
+        private_root,
+    )?;
+    if let Some(cleanup) = &mut checkout.origin_cleanup {
+        if !super::workflow_git::restore_runner_origin(
+            source_root,
+            environment,
+            &cleanup.relay,
+            &cleanup.canonical,
+        ) {
+            return Err(MaterializationFailure::EnvironmentUnavailable);
+        }
+        cleanup.disarm();
+    }
+    Ok(checkout)
+}
+
+#[derive(Clone, Copy)]
+enum CheckoutAccess<'a> {
+    Preparation(&'a dyn SourceCredentialBroker),
+    Active(&'a dyn SourceCredentialBroker),
+}
+
+impl CheckoutAccess<'_> {
+    fn issue(
+        self,
+        assignment_id: &str,
+        cancellation: &CaptureCancellation,
+    ) -> Result<ProviderCredential, CredentialBrokerFailure> {
+        match self {
+            Self::Preparation(broker) => broker.issue(assignment_id, cancellation),
+            Self::Active(broker) => broker.issue_workflow_git(assignment_id, cancellation),
+        }
+    }
+
+    fn retire(
+        self,
+        assignment_id: &str,
+        credential: &ProviderCredential,
+    ) -> Result<(), CredentialBrokerFailure> {
+        match self {
+            Self::Preparation(broker) => {
+                broker.revoke_preparation(assignment_id, &credential.token.0)
+            }
+            Self::Active(_) if credential.expires_at <= useful_support::utc_now() => Ok(()),
+            Self::Active(broker) => {
+                match broker.revoke_workflow_git(assignment_id, &credential.token.0)? {
+                    WorkflowGitRevocation::GitLabRevoked
+                        if credential.canonical_repository_url.is_some() =>
+                    {
+                        Ok(())
+                    }
+                    WorkflowGitRevocation::GitHub {
+                        outcome,
+                        provider_expires_at,
+                        ..
+                    } if credential.canonical_repository_url.is_none()
+                        && provider_expires_at == credential.expires_at
+                        && outcome != WorkflowGitRevocationOutcome::ResidualUntilExpiry =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(CredentialBrokerFailure::InvalidResponse),
+                }
+            }
+        }
+    }
+}
+
+fn checkout_with(
+    access: CheckoutAccess<'_>,
+    environment: &EnvironmentSnapshot,
+    assignment_id: &str,
+    request: &MaterializationRequest,
+    cancellation: &CaptureCancellation,
+    source_root: &Path,
+    private_root: &Path,
+) -> Result<MaterializedCheckout, MaterializationFailure> {
     if request.object_format != "sha1" {
         return Err(MaterializationFailure::UnsupportedObjectFormat);
     }
     ensure_current(cancellation)?;
     verify_empty_clone_destination(source_root)?;
-    let credential = broker
+    let credential = access
         .issue(assignment_id, cancellation)
         .map_err(map_broker_failure)?;
     let repository_url = Arc::clone(&credential.repository_url);
@@ -847,9 +959,9 @@ pub(super) fn checkout(
             .last()
             .ok_or(MaterializationFailure::ProviderUnavailable)?;
         let mut askpass = EphemeralAskpass::create(private_root, &first.token.0)?;
-        let mut git = PreparationGit {
+        let mut git = CheckoutGit {
             askpass: &mut askpass,
-            broker: broker.as_ref(),
+            access,
             assignment_id,
             issuances: &mut issuances,
             canonical_origin: &canonical_origin,
@@ -864,8 +976,8 @@ pub(super) fn checkout(
             &mut git,
         )?;
         drop(askpass);
-        renew_preparation_grant(
-            broker.as_ref(),
+        renew_checkout_grant(
+            access,
             assignment_id,
             cancellation,
             &mut issuances,
@@ -877,9 +989,9 @@ pub(super) fn checkout(
             .last()
             .ok_or(MaterializationFailure::ProviderUnavailable)?;
         let mut askpass = EphemeralAskpass::create(private_root, &current.token.0)?;
-        let mut git = PreparationGit {
+        let mut git = CheckoutGit {
             askpass: &mut askpass,
-            broker: broker.as_ref(),
+            access,
             assignment_id,
             issuances: &mut issuances,
             canonical_origin: &canonical_origin,
@@ -889,8 +1001,8 @@ pub(super) fn checkout(
         clone_repository(source_root, environment, repository_url.as_ref(), &mut git)?;
         drop(askpass);
         verify_connectivity(source_root, environment, None, cancellation)?;
-        renew_preparation_grant(
-            broker.as_ref(),
+        renew_checkout_grant(
+            access,
             assignment_id,
             cancellation,
             &mut issuances,
@@ -902,9 +1014,9 @@ pub(super) fn checkout(
             .last()
             .ok_or(MaterializationFailure::ProviderUnavailable)?;
         let mut askpass = EphemeralAskpass::create(private_root, &current.token.0)?;
-        let mut git = PreparationGit {
+        let mut git = CheckoutGit {
             askpass: &mut askpass,
-            broker: broker.as_ref(),
+            access,
             assignment_id,
             issuances: &mut issuances,
             canonical_origin: &canonical_origin,
@@ -917,9 +1029,9 @@ pub(super) fn checkout(
     // A Git request can read the previous grant concurrently with renewal;
     // retire every issuance only after the subprocess has exited. Revocation
     // is mandatory even on a failed checkout or cancellation.
-    if canonical_origin.is_some() {
+    if canonical_origin.is_some() || matches!(access, CheckoutAccess::Active(_)) {
         for credential in &issuances {
-            if let Err(failure) = broker.revoke_preparation(assignment_id, &credential.token.0) {
+            if let Err(failure) = access.retire(assignment_id, credential) {
                 revocation_failure.get_or_insert(failure);
             }
         }
@@ -949,11 +1061,11 @@ pub(super) fn checkout(
     })
 }
 
-// A preparation grant is never reused for a later Git command inside its
+// A GitLab checkout grant is never reused for a later Git command inside its
 // 30-second expiry margin. Replacements have exactly the same origin and
 // purpose; retire each issuance even if checkout subsequently fails.
-fn renew_preparation_grant(
-    broker: &dyn SourceCredentialBroker,
+fn renew_checkout_grant(
+    access: CheckoutAccess<'_>,
     assignment_id: &str,
     cancellation: &CaptureCancellation,
     issuances: &mut Vec<ProviderCredential>,
@@ -970,13 +1082,13 @@ fn renew_preparation_grant(
     {
         return Ok(());
     }
-    let replacement = broker
+    let replacement = access
         .issue(assignment_id, cancellation)
         .map_err(map_broker_failure)?;
     let matches_origin = replacement.repository_url == *repository_url
         && replacement.canonical_repository_url == *canonical_origin;
     if !matches_origin {
-        if let Err(error) = broker.revoke_preparation(assignment_id, &replacement.token.0) {
+        if let Err(error) = access.retire(assignment_id, &replacement) {
             revocation_failure.get_or_insert(error);
         }
         return Err(MaterializationFailure::AssignmentFenced);
@@ -1068,9 +1180,9 @@ fn map_broker_failure(failure: CredentialBrokerFailure) -> MaterializationFailur
         CredentialBrokerFailure::RepositoryUnavailable => {
             MaterializationFailure::RepositoryUnavailable
         }
-        CredentialBrokerFailure::Unavailable | CredentialBrokerFailure::InvalidResponse => {
-            MaterializationFailure::ProviderUnavailable
-        }
+        CredentialBrokerFailure::Unavailable
+        | CredentialBrokerFailure::Unreachable
+        | CredentialBrokerFailure::InvalidResponse => MaterializationFailure::ProviderUnavailable,
     }
 }
 
@@ -1079,7 +1191,7 @@ fn verify_remote_object_format(
     environment: &EnvironmentSnapshot,
     private_root: &Path,
     repository_url: &str,
-    git: &mut PreparationGit<'_>,
+    git: &mut CheckoutGit<'_>,
 ) -> Result<(), MaterializationFailure> {
     let mut captured = tempfile::tempfile_in(private_root)
         .map_err(|_| MaterializationFailure::EnvironmentUnavailable)?;
@@ -1122,7 +1234,7 @@ fn clone_repository(
     root: &Path,
     environment: &EnvironmentSnapshot,
     repository_url: &str,
-    git: &mut PreparationGit<'_>,
+    git: &mut CheckoutGit<'_>,
 ) -> Result<(), MaterializationFailure> {
     let status = git.run(
         root,
@@ -1149,7 +1261,7 @@ fn clone_repository(
 fn fetch_pinned_commit(
     root: &Path,
     environment: &EnvironmentSnapshot,
-    git: &mut PreparationGit<'_>,
+    git: &mut CheckoutGit<'_>,
     request: &MaterializationRequest,
 ) -> Result<(), MaterializationFailure> {
     let commit_oid = &request.commit_oid;
@@ -1171,12 +1283,15 @@ fn fetch_pinned_commit(
     if status.success() {
         return Ok(());
     }
+    let CheckoutAccess::Preparation(broker) = git.access else {
+        // Only preparation can query commit availability. The active lease still
+        // refuses to continue unless it materializes and verifies the exact pin.
+        return Err(MaterializationFailure::ProviderUnavailable);
+    };
     let availability = if request.definition_role {
-        git.broker
-            .definition_commit_availability(git.assignment_id, git.cancellation)
+        broker.definition_commit_availability(git.assignment_id, git.cancellation)
     } else {
-        git.broker
-            .commit_availability(git.assignment_id, git.cancellation)
+        broker.commit_availability(git.assignment_id, git.cancellation)
     }
     .map_err(map_broker_failure)?;
     match availability {
@@ -1192,9 +1307,9 @@ fn fetch_pinned_commit(
 // Renew while the child runs and atomically swap only the private askpass
 // token; neither its command line nor the origin changes. The process group
 // stops on a broker, fence, or timeout failure.
-struct PreparationGit<'a> {
+struct CheckoutGit<'a> {
     askpass: &'a mut EphemeralAskpass,
-    broker: &'a dyn SourceCredentialBroker,
+    access: CheckoutAccess<'a>,
     assignment_id: &'a str,
     issuances: &'a mut Vec<ProviderCredential>,
     canonical_origin: &'a Option<Arc<str>>,
@@ -1202,7 +1317,7 @@ struct PreparationGit<'a> {
     cancellation: &'a CaptureCancellation,
 }
 
-impl PreparationGit<'_> {
+impl CheckoutGit<'_> {
     fn run(
         &mut self,
         root: &Path,
@@ -1245,8 +1360,8 @@ impl PreparationGit<'_> {
                 .ok_or(MaterializationFailure::ProviderUnavailable)?
                 .repository_url
                 .clone();
-            renew_preparation_grant(
-                self.broker,
+            renew_checkout_grant(
+                self.access,
                 self.assignment_id,
                 self.cancellation,
                 self.issuances,
@@ -3765,6 +3880,49 @@ mod tests {
             &test_server::broker_headers(additional_headers, body),
             body,
         );
+    }
+
+    #[test]
+    fn workflow_git_broker_classifies_outages_and_refusals() {
+        use CredentialBrokerFailure::*;
+        let dependency = r#"{"schemaVersion":1,"reason":"repository_unavailable"}"#;
+        for (status, body, expected) in [
+            (None, "", Unreachable),
+            (Some("500 Internal Server Error"), "", Unreachable),
+            (Some("502 Bad Gateway"), "", Unreachable),
+            (Some("504 Gateway Timeout"), "", Unreachable),
+            (Some("429 Too Many Requests"), "", Unreachable),
+            (Some("409 Conflict"), "", Fenced),
+            (
+                Some("424 Failed Dependency"),
+                dependency,
+                RepositoryUnavailable,
+            ),
+            (Some("400 Bad Request"), "", Unavailable),
+            (Some("404 Not Found"), "", Unavailable),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let endpoint = Url::parse(&format!("ws://{address}/v1/runner/connect")).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_source_broker_request(&mut stream);
+                match status {
+                    Some("502 Bad Gateway") => {
+                        test_server::write_response(&mut stream, "502 Bad Gateway", "", "");
+                    }
+                    Some(status) => write_source_broker_response(&mut stream, status, "", body),
+                    None => {}
+                }
+            });
+            let broker = http_source_broker(&endpoint);
+            let result = broker.issue_workflow_git(
+                "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
+                &CaptureCancellation::default(),
+            );
+            server.join().unwrap();
+            assert_eq!(result.err(), Some(expected), "status: {status:?}");
+        }
     }
 
     #[test]

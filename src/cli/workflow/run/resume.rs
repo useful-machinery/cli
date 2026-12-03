@@ -6,17 +6,21 @@ use serde::Serialize;
 use useful_execution::{
     AdmittedWorkflow, CONTROL_WITHDRAW, CancellationSource, ContinuationDefinitionMode,
     ContinuationEdgeV1, ContinuationReasonV1, ControlsLock, LocalAttemptOwner,
-    LocalContinuationOpen, LocalRetryBeginError, PendingLocalContinuation, ResolvedBy,
-    ResolvedInputs, ResolvedWorkflow, RunState, UntestedHarnessAdvisory, ValidatedTree,
-    WITHDRAWN_OUTCOME, WaitInspection, WaitProbe, WaitRecord, WorkflowRunOutput,
-    WorkflowRunPresentationResult, acquire_local_continuation_bridged,
-    admit_local_continuation_workflow, await_begin_gate, inspect_wait, latest_child_run,
-    normalize_terminal_path, normalize_terminal_scalar, positioned_element, read_local_run_status,
-    resolve_workflow_file_with_agent_profiles, superseded_rejection_message,
+    LocalContinuationOpen, LocalRetryBeginError, LocalRunDirectoryError, PendingLocalContinuation,
+    ResolvedBy, ResolvedInputs, ResolvedWorkflow, RetainedWorkspace, RunState,
+    UntestedHarnessAdvisory, ValidatedTree, WITHDRAWN_OUTCOME, WaitInspection, WaitKind, WaitProbe,
+    WaitRecord, WorkflowRunOutput, WorkflowRunPresentationResult,
+    acquire_local_continuation_bridged, admit_local_continuation_workflow, await_begin_gate,
+    dispatched_child_run, inspect_wait, normalize_terminal_path, normalize_terminal_scalar,
+    positioned_element, read_local_run_status, resolve_workflow_file_with_agent_profiles,
+    superseded_rejection_message,
 };
 
+use super::child_recovery::Unprepared;
 use super::cloud_api::RunWaitArgs;
-use super::create::{ChildLaunchEnvironment, ChildRecovery, ExecutionLeaf};
+use super::create::{
+    ChildLaunchEnvironment, ChildRecoveries, ChildRecovery, ChildReplayVisits, ExecutionLeaf,
+};
 use super::target::{Found, RunArg};
 use crate::cli::context::OrgArgs;
 use crate::cli::{HttpOptions, PrincipalAuthenticationArgs};
@@ -32,6 +36,8 @@ For a Cloud run the command asks Cloud to continue the run under its own definit
 const COMMAND: &str = "useful workflow run resume";
 const RETRY_COMMAND: &str = "useful workflow run retry";
 const UPGRADE_COMMAND: &str = "useful workflow run upgrade";
+const EXECUTION_ROOT_UNAVAILABLE: &str = "continuation_execution_root_unavailable";
+const EXECUTION_ROOT_REMEDY: &str = "The required workspace is missing. Continue with --execution-root NEW --handover and supply the original starting files in NEW.";
 
 /// The command a continuation's own documents name.
 pub(super) fn command_name(leaf: ExecutionLeaf) -> &'static str {
@@ -68,6 +74,13 @@ pub(super) enum Begun<P> {
     Withdrawn(Box<P>),
 }
 
+/// The attempt that replayed a wait and the continuation selected by its resolution.
+pub(super) struct ReplayedWait {
+    pub(super) attempt_number: u64,
+    pub(super) target: String,
+    pub(super) reason: ContinuationReasonV1,
+}
+
 /// What the continuation starts from.
 enum Selection {
     /// `--from`, as named.
@@ -78,12 +91,15 @@ enum Selection {
         wait: String,
         target: String,
         reason: ContinuationReasonV1,
+        kind: WaitKind,
     },
     /// A wait a `control.withdraw` resolved.
     Withdraw { wait: String },
     /// A backward or limited edge the prior attempt took: continue at its target once the
     /// run's latest attempt still ended `continued` on it.
     Edge(ContinuationEdgeV1),
+    /// A settled root wait whose recorded resolution can be replayed without probing a wait.
+    ReplayedWait(ReplayedWait),
     /// A run whose process died while it ran.
     Abandoned,
     /// An ended run `retry` continues with neither `--from` nor `--all`: from the stage it
@@ -125,7 +141,7 @@ pub(super) struct Command {
     #[arg(
         long,
         requires = "execution_root",
-        help = "Continue only if the selected work can run without the previous execution root"
+        help = "Continue without the files earlier attempts left in the previous execution root"
     )]
     handover: bool,
     #[command(flatten)]
@@ -157,10 +173,8 @@ impl Command {
         let run_directory = match found {
             Found::Home(run_directory) => run_directory,
             Found::Cloud(run) => {
-                if self.handover {
-                    return Err(super::handover::local_option_on_cloud());
-                }
                 if let Some(option) = [
+                    self.handover.then_some("--handover"),
                     self.workflow.as_ref().map(|_| "--workflow"),
                     self.execution_root.as_ref().map(|_| "--execution-root"),
                 ]
@@ -192,7 +206,6 @@ impl Command {
                         wait: false,
                         timeout: None,
                     },
-                    None,
                 );
             }
         };
@@ -245,12 +258,31 @@ pub(super) struct Continuation {
 /// `continued` attempt took, reporting a held wait unchanged, and for `retry` from the stage an
 /// ended run stood at; with them, from the steps `retry --from` names. `useful workflow run
 /// retry` on a repair wait continues through here once it recorded its control, and the attempt
-/// loop continues here from the edge an attempt ended `continued` on, so every command chains.
+/// loop continues from an edge or replayed wait, so every command chains.
 pub(super) async fn continue_run(
     continuation: Continuation,
     config: useful_execution::PresentationConfig,
     cancellation: CancellationSource,
     signal_task: super::create::SignalObservation,
+) -> super::super::super::CommandResult {
+    continue_selected_run(
+        continuation,
+        config,
+        cancellation,
+        signal_task,
+        None,
+        ChildRecoveries::default(),
+    )
+    .await
+}
+
+pub(super) async fn continue_selected_run(
+    continuation: Continuation,
+    config: useful_execution::PresentationConfig,
+    cancellation: CancellationSource,
+    signal_task: super::create::SignalObservation,
+    replayed_wait: Option<ReplayedWait>,
+    remaining_recoveries: ChildRecoveries,
 ) -> super::super::super::CommandResult {
     let Continuation {
         run_directory,
@@ -266,7 +298,7 @@ pub(super) async fn continue_run(
     let _journal = signal_task.watch(&run_directory);
     // A successor whose move did not finish is settled before anything else; an edge
     // continuation chains inside the process that already settled it.
-    if edge.is_none() {
+    if edge.is_none() && replayed_wait.is_none() {
         let lineage_directory = run_directory.clone();
         match super::create::blocking_operation(move || {
             super::successor::reconcile(&lineage_directory)
@@ -309,7 +341,9 @@ pub(super) async fn continue_run(
             }
         }
     }
-    let selection = if let Some(edge) = edge {
+    let selection = if let Some(replayed_wait) = replayed_wait {
+        Selection::ReplayedWait(replayed_wait)
+    } else if let Some(edge) = edge {
         Selection::Edge(edge)
     } else if from_steps.is_empty() {
         match probe(config.clone(), &run_directory, leaf).await {
@@ -357,13 +391,45 @@ pub(super) async fn continue_run(
             return Err(anyhow::Error::new(error).into());
         }
     };
+    let selection = match selection {
+        Selection::Abandoned => match pending.replayed_wait() {
+            Ok(Some((target, reason))) => Selection::ReplayedWait(ReplayedWait {
+                attempt_number: pending.prior_attempt_number(),
+                target,
+                reason,
+            }),
+            Ok(None) => Selection::Abandoned,
+            Err(error) => return fail_with_error(pending, &signal_task, error.into()),
+        },
+        Selection::ReplayedWait(replayed) => {
+            let current = match pending.replayed_wait() {
+                Ok(current) => current,
+                Err(error) => return diagnose_continuation(pending, &signal_task, error),
+            };
+            if pending.prior_attempt_number() != replayed.attempt_number
+                || !current.is_some_and(|(target, reason)| {
+                    target == replayed.target && reason == replayed.reason
+                })
+            {
+                let result = refusal(
+                    &config,
+                    leaf,
+                    &pending,
+                    "wait_changed",
+                    "The run's latest attempt changed while the command inspected it; run the command again.",
+                );
+                return reject_continuation(pending, &signal_task, result);
+            }
+            Selection::ReplayedWait(replayed)
+        }
+        selection => selection,
+    };
+    let chained = matches!(selection, Selection::Edge(_) | Selection::ReplayedWait(_));
     // A withdrawal no process honored over the run's open latest attempt ends the run `withdrawn`
     // without another attempt, as `cancel` of the waiting run would, whatever the continuation
     // starts from; settling the attempt for one would spend it. An edge continuation begins the
     // chained attempt, which honors it at its first step boundary.
-    if !matches!(selection, Selection::Edge(_))
-        && matches!(pending.withdrawal_unhonored(), Ok(true))
-    {
+    if !chained && matches!(pending.withdrawal_unhonored(), Ok(true)) {
         return end_continuation_withdrawn(pending, &signal_task, &config, leaf, |pending| {
             pending.end_running(WITHDRAWN_OUTCOME)
         })
@@ -399,7 +465,7 @@ pub(super) async fn continue_run(
             )
             .await;
         }
-        Selection::Wait { target, reason, .. } => (vec![target.clone()], *reason),
+        Selection::Wait { target, reason, .. } => (pending.wait_restart(target), *reason),
         Selection::Edge(edge) if !still_continues(&pending, edge) => {
             let result = refusal(
                 &config,
@@ -411,6 +477,7 @@ pub(super) async fn continue_run(
             return reject_continuation(pending, &signal_task, result);
         }
         Selection::Edge(edge) => (vec![edge.target.clone()], ContinuationReasonV1::Edge),
+        Selection::ReplayedWait(replayed) => (vec![replayed.target.clone()], replayed.reason),
         Selection::Abandoned => match pending.abandoned_steps().as_slice() {
             [step] => (vec![step.clone()], ContinuationReasonV1::Resume),
             _ => {
@@ -440,84 +507,37 @@ pub(super) async fn continue_run(
             (steps, ContinuationReasonV1::Resume)
         }
     };
-    // The child run the abandoned step left, for a fan-out that of the element the run's
-    // `position` names, is adopted or retried, a nested run's retry settled by its record
-    // once the run is admitted; a repair retry, or a host wait's resolution, adopts the child
-    // an independent repair completed.
-    let child_recovery = match (&selection, from.as_slice()) {
-        (Selection::Abandoned, [step]) => {
-            let run_directory = pending.run_directory().to_owned();
-            let step = step.clone();
-            // An element whose child was never created runs afresh.
-            let latest = tokio::task::spawn_blocking(move || {
-                let latest = latest_child_run(&run_directory, &step)?;
-                let fresh = match latest {
-                    Some(_) => None,
-                    None => positioned_element(&run_directory, &step)?,
-                };
-                Ok::<_, useful_execution::LocalRunDirectoryError>((step, latest, fresh))
-            })
-            .await;
-            match latest {
-                Ok(Ok((step, Some((directory, RunState::Exited, item)), _))) => {
-                    Some(ChildRecovery::Adopt {
-                        step,
-                        item,
-                        directory,
-                    })
-                }
-                Ok(Ok((
-                    step,
-                    Some((directory, RunState::Running | RunState::Waiting, item)),
-                    _,
-                ))) => Some(ChildRecovery::Retry {
-                    step,
-                    item,
-                    directory,
-                }),
-                Ok(Ok((step, None, Some(item)))) => Some(ChildRecovery::Fresh {
-                    step,
-                    item: Some(item),
-                }),
-                Ok(Ok((_, None, None))) => None,
-                Ok(Err(_)) | Err(_) => {
-                    return fail_continuation(
-                        pending,
-                        &signal_task,
-                        "read the abandoned step's child run",
-                    );
-                }
-            }
-        }
-        (
-            Selection::Wait {
-                reason: ContinuationReasonV1::Retry | ContinuationReasonV1::Host,
-                ..
-            },
-            [step],
-        ) if replacement_workflow.is_none()
-            && matches!(leaf, ExecutionLeaf::Resume | ExecutionLeaf::Retry) =>
-        {
-            match repaired_child(&pending, step) {
-                Ok(recovery) => recovery,
-                Err(error) => return fail_with_error(pending, &signal_task, error),
-            }
-        }
-        _ => None,
-    };
     // A run admitted from a tree continues only from an unchanged copy.
-    let (pending, verified) = match tokio::task::spawn_blocking(move || {
-        let verified = pending.verify_tree_copy();
-        (pending, verified)
-    })
-    .await
-    {
-        Ok(verified) => verified,
-        Err(_) => {
-            signal_task.abort();
-            return Err(anyhow::anyhow!("verify local workflow tree copy").into());
+    let check_inherited_workspace = handover || execution_root.is_none();
+    let (mut pending, verified, inherited_workspace) =
+        match tokio::task::spawn_blocking(move || {
+            let verified = pending.verify_tree_copy();
+            let inherited_workspace = if check_inherited_workspace {
+                pending.inherited_workspace()
+            } else {
+                Ok(None)
+            };
+            (pending, verified, inherited_workspace)
+        })
+        .await
+        {
+            Ok(verified) => verified,
+            Err(_) => {
+                signal_task.abort();
+                return Err(anyhow::anyhow!("verify local workflow tree copy").into());
+            }
+        };
+    if chained {
+        pending.follow_stage_edge();
+    } else if matches!(selection, Selection::Abandoned) {
+        pending.continue_interrupted_visit();
+    } else if let Selection::Wait { target, .. } = &selection {
+        match pending.wait() {
+            Ok(Some(wait)) => pending.follow_stage_wait(&wait, target),
+            Ok(None) => return fail_continuation(pending, &signal_task, "read the resolved wait"),
+            Err(error) => return diagnose_continuation(pending, &signal_task, error),
         }
-    };
+    }
     let tree = match verified {
         None => None,
         Some(Ok(tree)) => Some(tree),
@@ -529,6 +549,10 @@ pub(super) async fn continue_run(
                 );
             return reject_continuation(pending, &signal_task, result);
         }
+    };
+    let inherited_workspace = match inherited_workspace {
+        Ok(workspace) => workspace,
+        Err(error) => return diagnose_continuation(pending, &signal_task, error),
     };
     let tree_copy = pending.tree_copy().map(|(copy_root, _)| copy_root);
     let original_root = pending.previous_definition().source.source_root.clone();
@@ -569,84 +593,268 @@ pub(super) async fn continue_run(
     } else {
         pending.previous_definition().clone()
     };
-    let selection_edge = selection;
     let explicit_root = execution_root.is_some();
-    let candidate = ContinuationCandidate {
-        inputs: pending.candidate_inputs(&workflow),
-        workflow: &workflow,
-        from: &from,
-        execution_root: execution_root.unwrap_or_else(|| pending.prior_execution_root().to_owned()),
-        handover,
-        tree,
-    };
-    let (admitted, untested_advisories) =
-        match admit_continuation(&pending, candidate, &cancellation, (&config, leaf)).await {
-            Ok(admitted) => admitted,
-            Err(Unadmitted::Rejected(result)) => {
-                return reject_continuation(pending, &signal_task, result);
-            }
-            Err(Unadmitted::Failed(message)) => {
-                return fail_continuation(pending, &signal_task, message);
-            }
+    let mut execution_root =
+        execution_root.unwrap_or_else(|| pending.prior_execution_root().to_owned());
+    let operator_retry = matches!(
+        selection,
+        Selection::Wait {
+            reason: ContinuationReasonV1::Retry,
+            kind: WaitKind::Repair | WaitKind::Host,
+            ..
+        }
+    );
+    let runner_managed = super::create::is_runner_managed();
+    let definition_replaced = replacement_workflow.is_some();
+    let changed_child = definition_replaced
+        && match from.as_slice() {
+            [step] => !workflow.child_work_matches(pending.previous_definition(), step),
+            _ => true,
         };
-    let admitted = match tree_copy {
-        Some(copy_root) => match super::create::bind_tree_copy(admitted, &copy_root) {
-            Ok(admitted) => admitted,
-            Err(_) => {
-                return fail_continuation(
-                    pending,
-                    &signal_task,
-                    super::create::TREE_COPY_PATH_FAILURE,
-                );
-            }
-        },
-        None => admitted,
+    let stage_entry_widened = if definition_replaced && !handover {
+        let candidate = workflow.clone();
+        let requested = from.clone();
+        let (locked, selection) = tokio::task::spawn_blocking(move || {
+            let selection = pending.select_replacement_stage_entry(&candidate, &requested);
+            (pending, selection)
+        })
+        .await
+        .map_err(anyhow::Error::new)?;
+        pending = locked;
+        match selection {
+            Ok(widened) => widened,
+            Err(error) => return diagnose_continuation(pending, &signal_task, error),
+        }
+    } else {
+        false
     };
-    super::create::write_untested_advisories(&untested_advisories);
-    if let Err(error) = pending.validate_execution_root(&admitted) {
-        return diagnose_continuation(pending, &signal_task, error);
+    let automatic_replay = !handover && !explicit_root;
+    let mut adopted_workspace = if !runner_managed && !handover && !explicit_root {
+        let prepared = async {
+            let recorded =
+                recorded_child_recovery(&selection, &from, changed_child, &pending, leaf).await?;
+            match recorded {
+                Some(recovery) => {
+                    super::child_recovery::prepare_adopted_workspace(
+                        &pending,
+                        &workflow,
+                        recovery,
+                        reason,
+                        (&config, leaf),
+                    )
+                    .await
+                }
+                None => Ok(None),
+            }
+        }
+        .await;
+        match prepared {
+            Ok(workspace) => workspace,
+            Err(error) => return reject_unprepared(pending, &signal_task, &config, leaf, error),
+        }
+    } else {
+        None
+    };
+    let uses_adopted_root = adopted_workspace.is_some();
+    if let Some(workspace) = &adopted_workspace {
+        execution_root = workspace.child.prior_execution_root().to_owned();
     }
-    // A repair wait's retry at the waiting step continues the failed child the wait names, and a
-    // wait carried from a nested run continues that nested run, verified and admitted here, under
-    // both locks, before `begin` consumes the parent's wait. An abandoned step's
-    // nested run is settled by its record, under both locks, before `begin` settles the abandoned
-    // attempt.
-    let prepared = match (child_recovery, &selection_edge) {
-        (Some(recovery @ ChildRecovery::Retry { .. }), Selection::Abandoned) => {
-            super::child_recovery::prepare_abandoned(
-                recovery,
+    let mut replaying = handover;
+    let mut retained_root_source = None;
+    if automatic_replay && !uses_adopted_root {
+        let candidate = workflow.clone();
+        let requested = from.clone();
+        let (locked, workspace) = tokio::task::spawn_blocking(move || {
+            let workspace = if definition_replaced
+                && pending.replacement_displaces_start(&candidate, &requested)
+            {
+                RetainedWorkspace::Unavailable
+            } else {
+                pending.retained_workspace(&candidate, &requested)
+            };
+            (pending, workspace)
+        })
+        .await
+        .map_err(anyhow::Error::new)?;
+        pending = locked;
+        match workspace {
+            RetainedWorkspace::Ready => (),
+            RetainedWorkspace::NeedsExecutionRoot {
+                needs_starting_source: false,
+            } if runner_managed => {
+                // The runner re-established its owned execution directory. The selected
+                // named checkout survived and remains the workspace passed to the step.
+            }
+            _ if runner_managed => {
+                return reject_unavailable_root(pending, &signal_task, &config, leaf);
+            }
+            RetainedWorkspace::Unavailable => replaying = true,
+            RetainedWorkspace::NeedsExecutionRoot {
+                needs_starting_source,
+            } => {
+                retained_root_source = Some(needs_starting_source);
+            }
+        }
+    }
+    let mut reconstructed_root = false;
+    let (admitted, mut child_recovery, handover_entry, supplied_workspace) = loop {
+        let fresh_child = if replaying {
+            match pending.select_handover(&workflow, &from).await {
+                Ok(fresh_child) => fresh_child,
+                Err(error) => return diagnose_continuation(pending, &signal_task, error),
+            }
+        } else {
+            stage_entry_widened
+        };
+        if replaying
+            && inherited_workspace.is_some()
+            && pending.replay_needs_starting_source(&workflow, &from)
+        {
+            let result = refusal(
+                &config,
+                leaf,
+                &pending,
+                EXECUTION_ROOT_UNAVAILABLE,
+                "Hand over the parent run to rebuild the child's starting workspace.",
+            );
+            return reject_continuation(pending, &signal_task, result);
+        }
+        if (replaying && !handover) || retained_root_source.is_some() {
+            let replay_workflow = workflow.clone();
+            let replay_from = from.clone();
+            let materialized = tokio::task::spawn_blocking(move || {
+                let needs_source = if replaying {
+                    pending.replay_needs_starting_source(&replay_workflow, &replay_from)
+                } else {
+                    retained_root_source == Some(true)
+                };
+                let replay = pending.materialize_workspace_replay(needs_source);
+                (pending, replay, needs_source)
+            })
+            .await
+            .map_err(anyhow::Error::new)?;
+            let (locked, replay, needs_source) = materialized;
+            pending = locked;
+            reconstructed_root = needs_source;
+            execution_root = match replay {
+                Ok(Some(root)) => root,
+                Ok(None) => return reject_unavailable_root(pending, &signal_task, &config, leaf),
+                Err(error) => return diagnose_continuation(pending, &signal_task, error),
+            };
+        }
+        let retained_workspace = if !replaying
+            && !explicit_root
+            && execution_root == pending.prior_execution_root()
+            && let Some(origin) = &inherited_workspace
+        {
+            match origin.open_child_workspace() {
+                Ok(workspace) => {
+                    execution_root = workspace.path().to_owned();
+                    Some(workspace)
+                }
+                Err(_) if automatic_replay => {
+                    replaying = true;
+                    continue;
+                }
+                Err(error) => return diagnose_continuation(pending, &signal_task, error),
+            }
+        } else {
+            None
+        };
+        let candidate = ContinuationCandidate {
+            inputs: pending.candidate_inputs(&workflow),
+            workflow: &workflow,
+            from: &from,
+            execution_root: execution_root.clone(),
+            tree: tree.clone(),
+        };
+        let (admitted, untested_advisories) =
+            match admit_continuation(&pending, candidate, &cancellation, (&config, leaf)).await {
+                Ok(admitted) => admitted,
+                Err(Unadmitted::Rejected(result)) => {
+                    return reject_continuation(pending, &signal_task, result);
+                }
+                Err(Unadmitted::Failed(message)) => {
+                    return fail_continuation(pending, &signal_task, message);
+                }
+            };
+        let admitted = match retained_workspace {
+            Some(workspace) => admitted.with_child_workspace(workspace),
+            None => admitted,
+        };
+        let admitted = match &tree_copy {
+            Some(copy_root) => match super::create::bind_tree_copy(admitted, copy_root) {
+                Ok(admitted) => admitted,
+                Err(_) => {
+                    return fail_continuation(
+                        pending,
+                        &signal_task,
+                        super::create::TREE_COPY_PATH_FAILURE,
+                    );
+                }
+            },
+            None => admitted,
+        };
+        if let Err(error) = pending.validate_execution_root(&admitted) {
+            return diagnose_continuation(pending, &signal_task, error);
+        }
+        let supplied_workspace = if explicit_root && !replaying {
+            match pending.supply_stage_workspace(&from, admitted.execution().root()) {
+                Ok(supplied) => supplied,
+                Err(error) => return diagnose_continuation(pending, &signal_task, error),
+            }
+        } else {
+            false
+        };
+        let retained_root = admitted.execution().root() == pending.prior_execution_root();
+        // The Cloud runner installs the fresh checkout at its owned workspace path.
+        if retained_root && handover && !(runner_managed && operator_retry) {
+            return reject_unavailable_root(pending, &signal_task, &config, leaf);
+        }
+        let recoveries = if let Some(workspace) = adopted_workspace.take() {
+            workspace
+                .prepare(&pending, &admitted, (&config, leaf))
+                .map(|recovery| ChildRecoveries {
+                    primary: Some(recovery),
+                    replayed: ChildReplayVisits::new(),
+                })
+        } else {
+            prepare_child_recoveries(
+                ChildSelection {
+                    selection: &selection,
+                    from: &from,
+                    fresh_child: fresh_child || reconstructed_root,
+                    replaying: replaying || stage_entry_widened,
+                    explicit_root,
+                    changed_child,
+                },
                 &pending,
                 &admitted,
                 &cancellation,
                 (&config, leaf),
             )
             .await
-        }
-        (Some(recovery), _) => Ok(Some(recovery)),
-        (None, Selection::Wait { target, reason, .. }) if replacement_workflow.is_none() => {
-            let repair = super::child_recovery::Repair {
-                parent: &pending,
-                admitted: &admitted,
-                target,
-                explicit_root,
-            };
-            super::child_recovery::prepare_wait(repair, *reason, &cancellation, (&config, leaf))
-                .await
-        }
-        (None, _) => Ok(None),
+        };
+        let child_recovery = match recoveries {
+            Ok(recovery) => recovery,
+            Err(Unprepared::RebuildRoot) if automatic_replay && !runner_managed && !replaying => {
+                replaying = true;
+                continue;
+            }
+            Err(error) => return reject_unprepared(pending, &signal_task, &config, leaf, error),
+        };
+        super::create::write_untested_advisories(&untested_advisories);
+        break (
+            admitted,
+            child_recovery,
+            widened_entry(&pending, &from),
+            supplied_workspace,
+        );
     };
-    let child_recovery = match prepared {
-        Ok(recovery) => recovery,
-        Err(super::child_recovery::Unprepared::Rejected(result)) => {
-            return reject_continuation(pending, &signal_task, result);
-        }
-        Err(super::child_recovery::Unprepared::Failed(message)) => {
-            return fail_continuation(pending, &signal_task, message);
-        }
-        Err(super::child_recovery::Unprepared::Diagnosed(error)) => {
-            return diagnose_continuation(pending, &signal_task, error);
-        }
-    };
+    if !remaining_recoveries.replayed.is_empty() {
+        child_recovery.replayed = remaining_recoveries.replayed;
+    }
+    child_recovery.primary = child_recovery.primary.or(remaining_recoveries.primary);
     let definition_mode = if replacement_workflow.is_some() {
         ContinuationDefinitionMode::Replaced
     } else if run_definition {
@@ -668,20 +876,21 @@ pub(super) async fn continue_run(
     // An attempt a resolved wait starts, whatever resolved it and a successor's carried wait
     // included, continues from that wait and keeps it when an interruption stops it before any
     // step has started; `--from`, an edge and an abandoned run start from none.
-    let mut pending = pending;
-    if matches!(selection_edge, Selection::Wait { .. }) {
+    if matches!(selection, Selection::Wait { .. }) {
         pending.keep_resolved_wait();
     }
-    let taken_edge = match selection_edge {
+    let taken_edge = match selection {
         Selection::Edge(edge) => Some(edge),
         _ => None,
     };
-    // Unless it continues an edge, the attempt begins under the controls lock only once no
+    // Unless it chains from the preceding attempt, it begins under the controls lock only once no
     // withdrawal is unhonored over the run, one recorded since the check above included;
     // otherwise the continuation is handed back to end the run `withdrawn`.
-    let edge_continuation = taken_edge.is_some();
     let begun = tokio::task::spawn_blocking(move || {
-        let controls = if edge_continuation {
+        let retain_source = (handover || supplied_workspace)
+            && !runner_managed
+            && pending.replay_needs_starting_source(admitted_for_begin.workflow(), &from);
+        let controls = if chained {
             None
         } else {
             // A test seam before the controls lock; nothing outside `test-fixtures`.
@@ -699,9 +908,12 @@ pub(super) async fn continue_run(
             definition_mode,
             reason,
             taken_edge,
-        );
+        )?;
+        if retain_source {
+            owned.retain_handover_source(&admitted_for_begin)?;
+        }
         drop(controls);
-        owned.map(|owned| Begun::Owned(Box::new(owned)))
+        Ok::<_, LocalRunDirectoryError>(Begun::Owned(Box::new(owned)))
     })
     .await
     .map_err(anyhow::Error::new)?
@@ -732,6 +944,8 @@ pub(super) async fn continue_run(
             serde_json::to_writer(&mut stderr, &event).map_err(anyhow::Error::new)?;
             writeln!(stderr).map_err(anyhow::Error::new)?;
         } else {
+            let start =
+                handover_entry.map_or_else(String::new, |step| format!("start at {step}, "));
             let revalidated = record.revalidated_steps();
             let revalidate = if revalidated.is_empty() {
                 String::new()
@@ -746,11 +960,27 @@ pub(super) async fn continue_run(
             };
             writeln!(
                 stderr,
-                "Continuation attempt {attempt_number}: reexecute [{}], inherit [{}]{revalidate}{rebuild}",
+                "Continuation attempt {attempt_number}: {start}reexecute [{}], inherit [{}]{revalidate}{rebuild}",
                 record.reexecuted_steps().join(", "),
                 record.inherited_step_ids().collect::<Vec<_>>().join(", ")
             )
             .map_err(anyhow::Error::new)?;
+            // The JSON event names the root in its continuation record.
+            if uses_adopted_root {
+                writeln!(
+                    stderr,
+                    "Attempt {attempt_number} uses the adopted child's separate execution root at {}",
+                    normalize_terminal_path(&execution_root)
+                )
+                .map_err(anyhow::Error::new)?;
+            } else if reconstructed_root {
+                writeln!(
+                    stderr,
+                    "Attempt {attempt_number} uses a separate execution root reconstructed from the run's starting files at {}",
+                    normalize_terminal_path(&execution_root)
+                )
+                .map_err(anyhow::Error::new)?;
+            }
         }
         stderr.flush().map_err(anyhow::Error::new)?;
     }
@@ -771,6 +1001,298 @@ pub(super) async fn continue_run(
         child_recovery,
     )
     .await
+}
+
+fn widened_entry(pending: &PendingLocalContinuation, from: &[String]) -> Option<String> {
+    match pending.effective_from_steps(from) {
+        [entry] if from != std::slice::from_ref(entry) => Some(entry.clone()),
+        _ => None,
+    }
+}
+
+fn reject_unavailable_root(
+    pending: PendingLocalContinuation,
+    signal_task: &super::create::SignalObservation,
+    config: &useful_execution::PresentationConfig,
+    leaf: ExecutionLeaf,
+) -> super::super::super::CommandResult {
+    let result = refusal(
+        config,
+        leaf,
+        &pending,
+        EXECUTION_ROOT_UNAVAILABLE,
+        EXECUTION_ROOT_REMEDY,
+    );
+    reject_continuation(pending, signal_task, result)
+}
+
+fn reject_unprepared(
+    pending: PendingLocalContinuation,
+    signal_task: &super::create::SignalObservation,
+    config: &useful_execution::PresentationConfig,
+    leaf: ExecutionLeaf,
+    error: Unprepared,
+) -> super::super::super::CommandResult {
+    match error {
+        Unprepared::Rejected(result) => reject_continuation(pending, signal_task, result),
+        Unprepared::InvalidDispatchedChild => {
+            let result = refusal(
+                config,
+                leaf,
+                &pending,
+                super::child_recovery::REFUSAL_CODE,
+                "The recorded child does not belong to the waiting stage and element.",
+            );
+            reject_continuation(pending, signal_task, result)
+        }
+        Unprepared::Failed(message) => fail_continuation(pending, signal_task, message),
+        Unprepared::Diagnosed(error) => diagnose_continuation(pending, signal_task, error),
+        Unprepared::Operational(error) => fail_with_error(pending, signal_task, error),
+        Unprepared::UnavailableRoot | Unprepared::RebuildRoot => {
+            reject_unavailable_root(pending, signal_task, config, leaf)
+        }
+    }
+}
+
+struct ChildSelection<'a> {
+    selection: &'a Selection,
+    from: &'a [String],
+    fresh_child: bool,
+    replaying: bool,
+    explicit_root: bool,
+    changed_child: bool,
+}
+
+async fn prepare_child_recoveries(
+    child: ChildSelection<'_>,
+    pending: &PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<ChildRecoveries, Unprepared> {
+    let repair_target = match child.selection {
+        Selection::Wait {
+            target,
+            kind: WaitKind::Repair | WaitKind::Host,
+            reason: ContinuationReasonV1::Retry,
+            ..
+        } if child.replaying => Some(target.as_str()),
+        _ => None,
+    };
+    let replayed = if child.replaying {
+        super::child_recovery::prepare_replay_visits(
+            pending,
+            admitted,
+            child.from,
+            repair_target,
+            cancellation,
+            output,
+        )
+        .await?
+    } else {
+        ChildReplayVisits::new()
+    };
+    let primary = prepare_child_recovery(child, pending, admitted, cancellation, output).await?;
+    Ok(ChildRecoveries { primary, replayed }.queue_waiting_child(repair_target))
+}
+
+async fn prepare_child_recovery(
+    child: ChildSelection<'_>,
+    pending: &PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<Option<ChildRecovery>, Unprepared> {
+    let ChildSelection {
+        selection,
+        from,
+        fresh_child,
+        replaying,
+        explicit_root,
+        changed_child,
+    } = child;
+    if fresh_child {
+        // Earlier elements may have written files needed at this element's entry.
+        let (step, item) = match (selection, from) {
+            (Selection::Abandoned, [step]) => {
+                let directory = pending.run_directory().to_owned();
+                let named = step.clone();
+                let item =
+                    tokio::task::spawn_blocking(move || positioned_element(&directory, &named))
+                        .await
+                        .map_err(|_| {
+                            Unprepared::Failed("read the abandoned step's fan-out element")
+                        })?
+                        .map_err(Unprepared::Diagnosed)?;
+                (step, item)
+            }
+            (
+                Selection::Wait {
+                    target,
+                    reason: ContinuationReasonV1::Retry,
+                    kind: WaitKind::Repair | WaitKind::Host,
+                    ..
+                },
+                _,
+            ) => {
+                if !changed_child && from == std::slice::from_ref(target) {
+                    let repair = super::child_recovery::Repair {
+                        parent: pending,
+                        admitted,
+                        target,
+                        explicit_root,
+                        replaying_workspace: true,
+                        deferred_inputs: pending.effective_from_steps(from) != from,
+                    };
+                    if let Some(recovery) = super::child_recovery::prepare_wait(
+                        repair,
+                        ContinuationReasonV1::Retry,
+                        cancellation,
+                        output,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(recovery));
+                    }
+                }
+                let wait = pending.wait().map_err(Unprepared::Diagnosed)?;
+                let item = wait.as_ref().and_then(|wait| {
+                    wait.fan_out_element()
+                        .and_then(|(step, item)| (step == target).then_some(item))
+                });
+                (target, item)
+            }
+            _ => return Ok(None),
+        };
+        return Ok(item.filter(|item| *item > 1).map(|_| ChildRecovery::Fresh {
+            step: step.clone(),
+            item: Some(1),
+        }));
+    }
+    let child_recovery =
+        recorded_child_recovery(selection, from, changed_child, pending, output.1).await?;
+    if let Some(recovery) = child_recovery.as_ref()
+        && !super::create::is_runner_managed()
+        && super::child_recovery::adopts_separate_shared_root(
+            pending,
+            recovery,
+            admitted.execution().root(),
+        )
+        .await?
+    {
+        // An explicit alternate checkout keeps the normal fresh-stage semantics.
+        return if explicit_root && admitted.execution().root() != pending.prior_execution_root() {
+            Ok(None)
+        } else {
+            Err(Unprepared::UnavailableRoot)
+        };
+    }
+    // A repair or host wait can continue the failed child it names. A wait carried from a nested
+    // run continues that run, verified and admitted here under both locks before `begin` consumes
+    // the parent's wait. An abandoned step's nested run is settled by its record under both locks
+    // before `begin` settles the abandoned attempt.
+    match (child_recovery, selection) {
+        (Some(recovery @ ChildRecovery::Retry { .. }), Selection::Abandoned) => {
+            super::child_recovery::prepare_abandoned(
+                recovery,
+                pending,
+                admitted,
+                cancellation,
+                output,
+            )
+            .await
+        }
+        (Some(recovery), _) => Ok(Some(recovery)),
+        (
+            None,
+            Selection::Wait {
+                target,
+                reason,
+                kind,
+                ..
+            },
+        ) if !changed_child => {
+            let repair = super::child_recovery::Repair {
+                parent: pending,
+                admitted,
+                target,
+                explicit_root,
+                replaying_workspace: replaying
+                    && matches!(kind, WaitKind::Repair | WaitKind::Host)
+                    && *reason == ContinuationReasonV1::Retry,
+                deferred_inputs: false,
+            };
+            super::child_recovery::prepare_wait(repair, *reason, cancellation, output).await
+        }
+        (None, _) => Ok(None),
+    }
+}
+
+async fn recorded_child_recovery(
+    selection: &Selection,
+    from: &[String],
+    changed_child: bool,
+    pending: &PendingLocalContinuation,
+    leaf: ExecutionLeaf,
+) -> Result<Option<ChildRecovery>, Unprepared> {
+    // The child run the abandoned step left, for a fan-out that of the element the run's
+    // `position` names, is adopted or retried, a nested run's retry settled by its record
+    // once the run is admitted; a repair retry, or a host wait's resolution, adopts the child
+    // an independent repair completed.
+    Ok(match (selection, from) {
+        (Selection::Abandoned, [step]) if !changed_child => {
+            let run_directory = pending.run_directory().to_owned();
+            let step = step.clone();
+            // An element whose child was never created runs afresh.
+            let latest = tokio::task::spawn_blocking(move || {
+                let latest = dispatched_child_run(&run_directory, &step)?;
+                let fresh = match latest {
+                    Some(_) => None,
+                    None => positioned_element(&run_directory, &step)?,
+                };
+                Ok::<_, useful_execution::LocalRunDirectoryError>((step, latest, fresh))
+            })
+            .await;
+            match latest {
+                Ok(Ok((step, Some((directory, RunState::Exited, item)), _))) => {
+                    Some(ChildRecovery::Adopt {
+                        step,
+                        item,
+                        directory,
+                        verified: None,
+                        replay: false,
+                    })
+                }
+                Ok(Ok((
+                    step,
+                    Some((directory, RunState::Running | RunState::Waiting, item)),
+                    _,
+                ))) => Some(ChildRecovery::Retry {
+                    step,
+                    item,
+                    directory,
+                }),
+                Ok(Ok((step, None, Some(item)))) => Some(ChildRecovery::Fresh {
+                    step,
+                    item: Some(item),
+                }),
+                Ok(Ok((_, None, None))) => None,
+                Ok(Err(_)) | Err(_) => {
+                    return Err(Unprepared::Failed("read the abandoned step's child run"));
+                }
+            }
+        }
+        (
+            Selection::Wait {
+                reason: ContinuationReasonV1::Retry | ContinuationReasonV1::Host,
+                ..
+            },
+            [step],
+        ) if !changed_child && matches!(leaf, ExecutionLeaf::Resume | ExecutionLeaf::Retry) => {
+            repaired_child(pending, step)?
+        }
+        _ => None,
+    })
 }
 
 enum Probed {
@@ -835,14 +1357,15 @@ async fn probe(
         } if control.event == CONTROL_WITHDRAW => {
             Ok(Probed::Continue(Selection::Withdraw { wait: wait.id() }))
         }
-        // An observed external event continues at the wait's `then`, with reason `host`
-        // when the host condition observed it.
+        // An observed external event continues at the wait's `then`. The host condition has
+        // reason `host`; a credential reset or another external event uses `resume`.
         WaitInspection::Satisfied {
             wait,
             by: ResolvedBy::External(_),
         } => Ok(Probed::Continue(Selection::Wait {
             wait: wait.id(),
             target: wait.then.clone(),
+            kind: wait.kind,
             reason: if wait.kind == useful_execution::WaitKind::Host {
                 ContinuationReasonV1::Host
             } else {
@@ -867,6 +1390,7 @@ async fn probe(
                 wait: wait.id(),
                 target,
                 reason,
+                kind: wait.kind,
             }))
         }
         WaitInspection::Continued { edge } => Ok(Probed::Continue(Selection::Edge(edge))),
@@ -949,11 +1473,13 @@ pub(super) fn still_waits(pending: &PendingLocalContinuation, wait: &str) -> boo
 fn repaired_child(
     pending: &PendingLocalContinuation,
     step: &str,
-) -> anyhow::Result<Option<ChildRecovery>> {
-    let Some(wait) = pending.wait()? else {
+) -> Result<Option<ChildRecovery>, Unprepared> {
+    let Some(wait) = pending.wait().map_err(Unprepared::Diagnosed)? else {
         return Ok(None);
     };
-    let control = pending.resolving_control(&wait)?;
+    let control = pending
+        .resolving_control(&wait)
+        .map_err(Unprepared::Diagnosed)?;
     adopted_repair(pending, step, &wait, control)
 }
 
@@ -966,7 +1492,7 @@ pub(super) fn adopted_repair(
     step: &str,
     wait: &useful_execution::WaitRecord,
     control: Option<useful_execution::ControlEvent>,
-) -> anyhow::Result<Option<ChildRecovery>> {
+) -> Result<Option<ChildRecovery>, Unprepared> {
     let host = wait.kind == useful_execution::WaitKind::Host;
     if !(host || wait.kind == useful_execution::WaitKind::Repair)
         || wait.then != step
@@ -987,9 +1513,12 @@ pub(super) fn adopted_repair(
     if !retried {
         return Ok(None);
     }
-    let Some((directory, RunState::Exited, item)) =
-        latest_child_run(pending.run_directory(), step)?
-    else {
+    let child =
+        dispatched_child_run(pending.run_directory(), step).map_err(|error| match error {
+            LocalRunDirectoryError::StateInvalid => Unprepared::InvalidDispatchedChild,
+            error => Unprepared::Diagnosed(error),
+        })?;
+    let Some((directory, RunState::Exited, item)) = child else {
         return Ok(None);
     };
     if wait
@@ -1002,17 +1531,20 @@ pub(super) fn adopted_repair(
         return Ok(None);
     }
     let child = read_local_run_status(&directory).map_err(|error| {
-        anyhow::anyhow!(
+        Unprepared::Operational(anyhow::anyhow!(
             "inspect repaired child {}: {}: {}",
             directory.display(),
             error.code.as_str(),
             error.code.message()
-        )
+        ))
     })?;
     if !matches!(
         child.recovery,
         useful_execution::LocalRecoveryStatus::Settled
-    ) || !child.status_state.succeeded_after(&wait.since)?
+    ) || !child
+        .status_state
+        .succeeded_after(&wait.since)
+        .map_err(|error| Unprepared::Operational(error.into()))?
     {
         return Ok(None);
     }
@@ -1020,6 +1552,8 @@ pub(super) fn adopted_repair(
         step: step.to_owned(),
         item,
         directory,
+        verified: None,
+        replay: false,
     }))
 }
 
@@ -1093,7 +1627,6 @@ pub(super) struct ContinuationCandidate<'a> {
     pub(super) from: &'a [String],
     pub(super) inputs: ResolvedInputs,
     pub(super) execution_root: PathBuf,
-    pub(super) handover: bool,
     pub(super) tree: Option<ValidatedTree>,
 }
 
@@ -1131,19 +1664,9 @@ pub(super) async fn admit_continuation_in(
         from,
         inputs,
         execution_root,
-        handover,
         tree,
     } = candidate;
-    let mut selection = pending.partition(workflow, from);
-    if handover && let Ok(partition) = &selection {
-        let violations = pending
-            .handover_violations(workflow, partition)
-            .await
-            .map_err(|_| Unadmitted::Failed("check execution root requirements for handover"))?;
-        if !violations.is_empty() {
-            selection = Err(violations);
-        }
-    }
+    let selection = pending.partition(workflow, from);
     let input_admission_failures =
         useful_execution::local_continuation_input_failures(workflow, &inputs);
     // Graph selection is independent of predecessor dispositions. Continue collecting

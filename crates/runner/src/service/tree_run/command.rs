@@ -1,6 +1,6 @@
 //! The `useful` commands a tree run supervises: `useful workflow definition publish` into the
 //! run-scoped home, `useful workflow run create` and `useful workflow run resume` under the
-//! assignment's lease, `useful workflow run cancel` when the assignment is cancelled, and
+//! assignment, `useful workflow run cancel` when the assignment is cancelled, and
 //! `useful workflow run event` for each trigger delivery, with `useful workflow run pause` and
 //! `unpause` once the offer's deliveries are applied, and the `useful workflow run` control
 //! command each Cloud control names. Each runs with the daemon's environment whole, with the
@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::AsyncReadExt as _;
-use tokio::process::{ChildStderr, ChildStdin};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 use super::super::Sleeper;
 use super::super::command_fence::{CommandFence, FenceEntry};
@@ -42,8 +42,9 @@ use serde_json::Value;
 use useful_execution::{
     CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_HAND_BACK, CONTROL_LIFT, CONTROL_RETRY,
     CancellationReason, CancellationSource, CaptureCancellation, ControlEvent,
-    LocalRunDirectoryError, RUNNER_DISK_GATE_ENVIRONMENT, RUNNER_STEP_FENCE_ENVIRONMENT,
-    WITHDRAWN_OUTCOME, mark_owner_liveness_pipe, start_in_new_session, wait_identity,
+    LocalRunDirectoryError, RUNNER_CHILDREN_LOCK_ENVIRONMENT, RUNNER_DISK_GATE_ENVIRONMENT,
+    RUNNER_STEP_FENCE_ENVIRONMENT, StoppedChildGuard, WITHDRAWN_OUTCOME, mark_owner_liveness_pipe,
+    start_in_new_session, wait_identity,
 };
 use useful_runner_protocol::{
     RunControlAction, RunControlAnswer, RunControlOutcome, RunWaitEvent, RunWaitEventOutcome,
@@ -121,6 +122,7 @@ pub(in crate::service) struct UsefulCommand {
     /// The disk gate and step fence each command is given; with none both variables are
     /// removed from what the environment offers.
     pub(in crate::service) disk_gate: Option<DiskStepGate>,
+    pub(in crate::service) children_lock_path: Option<PathBuf>,
 }
 
 impl UsefulCommand {
@@ -135,69 +137,79 @@ impl UsefulCommand {
         arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
         stdout: Stdio,
     ) -> io::Result<(SupervisedChild, LogPump)> {
-        let log = self.log.clone();
-        let offered = self.environment.clone();
-        let activity = Arc::clone(&self.activity);
-        let fence = Arc::clone(&self.fence);
-        // Waiting for an install or the fence's holder, building the environment, which reads
-        // the agent-login files, and opening the log block, so they run on a blocking worker.
-        let (in_flight, entry, environment) = tokio::task::spawn_blocking(move || {
-            let in_flight = activity.start_command();
-            let entry = fence.enter();
+        let arguments = arguments
+            .into_iter()
+            .map(|argument| argument.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        let useful = self.clone();
+        // The activity and command fences travel with the blocking launch. If the caller is
+        // cancelled before launch returns, dropping the result also drops its supervision.
+        let mut child = tokio::task::spawn_blocking(move || {
+            let in_flight = useful.activity.start_command();
+            let entry = useful.fence.enter();
             // The log exists once a command has run, whether or not it wrote anything.
-            drop(log.open()?);
-            Ok::<_, io::Error>((in_flight, entry, offered.build()))
+            drop(useful.log.open()?);
+            let process = useful.spawn_process(&arguments, stdout)?;
+            Ok::<_, io::Error>(SupervisedChild {
+                process,
+                _in_flight: in_flight,
+                _entry: entry,
+            })
         })
         .await
         .map_err(io::Error::other)??;
-        let mut command = tokio::process::Command::new(&self.executable);
-        command
-            .args(arguments)
-            .env_clear()
-            .envs(environment.variables());
+        let pump = LogPump::start(child.process.take_stderr(), self.log.clone());
+        Ok((child, pump))
+    }
+
+    fn spawn_process(
+        &self,
+        arguments: &[OsString],
+        stdout: Stdio,
+    ) -> io::Result<SupervisedProcess> {
+        let mut variables = self.environment.build().variables().clone();
         // The daemon's environment is offered whole, so clear both variables when the
         // service runs without a gate.
-        match &self.disk_gate {
-            Some(gate) => command
-                .env(RUNNER_DISK_GATE_ENVIRONMENT, gate.disk.environment_value())
-                .env(RUNNER_STEP_FENCE_ENVIRONMENT, &gate.step_fence_path),
-            None => command
-                .env_remove(RUNNER_DISK_GATE_ENVIRONMENT)
-                .env_remove(RUNNER_STEP_FENCE_ENVIRONMENT),
-        };
+        if let Some(gate) = &self.disk_gate {
+            variables.insert(
+                RUNNER_DISK_GATE_ENVIRONMENT.into(),
+                gate.disk.environment_value(),
+            );
+            variables.insert(
+                RUNNER_STEP_FENCE_ENVIRONMENT.into(),
+                gate.step_fence_path.clone().into_os_string(),
+            );
+        } else {
+            variables.remove(OsStr::new(RUNNER_DISK_GATE_ENVIRONMENT));
+            variables.remove(OsStr::new(RUNNER_STEP_FENCE_ENVIRONMENT));
+        }
         let socket_name = super::super::step_credentials::SOCKET_ENVIRONMENT;
-        match &self.step_credentials {
-            Some(socket) => command.env(socket_name, socket.address()),
-            None => command.env_remove(socket_name),
-        };
-        command
-            .env("USEFUL_HOME", &self.home)
-            .stdin(Stdio::piped())
-            .stdout(stdout)
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        mark_owner_liveness_pipe(command.as_std_mut());
-        start_in_new_session(command.as_std_mut());
-        let mut child = command.spawn()?;
-        let owner_liveness = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("tree-run owner pipe was not created"))?;
-        let pump = LogPump::start(child.stderr.take(), self.log.clone());
-        let group = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw);
-        Ok((
-            SupervisedChild {
-                child,
-                group,
-                _owner_liveness: owner_liveness,
-                _in_flight: in_flight,
-                _entry: entry,
-            },
-            pump,
-        ))
+        if let Some(socket) = &self.step_credentials {
+            variables.insert(socket_name.into(), socket.address().into());
+        } else {
+            variables.remove(OsStr::new(socket_name));
+        }
+        variables.insert("USEFUL_HOME".into(), self.home.clone().into_os_string());
+
+        if let Some(path) = &self.children_lock_path {
+            variables.insert(
+                RUNNER_CHILDREN_LOCK_ENVIRONMENT.into(),
+                path.clone().into_os_string(),
+            );
+            let environment = variables.into_iter().collect::<Vec<_>>();
+            StoppedChildGuard::spawn_released_command(
+                &self.executable,
+                arguments,
+                &environment,
+                path,
+                stdout,
+            )
+            .map(SupervisedProcess::Guarded)
+        } else {
+            variables.remove(OsStr::new(RUNNER_CHILDREN_LOCK_ENVIRONMENT));
+            DirectChild::spawn(&self.executable, arguments, variables, stdout)
+                .map(SupervisedProcess::Direct)
+        }
     }
 }
 
@@ -341,10 +353,10 @@ async fn run_short(
         let mut captured = Vec::new();
         // The pipe closes once the limit is read, so a command printing more cannot block
         // on it.
-        if let (Some(limit), Some(stdout)) = (limit, child.child.stdout.take()) {
+        if let (Some(limit), Some(stdout)) = (limit, child.process.take_stdout()) {
             stdout.take(limit).read_to_end(&mut captured).await?;
         }
-        let status = child.child.wait().await?;
+        let status = child.process.wait().await?;
         Ok::<_, io::Error>(ShortEnd::Exited { status, captured })
     };
     let end = tokio::select! {
@@ -356,7 +368,7 @@ async fn run_short(
     if matches!(end, ShortEnd::Exited { .. }) {
         pump.drain(useful.sleeper.as_ref()).await;
     } else {
-        child.kill_group();
+        child.process.kill_group();
     }
     Ok(end)
 }
@@ -573,20 +585,91 @@ impl CommandFailure {
 }
 
 /// A supervised process, its group killed if the supervision is dropped first, as when
-/// lease supervision abandons the attempt at its containment deadline.
+/// the runner checks process containment before releasing the workspace.
 struct SupervisedChild {
+    process: SupervisedProcess,
+    /// Counts the command in flight in its run's activity while the child is held.
+    _in_flight: CommandInFlight,
+    /// Keeps the command in the runner's command fence while the child is held.
+    _entry: FenceEntry,
+}
+
+enum SupervisedProcess {
+    Guarded(StoppedChildGuard),
+    Direct(DirectChild),
+}
+
+impl SupervisedProcess {
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        match self {
+            Self::Guarded(guard) => guard.take_stdout(),
+            Self::Direct(child) => child.child.stdout.take(),
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        match self {
+            Self::Guarded(guard) => guard.take_stderr(),
+            Self::Direct(child) => child.child.stderr.take(),
+        }
+    }
+
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Guarded(guard) => guard.wait().await,
+            Self::Direct(child) => child.child.wait().await,
+        }
+    }
+
+    fn kill_group(&mut self) {
+        match self {
+            Self::Guarded(guard) => guard.kill_group(),
+            Self::Direct(child) => child.kill_group(),
+        }
+    }
+}
+
+struct DirectChild {
     child: tokio::process::Child,
     group: Option<Pid>,
     /// Keeps the command's owner pipe open across `Child::wait`, which closes its own stdin.
     _owner_liveness: ChildStdin,
-    /// Counts the command in flight in its run's activity while the child is held.
-    _in_flight: CommandInFlight,
-    /// Keeps the command in the runner's command fence while the child is
-    /// held.
-    _entry: FenceEntry,
 }
 
-impl SupervisedChild {
+impl DirectChild {
+    fn spawn(
+        executable: &Path,
+        arguments: &[OsString],
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        stdout: Stdio,
+    ) -> io::Result<Self> {
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .args(arguments)
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        mark_owner_liveness_pipe(command.as_std_mut());
+        start_in_new_session(command.as_std_mut());
+        let mut child = command.spawn()?;
+        let owner_liveness = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("tree-run owner pipe was not created"))?;
+        let group = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw);
+        Ok(Self {
+            child,
+            group,
+            _owner_liveness: owner_liveness,
+        })
+    }
+
     fn kill_group(&mut self) {
         // The leader is unreaped while `child` has an id, so the group id is still its.
         if self.child.id().is_some()
@@ -597,7 +680,7 @@ impl SupervisedChild {
     }
 }
 
-impl Drop for SupervisedChild {
+impl Drop for DirectChild {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             self.kill_group();
@@ -646,21 +729,18 @@ fn continuation_options(
 }
 
 /// Whether the runner stops a run for `reason` without ending its record: its shutdown
-/// and lease loss interrupt the attempt and leave the record as it stands, for a later
+/// interrupts the attempt and leave the record as it stands, for a later
 /// attempt to continue, while a cancellation of the assignment ends the run with
 /// `useful workflow run cancel`.
 pub(in crate::service) const fn leaves_record(reason: CancellationReason) -> bool {
-    matches!(
-        reason,
-        CancellationReason::RunnerShutdown | CancellationReason::ExecutionLeaseExpired
-    )
+    matches!(reason, CancellationReason::RunnerShutdown)
 }
 
 /// Runs a `useful workflow run create` or `resume` command line in its own process group
 /// until it exits, its stdout in `documents`. A requested cancellation runs
 /// `useful workflow run cancel` for the run, which signals the process; a force abort, or a
 /// cancellation the process has not honored within `grace`, kills its group, after which
-/// `cancel` ends the abandoned record. The runner's shutdown and lease loss kill the group
+/// `cancel` ends the abandoned record. The runner's shutdown kills the group
 /// and leave the record as the process left it (`leaves_record`).
 pub(in crate::service) async fn supervise(
     useful: &UsefulCommand,
@@ -694,16 +774,16 @@ pub(in crate::service) async fn supervise(
             .map(|deadline: std::time::Instant| deadline.saturating_duration_since(sleeper.now()));
         tokio::select! {
             biased;
-            status = child.child.wait() => break status,
+            status = child.process.wait() => break status,
             () = cancellation.wait_for_force_abort(), if !killed => {
                 applied = Some(CancellationReason::ForceAbort);
-                child.kill_group();
+                child.process.kill_group();
                 killed = true;
             }
             reason = cancellation.wait_for_cancellation(), if applied.is_none() => {
                 applied = Some(reason);
                 if leaves_record(reason) {
-                    child.kill_group();
+                    child.process.kill_group();
                     killed = true;
                 } else {
                     kill_at = Some(sleeper.now() + grace);
@@ -711,7 +791,7 @@ pub(in crate::service) async fn supervise(
                 }
             }
             () = sleep_or_pending(sleeper.as_ref(), grace_remaining), if !killed => {
-                child.kill_group();
+                child.process.kill_group();
                 killed = true;
             }
         }
@@ -1504,8 +1584,8 @@ fn option(name: &str, value: &str) -> OsString {
     format!("{name}={value}").into()
 }
 
-/// `useful workflow run retry RUN --json`: on the run's `repair` or `host` wait, records the
-/// retry and continues the run as `resume` does.
+/// `useful workflow run retry RUN --json` records the retry on a `repair`, `host` or
+/// `credential` wait and continues the run as `resume` does.
 pub(in crate::service) fn retry_arguments(
     run_directory: &Path,
     handover_root: Option<&Path>,

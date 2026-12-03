@@ -448,7 +448,7 @@ fn assert_sync_refused(config: &str, error: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reads_a_working_single_workflow_reports_busy_and_shows_stopping_after_sigterm() {
+async fn reads_a_working_single_workflow_syncs_beside_its_step_and_shows_stopping_after_sigterm() {
     let fixture = AssignmentFixture::new(true, Source::Available);
     let status_requests = Arc::new(AtomicUsize::new(0));
     let requests = Arc::clone(&status_requests);
@@ -496,9 +496,19 @@ async fn reads_a_working_single_workflow_reports_busy_and_shows_stopping_after_s
     assert_eq!(detail["log"]["step"], "check");
     assert_eq!(detail["run"]["state"], "running");
 
+    // The working step was given no login, so a sync asks Cloud again beside it.
     let before = status_requests.load(Ordering::SeqCst);
-    assert_sync_refused(session.config_path(), "runner_busy");
-    assert_eq!(status_requests.load(Ordering::SeqCst), before);
+    let synced = run(&[
+        "runner",
+        "sync",
+        "--json",
+        "--config",
+        session.config_path(),
+    ]);
+    assert_eq!(synced.status.code(), Some(0), "{synced:?}");
+    let answer: Value = serde_json::from_slice(&synced.stdout).unwrap();
+    assert_eq!(answer["outcome"], "synced", "{answer}");
+    assert!(status_requests.load(Ordering::SeqCst) > before);
 
     session.flush_observations().await;
     session.signal_stop();

@@ -13,10 +13,10 @@ use ring::digest::{Context, SHA256};
 use serde::Serialize;
 
 use super::document::{
-    Binding, BindingKey, BindingKind, BusyBehavior, Integration, IntegrationBinding,
-    IntegrationProvider, IntegrationRequirement, IntegrationRequirementRefusal, OwnerDeclaration,
-    OwnerSource, RootBlocks, RootRequires, StartRule, StopBefore, Trigger, TriggerControlAction,
-    TriggerRule, effective_integration_requirement,
+    Binding, BindingKey, BindingKind, BusyBehavior, Integration, IntegrationAs, IntegrationBinding,
+    IntegrationProvider, IntegrationRequirement, OwnerDeclaration, OwnerSource, RequirementRefusal,
+    RootBlocks, RootRequires, StartRule, StopBefore, Trigger, TriggerControlAction, TriggerRule,
+    effective_integration_requirement, effective_secret_requirement,
 };
 use super::mirror::{MirrorBlock, MirrorGuard, MirrorGuardError, Template, hook_variables};
 use super::presentation_feed::normalize_terminal_scalar;
@@ -27,6 +27,7 @@ use super::resolution::{
     ContentDigestAlgorithm, ResolutionFailure, ResolvedWorkflow, WorkflowContentDigest,
     resolve_workflow_file,
 };
+use super::runner_loss::{RunnerLoss, RunnerLossHandling};
 use super::schema_common::{is_identifier, lowercase_hex};
 use super::slack::SlackBlock;
 use super::validated::{
@@ -55,11 +56,14 @@ pub struct ValidatedTree {
     /// runs.
     pub required_check: Option<Vec<String>>,
     /// The root's declared integrations by provider id, with the effective side as
-    /// `acting_as` and the bindings as declared.
+    /// `acting_as` and the bindings and repositories as declared.
     pub required_integrations: BTreeMap<IntegrationProvider, Integration>,
+    /// The root's declared secret keys with their effective credential sides.
+    pub required_secrets: BTreeMap<String, IntegrationAs>,
     pub triggers: BTreeMap<String, TreeTrigger>,
     pub bindings: BTreeMap<String, Binding>,
     pub slack: Option<SlackBlock>,
+    pub runner_loss: Option<RunnerLoss>,
     /// Every file the walk kept, by tree-relative path, for the run copy.
     pub files: BTreeMap<String, TreeFile>,
 }
@@ -186,7 +190,7 @@ impl TreeDiagnostic {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct TreeLocation {
-    /// `tree`, `workflow`, `trigger`, `mirror`, `slack`, `binding`, `program` or `exclude`.
+    /// `tree`, `workflow`, `trigger`, `mirror`, `slack`, `runnerLoss`, `binding`, `program` or `exclude`.
     kind: &'static str,
     /// A tree-relative path.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,8 +199,8 @@ pub struct TreeLocation {
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<String>,
     /// A root-only key found outside the root, the key holding a command's `argv`, the key
-    /// inside `mirror.linear` or `slack`, such as `onOutcome.unless` or `onStep.started`,
-    /// or the key inside a trigger, such as `owner.only` or `schedule`.
+    /// inside `mirror.linear`, `slack` or `runnerLoss`, such as `onOutcome.unless`,
+    /// `onStep.started` or `after`, or the key inside a trigger, such as `owner.only` or `schedule`.
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +211,9 @@ pub struct TreeLocation {
     /// source names, or the integration part of a `$<id>.<name>` reference as written.
     #[serde(skip_serializing_if = "Option::is_none")]
     integration: Option<String>,
+    /// The secret key a stage's `requires` override names or inherits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<String>,
     /// The `mirror.linear.onOutcome` entry a mirror failure concerns.
@@ -258,6 +265,11 @@ impl TreeLocation {
         self
     }
 
+    fn secret(mut self, key: String) -> Self {
+        self.secret = Some(key);
+        self
+    }
+
     /// The binding a reference's key names: the flat key, or the integration and the name.
     fn reference(self, key: BindingKey<'_>) -> Self {
         match key {
@@ -297,6 +309,7 @@ impl fmt::Display for TreeLocation {
             ("key", self.key),
             ("binding", self.binding.as_deref()),
             ("integration", self.integration.as_deref()),
+            ("secret", self.secret.as_deref()),
             ("input", self.input.as_deref()),
             ("outcome", self.outcome.as_deref()),
         ];
@@ -350,23 +363,32 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
             (file.as_str(), definition)
         })
         .collect();
-    let (root_requirement, _) = effective_integration_requirement(None, blocks.requires.as_ref());
+    let root_requires = blocks.requires.as_ref();
+    let root_requirements = WorkflowRequirements {
+        integrations: effective_integration_requirement(None, root_requires).0,
+        secrets: effective_secret_requirement(None, root_requires).0,
+    };
     let mut stage_refusals =
-        stage_integration_refusals(&root_workflow.definition, &root_requirement, &stages);
+        stage_requirement_refusals(&root_workflow.definition, &root_requirements, &stages);
+    let abandon_on_runner_loss = blocks
+        .runner_loss
+        .as_ref()
+        .is_some_and(|policy| policy.handling == RunnerLossHandling::Abandon);
     for (file, stage) in stages {
         match stage {
             Ok(workflow) => {
                 check_stage_file(file, &workflow, &mut diagnostics);
-                for (provider, refusal) in stage_refusals.remove(file).into_iter().flatten() {
-                    diagnostics.push(TreeDiagnostic::new(
-                        refusal.code(),
-                        TreeLocation::new("workflow")
-                            .path(file)
-                            .key("requires")
-                            .integration(provider.as_str()),
-                    ));
-                }
+                diagnostics.extend(
+                    stage_refusals
+                        .remove(file)
+                        .into_iter()
+                        .flatten()
+                        .map(|refusal| refusal.diagnostic(file)),
+                );
                 check_commands(file, &workflow, &mut diagnostics);
+                if abandon_on_runner_loss {
+                    check_runner_loss_waits(file, &workflow, &mut diagnostics);
+                }
             }
             Err(failure) => diagnostics.push(TreeDiagnostic::resolution(file, failure)),
         }
@@ -378,7 +400,31 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
     if let Some(slack) = &blocks.slack {
         check_slack(&root_workflow, &blocks, slack, &mut diagnostics);
     }
+    if let Some(policy) = &blocks.runner_loss {
+        check_runner_loss_after(policy, &mut diagnostics);
+        if abandon_on_runner_loss {
+            check_runner_loss_waits(ROOT_WORKFLOW, &root_workflow.definition, &mut diagnostics);
+        }
+    }
     check_bindings_declared_once(&blocks, &mut diagnostics);
+    let repositories = blocks
+        .requires
+        .as_ref()
+        .map(RootRequires::github_repositories)
+        .unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    if repositories
+        .iter()
+        .any(|name| !seen.insert(name.to_ascii_lowercase()))
+    {
+        diagnostics.push(TreeDiagnostic::new(
+            "integration_repository_repeated",
+            TreeLocation::new("workflow")
+                .path(ROOT_WORKFLOW)
+                .key("requires")
+                .integration(IntegrationProvider::Github.as_str()),
+        ));
+    }
     for program in &blocks.programs {
         if !walk.directories.contains(program.trim_end_matches('/')) {
             diagnostics.push(TreeDiagnostic::new(
@@ -402,7 +448,7 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
         ..
     } = blocks.requires.unwrap_or_default();
     for (provider, integration) in &mut integrations {
-        integration.acting_as = root_requirement.get(provider).copied();
+        integration.acting_as = root_requirements.integrations.get(provider).copied();
     }
     Ok(ValidatedTree {
         root,
@@ -413,6 +459,7 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
         required_tools,
         required_check,
         required_integrations: integrations,
+        required_secrets: root_requirements.secrets,
         programs: blocks.programs,
         triggers: blocks
             .triggers
@@ -421,6 +468,7 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
             .collect(),
         bindings: blocks.bindings,
         slack: blocks.slack,
+        runner_loss: blocks.runner_loss,
         files: walk.files,
     })
 }
@@ -526,8 +574,8 @@ fn check_stage_file(
     definition: &ValidatedWorkflow,
     diagnostics: &mut Vec<TreeDiagnostic>,
 ) {
-    let blocks = definition.root.as_ref().map(RootBlocks::without_override);
-    let blocks = blocks.as_ref();
+    let blocks = definition.root.as_ref();
+    let requires = blocks.and_then(|blocks| blocks.requires.as_ref());
     let present = [
         ("name", definition.name.is_some()),
         ("version", definition.version.is_some()),
@@ -542,7 +590,11 @@ fn check_stage_file(
         ),
         (
             "requires",
-            blocks.is_some_and(|blocks| blocks.requires.is_some()),
+            requires.is_some_and(|requires| !requires.tools.is_empty() || requires.check.is_some()),
+        ),
+        (
+            "requires.integrations.github.repositories",
+            requires.is_some_and(|requires| !requires.github_repositories().is_empty()),
         ),
         (
             "bindings",
@@ -557,6 +609,10 @@ fn check_stage_file(
             blocks.is_some_and(|blocks| blocks.mirror.is_some()),
         ),
         ("slack", blocks.is_some_and(|blocks| blocks.slack.is_some())),
+        (
+            "runnerLoss",
+            blocks.is_some_and(|blocks| blocks.runner_loss.is_some()),
+        ),
     ];
     for (key, _) in present.into_iter().filter(|(_, present)| *present) {
         diagnostics.push(TreeDiagnostic::new(
@@ -567,8 +623,34 @@ fn check_stage_file(
 }
 
 type StageWorkflows<'a> = BTreeMap<&'a str, Result<ValidatedWorkflow, ResolutionFailure>>;
-type StageIntegrationRefusals<'a> =
-    BTreeMap<&'a str, BTreeSet<(IntegrationProvider, IntegrationRequirementRefusal)>>;
+
+struct WorkflowRequirements {
+    integrations: IntegrationRequirement,
+    secrets: BTreeMap<String, IntegrationAs>,
+}
+
+type StageRequirementRefusals<'a> = BTreeMap<&'a str, BTreeSet<StageRequirementRefusal>>;
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum StageRequirementRefusal {
+    Integration(IntegrationProvider, RequirementRefusal),
+    Secret(String, RequirementRefusal),
+}
+
+impl StageRequirementRefusal {
+    fn diagnostic(self, file: &str) -> TreeDiagnostic {
+        let location = TreeLocation::new("workflow").path(file).key("requires");
+        match self {
+            Self::Integration(provider, refusal) => TreeDiagnostic::new(
+                refusal.integration_code(),
+                location.integration(provider.as_str()),
+            ),
+            Self::Secret(key, refusal) => {
+                TreeDiagnostic::new(refusal.secret_code(), location.secret(key))
+            }
+        }
+    }
+}
 
 fn workflow_children(workflow: &ValidatedWorkflow) -> impl Iterator<Item = &str> {
     workflow.steps.values().filter_map(|step| match step {
@@ -579,11 +661,11 @@ fn workflow_children(workflow: &ValidatedWorkflow) -> impl Iterator<Item = &str>
 
 /// Check each way a stage can be reached, including files that start from the root's
 /// requirement because no workflow step names them. Resolution already bounds the depth.
-fn stage_integration_refusals<'a>(
+fn stage_requirement_refusals<'a>(
     root: &ValidatedWorkflow,
-    root_requirement: &IntegrationRequirement,
+    root_requirements: &WorkflowRequirements,
     stages: &StageWorkflows<'a>,
-) -> StageIntegrationRefusals<'a> {
+) -> StageRequirementRefusals<'a> {
     let referenced: BTreeSet<_> = std::iter::once(root)
         .chain(stages.values().filter_map(|stage| stage.as_ref().ok()))
         .flat_map(workflow_children)
@@ -598,16 +680,16 @@ fn stage_integration_refusals<'a>(
         .collect();
     let mut refusals = BTreeMap::new();
     for file in first_stages {
-        collect_stage_integration_refusals(file, root_requirement, stages, &mut refusals);
+        collect_stage_requirement_refusals(file, root_requirements, stages, &mut refusals);
     }
     refusals
 }
 
-fn collect_stage_integration_refusals<'a>(
+fn collect_stage_requirement_refusals<'a>(
     file: &str,
-    parent: &IntegrationRequirement,
+    parent: &WorkflowRequirements,
     stages: &StageWorkflows<'a>,
-    refusals: &mut StageIntegrationRefusals<'a>,
+    refusals: &mut StageRequirementRefusals<'a>,
 ) {
     let Some((&file, Ok(workflow))) = stages.get_key_value(file) else {
         return;
@@ -616,12 +698,27 @@ fn collect_stage_integration_refusals<'a>(
         .root
         .as_ref()
         .and_then(|blocks| blocks.requires.as_ref());
-    let (requirement, refused) = effective_integration_requirement(Some(parent), requires);
-    if !refused.is_empty() {
-        refusals.entry(file).or_default().extend(refused);
+    let (integrations, refused_integrations) =
+        effective_integration_requirement(Some(&parent.integrations), requires);
+    let (secrets, refused_secrets) = effective_secret_requirement(Some(&parent.secrets), requires);
+    if !refused_integrations.is_empty() || !refused_secrets.is_empty() {
+        refusals.entry(file).or_default().extend(
+            refused_integrations
+                .into_iter()
+                .map(|(provider, refusal)| StageRequirementRefusal::Integration(provider, refusal))
+                .chain(
+                    refused_secrets
+                        .into_iter()
+                        .map(|(key, refusal)| StageRequirementRefusal::Secret(key, refusal)),
+                ),
+        );
     }
+    let requirements = WorkflowRequirements {
+        integrations,
+        secrets,
+    };
     for child in workflow_children(workflow).collect::<BTreeSet<_>>() {
-        collect_stage_integration_refusals(child, &requirement, stages, refusals);
+        collect_stage_requirement_refusals(child, &requirements, stages, refusals);
     }
 }
 
@@ -1248,6 +1345,47 @@ fn check_slack(
                 ));
             }
         }
+    }
+}
+
+fn check_runner_loss_after(policy: &RunnerLoss, diagnostics: &mut Vec<TreeDiagnostic>) {
+    let Some(after) = &policy.after else {
+        return;
+    };
+    let code = if policy.handling == RunnerLossHandling::Keep {
+        "runner_loss_after_without_abandon"
+    } else if !(300..=604_800).contains(&after.seconds()) {
+        "runner_loss_after_out_of_range"
+    } else {
+        return;
+    };
+    diagnostics.push(TreeDiagnostic::new(
+        code,
+        TreeLocation::new("runnerLoss").key("after"),
+    ));
+}
+
+fn check_runner_loss_waits(
+    file: &str,
+    workflow: &ValidatedWorkflow,
+    diagnostics: &mut Vec<TreeDiagnostic>,
+) {
+    fn is_wait(target: &ValidatedEdgeTarget) -> bool {
+        match target {
+            ValidatedEdgeTarget::Wait { .. } | ValidatedEdgeTarget::HostWait { .. } => true,
+            ValidatedEdgeTarget::Limited { else_, .. } => is_wait(else_),
+            ValidatedEdgeTarget::Step(_) | ValidatedEdgeTarget::Exit(_) => false,
+        }
+    }
+
+    let has_wait = workflow.steps.values().any(
+        |step| matches!(step, ValidatedStep::Workflow(step) if step.edges.values().any(is_wait)),
+    );
+    if has_wait {
+        diagnostics.push(TreeDiagnostic::new(
+            "runner_loss_abandon_with_wait",
+            TreeLocation::new("runnerLoss").path(file),
+        ));
     }
 }
 

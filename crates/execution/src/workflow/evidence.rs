@@ -6,8 +6,8 @@ use std::sync::Arc;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::admission::CancellationReason;
-use super::agent::{AgentFailure, AgentFailureCause};
+use super::admission::{CancellationReason, FailedStepCredential};
+use super::agent::{AgentFailure, AgentFailureCause, CredentialFailure};
 use super::agent_input::AgentInputStartFailure;
 use super::artifact::CaptureFailureKind;
 use super::git_capture::GitCaptureFailure;
@@ -662,12 +662,26 @@ impl NonExecutionDetail {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancellationDetail {
-    pub(crate) code: CancellationReason,
+    pub(crate) code: super::publication::CancellationReasonV1,
 }
 
 impl CancellationDetail {
-    pub(crate) const fn new(code: CancellationReason) -> Self {
-        Self { code }
+    pub(crate) fn new(reason: CancellationReason) -> Self {
+        Self {
+            code: super::publication::cancellation_reason(reason),
+        }
+    }
+
+    pub(crate) fn live_reason(self) -> Option<CancellationReason> {
+        use super::publication::CancellationReasonV1 as Retained;
+        match self.code {
+            Retained::UserRequest => Some(CancellationReason::UserRequest),
+            Retained::TerminationRequest => Some(CancellationReason::TerminationRequest),
+            Retained::CallerOutputFailure => Some(CancellationReason::CallerOutputFailure),
+            Retained::RunnerShutdown => Some(CancellationReason::RunnerShutdown),
+            Retained::ForceAbort => Some(CancellationReason::ForceAbort),
+            Retained::ExecutionLeaseExpired => None,
+        }
     }
 }
 
@@ -1090,6 +1104,12 @@ pub(crate) trait NodeFailureSource {
     fn node_failure_detail(&self, phase: FailurePhase) -> Result<FailureDetail, EvidenceError>;
 
     fn failure_kind(&self) -> StepFailureKind;
+
+    fn credential_failure(&self) -> Option<CredentialFailure>;
+
+    fn failed_step_credential(&self) -> Option<&FailedStepCredential> {
+        None
+    }
 }
 
 impl NodeFailureSource for StepFailureCause {
@@ -1099,6 +1119,19 @@ impl NodeFailureSource for StepFailureCause {
 
     fn failure_kind(&self) -> StepFailureKind {
         StepFailureKind::of(self)
+    }
+
+    fn credential_failure(&self) -> Option<CredentialFailure> {
+        StepFailureCause::credential_failure(self)
+    }
+
+    fn failed_step_credential(&self) -> Option<&FailedStepCredential> {
+        match self {
+            Self::Execution(StepExecutionFailure::Agent(failure)) => {
+                failure.failed_credential.as_deref()
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1115,6 +1148,13 @@ impl NodeFailureSource for String {
 
     fn failure_kind(&self) -> StepFailureKind {
         StepFailureKind::Execution
+    }
+
+    fn credential_failure(&self) -> Option<CredentialFailure> {
+        (self == "credential:refused").then_some(CredentialFailure {
+            reason: super::agent::CredentialFailureReason::Refused,
+            resets_at: None,
+        })
     }
 }
 

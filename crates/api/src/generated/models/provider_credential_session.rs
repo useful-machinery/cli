@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ProviderCredentialSession : One of the member's OAuth credential consents; it never carries the consent's state, verifier or credential material.
+/// ProviderCredentialSession : An OAuth credential consent for a member or organization; it never carries the consent's state, verifier or credential material.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderCredentialSession {
     /// The consent session's opaque identifier.
@@ -24,6 +24,18 @@ pub struct ProviderCredentialSession {
     /// The provider the consent asks.
     #[serde(rename = "provider")]
     pub provider: String,
+    /// The organization that owns the provider, present for a consent at an organization's provider.
+    #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    /// The organization that will own the resulting credential. Present together with audience exactly for designated consent.
+    #[serde(
+        rename = "designatedOrganizationId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub designated_organization_id: Option<String>,
+    /// Present together with designatedOrganizationId exactly for designated consent.
+    #[serde(rename = "audience", skip_serializing_if = "Option::is_none")]
+    pub audience: Option<models::OrganizationProviderCredentialAudience>,
     /// The identity link an identity-bound consent names; omitted for a link-creating consent.
     #[serde(rename = "identityId", skip_serializing_if = "Option::is_none")]
     pub identity_id: Option<String>,
@@ -49,7 +61,7 @@ pub struct ProviderCredentialSession {
 }
 
 impl ProviderCredentialSession {
-    /// One of the member's OAuth credential consents; it never carries the consent's state, verifier or credential material.
+    /// An OAuth credential consent for a member or organization; it never carries the consent's state, verifier or credential material.
     pub fn new(
         id: String,
         provider: String,
@@ -60,6 +72,9 @@ impl ProviderCredentialSession {
         ProviderCredentialSession {
             id,
             provider,
+            organization_id: None,
+            designated_organization_id: None,
+            audience: None,
             identity_id: None,
             status,
             reason_code: None,

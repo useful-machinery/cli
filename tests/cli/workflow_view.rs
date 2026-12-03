@@ -5,17 +5,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::Read as _;
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 
 #[cfg(target_os = "linux")]
 use nix::fcntl::{FcntlArg, fcntl};
@@ -1410,6 +1408,7 @@ fn a_damaged_published_result_is_refused() {
 fn archived_inherited_exports_keep_their_sources_skipped_disposition() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
 inputs:
   branch: {kind: text}
 steps:
@@ -1421,15 +1420,14 @@ steps:
       result: {kind: text, from: path, path: a.txt}
   b:
     kind: cmd
-    command: {argv: [sh, -c, 'test -f ok']}
+    command: {argv: [sh, -c, 'test "$PHASE" = final']}
 exports:
   result: {ref: outputs.a.result}
 "#,
     );
     let (initial, directory) = run_with_branch(&bundle, "inherited-skip", "b");
     assert_eq!(initial.status.code(), Some(1), "{initial:?}");
-    fs::write(bundle.execution_root().join("ok"), b"").unwrap();
-    let retried = run(&[
+    let retried = super::workflow_run::isolated_command(&[
         "workflow".to_owned(),
         "run".to_owned(),
         "retry".to_owned(),
@@ -1437,7 +1435,10 @@ exports:
         "--from".to_owned(),
         "b".to_owned(),
         "--json".to_owned(),
-    ]);
+    ])
+    .env("PHASE", "final")
+    .candidate_output()
+    .unwrap();
     assert!(retried.status.success(), "{retried:?}");
 
     let path = directory.join("attempts/000002/result/result.json");

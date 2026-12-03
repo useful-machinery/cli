@@ -3,13 +3,17 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use super::admission::{
-    AdmittedWorkflow, CancellationOperationId, CancellationReason, ResolvedInput,
+    AdmittedWorkflow, CancellationOperationId, CancellationReason, FailedStepCredential,
+    ResolvedInput, WorkflowExecutionContract,
 };
+use super::agent::CredentialFailure;
 use super::condition::{
     self, ConditionDispositions, ConditionEvaluation, ConditionValues, ResolvedPredicate,
     TerminalDisposition,
 };
-use super::document::{FailurePolicy, FinalizationTrigger, WaitKind, WaitRule, WaitRunner};
+use super::document::{
+    FailurePolicy, FinalizationTrigger, IntegrationProvider, WaitKind, WaitRule, WaitRunner,
+};
 pub(crate) use super::evidence::FailurePhase;
 use super::evidence::{
     BlockedDetail, CancellationDetail, ConditionFalseDetail, EvaluatedPredicateEvidence,
@@ -24,11 +28,13 @@ use super::step_runtime::StepFailureKind;
 use super::validated::{
     ChosenSources, FirstOfBinding, FirstOfChoice, OutputSources, ResolvedDirectPrerequisite,
     ResolvedOutputSource, ResolvedValueSource, Scheduling, SourceEnd, ValidatedEdgeTarget,
-    ValidatedFinalizer, ValidatedMessageSource, ValidatedRecoveryHandler, ValidatedStep,
-    ValidatedStepRecovery, ValidatedWorkflow, WorkflowNode, WorkflowNodeRole, choose_first_of,
+    ValidatedFinalizer, ValidatedHarness, ValidatedMessageSource, ValidatedRecoveryHandler,
+    ValidatedStep, ValidatedStepRecovery, ValidatedWorkflow, WorkflowNode, WorkflowNodeRole,
+    choose_first_of,
 };
 use super::validation::CHILD_OUTCOME_OUTPUT;
 use super::value::CapturedValue;
+use super::wait::CredentialWaitReason;
 
 pub(crate) trait ConditionOutput {
     fn same_value(&self, other: &Self) -> bool;
@@ -438,7 +444,7 @@ pub enum WorkflowState<Deadline = ()> {
     Cancelled {
         reason: CancellationReason,
     },
-    /// The edge-scheduled walk entered a wait and the attempt ended on it.
+    /// The attempt ended on a wait.
     Waiting {
         wait: EnteredWait,
     },
@@ -466,7 +472,7 @@ pub(crate) fn edge_key(step: &str, outcome: &str) -> String {
 }
 
 /// The wait an attempt ended on: the step it waits at, the recorded child outcome whose
-/// edge was the wait (`None` for a `stop` wait, which no edge enters), its kind, the target
+/// edge was the wait (`None` for an engine-supplied or carried wait), its kind, the target
 /// the run continues at once it resolves, for an approval the step a hand-back continues at
 /// and, for an `external` wait, its authored rule as the format spells it, which the wait
 /// record resolves.
@@ -482,6 +488,8 @@ pub struct EnteredWait {
     /// The interruption that failed the child whose `repair` edge this wait
     /// is; `None` for any other wait.
     pub(crate) interrupted: Option<ChildInterruption>,
+    /// The provider and failure that entered this attempt's own credential wait.
+    pub(crate) credential: Option<Box<EnteredCredentialWait>>,
     /// The reason of the interruption that ended the attempt on the wait it continued from,
     /// kept rather than entered; `None` for an entered wait.
     pub(crate) kept: Option<CancellationReason>,
@@ -520,6 +528,12 @@ impl EnteredWait {
 
     pub fn interrupted(&self) -> Option<&ChildInterruption> {
         self.interrupted.as_ref()
+    }
+
+    pub fn credential_provider(&self) -> Option<IntegrationProvider> {
+        self.credential
+            .as_deref()
+            .map(|credential| credential.provider)
     }
 
     /// The interruption's reason when the attempt kept the wait it continued from instead
@@ -604,17 +618,37 @@ pub(crate) struct InheritedStepSeed<Output> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevalidatedStepSeed<Output> {
     pub(crate) kept: InheritedStepSeed<Output>,
-    pub(crate) reproduced: BTreeMap<String, OutputSet<Output>>,
-    pub(crate) unchanged: BTreeSet<String>,
+    pub(crate) inputs: BTreeMap<ResolvedOutputSource, Output>,
+    pub(crate) input_sources: Vec<InputSource>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReplayedOrdinaryFailure {
+    pub(crate) states: BTreeMap<String, ReplayedOrdinaryDisposition>,
+    pub(crate) primary_issue: Option<PrimaryIssue>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReplayedOrdinaryDisposition {
+    Failed {
+        detail: FailureDetail,
+        class: Option<FailureClass>,
+    },
+    Blocked(BlockedDetail),
+    NotRun(NonExecutionDetail),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionSeed<Output> {
     steps: BTreeMap<String, InheritedStepSeed<Output>>,
     revalidated: BTreeMap<String, RevalidatedStepSeed<Output>>,
+    workspace_replay_after: Arc<BTreeMap<String, Vec<String>>>,
     /// The step a continuation of an edge-scheduled workflow starts at instead of the
     /// definition's entry.
     entry: Option<String>,
+    /// The retained outcome when replay starts after a completed edge walk.
+    completed_edge_exit: Option<String>,
+    replayed_ordinary_failure: Option<ReplayedOrdinaryFailure>,
     /// The run's limited-edge counts by `<step>.<outcome>`.
     edge_counts: BTreeMap<String, u64>,
     /// The wait an edge-scheduled continuation continues from, which an interruption before
@@ -636,7 +670,10 @@ impl<Output> ExecutionSeed<Output> {
         Self {
             steps: BTreeMap::new(),
             revalidated: BTreeMap::new(),
+            workspace_replay_after: Arc::default(),
             entry: None,
+            completed_edge_exit: None,
+            replayed_ordinary_failure: None,
             edge_counts: BTreeMap::new(),
             resumed_wait: None,
         }
@@ -647,6 +684,19 @@ impl<Output> ExecutionSeed<Output> {
     #[must_use]
     pub fn with_entry(mut self, step: impl Into<String>) -> Self {
         self.entry = Some(step.into());
+        self
+    }
+
+    pub(crate) fn with_completed_edge_exit(mut self, outcome: Option<String>) -> Self {
+        self.completed_edge_exit = outcome;
+        self
+    }
+
+    pub(crate) fn with_replayed_ordinary_failure(
+        mut self,
+        failure: Option<ReplayedOrdinaryFailure>,
+    ) -> Self {
+        self.replayed_ordinary_failure = failure;
         self
     }
 
@@ -664,6 +714,14 @@ impl<Output> ExecutionSeed<Output> {
     #[must_use]
     pub fn with_resumed_wait(mut self, wait: EnteredWait) -> Self {
         self.resumed_wait = Some(wait);
+        self
+    }
+
+    pub(crate) fn with_workspace_replay_order(
+        mut self,
+        replay_after: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.workspace_replay_after = Arc::new(replay_after);
         self
     }
 
@@ -688,9 +746,9 @@ impl<Output> ExecutionSeed<Output> {
             }
             Self::validate_inherited_step(admitted, id, &seed.kept)?;
             if seed
-                .reproduced
+                .inputs
                 .keys()
-                .chain(&seed.unchanged)
+                .map(|source| &source.node.id)
                 .any(|producer| !admitted.workflow().definition.steps.contains_key(producer))
             {
                 return Err(ExecutionSeedError::UnknownStep);
@@ -815,7 +873,7 @@ impl<Output> StepState<Output> {
         }
     }
 
-    fn is_active(&self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         matches!(
             self,
             Self::Starting
@@ -917,6 +975,7 @@ pub(crate) const FOR_EACH_INPUT: &str = "@forEach";
 struct RuntimeStep {
     role: WorkflowNodeRole,
     is_agent: bool,
+    credential_provider: Option<IntegrationProvider>,
     failure_policy: FailurePolicy,
     condition: Option<ResolvedPredicate>,
     condition_values: BTreeMap<String, ResolvedValueSource>,
@@ -1023,6 +1082,7 @@ pub(crate) struct RuntimeDefinition {
     exports: BTreeMap<String, OutputSources>,
     maximum_parallel_steps: NonZeroUsize,
     maximum_transitions: u64,
+    execution_contract: WorkflowExecutionContract,
     text_inputs: BTreeMap<String, Arc<str>>,
     json_inputs: BTreeMap<String, Arc<serde_json::Value>>,
     scheduling: RuntimeScheduling,
@@ -1039,6 +1099,7 @@ impl RuntimeDefinition {
             &admitted.workflow().definition,
             admitted.execution().limits().maximum_parallel_steps(),
             admitted.capacity().maximum_transitions,
+            admitted.capacity().execution_contract,
         );
         definition.text_inputs = admitted
             .inputs()
@@ -1069,6 +1130,7 @@ impl RuntimeDefinition {
         workflow: &ValidatedWorkflow,
         maximum_parallel_steps: NonZeroUsize,
         maximum_transitions: u64,
+        execution_contract: WorkflowExecutionContract,
     ) -> Self {
         let ordinary_ids = workflow.steps.keys().cloned().collect();
         let finalizer_ids = workflow.finalizers.keys().cloned().collect();
@@ -1102,6 +1164,7 @@ impl RuntimeDefinition {
             exports,
             maximum_parallel_steps,
             maximum_transitions,
+            execution_contract,
             text_inputs: BTreeMap::new(),
             json_inputs: BTreeMap::new(),
             scheduling: match &workflow.scheduling {
@@ -1150,6 +1213,14 @@ fn runtime_step(
     RuntimeStep {
         role,
         is_agent: matches!(step, ValidatedStep::Agent(_)),
+        credential_provider: match step {
+            ValidatedStep::Agent(agent) => match &agent.agent.harness {
+                ValidatedHarness::ClaudeCode(_) => Some(IntegrationProvider::ClaudeCode),
+                ValidatedHarness::Codex(_) => Some(IntegrationProvider::Codex),
+                ValidatedHarness::Pi(_) => None,
+            },
+            ValidatedStep::Command(_) | ValidatedStep::Workflow(_) => None,
+        },
         failure_policy: common.failure_policy,
         condition: common.condition.clone(),
         condition_values: common.condition_values.clone(),
@@ -1333,6 +1404,7 @@ pub(crate) struct RuntimeState<Cause, Output, Deadline = ()> {
     // One namespace and one reducer map; role is retained in the definition and events.
     pub(crate) steps: BTreeMap<String, StepRuntimeState<Cause, Output>>,
     revalidated: BTreeMap<String, RevalidatedStepSeed<Output>>,
+    workspace_replay_after: Arc<BTreeMap<String, Vec<String>>>,
     pub(crate) output_producers: BTreeMap<(String, String), OutputProducer>,
     pub(crate) exports: Option<ExportSet<Output>>,
     /// The source each export resolved to when the run finished, set with `exports`.
@@ -1362,6 +1434,8 @@ pub(crate) struct RuntimeState<Cause, Output, Deadline = ()> {
     /// The continuing edge the walk took; once set no step is authorized and the attempt
     /// ends `continued`.
     pub(crate) continued: Option<TakenEdgeRecord>,
+    /// The historical issue that selects failure finalization after contributing writes replay.
+    replayed_primary_issue: Option<PrimaryIssue>,
     /// The wait an edge-scheduled continuation continues from
     /// (`ExecutionSeed:: with_resumed_wait`), which an interruption before any step of the
     /// attempt has started keeps.
@@ -1489,6 +1563,14 @@ pub(crate) enum Occurrence<Provisional, Cause, Output, Deadline> {
     StopEntered {
         step: String,
         action: ActionId,
+    },
+    /// A credential requirement was unmet before the authorized invocation launched.
+    CredentialWaitEntered {
+        step: String,
+        action: ActionId,
+        provider: IntegrationProvider,
+        reason: CredentialWaitReason,
+        resets_at: Option<u64>,
     },
 }
 
@@ -1786,6 +1868,7 @@ where
             },
             steps,
             revalidated: seed.revalidated,
+            workspace_replay_after: seed.workspace_replay_after,
             output_producers,
             exports: None,
             export_sources: BTreeMap::new(),
@@ -1798,15 +1881,35 @@ where
             routed_child: None,
             last_transition_sequence: TransitionSequence::default(),
             transition_capacity_exceeded: false,
-            exit_outcome: None,
+            exit_outcome: seed.completed_edge_exit,
             wait: None,
             continued: None,
             resumed_wait: seed.resumed_wait,
+            replayed_primary_issue: None,
         },
         events: Vec::new(),
         actions: Vec::new(),
         occurrence_accepted: true,
     };
+    if let Some(failure) = seed.replayed_ordinary_failure {
+        for (id, state) in failure.states {
+            let state = match state {
+                ReplayedOrdinaryDisposition::Failed { detail, class } => {
+                    if let Some(runtime) = reduction.state.steps.get_mut(&id) {
+                        runtime.failure_class = class;
+                    }
+                    StepState::Failed { detail }
+                }
+                ReplayedOrdinaryDisposition::Blocked(detail) => StepState::Blocked { detail },
+                ReplayedOrdinaryDisposition::NotRun(detail) => StepState::NotRun { detail },
+            };
+            transition_step(&mut reduction, &id, state, None);
+        }
+        reduction.state.replayed_primary_issue = failure.primary_issue;
+    }
+    if reduction.state.exit_outcome.is_some() {
+        mark_unstarted_not_reached(&mut reduction);
+    }
     if let Some(cancellation) = start.initial_cancellation {
         match cancellation {
             InitialCancellation::Graceful { request, operation } => {
@@ -2227,6 +2330,44 @@ where
         Occurrence::StopEntered { step, action } => {
             return enter_stop_wait(reduction, step, action);
         }
+        Occurrence::CredentialWaitEntered {
+            step,
+            action,
+            provider,
+            reason,
+            resets_at,
+        } => {
+            let state = &reduction.state;
+            // A step still starting when another step's credential wait ended the attempt
+            // joins the steps that wait never reached instead of launching without its own.
+            let joins_wait = matches!(
+                &state.wait,
+                Some(EnteredWait {
+                    kind: WaitKind::Credential,
+                    ..
+                })
+            );
+            if !(attempt_is_open(state) && (state.wait.is_none() || joins_wait))
+                || state.definition.execution_contract != WorkflowExecutionContract::General
+                || step_role(state, &step) != Some(WorkflowNodeRole::Step)
+                || activated_recovery_execution(state, &step).is_some()
+                || !step_accepts(state, &step, StepStateKind::Starting, action)
+            {
+                return false;
+            }
+            let wait = reduction.state.wait.take().unwrap_or_else(|| {
+                credential_wait(
+                    &step,
+                    EnteredCredentialWait {
+                        provider,
+                        failure: CredentialFailure { reason, resets_at },
+                        origin: CredentialWaitOrigin::Unstarted,
+                    },
+                )
+            });
+            settle_unstarted_on_wait(reduction, &step, wait);
+            return true;
+        }
     }
     true
 }
@@ -2276,11 +2417,85 @@ where
         on_hand_back: None,
         rule: None,
         interrupted: None,
+        credential: None,
         kept: None,
         counted: false,
     };
     settle_unstarted_on_wait(reduction, &step, wait);
     true
+}
+
+// Hold the attempt on a failed credential without committing a required issue or routing
+// the failure. Invocations already running keep their place and may still fail the attempt.
+fn enter_credential_wait<Provisional, Cause, Output, Deadline>(
+    reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
+    step: &str,
+    detail: FailureDetail,
+    failure_kind: StepFailureKind,
+    credential: EnteredCredentialWait,
+) -> bool
+where
+    Cause: Clone,
+    Output: Clone,
+    Deadline: Clone,
+{
+    if !can_wait_for_credential(&reduction.state) {
+        return false;
+    }
+    if let Some(runtime) = reduction.state.steps.get_mut(step) {
+        runtime.failure_kind = Some(failure_kind);
+    }
+    transition_step(reduction, step, StepState::Failed { detail }, None);
+    clear_active_invocation(&mut reduction.state, step);
+    reduction.state.wait = Some(credential_wait(step, credential));
+    mark_unstarted_not_reached(reduction);
+    true
+}
+
+fn can_wait_for_credential<Cause, Output, Deadline>(
+    state: &RuntimeState<Cause, Output, Deadline>,
+) -> bool {
+    state.wait.is_none() && attempt_is_open(state)
+}
+
+fn attempt_is_open<Cause, Output, Deadline>(state: &RuntimeState<Cause, Output, Deadline>) -> bool {
+    state.continued.is_none()
+        && state.exit_outcome.is_none()
+        && matches!(
+            &state.workflow,
+            WorkflowState::Executing {
+                gate: SchedulingGate::Open
+            }
+        )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EnteredCredentialWait {
+    pub(crate) provider: IntegrationProvider,
+    pub(crate) failure: CredentialFailure,
+    pub(crate) origin: CredentialWaitOrigin,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CredentialWaitOrigin {
+    Unstarted,
+    Failed(Option<FailedStepCredential>),
+}
+
+fn credential_wait(step: &str, credential: EnteredCredentialWait) -> EnteredWait {
+    EnteredWait {
+        step: step.to_owned(),
+        outcome: None,
+        kind: WaitKind::Credential,
+        runner: WaitRunner::Keep,
+        then: step.to_owned(),
+        on_hand_back: None,
+        rule: None,
+        interrupted: None,
+        credential: Some(Box::new(credential)),
+        kept: None,
+        counted: false,
+    }
 }
 
 // A `workflow` step whose nested run entered a wait ends without an outcome and takes no
@@ -2348,6 +2563,7 @@ where
         on_hand_back: None,
         rule: None,
         interrupted: interruption,
+        credential: None,
         kept: None,
         counted: false,
     };
@@ -2356,9 +2572,8 @@ where
 }
 
 // A step that never started, or whose nested run waits, drops its invocations and becomes
-// `not_reached` with every other unstarted step, and the attempt ends on `wait`: the `stop`
-// wait entered before it, the wait an interruption kept or the nested run's wait the step
-// carries.
+// `not_reached` with every other pending step. The attempt ends on the wait entered before
+// it, the wait an interruption kept or the nested run's wait the step carries.
 fn settle_unstarted_on_wait<Provisional, Cause, Output, Deadline>(
     reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
     step: &str,
@@ -3150,7 +3365,7 @@ fn cancelling_step<Cause, Output, Deadline>(
     let runtime = state.steps.get(step)?;
     match &runtime.state {
         StepState::Cancelling { detail } if runtime.current_action == Some(action) => {
-            Some((detail.code, runtime.active_invocation?))
+            Some((detail.live_reason()?, runtime.active_invocation?))
         }
         _ => None,
     }
@@ -3193,6 +3408,31 @@ where
             runtime.failure_class = Some(FailureClass::Infrastructure);
         }
         settle_target_failure(reduction, step, definition, detail);
+        return true;
+    }
+    if reduction.state.definition.execution_contract == WorkflowExecutionContract::General
+        && definition.role == WorkflowNodeRole::Step
+        && let Some(provider) = definition.credential_provider
+        && activated_recovery_execution(&reduction.state, &step).is_none()
+        && let Some(credential_failure) = cause.credential_failure()
+    {
+        let failure_kind = cause.failure_kind();
+        if !enter_credential_wait(
+            reduction,
+            &step,
+            detail.clone(),
+            failure_kind,
+            EnteredCredentialWait {
+                provider,
+                failure: credential_failure,
+                origin: CredentialWaitOrigin::Failed(cause.failed_step_credential().cloned()),
+            },
+        ) {
+            if let Some(runtime) = reduction.state.steps.get_mut(&step) {
+                runtime.failure_kind = Some(failure_kind);
+            }
+            settle_target_failure(reduction, step, definition, detail);
+        }
         return true;
     }
     if definition.role == WorkflowNodeRole::Step
@@ -3703,7 +3943,6 @@ fn stabilize<Provisional, Cause, Output, Deadline>(
         match &reduction.state.workflow {
             WorkflowState::Executing { .. } => {
                 propagate_ordinary_pending_dispositions(reduction);
-                decide_revalidated_steps(reduction);
                 evaluate_ready_conditions(reduction, WorkflowNodeRole::Step);
                 propagate_ordinary_pending_dispositions(reduction);
                 end_edge_walk(reduction);
@@ -3744,90 +3983,48 @@ fn stabilize<Provisional, Cause, Output, Deadline>(
     }
 }
 
-// Resolve reuse before conditions and start selection. A chain of revalidated steps is
-// settled by stabilize's successive passes.
-fn decide_revalidated_steps<Provisional, Cause, Output, Deadline>(
-    reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
-) where
-    Output: ConditionOutput,
-{
-    let state = &mut reduction.state;
-    if state.revalidated.is_empty()
-        || !matches!(
-            state.workflow,
-            WorkflowState::Executing {
-                gate: SchedulingGate::Open
-            }
-        )
-        || !matches!(state.definition.scheduling, RuntimeScheduling::Dataflow)
-    {
-        return;
-    }
-    let ready: Vec<_> = state
-        .revalidated
-        .iter()
-        .filter_map(|(id, seed)| {
-            let prerequisites = &state.definition.steps[id].prerequisites;
-            let settled = prerequisites
-                .iter()
-                .map(|p| &p.producer)
-                .chain(seed.reproduced.keys())
-                .chain(&seed.unchanged)
-                .all(|step| state.steps[step].state.is_terminal());
-            settled.then(|| id.clone())
+/// A candidate passes the same readiness and guard as a new invocation. Compare only
+/// the values the invocation would actually receive, including each firstOf winner.
+fn matching_visit_inputs<Output: ConditionOutput>(
+    seed: &RevalidatedStepSeed<Output>,
+    inputs: &StartInputs<Output>,
+) -> bool {
+    input_sources(&inputs.sources) == seed.input_sources
+        && inputs.values.iter().all(|(name, value)| match value {
+            ActionInput::WorkflowInput => true, // A continuation uses this run's admitted inputs.
+            ActionInput::Output(value) => inputs
+                .references
+                .get(name)
+                .and_then(|source| seed.inputs.get(source))
+                .is_some_and(|prior| value.same_value(prior)),
+            ActionInput::Unavailable | ActionInput::FinalizationContext(_) => false,
         })
-        .collect();
-    for id in ready {
-        let state = &mut reduction.state;
-        let Some(seed) = state.revalidated.remove(&id) else {
-            continue;
-        };
-        let prerequisites = &state.definition.steps[&id].prerequisites;
-        let prerequisites_apply = prerequisites.iter().all(|p| {
-            matches!(
-                state.steps[&p.producer].state,
-                StepState::Succeeded { .. } | StepState::Inherited { .. }
-            )
-        });
-        let workspace_unchanged = seed
-            .unchanged
-            .iter()
-            .all(|id| matches!(state.steps[id].state, StepState::Inherited { .. }));
-        let inputs_reproduced =
-            seed.reproduced
-                .iter()
-                .all(|(id, prior)| match &state.steps[id].state {
-                    StepState::Inherited { .. } => true,
-                    StepState::Succeeded { outputs } => prior.iter().all(|(name, expected)| {
-                        outputs
-                            .get(name)
-                            .is_some_and(|actual| actual.same_value(expected))
-                    }),
-                    _ => false,
-                });
-        if !(prerequisites_apply && workspace_unchanged && inputs_reproduced) {
-            continue;
-        }
-        let kept = seed.kept;
-        state.output_producers.extend(
-            kept.producers
-                .into_iter()
-                .map(|(output, producer)| ((id.clone(), output), producer)),
-        );
-        if let Some(step) = state.steps.get_mut(&id) {
-            step.recovery = None;
-        }
-        transition_step(
-            reduction,
-            &id,
-            StepState::Inherited {
-                detail: kept.detail,
-                disposition: kept.disposition,
-                outputs: kept.outputs,
-            },
-            None,
-        );
+}
+
+fn inherit_visit<Provisional, Cause, Output, Deadline>(
+    reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
+    id: &str,
+    kept: InheritedStepSeed<Output>,
+) {
+    let state = &mut reduction.state;
+    state.output_producers.extend(
+        kept.producers
+            .into_iter()
+            .map(|(output, producer)| ((id.to_owned(), output), producer)),
+    );
+    if let Some(step) = state.steps.get_mut(id) {
+        step.recovery = None;
     }
+    transition_step(
+        reduction,
+        id,
+        StepState::Inherited {
+            detail: kept.detail,
+            disposition: kept.disposition,
+            outputs: kept.outputs,
+        },
+        None,
+    );
 }
 
 fn evaluate_ready_conditions<Provisional, Cause, Output, Deadline>(
@@ -3905,8 +4102,7 @@ fn condition_gate_ready<Cause, Output, Deadline>(
     let Some(runtime) = state.steps.get(id) else {
         return false;
     };
-    if state.revalidated.contains_key(id)
-        || condition_cleared(definition, runtime)
+    if condition_cleared(definition, runtime)
         || !matches!(runtime.state, StepState::Pending)
         || !condition_phase_gate_open(state, definition)
         || !condition_blockers(state, definition).is_empty()
@@ -4614,6 +4810,17 @@ fn select_ready_nodes<Provisional, Cause, Output, Deadline>(
         .take(available_slots)
         .collect::<Vec<_>>();
     for (step, inputs) in selected {
+        if role == WorkflowNodeRole::Step
+            && let Some(seed) = reduction.state.revalidated.get(&step)
+        {
+            let keep = matching_visit_inputs(seed, &inputs);
+            let candidate = reduction.state.revalidated.remove(&step);
+            if keep && let Some(candidate) = candidate {
+                inherit_visit(reduction, &step, candidate.kept);
+                // Inheritance frees the slot and can make a guard or consumer ready.
+                return;
+            }
+        }
         authorize_target(reduction, step, TargetExecutionNumber::FIRST, inputs);
     }
 }
@@ -4622,6 +4829,7 @@ fn select_ready_nodes<Provisional, Cause, Output, Deadline>(
 struct StartInputs<Output> {
     values: BTreeMap<String, ActionInput<Output>>,
     sources: ChosenSources,
+    references: BTreeMap<String, ResolvedOutputSource>,
 }
 
 fn authorize_target<Provisional, Cause, Output, Deadline>(
@@ -4665,6 +4873,7 @@ fn resolved_action_inputs<Cause, Output, Deadline>(
 where
     Output: Clone,
 {
+    let mut references = BTreeMap::new();
     let mut values = definition
         .inputs
         .iter()
@@ -4685,7 +4894,10 @@ where
                         ActionInput::FinalizationContext(Arc::clone(&finalization.context))
                     })
                     .unwrap_or(ActionInput::Unavailable),
-                ResolvedValueSource::Output(source) => output_action_input(state, source),
+                ResolvedValueSource::Output(source) => {
+                    references.insert(input.clone(), source.clone());
+                    output_action_input(state, source)
+                }
             };
             (input.clone(), value)
         })
@@ -4698,6 +4910,9 @@ where
         };
         match (binding, chosen) {
             (FirstOfBinding::Input(name), chosen) => {
+                if let Some(source) = chosen {
+                    references.insert(name.clone(), source.clone());
+                }
                 values.insert(
                     name.clone(),
                     chosen.map_or(ActionInput::Unavailable, |source| {
@@ -4707,7 +4922,9 @@ where
             }
             // An agent reads an output by its reference, the key a single `ref` to it has.
             (FirstOfBinding::Message { .. }, Some(source)) => {
-                values.insert(source.reference(), output_action_input(state, source));
+                let reference = source.reference();
+                references.insert(reference.clone(), source.clone());
+                values.insert(reference, output_action_input(state, source));
             }
             (FirstOfBinding::Message { .. }, None) => {}
         }
@@ -4715,7 +4932,11 @@ where
             sources.insert(binding.clone(), source.clone());
         }
     }
-    StartInputs { values, sources }
+    StartInputs {
+        values,
+        sources,
+        references,
+    }
 }
 
 fn output_action_input<Cause, Output, Deadline>(
@@ -4752,9 +4973,7 @@ where
     Output: ConditionOutput,
 {
     state.steps.get(step_id).is_some_and(|step| {
-        matches!(step.state, StepState::Pending)
-            && !state.revalidated.contains_key(step_id)
-            && condition_cleared(definition, step)
+        matches!(step.state, StepState::Pending) && condition_cleared(definition, step)
     }) && definition
         .prerequisites
         .iter()
@@ -4764,6 +4983,10 @@ where
             .values()
             .all(|sources| matches!(first_of_state(state, sources), FirstOfChoice::Chosen(_)))
         && edge_authorized(state, step_id)
+        && state
+            .workspace_replay_after
+            .get(step_id)
+            .is_none_or(|earlier| earlier.iter().all(|id| state.steps[id].state.is_terminal()))
 }
 
 // In an edge-scheduled workflow the entry, or the step a continuation's seed names, is
@@ -5004,6 +5227,7 @@ fn end_edge_walk<Provisional, Cause, Output, Deadline>(
                     on_hand_back: on_hand_back.clone(),
                     rule: rule.clone(),
                     interrupted: interrupted.clone(),
+                    credential: None,
                     kept: None,
                     counted: false,
                 }),
@@ -5017,6 +5241,7 @@ fn end_edge_walk<Provisional, Cause, Output, Deadline>(
                         on_hand_back: None,
                         rule: None,
                         interrupted: interrupted.clone(),
+                        credential: None,
                         kept: None,
                         counted: true,
                     })
@@ -5256,7 +5481,13 @@ where
         } => match (&state.wait, &state.continued) {
             (Some(wait), _) => OrdinaryOutcome::Waiting { wait: wait.clone() },
             (None, Some(edge)) => OrdinaryOutcome::Continued { edge: edge.clone() },
-            (None, None) => OrdinaryOutcome::Succeeded,
+            (None, None) => match &state.replayed_primary_issue {
+                Some(issue) => OrdinaryOutcome::Failed {
+                    primary_issue: issue.clone(),
+                    later_cancellation: None,
+                },
+                None => OrdinaryOutcome::Succeeded,
+            },
         },
         WorkflowState::Executing {
             gate: SchedulingGate::FailureStopped { primary_issue },

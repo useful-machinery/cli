@@ -7,13 +7,12 @@ use std::time::Duration;
 
 use rustix::process::test_kill_process;
 use serde_json::{Value, json};
-use useful_test_support::watchdog::{host_scaled_duration, host_scaled_watchdog};
+use useful_test_support::watchdog::host_scaled_duration;
 
 use super::assignment::{
-    AssignmentSession, WATCHDOG, complete_records, effect, runner_status, wait_for_step_pid,
-    wire_time,
+    AssignmentSession, complete_records, effect, runner_status, wait_for_step_pid, wire_time,
 };
-use super::gateway::{RunnerLeasePolicy, RunnerWelcome};
+use super::gateway::RunnerWelcome;
 use super::monotonic_now;
 use super::run_records::{RecordReply, RecordRoute, RunRecordStore, TreeFile};
 use super::runner_prune::{assert_pruned, backdate, kept_assignment, kept_boot, prune};
@@ -161,7 +160,6 @@ pub(super) async fn released_run(
     kind: &str,
 ) -> ReleasedRun {
     let wait = wait_for_wait(session, offer, kind).await;
-    assert_eq!(wait["release"], json!({"permitted": true}), "{wait}");
     let stored = || {
         records.find_commit(|commit| {
             commit.request["attemptId"] == offer["payload"]["attemptId"]
@@ -311,14 +309,9 @@ async fn finish_landed(session: &mut AssignmentSession, offer: &Value) -> Value 
     finished
 }
 
-async fn expire_assignment(session: &mut AssignmentSession, offer: &Value) {
-    let release = effect(
-        offer,
-        "assignment_release",
-        50,
-        json!({"reason": "execution_lease_expired"}),
-    );
-    session.socket.send_frame(&release).await;
+/// Cloud ended the assignment while the runner was away, so the reconnect answers stop.
+async fn stop_on_reconnect(session: &mut AssignmentSession) {
+    session.reconnect_answering("stop").await;
 }
 
 fn terminal_for(offer: &Value, frame: &Value) -> bool {
@@ -336,7 +329,7 @@ fn terminal_for(offer: &Value, frame: &Value) -> bool {
 }
 
 #[tokio::test]
-async fn expiry_release_kills_a_blocking_tree_step_without_finishing() {
+async fn a_stop_answer_kills_a_blocking_tree_step_without_finishing() {
     let temporary = tempfile::tempdir().unwrap();
     let gate = temporary.path().join("gate");
     let pid_file = temporary.path().join("pid");
@@ -371,12 +364,7 @@ steps:
         .unwrap();
     assert_eq!(test_kill_process(pid), Ok(()));
 
-    expire_assignment(&mut session, &offer).await;
-    let interrupted = session.expect(&offer, "execution_interrupted").await;
-    assert_eq!(
-        interrupted["payload"]["leaseLoss"],
-        "lease_revoked_by_cloud"
-    );
+    stop_on_reconnect(&mut session).await;
     session.wait_for_idle().await;
     session.flush_observations().await;
     assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
@@ -384,66 +372,8 @@ steps:
         session
             .observed
             .iter()
-            .all(|frame| frame["type"] != "execution_finished"),
+            .all(|frame| !terminal_for(&offer, frame)),
         "{:?}",
-        session.observed
-    );
-}
-
-#[tokio::test]
-async fn expiry_release_stops_the_final_record_commit_and_reports_once() {
-    let fixture = ReleaseFixture::holding_wait().await;
-    fixture
-        .records
-        .answer_record_requests(RecordRoute::Commit, RecordReply::HoldFinalCommit);
-    let mut session = fixture.connect().await;
-    let offer = &fixture.offer;
-    session.start(offer).await;
-    let wait = wait_at_external_event(&mut session, offer).await;
-    apply_wait_event(&mut session, offer, &wait).await;
-    let (request, mut disconnected) = fixture.records.wait_for_held_commit().await;
-    assert_eq!(request["attemptId"], offer["payload"]["attemptId"]);
-    session.flush_observations().await;
-    assert!(
-        !session
-            .observed
-            .iter()
-            .any(|frame| terminal_for(offer, frame))
-    );
-    assert_eq!(
-        disconnected.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    );
-
-    // The bound is far below the transport timeout of the held request.
-    expire_assignment(&mut session, offer).await;
-    let terminal = session
-        .until_before_ack_within("the terminal report", Duration::from_secs(3), |frame| {
-            terminal_for(offer, frame)
-        })
-        .await;
-    // The run had exited before Cloud revoked the lease, so the runner reports that exit.
-    assert_eq!(terminal["type"], "execution_finished", "{terminal}");
-    assert_eq!(
-        terminal["payload"]["outcome"]["outcome"], "succeeded",
-        "{terminal}"
-    );
-    session.socket.acknowledge(&terminal).await.unwrap();
-    host_scaled_watchdog(
-        "the held commit connection to close",
-        WATCHDOG,
-        disconnected,
-    )
-    .await
-    .unwrap();
-    session.wait_for_idle().await;
-    session.flush_observations().await;
-    assert!(
-        !session
-            .observed
-            .iter()
-            .any(|frame| terminal_for(offer, frame)),
-        "another terminal report followed {terminal}: {:?}",
         session.observed
     );
 }
@@ -454,6 +384,7 @@ async fn stores_a_waiting_record_before_releasing_and_takes_another_offer() {
     let mut session = fixture.connect().await;
     session.start(&fixture.offer).await;
     let first = released_run(&mut session, &fixture.offer, &fixture.records, "external").await;
+    assert_eq!(first.wait["release"], json!({"resumesFrom": "finish"}));
 
     let mut next = assignment_numbered(&fixture.offer, 20);
     let run = "run_00000000000000000000000020";
@@ -561,80 +492,6 @@ async fn a_claimed_continuation_workspace_survives_the_kept_run_pass() {
 
     apply_wait_event(&mut session, &next, &wait).await;
     finish_landed(&mut session, &next).await;
-}
-
-#[tokio::test]
-async fn missing_renewal_grant_preserves_a_held_wait_for_continuation() {
-    let mut fixture = ReleaseFixture::holding_wait().await;
-    fixture.offer["payload"]["executionSpec"]["executionLimits"]["cancellationGraceSeconds"] =
-        300.into();
-    let mut session = fixture.connect().await;
-    let offer = &fixture.offer;
-    session
-        .offer_and_prepare(offer, time::Duration::minutes(15))
-        .await;
-    let accepted = session.expect(offer, "assignment_accepted").await;
-    let accepted_at = monotonic_now();
-    session.authorize_start(offer, 2).await;
-    let wait = wait_at_external_event(&mut session, offer).await;
-    let commit = fixture
-        .records
-        .wait_for_commit("the waiting record", |commit| {
-            commit.request["attemptId"] == offer["payload"]["attemptId"]
-                && commit.run_state.as_deref() == Some("waiting")
-                && commit.outcome == "stored"
-        })
-        .await;
-    let workspace = session
-        .work_root()
-        .join(accepted["bootId"].as_str().unwrap())
-        .join(offer["payload"]["assignmentId"].as_str().unwrap())
-        .join("workspace");
-    assert!(workspace.is_dir(), "{workspace:?}");
-    assert_eq!(fixture.calls(), "prepare\n");
-
-    // Keep the original Gateway session open and acknowledge observations without granting a renewal.
-    let renewal = session
-        .expect(offer, "execution_lease_renewal_requested")
-        .await;
-    assert_eq!(renewal["payload"]["currentLeaseSequence"], 1);
-    let cancellation = Duration::from_secs(60);
-    let deadline = accepted_at + cancellation + Duration::from_secs(10);
-    let retained = session
-        .until_before_ack_within(
-            "workspace retention after the missing renewal grant",
-            deadline.saturating_duration_since(monotonic_now()),
-            |frame| frame["type"] == "workspace_retention_report",
-        )
-        .await;
-    // The runner starts its clock before the acceptance frame arrives at the Gateway.
-    let elapsed = monotonic_now().duration_since(accepted_at);
-    assert!(
-        elapsed >= cancellation - Duration::from_secs(2),
-        "{elapsed:?}"
-    );
-    assert_eq!(retained["bootId"], accepted["bootId"]);
-    assert_eq!(
-        retained["payload"]["assignmentId"],
-        offer["payload"]["assignmentId"]
-    );
-    assert_eq!(
-        retained["payload"]["attemptId"],
-        offer["payload"]["attemptId"]
-    );
-    assert_eq!(retained["payload"]["state"], "retained", "{retained}");
-    assert_eq!(
-        retained["payload"]["executionRoot"],
-        workspace.to_str().unwrap()
-    );
-    session.socket.acknowledge(&retained).await.unwrap();
-    session.wait_for_idle().await;
-    let released = ReleasedRun {
-        workspace,
-        record: commit.request,
-        wait,
-    };
-    resume_retained_wait(&fixture, &mut session, &released).await;
 }
 
 async fn resume_retained_wait(
@@ -1010,29 +867,40 @@ fn assert_no_release(session: &AssignmentSession, offer: &Value) {
 }
 
 #[tokio::test]
-async fn release_wait_that_needs_the_execution_root_holds_after_storage() {
-    let finish = std::str::from_utf8(FINISH_WORKFLOW)
-        .unwrap()
-        .replace("    workspace: new\n", "");
-    let fixture =
-        ReleaseFixture::with_files(RELEASE_WORKFLOW, PREPARE_WORKFLOW, finish.as_bytes()).await;
+async fn release_wait_that_needs_the_execution_root_releases_and_replays() {
+    let prepare = br#"schemaVersion: 1
+environmentPassthrough: [TREE_HANDOVER_CALLS]
+steps:
+  work:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf approved > plan; echo prepare >> "$TREE_HANDOVER_CALLS"']}
+"#;
+    let finish = br#"schemaVersion: 1
+environmentPassthrough: [TREE_HANDOVER_CALLS]
+steps:
+  work:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test "$(cat plan)" = approved; echo finish >> "$TREE_HANDOVER_CALLS"']}
+"#;
+    let fixture = ReleaseFixture::with_files(RELEASE_WORKFLOW, prepare, finish).await;
     let mut session = fixture.connect().await;
     session.start(&fixture.offer).await;
-    let wait = wait_at_external_event(&mut session, &fixture.offer).await;
-    assert_eq!(
-        wait["release"],
-        json!({
-            "permitted": false,
-            "executionRootSteps": [{"id": "finish", "child": "work"}],
-        }),
-        "{wait}"
-    );
-    stored_wait(&fixture.records, &fixture.offer).await;
+    let released = released_run(&mut session, &fixture.offer, &fixture.records, "external").await;
+    assert_eq!(released.wait["release"], json!({"resumesFrom": "prepare"}));
+    let prior_directory = released.workspace.parent().unwrap();
+    make_directories_removable(prior_directory);
+    fs::remove_dir_all(prior_directory).unwrap();
 
-    apply_wait_event(&mut session, &fixture.offer, &wait).await;
-    finish_landed(&mut session, &fixture.offer).await;
-    assert_no_release(&session, &fixture.offer);
-    assert_eq!(fixture.calls(), "prepare\nfinish\n");
+    let next =
+        start_replacement(&fixture, &mut session, &fixture.offer, &released.record, 20).await;
+    let wait = wait_at_external_event(&mut session, &next).await;
+    assert_eq!(wait["since"], released.wait["since"], "{wait}");
+    assert_eq!(fixture.calls(), "prepare\n");
+    apply_wait_event(&mut session, &next, &wait).await;
+    let finished = finish_landed(&mut session, &next).await;
+    assert_ne!(finished["bootId"], released.record["bootId"]);
+    assert_no_release(&session, &next);
+    assert_eq!(fixture.calls(), "prepare\nprepare\nfinish\n");
 }
 
 #[tokio::test]
@@ -1045,7 +913,7 @@ async fn release_wait_on_a_polled_condition_stays_held() {
     let mut session = fixture.connect().await;
     session.start(&fixture.offer).await;
     let wait = wait_at_external_event(&mut session, &fixture.offer).await;
-    assert_eq!(wait["release"], json!({"permitted": true}), "{wait}");
+    assert_eq!(wait["release"], json!({"resumesFrom": "finish"}), "{wait}");
     stored_wait(&fixture.records, &fixture.offer).await;
     session
         .observe_until(monotonic_now() + Duration::from_millis(250))
@@ -1075,7 +943,7 @@ async fn release_wait_retries_a_commit_before_releasing() {
     assert_no_release(&session, &fixture.offer);
     drop(reply);
 
-    assert_eq!(wait["release"], json!({"permitted": true}), "{wait}");
+    assert_eq!(wait["release"], json!({"resumesFrom": "finish"}), "{wait}");
     session
         .expect_matching(&fixture.offer, "execution_released", |frame| {
             assert!(
@@ -1156,6 +1024,10 @@ async fn a_retaining_continuation_holds_at_approval() {
     let mut session = fixture.connect().await;
     session.start(&fixture.offer).await;
     let released = released_run(&mut session, &fixture.offer, &fixture.records, "approval").await;
+    assert_eq!(
+        released.wait["release"],
+        json!({"resumesFrom": "finish", "handBackResumesFrom": "prepare"})
+    );
 
     let next = continuation_offer(&fixture.offer, &released, 20);
     session.start_numbered(&next, 21).await;
@@ -1208,7 +1080,7 @@ steps:
   prepare:
     kind: cmd
     workspace: new
-    command: {argv: [sh, -ec, 'echo prepare >> "$TREE_HANDOVER_CALLS"; while test -f "$TREE_HANDOVER_CALLS.hold"; do sleep 0.05; done']}
+    command: {argv: [sh, -ec, 'echo prepare >> "$TREE_HANDOVER_CALLS"']}
 "#;
 const NESTED_WORK: &str = r#"schemaVersion: 1
 environmentPassthrough: [TREE_HANDOVER_CALLS]
@@ -1224,7 +1096,15 @@ steps:
   fix:
     kind: cmd
     workspace: new
-    command: {argv: [sh, -ec, 'touch "$TREE_HANDOVER_CALLS.fixed"; echo fix >> "$TREE_HANDOVER_CALLS"']}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$TREE_HANDOVER_CALLS.fix-started"
+          while test -f "$TREE_HANDOVER_CALLS.hold"; do sleep 0.05; done
+          touch "$TREE_HANDOVER_CALLS.fixed"
+          echo fix >> "$TREE_HANDOVER_CALLS"
 "#;
 
 async fn nested_fixture(then: &str, needs_root: bool) -> ReleaseFixture {
@@ -1303,12 +1183,17 @@ fn assert_wait_count(session: &AssignmentSession, offer: &Value, count: usize) {
     assert_eq!(waits.len(), count, "{waits:?}");
 }
 
-async fn resume_nested_wait(then: &str, same_boot: bool, expected_calls: &str) {
-    let fixture = nested_fixture(then, false).await;
+async fn resume_nested_wait(
+    fixture: ReleaseFixture,
+    then: &str,
+    same_boot: bool,
+    expected_calls: &str,
+) {
     let mut session = fixture.connect().await;
     session.start(&fixture.offer).await;
     let released = released_run(&mut session, &fixture.offer, &fixture.records, "repair").await;
     assert_nested_wait(&released.wait);
+    assert_eq!(released.wait["release"], json!({"resumesFrom": "outer"}));
     assert_eq!(fixture.calls(), "prepare\nwork\n");
 
     let next = if same_boot {
@@ -1335,51 +1220,36 @@ async fn resume_nested_wait(then: &str, same_boot: bool, expected_calls: &str) {
 // SC-CLOUDWAIT-7
 #[tokio::test]
 async fn nested_release_wait_retries_in_place_on_the_retaining_boot() {
-    resume_nested_wait("work", true, "prepare\nwork\nwork\n").await;
+    let fixture = nested_fixture("work", false).await;
+    resume_nested_wait(fixture, "work", true, "prepare\nwork\nwork\n").await;
 }
 
 // SC-CLOUDWAIT-7
 #[tokio::test]
-async fn nested_release_wait_restarts_the_nested_workflow_on_handover() {
-    resume_nested_wait("work", false, "prepare\nwork\nprepare\nwork\n").await;
+async fn nested_release_wait_retries_at_the_recorded_stage_on_handover() {
+    let fixture = nested_fixture("work", false).await;
+    resume_nested_wait(fixture, "work", false, "prepare\nwork\nwork\n").await;
 }
 
 // SC-CLOUDWAIT-7
 #[tokio::test]
-async fn nested_release_wait_holds_when_a_nested_stage_needs_the_execution_root() {
+async fn nested_release_wait_releases_when_a_nested_stage_needs_the_execution_root() {
     let fixture = nested_fixture("work", true).await;
-    let mut session = fixture.connect().await;
-    session.start(&fixture.offer).await;
-    let wait = wait_for_wait(&mut session, &fixture.offer, "repair").await;
-    assert_nested_wait(&wait);
-    assert_eq!(
-        wait["release"],
-        json!({
-            "permitted": false,
-            "executionRootSteps": [{"id": "outer", "child": "work.build"}],
-        }),
-        "{wait}"
-    );
-    stored_wait(&fixture.records, &fixture.offer).await;
-    assert_eq!(fixture.calls(), "prepare\nwork\n");
-
-    fs::write(fixture.calls.with_extension("fixed"), b"").unwrap();
-    apply_control(&mut session, &fixture.offer, &wait, "retry", 41).await;
-    finish_landed(&mut session, &fixture.offer).await;
-    assert_no_release(&session, &fixture.offer);
-    assert_eq!(fixture.calls(), "prepare\nwork\nwork\n");
+    resume_nested_wait(fixture, "work", true, "prepare\nwork\nwork\n").await;
 }
 
 // SC-CLOUDWAIT-8
 #[tokio::test]
 async fn a_retaining_boot_continues_the_nested_workflow_at_fix() {
-    resume_nested_wait("fix", true, "prepare\nwork\nfix\nwork\n").await;
+    let fixture = nested_fixture("fix", false).await;
+    resume_nested_wait(fixture, "fix", true, "prepare\nwork\nfix\nwork\n").await;
 }
 
 // SC-CLOUDWAIT-8
 #[tokio::test]
-async fn a_handover_replays_the_nested_work_then_continues_at_fix() {
-    resume_nested_wait("fix", false, "prepare\nwork\nprepare\nwork\nfix\nwork\n").await;
+async fn a_handover_continues_the_recorded_nested_workflow_at_fix() {
+    let fixture = nested_fixture("fix", false).await;
+    resume_nested_wait(fixture, "fix", false, "prepare\nwork\nfix\nwork\n").await;
 }
 
 async fn start_replacement(
@@ -1406,16 +1276,17 @@ async fn begin_nested_retry(
     fs::write(&gate, b"").unwrap();
     send_wait_control(session, replacement, &wait, "retry", 41).await;
 
-    let calls = fixture.calls.clone();
+    let started = fixture.calls.with_extension("fix-started");
     tokio::task::spawn_blocking(move || {
         super::poll_until(
-            "the replacement to start its nested prepare",
-            || fs::read_to_string(&calls).unwrap(),
-            |calls| calls == "prepare\nwork\nprepare\n",
+            "the replacement to start the nested fix",
+            || started.exists(),
+            |started| *started,
         );
     })
     .await
     .unwrap();
+    assert_eq!(fixture.calls(), "prepare\nwork\n");
     gate
 }
 
@@ -1438,17 +1309,13 @@ async fn second_handover_uses_the_stored_nested_retry_without_waiting_again() {
         })
         .await;
     assert_eq!(fixture.records.stored_run(&kept.request)["attempts"], 2);
-    expire_assignment(&mut session, &replacement).await;
-    session.expect(&replacement, "execution_interrupted").await;
+    stop_on_reconnect(&mut session).await;
     fs::remove_file(gate).unwrap();
 
     let last = start_replacement(&fixture, &mut session, &replacement, &kept.request, 60).await;
     finish_landed(&mut session, &last).await;
     assert_wait_count(&session, &last, 0);
-    assert_eq!(
-        fixture.calls(),
-        "prepare\nwork\nprepare\nprepare\nwork\nfix\nwork\n"
-    );
+    assert_eq!(fixture.calls(), "prepare\nwork\nfix\nwork\n");
 }
 
 // SC-CLOUDWAIT-10
@@ -1464,8 +1331,7 @@ async fn a_replacement_reapplies_the_retry_when_the_predecessor_could_not_store_
     let replacement =
         start_replacement(&fixture, &mut session, &fixture.offer, &released.record, 20).await;
     let gate = begin_nested_retry(&fixture, &mut session, &replacement).await;
-    expire_assignment(&mut session, &replacement).await;
-    session.expect(&replacement, "execution_interrupted").await;
+    stop_on_reconnect(&mut session).await;
     assert!(
         !fixture
             .records
@@ -1488,10 +1354,7 @@ async fn a_replacement_reapplies_the_retry_when_the_predecessor_could_not_store_
     apply_control(&mut session, &last, &wait, "retry", 41).await;
     finish_landed(&mut session, &last).await;
     assert_wait_count(&session, &last, 1);
-    assert_eq!(
-        fixture.calls(),
-        "prepare\nwork\nprepare\nprepare\nwork\nfix\nwork\n"
-    );
+    assert_eq!(fixture.calls(), "prepare\nwork\nfix\nwork\n");
 }
 
 const RETRY_BUILD: &[u8] = br#"schemaVersion: 1
@@ -1753,10 +1616,7 @@ async fn handover_lifts_the_stop_and_builds_with_inherited_outputs() {
     let wait = wait_for_wait(&mut session, &fixture.offer, "stop").await;
     assert_eq!(wait["step"], json!(["build"]), "{wait}");
     let record = stored_wait(&fixture.records, &fixture.offer).await;
-    expire_assignment(&mut session, &fixture.offer).await;
-    session
-        .expect(&fixture.offer, "execution_interrupted")
-        .await;
+    stop_on_reconnect(&mut session).await;
     let workspace = retained_workspace(&mut session, &fixture.offer).await;
     fs::write(workspace.join("undeclared"), b"private").unwrap();
 
@@ -1834,35 +1694,27 @@ async fn handover_rebuilds_the_workspace_before_the_requested_step() {
 }
 
 #[tokio::test]
-async fn refused_handover_preserves_the_record_and_a_full_retry_runs_every_step() {
+async fn handover_replays_the_steps_that_wrote_to_the_execution_root() {
     let fixture = ReleaseFixture::single_workflow(RETRY_BUILD).await;
     let mut session = fixture.connect().await;
-    let (_, _, kept) = failed_build(&fixture, &mut session).await;
-    let records_before = fixture.records.commits();
+    let (_, workspace, kept) = failed_build(&fixture, &mut session).await;
+    let manifest = fixture.records.stored_manifest(&kept);
+    fs::write(fixture.calls.with_extension("ready"), b"").unwrap();
 
     let next = handover_from(&fixture.offer, &kept, 20, &["build"]);
     fixture.records.authorize_restore(&next, &kept);
     session.restart().await;
     session.start_numbered(&next, 21).await;
-    let finish = session.finish_tree(&next, "failed").await;
+    let finish = session.finish_tree(&next, "succeeded").await;
     assert_eq!(
-        finish["payload"]["diagnostic"],
-        json!({
-            "stage": "tree_run_handover_refused",
-            "declineCause": "handover_execution_root_required",
-            "validationStep": "build"
-        }),
-        "{finish}"
+        finish["payload"]["exports"],
+        json!([
+            {"name": "plan", "text": "plan", "size": 4},
+            {"name": "result", "text": "before\0after", "size": 12}
+        ])
     );
-    session.wait_for_idle().await;
-    assert_eq!(fixture.records.commits(), records_before);
-    assert_eq!(fixture.calls(), "design\nbuild\n");
-
-    fs::write(fixture.calls.with_extension("ready"), b"").unwrap();
-    let mut retry = assignment_numbered(&fixture.offer, 30);
-    retry["payload"]["attemptNumber"] = 3.into();
-    session.start_numbered(&retry, 31).await;
-    session.finish_tree(&retry, "succeeded").await;
+    assert_ne!(retained_workspace(&mut session, &next).await, workspace);
+    assert_eq!(fixture.records.stored_manifest(&kept), manifest);
     assert_eq!(fixture.calls(), "design\nbuild\ndesign\nbuild\n");
 }
 
@@ -1890,15 +1742,7 @@ async fn replays_the_unacknowledged_finish_beside_a_second_offer_after_reconnect
         |command| {
             command.env("TREE_HANDOVER_CALLS", &fixture.calls);
         },
-        RunnerWelcome {
-            lease_policy: RunnerLeasePolicy {
-                terminal_report_delivery_budget_milliseconds: 30_000,
-                fencing_margin_milliseconds: 36_000,
-                lease_duration_milliseconds: 396_000,
-                ..RunnerLeasePolicy::default()
-            },
-            ..RunnerWelcome::default()
-        },
+        RunnerWelcome::default(),
     )
     .await;
     session.start(&fixture.offer).await;
@@ -2141,10 +1985,7 @@ async fn recover_checkpoint(
     fixture
         .records
         .close_record_requests(RecordRoute::Commit, usize::MAX);
-    expire_assignment(&mut predecessor, &fixture.offer).await;
-    predecessor
-        .expect(&fixture.offer, "execution_interrupted")
-        .await;
+    stop_on_reconnect(&mut predecessor).await;
     retained_workspace(&mut predecessor, &fixture.offer).await;
     predecessor.signal_stop();
     assert!(predecessor.wait_for_exit().await.success());

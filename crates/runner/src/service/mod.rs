@@ -16,7 +16,6 @@ mod execution;
 mod history;
 mod idle_stop;
 mod kept_runs;
-mod lease_clock;
 pub(crate) mod registration_drain;
 mod retirement;
 mod run_inputs;
@@ -30,10 +29,12 @@ mod workspace;
 
 use std::fmt;
 use std::future::Future;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use opentelemetry::KeyValue;
 
@@ -48,15 +49,15 @@ pub use config::{Config, ConfigError, DrainExit};
 pub use retirement::{Retirement, RetirementCause};
 #[cfg(test)]
 pub(crate) use test_support::{
-    CountedGate, FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FAKE_GRANT_ID,
-    FAKE_GRANT_TOKEN_SENTINEL, FakeAgentLoginCloud, FakeGrantToken, FakeLoginCheck, SleepRelease,
-    controlled_sleeper, fake_agent_login_material, fake_codex_authorized, fake_grant_expiry,
-    fake_grant_token, with_watchdog,
+    FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FAKE_GRANT_ID, FAKE_GRANT_TOKEN_SENTINEL,
+    FakeAgentLoginCloud, FakeGrantToken, FakeLoginCheck, SleepRelease, controlled_sleeper,
+    fake_agent_login_material, fake_codex_authorized, fake_grant_expiry, fake_grant_token,
+    with_bound, with_watchdog,
 };
 
 use crate::agent_login::check::ProgramLoginCheck;
-use crate::agent_login::setup::{AgentLoginSetup, AssignmentGate, SetupCaller, SetupDependencies};
-use crate::control_protocol::{AssignmentCounts, ConnectionFailure, ControlError, PruneScope};
+use crate::agent_login::setup::{AgentLoginSetup, SetupCaller, SetupDependencies};
+use crate::control_protocol::{ConnectionFailure, ControlError, PruneScope};
 use crate::runner_http::{ServingTarget, Target};
 use crate::telemetry::{self, Event, Outcome, Recorder};
 use assignment::{AssignmentDependencies, AssignmentManager};
@@ -64,15 +65,14 @@ use assignment::{AssignmentDependencies, AssignmentManager};
 pub(crate) use backoff::Backoff;
 use connection::{
     ActiveEffectEvent, ConnectionCause, ConnectionDependencies, ConnectionError,
-    ConnectionProgress, FailureKind, FrameSource, OpeningHello, SystemFrameSource, opening_hello,
-    record_progress,
+    ConnectionProgress, EncodedOpeningHello, FailureKind, FrameSource, OpeningHello,
+    SystemFrameSource, opening_hello, record_progress,
 };
 use control::{
     AdmissionAgentLogins, ControlContext, ControlServer, ControlServerError, ControlTimeouts,
     LiveStatus, RUN_READ_PLACES, ReloadRequest,
 };
 use kept_runs::{Busy, KeptRunPrune, KeptRunReport, KeptRunRequest};
-use lease_clock::{LeaseClock, LeaseClockError};
 use useful_execution::MAXIMUM_CANCELLATION_GRACE;
 use useful_execution::untested_harness_advisories;
 
@@ -123,14 +123,15 @@ const AGENT_LOGIN_SETUP_INTERVAL: std::time::Duration = std::time::Duration::fro
 const KEPT_RUN_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const SHUTDOWN_DELIVERY_RESERVE: std::time::Duration = std::time::Duration::from_secs(10);
 const SHUTDOWN_CLEANUP_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
+const PREVIOUS_PROCESS_CHILDREN_TIMEOUT: Duration =
+    Duration::from_secs(MAXIMUM_CANCELLATION_GRACE.as_secs() + 60);
+const PREVIOUS_PROCESS_CHILDREN_POLL: Duration = Duration::from_secs(1);
 /// A stop interrupts every held run at once, each within its own cancellation grace, so one
 /// bound sized to the largest grace holds however many runs the runner holds.
-const SHUTDOWN_CLEANUP_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
-    MAXIMUM_CANCELLATION_GRACE.as_secs() + SHUTDOWN_DELIVERY_RESERVE.as_secs(),
-);
-const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
-    SHUTDOWN_CLEANUP_START_TIMEOUT.as_secs() + SHUTDOWN_CLEANUP_RESERVE.as_secs(),
-);
+const MINIMUM_STOP_WITHIN: Duration =
+    Duration::from_secs(SHUTDOWN_DELIVERY_RESERVE.as_secs() + SHUTDOWN_CLEANUP_RESERVE.as_secs());
+const DEFAULT_STOP_WITHIN: Duration =
+    Duration::from_secs(MAXIMUM_CANCELLATION_GRACE.as_secs() + MINIMUM_STOP_WITHIN.as_secs());
 
 /// What a start holds of the join key its host joined with, which decides
 /// what the service does once Cloud refuses its credential.
@@ -210,8 +211,7 @@ pub enum ServiceEnd {
     CredentialRefused,
 }
 
-/// What the loop does, parked behind a refused credential, given its mode
-/// and the assignments it holds: nothing while it holds one.
+/// What the loop does with its join key after a credential refusal.
 #[derive(Debug, Eq, PartialEq)]
 enum RefusalStep {
     Wait,
@@ -220,10 +220,7 @@ enum RefusalStep {
     End,
 }
 
-fn refusal_step(join_key: &JoinKeyMode, counts: AssignmentCounts) -> RefusalStep {
-    if counts != AssignmentCounts::default() {
-        return RefusalStep::Wait;
-    }
+fn refusal_step(join_key: &JoinKeyMode) -> RefusalStep {
     match join_key {
         JoinKeyMode::None => RefusalStep::Wait,
         JoinKeyMode::Unusable(_) => RefusalStep::Report,
@@ -251,6 +248,8 @@ trait Shutdown: Send {
     fn wait(&mut self) -> ShutdownFuture<'_>;
 
     fn disarm_automatic_stops(&mut self) {}
+
+    fn record_stop_at(&mut self, _stop_at: Instant) {}
 }
 
 /// An automatic stop is a first signal only. Once shutdown starts, disarm
@@ -297,6 +296,10 @@ impl Shutdown for AutomaticStop<'_> {
         }
         self.shutdown.disarm_automatic_stops();
     }
+
+    fn record_stop_at(&mut self, stop_at: Instant) {
+        self.shutdown.record_stop_at(stop_at);
+    }
 }
 
 impl Drop for AutomaticStop<'_> {
@@ -308,6 +311,7 @@ impl Drop for AutomaticStop<'_> {
 struct ProcessShutdown {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
+    stop_at: Option<Instant>,
 }
 
 impl ProcessShutdown {
@@ -319,6 +323,7 @@ impl ProcessShutdown {
         Ok(Self {
             interrupt,
             terminate,
+            stop_at: None,
         })
     }
 }
@@ -331,6 +336,10 @@ impl Shutdown for ProcessShutdown {
                 _ = self.terminate.recv() => {}
             }
         })
+    }
+
+    fn record_stop_at(&mut self, stop_at: Instant) {
+        self.stop_at = Some(stop_at);
     }
 }
 
@@ -366,7 +375,7 @@ struct ConnectionAttempt<'a> {
 
 struct PromotedAttempt {
     config: Config,
-    opening: Vec<u8>,
+    opening: EncodedOpeningHello,
     opening_message_id: String,
     opening_sequence: u64,
     attempt: u64,
@@ -417,17 +426,10 @@ struct ReloadDependencies {
     live_status: Arc<LiveStatus>,
 }
 
-/// The assignment manager as the periodic and `sync` agent-login passes and login checks see
-/// it: every assignment it holds, read under its lock. Asking Cloud and checking a login need
-/// only that no held run is working; an install or removal also that none has a command in
-/// flight, and runs under the manager's lock holding each waiting run's activity, so no
-/// assignment is admitted and no held run starts a command during it. An admission's own pass
-/// does not consult it: it is gated on the other runs held when its preparation began, never
-/// under the manager's lock.
+/// Reads held runs for the kept-run schedule.
 struct HeldRunGate {
     assignment_manager: Arc<Mutex<AssignmentManager>>,
-    // Setup runs on a thread of its own, and reading the manager's state may
-    // hand work to the runtime.
+    // Reading the manager's state may hand work to the runtime.
     runtime: tokio::runtime::Handle,
 }
 
@@ -450,13 +452,9 @@ impl HeldRunGate {
     }
 }
 
-impl AssignmentGate for HeldRunGate {
+impl HeldRunGate {
     fn none_working(&self) -> bool {
         self.with_held_runs(tree_run::HeldRuns::none_working)
-    }
-
-    fn while_still(&self, change: &mut dyn FnMut()) -> bool {
-        self.with_held_runs(|held| held.while_still(change))
     }
 }
 
@@ -465,8 +463,8 @@ impl AssignmentGate for HeldRunGate {
 /// written, then one every
 /// `AGENT_LOGIN_SETUP_INTERVAL` on the service's sleeper, each checking a
 /// login it installed and publishing the readiness it
-/// recorded in the live status. A setup that finds a held run working is
-/// skipped, not queued. Dropping the schedule stops it.
+/// recorded in the live status. Releasing the last step lease for a deferred
+/// login requests another pass. Dropping the schedule stops it.
 struct AgentLoginSchedule {
     task: tokio::task::JoinHandle<()>,
 }
@@ -483,7 +481,10 @@ impl AgentLoginSchedule {
                 loop {
                     let _ =
                         control::set_up_agent_logins(&setup, &status, SetupCaller::Schedule).await;
-                    sleeper.sleep(AGENT_LOGIN_SETUP_INTERVAL).await;
+                    tokio::select! {
+                        () = sleeper.sleep(AGENT_LOGIN_SETUP_INTERVAL) => {},
+                        () = setup.next_pass_requested() => {},
+                    }
                 }
             }),
         }
@@ -869,7 +870,6 @@ struct ConnectionLoopDependencies {
     frame_source: Arc<dyn FrameSource>,
     sleeper: Arc<dyn Sleeper>,
     recorder: Arc<Recorder>,
-    lease_clock: LeaseClock,
     boot_id: String,
     source_broker: Option<Arc<dyn source::SourceCredentialBroker>>,
     /// Agent-login setup, for a runner with protected state to record its
@@ -887,9 +887,9 @@ pub(crate) enum ServiceError {
     ShutdownDeadlineExceeded,
     Connection(ConnectionError),
     Control(ControlServerError),
-    LeaseClock(LeaseClockError),
     WorkRootInUse,
     WorkRootIsolation,
+    PreviousProcessChildren,
     WorkspaceCleanupFailed(Option<Vec<String>>),
     BrokerConfiguration(url::Url),
 }
@@ -909,11 +909,13 @@ impl fmt::Display for ServiceError {
                 write!(formatter, "runner service stopped unexpectedly: {error}")
             }
             Self::Control(error) => write!(formatter, "start runner local control: {error}"),
-            Self::LeaseClock(error) => write!(formatter, "runner lease clock failed: {error}"),
             Self::WorkRootInUse => formatter.write_str("runner work root is already in use"),
             Self::WorkRootIsolation => {
                 formatter.write_str("runner work-root isolation could not be established")
             }
+            Self::PreviousProcessChildren => formatter.write_str(
+                "runner's previous process still has guarded children\n\nStop surviving processes before restarting the runner.",
+            ),
             Self::WorkspaceCleanupFailed(Some(surviving)) => write!(
                 formatter,
                 "runner process quiescence unproven: surviving guards {surviving:?}\n\nInspect the retained workspace and stop surviving processes before restarting the runner."
@@ -934,7 +936,10 @@ impl ServiceError {
     pub(crate) const fn requires_operator_recovery(&self) -> bool {
         matches!(
             self,
-            Self::WorkRootInUse | Self::WorkRootIsolation | Self::WorkspaceCleanupFailed(_)
+            Self::WorkRootInUse
+                | Self::WorkRootIsolation
+                | Self::PreviousProcessChildren
+                | Self::WorkspaceCleanupFailed(_)
         )
     }
 }
@@ -948,11 +953,11 @@ impl std::error::Error for ServiceError {
             | Self::ShutdownDeadlineExceeded
             | Self::WorkRootInUse
             | Self::WorkRootIsolation
+            | Self::PreviousProcessChildren
             | Self::WorkspaceCleanupFailed(_)
             | Self::BrokerConfiguration(_) => None,
             Self::Connection(error) => Some(error),
             Self::Control(error) => Some(error),
-            Self::LeaseClock(error) => Some(error),
         }
     }
 }
@@ -970,21 +975,25 @@ pub(crate) fn step_credentials_from_environment()
     step_credentials::from_environment()
 }
 
-/// Serves `config` until a stop or an end. Every task the run started, the
-/// blocking pool's included, ends with its runtime, and a run that ends
-/// `Rejoined` has first waited for the threads of its agent-login setup,
-/// which the runtime does not own, so the work root it leased can be
-/// leased again by the next run once it returns.
+/// Serves `config` until a stop or an end. At the stop deadline the caller
+/// can exit while the blocking pool is still unwinding. A run that ends
+/// `Rejoined` has joined the runtime's tasks and the agent-login setup's
+/// threads so the next run can lease the work root again.
 pub(crate) fn run(
     config: Config,
     service_version: &str,
     join_key: JoinKeyMode,
 ) -> Result<ServiceEnd, ServiceError> {
-    service_runtime()?.block_on(async {
+    let runtime = service_runtime()?;
+    let result = runtime.block_on(async {
         let mut shutdown = ProcessShutdown::new()?;
         let target = serving_target(&config)?;
         run_until_cancelled(config, service_version, join_key, target, &mut shutdown).await
-    })
+    });
+    if matches!(result, Err(ServiceError::ShutdownDeadlineExceeded)) {
+        runtime.shutdown_background();
+    }
+    result
 }
 
 fn service_runtime() -> Result<tokio::runtime::Runtime, ServiceError> {
@@ -998,7 +1007,8 @@ pub(crate) fn run_ephemeral(
     config: Config,
     service_version: &str,
 ) -> Result<(Result<ServiceEnd, ServiceError>, Retirement), ServiceError> {
-    service_runtime()?.block_on(async {
+    let runtime = service_runtime()?;
+    let result = runtime.block_on(async {
         let mut shutdown = ProcessShutdown::new()?;
         let target = serving_target(&config)?;
         let service = run_until_cancelled(
@@ -1014,18 +1024,30 @@ pub(crate) fn run_ephemeral(
                 Retirement::Kept(RetirementCause::CredentialNotAccepted)
             }
             Err(ServiceError::ShutdownForced) => Retirement::Kept(RetirementCause::Abandoned),
+            Err(ServiceError::ShutdownDeadlineExceeded) => {
+                Retirement::Kept(RetirementCause::StopDeadlineExceeded)
+            }
             _ => {
+                let stop_at = shutdown.stop_at;
                 retirement::retire(
                     target.current(),
                     &TokioSleeper,
                     &mut shutdown,
                     Backoff::new(),
+                    stop_at,
                 )
                 .await
             }
         };
         Ok((service, retirement))
-    })
+    });
+    if matches!(
+        result,
+        Ok((_, Retirement::Kept(RetirementCause::StopDeadlineExceeded)))
+    ) {
+        runtime.shutdown_background();
+    }
+    result
 }
 
 fn serving_target(config: &Config) -> Result<ServingTarget, ServiceError> {
@@ -1051,7 +1073,6 @@ async fn run_until_cancelled(
         Arc::new(move || clock_sleeper.utc_now()),
         config.log_directory().map(Path::to_path_buf),
     );
-    let lease_clock = LeaseClock::system().map_err(ServiceError::LeaseClock)?;
     let agent_login_setup = config.state_access().map(|state| {
         // A login is checked with the programs `serve` validated when it
         // started.
@@ -1080,7 +1101,6 @@ async fn run_until_cancelled(
             frame_source,
             sleeper,
             recorder,
-            lease_clock,
             boot_id,
             source_broker: None,
             agent_login_setup,
@@ -1104,14 +1124,12 @@ fn fixture_loop_dependencies(
     source_broker: Option<Arc<dyn source::SourceCredentialBroker>>,
 ) -> Result<ConnectionLoopDependencies, ServiceError> {
     let boot_id = frame_source.public_id("rbt_");
-    let lease_clock = LeaseClock::system().map_err(ServiceError::LeaseClock)?;
     Ok(ConnectionLoopDependencies {
         target: serving_target(&config)?,
         config,
         frame_source,
         sleeper,
         recorder,
-        lease_clock,
         boot_id,
         source_broker,
         agent_login_setup: None,
@@ -1153,6 +1171,7 @@ async fn run_connection_loop(
         backoff,
         shutdown,
         |root, boot| workspace::WorkRootLease::acquire(&root, &boot),
+        PREVIOUS_PROCESS_CHILDREN_TIMEOUT,
         join_key,
     ))
     .await
@@ -1173,6 +1192,7 @@ async fn run_connection_loop_with_filesystem(
         backoff,
         shutdown,
         move |root, boot| workspace::WorkRootLease::acquire_with(&root, &boot, filesystem),
+        PREVIOUS_PROCESS_CHILDREN_TIMEOUT,
         join_key,
     )
     .await
@@ -1184,6 +1204,7 @@ async fn run_connection_loop_acquiring<Acquire>(
     backoff: Backoff,
     shutdown: &mut dyn Shutdown,
     acquire: Acquire,
+    children_exit_timeout: Duration,
     join_key: JoinKeyMode,
 ) -> Result<ServiceEnd, ServiceError>
 where
@@ -1205,6 +1226,15 @@ where
             }
             Err(_) => return Err(ServiceError::BuildRuntime),
         };
+    tokio::select! {
+        result = wait_for_previous_process_children(
+            &work_root, &dependencies.recorder, dependencies.sleeper.as_ref(), children_exit_timeout,
+        ) => result?,
+        () = shutdown.wait() => {
+            shutdown.record_stop_at(dependencies.sleeper.now() + dependencies.config.stop_within());
+            return Ok(ServiceEnd::Stopped);
+        }
+    }
     record_startup_retention(&dependencies.recorder, work_root.startup_retained());
     let result = Box::pin(run_connection_loop_in_mode(
         dependencies,
@@ -1219,6 +1249,40 @@ where
         work_root.cancel_cleanup();
     }
     result
+}
+
+async fn wait_for_previous_process_children(
+    work_root: &workspace::WorkRootLease,
+    recorder: &Recorder,
+    sleeper: &dyn Sleeper,
+    timeout: Duration,
+) -> Result<(), ServiceError> {
+    let deadline = sleeper.now() + timeout;
+    let mut announced = false;
+    loop {
+        match work_root.previous_process_children_exited() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                record_non_admitting_failure(recorder, error.error_type());
+                return Err(work_root_service_error(error));
+            }
+        }
+        if !announced {
+            let _ = io::stderr()
+                .lock()
+                .write_all(b"runner is waiting for the previous process's guarded children\n");
+            announced = true;
+        }
+        let remaining = deadline.saturating_duration_since(sleeper.now());
+        if remaining.is_zero() {
+            record_non_admitting_failure(recorder, "previous_process_children");
+            return Err(ServiceError::PreviousProcessChildren);
+        }
+        sleeper
+            .sleep(remaining.min(PREVIOUS_PROCESS_CHILDREN_POLL))
+            .await;
+    }
 }
 
 /// Boxes the connection loop's state (about 39 KB in a debug build, growing with
@@ -1245,9 +1309,11 @@ fn run_connection_loop_in_mode<'a>(
             &mut kept_runs,
         ))
         .await;
-        // Every end, an early one's included, waits for the kept-run pass in flight, so a
-        // rejoined runner's next service can lease the work root again.
-        kept_runs.stop_and_join().await;
+        // A rejoined runner must be able to lease the work root again. At the
+        // stop deadline the process can exit even if a pass is still in flight.
+        if !matches!(result, Err(ServiceError::ShutdownDeadlineExceeded)) {
+            kept_runs.stop_and_join().await;
+        }
         result
     })
 }
@@ -1288,7 +1354,6 @@ async fn connection_loop_with_work_root(
         frame_source,
         sleeper,
         recorder,
-        lease_clock,
         boot_id,
         source_broker,
         agent_login_setup,
@@ -1366,7 +1431,6 @@ async fn connection_loop_with_work_root(
     };
     let assignment_manager = Arc::new(Mutex::new(AssignmentManager::new(
         &config,
-        lease_clock,
         assignment_dependencies,
     )));
     let found = work_root.startup_retained().len();
@@ -1394,7 +1458,6 @@ async fn connection_loop_with_work_root(
             // A periodic or `sync` setup goes by the mode the connection
             // writes.
             dependencies.with_credential_mode(Arc::clone(live_status.credential_mode())),
-            Arc::new(HeldRunGate::new(Arc::clone(&assignment_manager))),
             move || clock.utc_now(),
         ))
     });
@@ -1500,6 +1563,7 @@ async fn connection_loop_with_work_root(
         opening_sequence,
         recorder.service_version(),
         credential_mode,
+        held_assignments(&assignment_manager),
     )
     .map_err(ServiceError::Connection)?;
     let mut attempt = 1_u64;
@@ -1522,13 +1586,6 @@ async fn connection_loop_with_work_root(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .quiescence_failure();
             return Err(workspace_cleanup_failure(&recorder, detail));
-        }
-        if assignment_manager
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lease_clock_failure_ready_to_exit()
-        {
-            return Err(ServiceError::LeaseClock(LeaseClockError::ClockUnavailable));
         }
         if shutting_down
             && assignment_manager
@@ -1623,12 +1680,12 @@ async fn connection_loop_with_work_root(
                         .quiescence_failure();
                     return Err(workspace_cleanup_failure(&recorder, detail));
                 }
-                if shutting_down
-                    && assignment_manager
+                if shutting_down && {
+                    let mut assignments = assignment_manager
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .shutdown_complete()
-                {
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !assignments.stopping_notice_pending() && assignments.shutdown_complete()
+                } {
                     cancel_attempt(&connection_event, &active_effect_event);
                     let Some(deadline) = shutdown_deadline.as_mut() else {
                         return Err(ServiceError::AssignmentShutdown);
@@ -1649,14 +1706,14 @@ async fn connection_loop_with_work_root(
                             cancel_attempt(&connection_event, &active_effect_event);
                             return Err(ServiceError::ShutdownForced);
                         }
-                        result = &mut connection => {
-                            break ActiveAttemptResult::Finished(result);
-                        }
-                        () = &mut notified => continue,
                         () = deadline => {
                             cancel_attempt(&connection_event, &active_effect_event);
                             return Err(ServiceError::ShutdownDeadlineExceeded);
                         }
+                        result = &mut connection => {
+                            break ActiveAttemptResult::Finished(result);
+                        }
+                        () = &mut notified => continue,
                     }
                 } else {
                     let event = tokio::select! {
@@ -1689,6 +1746,7 @@ async fn connection_loop_with_work_root(
                                 &live_status,
                                 &assignment_manager,
                                 &sleeper,
+                                config.stop_within(),
                                 kept_runs,
                             )?);
                             shutting_down = true;
@@ -1726,6 +1784,7 @@ async fn connection_loop_with_work_root(
                                 &live_status,
                                 &assignment_manager,
                                 &sleeper,
+                                config.stop_within(),
                                 kept_runs,
                             )?);
                             shutting_down = true;
@@ -1759,6 +1818,16 @@ async fn connection_loop_with_work_root(
                 FailureKind::Retryable,
             ),
             Err(error) if error.is_terminal() => {
+                stop_refused_work(
+                    &assignment_manager,
+                    &work_root,
+                    &recorder,
+                    sleeper.as_ref(),
+                    shutdown,
+                    config.stop_within(),
+                    shutdown_deadline.as_mut(),
+                )
+                .await?;
                 if error.kind() == FailureKind::TerminalAuthentication && startup_reload_pending {
                     startup_reload_pending = false;
                     if let Some(promoted) = reload_dependencies
@@ -1848,14 +1917,7 @@ async fn connection_loop_with_work_root(
                         .await?;
                         continue;
                     }
-                    // A runner that holds no assignment answers the refusal by
-                    // its start's mode; one that holds work waits for it to be
-                    // let go and looks again.
-                    let (counts, _) = assignment_manager
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .status_assignments();
-                    if refusal_step(&join_key, counts) != RefusalStep::Wait {
+                    if refusal_step(&join_key) != RefusalStep::Wait {
                         let answer = Box::pin(answer_refusal(
                             &mut join_key,
                             &mut backoff,
@@ -1882,6 +1944,7 @@ async fn connection_loop_with_work_root(
                                 &live_status,
                                 &assignment_manager,
                                 &sleeper,
+                                config.stop_within(),
                                 kept_runs,
                             )?);
                             shutting_down = true;
@@ -1918,6 +1981,7 @@ async fn connection_loop_with_work_root(
                                 &live_status,
                                 &assignment_manager,
                                 &sleeper,
+                                config.stop_within(),
                                 kept_runs,
                             )?);
                             shutting_down = true;
@@ -1935,37 +1999,18 @@ async fn connection_loop_with_work_root(
         if progress.handshake_completed {
             join_key.handshake_completed();
         }
-        let delay = backoff.next_delay();
-        live_status.backing_off(connection_failure(cause), delay);
+        let delay = (cause != ConnectionCause::StaleOpeningHello).then(|| backoff.next_delay());
+        if let Some(delay) = delay {
+            live_status.backing_off(connection_failure(cause), delay);
+        }
         let outcome = if cause.is_timeout() {
             Outcome::Timeout
         } else {
             Outcome::Disconnected
         };
-        finish_connection_event(
-            &connection_event,
-            progress,
-            kind,
-            cause,
-            Some(delay),
-            outcome,
-        );
-        if progress.opening_acknowledged {
-            opening_message_id = frame_source.public_id("rmsg_");
-            opening_sequence = sequence.next().map_err(ServiceError::Connection)?;
-            opening = opening_hello(
-                frame_source.as_ref(),
-                config.credential().runner_id(),
-                &boot_id,
-                opening_message_id.clone(),
-                opening_sequence,
-                recorder.service_version(),
-                credential_mode,
-            )
-            .map_err(ServiceError::Connection)?;
-        }
+        finish_connection_event(&connection_event, progress, kind, cause, delay, outcome);
         attempt = attempt.saturating_add(1);
-        if shutting_down {
+        if let Some(delay) = delay.filter(|_| shutting_down) {
             let Some(deadline) = shutdown_deadline.as_mut() else {
                 return Err(ServiceError::AssignmentShutdown);
             };
@@ -1977,7 +2022,7 @@ async fn connection_loop_with_work_root(
                 Some(sleeper.sleep(delay)),
             )
             .await?;
-        } else {
+        } else if let Some(delay) = delay {
             let notification = assignment_manager
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2024,12 +2069,28 @@ async fn connection_loop_with_work_root(
                         &live_status,
                         &assignment_manager,
                         &sleeper,
+                        config.stop_within(),
                         kept_runs,
                     )?);
                     shutting_down = true;
                 }
                 _ = sleeper.sleep(delay) => {}
             }
+        }
+        if progress.opening_acknowledged {
+            opening_message_id = frame_source.public_id("rmsg_");
+            opening_sequence = sequence.next().map_err(ServiceError::Connection)?;
+            opening = opening_hello(
+                frame_source.as_ref(),
+                config.credential().runner_id(),
+                &boot_id,
+                opening_message_id.clone(),
+                opening_sequence,
+                recorder.service_version(),
+                credential_mode,
+                held_assignments(&assignment_manager),
+            )
+            .map_err(ServiceError::Connection)?;
         }
     }
 }
@@ -2145,6 +2206,65 @@ async fn wait_for_shutdown_progress(
     }
 }
 
+async fn stop_refused_work(
+    assignment_manager: &Mutex<AssignmentManager>,
+    work_root: &workspace::WorkRootLease,
+    recorder: &Recorder,
+    sleeper: &dyn Sleeper,
+    shutdown: &mut dyn Shutdown,
+    stop_within: Duration,
+    shutdown_deadline: Option<&mut SleepFuture<'static>>,
+) -> Result<(), ServiceError> {
+    let (notification, refused) = {
+        let mut assignments = assignment_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refused = assignments
+            .begin_refusal_shutdown()
+            .map_err(|_| ServiceError::AssignmentShutdown)?;
+        (assignments.notification(), refused)
+    };
+    let shutting_down = shutdown_deadline.is_some();
+    let deadline = async {
+        match shutdown_deadline {
+            Some(deadline) => deadline.await,
+            None => sleeper.sleep(stop_within).await,
+        }
+    };
+    tokio::pin!(deadline);
+    loop {
+        let notified = notification.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut assignments = assignment_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if assignments.refusal_shutdown_complete(&refused, shutting_down) {
+                if assignments.cleanup_failure_ready_to_exit() {
+                    return Err(workspace_cleanup_failure(
+                        recorder,
+                        assignments.quiescence_failure(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        tokio::select! {
+            biased;
+            () = &mut deadline => {
+                work_root.cancel_cleanup();
+                return Err(ServiceError::ShutdownDeadlineExceeded);
+            }
+            () = &mut notified => {},
+            () = shutdown.wait(), if shutting_down => {
+                work_root.cancel_cleanup();
+                return Err(ServiceError::ShutdownForced);
+            }
+        }
+    }
+}
+
 async fn finish_shutdown_cleanup(
     work_root: &workspace::WorkRootLease,
     recorder: &Recorder,
@@ -2165,16 +2285,16 @@ async fn finish_shutdown_cleanup(
             work_root.cancel_cleanup();
             Err(ServiceError::ShutdownForced)
         }
+        () = deadline.as_mut() => {
+            work_root.cancel_cleanup();
+            Err(ServiceError::ShutdownDeadlineExceeded)
+        }
         result = &mut completion => match result {
             workspace::CleanupResult::Released | workspace::CleanupResult::Retained => Ok(()),
             workspace::CleanupResult::Quarantined(_) | workspace::CleanupResult::Preempted => {
                 Err(workspace_cleanup_failure(recorder, None))
             }
         },
-        () = deadline.as_mut() => {
-            work_root.cancel_cleanup();
-            Err(ServiceError::ShutdownDeadlineExceeded)
-        }
     }
 }
 
@@ -2183,26 +2303,41 @@ fn begin_shutdown(
     live_status: &LiveStatus,
     assignment_manager: &Mutex<AssignmentManager>,
     sleeper: &Arc<dyn Sleeper>,
+    stop_within: Duration,
     kept_runs: &KeptRunSchedule,
 ) -> Result<Pin<Box<dyn Future<Output = ()> + Send>>, ServiceError> {
+    let stop_at = sleeper.now() + stop_within;
     shutdown.disarm_automatic_stops();
-    live_status.stopping();
+    shutdown.record_stop_at(stop_at);
+    let connected = live_status.is_connected();
+    live_status.stopping(stop_at);
     kept_runs.stop();
     assignment_manager
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .begin_shutdown()
+        .begin_graceful_shutdown(stop_at, connected)
         .map_err(|_| ServiceError::AssignmentShutdown)?;
     let deadline_sleeper = Arc::clone(sleeper);
     Ok(Box::pin(async move {
-        deadline_sleeper.sleep(SHUTDOWN_TIMEOUT).await;
+        deadline_sleeper
+            .sleep(stop_at.saturating_duration_since(deadline_sleeper.now()))
+            .await;
     }))
+}
+
+fn held_assignments(
+    manager: &Mutex<AssignmentManager>,
+) -> Vec<useful_runner_protocol::HeldAssignmentEntry> {
+    manager
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .held_assignments()
 }
 
 fn install_promoted_attempt(
     promoted: PromotedAttempt,
     config: &mut Config,
-    opening: &mut Vec<u8>,
+    opening: &mut EncodedOpeningHello,
     opening_message_id: &mut String,
     opening_sequence: &mut u64,
     attempt: &mut u64,
@@ -2415,6 +2550,7 @@ impl ReloadDependencies {
             opening_sequence,
             self.recorder.service_version(),
             self.credential_mode,
+            held_assignments(&self.assignment_manager),
         )
         .map_err(|error| candidate_control_error(&connection_event, error))?;
         let candidate = connection::authenticate_candidate(
@@ -2551,10 +2687,8 @@ const fn connection_failure(cause: ConnectionCause) -> ConnectionFailure {
         | ConnectionCause::UnexpectedGatewayFrame
         | ConnectionCause::BinaryGatewayFrame
         | ConnectionCause::UnexpectedRawGatewayFrame
-        | ConnectionCause::InvalidExecutionLeasePolicy
-        | ConnectionCause::ChangedExecutionLeasePolicy
-        | ConnectionCause::ConflictingAssignmentOffer
-        | ConnectionCause::RunnerLeaseClockFailure => ConnectionFailure::Protocol,
+        | ConnectionCause::InvalidAssignmentAnswers
+        | ConnectionCause::ConflictingAssignmentOffer => ConnectionFailure::Protocol,
         _ => ConnectionFailure::Network,
     }
 }
@@ -2757,12 +2891,12 @@ mod tests {
         accept_fixture_socket, accept_fixture_socket_with_headers, accept_opened_fixture_socket,
         assignment_offer, begin_assignment_preparation, controlled_shutdown, controlled_sleeper,
         deterministic_frame_source, effect_acknowledgement, effect_observation_acknowledgement,
-        expect_close_frame, expect_opening_hello, fixture_lease_clock, fixture_listener,
-        fixture_sleeper, guarded_processes, holding_step_workflow, observation_acknowledgement,
+        expect_close_frame, expect_opening_hello, fixture_listener, fixture_sleeper,
+        guarded_processes, holding_step_workflow, observation_acknowledgement,
         offer_assignment_after_handshake, process_exists, require_internal_worker_executable,
         run_fixture_git, scripted_connector, sleep_request, terminal_observation_acknowledgement,
-        welcome, welcome_with_pong_timeout, welcome_with_registration_mode, with_bound,
-        with_watchdog,
+        welcome, welcome_continuing_hello, welcome_with_pong_timeout,
+        welcome_with_registration_mode, with_bound, with_watchdog,
     };
     use super::workspace::{
         CleanupCancellation, CleanupSleeper, OwnedTree, TreeRemover, WorkRootHook, WorkRootLease,
@@ -2770,15 +2904,14 @@ mod tests {
     };
     use super::{
         AssignmentConfig, Config, ConnectionCause, ConnectionLoopDependencies, FailureKind,
-        JoinKeyMode, LiveStatus, RefusalStep, Rejoin, RejoinAnswer, ReloadDependencies,
-        ReloadRequest, Sequence, ServiceEnd, ServiceError, Sleeper, TokioSleeper,
-        record_startup_retention, refusal_step, run_connection_loop_with_work_root,
-        run_until_cancelled_with_dependencies,
+        JoinKeyMode, LiveStatus, Rejoin, RejoinAnswer, ReloadDependencies, ReloadRequest, Sequence,
+        ServiceEnd, ServiceError, Sleeper, TokioSleeper, record_startup_retention,
+        run_connection_loop_with_work_root, run_until_cancelled_with_dependencies,
     };
     use crate::control_protocol::{
-        AssignmentCounts, ConnectionState, ControlError, KeptAnswer, KeptBound, KeptCacheState,
-        KeptReason, KeptReport, KeptWorkspaceState, Operation, PruneAnswer, PruneReport,
-        PruneScope, PrunedOutcome, Response, StatusSnapshot,
+        ConnectionState, ControlError, KeptAnswer, KeptBound, KeptCacheState, KeptReason,
+        KeptReport, KeptWorkspaceState, Operation, PruneAnswer, PruneReport, PruneScope,
+        PrunedOutcome, Response, StatusSnapshot,
     };
     use crate::credential::test_credential;
     use crate::enrollment::{AmbiguousCause, JoinRetry};
@@ -2792,12 +2925,110 @@ mod tests {
     use useful_runner_protocol::RegistrationMode;
 
     const FIXTURE_KEEPALIVE_PAYLOAD: [u8; 3] = [4, 5, 6];
+    const CHILDREN_STARTUP_TEST_TIMEOUT: Duration = Duration::from_millis(10);
+
+    fn hold_previous_process_children(fixture: &ConfigFixture) -> fs::File {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(
+                fixture
+                    .assignment()
+                    .work_root()
+                    .join(super::workspace::CHILDREN_LOCK_FILE_NAME),
+            )
+            .unwrap();
+        fs4::FileExt::lock_shared(&lock).unwrap();
+        lock
+    }
+
+    async fn start_with_previous_process_children(
+        fixture: &ConfigFixture,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Result<ServiceEnd, ServiceError> {
+        let (recorder, _capture) = test_recorder("rbt_00000000000000000000000001");
+        let dependencies = super::fixture_loop_dependencies(
+            fixture.cloned_config(),
+            deterministic_frame_source(),
+            sleeper,
+            recorder,
+            Some(unavailable_source_broker()),
+        )?;
+        let (mut shutdown, _trigger) = controlled_shutdown();
+        super::run_connection_loop_acquiring(
+            dependencies,
+            &super::WebSocketConnector,
+            super::Backoff::new(),
+            shutdown.as_mut(),
+            |root, boot| WorkRootLease::acquire_for_test(&root, &boot),
+            CHILDREN_STARTUP_TEST_TIMEOUT,
+            JoinKeyMode::None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_previous_process_children() {
+        let (listener, endpoint) = fixture_listener().await;
+        let fixture = ConfigFixture::new(&endpoint, test_credential(), true).unwrap();
+        let lock = hold_previous_process_children(&fixture);
+        let (sleeper, mut sleep_requests) = controlled_sleeper();
+        let mut service = Box::pin(start_with_previous_process_children(&fixture, sleeper));
+
+        let retry = with_watchdog(async {
+            tokio::select! {
+                retry = sleep_request(&mut sleep_requests, CHILDREN_STARTUP_TEST_TIMEOUT) => retry,
+                result = &mut service => panic!("runner stopped while children were held: {result:?}"),
+                _ = listener.accept() => panic!("runner connected while children were held"),
+            }
+        }).await.unwrap();
+        drop(lock);
+        retry.release();
+        with_watchdog(async {
+            tokio::select! {
+                result = &mut service => panic!("runner stopped after children exited: {result:?}"),
+                connection = listener.accept() => drop(connection.unwrap()),
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_exits_5_when_previous_process_children_remain() {
+        let (listener, endpoint) = fixture_listener().await;
+        let fixture = ConfigFixture::new(&endpoint, test_credential(), true).unwrap();
+        let _lock = hold_previous_process_children(&fixture);
+        let (sleeper, mut sleep_requests) = controlled_sleeper();
+        let mut service = Box::pin(start_with_previous_process_children(&fixture, sleeper));
+
+        let error = with_watchdog(async {
+            tokio::select! {
+                result = &mut service => result.expect_err("exit must require operator recovery"),
+                retry = sleep_request(&mut sleep_requests, CHILDREN_STARTUP_TEST_TIMEOUT) => {
+                    retry.release();
+                    tokio::select! {
+                        result = &mut service => result.expect_err("exit must require operator recovery"),
+                        _ = listener.accept() => panic!("runner connected while children were held"),
+                    }
+                }
+                _ = listener.accept() => panic!("runner connected while children were held"),
+            }
+        }).await.unwrap();
+        assert!(matches!(error, ServiceError::PreviousProcessChildren));
+        assert!(error.requires_operator_recovery());
+    }
 
     #[test]
     fn recovery_required_failures_are_closed_to_work_root_ownership() {
         for error in [
             ServiceError::WorkRootInUse,
             ServiceError::WorkRootIsolation,
+            ServiceError::PreviousProcessChildren,
             ServiceError::WorkspaceCleanupFailed(None),
         ] {
             assert!(error.requires_operator_recovery());
@@ -2935,7 +3166,6 @@ mod tests {
             frame_source,
             sleeper,
             recorder,
-            lease_clock: fixture_lease_clock(),
             boot_id: boot_id.clone(),
             source_broker: None,
             agent_login_setup: None,
@@ -3152,7 +3382,6 @@ mod tests {
         let assignments = Arc::new(std::sync::Mutex::new(assignment_manager_with_dependencies(
             config,
             "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
-            fixture_lease_clock(),
             fixture_sleeper(),
             Some(Arc::clone(&recorder)),
             None,
@@ -3452,7 +3681,7 @@ mod tests {
                 "acknowledge assignment prepare effect",
             )
             .await;
-            let _accepted =
+            let accepted =
                 next_semantic_assignment_frame(&mut current, "assignment_accepted", true).await;
             current
                 .send(Message::Ping(vec![1, 2, 3].into()))
@@ -3495,7 +3724,17 @@ mod tests {
             };
             let pending_hello: serde_json::Value = serde_json::from_str(&pending_hello).unwrap();
             assert_eq!(pending_hello["bootId"], current_hello["bootId"]);
-            pending.send(welcome()).await.unwrap();
+            assert_eq!(
+                pending_hello["payload"]["heldAssignments"],
+                serde_json::json!([{
+                    "assignmentId": accepted["payload"]["assignmentId"],
+                    "state": "accepted"
+                }])
+            );
+            pending
+                .send(welcome_continuing_hello(&pending_hello, 2))
+                .await
+                .unwrap();
             pending
                 .send(observation_acknowledgement(
                     pending_hello["messageId"].as_str().unwrap(),
@@ -3516,13 +3755,14 @@ mod tests {
                     Some(
                         "assignment_preparation_progress"
                             | "assignment_accepted"
+                            | "runner_stopping"
                             | "assignment_interrupted"
                     )
                 ) {
                     acknowledge_runner_frame(
                         &mut pending,
                         &frame,
-                        "acknowledge replayed assignment observation",
+                        "acknowledge promoted runner observation",
                     )
                     .await;
                 }
@@ -4033,55 +4273,223 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn a_refused_credential_does_not_end_a_runner_that_holds_an_assignment() {
+    async fn refuse_runner_with_running_assignment(
+        close: Option<CloseFrame>,
+    ) -> Result<ServiceEnd, ServiceError> {
+        require_internal_worker_executable();
         let (listener, endpoint) = fixture_listener().await;
-        let fixture = RotationFixture::without_pending(&endpoint);
-        let (source_broker, offer) = fixture.accepted_source();
-        let socket_path = fixture.config.control_socket_path().unwrap().to_owned();
-        let (accepted_sent, accepted_received) = tokio::sync::oneshot::channel();
-        let (close_sent, mut close) = tokio::sync::oneshot::channel::<()>();
+        let temporary = tempfile::tempdir().unwrap();
+        let process_record = temporary.path().join("guarded-processes");
+        let (source, work) =
+            materialize_accepted_source(temporary.path(), &holding_step_workflow(&process_record));
+        let offer = accepted_assignment_offer(&source);
+        let (start, authorization) = assignment_start_frames(&offer);
+        let (started, running) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut socket, _accepted) = accept_offered_assignment(&listener, offer).await;
-            accepted_sent.send(()).unwrap();
-            loop {
-                tokio::select! {
-                    _ = &mut close => break,
-                    frame = socket.next() => {
-                        let Some(Ok(Message::Text(frame))) = frame else {
-                            continue;
-                        };
-                        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                        acknowledge_runner_frame(&mut socket, &frame, "acknowledge observation")
-                            .await;
-                    }
-                }
-            }
-            socket.close(None).await.unwrap();
+            let (mut socket, accepted) = accept_offered_assignment(&listener, offer).await;
+            acknowledge_runner_frame(&mut socket, &accepted, "acknowledge acceptance").await;
+            socket.send(start).await.unwrap();
+            let processes = serve_started_assignment(&mut socket, Some(authorization), || {
+                guarded_processes(&process_record)
+            })
+            .await;
+            started.send(processes).unwrap();
+            socket.close(close).await.unwrap();
             while socket.next().await.is_some() {}
             refuse_every_upgrade(listener).await.unwrap();
         });
+        // The welcome spends the supplied key. The next credential refusal ends a
+        // spent-key service once its local work has stopped.
         let (join_key, calls) = held_join_key(&[]);
         let (service, _capture, _shutdown_trigger) = spawn_service_with_join_key(
+            accepted_assignment_service_config(&endpoint, &work),
+            fixture_sleeper(),
+            Some(fixture_source_broker(&source)),
+            None,
+            join_key,
+        );
+        let (leader, descendant) = with_watchdog(running).await.unwrap().unwrap();
+        let result = with_watchdog(service).await;
+        server.abort();
+        assert!(
+            [leader, descendant]
+                .into_iter()
+                .all(|pid| !process_exists(pid)),
+            "a guarded process survived the refusal",
+        );
+        assert_eq!(calls.take(), [RejoinCall::Dropped]);
+        let next_boot = WorkRootLease::acquire_for_test(&work, KEPT_BOOT).unwrap();
+        let retained = next_boot
+            .startup_retained()
+            .iter()
+            .find(|workspace| workspace.assignment_id.is_some())
+            .expect("the refused runner kept its assignment");
+        assert_eq!(
+            retained.reason,
+            super::workspace::RetentionReason::Interrupted
+        );
+        assert!(retained.path.is_dir());
+        result.expect("runner did not answer the refusal").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_stops_a_running_assignment_before_answering_the_key() {
+        assert_eq!(
+            refuse_runner_with_running_assignment(None).await.unwrap(),
+            ServiceEnd::CredentialRefused,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_release_stops_a_running_assignment_before_exiting() {
+        let result = refuse_runner_with_running_assignment(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "runner release refused".into(),
+        }))
+        .await;
+        let Err(ServiceError::Connection(error)) = result else {
+            panic!("expected the policy close, got {result:?}");
+        };
+        assert_eq!(error.kind(), FailureKind::TerminalProtocol);
+    }
+
+    #[tokio::test]
+    async fn withdrawn_authority_interrupts_a_running_assignment_before_reconnect_refusal() {
+        require_internal_worker_executable();
+        let (listener, endpoint) = fixture_listener().await;
+        let fixture = RotationFixture::without_pending(&endpoint);
+        let process_record = fixture._root.path().join("guarded-processes");
+        fs::write(
+            fixture._root.path().join("source/workflow.yaml"),
+            holding_step_workflow(&process_record),
+        )
+        .unwrap();
+        let (source_broker, offer) = fixture.accepted_source();
+        let (start, authorization) = assignment_start_frames(&offer);
+        let socket_path = fixture.config.control_socket_path().unwrap().to_owned();
+        let work = fixture.config.assignment().work_root().to_owned();
+        let (service, capture, _stop) = spawn_configured_service_with_source(
             fixture.config.clone(),
             fixture_sleeper(),
             Some(source_broker),
             None,
-            join_key,
         );
-        with_watchdog(accepted_received).await.unwrap().unwrap();
-        calls.wait_until_dropped().await;
-        close_sent.send(()).unwrap();
 
-        let status =
-            wait_for_connection_state(&socket_path, ConnectionState::AuthenticationFailed).await;
-        assert_eq!(status.assignment_counts.accepted, 1);
-        look_again(&socket_path).await;
+        let processes = with_watchdog(async {
+            let (mut socket, accepted) = accept_offered_assignment(&listener, offer).await;
+            acknowledge_runner_frame(&mut socket, &accepted, "acknowledge acceptance").await;
+            socket.send(start).await.unwrap();
+            let processes = serve_started_assignment(&mut socket, Some(authorization), || {
+                guarded_processes(&process_record)
+            })
+            .await;
+            socket
+                .send(cloud_frame(
+                    "authority_withdrawn",
+                    "cmsg_01k0z6r1w8f4jy2m7q9v3x5abs",
+                    serde_json::json!({"reason": "registration_disabled"}),
+                ))
+                .await
+                .unwrap();
+            let sleeper = fixture_sleeper();
+            let interrupted = loop {
+                let next = tokio::select! {
+                    frame = socket.next() => frame,
+                    _ = sleeper.sleep(Duration::from_millis(500)) => {
+                        socket.send(Message::Ping(FIXTURE_KEEPALIVE_PAYLOAD.to_vec().into()))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                };
+                let frame = match next {
+                    Some(Ok(Message::Text(frame))) => frame,
+                    Some(Ok(Message::Pong(_))) => continue,
+                    Some(Ok(Message::Ping(payload))) => {
+                        socket.send(Message::Pong(payload)).await.unwrap();
+                        continue;
+                    }
+                    other => panic!("connection ended before interruption: {other:?}"),
+                };
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                match frame["type"].as_str() {
+                    Some("execution_interrupted") => break frame,
+                    Some("execution_transition") => {
+                        acknowledge_runner_frame(&mut socket, &frame, "acknowledge transition")
+                            .await;
+                    }
+                    other => panic!("unexpected frame before interruption: {other:?}"),
+                }
+            };
+            assert_eq!(
+                interrupted["payload"]["assignmentId"],
+                accepted["payload"]["assignmentId"]
+            );
+            assert_eq!(interrupted["payload"]["reason"], "graceful_shutdown");
+            socket
+                .send(terminal_observation_acknowledgement(
+                    interrupted["messageId"].as_str().unwrap(),
+                    interrupted["sequence"].as_u64().unwrap(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "authority withdrawn".into(),
+                }))
+                .await
+                .unwrap();
+            processes
+        })
+        .await
+        .expect("runner did not report its interruption on the open connection");
 
+        let refusal = refuse_every_upgrade(listener);
+        wait_for_connection_state(&socket_path, ConnectionState::AuthenticationFailed).await;
         assert!(!service.is_finished());
-        assert_eq!(calls.take(), [RejoinCall::Dropped]);
+        assert!(
+            [processes.0, processes.1]
+                .into_iter()
+                .all(|pid| !process_exists(pid)),
+            "a guarded process survived the authority withdrawal",
+        );
+        assert!(
+            capture
+                .records()
+                .iter()
+                .filter_map(|record| record.get("um.protocol.frame_type"))
+                .all(|frame_type| frame_type != "runner_stopping")
+        );
+
+        // The fixture has already closed the session and refuses reconnection.
+        // Tear down the parked service so the next boot can read the work root.
         abort_service(service).await;
-        server.abort();
+        refusal.abort();
+        let next_boot = with_watchdog(async {
+            let sleeper = fixture_sleeper();
+            loop {
+                match WorkRootLease::acquire_for_test(&work, KEPT_BOOT) {
+                    Err(super::workspace::WorkRootError::WorkRootInUse) => {
+                        sleeper.sleep(Duration::from_millis(10)).await;
+                    }
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let retained = next_boot
+            .startup_retained()
+            .iter()
+            .find(|workspace| workspace.assignment_id.is_some())
+            .expect("the runner kept its interrupted assignment");
+        assert_eq!(
+            retained.reason,
+            super::workspace::RetentionReason::Interrupted
+        );
+        assert!(retained.path.is_dir());
     }
 
     const KEPT_BOOT: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abc";
@@ -5083,26 +5491,6 @@ mod tests {
         service.end().await;
     }
 
-    #[test]
-    fn a_refused_credential_is_answered_only_once_no_assignment_is_held() {
-        let held = AssignmentCounts {
-            accepted: 1,
-            ..AssignmentCounts::default()
-        };
-        let idle = AssignmentCounts::default();
-        let (rejoin, _calls) = held_join_key(&[]);
-        let unusable = JoinKeyMode::Unusable(Box::new(|| {}));
-        for (mode, answer) in [
-            (JoinKeyMode::Spent, RefusalStep::End),
-            (rejoin, RefusalStep::Rejoin),
-            (unusable, RefusalStep::Report),
-            (JoinKeyMode::None, RefusalStep::Wait),
-        ] {
-            assert_eq!(refusal_step(&mode, held), RefusalStep::Wait);
-            assert_eq!(refusal_step(&mode, idle), answer);
-        }
-    }
-
     // These integration proofs intentionally exercise different interleavings
     // against the same closed handshake; keeping each scenario explicit makes
     // its ordering contract auditable.
@@ -5631,16 +6019,33 @@ mod tests {
         listener: &tokio::net::TcpListener,
         accepted_sent: tokio::sync::oneshot::Sender<()>,
         offer: Message,
-    ) -> (FixtureSocket, serde_json::Value, serde_json::Value) {
+        stop_within_seconds: u64,
+    ) -> (
+        FixtureSocket,
+        serde_json::Value,
+        serde_json::Value,
+        serde_json::Value,
+    ) {
         let (mut socket, accepted) = accept_offered_assignment(listener, offer).await;
         accepted_sent
             .send(())
             .expect("report assignment acceptance");
 
+        let stopping = next_semantic_assignment_frame(&mut socket, "runner_stopping", true).await;
+        assert_eq!(
+            stopping["payload"]["stopWithinSeconds"],
+            stop_within_seconds
+        );
+        assert_eq!(stopping["sequence"], 1);
+        assert_ne!(stopping["messageId"], "rmsg_00000000000000000000000002");
         let interrupted =
             next_semantic_assignment_frame(&mut socket, "assignment_interrupted", true).await;
+        assert_eq!(
+            interrupted["sequence"].as_u64(),
+            accepted["sequence"].as_u64().map(|sequence| sequence + 1)
+        );
         assert_eq!(interrupted["payload"]["reason"], "graceful_shutdown");
-        (socket, accepted, interrupted)
+        (socket, accepted, stopping, interrupted)
     }
 
     /// Opens the runner's session, offers and prepares `offer`, and returns the
@@ -5771,7 +6176,7 @@ mod tests {
         _temporary: tempfile::TempDir,
         task: tokio::task::JoinHandle<Result<ServiceEnd, ServiceError>>,
         shutdown_trigger: ControlledShutdownTrigger,
-        _sleep_requests: tokio::sync::mpsc::UnboundedReceiver<(Duration, SleepRelease)>,
+        sleep_requests: tokio::sync::mpsc::UnboundedReceiver<(Duration, SleepRelease)>,
     }
 
     fn spawn_accepted_assignment_service(
@@ -5790,7 +6195,7 @@ mod tests {
             _temporary: temporary,
             task,
             shutdown_trigger,
-            _sleep_requests: sleep_requests,
+            sleep_requests,
         }
     }
 
@@ -6092,6 +6497,7 @@ mod tests {
             };
             let first: serde_json::Value = serde_json::from_str(&first).unwrap();
             assert_hello_advertises_no_recovery(&first);
+            assert_eq!(first["payload"]["heldAssignments"], serde_json::json!([]));
             socket.send(welcome()).await.unwrap();
             socket
                 .send(observation_acknowledgement(
@@ -6119,6 +6525,7 @@ mod tests {
             };
             let second: serde_json::Value = serde_json::from_str(&second).unwrap();
             assert_hello_advertises_no_recovery(&second);
+            assert_eq!(second["payload"]["heldAssignments"], serde_json::json!([]));
         });
         let (sleeper, mut sleep_requests) = controlled_sleeper();
         let (service, _capture, _shutdown) = spawn_fixture_service(&endpoint, sleeper);
@@ -6278,7 +6685,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(first_hello["payload"]["credentialRoutes"], 2);
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 4);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -6331,7 +6738,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(second_hello["payload"]["credentialRoutes"], 2);
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 4);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();
@@ -6627,6 +7034,9 @@ mod tests {
             expiry.release();
             ping_serving_runner(&mut socket, 7).await;
             stop.notify_one();
+            let stopping =
+                next_semantic_assignment_frame(&mut socket, "runner_stopping", true).await;
+            acknowledge_runner_frame(&mut socket, &stopping, "acknowledge stop notice").await;
             let interrupted =
                 next_semantic_assignment_frame(&mut socket, "assignment_interrupted", true).await;
             assert_eq!(interrupted["payload"]["reason"], "graceful_shutdown");
@@ -6888,6 +7298,9 @@ mod tests {
         }
 
         async fn expect_interruption(&mut self) -> serde_json::Value {
+            let stopping =
+                next_semantic_assignment_frame(&mut self.socket, "runner_stopping", true).await;
+            acknowledge_runner_frame(&mut self.socket, &stopping, "acknowledge stop notice").await;
             let interrupted =
                 next_semantic_assignment_frame(&mut self.socket, "assignment_interrupted", true)
                     .await;
@@ -7029,8 +7442,8 @@ mod tests {
         let offer = fixture.offer.clone();
         let (accepted_sent, accepted_received) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut socket, accepted, interrupted) =
-                accept_assignment_interruption(&listener, accepted_sent, offer).await;
+            let (mut socket, accepted, stopping, interrupted) =
+                accept_assignment_interruption(&listener, accepted_sent, offer, 315).await;
             socket
                 .send(observation_acknowledgement(
                     accepted["messageId"].as_str().unwrap(),
@@ -7038,6 +7451,7 @@ mod tests {
                 ))
                 .await
                 .expect("acknowledge assignment acceptance");
+            acknowledge_runner_frame(&mut socket, &stopping, "acknowledge stop notice").await;
             socket
                 .send(terminal_observation_acknowledgement(
                     interrupted["messageId"].as_str().unwrap(),
@@ -7050,15 +7464,113 @@ mod tests {
 
         let service = begin_accepted_assignment_shutdown(fixture, accepted_received).await;
 
-        with_watchdog(service.task)
+        let (result, ()) = with_watchdog(async { tokio::try_join!(service.task, server) })
             .await
             .expect("runner ignored shutdown acknowledgement")
-            .expect("runner service task failed")
-            .expect("runner service returned an error");
-        with_watchdog(server)
-            .await
-            .expect("gateway fixture did not observe service exit")
-            .expect("gateway fixture failed");
+            .expect("runner service or gateway fixture failed");
+        assert_eq!(result.unwrap(), ServiceEnd::Stopped);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reannounces_time_left_and_exits_at_the_configured_deadline() {
+        with_watchdog(async {
+            let (listener, endpoint) = fixture_listener().await;
+            let mut fixture = accepted_assignment_config(&endpoint);
+            fixture.config = fixture.config.with_stop_within(Duration::from_secs(60));
+            let offer = fixture.offer.clone();
+            let (accepted_sent, accepted_received) = tokio::sync::oneshot::channel();
+            let (interrupted_sent, interrupted_received) = tokio::sync::oneshot::channel();
+            let (retry_sent, retry_received) = tokio::sync::oneshot::channel();
+            let (reconnected_sent, reconnected_received) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _accepted, _stopping, _interrupted) =
+                    accept_assignment_interruption(&listener, accepted_sent, offer, 60).await;
+                interrupted_sent.send(()).unwrap();
+                retry_received.await.unwrap();
+                drop(socket);
+
+                let mut socket = accept_fixture_socket(&listener).await;
+                let Some(Ok(Message::Text(hello))) = socket.next().await else {
+                    panic!("fixture did not receive reconnect hello");
+                };
+                let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+                socket
+                    .send(welcome_continuing_hello(&hello, 2))
+                    .await
+                    .unwrap();
+                socket
+                    .send(observation_acknowledgement(
+                        hello["messageId"].as_str().unwrap(),
+                        hello["sequence"].as_u64().unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                let stopping =
+                    next_semantic_assignment_frame(&mut socket, "runner_stopping", true).await;
+                assert!(
+                    (1..60).contains(&stopping["payload"]["stopWithinSeconds"].as_u64().unwrap())
+                );
+                assert_eq!(stopping["sequence"], hello["sequence"]);
+                assert_ne!(stopping["messageId"], hello["messageId"]);
+                reconnected_sent.send(()).unwrap();
+                while let Some(Ok(_)) = socket.next().await {}
+            });
+
+            let mut service = begin_accepted_assignment_shutdown(fixture, accepted_received).await;
+            let elapsed = sleep_request(&mut service.sleep_requests, Duration::from_secs(2)).await;
+            let deadline =
+                sleep_request(&mut service.sleep_requests, Duration::from_secs(60)).await;
+            interrupted_received.await.unwrap();
+            elapsed.release();
+            retry_sent.send(()).unwrap();
+            let (_, backoff) = backoff_request(&mut service.sleep_requests).await;
+            backoff.release();
+            reconnected_received.await.unwrap();
+            deadline.release();
+            assert!(matches!(
+                service.task.await.unwrap(),
+                Err(ServiceError::ShutdownDeadlineExceeded)
+            ));
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_deadline_ends_an_ephemeral_retirement_with_an_unanswered_request() {
+        with_watchdog(async {
+            let (listener, endpoint) = fixture_listener().await;
+            let config = ConfigFixture::new(&endpoint, test_credential(), true).unwrap();
+            let target = super::serving_target(&config.cloned_config())
+                .unwrap()
+                .current();
+            let (sleeper, mut sleep_requests) = controlled_sleeper();
+            let (mut shutdown, _shutdown_trigger) = controlled_shutdown();
+            let remaining = Duration::from_secs(5);
+            let stop_at = sleeper.now() + remaining;
+            let retiring = tokio::spawn(async move {
+                super::retirement::retire(
+                    target,
+                    sleeper.as_ref(),
+                    shutdown.as_mut(),
+                    super::Backoff::new(),
+                    Some(stop_at),
+                )
+                .await
+            });
+            let (mut pending_request, _) = listener.accept().await.unwrap();
+            assert_ne!(pending_request.read(&mut [0; 1024]).await.unwrap(), 0);
+            sleep_request(&mut sleep_requests, remaining)
+                .await
+                .release();
+            assert_eq!(
+                retiring.await.unwrap(),
+                super::Retirement::Kept(super::RetirementCause::StopDeadlineExceeded)
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -7069,8 +7581,8 @@ mod tests {
         let (accepted_sent, accepted_received) = tokio::sync::oneshot::channel();
         let (interrupted_sent, interrupted_received) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut socket, _accepted, _interrupted) =
-                accept_assignment_interruption(&listener, accepted_sent, offer).await;
+            let (mut socket, _accepted, _stopping, _interrupted) =
+                accept_assignment_interruption(&listener, accepted_sent, offer, 315).await;
             interrupted_sent
                 .send(())
                 .expect("report shutdown interruption");
@@ -7608,7 +8120,6 @@ mod tests {
         };
         let mut start = identity("eff_01k0z6r1w8f4jy2m7q9v3x5abj");
         start["executionSpecId"] = offered["payload"]["executionSpec"]["executionSpecId"].clone();
-        start["lease"] = serde_json::json!({ "leaseSequence": 1 });
         let authorization = cloud_frame(
             "execution_start_authorized",
             "cmsg_01k0z6r1w8f4jy2m7q9v3x5abr",
@@ -7770,9 +8281,9 @@ mod tests {
             assignment_offer, assignment_prepare, begin_assignment_preparation,
             controlled_shutdown, controlled_sleeper, deterministic_frame_source,
             effect_acknowledgement, effect_observation_acknowledgement, fake_agent_login_material,
-            fake_agent_login_setup, fake_codex_answer, fake_codex_authorized, fixture_lease_clock,
-            fixture_listener, observation_acknowledgement, scripted_connector, sleep_request,
-            welcome, welcome_with_credential_mode, with_bound, with_watchdog,
+            fake_agent_login_setup, fake_codex_answer, fake_codex_authorized, fixture_listener,
+            observation_acknowledgement, scripted_connector, sleep_request, welcome,
+            welcome_with_credential_mode, with_bound, with_watchdog,
         };
         use super::super::workspace::WorkRootLease;
         use super::super::{
@@ -7838,7 +8349,6 @@ mod tests {
                     frame_source,
                     sleeper,
                     recorder: Arc::clone(&recorder),
-                    lease_clock: fixture_lease_clock(),
                     boot_id: boot_id.clone(),
                     source_broker: Some(unavailable_source_broker()),
                     agent_login_setup: Some(fake_agent_login_setup(
@@ -8111,7 +8621,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn an_unavailable_cloud_neither_stops_serving_nor_runs_setup_during_an_assignment() {
+        async fn cloud_recovery_sets_up_an_unheld_login_during_assignment_preparation() {
             let cloud = FakeAgentLoginCloud::new(Err(CloudFailure::Transport));
             let (connector, mut attempts) = scripted_connector(Default::default());
             let mut service = SetupService::spawn(
@@ -8132,15 +8642,17 @@ mod tests {
             let offered = next_text(&mut connection.outbound, "effect_acknowledged").await;
             let preparing = next_text(&mut connection.outbound, "assignment_preparing").await;
 
-            // While it holds the assignment, a setup that falls due does
-            // not run.
+            // Cloud recovers while the runner still holds the assignment
+            // at preparation, before any step can lease the Codex login.
             cloud.answer(fake_codex_authorized(1));
             service.next_pass().await;
-            assert_eq!(cloud.status_requests(), 1);
-            assert_eq!(cloud.deliveries(), 0);
-            assert_eq!(service.installed_material(), None);
-            assert_eq!(service.recorded_codex(), None);
-            assert!(service.setup_records().is_empty());
+            assert_eq!(cloud.deliveries(), 1);
+            assert_eq!(
+                service.installed_material(),
+                Some(fake_agent_login_material(1))
+            );
+            assert_eq!(service.codex().state, AgentLoginState::Ready);
+            assert_eq!(service.generation(), Some(1));
 
             // A runner holding a preparation stops only once Cloud has its
             // answer, so let the assignment go before stopping: with no
@@ -8224,7 +8736,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_setup_due_during_an_assignment_waits_for_its_release() {
+        async fn scheduled_setup_removes_a_revoked_login_before_an_assignment_without_a_hold_ends()
+        {
             let (listener, endpoint) = fixture_listener().await;
             let (offer_sent, offer) = tokio::sync::oneshot::channel::<()>();
             let (held_sent, held) = tokio::sync::oneshot::channel();
@@ -8268,26 +8781,11 @@ mod tests {
 
             cloud.answer(fake_codex_answer(LoginStatus::Revoked));
             service.next_pass().await;
-            assert_eq!(cloud.status_requests(), 2);
-            assert_eq!(
-                service.installed_material(),
-                Some(fake_agent_login_material(1))
-            );
-            assert_eq!(service.codex().state, AgentLoginState::Ready);
+            assert_eq!(service.installed_material(), None);
+            assert_eq!(service.codex().state, AgentLoginState::Revoked);
 
             release_sent.send(()).unwrap();
             with_watchdog(released).await.unwrap().unwrap();
-            // The runner lets the assignment go once its rejection is
-            // acknowledged; the first pass after that removes the login.
-            with_watchdog(async {
-                while cloud.status_requests() == 2 {
-                    service.next_pass().await;
-                }
-            })
-            .await
-            .expect("setup did not run after the assignment was released");
-            assert_eq!(service.installed_material(), None);
-            assert_eq!(service.codex().state, AgentLoginState::Revoked);
             service.stop().await;
             gateway.abort();
         }

@@ -252,9 +252,10 @@ pub(in crate::workflow) fn live_step_detail(step: &WorkflowRunStepView) -> Optio
             Some(crate::workflow::presentation::snake_case_debug(detail.code))
         }
         Some(ObservedStepTransition::Cancelling { detail })
-        | Some(ObservedStepTransition::Cancelled { detail }) => {
-            Some(cancellation_reason(detail.code).to_owned())
-        }
+        | Some(ObservedStepTransition::Cancelled { detail }) => Some(
+            crate::workflow::archived_presentation::archived_cancellation_reason(detail.code)
+                .to_owned(),
+        ),
         None if step.state == StepStateKind::Succeeded => {
             Some(crate::workflow::render_style::success_detail(
                 matches!(step.definition, WorkflowPresentationStep::Command { .. }),

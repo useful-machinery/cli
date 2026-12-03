@@ -69,7 +69,6 @@ fn listed_violation_code(code: models::continuation_admission_violation::Code) -
     match code {
         Code::ExpectedRunVersionConflict => "expected_run_version_conflict",
         Code::ContinuationAttemptUnavailable => "continuation_attempt_unavailable",
-        Code::RetainedWorkspaceUnavailable => "retained_workspace_unavailable",
     }
 }
 
@@ -83,12 +82,6 @@ fn definition_run_refusal_code(problem_type: &str) -> Option<&'static str> {
         "https://api.usefulmachinery.com/problems/continuation-step-required" => {
             Some("continuation_step_required")
         }
-        "https://api.usefulmachinery.com/problems/run-record-unavailable" => {
-            Some("run_record_unavailable")
-        }
-        "https://api.usefulmachinery.com/problems/tree-continuation-unavailable" => {
-            Some("tree_continuation_unavailable")
-        }
         _ => None,
     }
 }
@@ -96,7 +89,6 @@ pub type RunContinuationEnvelope = models::RunContinuationEnvelope;
 pub type RunContinuationRunner = models::run_continuation::Runner;
 pub type RunContinuationReceipt = models::RunContinuationReceipt;
 pub type RunContinuationRequest = models::RunContinuationRequest;
-pub type RunContinuationRequestRunner = models::run_continuation_request::Runner;
 pub type RunContinuationDefinition = models::RunContinuationRequestDefinition;
 pub type RunContinuationWorkspaceModified = models::RunContinuationWorkspaceModified;
 pub type RunRetryReceipt = models::RunRetryReceipt;
@@ -169,6 +161,7 @@ impl From<&models::RunWorkflowWait> for RunControlWait {
             Progress::RunWorkflowWaitExternal => Control::RunControlWaitExternal,
             Progress::RunWorkflowWaitChildren => Control::RunControlWaitChildren,
             Progress::RunWorkflowWaitHost => Control::RunControlWaitHost,
+            Progress::RunWorkflowWaitCredential => Control::RunControlWaitCredential,
         };
         Self::new(kind, wait.since.clone())
     }
@@ -1429,21 +1422,12 @@ fn validate_continuation_envelope(
         || envelope.run.current_attempt_number < receipt.attempt_number
         || (request_id.is_none() && envelope.run.current_attempt_number != receipt.attempt_number)
         || submitted.is_some_and(|submitted| {
-            let runner = match submitted.runner {
-                Some(RunContinuationRequestRunner::Replacement) => {
-                    RunContinuationRunner::Replacement
-                }
-                Some(RunContinuationRequestRunner::Retaining) | None => {
-                    RunContinuationRunner::Retaining
-                }
-            };
             envelope
                 .run
                 .continuation
                 .as_ref()
                 .is_none_or(|continuation| {
-                    continuation.runner != runner
-                        || continuation.request.from_steps != submitted.from_steps
+                    continuation.request.from_steps != submitted.from_steps
                         || continuation.request.definition != submitted.definition
                         || continuation.request.expected_run_version
                             != submitted.expected_run_version
@@ -2180,32 +2164,31 @@ fn valid_interruption(
     state: models::run::State,
     interruption: Option<&models::RunInterruption>,
 ) -> bool {
-    if state != models::run::State::Interrupted {
-        return interruption.is_none();
-    }
     let Some(interruption) = interruption else {
-        return false;
+        return state != models::run::State::Interrupted;
     };
+    if state != models::run::State::Interrupted
+        && !(state == models::run::State::Cancelled
+            && interruption.cause == models::run_interruption::Cause::RunnerTaken)
+    {
+        return false;
+    }
     match interruption.cause {
         models::run_interruption::Cause::ExecutorFault => {
-            interruption.stop_confirmed
-                && interruption.executor_fault.is_some()
-                && interruption.lease_loss.is_none()
+            interruption.stop_confirmed && interruption.executor_fault.is_some()
         }
         models::run_interruption::Cause::ExecutorShutdown => {
-            interruption.stop_confirmed
-                && interruption.executor_fault.is_none()
-                && interruption.lease_loss.is_none()
+            interruption.stop_confirmed && interruption.executor_fault.is_none()
         }
         models::run_interruption::Cause::ExecutionLeaseExpired => {
             interruption.executor_fault.is_none()
-                && (interruption.lease_loss.is_none() || interruption.stop_confirmed)
         }
         models::run_interruption::Cause::RetainedWorkspaceUnavailable
-        | models::run_interruption::Cause::OwnershipUnproven => {
-            !interruption.stop_confirmed
-                && interruption.executor_fault.is_none()
-                && interruption.lease_loss.is_none()
+        | models::run_interruption::Cause::OwnershipUnproven
+        | models::run_interruption::Cause::RunnerReplaced
+        | models::run_interruption::Cause::RunnerNotHolding
+        | models::run_interruption::Cause::RunnerTaken => {
+            !interruption.stop_confirmed && interruption.executor_fault.is_none()
         }
     }
 }
@@ -2726,15 +2709,15 @@ mod run_client_tests {
             .unwrap(),
         };
         assert!(matches!(
-            classify_continuation_failure(&response("retained_workspace_unavailable")),
+            classify_continuation_failure(&response("continuation_attempt_unavailable")),
             RunFailure::ContinuationAdmissionInvalid(violations)
-                if violations[0].code == "retained_workspace_unavailable"
+                if violations[0].code == "continuation_attempt_unavailable"
         ));
         assert!(matches!(
             classify_continuation_failure(&response("a_code_from_a_later_release")),
             RunFailure::Conflict
         ));
-        let mut malformed = response("retained_workspace_unavailable");
+        let mut malformed = response("continuation_attempt_unavailable");
         malformed.body = serde_json::to_vec(&serde_json::json!({
             "type": "https://api.usefulmachinery.com/problems/continuation-admission-invalid",
             "title": "Admission invalid", "status": 409,
@@ -2757,11 +2740,6 @@ mod run_client_tests {
                 "definition_run_not_continuable",
             ),
             ("continuation-step-required", "continuation_step_required"),
-            ("run-record-unavailable", "run_record_unavailable"),
-            (
-                "tree-continuation-unavailable",
-                "tree_continuation_unavailable",
-            ),
         ] {
             let response = BufferedBlockingResponse {
                 status: StatusCode::CONFLICT,
@@ -2863,14 +2841,16 @@ mod run_client_tests {
 
         let picks = serde_json::json!([
             {
-                "workflowPath": null, "integration": "github", "requirement": null, "step": null,
+                "workflowPath": null, "kind": "integration", "integration": "new-provider",
+                "replacedIntegration": null, "requirement": null, "step": null,
                 "source": "host", "side": null, "principalId": null, "connectedBy": null,
                 "tokenVersion": null, "cloudProvider": null, "reason": null,
                 "recordedAt": "2026-11-17T11:00:00Z"
             },
             {
-                "workflowPath": "build.yaml", "integration": "new-provider", "requirement": "any",
-                "step": "write", "source": "token", "side": "org", "principalId": null,
+                "workflowPath": "build.yaml", "kind": "secret", "integration": "GH_TOKEN",
+                "replacedIntegration": "github", "requirement": "any", "step": "write",
+                "source": "secret", "side": "org", "principalId": null,
                 "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "tokenVersion": 2, "cloudProvider": null,
                 "reason": "preferred_credential_available", "recordedAt": "2026-11-17T11:01:00Z"
             },

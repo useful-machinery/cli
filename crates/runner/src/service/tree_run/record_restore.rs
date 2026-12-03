@@ -185,7 +185,7 @@ fn download(broker: &dyn RecordBroker, scope: &Scope, private: &Path) -> Result<
     })
 }
 
-/// Called after the assignment starts, when its lease authorizes record downloads.
+/// Called after the assignment is authorized to start and download its record.
 pub(super) async fn restore(
     delivery: Option<&Delivery>,
     useful: &UsefulCommand,

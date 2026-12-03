@@ -19,7 +19,7 @@ use useful_test_support::watchdog::{host_scaled_timeout, host_scaled_watchdog};
 use super::gateway::{
     GIT_SOURCE_TOKEN, GatewayTask, GitSourceServer, HeldGitRequest, RunnerHttpReply, RunnerMessage,
     RunnerSession, RunnerWelcome, accept_runner_connection_answering, serve_git_source,
-    serve_runner_http, welcome_runner,
+    serve_runner_http, welcome_runner_answering,
 };
 use super::runner_enrollment::{ServeProcess, serve_command};
 use super::runner_status::{STATUS_REQUEST, ServeStatusFixture};
@@ -483,7 +483,7 @@ impl AssignmentSession {
             routes: Arc::new(routes),
             welcome,
         };
-        let (socket, hello, http) = gateway.connect().await;
+        let (socket, hello, http) = gateway.connect("continue").await;
         Self {
             socket,
             hello,
@@ -539,10 +539,13 @@ struct AssignmentGateway {
 }
 
 impl AssignmentGateway {
-    async fn connect(&self) -> (RunnerSession, Value, (GatewayTask, oneshot::Receiver<()>)) {
+    async fn connect(
+        &self,
+        answer: &str,
+    ) -> (RunnerSession, Value, (GatewayTask, oneshot::Receiver<()>)) {
         let stream = self.accept_upgrade().await;
         let http = self.serve_http();
-        let (socket, hello) = welcome_runner(stream, self.welcome).await;
+        let (socket, hello) = welcome_runner_answering(stream, self.welcome, answer).await;
         (socket, hello, http)
     }
 
@@ -613,9 +616,14 @@ impl AssignmentSession {
     }
 
     pub(super) async fn reconnect(&mut self) {
+        self.reconnect_answering("continue").await;
+    }
+
+    /// Reconnects and gives each assignment the runner's hello holds `answer`.
+    pub(super) async fn reconnect_answering(&mut self, answer: &str) {
         self.stop_serving_http().await;
         self.socket.send(Message::Close(None)).await.unwrap();
-        self.accept_reconnect().await;
+        self.accept_reconnect_answering(answer).await;
     }
 
     pub(super) async fn stop_serving_http(&mut self) {
@@ -652,8 +660,16 @@ impl AssignmentSession {
     }
 
     async fn accept_reconnect(&mut self) {
-        let (socket, hello, http) =
-            host_scaled_watchdog("runner to reconnect", WATCHDOG, self.gateway.connect()).await;
+        self.accept_reconnect_answering("continue").await;
+    }
+
+    async fn accept_reconnect_answering(&mut self, answer: &str) {
+        let (socket, hello, http) = host_scaled_watchdog(
+            "runner to reconnect",
+            WATCHDOG,
+            self.gateway.connect(answer),
+        )
+        .await;
         self.socket = socket;
         self.hello = hello;
         self.http = Some(http);
@@ -760,7 +776,7 @@ impl AssignmentSession {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "the test keeps the socket live while an external runner waits on its lease clock"
+        reason = "the test keeps the socket live while it observes the runner for a bounded time"
     )]
     pub(super) async fn observe_until(&mut self, deadline: Instant) {
         loop {
@@ -847,8 +863,7 @@ impl AssignmentSession {
             "assignment_start",
             start_effect,
             json!({
-                "executionSpecId": offer["payload"]["executionSpec"]["executionSpecId"],
-                "lease": {"leaseSequence": 1}
+                "executionSpecId": offer["payload"]["executionSpec"]["executionSpecId"]
             }),
         );
         self.socket.send_frame(&start).await;

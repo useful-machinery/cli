@@ -2667,7 +2667,7 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!((commands.len(), expected.len() - commands.len()), (156, 36));
+        assert_eq!((commands.len(), expected.len() - commands.len()), (163, 37));
         let root = Cli::command();
         let visible = commands
             .iter()
@@ -2681,7 +2681,7 @@ mod tests {
                 })
             })
             .count();
-        assert_eq!(visible, 154);
+        assert_eq!(visible, 161);
     }
 
     #[test]

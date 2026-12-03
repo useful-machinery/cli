@@ -232,6 +232,9 @@ cargo clippy --locked --manifest-path tests/Cargo.toml --target-dir "$cargo_targ
 # binary also links is otherwise built with a host-only profile, and every
 # library above it, including the worker's, would compile a second time.
 cargo build --locked --workspace --all-features --bins --example internal-worker
+# The notices are read from the locked crates' own files. Cargo holds the host's by
+# now and downloads the few that only another release target links.
+"$public_root/scripts/generate-third-party-notices" --check
 export USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE="$cargo_target_dir/debug/examples/internal-worker"
 # Nextest normally re-executes itself before each test process. That second
 # exec costs about 65 ms per test on macOS, roughly 15 s across this suite, and
@@ -258,27 +261,23 @@ export USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE="$cargo_target_dir/debug/examples/
 # compression; this layout check packs the large debug binary at the fastest
 # level, which changes only the compressed bytes.
 host_target=$(rustc -vV | awk '$1 == "host:" { print $2 }')
-case $host_target in
-  aarch64-apple-darwin | aarch64-unknown-linux-gnu | x86_64-unknown-linux-gnu)
-    release_dist=$long_tmp_parent/release-dist
-    archive=$(
-      "$public_root/scripts/package-release-archive" \
-        --binary "$cargo_target_dir/debug/useful" \
-        --output "$release_dist" \
-        --target "$host_target" \
-        --version 0.0.0-dev \
-        --compression-level 1
-    )
-    "$public_root/scripts/verify-release-package-isolated" \
-      --archive "$archive" \
+if [[ $host_target == aarch64-apple-darwin ]]; then
+  release_dist=$long_tmp_parent/release-dist
+  archive=$(
+    "$public_root/scripts/package-release-archive" \
+      --binary "$cargo_target_dir/debug/useful" \
+      --output "$release_dist" \
       --target "$host_target" \
-      --version 0.0.0-dev
-    ;;
-  *)
-    printf 'Skipped release-package execution on unsupported host target: %s\n' \
-      "$host_target"
-    ;;
-esac
+      --version 0.0.0-dev \
+      --compression-level 1
+  )
+  "$public_root/scripts/verify-release-package-isolated" \
+    --archive "$archive" \
+    --target "$host_target" \
+    --version 0.0.0-dev
+else
+  printf 'Static Linux release archives are checked by the Nix package.\n'
+fi
 
 finish_background_checks
 

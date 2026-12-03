@@ -5,13 +5,15 @@ use clap::{Arg, ArgAction, Command, CommandFactory};
 
 use super::Cli;
 
-const LEAVES: &str = "accept add answer approve authorize archive cancel connect create credentials deauthorize decline declare delete deliver disable disconnect doctor download drain enable end event hand-back handover interrupt issue leave link list login logout pause propose prune publish reconnect reference release remove replay restore resume retry revoke rotate schema seal serve show signup sync test unarchive unpause update upgrade upload validate version view watch";
-const GROUPS: &str = "account artifact audit credential definition delegation delivery event identity input input-set integration invitation join-key key linear member notification org pool project publication record repository run runner secret service team evaluation webhook workflow";
+const LEAVES: &str = "accept add answer approve authorize archive cancel connect create credentials deauthorize decline declare delete deliver disable disconnect discover doctor download drain enable end event hand-back interrupt issue leave link list login logout pause propose prune publish reconnect reference release remove replay restore resume retry revoke rotate schema seal serve show signup sync test unarchive unpause update upgrade upload validate version view watch";
+const GROUPS: &str = "account artifact audit credential definition delegation delivery event identity input input-set integration invitation join-key key linear member notification org pool project provider publication record repository run runner secret service team evaluation webhook workflow";
 const COMMON: [&str; 3] = ["json", "api-key-file", "allow-insecure-http"];
 // These leaves have no limit/cursor contract; see cli/docs/output-style.md.
-const UNPAGINATED_LISTS: [&str; 4] = [
+const UNPAGINATED_LISTS: [&str; 6] = [
     "org credential list",
+    "org provider list",
     "account credential list",
+    "account notification list",
     "runner join-key list",
     "workflow definition list",
 ];
@@ -104,6 +106,12 @@ fn semantic_class(path: &str, long: &str) -> Option<String> {
             "project:in-effect"
         }
         "project" => return None,
+        "runs" => match path {
+            "org credential authorize" => "runs:installation",
+            "org credential connect" => "runs:oauth-connect",
+            "org credential reconnect" => "runs:oauth-reconnect",
+            _ => return None,
+        },
         // `run upgrade` replaces one input of the successor's current revision, not a
         // required input of a new run.
         "input-text" => match path {
@@ -122,6 +130,7 @@ fn semantic_class(path: &str, long: &str) -> Option<String> {
                     | "account restore"
                     | "org credential connect"
                     | "org credential reconnect"
+                    | "org provider test"
                     | "org restore"
             ) {
                 "streaming-events"
@@ -1180,28 +1189,6 @@ fn parameterized_option_classes_are_isolated_but_ratchet_within_each_class() {
             .iter()
             .any(|id| id.starts_with("option-help|json:streaming-events"))
     );
-}
-
-#[test]
-fn handover_takes_cloud_continuation_options() {
-    let command = ["useful", "workflow", "run", "handover", "run_1"];
-    let options = [
-        "--from",
-        "build",
-        "--from",
-        "test",
-        "--expected-version",
-        "7",
-        "--wait",
-        "--timeout",
-        "5m",
-        "--org",
-        "acme",
-        "--json",
-    ];
-    assert!(super::parse(command.into_iter().chain(options)).is_ok());
-    let error = super::parse(command.into_iter().chain(["--execution-root", "root"])).unwrap_err();
-    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
 }
 
 // `resume` keeps `--workflow` and `--execution-root` and takes no `--from`; `retry` takes

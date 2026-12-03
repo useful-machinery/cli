@@ -9,6 +9,7 @@
   "type": "execution_finished",
   "payloadVersion": 1,
   "payload": {
+    "occurredAt": "2026-09-15T18:00:03Z",
     "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abh",
     "attemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
     "finalExecutionEventSequence": 7,

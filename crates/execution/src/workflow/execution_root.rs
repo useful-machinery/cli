@@ -31,8 +31,8 @@ pub(super) enum ExecutableCandidate {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DirectoryIdentity {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct DirectoryIdentity {
     device: libc::dev_t,
     inode: libc::ino_t,
 }
@@ -119,6 +119,10 @@ impl AdmittedExecutionRoot {
 
     pub(super) fn directory(&self) -> &OwnedFd {
         &self.inner.directory
+    }
+
+    pub(super) fn is_established_workspace(&self) -> bool {
+        self.inner.rebound_failure == WorkingDirectorySelectionFailure::Unavailable
     }
 
     pub(super) fn is_same_directory(&self, other: &Self) -> bool {
@@ -349,7 +353,7 @@ fn platform_directory_open_flags() -> OFlags {
     }
 }
 
-fn directory_identity(directory: &OwnedFd) -> Result<DirectoryIdentity, Errno> {
+pub(super) fn directory_identity(directory: &OwnedFd) -> Result<DirectoryIdentity, Errno> {
     let metadata = fstat(directory)?;
     Ok(DirectoryIdentity {
         device: metadata.st_dev,

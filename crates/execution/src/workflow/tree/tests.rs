@@ -41,7 +41,7 @@ fn engineering_like_tree() -> TempDir {
     temporary
 }
 
-fn integration_workflow(requirements: &str, child: Option<&str>) -> String {
+fn workflow_with_requires(requirements: &str, child: Option<&str>) -> String {
     let steps = match child {
         Some(child) => format!(
             "steps:\n  run:\n    kind: workflow\n    workflow: {child}\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n"
@@ -49,6 +49,101 @@ fn integration_workflow(requirements: &str, child: Option<&str>) -> String {
         None => "steps:\n  prepare: {kind: cmd, command: {argv: [\"true\"]}}\n".to_owned(),
     };
     format!("schemaVersion: 1\nrequires:\n{requirements}\n{steps}")
+}
+
+#[test]
+fn github_repositories_are_root_only() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    let repositories = "  integrations: {github: {repositories: [acme/web, acme/api]}}";
+    write(
+        tree.path(),
+        "workflow.yaml",
+        workflow_with_requires(repositories, None).as_bytes(),
+    );
+    let validated =
+        validate_workflow_tree(tree.path()).expect("the root should accept GitHub repositories");
+    assert_eq!(
+        validated.required_integrations[&IntegrationProvider::Github].repositories,
+        ["acme/web", "acme/api"]
+    );
+
+    write(
+        tree.path(),
+        "stage.yaml",
+        workflow_with_requires(repositories, None).as_bytes(),
+    );
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("repositories are root-only");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "root_only_block_outside_root");
+    assert_eq!(
+        diagnostics[0].location,
+        TreeLocation::new("workflow")
+            .path("stage.yaml")
+            .key("requires.integrations.github.repositories")
+    );
+
+    write(
+        tree.path(),
+        "workflow.yaml",
+        workflow_with_requires(repositories, Some("stage.yaml")).as_bytes(),
+    );
+    let diagnostics =
+        validate_workflow_tree(tree.path()).expect_err("a child cannot set repositories");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "child_workflow_root_blocks");
+}
+
+#[test]
+fn github_repository_names_are_distinct_ignoring_ascii_case() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    write(
+        tree.path(),
+        "workflow.yaml",
+        workflow_with_requires(
+            "  integrations: {github: {repositories: [acme/api, ACME/API]}}",
+            None,
+        )
+        .as_bytes(),
+    );
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("the repository is repeated");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "integration_repository_repeated");
+    assert_eq!(
+        diagnostics[0].location,
+        TreeLocation::new("workflow")
+            .path("workflow.yaml")
+            .key("requires")
+            .integration("github")
+    );
+}
+
+#[test]
+fn github_repository_declarations_must_fit_the_workflow_schema() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    let too_many = (0..21)
+        .map(|index| format!("acme/repo-{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (provider, names) in [
+        ("gitlab.com", "acme/api"),
+        ("linear", "acme/api"),
+        ("github", ""),
+        ("github", &too_many),
+        ("github", "acme"),
+    ] {
+        write(
+            tree.path(),
+            "workflow.yaml",
+            workflow_with_requires(
+                &format!("  integrations: {{{provider}: {{repositories: [{names}]}}}}"),
+                None,
+            )
+            .as_bytes(),
+        );
+        let diagnostics = validate_workflow_tree(tree.path()).expect_err("invalid declaration");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "invalid_workflow_structure");
+    }
 }
 
 #[test]
@@ -65,12 +160,12 @@ fn a_stage_can_narrow_an_integration_side_but_cannot_widen_it() {
         write(
             tree.path(),
             "workflow.yaml",
-            integration_workflow(&entries(parent), Some("stage.yaml")).as_bytes(),
+            workflow_with_requires(&entries(parent), Some("stage.yaml")).as_bytes(),
         );
         write(
             tree.path(),
             "stage.yaml",
-            integration_workflow(&entries(child), None).as_bytes(),
+            workflow_with_requires(&entries(child), None).as_bytes(),
         );
 
         let result = validate_workflow_tree(tree.path());
@@ -89,6 +184,76 @@ fn a_stage_can_narrow_an_integration_side_but_cannot_widen_it() {
             );
         }
     }
+}
+
+const SECRET_REQUIREMENTS: &str = "  secrets: {DEPLOY_KEY: {}, SIGNING_KEY: {as: org}}";
+
+#[test]
+fn a_stage_can_narrow_its_parents_secrets() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    write(
+        tree.path(),
+        "workflow.yaml",
+        workflow_with_requires(SECRET_REQUIREMENTS, Some("stage.yaml")).as_bytes(),
+    );
+    for (requires, expected_refusal) in [
+        ("  secrets: {DEPLOY_KEY: {as: member}}", None),
+        (
+            "  secrets: {OTHER_KEY: {}}",
+            Some(("secret_undeclared", "OTHER_KEY")),
+        ),
+        (
+            "  secrets: {SIGNING_KEY: {as: member}}",
+            Some(("secret_side_widened", "SIGNING_KEY")),
+        ),
+    ] {
+        write(
+            tree.path(),
+            "stage.yaml",
+            workflow_with_requires(requires, None).as_bytes(),
+        );
+        let result = validate_workflow_tree(tree.path());
+        if let Some((code, key)) = expected_refusal {
+            let diagnostics = result.expect_err("the stage should be refused");
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(diagnostics[0].code, code);
+            assert_eq!(diagnostics[0].location.path.as_deref(), Some("stage.yaml"));
+            assert_eq!(diagnostics[0].location.secret.as_deref(), Some(key));
+        } else {
+            result.expect("the stage should be allowed to narrow its requirement");
+        }
+    }
+}
+
+#[test]
+fn a_nested_stage_must_follow_its_parents_effective_secrets() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    for (file, requires, child) in [
+        ("workflow.yaml", SECRET_REQUIREMENTS, Some("middle.yaml")),
+        ("middle.yaml", "  as: org", Some("stage.yaml")),
+        ("stage.yaml", SECRET_REQUIREMENTS, None),
+    ] {
+        write(
+            tree.path(),
+            file,
+            workflow_with_requires(requires, child).as_bytes(),
+        );
+    }
+    validate_workflow_tree(tree.path()).expect("an as-only override should keep both keys");
+
+    write(
+        tree.path(),
+        "stage.yaml",
+        workflow_with_requires("  secrets: {DEPLOY_KEY: {as: member}}", None).as_bytes(),
+    );
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("the parent narrowed to org");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "secret_side_widened");
+    assert_eq!(diagnostics[0].location.path.as_deref(), Some("stage.yaml"));
+    assert_eq!(
+        diagnostics[0].location.secret.as_deref(),
+        Some("DEPLOY_KEY")
+    );
 }
 
 #[test]
@@ -114,7 +279,7 @@ fn a_nested_stage_must_follow_its_parents_effective_integrations() {
         write(
             tree.path(),
             file,
-            integration_workflow(requirements, child).as_bytes(),
+            workflow_with_requires(requirements, child).as_bytes(),
         );
     }
 
@@ -145,7 +310,7 @@ fn an_unreferenced_stage_must_follow_the_roots_requirement() {
         write(
             tree.path(),
             file,
-            integration_workflow(requirements, None).as_bytes(),
+            workflow_with_requires(requirements, None).as_bytes(),
         );
     }
 
@@ -500,6 +665,137 @@ slack:
         TreeLocation::new("workflow")
             .path("stage.yaml")
             .key("slack")
+    );
+}
+
+#[test]
+fn root_runner_loss_abandon_with_after_validates() {
+    let tree = tempfile::tempdir().unwrap();
+    let source = format!("{ROOT_WORKFLOW}runnerLoss: {{handling: abandon, after: 15m}}\n");
+    write(tree.path(), "workflow.yaml", source.as_bytes());
+
+    let validated =
+        validate_workflow_tree(tree.path()).expect("the runner loss policy should validate");
+    let policy = validated
+        .runner_loss
+        .expect("the tree carries the declared policy");
+    assert_eq!(policy.handling, RunnerLossHandling::Abandon);
+    assert_eq!(policy.after.unwrap().seconds(), 900);
+}
+
+#[test]
+fn runner_loss_after_requires_abandon() {
+    let tree = tempfile::tempdir().unwrap();
+    let source = format!("{ROOT_WORKFLOW}runnerLoss: {{handling: keep, after: 15m}}\n");
+    write(tree.path(), "workflow.yaml", source.as_bytes());
+
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("after with keep");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "runner_loss_after_without_abandon");
+    assert_eq!(
+        diagnostics[0].location,
+        TreeLocation::new("runnerLoss").key("after")
+    );
+}
+
+#[test]
+fn runner_loss_after_must_be_within_range() {
+    let tree = tempfile::tempdir().unwrap();
+    let declare = |after: &str| {
+        let source = format!("{ROOT_WORKFLOW}runnerLoss: {{handling: abandon, after: {after}}}\n");
+        write(tree.path(), "workflow.yaml", source.as_bytes());
+        validate_workflow_tree(tree.path())
+    };
+    for after in ["299s", "604801s"] {
+        let diagnostics = declare(after).expect_err("after outside range");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "runner_loss_after_out_of_range");
+        assert_eq!(
+            diagnostics[0].location,
+            TreeLocation::new("runnerLoss").key("after")
+        );
+    }
+    for after in ["5m", "7d"] {
+        declare(after).expect("both ends of the range are accepted");
+    }
+}
+
+#[test]
+fn runner_loss_abandon_is_refused_with_a_wait_in_the_root_or_a_stage() {
+    let tree = tempfile::tempdir().unwrap();
+    write(tree.path(), "leaf.yaml", RUNNER_LOSS_LEAF.as_bytes());
+    let with_root_wait = r#"schemaVersion: 1
+steps:
+  work:
+    kind: workflow
+    workflow: leaf.yaml
+    on:
+      succeeded: exit.succeeded
+      failed:
+        then: work
+        limit: 2
+        else: {wait: repair, then: work}
+"#;
+    let with_stage_wait = r#"schemaVersion: 1
+steps:
+  run:
+    kind: workflow
+    workflow: stage.yaml
+    on:
+      succeeded: exit.succeeded
+      failed: exit.failed
+"#;
+    let stage_wait = r#"schemaVersion: 1
+steps:
+  work:
+    kind: workflow
+    workflow: leaf.yaml
+    on:
+      succeeded: exit.succeeded
+      failed: {wait: host, then: work, limit: 2, else: exit.failed}
+"#;
+
+    for (root, stage, path) in [
+        (with_root_wait, RUNNER_LOSS_LEAF, "workflow.yaml"),
+        (with_stage_wait, stage_wait, "stage.yaml"),
+    ] {
+        write(tree.path(), "stage.yaml", stage.as_bytes());
+        let keep = format!("{root}runnerLoss: {{handling: keep}}\n");
+        write(tree.path(), "workflow.yaml", keep.as_bytes());
+        validate_workflow_tree(tree.path()).expect("keep permits waits");
+
+        let abandon = format!("{root}runnerLoss: {{handling: abandon}}\n");
+        write(tree.path(), "workflow.yaml", abandon.as_bytes());
+        let diagnostics = validate_workflow_tree(tree.path()).expect_err("abandon with a wait");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "runner_loss_abandon_with_wait");
+        assert_eq!(
+            diagnostics[0].location,
+            TreeLocation::new("runnerLoss").path(path)
+        );
+    }
+}
+
+const RUNNER_LOSS_LEAF: &str = r#"schemaVersion: 1
+steps:
+  prepare: {kind: cmd, command: {argv: ["true"]}}
+"#;
+
+#[test]
+fn runner_loss_block_is_refused_in_stage_files() {
+    let tree = tempfile::tempdir().unwrap();
+    write(tree.path(), "workflow.yaml", ROOT_WORKFLOW.as_bytes());
+    let source = format!("{RUNNER_LOSS_LEAF}runnerLoss: {{handling: keep}}\n");
+    write(tree.path(), "stage.yaml", source.as_bytes());
+
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("stage with runnerLoss block");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "root_only_block_outside_root");
+    assert_eq!(
+        diagnostics[0].location,
+        TreeLocation::new("workflow")
+            .path("stage.yaml")
+            .key("runnerLoss")
     );
 }
 

@@ -10,7 +10,7 @@ use rustix::process::{Pid, Signal, kill_process};
 
 use super::workflow_continue::{GIT_CONTINUATION_SOURCE, completed, status_document, wait_tree};
 use super::workflow_run::{
-    CHILD_TREE_DECIDE, INHERITED_SOURCE_COMMIT, RunBundle, TreeBundle,
+    CHILD_TREE_DECIDE, CHILD_TREE_DESIGN, INHERITED_SOURCE_COMMIT, RunBundle, TreeBundle,
     assert_attempt_resources_released, assert_executor_fault_before_execution,
     assert_second_attempt_saw_the_source_revision, child_tree, child_tree_args,
     failed_source_revision_run, git, initialize_git_repository, isolated_command, run, run_record,
@@ -544,6 +544,7 @@ fn concurrent_retry_is_a_nonblocking_typed_rejection() {
 fn a_retry_refuses_a_fifo_in_an_inherited_value_carrier() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
+environmentPassthrough: [RETRY_PHASE]
 steps:
   produce:
     kind: cmd
@@ -554,7 +555,7 @@ steps:
     kind: cmd
     inputs:
       prior: {ref: outputs.produce.value}
-    command: {argv: [sh, -c, 'test -f ready && test "$(cat "$USEFUL_STEP_INPUTS/values/prior")" = ready']}
+    command: {argv: [sh, -c, 'test "$RETRY_PHASE" != initial && test "$(cat "$USEFUL_STEP_INPUTS/values/prior")" = ready']}
 "#,
     );
     let run = initial_failed_run(&bundle, "fifo-carrier");
@@ -564,7 +565,6 @@ steps:
     let permissions = fs::metadata(&carrier).unwrap().permissions();
     fs::remove_file(&carrier).unwrap();
     nix::unistd::mkfifo(&carrier, nix::sys::stat::Mode::S_IRUSR).unwrap();
-    fs::write(bundle.execution_root().join("ready"), "").unwrap();
     let state_path = run.join("state.json");
     let before = fs::read(&state_path).unwrap();
 
@@ -612,12 +612,11 @@ fn a_resume_refuses_a_damaged_retained_definition_without_settling_the_owner() {
 #[test]
 fn a_retry_can_claim_an_empty_attempt_directory() {
     let bundle = RunBundle::new(
-        "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [test, -f, ready]}\n",
+        "schemaVersion: 1\nenvironmentPassthrough: [RETRY_PHASE]\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [sh, -c, 'test \"$RETRY_PHASE\" != initial']}\n",
     );
     let run = initial_failed_run(&bundle, "empty-attempt");
     let next_attempt = run.join("attempts/000002");
     fs::create_dir(&next_attempt).unwrap();
-    fs::write(bundle.execution_root().join("ready"), "").unwrap();
 
     let output = run_control(None, "retry", &run, &["--from", "work"]);
     let result = completed(&output);
@@ -949,6 +948,259 @@ fn retry_all_of_a_waiting_run_is_refused_run_waiting() {
 }
 
 #[test]
+fn retry_rebuilds_an_empty_start_after_handover() {
+    retry_rebuilds_start_after_handover(false);
+}
+
+#[test]
+fn retry_rebuilds_a_git_start_after_handover() {
+    retry_rebuilds_start_after_handover(true);
+}
+
+fn retry_rebuilds_start_after_handover(git_start: bool) {
+    use super::workflow_continue::chained;
+    use super::workflow_run_control::OPERATOR;
+    use super::workflow_status::signed_out;
+
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [OBSERVE, PHASE, REPLAY_START]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: exit.failed}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [OBSERVE, REPLAY_START]
+steps:
+  plan:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test "$REPLAY_START" = git; then test "$(cat tracked.txt)" = baseline; fi
+          test ! -e plan.txt
+          echo approved > plan.txt
+          echo design >> "$OBSERVE"
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [OBSERVE, PHASE]
+steps:
+  build:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          plan=$(cat plan.txt)
+          test "$plan" = approved
+          test ! -e partial
+          echo "build $plan" >> "$OBSERVE"
+          if test "$PHASE" = fail; then touch partial; exit 1; fi
+finalizers:
+  leaveEdit:
+    kind: cmd
+    when: [failed]
+    command: {argv: [sh, -ec, 'echo edited > plan.txt']}
+"#,
+    );
+
+    let original = bundle.execution_root();
+    let sibling = |name: &str| original.with_file_name(name);
+    let git_source = sibling("git-source");
+    if git_start {
+        fs::create_dir(&git_source).unwrap();
+        initialize_git_repository(&git_source);
+        git(&git_source, &["branch", "-M", "review"]);
+    }
+    let prepare_execution = |execution: &Path| {
+        if git_start {
+            git(
+                &git_source,
+                &[
+                    "clone",
+                    "--quiet",
+                    "--no-local",
+                    "--branch",
+                    "review",
+                    ".",
+                    execution.to_str().unwrap(),
+                ],
+            );
+        } else if !execution.exists() {
+            fs::create_dir(execution).unwrap();
+        }
+    };
+    prepare_execution(original);
+    let observe = sibling("observe");
+    let home_a = sibling("home-a");
+    let home_b = sibling("home-b");
+    let home_c = sibling("home-c");
+    let execution_b = sibling("execution-b");
+    let execution_c = sibling("execution-c");
+    let record_a = sibling("record-a");
+    let record_b = sibling("record-b");
+    let command = |home: &Path, args: &[&str]| {
+        let mut command = isolated_command(&[]);
+        command.args(["workflow", "run"]).args(args).arg("--json");
+        command
+            .env("USEFUL_HOME", home)
+            .env("USER", OPERATOR)
+            .env("REPLAY_START", if git_start { "git" } else { "empty" });
+        command
+    };
+    let execute = |mut command: std::process::Command, phase, visit| {
+        fs::write(&observe, []).unwrap();
+        command.env("OBSERVE", &observe).env("PHASE", phase);
+        let terminal = chained(&signed_out(command)).pop().unwrap();
+        assert_eq!(
+            fs::read_to_string(&observe).unwrap(),
+            "design\nbuild approved\n",
+            "{visit}"
+        );
+        terminal
+    };
+    let assert_wait = |terminal: &serde_json::Value| {
+        assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
+        assert_eq!(terminal["wait"]["step"], serde_json::json!(["build"]));
+    };
+    let initial = execute(
+        command(
+            &home_a,
+            &[
+                "create",
+                "--path",
+                bundle.source_root().to_str().unwrap(),
+                "--execution-root",
+                original.to_str().unwrap(),
+            ],
+        ),
+        "fail",
+        "initial run",
+    );
+    assert_wait(&initial);
+    let id = Path::new(initial["runDirectory"].as_str().unwrap())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let save = |home: &Path, record: &Path| {
+        let output = signed_out(command(
+            home,
+            &["record", "create", id, "--output", record.to_str().unwrap()],
+        ));
+        assert!(output.status.success(), "{output:?}");
+    };
+    let restore = |home: &Path, record: &Path| {
+        let output = signed_out(command(
+            home,
+            &["record", "restore", record.to_str().unwrap()],
+        ));
+        assert!(output.status.success(), "{output:?}");
+    };
+    let handover = |home: &Path, execution: &Path| {
+        command(
+            home,
+            &[
+                "retry",
+                id,
+                "--execution-root",
+                execution.to_str().unwrap(),
+                "--handover",
+            ],
+        )
+    };
+    save(&home_a, &record_a);
+    restore(&home_b, &record_a);
+    prepare_execution(&execution_b);
+    assert_wait(&execute(
+        handover(&home_b, &execution_b),
+        "fail",
+        "first handover",
+    ));
+    assert_eq!(
+        fs::read_to_string(execution_b.join("plan.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(execution_b.join("partial").is_file());
+    save(&home_b, &record_b);
+    restore(&home_c, &record_b);
+    // An implicit replay needs a real loss of the selected checkout. Keep an
+    // object source at the old pathname for Git, with a new directory identity.
+    let lose = |root: &Path, retired: &str| {
+        fs::rename(root, sibling(retired)).unwrap();
+        if git_start {
+            prepare_execution(root);
+        }
+    };
+    lose(original, "lost-original");
+    let terminal = execute(
+        command(&home_a, &["retry", id]),
+        "land",
+        "original checkout lost",
+    );
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+
+    lose(&execution_b, "lost-second-checkout");
+    prepare_execution(&execution_c);
+    for (retry, visit) in [
+        (
+            command(&home_b, &["retry", id]),
+            "replacement checkout lost",
+        ),
+        (handover(&home_c, &execution_c), "second handover"),
+    ] {
+        let terminal = execute(retry, "land", visit);
+        assert_eq!(terminal["outcome"], "succeeded", "{visit}: {terminal}");
+    }
+    let retired = sibling("lost-second-checkout");
+    assert_eq!(
+        fs::read_to_string(retired.join("plan.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(retired.join("partial").is_file());
+
+    if git_start {
+        let home = sibling("home-unprovable");
+        let execution = sibling("execution-unprovable");
+        restore(&home, &record_a);
+        prepare_execution(&execution);
+        fs::write(execution.join("untracked"), b"starting input\n").unwrap();
+        let failed = execute(handover(&home, &execution), "fail", "unprovable handover");
+        assert_wait(&failed);
+        let directory = Path::new(failed["runDirectory"].as_str().unwrap());
+        let state = fs::read(directory.join("state.json")).unwrap();
+        lose(&execution, "lost-unsupported");
+        let output = signed_out(command(&home, &["retry", id]));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let rejection: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(workflow_run_schema().is_valid(&rejection), "{rejection}");
+        assert_eq!(rejection["outcome"], "rejected", "{rejection}");
+        assert_eq!(
+            rejection["diagnostics"][0]["code"], "continuation_execution_root_unavailable",
+            "{rejection}"
+        );
+        assert_eq!(fs::read(directory.join("state.json")).unwrap(), state);
+        assert!(sibling("lost-unsupported").join("partial").is_file());
+    }
+}
+
+#[test]
 fn retry_git_capture_keeps_the_recorded_baseline_after_head_advances() {
     let bundle = RunBundle::new(GIT_CONTINUATION_SOURCE);
     initialize_git_repository(bundle.execution_root());
@@ -1103,7 +1355,7 @@ fn retrying_a_parent_runs_its_workflow_step_as_the_next_child() {
     let pid = Pid::from_raw(i32::try_from(parent.id()).unwrap()).unwrap();
     kill_process(pid, Signal::KILL).unwrap();
     assert!(!parent.wait().unwrap().success());
-    fs::remove_file(bundle.execution_root().join("hold")).unwrap();
+    fs::remove_file(bundle.fixture_dir().join("hold")).unwrap();
 
     let first = destination.join("children/design/000001");
     crate::poll_candidate(
@@ -1141,7 +1393,7 @@ fn killed_parent(name: &str) -> (TreeBundle, PathBuf) {
     let pid = Pid::from_raw(i32::try_from(parent.id()).unwrap()).unwrap();
     kill_process(pid, Signal::KILL).unwrap();
     assert!(!parent.wait().unwrap().success());
-    fs::remove_file(bundle.execution_root().join("hold")).unwrap();
+    fs::remove_file(bundle.fixture_dir().join("hold")).unwrap();
     (bundle, fs::canonicalize(&destination).unwrap())
 }
 
@@ -1215,7 +1467,7 @@ fn resuming_an_abandoned_parent_records_its_adopted_childs_failure() {
     let (bundle, destination) = killed_parent("abandoned-failed");
     let child = destination.join("children/design/000001");
     // Without its verdict the retried `decide` exits 1, so the child's result is `failed`.
-    fs::remove_file(bundle.execution_root().join("verdict-input")).unwrap();
+    fs::remove_file(bundle.fixture_dir().join("verdict-input")).unwrap();
     crate::poll_candidate(
         "the killed parent's child fails its retry",
         || isolated_command(&retry_args(&child, bundle.execution_root(), &["--json"])),
@@ -1293,15 +1545,18 @@ fn a_failed_state_commit_leaves_the_run_running_and_resumable() {
     let bundle = child_tree(CHILD_TREE_DECIDE);
     let destination = bundle.result("unsettled");
     let state = destination.join("state.json");
-    let aside = bundle.execution_root().join("root-state.json");
+    let fixture = tempfile::tempdir().unwrap();
+    let aside = fixture.path().join("root-state.json");
+    let state_moved = fixture.path().join("state-moved");
     // `decide` runs in the child, so the root's next commit, the step's settlement, finds
     // no `state.json` to exchange while the child's own commits succeed.
     bundle.write_program(
         "bin/decide",
         &format!(
-            "{CHILD_TREE_DECIDE}if [ ! -e state-moved ]; then\n  : > state-moved\n  mv '{}' '{}'\nfi\n",
+            "{CHILD_TREE_DECIDE}if [ ! -e '{marker}' ]; then\n  : > '{marker}'\n  mv '{}' '{}'\nfi\n",
             state.display(),
             aside.display(),
+            marker = state_moved.display(),
         ),
     );
     fs::write(bundle.execution_root().join("verdict-input"), "planned").unwrap();
@@ -1350,20 +1605,28 @@ fn a_failed_state_commit_leaves_the_run_running_and_resumable() {
 #[test]
 fn a_childs_failed_state_commit_leaves_its_parent_running_and_resumable() {
     let bundle = child_tree(CHILD_TREE_DECIDE);
+    bundle.write_source(
+        "design.yaml",
+        &CHILD_TREE_DESIGN.replace("    kind: cmd\n", "    kind: cmd\n    workspace: new\n"),
+    );
     let destination = bundle.result("unsettled-child");
     let child_state = destination.join("children/design/000001/state.json");
-    let aside = bundle.execution_root().join("child-state.json");
+    let fixture = tempfile::tempdir().unwrap();
+    let aside = fixture.path().join("child-state.json");
+    let state_moved = fixture.path().join("state-moved");
     // `decide` runs in the child, so the child's next commit, its step's settlement, finds
     // no `state.json` to exchange while the parent's state is untouched.
-    bundle.write_program(
+    let decide = CHILD_TREE_DECIDE.replace("cat verdict-input", "cat FIXTURE_DIR/verdict-input");
+    bundle.write_fixture_program(
         "bin/decide",
         &format!(
-            "{CHILD_TREE_DECIDE}if [ ! -e state-moved ]; then\n  : > state-moved\n  mv '{}' '{}'\nfi\n",
+            "{decide}if [ ! -e '{marker}' ]; then\n  : > '{marker}'\n  mv '{}' '{}'\nfi\n",
             child_state.display(),
             aside.display(),
+            marker = state_moved.display(),
         ),
     );
-    fs::write(bundle.execution_root().join("verdict-input"), "planned").unwrap();
+    fs::write(bundle.fixture_dir().join("verdict-input"), "planned").unwrap();
     let output = run(&child_tree_args(&bundle, &destination));
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");

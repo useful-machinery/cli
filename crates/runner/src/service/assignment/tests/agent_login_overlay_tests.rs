@@ -19,13 +19,11 @@ use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
 use crate::control_protocol::{
     AgentLoginProvider, AgentLoginState, CredentialMode, CredentialSource,
 };
-use crate::service::HeldRunGate;
 use crate::service::control::{AdmissionAgentLogins, LiveStatus};
 use crate::service::test_support::{
-    CountedGate, FAKE_AGENT_LOGIN_ID, FAKE_INTEGRATION_TOKEN_ID, FakeAgentLoginCloud,
-    FakeGrantToken, SleepRelease, controlled_sleeper, fake_agent_login_material,
-    fake_agent_login_setup, fake_agent_login_setup_serving, fake_codex_answer,
-    fake_codex_authorized, fake_grant_expiry, fake_grant_token,
+    FAKE_AGENT_LOGIN_ID, FakeAgentLoginCloud, FakeGrantToken, SleepRelease, controlled_sleeper,
+    fake_agent_login_material, fake_agent_login_setup, fake_agent_login_setup_serving,
+    fake_codex_answer, fake_codex_authorized, fake_grant_expiry, fake_grant_token,
     preparation_teardown_holding_sleeper,
 };
 use crate::telemetry::test_recorder;
@@ -360,7 +358,6 @@ impl SettingUp {
                 temporary.path(),
                 recorder,
             ),
-            Arc::new(HeldRunGate::new(Arc::clone(&manager))),
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ));
         let status = Arc::new(LiveStatus::new(
@@ -521,16 +518,8 @@ async fn an_admission_after_a_replacement_is_offered_the_new_generation() {
     assert_eq!(auth_json_in(&offered), Some(fake_agent_login_material(2)));
     assert_eq!(fixture.cloud.deliveries(), 1);
 
-    // Cloud replaces the login while the assignment is held: a pass that
-    // falls due then changes nothing.
+    // The next admission makes the replacement with no intervening periodic pass.
     fixture.cloud.answer(fake_codex_authorized(3));
-    let held = fixture.requests();
-    assert_eq!(fixture.periodic_pass().await, SetupOutcome::Busy(None));
-    assert_eq!(fixture.requests(), held);
-    assert_eq!(auth_json_in(&offered), Some(fake_agent_login_material(2)));
-
-    // The next admission, with no idle pass in between, sets up generation
-    // 3 for itself.
     fixture.release(&first).await;
     let offered = fixture
         .admit(&offer("bh"))
@@ -636,21 +625,24 @@ async fn an_admission_asks_nothing_for_a_provider_cloud_refuses() {
 }
 
 #[tokio::test]
-async fn nothing_is_asked_for_installed_or_removed_between_an_offer_and_the_release() {
+async fn a_periodic_pass_removes_a_revoked_login_from_an_unstarted_assignment() {
     let fixture = SettingUp::holding_generation_two().await;
     let first = offer("bg");
     assert!(fixture.admit(&first).await.is_some());
-    let admitted = fixture.requests();
+    let (asked, delivered) = fixture.requests();
 
     fixture
         .cloud
         .answer(fake_codex_answer(LoginStatus::Revoked));
-    assert_eq!(fixture.periodic_pass().await, SetupOutcome::Busy(None));
+    assert!(matches!(
+        fixture.periodic_pass().await,
+        SetupOutcome::Recorded(_)
+    ));
     fixture.release(&first).await;
 
-    assert_eq!(fixture.requests(), admitted);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
-    assert_eq!(fixture.codex().state, AgentLoginState::Ready);
+    assert_eq!(fixture.requests(), (asked + 2, delivered));
+    assert_eq!(fixture.installed(), None);
+    assert_eq!(fixture.codex().state, AgentLoginState::Revoked);
 }
 
 /// `offer(suffix)`, naming the credential mode `mode`.
@@ -668,7 +660,6 @@ struct RouteRequests {
     status: u64,
     deliveries: u64,
     provider_lists: usize,
-    token_service_lists: usize,
     credential_provider_lists: usize,
     tokens: usize,
 }
@@ -678,7 +669,6 @@ fn route_requests(cloud: &FakeAgentLoginCloud) -> RouteRequests {
         status: cloud.status_requests(),
         deliveries: cloud.deliveries(),
         provider_lists: cloud.grant_providers_requests().len(),
-        token_service_lists: cloud.token_services_requests().len(),
         credential_provider_lists: cloud.credential_providers_requests().len(),
         tokens: cloud.grant_requests().len(),
     }
@@ -696,21 +686,16 @@ fn runner_three() -> Vec<ListedProvider> {
         .collect()
 }
 
-/// Has `cloud` list the runner's three providers and two token services,
-/// and all five as its provider table, issue each a token and take each
+/// Has `cloud` list the runner's three providers and issue each a token,
+/// publish their names in its provider table and take each
 /// credential-source report, so that an admission that asks for any of them
 /// gets it.
 fn answer_every_route(cloud: &FakeAgentLoginCloud) {
     cloud.answer_grant_providers(Ok(runner_three()));
-    cloud.answer_token_services(Ok(mergify_and_buildkite()));
-    cloud.answer_credential_providers(Ok(runner_three()
-        .into_iter()
-        .chain(mergify_and_buildkite())
-        .collect()));
+    cloud.answer_credential_providers(Ok(runner_three()));
     for (provider, _, _) in GRANT_NAMES {
         cloud.answer_grant_token(provider, FakeGrantToken::Issue(1));
     }
-    cloud.answer_grant_token(mergify(), FakeGrantToken::IssueIntegrationToken(1));
     cloud.answer_credential_picks(Ok(()));
 }
 
@@ -808,10 +793,10 @@ async fn an_offer_that_names_host_keeps_the_services_own_logins_and_asks_cloud_n
     assert_eq!(
         serde_json::to_value(&report.picks).unwrap(),
         serde_json::json!([
-            {"integration": "codex", "source": "host", "workflowPath": null,
-             "requirement": null, "ordinal": 0, "step": null, "reason": null},
-            {"integration": "github", "source": "host", "workflowPath": null,
-             "requirement": null, "ordinal": 0, "step": null, "reason": null},
+            {"integration": "codex", "kind": "integration", "source": "host", "workflowPath": null,
+             "replacedIntegration": null, "requirement": null, "ordinal": 0, "step": null, "reason": null},
+            {"integration": "github", "kind": "integration", "source": "host", "workflowPath": null,
+             "replacedIntegration": null, "requirement": null, "ordinal": 0, "step": null, "reason": null},
         ])
     );
 }
@@ -933,59 +918,6 @@ steps:
         &fixture
             .run(&offer_in("bg", Some(CredentialMode::Cloud)))
             .await,
-    );
-}
-
-#[tokio::test]
-async fn an_offer_that_names_cloud_is_offered_a_declared_token_services_token_in_place_of_the_services()
- {
-    let token = fake_grant_token(mergify(), 1);
-    let cloud = cloud_issuing_mergify();
-    cloud.answer_credential_providers(Ok(mergify_and_buildkite()));
-    cloud.answer_credential_picks(Ok(()));
-    let fixture = SettingUp::running_serving(
-        &workflow_declaring(
-            "mergify",
-            &format!(
-                r#"test "$MERGIFY_TOKEN" = {token} && test "$(cat "$MERGIFY_TOKEN_FILE")" = {token}"#
-            ),
-        ),
-        cloud,
-        &[
-            ("MERGIFY_TOKEN", "service-mergify-token"),
-            ("MERGIFY_TOKEN_FILE", "/service/mergify-token"),
-        ],
-    );
-
-    assert_succeeded(
-        &fixture
-            .run(&offer_in("bg", Some(CredentialMode::Cloud)))
-            .await,
-    );
-
-    assert!(
-        fixture
-            .cloud
-            .grant_requests()
-            .iter()
-            .any(|request| request.provider == mergify())
-    );
-    let report = with_watchdog(fixture.cloud.wait_for_credential_pick_report(|_| true))
-        .await
-        .expect("the runner reports the token service pick");
-    assert_eq!(
-        report.picks,
-        [CredentialPick {
-            workflow_path: Some("workflow.yaml".to_owned()),
-            integration: "mergify".to_owned(),
-            requirement: Some(useful_execution::IntegrationAs::Any),
-            ordinal: 0,
-            step: None,
-            source: CredentialPickSource::Token {
-                credential_id: FAKE_INTEGRATION_TOKEN_ID.to_owned(),
-            },
-            reason: None,
-        }]
     );
 }
 
@@ -1388,7 +1320,6 @@ async fn codex_last_use_after_a_codex_step(service_codex_home: bool) -> Option<U
             temporary.path(),
             recorder,
         ),
-        Arc::new(CountedGate::idle()),
         || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
     ));
     assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
@@ -1602,65 +1533,6 @@ async fn a_declared_providers_token_and_its_file_reach_every_step() {
             assert_succeeded(&fixture.run(&offer("bg")).await);
         }
     }
-}
-
-/// A workflow that declares no integration and lists no name: its one
-/// step must succeed at `check`.
-fn workflow_declaring_nothing(check: &str) -> String {
-    format!(
-        r#"schemaVersion: 1
-steps:
-  check:
-    kind: cmd
-    command:
-      argv: [sh, -c, '{check}']
-"#
-    )
-}
-
-/// A fake Cloud that lists `mergify` and `buildkite` as token services and
-/// issues Mergify's token from an integration token.
-fn cloud_issuing_mergify() -> Arc<FakeAgentLoginCloud> {
-    let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
-    cloud.answer_token_services(Ok(mergify_and_buildkite()));
-    cloud.answer_grant_token(mergify(), FakeGrantToken::IssueIntegrationToken(1));
-    cloud
-}
-
-#[tokio::test]
-async fn a_declared_token_services_token_and_its_file_reach_every_step() {
-    let token = fake_grant_token(mergify(), 1);
-    let workflow = workflow_declaring(
-        "mergify",
-        &format!(
-            r#"test "$MERGIFY_TOKEN" = {token} && test "$(cat "$MERGIFY_TOKEN_FILE")" = {token}"#
-        ),
-    );
-    let host_values = [
-        ("MERGIFY_TOKEN", "service-mergify-token"),
-        ("MERGIFY_TOKEN_FILE", "/service/mergify-token"),
-    ];
-    for service in [&[][..], &host_values] {
-        let fixture = SettingUp::running_serving(&workflow, cloud_issuing_mergify(), service);
-        assert_succeeded(&fixture.run(&offer("bg")).await);
-        assert!(
-            fixture
-                .cloud
-                .grant_requests()
-                .iter()
-                .any(|request| request.provider == mergify())
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_workflow_that_declares_no_token_service_receives_none_of_its_names() {
-    let fixture = SettingUp::running(
-        &workflow_declaring_nothing(&unset(&["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"])),
-        cloud_issuing_mergify(),
-    );
-
-    assert_succeeded(&fixture.run(&offer("bg")).await);
 }
 
 #[tokio::test]
@@ -2097,30 +1969,6 @@ async fn a_running_assignment_has_its_configured_providers_token_file_replaced()
 
 /// The boot `SettingUp`'s live status serves as.
 const SETTING_UP_BOOT: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abc";
-
-/// Cloud's token-service list naming `mergify` and `buildkite`, each with
-/// its two names.
-fn mergify_and_buildkite() -> Vec<ListedProvider> {
-    [
-        ("mergify", "MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"),
-        (
-            "buildkite",
-            "BUILDKITE_API_TOKEN",
-            "BUILDKITE_API_TOKEN_FILE",
-        ),
-    ]
-    .into_iter()
-    .map(|(provider, token, token_file)| ListedProvider {
-        provider: provider.to_owned(),
-        token: token.to_owned(),
-        token_file: token_file.to_owned(),
-    })
-    .collect()
-}
-
-fn mergify() -> GrantProvider {
-    GrantProvider::token_service("mergify").unwrap()
-}
 
 #[tokio::test]
 async fn an_admission_whose_report_cloud_does_not_take_is_accepted_and_runs_all_the_same() {

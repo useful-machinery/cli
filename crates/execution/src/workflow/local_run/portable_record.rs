@@ -434,7 +434,7 @@ fn lock_run(
 fn validate_record_run(
     root: &OwnedFd,
     standalone: bool,
-) -> RecordResult<(WorkflowRunRecord, LocalRunStateV1)> {
+) -> RecordResult<(WorkflowRunRecord, LocalRunStateV2)> {
     verify_existing_run_layout(root)?;
     let state = read_state(root)?;
     validate_run_state_pair(&read_run(root)?, &state)?;

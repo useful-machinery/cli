@@ -22,14 +22,15 @@ use useful_execution::{
     LocalRetryEligibility, LocalRunStatusSnapshot, LocalStatusAttempt, LocalStatusError,
     LocalStatusProgress, LocalStatusResult, LocalStatusStart, MirrorAction, MirrorSkipReason,
     MirrorWrite, MirrorWriteOutcome, PresentationConfig, RequestedPresentationMode,
-    RetryIneligibilityReason, RunState, TerminalCapabilities, WaitRecord, WorkflowRunRecord,
-    child_runs, failed_child_detail, human_duration, load_local_archived_attempt,
-    normalize_terminal_path, normalize_terminal_scalar, operational_error_code,
-    read_local_run_status, read_numbered_controls, read_numbered_mirror_writes,
-    reconcile_current_result_publication, styled_terminal_text as styled,
+    RetryIneligibilityReason, RunState, TerminalCapabilities, WaitKind, WaitRecord,
+    WorkflowRunRecord, child_runs, failed_child_detail, human_duration,
+    load_local_archived_attempt, normalize_terminal_path, normalize_terminal_scalar,
+    operational_error_code, read_local_run_status, read_numbered_controls,
+    read_numbered_mirror_writes, reconcile_current_result_publication,
+    styled_terminal_text as styled,
 };
 
-use super::cloud_api::RunWaitArgs;
+use super::cloud_api::{RunWaitArgs, write_credential_wait};
 use super::list::{or_dash, position, state_name};
 use super::target::{Found, RunArg, Unfound};
 use crate::cli::context::OrgArgs;
@@ -872,7 +873,12 @@ fn write_plain(shown: &Shown, color: bool) -> io::Result<()> {
         }
     }
     write_current_attempt(&mut stdout, snapshot, color)?;
-    write_wait(&mut stdout, snapshot.wait.as_ref(), color)?;
+    write_wait(
+        &mut stdout,
+        snapshot.wait.as_ref(),
+        shown.record.as_ref(),
+        color,
+    )?;
     writeln!(stdout)?;
     writeln!(stdout, "attempts:")?;
     for Attempt {
@@ -1050,9 +1056,14 @@ fn write_current_attempt(
     Ok(())
 }
 
-/// The wait the run is in; for a wait for repair, directly under it, the failed stage it waits
-/// at by the wait's full path; then its rule and payload.
-fn write_wait(stdout: &mut impl Write, wait: Option<&WaitRecord>, color: bool) -> io::Result<()> {
+/// The wait the run is in, its credential repair actions or failed stage when present, and its
+/// rule and payload.
+fn write_wait(
+    stdout: &mut impl Write,
+    wait: Option<&WaitRecord>,
+    record: Option<&WorkflowRunRecord>,
+    color: bool,
+) -> io::Result<()> {
     let Some(wait) = wait else {
         return writeln!(stdout, "wait: none");
     };
@@ -1064,6 +1075,13 @@ fn write_wait(stdout: &mut impl Write, wait: Option<&WaitRecord>, color: bool) -
         text(&step),
         text(&wait.since)
     )?;
+    if wait.kind == WaitKind::Credential
+        && let Some(facts) = wait.credential()
+    {
+        let member = record.map(|record| text(&record.owner));
+        let run = record.map_or_else(|| "RUN".to_owned(), |record| text(&record.id));
+        write_credential_wait(stdout, &facts, member.as_deref(), &run, true)?;
+    }
     if let Some(failed_child) = wait.failed_child() {
         writeln!(
             stdout,

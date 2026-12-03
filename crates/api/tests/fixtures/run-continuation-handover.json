@@ -20,7 +20,6 @@
       "rerun"
     ],
     "inheritedSteps": [],
-    "runner": "replacement",
     "record": {
       "attemptNumber": 1,
       "sequence": 7,
@@ -33,8 +32,8 @@
     "projectId": "prj_01k0z6r1w8f4jy2m7q9v3x5abc",
     "displayName": "Production release",
     "executionSpecId": "xsp_01k0z6r1w8f4jy2m7q9v3x5abc",
-    "state": "queued",
-    "version": 3,
+    "state": "running",
+    "version": 4,
     "currentAttemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abd",
     "currentAttemptNumber": 2,
     "sourceBranch": "main",
@@ -99,6 +98,7 @@
       "fromSteps": [
         "rerun"
       ],
+      "resumedFrom": ["build"],
       "reexecutedSteps": [
         "rerun"
       ],
@@ -116,7 +116,7 @@
       }
     },
     "createdAt": "2026-08-23T12:00:00Z",
-    "updatedAt": "2026-08-23T12:00:00Z",
+    "updatedAt": "2026-08-23T12:02:00Z",
     "definition": {
       "definitionId": "def_01k0z6r1w8f4jy2m7q9v3x5abc",
       "revision": 1,

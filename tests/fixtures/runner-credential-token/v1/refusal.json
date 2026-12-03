@@ -1,4 +1,5 @@
 {
-  "schemaVersion": 1,
-  "reason": "needs_attention"
+  "schemaVersion": 2,
+  "reason": "needs_attention",
+  "credentialReason": "expired"
 }

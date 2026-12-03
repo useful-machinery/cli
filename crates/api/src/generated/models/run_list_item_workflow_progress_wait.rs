@@ -62,6 +62,8 @@ pub enum Kind {
     RunListItemWorkflowProgressWaitChildren,
     #[serde(rename = "host")]
     RunListItemWorkflowProgressWaitHost,
+    #[serde(rename = "credential")]
+    RunListItemWorkflowProgressWaitCredential,
 }
 
 impl Default for Kind {

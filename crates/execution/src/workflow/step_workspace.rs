@@ -13,7 +13,22 @@ use crate::owned_tree::remove_tree_at;
 
 pub(super) const WORKSPACES_DIRECTORY: &str = "workspaces";
 
-/// The run directory that owns a local attempt's established step workspaces.
+/// The checkout passed to a child workflow. The admitted directory handle stays
+/// bound while a stage is prepared and while its processes run.
+#[derive(Clone, Debug)]
+pub struct ChildWorkspace(pub(super) AdmittedExecutionRoot);
+
+impl ChildWorkspace {
+    pub fn path(&self) -> &std::path::Path {
+        self.0.provenance_path()
+    }
+
+    pub fn established(&self) -> bool {
+        self.0.is_established_workspace()
+    }
+}
+
+/// The run directory that owns the workspaces established by steps and finalizers.
 #[derive(Clone, Debug)]
 pub struct StepWorkspaces {
     directory: Arc<OwnedFd>,
@@ -72,7 +87,18 @@ pub(super) fn workspace_root(
     workspace: &StepWorkspace,
 ) -> Result<AdmittedExecutionRoot, WorkingDirectoryFailure> {
     match workspace {
-        StepWorkspace::Starting => Ok(admitted.execution().root_identity().clone()),
+        StepWorkspace::Starting => {
+            if matches!(
+                admitted.workflow().definition.scheduling,
+                super::validated::Scheduling::Edges { .. }
+            ) && let Some(workspaces) = admitted.step_workspaces()
+                && let Some(root) = super::local_run::current_stage_workspace(&workspaces.path)
+                    .map_err(|_| WorkingDirectoryFailure::Unavailable)?
+            {
+                return Ok(root);
+            }
+            Ok(admitted.execution().root_identity().clone())
+        }
         StepWorkspace::Established { by } => admitted
             .step_workspaces()
             .ok_or(WorkingDirectoryFailure::Unavailable)?

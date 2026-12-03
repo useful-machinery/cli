@@ -13,8 +13,8 @@ use serde::Serialize;
 use crate::exit_code::ExitCode;
 
 use useful_api::{
-    AgentLoginReportState, GrantEndedAuthorization, IntegrationTokenAuthorization, MemberGrant,
-    MemberGrantAuthorization,
+    AgentLoginReportState, AuthorizedPoolRunner, GrantEndedAuthorization,
+    IntegrationTokenAuthorization, MemberGrant, MemberGrantAuthorization,
 };
 use useful_execution::visible_text;
 
@@ -28,9 +28,6 @@ use super::projection::{Access, GrantRunner, MemberStatus, grant_subject};
 pub(in crate::cli) struct AuthorizationView<'a> {
     pub(in crate::cli) id: &'a str,
     pub(in crate::cli) runner_id: &'a str,
-    // The runner's name, which a token's authorization names.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    runner_name: Option<&'a str>,
     // The runner's organization, which a grant's authorization names.
     #[serde(skip_serializing_if = "Option::is_none")]
     organization_id: Option<&'a str>,
@@ -68,7 +65,11 @@ impl AccessStatus {
         Self {
             access: runner.access,
             conflict: runner.conflict,
-            status: MemberStatus::new(runner.status(grant), grant_subject(grant)),
+            status: MemberStatus::with_reset(
+                runner.status(grant),
+                grant_subject(grant),
+                runner.resets_at(),
+            ),
         }
     }
 
@@ -126,13 +127,15 @@ struct ReportView<'a> {
     reported_at: &'a str,
 }
 
-/// The last use the runner reported and, where Cloud holds it, when.
+/// The last use the runner reported, its time and its reset when known.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LastUseView<'a> {
     last_use: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_use_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at: Option<&'a str>,
 }
 
 // Native holds, including ended ones, carry the same exchange in each target's API model.
@@ -145,6 +148,7 @@ macro_rules! exchange_view {
             report.last_use.map(|last_use| LastUseView {
                 last_use: last_use.as_str(),
                 last_use_at: report.last_use_at.as_deref(),
+                resets_at: report.resets_at.as_deref(),
             })
         });
         ExchangeView {
@@ -178,7 +182,6 @@ pub(in crate::cli) fn ended_authorization_views(
             authorization: AuthorizationView {
                 id: &ended.id,
                 runner_id: &ended.runner_id,
-                runner_name: None,
                 organization_id: None,
                 created_at: &ended.created_at,
                 exchange: exchange_view!(ended, true),
@@ -250,21 +253,6 @@ impl RemovalView<'_> {
 }
 
 impl<'a> AuthorizationView<'a> {
-    /// The authorization of a token `useful account credential authorize` just made: the
-    /// runner by ID and name, its organization and when. A token's runner reports nothing
-    /// back, so there is no delivery or report.
-    pub(in crate::cli) fn of_token(authorization: &'a IntegrationTokenAuthorization) -> Self {
-        Self {
-            id: &authorization.id,
-            runner_id: &authorization.runner_id,
-            runner_name: Some(&authorization.runner_name),
-            organization_id: Some(&authorization.organization_id),
-            created_at: &authorization.created_at,
-            exchange: ExchangeView::default(),
-            status: None,
-        }
-    }
-
     pub(in crate::cli) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         self.write_heading(output)?;
         self.exchange.write_human(output, "    ")?;
@@ -276,16 +264,7 @@ impl<'a> AuthorizationView<'a> {
 
     fn write_heading(&self, output: &mut impl Write) -> io::Result<()> {
         writeln!(output, "  authorization: {}", self.id)?;
-        match self.runner_name {
-            // Another party's text bound for a terminal.
-            Some(name) => writeln!(
-                output,
-                "    runner: {} ({})",
-                visible_text(name),
-                self.runner_id
-            )?,
-            None => writeln!(output, "    runner: {}", self.runner_id)?,
-        }
+        writeln!(output, "    runner: {}", self.runner_id)?;
         if let Some(organization_id) = self.organization_id {
             writeln!(output, "    organization: {organization_id}")?;
         }
@@ -414,14 +393,97 @@ pub(in crate::cli) fn write_session_note(output: &mut impl Write) -> io::Result<
     )
 }
 
+/// The visible target of a token credential or integration authorization.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::cli) struct CredentialTargetView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::cli) runner_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::cli) runner_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::cli) runner_pool_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::cli) runner_pool_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::cli) runners: Option<&'a [AuthorizedPoolRunner]>,
+}
+
+impl CredentialTargetView<'_> {
+    pub(in crate::cli) fn write_human(
+        &self,
+        output: &mut impl Write,
+        indent: &str,
+    ) -> io::Result<()> {
+        if let (Some(id), Some(name)) = (self.runner_id, self.runner_name) {
+            writeln!(output, "{indent}runner: {} ({id})", visible_text(name))?;
+        }
+        if let (Some(id), Some(name), Some(runners)) =
+            (self.runner_pool_id, self.runner_pool_name, self.runners)
+        {
+            writeln!(output, "{indent}pool: {} ({id})", visible_text(name))?;
+            if runners.is_empty() {
+                writeln!(output, "{indent}  runners: none")?;
+            }
+            for runner in runners {
+                writeln!(
+                    output,
+                    "{indent}  runner: {} ({})",
+                    visible_text(&runner.runner_name),
+                    runner.runner_id
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A token authorization as printed by both credential command groups.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::cli) struct TokenAuthorizationView<'a> {
+    id: &'a str,
+    #[serde(flatten)]
+    target: CredentialTargetView<'a>,
+    organization_id: &'a str,
+    created_at: &'a str,
+}
+
+impl<'a> TokenAuthorizationView<'a> {
+    pub(in crate::cli) fn new(authorization: &'a IntegrationTokenAuthorization) -> Self {
+        Self {
+            id: &authorization.id,
+            target: CredentialTargetView {
+                runner_id: authorization.runner_id.as_deref(),
+                runner_name: authorization.runner_name.as_deref(),
+                runner_pool_id: authorization.runner_pool_id.as_deref(),
+                runner_pool_name: authorization.runner_pool_name.as_deref(),
+                runners: authorization.runners.as_deref(),
+            },
+            organization_id: &authorization.organization_id,
+            created_at: &authorization.created_at,
+        }
+    }
+
+    pub(in crate::cli) fn write_target(
+        &self,
+        output: &mut impl Write,
+        indent: &str,
+    ) -> io::Result<()> {
+        self.target.write_human(output, indent)
+    }
+}
+
 /// What a runner's authorization was made or ended on, under the member its result names: a
-/// provider credential, a token credential, or an organization's connection.
+/// provider credential, a token credential, a secret, or an organization's connection.
 #[derive(Clone, Copy, Serialize)]
 pub(in crate::cli) enum Holder<'a> {
     #[serde(rename = "credentialId")]
     Grant(&'a str),
     #[serde(rename = "credentialId")]
     IntegrationToken(&'a str),
+    #[serde(rename = "credentialId")]
+    Secret(&'a str),
     #[serde(rename = "integrationId")]
     Connection(&'a str),
 }
@@ -432,13 +494,16 @@ impl Holder<'_> {
         match self {
             Self::Grant(_) => "credential",
             Self::IntegrationToken(_) => "token credential",
+            Self::Secret(_) => "secret",
             Self::Connection(_) => "integration",
         }
     }
 
     fn write_human(self, output: &mut impl Write) -> io::Result<()> {
         match self {
-            Self::Grant(id) | Self::IntegrationToken(id) => writeln!(output, "credential: {id}"),
+            Self::Grant(id) | Self::IntegrationToken(id) | Self::Secret(id) => {
+                writeln!(output, "credential: {id}")
+            }
             Self::Connection(id) => writeln!(output, "integration: {id}"),
         }
     }
@@ -448,8 +513,9 @@ impl Holder<'_> {
 #[serde(rename_all = "camelCase")]
 #[serde(untagged)]
 pub(super) enum AuthorizationTargetView<'a> {
-    Runner(AuthorizationView<'a>),
+    Runner(Box<AuthorizationView<'a>>),
     Pool(PoolAuthorizationView<'a>),
+    Token(TokenAuthorizationView<'a>),
 }
 
 // The authorize command returns the target it just made, without a grant-status projection.
@@ -511,23 +577,28 @@ impl<'a> AuthorizationTargetView<'a> {
         // The creation response also carries the exchange on an idempotent replay.
         let mut exchange = exchange_view!(authorization, detailed || coverage.is_none());
         exchange.detailed = detailed;
-        Some(Self::Runner(AuthorizationView {
+        Some(Self::Runner(Box::new(AuthorizationView {
             id: &authorization.id,
             runner_id,
-            runner_name: None,
             organization_id: Some(&authorization.organization_id),
             created_at: &authorization.created_at,
             exchange,
             status: status(runner_id),
-        }))
+        })))
     }
 
     pub(super) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         match self {
             Self::Runner(runner) => runner.write_human(output),
+            Self::Token(token) => {
+                writeln!(output, "  authorization: {}", token.id)?;
+                token.write_target(output, "    ")?;
+                writeln!(output, "    organization: {}", token.organization_id)?;
+                writeln!(output, "    authorized: {}", token.created_at)
+            }
             Self::Pool(pool) => {
                 writeln!(output, "  authorization: {}", pool.id)?;
-                writeln!(output, "    pool: {} (personal)", pool.runner_pool_id)?;
+                writeln!(output, "    pool: {}", pool.runner_pool_id)?;
                 writeln!(output, "    organization: {}", pool.organization_id)?;
                 writeln!(output, "    authorized: {}", pool.created_at)?;
                 if pool.runners.is_empty() {
@@ -552,6 +623,7 @@ impl<'a> AuthorizationTargetView<'a> {
         match self {
             Self::Runner(runner) => runner.id,
             Self::Pool(pool) => pool.id,
+            Self::Token(token) => token.id,
         }
     }
 }
@@ -585,9 +657,17 @@ pub(super) fn write_authorized(
         return Ok(ExitCode::Success);
     }
     let mut stdout = io::stdout().lock();
-    match authorization {
+    match &authorization {
         MadeView::Runner(_) => writeln!(stdout, "✓ Runner authorized.")?,
-        MadeView::Pool(_) => writeln!(stdout, "✓ Personal pool authorized.")?,
+        MadeView::Pool(_) => writeln!(stdout, "✓ Pool authorized.")?,
+        MadeView::Token(token) => {
+            let who = if token.target.runner_pool_id.is_some() {
+                "Pool"
+            } else {
+                "Runner"
+            };
+            writeln!(stdout, "✓ {who} authorized.")?;
+        }
     }
     holder.write_human(&mut stdout)?;
     authorization.write_human(&mut stdout)?;
@@ -611,7 +691,7 @@ struct DeauthorizeResult<'a> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(super) enum EndedTarget<'a> {
+pub(in crate::cli) enum EndedTarget<'a> {
     #[serde(rename_all = "camelCase")]
     Runner {
         runner_id: &'a str,
@@ -619,6 +699,11 @@ pub(super) enum EndedTarget<'a> {
         removal: Option<RemovalView<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop: Option<StopView<'a>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CredentialPool {
+        runner_pool_id: &'a str,
+        runner_pool_name: &'a str,
     },
     #[serde(rename_all = "camelCase")]
     Pool {
@@ -630,7 +715,7 @@ pub(super) enum EndedTarget<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct RemovedRunner<'a> {
+pub(in crate::cli) struct RemovedRunner<'a> {
     runner_id: &'a str,
     removal: RemovalView<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -667,7 +752,7 @@ impl<'a> EndedTarget<'a> {
 /// Reports an ended authorization with its removal state and stop, as the read after the
 /// change gives them in `ended`: `None` when that read failed, which leaves the change done,
 /// or when there was none to make.
-pub(super) fn write_deauthorized(
+pub(in crate::cli) fn write_deauthorized(
     deployment: &str,
     holder: Holder<'_>,
     authorization_id: &str,
@@ -688,7 +773,8 @@ pub(super) fn write_deauthorized(
     let mut stdout = io::stdout().lock();
     let who = match &target {
         EndedTarget::Runner { .. } => "Runner",
-        EndedTarget::Pool { .. } => "Personal pool",
+        EndedTarget::Pool { .. } => "Pool",
+        EndedTarget::CredentialPool { .. } => "Pool",
     };
     writeln!(stdout, "✓ {who} authorization ended.")?;
     holder.write_human(&mut stdout)?;
@@ -714,11 +800,22 @@ pub(super) fn write_deauthorized(
                 write_stop_note(&mut stdout)?;
             }
         }
+        EndedTarget::CredentialPool {
+            runner_pool_id,
+            runner_pool_name,
+        } => {
+            writeln!(
+                stdout,
+                "pool: {} ({runner_pool_id})",
+                visible_text(runner_pool_name)
+            )?;
+            writeln!(stdout, "deployment: {deployment}")?;
+        }
         EndedTarget::Pool {
             runner_pool_id,
             runners,
         } => {
-            writeln!(stdout, "pool: {runner_pool_id} (personal)")?;
+            writeln!(stdout, "pool: {runner_pool_id}")?;
             writeln!(stdout, "deployment: {deployment}")?;
             if let Some(runners) = runners {
                 writeln!(stdout, "runners: {}", runners.len())?;

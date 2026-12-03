@@ -86,6 +86,15 @@ fn write_human_valid(tree: &ValidatedTree) -> anyhow::Result<()> {
             display_integrations(&tree.required_integrations)
         )?;
     }
+    if !tree.required_secrets.is_empty() {
+        let secrets = tree
+            .required_secrets
+            .iter()
+            .map(|(key, side)| display_requirement(key, *side))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(stdout, "secrets: {secrets}")?;
+    }
     writeln!(
         stdout,
         "triggers:{}",
@@ -235,6 +244,14 @@ fn write_human_valid(tree: &ValidatedTree) -> anyhow::Result<()> {
             }
         }
     }
+    if let Some(runner_loss) = &tree.runner_loss {
+        let handling = runner_loss.handling.as_str();
+        if let Some(after) = &runner_loss.after {
+            writeln!(stdout, "runnerLoss: {handling} after {}", after.as_str())?;
+        } else {
+            writeln!(stdout, "runnerLoss: {handling}")?;
+        }
+    }
     Ok(())
 }
 
@@ -243,13 +260,20 @@ fn display_integrations(integrations: &BTreeMap<IntegrationProvider, Integration
     integrations
         .iter()
         .map(|(provider, integration)| match integration.acting_as {
-            Some(IntegrationAs::Member) => format!("{} as member", display(provider.as_str())),
-            Some(IntegrationAs::Org) => format!("{} as org", display(provider.as_str())),
-            Some(IntegrationAs::Any) => format!("{} as any", display(provider.as_str())),
+            Some(side) => display_requirement(provider.as_str(), side),
             None => display(provider.as_str()),
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn display_requirement(name: &str, side: IntegrationAs) -> String {
+    let side = match side {
+        IntegrationAs::Member => "member",
+        IntegrationAs::Org => "org",
+        IntegrationAs::Any => "any",
+    };
+    format!("{} as {side}", display(name))
 }
 
 /// `from` and any filters: `event.issue.assignee, event.issue.creator only $included`.
@@ -290,6 +314,7 @@ fn valid_report(tree: &ValidatedTree) -> JsonReport<'_> {
                     provider.as_str(),
                     JsonIntegration {
                         acting_as: integration.acting_as,
+                        repositories: &integration.repositories,
                         bindings: integration
                             .bindings
                             .iter()
@@ -303,6 +328,11 @@ fn valid_report(tree: &ValidatedTree) -> JsonReport<'_> {
                     },
                 )
             })
+            .collect(),
+        requires_secrets: tree
+            .required_secrets
+            .iter()
+            .map(|(key, &acting_as)| (key.as_str(), JsonSecret { acting_as }))
             .collect(),
         triggers: tree
             .triggers
@@ -340,6 +370,10 @@ fn valid_report(tree: &ValidatedTree) -> JsonReport<'_> {
             })
             .collect(),
         slack: tree.slack.as_ref().map(JsonSlack::from),
+        runner_loss: tree.runner_loss.as_ref().map(|runner_loss| JsonRunnerLoss {
+            handling: runner_loss.handling.as_str(),
+            after_seconds: runner_loss.after.as_ref().map(|after| after.seconds()),
+        }),
     }
 }
 
@@ -364,10 +398,23 @@ struct JsonReport<'a> {
     /// Provider id to `{as, bindings?}` in bytewise order, absent when the root declares none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     requires_integrations: BTreeMap<&'a str, JsonIntegration<'a>>,
+    /// Secret key to `{as}` in bytewise order, absent when the root declares none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    requires_secrets: BTreeMap<&'a str, JsonSecret>,
     triggers: BTreeMap<&'a str, JsonTrigger<'a>>,
     bindings: BTreeMap<&'a str, JsonBinding<'a, BindingValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slack: Option<JsonSlack<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_loss: Option<JsonRunnerLoss>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonRunnerLoss {
+    handling: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -403,13 +450,21 @@ struct JsonSlackHook<'a> {
     message: &'a str,
 }
 
-/// A declared integration's effective root side and any bindings it declares by name.
+/// A declared integration's effective root side, bindings by name and repositories in order.
 #[derive(Serialize)]
 struct JsonIntegration<'a> {
     #[serde(rename = "as", skip_serializing_if = "Option::is_none")]
     acting_as: Option<IntegrationAs>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     bindings: BTreeMap<&'a str, JsonBinding<'a, str>>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    repositories: &'a [String],
+}
+
+#[derive(Serialize)]
+struct JsonSecret {
+    #[serde(rename = "as")]
+    acting_as: IntegrationAs,
 }
 
 #[derive(Serialize)]

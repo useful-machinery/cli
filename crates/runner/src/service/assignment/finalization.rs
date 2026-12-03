@@ -1,11 +1,6 @@
 use super::*;
 use crate::control_protocol::{HeldRun, HeldRunState};
 
-pub(super) enum BeforeExecutionEnd {
-    Shutdown,
-    LeaseLost(LeaseLossReason),
-}
-
 impl AssignmentManager {
     pub(super) fn finish_without_reporting(
         &mut self,
@@ -28,25 +23,6 @@ impl AssignmentManager {
             ReleaseAfter::Idle,
         );
         self.outbox.wake();
-    }
-
-    pub(super) fn retain_after_lease_clock_failure(
-        &mut self,
-        assignment_id: String,
-        root: Option<AssignmentRoot>,
-        quiescence: ProcessQuiescence,
-        disposition: WorkspaceDisposition,
-        ended: ReportingAssignment,
-        final_observation_id: u64,
-    ) {
-        self.begin_lease_clock_failure_reporting(final_observation_id);
-        self.cleanup_retained_root(
-            assignment_id,
-            root,
-            quiescence,
-            disposition,
-            ReleaseAfter::Reporting(Box::new(ended)),
-        );
     }
 
     pub(super) fn cleanup_retained_root(
@@ -174,11 +150,7 @@ impl AssignmentManager {
         &mut self,
         failure: AssignmentManagerFailure,
     ) {
-        if failure == AssignmentManagerFailure::LeaseClock {
-            self.lease_clock_failed = true;
-        } else {
-            self.deferred_offer_failure = Some(failure);
-        }
+        self.deferred_offer_failure = Some(failure);
         self.outbox.wake();
     }
 
@@ -220,7 +192,7 @@ impl AssignmentManager {
             "user_request"
         };
         if self
-            .enqueue_assignment_interruption(&identity, reason, None)
+            .enqueue_assignment_interruption(&identity, reason)
             .is_err()
         {
             self.cleanup_failed = true;
@@ -239,63 +211,36 @@ impl AssignmentManager {
         &self,
         identity: &AssignmentIdentity,
         reason: &str,
-        lease_loss: Option<LeaseLossReason>,
     ) -> Result<u64, OutboxFailure> {
-        let id = self.outbox.enqueue(AssignmentObservation::Execution {
-            assignment_id: identity.assignment_id.clone(),
-            attempt_id: identity.attempt_id.clone(),
-            report: ExecutionReport::AssignmentInterrupted {
+        let id = self.outbox.enqueue_execution(
+            &identity.assignment_id,
+            &identity.attempt_id,
+            ExecutionReport::AssignmentInterrupted {
                 reason: reason.to_owned(),
-                lease_loss,
             },
-        })?;
+        )?;
         if let Some(event) = self.run_events.get(&identity.assignment_id) {
             event.result("interrupted");
             event.interruption_cause(reason);
         }
-        if reason == CancellationReason::ExecutionLeaseExpired.as_str() {
-            self.record_lease_lost(identity);
-        }
         Ok(id)
-    }
-
-    /// Lists among the runner's events that it settled the run of `identity` interrupted
-    /// for its lapsed grant of time.
-    pub(super) fn record_lease_lost(&self, identity: &AssignmentIdentity) {
-        self.runner_events.record(LoggedEvent::LeaseLost {
-            run_id: identity.run_id.clone(),
-            assignment_id: identity.assignment_id.clone(),
-        });
     }
 
     pub(super) fn finish_before_execution(
         &mut self,
         identity: AssignmentIdentity,
         root: AssignmentRoot,
-        end: BeforeExecutionEnd,
+        cleanup_deadline: TokioInstant,
     ) -> Result<(), AssignmentManagerFailure> {
-        let (reason, lease_loss, retention) = match end {
-            BeforeExecutionEnd::Shutdown => ("graceful_shutdown", None, RetentionReason::Cancelled),
-            BeforeExecutionEnd::LeaseLost(loss) => {
-                if let Some(event) = self.run_events.get(&identity.assignment_id) {
-                    event.lease_loss(loss);
-                }
-                (
-                    "execution_lease_expired",
-                    Some(loss),
-                    RetentionReason::Interrupted,
-                )
-            }
-        };
         let Ok(final_observation_id) =
-            self.enqueue_assignment_interruption(&identity, reason, lease_loss)
+            self.enqueue_assignment_interruption(&identity, "graceful_shutdown")
         else {
             // No report will end the run, and the assignment is given up.
             self.notify_run_ended();
             self.finish_run_event(&identity.assignment_id, Some("aborted"));
             return Err(AssignmentManagerFailure::DecisionCapacity);
         };
-        let workspace_disposition = WorkspaceDisposition::Retain(retention);
+        let workspace_disposition = WorkspaceDisposition::Retain(RetentionReason::Cancelled);
         // Ended before it ran, the assignment never reported a wait.
         self.hold(HeldAssignment::Finishing(Box::new(FinishingAssignment {
             identity: identity.clone(),
@@ -304,35 +249,13 @@ impl AssignmentManager {
             workspace_disposition,
             reported_wait: false,
         })));
-        let deadline = self
-            .lease_clock
-            .now()
-            .and_then(|now| now.checked_add(FINAL_ACKNOWLEDGEMENT_GRACE))
-            .and_then(|deadline| self.clamp_to_shutdown_cleanup_deadline(deadline))
-            .map_err(|_| AssignmentManagerFailure::LeaseClock)?;
-        self.start_final_grace(identity.assignment_id, final_observation_id, deadline, true)
-            .map_err(|_| AssignmentManagerFailure::LeaseClock)?;
+        self.start_final_grace(
+            identity.assignment_id,
+            final_observation_id,
+            cleanup_deadline,
+            true,
+        );
         Ok(())
-    }
-
-    pub(in crate::service) fn lease_clock_has_failed(&mut self) -> bool {
-        self.drain_events();
-        self.lease_clock_failed
-    }
-
-    pub(in crate::service) fn pending_lease_clock_failure_report(&mut self) -> Option<u64> {
-        self.drain_events();
-        self.lease_clock_failure_report
-            .filter(|id| !self.outbox.is_encoded(*id))
-    }
-
-    pub(in crate::service) fn lease_clock_failure_ready_to_exit(&mut self) -> bool {
-        self.drain_events();
-        self.lease_clock_failed
-            && !self.releasing_any()
-            && self
-                .lease_clock_failure_report
-                .is_none_or(|id| self.outbox.is_encoded(id) || !self.outbox.contains(id))
     }
 
     /// Whether a boot a failed cleanup fenced may exit: once it holds no assignment, so the
@@ -343,7 +266,7 @@ impl AssignmentManager {
         self.cleanup_failed
             && self.held.is_empty()
             && self.deferred_successor.is_none()
-            && self.cleanup_failure_report.is_none()
+            && self.cleanup_failure_reports.is_empty()
             && self.outbox.replay_obligations_dispatched()
     }
 
@@ -384,17 +307,26 @@ impl AssignmentManager {
         let mut working = Vec::new();
         let mut waiting = Vec::new();
         for held in self.held.values() {
-            let (count, run_id) = match held {
+            let is_working = held.is_working();
+            let (count, run_id, waiting_for_cloud_since) = match held {
                 HeldAssignment::Preparing(preparing) => {
-                    (&mut counts.preparing, &preparing.offer.run_id)
+                    (&mut counts.preparing, &preparing.offer.run_id, None)
                 }
                 HeldAssignment::Accepted(accepted) => {
-                    (&mut counts.accepted, &accepted.identity.run_id)
+                    (&mut counts.accepted, &accepted.identity.run_id, None)
                 }
-                HeldAssignment::Running(running) if held.is_working() => {
-                    (&mut counts.running, &running.identity.run_id)
+                HeldAssignment::Running(running) => {
+                    let count = if is_working {
+                        &mut counts.running
+                    } else {
+                        &mut counts.waiting
+                    };
+                    (
+                        count,
+                        &running.identity.run_id,
+                        running.cloud_waits.read().map(|wait| wait.since),
+                    )
                 }
-                HeldAssignment::Running(running) => (&mut counts.waiting, &running.identity.run_id),
                 HeldAssignment::Finishing(_) | HeldAssignment::Releasing(_) => {
                     counts.finishing = counts.finishing.saturating_add(1);
                     continue;
@@ -402,15 +334,17 @@ impl AssignmentManager {
             };
             *count = count.saturating_add(1);
             let run_id = run_id.clone();
-            if held.is_working() {
+            if is_working {
                 working.push(HeldRun {
                     run_id,
                     state: HeldRunState::Working,
+                    waiting_for_cloud_since,
                 });
             } else {
                 waiting.push(HeldRun {
                     run_id,
                     state: HeldRunState::Waiting,
+                    waiting_for_cloud_since,
                 });
             }
         }

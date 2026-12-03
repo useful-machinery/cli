@@ -1,30 +1,26 @@
-//! Whether a held tree run is working, as agent-login setup reads it.
+//! Whether a held tree run is working and what its latest report shows.
 //!
 //! A run starts working. Its `RunActivity` follows reports of a changed run, and reads
 //! working when the loop continues on an answer or ends. If the command leaves the run
 //! waiting, the loop restores waiting when it returns to the wait. An evaluation of a
 //! polled wait leaves the activity waiting unless it reports a change. The activity also
-//! counts the run's `useful` commands in flight, and a setup that installs or removes a
-//! login holds it, so no command starts until the login is written. The assignment manager
-//! reads it too, to take an offer only while every run it holds waits and to fence the
-//! reports of an ended run only when it never reported a wait, and an admission's own
-//! setup reads the activities of the other runs held when its preparation began.
+//! counts the run's `useful` commands in flight for step lease cleanup. The
+//! assignment manager reads it to take an offer while every run it holds waits
+//! and to fence the reports of an ended run when it never reported a wait.
 //!
 //! Beside that it keeps the loop's last read of the run directory, which the assignment
 //! manager's overview copies, and where the run's directory and its log are, which the
 //! manager's read of one assignment copies; nothing decides by either.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::agent_login::setup::AssignmentGate;
+use crate::agent_login::step::StepResolver;
 use crate::control_protocol::{OverviewRunningStep, OverviewWait, StepPathPart};
 
 /// One held run's activity, shared by its tree run and the assignment manager.
 pub(in crate::service) struct RunActivity {
     state: Mutex<ActivityState>,
-    /// Signalled when a setup lets go of the activity.
-    released: Condvar,
 }
 
 #[derive(Default)]
@@ -35,8 +31,7 @@ struct ActivityState {
     reported_wait: bool,
     /// The run's `useful` commands started and not yet reaped or dropped.
     in_flight: usize,
-    /// Whether a setup holds the activity while it installs or removes a login.
-    held: bool,
+    step_credentials: Option<Arc<StepResolver>>,
     /// The loop's last read of the run directory; `None` until its first.
     read: Option<RunRead>,
     /// Where the run's directory and its log are; each `None` until published.
@@ -70,7 +65,6 @@ impl RunActivity {
     pub(in crate::service) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ActivityState::default()),
-            released: Condvar::new(),
         })
     }
 
@@ -136,29 +130,24 @@ impl RunActivity {
         self.state().reported_wait
     }
 
-    /// Counts a command of the run in flight until the answer is dropped, first waiting,
-    /// blocking the calling thread, while a setup holds the activity. Call it on a blocking
-    /// worker, before the command's environment is built.
+    /// Attach the assignment's resolver before any of the run's commands use it.
+    pub(in crate::service) fn track_step_credentials(&self, resolver: Arc<StepResolver>) {
+        let mut state = self.state();
+        resolver.track_commands();
+        state.step_credentials = Some(resolver);
+    }
+
+    /// Counts a command of the run in flight until the answer is dropped.
     pub(in crate::service) fn start_command(self: &Arc<Self>) -> CommandInFlight {
-        let mut state = self
-            .released
-            .wait_while(self.state(), |state| state.held)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
+        if state.in_flight == 0
+            && let Some(resolver) = &state.step_credentials
+        {
+            resolver.start_commands();
+        }
         state.in_flight += 1;
         drop(state);
         CommandInFlight(Arc::clone(self))
-    }
-
-    /// Holds the activity for a setup's install or removal while the run waits with no
-    /// command in flight, so none starts until the hold is dropped; `None` otherwise.
-    fn hold(self: &Arc<Self>) -> Option<ActivityHold> {
-        let mut state = self.state();
-        if !state.waiting || state.in_flight > 0 || state.held {
-            return None;
-        }
-        state.held = true;
-        drop(state);
-        Some(ActivityHold(Arc::clone(self)))
     }
 }
 
@@ -184,24 +173,15 @@ impl Drop for CommandInFlight {
     fn drop(&mut self) {
         let mut state = self.0.state();
         state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0
+            && let Some(resolver) = &state.step_credentials
+        {
+            resolver.end_commands();
+        }
     }
 }
 
-/// A setup's hold on a waiting run's activity; dropping it lets the run's next command
-/// start.
-struct ActivityHold(Arc<RunActivity>);
-
-impl Drop for ActivityHold {
-    fn drop(&mut self) {
-        self.0.state().held = false;
-        self.0.released.notify_all();
-    }
-}
-
-/// What the runner holds, as agent-login setup reads it from the assignment manager, and the
-/// gate of a setup's pass over it. The pass an admission makes for itself reads the other
-/// tree runs the manager held when the preparation began, without its lock, as `Waiting` of
-/// their activities, which answers at once when there is none.
+/// What the assignment manager holds, for the kept-run schedule.
 pub(in crate::service) enum HeldRuns {
     /// No assignment in any state.
     Nothing,
@@ -213,46 +193,12 @@ pub(in crate::service) enum HeldRuns {
 }
 
 impl HeldRuns {
-    /// The read level, which a request for a delivery and a login check ask: no held run is
-    /// working.
+    /// Whether all held runs read waiting, including after collecting them.
     pub(in crate::service) fn none_working(&self) -> bool {
         match self {
             Self::Nothing => true,
             Self::Waiting(activities) => activities.iter().all(|activity| activity.is_waiting()),
             Self::Working => false,
         }
-    }
-
-    /// The write level, which an install or a removal asks: runs `change` only while no held
-    /// run is working and none has a command in flight, holding each run's activity while it
-    /// runs, and answers whether it ran.
-    pub(in crate::service) fn while_still(&self, change: &mut dyn FnMut()) -> bool {
-        let holds = match self {
-            Self::Nothing => Vec::new(),
-            Self::Waiting(activities) => {
-                let Some(holds) = activities
-                    .iter()
-                    .map(RunActivity::hold)
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return false;
-                };
-                holds
-            }
-            Self::Working => return false,
-        };
-        change();
-        drop(holds);
-        true
-    }
-}
-
-impl AssignmentGate for HeldRuns {
-    fn none_working(&self) -> bool {
-        Self::none_working(self)
-    }
-
-    fn while_still(&self, change: &mut dyn FnMut()) -> bool {
-        Self::while_still(self, change)
     }
 }

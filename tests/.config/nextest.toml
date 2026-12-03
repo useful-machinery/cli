@@ -16,41 +16,6 @@ filter = "test(=runner_tree_wait::declines_the_129th_waiting_assignment_and_stil
 slow-timeout = { period = "120s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-# The step is held until 65 s after acceptance and took 71.9 s in the focused Linux run.
-filter = "test(=runner_lease::renews_on_causal_time_and_acknowledges_a_replayed_grant)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# The acknowledged renewal expired and reported in 62.0 s in the focused Linux run.
-filter = "test(=runner_lease::retries_acknowledged_renewal_and_registers_artifacts_before_interruption)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# The unacknowledged renewal expired and reported in 62.1 s in the focused Linux run.
-filter = "test(=runner_lease::never_retries_an_unacknowledged_renewal_on_the_same_session)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# The start is held until 61 s after acceptance and took 62.8 s in the focused Linux run.
-filter = "test(=runner_lease::refuses_a_start_after_the_local_cancellation_deadline)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# The step exits 30 s after lease cancellation starts and took 92.1 s in the focused Linux run.
-filter = "test(=runner_lease::a_step_can_exit_cleanly_thirty_seconds_into_lease_cancellation)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# Keeping user cancellation open until lease loss took 72.2 s in the focused Linux run.
-filter = "test(=runner_lease::lease_loss_interrupts_a_run_already_cancelling_at_the_users_request)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# Local lease cancellation and continuation took 63.7 s in the focused Linux run.
-filter = "test(=runner_tree_handover::missing_renewal_grant_preserves_a_held_wait_for_continuation)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
 # Unanswered retirement uses the 60 s budget and took 60.5 s in the focused Linux run.
 filter = "test(=runner_ephemeral::ephemeral_retirement_stops_at_its_budget_with_an_unanswered_request)"
 slow-timeout = { period = "120s", terminate-after = 2 }

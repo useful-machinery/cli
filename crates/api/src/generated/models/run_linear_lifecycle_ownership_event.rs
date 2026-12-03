@@ -69,6 +69,8 @@ pub enum EventType {
     RunCancelled,
     #[serde(rename = "run.interrupted")]
     RunInterrupted,
+    #[serde(rename = "run.runner_unreachable")]
+    RunRunnerUnreachable,
     #[serde(rename = "run.rejected")]
     RunRejected,
     #[serde(rename = "step.started")]

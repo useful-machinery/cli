@@ -139,6 +139,21 @@ pub enum CreateLinearAuthorizationSessionError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`create_organization_provider_row`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CreateOrganizationProviderRowError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::OrganizationProviderRowProblem),
+    Status413(models::Problem),
+    Status415(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`create_slack_authorization_session`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -163,6 +178,32 @@ pub enum DeleteLinearIntegrationError {
     Status404(models::Problem),
     Status409(models::Problem),
     Status503(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`delete_organization_provider_row`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DeleteOrganizationProviderRowError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::OrganizationProviderRowProblem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`disable_organization_provider_row`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DisableOrganizationProviderRowError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::OrganizationProviderRowProblem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -217,6 +258,21 @@ pub enum DisconnectSlackIntegrationError {
     Status404(models::Problem),
     Status409(models::Problem),
     Status503(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`discover_organization_provider`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DiscoverOrganizationProviderError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status413(models::Problem),
+    Status415(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -394,6 +450,18 @@ pub enum ListLinearTeamsError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`list_organization_provider_rows`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ListOrganizationProviderRowsError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`list_slack_integrations`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -431,6 +499,34 @@ pub enum SubmitGitLabCandidateError {
     Status404(models::Problem),
     Status409(models::Problem),
     Status503(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`test_organization_provider_row`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TestOrganizationProviderRowError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::OrganizationProviderRowProblem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`update_organization_provider_row`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UpdateOrganizationProviderRowError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::OrganizationProviderRowProblem),
+    Status413(models::Problem),
+    Status415(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -1073,6 +1169,74 @@ pub fn create_linear_authorization_session(
     }
 }
 
+/// Stores the row disabled at revision 1. Each organization can hold up to 16 rows of up to 16 KiB each. A duplicate provider ID or a row that conflicts with another applicable row is refused. A supplied client secret is sealed and omitted from the response. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-invalid`, `provider-row-exists`, and `quantity-limit-reached`.
+pub fn create_organization_provider_row(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    idempotency_key: &str,
+    organization_provider_row_create_request: models::OrganizationProviderRowCreateRequest,
+) -> Result<models::OrganizationProviderRow, Error<CreateOrganizationProviderRowError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_header_idempotency_key = idempotency_key;
+    let p_body_organization_provider_row_create_request = organization_provider_row_create_request;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-rows",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_organization_provider_row_create_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::OrganizationProviderRow`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::OrganizationProviderRow`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<CreateOrganizationProviderRowError> =
+            serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
 pub fn create_slack_authorization_session(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -1180,6 +1344,123 @@ pub fn delete_linear_integration(
     } else {
         let content = resp.text()?;
         let entity: Option<DeleteLinearIntegrationError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Removes the row, its stored client and any client registered for it. Deletion is refused with a count of the unrevoked credentials for this row. Deleting a row revokes nothing at the provider. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-has-credentials`.
+pub fn delete_organization_provider_row(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    provider: &str,
+    idempotency_key: &str,
+) -> Result<(), Error<DeleteOrganizationProviderRowError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_path_provider = provider;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-rows/{provider}/deletion",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
+        provider = crate::generated::apis::urlencode(p_path_provider)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+
+    if !status.is_client_error() && !status.is_server_error() {
+        Ok(())
+    } else {
+        let content = resp.text()?;
+        let entity: Option<DeleteOrganizationProviderRowError> =
+            serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Disables the row and advances its revision; a row already disabled is answered as it is, unchanged. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off.
+pub fn disable_organization_provider_row(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    provider: &str,
+    idempotency_key: &str,
+) -> Result<models::OrganizationProviderRow, Error<DisableOrganizationProviderRowError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_path_provider = provider;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-rows/{provider}/disablement",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
+        provider = crate::generated::apis::urlencode(p_path_provider)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::OrganizationProviderRow`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::OrganizationProviderRow`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<DisableOrganizationProviderRowError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1445,6 +1726,70 @@ pub fn disconnect_slack_integration(
     } else {
         let content = resp.text()?;
         let entity: Option<DisconnectSlackIntegrationError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Reads the issuer's authorization server metadata once, connecting only to a host every one of whose addresses is public, and answers what it names and a proposed row, or the reason there is none. A discovery changes nothing, stores nothing and takes no Idempotency-Key; a read that found nothing is answered 200 with its reason. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-invalid`.
+pub fn discover_organization_provider(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    organization_provider_discovery_request: models::OrganizationProviderDiscoveryRequest,
+) -> Result<models::OrganizationProviderDiscovery, Error<DiscoverOrganizationProviderError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_body_organization_provider_discovery_request = organization_provider_discovery_request;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-discoveries",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_organization_provider_discovery_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::OrganizationProviderDiscovery`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::OrganizationProviderDiscovery`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<DiscoverOrganizationProviderError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2374,6 +2719,65 @@ pub fn list_linear_teams(
     }
 }
 
+/// Lists up to 16 rows for an active owner, with each row's composition facts and configured client ID when present. The listing omits client secrets and internal row keys. Listing works while provider credentials are off.
+pub fn list_organization_provider_rows(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+) -> Result<models::OrganizationProviderRowList, Error<ListOrganizationProviderRowsError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-rows",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
+    );
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::OrganizationProviderRowList`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::OrganizationProviderRowList`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<ListOrganizationProviderRowsError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
 pub fn list_slack_integrations(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2580,6 +2984,144 @@ pub fn submit_git_lab_candidate(
     } else {
         let content = resp.text()?;
         let entity: Option<SubmitGitLabCandidateError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Begins one consent at the row, whatever its state, at its current revision, replacing the row's last test, and answers the test and the authorization URL the owner opens to give it. A test that passes at the grant callback, at the revision it began with, is the only way the row becomes enabled. The person who began the test must remain an active owner. A test stores no token: what the provider issues to it is revoked when the callback ends. A row in conflict, with no client the deployment can use, or whose authorization endpoint cannot be read is refused, saying which. An exact replay answers the same test, with the authorization URL only while that test can still be completed. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-untestable`.
+pub fn test_organization_provider_row(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    provider: &str,
+    idempotency_key: &str,
+) -> Result<models::OrganizationProviderRowTestStart, Error<TestOrganizationProviderRowError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_path_provider = provider;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-rows/{provider}/tests",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
+        provider = crate::generated::apis::urlencode(p_path_provider)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::OrganizationProviderRowTestStart`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::OrganizationProviderRowTestStart`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<TestOrganizationProviderRowError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Replaces the row whole, its provider and issuer unchanged, and advances its revision. A stale revision is refused and changes nothing. Changes other than display name, environment names or binding kinds, or storing a client, disable the row. An update that omits the client keeps the stored one if the updated row still uses a configured client. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-invalid` and `provider-row-revision-conflict`.
+pub fn update_organization_provider_row(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    provider: &str,
+    idempotency_key: &str,
+    organization_provider_row_update_request: models::OrganizationProviderRowUpdateRequest,
+) -> Result<models::OrganizationProviderRow, Error<UpdateOrganizationProviderRowError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_path_provider = provider;
+    let p_header_idempotency_key = idempotency_key;
+    let p_body_organization_provider_row_update_request = organization_provider_row_update_request;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-rows/{provider}",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
+        provider = crate::generated::apis::urlencode(p_path_provider)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::PATCH, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_organization_provider_row_update_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::OrganizationProviderRow`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::OrganizationProviderRow`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<UpdateOrganizationProviderRowError> =
+            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

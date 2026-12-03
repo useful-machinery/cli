@@ -23,6 +23,9 @@ pub struct RunContinuation {
     pub request: Box<models::RunContinuationProjectedRequest>,
     #[serde(rename = "fromSteps")]
     pub from_steps: Vec<String>,
+    /// Root steps the attempt resumed from once its runner started it. When every step runs from the start, this names the root's first step. Null until the runner reports these steps.
+    #[serde(rename = "resumedFrom", deserialize_with = "Option::deserialize")]
+    pub resumed_from: Option<Vec<String>>,
     #[serde(rename = "reexecutedSteps")]
     pub reexecuted_steps: Vec<String>,
     #[serde(rename = "inheritedSteps")]
@@ -38,6 +41,7 @@ impl RunContinuation {
         runner: Runner,
         request: models::RunContinuationProjectedRequest,
         from_steps: Vec<String>,
+        resumed_from: Option<Vec<String>>,
         reexecuted_steps: Vec<String>,
         inherited_steps: Vec<models::RunContinuationReceiptInheritedStepsInner>,
         definition_source: models::RunContinuationDefinitionSource,
@@ -46,6 +50,7 @@ impl RunContinuation {
             runner,
             request: Box::new(request),
             from_steps,
+            resumed_from,
             reexecuted_steps,
             inherited_steps,
             definition_source: Box::new(definition_source),

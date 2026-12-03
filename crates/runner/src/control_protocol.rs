@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use useful_execution::ClaudeCodeCloudProvider;
-use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_identifier};
+use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_identifier, utc_now};
 
-use super::enrollment::present;
+use super::enrollment::{parse_rfc3339, present};
 
 pub(crate) const REQUEST_LIMIT: usize = 4_096;
 pub(crate) const RESPONSE_LIMIT: usize = 65_536;
@@ -134,6 +135,8 @@ pub enum HeldRunState {
 pub struct HeldRun {
     pub run_id: String,
     pub state: HeldRunState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for_cloud_since: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -418,6 +421,8 @@ pub enum AgentLoginUse {
     /// An agent step that received the login's variable failed with the
     /// harness error `unauthorized`.
     Refused,
+    /// The provider denied a turn because the login reached a usage limit.
+    Exhausted,
 }
 
 /// One provider's readiness as the control socket returns it: the readiness
@@ -459,6 +464,9 @@ pub struct ProviderReadiness {
     /// where a serving process that predates it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_use_at: Option<String>,
+    /// When the provider said its usage limit resets, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
     /// The run of the assignment an OAuth provider's entry was recorded for;
     /// only beside a check time, and absent where a serving process that
     /// predates it answers.
@@ -497,7 +505,12 @@ impl ProviderReadiness {
     /// use of a grant token is recorded, and `unverified` once that has
     /// ended, which says nothing of the next one; any other state of its
     /// entry is projected as an agent login's is.
-    pub const fn credential_status(&self) -> CredentialStatus {
+    pub fn credential_status(&self) -> CredentialStatus {
+        self.credential_status_at(utc_now())
+    }
+
+    /// Projects the credential state and next action at the supplied time.
+    pub fn credential_status_at(&self, now: OffsetDateTime) -> CredentialStatus {
         let (runner_state, next_action) = match self.state {
             AgentLoginState::Ready if self.provider.is_brokered() && self.ended_at.is_some() => {
                 (RunnerCredentialState::Unverified, NextAction::None)
@@ -510,6 +523,12 @@ impl ProviderReadiness {
                 None => (RunnerCredentialState::Unverified, NextAction::None),
                 Some(AgentLoginUse::Refused) => {
                     (RunnerCredentialState::Refused, NextAction::Reconnect)
+                }
+                Some(AgentLoginUse::Exhausted) if self.reset_pending(now) => {
+                    (RunnerCredentialState::Exhausted, NextAction::WaitForReset)
+                }
+                Some(AgentLoginUse::Exhausted) => {
+                    (RunnerCredentialState::Unverified, NextAction::None)
                 }
             },
             AgentLoginState::InstallFailed
@@ -541,27 +560,42 @@ impl ProviderReadiness {
 
     /// The failure code of a provider Cloud authorized for the runner whose
     /// login is not ready to use: its state when that fails readiness;
-    /// `refused` for a `delivered` login refused at its last use;
+    /// `refused` for a `delivered` login refused at its last use and
+    /// `exhausted` while a usage limit's reset is pending;
     /// and `None` otherwise: `foreign_login`, where the host's own login is
     /// in use, `not_authorized` and an OAuth provider's entry included,
     /// which records one assignment's outcome and not the runner's.
-    pub const fn failure_code(&self) -> Option<&'static str> {
+    pub fn failure_code(&self) -> Option<&'static str> {
+        self.failure_code_at(utc_now())
+    }
+
+    /// Judges readiness at the supplied time.
+    pub fn failure_code_at(&self, now: OffsetDateTime) -> Option<&'static str> {
         if self.provider.is_brokered() {
             None
         } else if self.state.fails_readiness() {
             Some(self.state.as_str())
-        } else if matches!(self.state, AgentLoginState::Ready)
-            && matches!(self.last_use, Some(AgentLoginUse::Refused))
-        {
-            Some("refused")
+        } else if self.state == AgentLoginState::Ready {
+            match self.last_use {
+                Some(AgentLoginUse::Refused) => Some("refused"),
+                Some(AgentLoginUse::Exhausted) if self.reset_pending(now) => Some("exhausted"),
+                _ => None,
+            }
         } else {
             None
         }
     }
 
     /// Whether the provider fails readiness: it has a failure code.
-    pub const fn fails_readiness(&self) -> bool {
-        self.failure_code().is_some()
+    pub fn fails_readiness(&self, now: OffsetDateTime) -> bool {
+        self.failure_code_at(now).is_some()
+    }
+
+    fn reset_pending(&self, now: OffsetDateTime) -> bool {
+        self.resets_at
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .is_none_or(|at| at > now)
     }
 }
 
@@ -1038,6 +1072,10 @@ fn valid_held_runs(held_runs: &[HeldRun]) -> bool {
         && held_runs.iter().all(|held| {
             super::validation::valid_typed_id(&held.run_id, "run_")
                 && run_ids.insert(held.run_id.as_str())
+                && held
+                    .waiting_for_cloud_since
+                    .as_deref()
+                    .is_none_or(valid_timestamp)
         })
 }
 
@@ -1076,6 +1114,9 @@ fn valid_provider_readiness(entry: &ProviderReadiness) -> bool {
         && (entry.last_use.is_none() || entry.generation.is_some())
         && (entry.last_use_at.is_none() || entry.last_use.is_some())
         && entry.last_use_at.as_deref().is_none_or(valid_timestamp)
+        && entry.resets_at.as_deref().is_none_or(|at| {
+            entry.last_use == Some(AgentLoginUse::Exhausted) && valid_timestamp(at)
+        })
         && entry.checked_at.as_deref().is_none_or(valid_timestamp)
         && entry.installed_at.as_deref().is_none_or(valid_timestamp)
 }
@@ -1122,6 +1163,7 @@ fn valid_grant_readiness(entry: &ProviderReadiness) -> bool {
         && entry.installed_at.is_none()
         && entry.last_use.is_none()
         && entry.last_use_at.is_none()
+        && entry.resets_at.is_none()
         && entry.checked_at.as_deref().is_none_or(valid_timestamp)
         && entry
             .run_id
@@ -1134,7 +1176,7 @@ fn valid_grant_readiness(entry: &ProviderReadiness) -> bool {
 }
 
 fn valid_timestamp(value: &str) -> bool {
-    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).is_ok()
+    parse_rfc3339(value).is_some()
 }
 
 /// A vocabulary word of the open `overview` answer: the word this release knows, or the
@@ -1180,18 +1222,6 @@ pub enum AssignmentPhase {
     Waiting,
     Finishing,
     Reporting,
-}
-
-/// The health of the time Cloud granted a running assignment.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LeaseHealth {
-    Ok,
-    /// The renewal is due and not yet answered.
-    Renewing,
-    /// No renewal came and the runner is cancelling the run.
-    Expiring,
-    Revoked,
 }
 
 /// The state of a step running now.
@@ -1296,7 +1326,6 @@ pub enum RunnerEventKind {
     CredentialReloaded,
     CredentialReloadFailed,
     AgentLoginsSetUp,
-    LeaseLost,
     RunContinued,
     WorkspacesFound,
     ObservationRefused,
@@ -1512,8 +1541,6 @@ pub struct OverviewAssignment {
     pub held_milliseconds: u64,
     pub continues_earlier_attempt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease: Option<OverviewLease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_url: Option<String>,
@@ -1521,20 +1548,13 @@ pub struct OverviewAssignment {
     pub position: Option<Vec<StepPathPart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<OverviewWait>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_wait: Option<OverviewCloudWait>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_steps: Vec<OverviewRunningStep>,
     /// The running steps left out past the 16 listed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub running_steps_omitted: u64,
-}
-
-/// The time Cloud granted a running assignment.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OverviewLease {
-    pub health: OpenWord<LeaseHealth>,
-    /// The time left before the runner would begin cancelling the run.
-    pub time_left_milliseconds: u64,
 }
 
 /// One part of a position or a wait's step: a step ID or an element number.
@@ -1554,6 +1574,21 @@ pub struct OverviewWait {
     pub since: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step: Vec<StepPathPart>,
+}
+
+/// The earliest current wait for Cloud and the steps waiting to start on a credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverviewCloudWait {
+    pub since: String,
+    pub steps: Vec<OverviewCloudWaitStep>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverviewCloudWaitStep {
+    pub workflow_path: String,
+    pub step: String,
 }
 
 /// A step running now, named by its run's path, its run's attempt and its ID.
@@ -1700,6 +1735,10 @@ fn valid_overview_entry(entry: &OverviewAssignment) -> bool {
     super::validation::valid_typed_id(&entry.assignment_id, "asn_")
         && super::validation::valid_typed_id(&entry.run_id, "run_")
         && entry.running_steps.len() <= MAXIMUM_RUNNING_STEPS
+        && entry
+            .cloud_wait
+            .as_ref()
+            .is_none_or(|wait| valid_timestamp(&wait.since))
 }
 
 /// The deepest child run a request or an answer names: a run path holds at most 16
@@ -2603,6 +2642,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_and_overview_round_trip_cloud_waits() {
+        let status = overview_fixture("valid/status-cloud-wait-response.json");
+        let answer = decode_response(&status).unwrap();
+        assert_eq!(encode_response(&answer).unwrap(), status);
+
+        let overview = overview_fixture("valid/overview-cloud-wait-response.json");
+        let answer = decoded_overview(&overview);
+        assert_eq!(encode_overview_response(&answer).unwrap(), overview);
+    }
+
     // A snapshot of several held runs, one waiting, decodes with each nonzero count
     // and each run's state; a run in a state other than working or waiting is
     // refused.
@@ -2632,10 +2682,12 @@ mod tests {
                 HeldRun {
                     run_id: "run_01k0z6r1w8f4jy2m7q9v3x5abp".to_owned(),
                     state: HeldRunState::Working,
+                    waiting_for_cloud_since: None,
                 },
                 HeldRun {
                     run_id: "run_01k0z6r1w8f4jy2m7q9v3x5abq".to_owned(),
                     state: HeldRunState::Waiting,
+                    waiting_for_cloud_since: None,
                 },
             ]
         );
@@ -2807,6 +2859,7 @@ mod tests {
             earlier_selection: EarlierSelection,
             last_use: None,
             last_use_at: None,
+            resets_at: None,
             run_id: None,
             ended_at: None,
             source: None,
@@ -2827,6 +2880,7 @@ mod tests {
                     earlier_selection: EarlierSelection,
                     last_use: None,
                     last_use_at: None,
+                    resets_at: None,
                     run_id: None,
                     ended_at: None,
                     source: None,
@@ -2955,6 +3009,7 @@ mod tests {
             earlier_selection: EarlierSelection,
             last_use: None,
             last_use_at: None,
+            resets_at: None,
             run_id: None,
             ended_at: None,
             source: None,
@@ -3308,6 +3363,9 @@ mod tests {
         let mut last_use_at_without_last_use = readiness();
         last_use_at_without_last_use.providers[0].last_use_at =
             Some("2026-11-12T00:58:00Z".to_owned());
+        let mut reset_with_accepted = readiness();
+        reset_with_accepted.providers[0].last_use = Some(AgentLoginUse::Accepted);
+        reset_with_accepted.providers[0].resets_at = Some("2026-11-12T02:00:00Z".to_owned());
         for invalid in [
             brokered_ready_without_grant,
             brokered_grant_not_ready,
@@ -3322,6 +3380,7 @@ mod tests {
             generation_without_install,
             last_use_without_install,
             last_use_at_without_last_use,
+            reset_with_accepted,
         ] {
             let encoded = encode_response(&synced(invalid)).unwrap();
             assert_eq!(decode_response(&encoded), Err(ProtocolFailure::Invalid));
@@ -3350,8 +3409,15 @@ mod tests {
             );
             // One assignment's outcome, never the
             // runner's.
-            assert_eq!(entry.failure_code(), None, "{state:?}");
-            assert!(!entry.fails_readiness(), "{state:?}");
+            assert_eq!(
+                entry.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+                None,
+                "{state:?}"
+            );
+            assert!(
+                !entry.fails_readiness(OffsetDateTime::UNIX_EPOCH),
+                "{state:?}"
+            );
         }
         // An active grant token projects as ready. Grant tokens record no last use.
         let mut refused = grant_entry(S::Ready);
@@ -3387,8 +3453,16 @@ mod tests {
                     "{state:?}"
                 );
             }
-            assert_eq!(current.failure_code(), None, "{state:?}");
-            assert_eq!(ended.failure_code(), None, "{state:?}");
+            assert_eq!(
+                current.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+                None,
+                "{state:?}"
+            );
+            assert_eq!(
+                ended.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+                None,
+                "{state:?}"
+            );
         }
     }
 
@@ -3453,6 +3527,7 @@ mod tests {
                 earlier_selection: EarlierSelection,
                 last_use,
                 last_use_at: None,
+                resets_at: None,
                 run_id: None,
                 ended_at: None,
                 source: None,
@@ -3483,11 +3558,67 @@ mod tests {
             (Some(AgentLoginUse::Refused), Some("refused")),
         ] {
             entry.last_use = last_use;
-            assert_eq!(entry.failure_code(), code, "{last_use:?}");
-            assert_eq!(entry.fails_readiness(), code.is_some(), "{last_use:?}");
+            assert_eq!(
+                entry.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+                code,
+                "{last_use:?}"
+            );
+            assert_eq!(
+                entry.fails_readiness(OffsetDateTime::UNIX_EPOCH),
+                code.is_some(),
+                "{last_use:?}"
+            );
         }
         entry.state = AgentLoginState::InstallFailed;
-        assert_eq!(entry.failure_code(), Some("install_failed"));
+        assert_eq!(
+            entry.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+            Some("install_failed")
+        );
+    }
+
+    #[test]
+    fn a_ready_login_exhausted_at_its_last_use_fails_until_the_reset() {
+        let now = parse_rfc3339("2026-11-12T01:00:00Z").unwrap();
+        let mut entry = readiness().providers[0].clone();
+        entry.last_use = Some(AgentLoginUse::Exhausted);
+        for (reset, failure, state, next) in [
+            (
+                None,
+                Some("exhausted"),
+                RunnerCredentialState::Exhausted,
+                NextAction::WaitForReset,
+            ),
+            (
+                Some("2026-11-11T21:00:01-04:00"),
+                Some("exhausted"),
+                RunnerCredentialState::Exhausted,
+                NextAction::WaitForReset,
+            ),
+            (
+                Some("2026-11-12T01:00:00Z"),
+                None,
+                RunnerCredentialState::Unverified,
+                NextAction::None,
+            ),
+            (
+                Some("2026-11-12T00:59:59Z"),
+                None,
+                RunnerCredentialState::Unverified,
+                NextAction::None,
+            ),
+        ] {
+            entry.resets_at = reset.map(str::to_owned);
+            assert_eq!(entry.failure_code_at(now), failure, "{reset:?}");
+            assert_eq!(entry.fails_readiness(now), failure.is_some(), "{reset:?}");
+            assert_eq!(
+                entry.credential_status_at(now),
+                CredentialStatus {
+                    runner_state: state,
+                    next_action: next
+                },
+                "{reset:?}"
+            );
+        }
     }
 
     #[test]
@@ -3516,8 +3647,15 @@ mod tests {
                 serde_json::json!({"runnerState": "not_delivered", "nextAction": N::None}),
                 "{selected:?}"
             );
-            assert_eq!(refused.failure_code(), None, "{selected:?}");
-            assert!(!refused.fails_readiness(), "{selected:?}");
+            assert_eq!(
+                refused.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+                None,
+                "{selected:?}"
+            );
+            assert!(
+                !refused.fails_readiness(OffsetDateTime::UNIX_EPOCH),
+                "{selected:?}"
+            );
 
             // The host's own login is in use.
             let host = entry("foreign_login", selected);
@@ -3526,8 +3664,15 @@ mod tests {
                 serde_json::json!({"runnerState": "not_delivered", "nextAction": N::ResolveServiceLogin}),
                 "{selected:?}"
             );
-            assert_eq!(host.failure_code(), None, "{selected:?}");
-            assert!(!host.fails_readiness(), "{selected:?}");
+            assert_eq!(
+                host.failure_code_at(OffsetDateTime::UNIX_EPOCH),
+                None,
+                "{selected:?}"
+            );
+            assert!(
+                !host.fails_readiness(OffsetDateTime::UNIX_EPOCH),
+                "{selected:?}"
+            );
         }
     }
 
@@ -3732,6 +3877,7 @@ mod tests {
                         earlier_selection: EarlierSelection,
                         last_use: None,
                         last_use_at: None,
+                        resets_at: None,
                         run_id: None,
                         ended_at: None,
                         source: None,
@@ -3758,16 +3904,13 @@ mod tests {
                     activity: Some(OpenWord::Known(HeldRunState::Working)),
                     held_milliseconds: 1_080_000,
                     continues_earlier_attempt: false,
-                    lease: Some(OverviewLease {
-                        health: OpenWord::Known(LeaseHealth::Ok),
-                        time_left_milliseconds: 42_000,
-                    }),
                     subject: None,
                     run_url: Some(
                         "https://cloud.example.test/runs/run_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
                     ),
                     position: Some(vec![StepPathPart::Name("build".to_owned())]),
                     wait: None,
+                    cloud_wait: None,
                     running_steps: vec![OverviewRunningStep {
                         run: vec![OverviewRunElement {
                             step: "build".to_owned(),
@@ -3789,10 +3932,6 @@ mod tests {
                     activity: Some(OpenWord::Known(HeldRunState::Waiting)),
                     held_milliseconds: 3_600_000,
                     continues_earlier_attempt: true,
-                    lease: Some(OverviewLease {
-                        health: OpenWord::Known(LeaseHealth::Renewing),
-                        time_left_milliseconds: 9_000,
-                    }),
                     subject: Some("AUTO-751".to_owned()),
                     run_url: None,
                     position: Some(vec![
@@ -3808,6 +3947,7 @@ mod tests {
                             StepPathPart::Name("queue".to_owned()),
                         ],
                     }),
+                    cloud_wait: None,
                     running_steps: Vec::new(),
                     running_steps_omitted: 0,
                 },
@@ -3846,7 +3986,7 @@ mod tests {
                 ..recent("abf", RunResult::Failed, "2026-11-19T13:40:00Z", 41_000)
             },
             OverviewRecentAssignment {
-                interruption_cause: Some("execution_lease_expired".to_owned()),
+                interruption_cause: Some("executor_shutdown".to_owned()),
                 ..recent(
                     "abg",
                     RunResult::Interrupted,
@@ -3889,11 +4029,6 @@ mod tests {
                 run_id: Some("run_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned()),
                 assignment_id: Some("asn_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned()),
                 ..event(8, RunnerEventKind::RunContinued, 1)
-            },
-            OverviewEvent {
-                run_id: Some("run_01k0z6r1w8f4jy2m7q9v3x5abg".to_owned()),
-                assignment_id: Some("asn_01k0z6r1w8f4jy2m7q9v3x5abg".to_owned()),
-                ..event(7, RunnerEventKind::LeaseLost, 1)
             },
             OverviewEvent {
                 setup_cause: Some(OpenWord::Known(AgentLoginSetupCause::Schedule)),
@@ -4062,7 +4197,6 @@ mod tests {
             "/overview/credentials",
             "/overview/assignmentCounts",
             "/overview/assignments/0",
-            "/overview/assignments/0/lease",
             "/overview/assignments/0/runningSteps/0",
             "/overview/assignments/0/runningSteps/0/run/0",
             "/overview/assignments/1/wait",
@@ -4074,14 +4208,19 @@ mod tests {
         let overview = &mut value["overview"];
         overview["recentAssignments"][0]["result"] = "superseded".into();
         overview["events"][0]["kind"] = "rebooted".into();
-        let set_up = overview["events"][6].as_object_mut().unwrap();
+        let set_up_index = overview["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|event| event["kind"] == "agent_logins_set_up")
+            .unwrap();
+        let set_up = overview["events"][set_up_index].as_object_mut().unwrap();
         assert_eq!(set_up.remove("count"), Some(12.into()));
         overview["runner"]["processState"] = "draining".into();
         overview["connection"]["state"] = "probing".into();
         overview["connection"]["lastFailure"] = "tls".into();
         overview["assignments"][0]["phase"] = "paused".into();
         overview["assignments"][0]["activity"] = "thinking".into();
-        overview["assignments"][0]["lease"]["health"] = "suspended".into();
         overview["assignments"][0]["runningSteps"][0]["state"] = "retrying".into();
         let providers = overview["credentials"]["providers"].as_array_mut().unwrap();
         providers.push(serde_json::json!({"provider": "gemini", "state": "delivered"}));
@@ -4100,13 +4239,10 @@ mod tests {
         let entry = &mut expected.assignments[0];
         entry.phase = word("paused");
         entry.activity = Some(word("thinking"));
-        if let Some(lease) = entry.lease.as_mut() {
-            lease.health = word("suspended");
-        }
         entry.running_steps[0].state = word("retrying");
         expected.recent_assignments[0].result = word("superseded");
         expected.events[0].kind = word("rebooted");
-        expected.events[6].count = 1;
+        expected.events[set_up_index].count = 1;
         if let Some(logins) = expected.agent_logins.as_mut() {
             for (provider, state) in [
                 ("gemini", "delivered"),
@@ -4130,7 +4266,7 @@ mod tests {
             "superseded"
         );
         assert_eq!(encoded["overview"]["events"][0]["kind"], "rebooted");
-        assert_eq!(encoded["overview"]["events"][6]["count"], 1);
+        assert_eq!(encoded["overview"]["events"][set_up_index]["count"], 1);
         assert_eq!(
             encoded["overview"]["credentials"]["providers"][2],
             serde_json::json!({"provider": "gemini", "state": "delivered"})
@@ -4187,12 +4323,13 @@ mod tests {
         refused.push(never_happened);
 
         let mut foreign_credential = value.clone();
-        assert_eq!(
-            foreign_credential["overview"]["events"][8]["kind"],
-            "credential_reloaded"
-        );
-        foreign_credential["overview"]["events"][8]["credentialId"] =
-            "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+        let reload = foreign_credential["overview"]["events"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|event| event["kind"] == "credential_reloaded")
+            .unwrap();
+        reload["credentialId"] = "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".into();
         refused.push(foreign_credential);
 
         let mut too_many_events = value.clone();
@@ -4268,11 +4405,11 @@ mod tests {
             activity: None,
             held_milliseconds: 2_000,
             continues_earlier_attempt: false,
-            lease: None,
             subject: None,
             run_url: None,
             position: None,
             wait: None,
+            cloud_wait: None,
             running_steps: Vec::new(),
             running_steps_omitted: 0,
         }
@@ -4318,10 +4455,6 @@ mod tests {
         entry.activity = Some(HeldRunState::Working.into());
         entry.held_milliseconds = 1_080_000;
         entry.continues_earlier_attempt = true;
-        entry.lease = Some(OverviewLease {
-            health: LeaseHealth::Ok.into(),
-            time_left_milliseconds: 42_000,
-        });
         entry.position = Some(vec![StepPathPart::Name("build".to_owned())]);
         entry.running_steps = vec![OverviewRunningStep {
             run: path.clone(),
@@ -4635,10 +4768,6 @@ mod tests {
         entry.workflow_path = "ci.yaml".to_owned();
         entry.activity = Some(HeldRunState::Working.into());
         entry.held_milliseconds = 61_000;
-        entry.lease = Some(OverviewLease {
-            health: LeaseHealth::Ok.into(),
-            time_left_milliseconds: 42_000,
-        });
         entry.running_steps = vec![OverviewRunningStep {
             run: Vec::new(),
             run_attempt: 1,

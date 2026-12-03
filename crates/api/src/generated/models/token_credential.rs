@@ -50,7 +50,7 @@ pub struct TokenCredential {
     /// When the token was first stored.
     #[serde(rename = "createdAt")]
     pub created_at: String,
-    /// The runners the token is authorized for, in force.
+    /// The authorizations in force for the token's runners and pools.
     #[serde(rename = "authorizations")]
     pub authorizations: Vec<models::TokenCredentialAuthorization>,
 }

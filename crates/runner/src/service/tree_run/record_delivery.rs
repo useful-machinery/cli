@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use url::Url;
-use useful_execution::{CancellationReason, CaptureCancellation, PortableRecordCapture};
+use useful_execution::{CaptureCancellation, PortableRecordCapture};
 
-use super::TreeRun;
 use super::record_restore::{DownloadBatch, DownloadLink};
+use super::{TokioInstant, TreeRun};
 use crate::runner_http::ServingTarget;
 use crate::service::backoff::Backoff;
 use crate::service::run_inputs::validate_capability_url;
@@ -445,23 +445,18 @@ pub(in crate::service) struct Summary {
 #[derive(Clone)]
 pub(super) struct Delivery {
     pub(super) broker: Arc<dyn RecordBroker>,
+    pub(super) shutdown_deadline: watch::Sender<Option<TokioInstant>>,
     scope: Scope,
     files: PathBuf,
-    bound: Duration,
     summary: Arc<Mutex<Summary>>,
 }
 impl Delivery {
-    pub(super) fn new(
-        broker: Arc<dyn RecordBroker>,
-        scope: Scope,
-        files: PathBuf,
-        bound: Duration,
-    ) -> Self {
+    pub(super) fn new(broker: Arc<dyn RecordBroker>, scope: Scope, files: PathBuf) -> Self {
         Self {
             broker,
+            shutdown_deadline: watch::Sender::new(None),
             scope,
             files,
-            bound,
             summary: Arc::default(),
         }
     }
@@ -528,10 +523,8 @@ struct Worker<'a> {
 
 impl Worker<'_> {
     fn current(&self) -> Result<(), Failure> {
-        if self.run.cancellation.source().cancellation_reason()
-            == Some(CancellationReason::ExecutionLeaseExpired)
-        {
-            Err(Failure::Stop("lease_lost"))
+        if self.run.assignment_stop().is_cancelled() {
+            Err(Failure::Stop("assignment_stopped"))
         } else {
             Ok(())
         }
@@ -543,10 +536,10 @@ impl Worker<'_> {
     ) -> Result<T, Failure> {
         self.current()?;
         let delivery = self.delivery.clone();
-        let source = self.run.cancellation.source().clone();
+        let assignment_stop = self.run.assignment_stop().clone();
         tokio::task::spawn_blocking(move || {
-            if source.cancellation_reason() == Some(CancellationReason::ExecutionLeaseExpired) {
-                return Err(Failure::Stop("lease_lost"));
+            if assignment_stop.is_cancelled() {
+                return Err(Failure::Stop("assignment_stopped"));
             }
             operation(delivery.broker.as_ref(), &delivery.scope)
         })
@@ -649,30 +642,34 @@ impl Drop for CancelRequests<'_> {
     }
 }
 
-pub(super) async fn deliver(
-    run: &TreeRun,
-    signal: watch::Receiver<Signal>,
-    ended: tokio::sync::oneshot::Receiver<()>,
-) {
+pub(super) async fn deliver(run: &TreeRun, signal: watch::Receiver<Signal>) {
     let Some(delivery) = &run.delivery else {
         return;
     };
     let _cancel_requests = CancelRequests(&delivery.scope.stopped);
-    let lease_lost = async {
-        if run.cancellation.source().wait_for_cancellation().await
-            != CancellationReason::ExecutionLeaseExpired
-        {
-            std::future::pending::<()>().await;
-        }
-    };
-    let deadline = async {
-        let _ = ended.await;
-        run.sleeper.sleep(delivery.bound).await;
+    // A graceful stop still gives a reachable Cloud time to store the final
+    // running checkpoint for a continuation, up to the runner's cleanup deadline.
+    let graceful_stop = async {
+        let mut deadlines = delivery.shutdown_deadline.subscribe();
+        let deadline = match deadlines.wait_for(Option::is_some).await {
+            Ok(deadline) => *deadline,
+            Err(_) => None,
+        };
+        let Some(deadline) = deadline else {
+            return std::future::pending().await;
+        };
+        run.sleeper
+            .sleep(
+                deadline
+                    .into_std()
+                    .saturating_duration_since(run.sleeper.now()),
+            )
+            .await;
     };
     tokio::select! {
         biased;
-        () = lease_lost => delivery.update(|s| s.end = Some("lease_lost")),
-        () = deadline => delivery.update(|s| s.end = Some("unstored")),
+        () = run.assignment_stop().cancelled() => delivery.update(|s| s.end = Some("assignment_stopped")),
+        () = graceful_stop => delivery.update(|s| s.end = Some("unstored")),
         () = deliver_records(run, delivery, signal) => {}
     }
 }

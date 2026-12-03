@@ -1,8 +1,8 @@
 //! What the `useful workflow definition` leaves print of a Cloud definition: with `--json`, one
 //! document naming the command, the organization and project, the `outcome` and the result, or
-//! for a failure the failure name with a refusal's status, problem slug and `workflow` safe
-//! facts or an invalid response's `diagnostic`; without it, a plain report on stdout or the
-//! failure on stderr with the same facts as labelled lines.
+//! for a failure the failure name with a refusal's status, problem slug, `reason` and
+//! `workflow` safe facts or an invalid response's `diagnostic`; without it, a plain report on
+//! stdout or the failure on stderr with the same facts as labelled lines.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -17,11 +17,23 @@ use super::target::{Leaf, Project};
 use crate::exit_code::ExitCode;
 use useful_api::{
     WorkflowDefinition, WorkflowDefinitionFailure, WorkflowDefinitionRevision,
-    WorkflowProblemDetail,
+    WorkflowProblemDetail, WorkflowRefusal,
 };
 
 /// The problem slug Cloud refuses a delete of a definition that is still active with.
 const DEFINITION_NOT_ARCHIVED: &str = "definition-not-archived";
+
+/// The reason Cloud narrows a refusal by when the root's `github` requirement must name its
+/// repositories: the organization's installation token would otherwise cover none.
+const REPOSITORIES_REQUIRED: &str = "repositories-required";
+
+/// What an owner does about a refusal narrowed by [`REPOSITORIES_REQUIRED`].
+pub(super) const NAME_REPOSITORIES: &str = "Name the repositories the workflow needs under requires.integrations.github.repositories in the root workflow.";
+
+/// Whether `refusal` asks the root's `github` requirement to name its repositories.
+pub(super) fn repositories_required(refusal: &WorkflowRefusal) -> bool {
+    refusal.reason.as_deref() == Some(REPOSITORIES_REQUIRED)
+}
 
 /// The leaf a report is for, below `useful workflow definition`, and where it reached: the
 /// organization and the project, none when the leaf ended before it had them.
@@ -331,6 +343,7 @@ fn failed(
             FailedBody {
                 status: refusal.map(|refusal| refusal.status),
                 problem: refusal.map(|refusal| refusal.problem.as_str()),
+                reason: refusal.and_then(|refusal| refusal.reason.as_deref()),
                 workflow: refusal.and_then(|refusal| refusal.workflow.as_ref()),
                 diagnostic,
             },
@@ -381,6 +394,13 @@ fn failed(
             stderr,
             "\nArchive the definition before deleting it:\n  useful workflow definition archive {}",
             display(definition)
+        )?;
+        return Ok(());
+    }
+    if repositories_required(refusal) {
+        writeln!(
+            stderr,
+            "\n{NAME_REPOSITORIES} Publish it before trying again."
         )?;
         return Ok(());
     }
@@ -456,6 +476,8 @@ struct FailedBody<'a> {
     status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     problem: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workflow: Option<&'a WorkflowProblemDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]

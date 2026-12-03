@@ -1,6 +1,7 @@
 //! `useful org credential show`: one connection with the runners' authorizations in force for
-//! it, a Linear or Slack authorization session, a GitHub setup session, or the organization's token of
-//! a token service.
+//! it, a Linear or Slack authorization session, a GitHub setup session, or the organization's OAuth
+//! or token credential.
+use anyhow::Context as _;
 use clap::Args;
 use useful_api::HostCredentialCloudProvider;
 use useful_human_auth::Deployment;
@@ -8,21 +9,24 @@ use useful_human_auth::Deployment;
 use super::authorization::{self, InForce};
 use super::list::{Options, Provider, Record};
 use super::target::{self, Integration, Resolved, Target};
-use super::token::{OrgTokens, member_session};
+use super::token::{OrgTokens, Stored, member_session};
 use super::{github, gitlab, host_credential, linear, slack};
 use crate::cli::CommandResult;
 use crate::cli::context::{self, OrgArgs};
+use crate::cli::integration_token::{self, SecretTarget};
 use crate::exit_code::ExitCode;
 
-pub(super) const ABOUT: &str =
-    "Show an organization integration, token credential or host credential declaration";
+pub(super) const ABOUT: &str = "Show an organization integration, OAuth or token credential, secret or host credential declaration";
 const AFTER_HELP: &str = "CREDENTIAL may also be the ID of a Linear or Slack authorization session or a GitHub setup session that connecting or reconnecting printed; only the owner who started that session can read it.";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
 pub(super) struct Command {
-    #[arg(value_name = Integration::VALUE_NAME, value_parser = parse, help = Integration::HELP)]
-    connection: Shown,
+    #[arg(value_name = Integration::VALUE_NAME, value_parser = parse, help = Integration::HELP, required_unless_present = "secret")]
+    connection: Option<Shown>,
+
+    #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, conflicts_with = "connection", help = integration_token::SECRET_HELP)]
+    secret: Option<String>,
 
     #[command(flatten)]
     org: OrgArgs,
@@ -32,7 +36,7 @@ pub(super) struct Command {
 }
 
 /// What `show` reads: a connection, a Linear or Slack authorization session or a GitHub setup session by
-/// its ID, the organization's token of a token service, or declarations of a cloud provider.
+/// its ID, the organization's OAuth or token credential, or declarations of a cloud provider.
 #[derive(Clone, Debug)]
 enum Shown {
     Connection(Target),
@@ -40,6 +44,7 @@ enum Shown {
     SlackSession(String),
     SetupSession(String),
     Token(String),
+    Secret(SecretTarget),
     HostCredential(HostCredentialCloudProvider),
 }
 
@@ -56,10 +61,11 @@ fn parse(value: &str) -> Result<Shown, String> {
     match Integration::parse(value) {
         Ok(Integration::Connection(target)) => Ok(Shown::Connection(target)),
         Ok(Integration::Token(service)) => Ok(Shown::Token(service)),
+        Ok(Integration::Secret(secret)) => Ok(Shown::Secret(secret)),
         Ok(Integration::HostCredential(provider)) => Ok(Shown::HostCredential(provider)),
         Err(_) => Err(
-            "credential must be an exact ghi_, glc_, lcn_, scn_, las_, sas_ or ghs_ identifier, github, \
-             gitlab, linear, slack, bedrock, vertex, foundry or a token service's name"
+            "credential must be an exact ghi_, glc_, lcn_, scn_, las_, sas_, ghs_ or itk_ identifier, github, \
+             gitlab, linear, slack, bedrock, vertex, foundry or the name of an OAuth provider or token service"
                 .to_owned(),
         ),
     }
@@ -69,15 +75,21 @@ impl Command {
     pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
         let Self {
             connection,
+            secret,
             org,
             options,
         } = self;
+        let connection = secret
+            .map(|key| Shown::Secret(SecretTarget::Key(key)))
+            .or(connection)
+            .context("choose a credential or --secret KEY")?;
+        if matches!(connection, Shown::Secret(_)) {
+            member_session(&options.authentication, "the organization's secrets")?;
+        }
         if let Shown::Token(service) = &connection {
             member_session(
                 &options.authentication,
-                &format!(
-                    "{service}, which is not github, gitlab, linear or slack and so can only name a token service"
-                ),
+                &format!("the organization's {service} OAuth or token credential"),
             )?;
         }
         if matches!(connection, Shown::HostCredential(_)) {
@@ -107,7 +119,14 @@ impl Command {
                     json: options.json,
                     organization,
                 }
-                .show(&service),
+                .show(&Stored::Service(service)),
+                Shown::Secret(secret) => OrgTokens {
+                    deployment,
+                    policy: options.http.transport_policy(),
+                    json: options.json,
+                    organization,
+                }
+                .show(&Stored::Secret(secret)),
                 Shown::HostCredential(provider) => {
                     host_credential::HostCredentials::new(deployment, &options, organization)
                         .show(provider)

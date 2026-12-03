@@ -467,7 +467,7 @@
     },
     "StepWorkspace": {
       "enum": ["new", "write", "read", "none"],
-      "description": "new starts a workspace. write (also the default when omitted) and read share the inherited workspace. read declares that later steps rely on no changes left there. none runs from declared inputs in its own empty directory and passes on the workspace of its prerequisites."
+      "description": "new starts a workspace. Explicit write and read use the inherited workspace. Omitting workspace means write in the inherited workspace for a step and in the execution root for a finalizer. read declares that later nodes rely on no changes left there. none runs from declared inputs in its own empty directory and passes on the workspace of its prerequisites."
     },
     "Dependencies": {
       "type": "array",
@@ -964,6 +964,7 @@
         "kind": { "const": "cmd" },
         "failurePolicy": { "$ref": "#/$defs/FailurePolicy" },
         "after": { "$ref": "#/$defs/FinalizerAfter" },
+        "workspace": { "$ref": "#/$defs/StepWorkspace" },
         "when": { "$ref": "#/$defs/FinalizerWhen" },
         "condition": { "$ref": "#/$defs/FinalizerCondition" },
         "cwd": { "$ref": "#/$defs/RuntimeRelativePath" },
@@ -981,6 +982,7 @@
         "kind": { "const": "agent" },
         "failurePolicy": { "$ref": "#/$defs/FailurePolicy" },
         "after": { "$ref": "#/$defs/FinalizerAfter" },
+        "workspace": { "$ref": "#/$defs/StepWorkspace" },
         "when": { "$ref": "#/$defs/FinalizerWhen" },
         "condition": { "$ref": "#/$defs/FinalizerCondition" },
         "cwd": { "$ref": "#/$defs/RuntimeRelativePath" },
@@ -1080,7 +1082,7 @@
     },
     "Requires": {
       "type": "object",
-      "description": "What the workflow needs: host tools probed at admission, the check a host wait's condition runs and the integrations it declares, at least one of them.",
+      "description": "What the workflow needs, including host tools, a host check, integrations and secrets.",
       "additionalProperties": false,
       "minProperties": 1,
       "properties": {
@@ -1103,7 +1105,26 @@
             "github": { "$ref": "#/$defs/GithubIntegration" }
           },
           "additionalProperties": { "$ref": "#/$defs/Integration" }
+        },
+        "secrets": {
+          "type": "object",
+          "description": "Secrets the workflow requires, keyed by the environment variable each step reads.",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": { "$ref": "#/$defs/SecretKey" },
+          "additionalProperties": { "$ref": "#/$defs/Secret" }
         }
+      }
+    },
+    "SecretKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+    },
+    "Secret": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "as": { "$ref": "#/$defs/IntegrationAs" }
       }
     },
     "HostCheck": {
@@ -1123,8 +1144,8 @@
       "required": ["argv"]
     },
     "IntegrationProvider": {
-      "description": "A provider id: the reviewed provider table's OAuth rows, then the coding agents a member signs in, then the reviewed token services.",
-      "enum": ["github", "gitlab.com", "linear", "claude_code", "codex", "mergify", "buildkite", "cloudflare"]
+      "description": "A provider id: the reviewed provider table's OAuth rows, then the coding agents a member signs in.",
+      "enum": ["github", "gitlab.com", "linear", "claude_code", "codex"]
     },
     "IntegrationAs": {
       "description": "Which credential side a requirement admits: member, org, or either side (any).",
@@ -1162,10 +1183,17 @@
     },
     "GithubIntegration": {
       "type": "object",
-      "description": "The github integration: an optional as overriding requires.as, and optional bindings, each a kind the github provider lists and an optional default.",
+      "description": "The github integration: an optional as overriding requires.as, optional repository bindings, and an optional list of repositories on the root.",
       "additionalProperties": false,
       "properties": {
         "as": { "$ref": "#/$defs/IntegrationAs" },
+        "repositories": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$" }
+        },
         "bindings": {
           "type": "object",
           "minProperties": 1,
@@ -1456,6 +1484,15 @@
         }
       }
     },
+    "RunnerLoss": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["handling"],
+      "properties": {
+        "handling": { "enum": ["keep", "abandon"] },
+        "after": { "type": "string", "pattern": "^[1-9][0-9]{0,5}(s|m|h|d)$" }
+      }
+    },
     "Workflow": {
       "type": "object",
       "additionalProperties": false,
@@ -1490,7 +1527,8 @@
         "bindings": { "$ref": "#/$defs/Bindings" },
         "triggers": { "$ref": "#/$defs/Triggers" },
         "mirror": { "$ref": "#/$defs/Mirror" },
-        "slack": { "$ref": "#/$defs/Slack" }
+        "slack": { "$ref": "#/$defs/Slack" },
+        "runnerLoss": { "$ref": "#/$defs/RunnerLoss" }
       },
       "required": ["schemaVersion", "steps"]
     }

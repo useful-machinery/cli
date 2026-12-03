@@ -649,6 +649,7 @@ pub(in crate::cli) fn refusal(status: u16, problem: &str) -> WorkflowDefinitionF
     WorkflowDefinitionFailure::Refused(Box::new(WorkflowRefusal {
         status,
         problem: problem.to_owned(),
+        reason: None,
         workflow: None,
     }))
 }

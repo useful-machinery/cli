@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Write or check THIRD-PARTY-NOTICES.txt for the released `useful` executable.
+
+The file lists every third-party crate the executable links or is built with on a
+release target, with the license texts each crate publishes, and the toolchain
+components the release build links statically. Run it after changing Cargo.lock or the
+Rust release in Cargo.toml:
+
+    scripts/generate-third-party-notices          # rewrite the file
+    scripts/generate-third-party-notices --check  # fail when the file is stale
+
+Cargo reads each crate's own files, so it downloads any locked crate it does not hold yet
+unless it runs offline over vendored sources.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html.parser
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import NoReturn
+
+
+PUBLIC_ROOT = Path(__file__).resolve().parent.parent
+NOTICES = PUBLIC_ROOT / "THIRD-PARTY-NOTICES.txt"
+STATIC_TEXTS = PUBLIC_ROOT / "third-party-notices"
+
+# Every triple a release executable is built for or published as. A crate that only one
+# of them links is still listed.
+TARGETS = (
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+)
+
+# A license or notice file, wherever the crate keeps it and whatever it adds to the word:
+# `LICENSE-MIT`, `MIT-LICENSE`, `third_party/fiat/LICENSE`, `THIRD_PARTY`.
+LICENSE_FILE = re.compile(
+    r"licen[cs]e|copying|notice|copyright|third[_-]party", re.IGNORECASE
+)
+# Files of those names that are source, data or tooling, never a license text.
+NOT_A_LICENSE = re.compile(
+    r"\.(rs|c|cc|cpp|h|hpp|s|asm|pl|py|sh|go|js|ts|json|toml|ya?ml|lock|png|svg|in|tmpl|hbs)$",
+    re.IGNORECASE,
+)
+
+# A crate that publishes no license file gets the standard text of each license its
+# manifest declares. An identifier without a text here stops the generator, so that a
+# person adds the text rather than the notice going out without it.
+STANDARD_TEXTS = {"Apache-2.0": "Apache-2.0.txt", "MIT": "MIT.txt"}
+
+# The Rust release's own notices for the standard library and the crates it is built
+# from, as text. The toolchain ships them as HTML; see `toolchain_copyright`.
+RUST_COPYRIGHT = "rust-COPYRIGHT-library.txt"
+RUST_COPYRIGHT_SOURCE = Path("share") / "doc" / "rust" / "COPYRIGHT-library.html"
+
+# What the release build links that Cargo.lock does not name.
+TOOLCHAIN = (
+    {
+        "name": "Rust standard library and the crates it is built from",
+        "license": "MIT OR Apache-2.0, with the exceptions its notices list",
+        "source": "https://github.com/rust-lang/rust",
+        "scope": "every release executable",
+        "texts": (RUST_COPYRIGHT, "rust-LICENSE-MIT.txt", "rust-LICENSE-APACHE.txt"),
+    },
+    {
+        "name": "musl libc",
+        "license": "MIT",
+        "source": "https://musl.libc.org",
+        "scope": "the Linux release executables",
+        "texts": ("musl-COPYRIGHT.txt",),
+    },
+)
+
+RULE = "=" * 78
+THIN_RULE = "-" * 78
+
+
+def fail(message: str) -> NoReturn:
+    raise SystemExit(f"generate-third-party-notices: {message}")
+
+
+def normalized(raw: bytes) -> str:
+    lines = [line.rstrip() for line in raw.decode("utf-8", errors="replace").splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+class _Text(html.parser.HTMLParser):
+    """The text of an HTML document, one block per line."""
+
+    BLOCKS = {"p", "div", "h1", "h2", "h3", "h4", "ul", "li", "pre", "br", "tr"}
+    SKIPPED = {"head", "style", "script"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.skipping = 0
+        self.preformatted = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in self.SKIPPED:
+            self.skipping += 1
+        if tag == "pre":
+            self.preformatted += 1
+        if tag in self.BLOCKS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SKIPPED:
+            self.skipping -= 1
+        if tag == "pre":
+            self.preformatted -= 1
+        if tag in self.BLOCKS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self.skipping:
+            return
+        self.parts.append(data if self.preformatted else re.sub(r"\s+", " ", data))
+
+
+def html_text(document: str) -> str:
+    parser = _Text()
+    parser.feed(document)
+    parser.close()
+    kept: list[str] = []
+    for line in "".join(parser.parts).splitlines():
+        # Keep a license text's indentation; drop the package pictograph of a heading.
+        line = line.rstrip().replace("\U0001f4e6 ", "")
+        if line or (kept and kept[-1]):
+            kept.append(line)
+    return "\n".join(kept).strip() + "\n"
+
+
+def toolchain_copyright(check: bool, required: bool) -> None:
+    """Hold the committed standard-library notices to the toolchain's own.
+
+    A toolchain installed without its documentation has no notices to compare. Unless
+    the comparison is `required`, the committed copy then stands, and the next run with
+    a complete toolchain checks it.
+    """
+    committed = STATIC_TEXTS / "toolchain" / RUST_COPYRIGHT
+    sysroot = subprocess.run(
+        ["rustc", "--print", "sysroot"], check=False, capture_output=True, text=True
+    )
+    if sysroot.returncode != 0:
+        fail(f"rustc --print sysroot failed:\n{sysroot.stderr}")
+    source = Path(sysroot.stdout.strip()) / RUST_COPYRIGHT_SOURCE
+    if not source.is_file():
+        if required:
+            fail(f"{source} is absent, so {RUST_COPYRIGHT} cannot be compared with the toolchain")
+        print(
+            f"generate-third-party-notices: {source} is absent; "
+            f"{RUST_COPYRIGHT} was not compared with the toolchain",
+            file=sys.stderr,
+        )
+        return
+    rendered = html_text(source.read_text(encoding="utf-8"))
+    if committed.is_file() and committed.read_text(encoding="utf-8") == rendered:
+        return
+    if check:
+        fail(
+            f"{committed.relative_to(PUBLIC_ROOT)} is not the installed Rust release's "
+            "notices; run scripts/generate-third-party-notices and commit the result"
+        )
+    committed.write_text(rendered, encoding="utf-8")
+
+
+def metadata(target: str) -> dict:
+    result = subprocess.run(
+        [
+            "cargo",
+            "metadata",
+            "--locked",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            str(PUBLIC_ROOT / "Cargo.toml"),
+            "--filter-platform",
+            target,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        fail(f"cargo metadata failed for {target}:\n{result.stderr}")
+    return json.loads(result.stdout)
+
+
+def shipped_crates() -> list[dict]:
+    """The third-party crates the `useful-cli` package links or builds with."""
+    selected: dict[tuple[str, str], dict] = {}
+    for target in TARGETS:
+        document = metadata(target)
+        packages = {package["id"]: package for package in document["packages"]}
+        nodes = {node["id"]: node for node in document["resolve"]["nodes"]}
+        workspace = set(document["workspace_members"])
+        root = document["resolve"]["root"]
+        if root is None:
+            fail("the workspace has no root package")
+        seen: set[str] = set()
+        pending = [root]
+        while pending:
+            identifier = pending.pop()
+            if identifier in seen:
+                continue
+            seen.add(identifier)
+            for dependency in nodes[identifier]["deps"]:
+                # Build dependencies and procedural macros can emit code into the
+                # executable, so only development dependencies are left out.
+                if any(kind["kind"] != "dev" for kind in dependency["dep_kinds"]):
+                    pending.append(dependency["pkg"])
+        for identifier in seen - workspace:
+            package = packages[identifier]
+            selected[(package["name"], package["version"])] = package
+    return [selected[key] for key in sorted(selected)]
+
+
+def license_identifiers(expression: str) -> list[str]:
+    words = re.split(r"[\s()/]+", expression)
+    identifiers = []
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+        elif word == "WITH":
+            skip = True
+        elif word and word not in {"OR", "AND"} and word not in identifiers:
+            identifiers.append(word)
+    return identifiers
+
+
+def crate_texts(package: dict) -> list[tuple[str, str]]:
+    """Each license text of one crate, as (where it came from, text)."""
+    name = f"{package['name']} {package['version']}"
+    directory = Path(package["manifest_path"]).parent
+    # The whole crate, since a crate that vendors another's code keeps that code's
+    # license beside it. A file inside a directory named for licenses counts too.
+    paths = sorted(
+        (
+            path
+            for path in directory.rglob("*")
+            if path.is_file()
+            and not NOT_A_LICENSE.search(path.name)
+            and (
+                LICENSE_FILE.search(path.name)
+                or any(
+                    LICENSE_FILE.search(part)
+                    for part in path.relative_to(directory).parts[:-1]
+                    if part.lower() not in {"third_party", "third-party"}
+                )
+            )
+        ),
+        key=lambda path: (len(path.relative_to(directory).parts), path.as_posix()),
+    )
+    declared = package.get("license_file")
+    if declared and (directory / declared).resolve() not in {path.resolve() for path in paths}:
+        paths.append(directory / declared)
+    if paths:
+        return [
+            (f"{name} ({path.relative_to(directory).as_posix()})", normalized(path.read_bytes()))
+            for path in paths
+        ]
+
+    expression = package.get("license")
+    if not expression:
+        fail(f"{name} declares no license and publishes no license file")
+    texts = []
+    for identifier in license_identifiers(expression):
+        standard = STANDARD_TEXTS.get(identifier)
+        if standard is None:
+            fail(
+                f"{name} publishes no license file and {identifier} has no standard text "
+                f"under {STATIC_TEXTS.relative_to(PUBLIC_ROOT)}/standard"
+            )
+        text = normalized((STATIC_TEXTS / "standard" / standard).read_bytes())
+        # The MIT text asks for its copyright notice to be kept, and the standard text
+        # has none: name the authors the crate's manifest declares.
+        authors = [re.sub(r"\s*<[^>]*>", "", author).strip() for author in package.get("authors", [])]
+        if identifier == "MIT" and authors:
+            title, _, body = text.partition("\n\n")
+            text = f"{title}\n\nCopyright (c) {', '.join(authors)}\n\n{body}"
+            note = "standard MIT text with the authors the crate's manifest declares"
+        else:
+            note = f"standard {identifier} text"
+        texts.append((f"{name} ({note}; the crate publishes no license file)", text))
+    return texts
+
+
+def render(check: bool, toolchain_required: bool) -> str:
+    toolchain_copyright(check, toolchain_required)
+    crates = shipped_crates()
+    for package in crates:
+        if not package.get("license") and not package.get("license_file"):
+            fail(f"{package['name']} {package['version']} declares no license")
+
+    lines = [
+        "Third-party software notices: Useful Machinery CLI and runner",
+        "",
+        "The `useful` executable, which is both the command-line client and the runner",
+        "(`useful runner serve`), is licensed under the Apache License 2.0 (see LICENSE).",
+        "It statically links, or is built with, the third-party software listed here: the",
+        "list includes build dependencies and procedural macros, which can write code into",
+        "the executable. Each component remains under its own license, whose text follows",
+        "the component list.",
+        "",
+        "This file is generated from Cargo.lock by scripts/generate-third-party-notices.",
+        "Do not edit it by hand. The copy at a release tag describes that release.",
+        "",
+        RULE,
+        "Toolchain components",
+        RULE,
+        "",
+    ]
+    for component in TOOLCHAIN:
+        lines.append(
+            f"{component['name']} | {component['license']} | {component['source']} | "
+            f"linked into {component['scope']}"
+        )
+    lines += ["", RULE, f"Rust crates ({len(crates)})", RULE, ""]
+    for package in crates:
+        source = package.get("repository") or package.get("homepage") or "no source URL declared"
+        license_name = package.get("license") or f"see {package['license_file']}"
+        lines.append(f"{package['name']} {package['version']} | {license_name} | {source}")
+
+    # One copy of each distinct text, with every component it applies to.
+    users: dict[str, list[str]] = {}
+    for component in TOOLCHAIN:
+        for text in component["texts"]:
+            content = normalized((STATIC_TEXTS / "toolchain" / text).read_bytes())
+            users.setdefault(content, []).append(component["name"])
+    for package in crates:
+        for origin, content in crate_texts(package):
+            if not content:
+                fail(f"{origin} is empty")
+            users.setdefault(content, []).append(origin)
+
+    lines += ["", RULE, "License texts", RULE]
+    for content, origins in sorted(users.items(), key=lambda item: (item[1][0].lower(), item[0])):
+        lines += ["", THIN_RULE, "Applies to:"]
+        lines += [f"  {origin}" for origin in origins]
+        lines += [THIN_RULE, "", content]
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="fail when the committed file differs instead of rewriting it",
+    )
+    parser.add_argument(
+        "--require-toolchain-notices",
+        action="store_true",
+        help="fail when the installed Rust release ships no standard-library notices to compare",
+    )
+    arguments = parser.parse_args()
+
+    rendered = render(arguments.check, arguments.require_toolchain_notices)
+    if not arguments.check:
+        NOTICES.write_text(rendered, encoding="utf-8")
+        return
+    if not NOTICES.is_file() or NOTICES.read_text(encoding="utf-8") != rendered:
+        fail(
+            f"{NOTICES.name} is stale; run scripts/generate-third-party-notices "
+            "and commit the result"
+        )
+    print(f"{NOTICES.name} matches Cargo.lock.")
+
+
+if __name__ == "__main__":
+    main()

@@ -2881,6 +2881,70 @@ fn structured_codex_failures_project_safe_runner_diagnostics() {
 }
 
 #[test]
+fn exhausted_rate_limit_windows_supply_the_reset_for_codex_limit_failures() {
+    let diagnostic = |code: &str, snapshots: &[Value]| {
+        let mut parser = running_parser(AgentValueKind::None, 1024);
+        for snapshot in snapshots {
+            feed(
+                &mut parser,
+                json!({"method": "account/rateLimits/updated", "params": {
+                    "rateLimits": snapshot,
+                }}),
+            )
+            .unwrap();
+        }
+        feed(
+            &mut parser,
+            json!({"method": "turn/completed", "params": {
+                "threadId": "thread-1",
+                "turn": {"id": "turn-1", "items": [], "status": "failed",
+                    "error": {"message": "native failure", "codexErrorInfo": code}},
+            }}),
+        )
+        .unwrap();
+        let AgentOutcome::Failed(failure) = parser.finish(true) else {
+            panic!("expected harness failure");
+        };
+        let AgentFailureCause::HarnessFailed { detail } = failure.cause() else {
+            panic!("expected a classified harness failure, got {failure:?}");
+        };
+        detail.diagnostic().unwrap()
+    };
+
+    let exhausted = json!({
+        "primary": {"usedPercent": 100, "resetsAt": 1_761_336_000},
+        "secondary": {"usedPercent": 101, "resetsAt": 1_761_340_000},
+    });
+    assert_eq!(
+        diagnostic("usageLimitExceeded", std::slice::from_ref(&exhausted)).resets_at,
+        Some(1_761_340_000),
+    );
+
+    let rate_limited = json!({
+        "primary": {"usedPercent": 100, "resetsAt": 1_761_336_000},
+        "secondary": {"usedPercent": 99, "resetsAt": 1_761_340_000},
+    });
+    assert_eq!(
+        diagnostic("rateLimitExceeded", &[rate_limited]).resets_at,
+        Some(1_761_336_000),
+    );
+
+    let available = json!({
+        "primary": {"usedPercent": 99, "resetsAt": 1_761_336_000},
+        "secondary": null,
+    });
+    assert_eq!(diagnostic("usageLimitExceeded", &[]).resets_at, None);
+    assert_eq!(
+        diagnostic("usageLimitExceeded", &[exhausted.clone(), Value::Null]).resets_at,
+        None,
+    );
+    assert_eq!(
+        diagnostic("usageLimitExceeded", &[exhausted, available]).resets_at,
+        None,
+    );
+}
+
+#[test]
 fn flex_unavailable_preserves_native_failure_and_retry_correlation() {
     for notify in [false, true] {
         let mut parser = running_parser(AgentValueKind::None, 1024);

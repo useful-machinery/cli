@@ -27,16 +27,8 @@ pub struct RunAssignmentObservation {
     pub boot_id: String,
     #[serde(rename = "presenceGeneration")]
     pub presence_generation: i64,
-    #[serde(rename = "leaseSequence", deserialize_with = "Option::deserialize")]
-    pub lease_sequence: Option<i64>,
-    #[serde(rename = "leaseExpiresAt", deserialize_with = "Option::deserialize")]
-    pub lease_expires_at: Option<String>,
-    #[serde(rename = "leaseValid")]
-    pub lease_valid: bool,
-    #[serde(rename = "runnerConnected")]
-    pub runner_connected: bool,
-    #[serde(rename = "runnerLastSeenAt", deserialize_with = "Option::deserialize")]
-    pub runner_last_seen_at: Option<String>,
+    #[serde(rename = "runnerConnectivity")]
+    pub runner_connectivity: Box<models::RunnerConnectivity>,
 }
 
 impl RunAssignmentObservation {
@@ -46,11 +38,7 @@ impl RunAssignmentObservation {
         runner_id: String,
         boot_id: String,
         presence_generation: i64,
-        lease_sequence: Option<i64>,
-        lease_expires_at: Option<String>,
-        lease_valid: bool,
-        runner_connected: bool,
-        runner_last_seen_at: Option<String>,
+        runner_connectivity: models::RunnerConnectivity,
     ) -> RunAssignmentObservation {
         RunAssignmentObservation {
             id,
@@ -58,11 +46,7 @@ impl RunAssignmentObservation {
             runner_id,
             boot_id,
             presence_generation,
-            lease_sequence,
-            lease_expires_at,
-            lease_valid,
-            runner_connected,
-            runner_last_seen_at,
+            runner_connectivity: Box::new(runner_connectivity),
         }
     }
 }

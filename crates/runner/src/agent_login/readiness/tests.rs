@@ -172,7 +172,12 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
         installed_at: time(1_794_444_900),
         installed_path: PathBuf::from("/var/lib/um-runner/.runner-agent-login/codex/auth.json"),
     };
-    for outcome in [UseOutcome::Accepted, UseOutcome::Refused] {
+    for (outcome, resets_at) in [
+        (UseOutcome::Accepted, None),
+        (UseOutcome::Refused, None),
+        (UseOutcome::Exhausted, None),
+        (UseOutcome::Exhausted, Some(time(1_794_448_800))),
+    ] {
         let document = ReadinessDocument {
             updated_at: time(1_794_445_200),
             logins: vec![LoginReadiness {
@@ -183,6 +188,7 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
                 last_use: Some(LastUse {
                     outcome,
                     at: time(1_794_445_080),
+                    resets_at,
                 }),
                 source: None,
             }],
@@ -203,6 +209,9 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
         // where the install is.
         let reported = serde_json::to_value(document.reported().unwrap()).unwrap();
         let entry = &reported["providers"][0];
+        let resets_at = resets_at.map(|_| serde_json::json!("2026-11-12T02:00:00Z"));
+        assert_eq!(value["providers"][0].get("resetsAt"), resets_at.as_ref());
+        assert_eq!(entry.get("resetsAt"), resets_at.as_ref());
         assert_eq!(
             entry["lastUse"],
             serde_json::to_value(outcome).unwrap(),
@@ -247,6 +256,14 @@ fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
         with(
             &installed,
             serde_json::json!({"lastUse": "expired", "lastUseAt": "2026-11-12T00:58:00Z"}),
+        ),
+        with(
+            &installed,
+            serde_json::json!({
+                "lastUse": "accepted",
+                "lastUseAt": "2026-11-12T00:58:00Z",
+                "resetsAt": "2026-11-12T02:00:00Z"
+            }),
         ),
     ] {
         let written = serde_json::json!({
@@ -809,10 +826,6 @@ fn only_githubs_entry_names_an_authorization_or_the_organizations_installation()
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
     let on = |provider, github: GrantReadiness| GrantReadiness { provider, ..github };
-    let mut integration_token = ended_github();
-    if let Some(issued) = integration_token.issued.as_mut() {
-        issued.issuer = Issuer::IntegrationToken("itk_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned());
-    }
     for refused in [
         on(
             AgentLoginProvider::Gitlab,
@@ -829,8 +842,6 @@ fn only_githubs_entry_names_an_authorization_or_the_organizations_installation()
                 ..ended_github()
             },
         ),
-        // A token service has no entry.
-        integration_token,
     ] {
         assert_eq!(
             with_grants([refused.clone()]).write(&path),

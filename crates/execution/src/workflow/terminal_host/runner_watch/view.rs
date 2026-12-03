@@ -123,16 +123,8 @@ pub struct RunnerWatchAssignment {
     pub mark: RunnerWatchMark,
     /// The time since the runner took the offer.
     pub held: Duration,
-    pub lease: Option<RunnerWatchLease>,
     pub detail: RunnerWatchAssignmentDetail,
-}
-
-/// The time Cloud granted a running assignment.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RunnerWatchLease {
-    /// The lease's health word as received.
-    pub health: String,
-    pub time_left: Duration,
+    pub cloud_wait: Option<RunnerWatchCloudWait>,
 }
 
 /// What an assignment's second line tells: what its run waits for, or the steps running.
@@ -154,6 +146,13 @@ pub struct RunnerWatchWait {
     /// The waiting step's path, outermost first.
     pub step: Vec<String>,
     pub since: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunnerWatchCloudWait {
+    pub since: Option<OffsetDateTime>,
+    /// Each waiting step's workflow path and ID.
+    pub steps: Vec<(String, String)>,
 }
 
 /// A running step named by its run's path and its own ID, outermost first.

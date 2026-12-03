@@ -15,22 +15,14 @@ repository changes.
 
 ## Authoring loop
 
-1. **Inspect read-only.** Find the repository root, applicable instruction files,
-   source-control state, existing workflow conventions and assets, the supported CLI,
-   and the exact workflow source root and YAML path.
-2. **Design the definition.** Identify command and agent nodes, control and data edges,
-   profiles, static support files, outputs, exports, failure policies, step recovery, and
-   finalizers.
-3. **Propose one bounded change.** Name every file, configured harness/model/effort
-   value, graph behavior, and the exact validation command. State that authoring and
-   validation do not authorize execution, repository checks, or source-control changes.
-4. **Author the approved files.** Recheck each destination before writing. Preserve
-   collisions and partial assets. Write referenced prompts, attachments, and result
-   schemas together with the YAML.
-5. **Validate without running.** Invoke `workflow validate --json` with an explicit
-   source root and workflow path. Treat only its structured `valid` outcome as success.
-6. **Report and stop.** Report the path, outcome, graph, outputs, exports, and
-   finalizers. Do not run it.
+1. Inspect the repository read-only. Find its instructions, state, conventions,
+   supported CLI, workflow source root and YAML path.
+2. Propose the files, graph, harness configurations, outputs, exports, recovery,
+   finalizers and exact validation command for approval.
+3. Recheck destinations and write the approved YAML and its referenced assets together.
+   Preserve existing files and report collisions.
+4. Run `workflow validate --json` with the explicit source root and workflow path.
+   Report the outcome, graph, outputs, exports and finalizers, then stop.
 
 ## Mental model
 
@@ -38,7 +30,7 @@ repository changes.
   kinds, references, and enum values are invalid.
 - The source root bounds validation and holds the YAML and retained static files:
   `--source-root`, or the YAML's Git repository root when `workflow validate` gets none.
-- The execution root is a run's starting workspace.
+- The root workflow starts in the execution root. A child inherits the current workspace.
 - Ordinary steps form a DAG. After all ordinary steps are terminal, matching finalizers
   form a second DAG. A workflow whose steps run child workflows is instead walked along
   the edges its steps declare (see [Child workflows and edges](#child-workflows-and-edges)).
@@ -63,7 +55,7 @@ repository changes.
 | `finalizers` | no | Nodes considered after the ordinary phase. |
 | `exports` | no | Stable names selecting declared outputs. |
 | `outcomes`, `outcome` | no | Declared run outcome names and the `text` output that chooses one; declared together. |
-| `programs`, `exclude`, `requires`, `bindings`, `triggers`, `mirror`, `slack` | no | Root only. Program directories, digest excludes, host requirements and integrations, `{kind, default?}` bindings (including `definition` and `slack.channel`), triggers on Linear issue events, GitHub `push` or definition outcomes, Linear writes, and Slack step hooks. |
+| `programs`, `exclude`, `requires`, `bindings`, `triggers`, `mirror`, `slack`, `runnerLoss` | no | Root only, except the stage `requires` override below. Program directories, digest excludes, host requirements, integrations and secrets, `{kind, default?}` bindings (including `definition` and `slack.channel`), triggers on Linear issue events, GitHub `push` or definition outcomes, Linear writes, Slack step hooks, and runner loss handling. |
 
 Identifiers match `^[a-z][A-Za-z0-9]*$` and are at most 64 characters. Step and
 finalizer IDs share a namespace. V1 rejects duplicate or non-string keys, anchors,
@@ -75,16 +67,22 @@ both. `onStep` maps root step or finalizer IDs to `{message}` hooks keyed by `st
 `succeeded`, `failed`, `skipped`, `cancelled`, `blocked` or `notRun`. Messages have
 1 to 2,000 characters and accept `{{run.url}}`, `{{run.id}}` and `{{step}}`.
 
-Root `requires` needs at least one of `tools`, `check`, `as`, or `integrations`.
-Integration IDs are `github`, `gitlab.com`, `linear`, `claude_code`, `codex`, `mergify`,
-`buildkite`, and `cloudflare`. Each side comes from the entry's `as`, `requires.as`, then
-`any`. `any` admits all sides. `member` and `org` admit only themselves.
+Root `requires` needs at least one of `tools`, `check`, `as`, `integrations`, or
+`secrets`. Integration IDs are `github`, `gitlab.com`, `linear`, `claude_code`, and
+`codex`. `requires.secrets` maps 1 to 64 keys to `{as?}` entries. Each key matches
+`^[A-Za-z_][A-Za-z0-9_]{0,63}$`. Its file partner is the key followed by `_FILE`.
+Protected names such as `PATH` or `GIT_ASKPASS` fail with `secret_key_protected`.
+Listing a key and its file partner fails with `secret_file_partner_clash`. `GITHUB_TOKEN`
+is a valid key. The side comes from the entry's `as`, then `requires.as`, then `any`.
+`any` admits every side. `member` and `org` admit only themselves.
 
 A stage inherits its caller's requirement (the root's if uncalled). Stage `requires`
-accepts only `as` and `integrations`. Without a provider list it keeps all parent providers.
-Each side comes from the entry's `as`, the stage's `requires.as`, then the parent's side.
-Validate and publish refuse providers absent from the parent (`integration_undeclared`)
-and sides the parent disallows (`integration_side_widened`).
+accepts only `as`, `integrations`, and `secrets`. Listing providers or secrets keeps
+only the entries listed for that kind. Omitting either map keeps all of that kind from
+the parent. Each side comes from the entry's `as`, the stage's `requires.as`, then the
+parent's side. Tree validation and publication refuse entries absent from the parent
+(`integration_undeclared` or `secret_undeclared`) and sides the parent disallows
+(`integration_side_widened` or `secret_side_widened`).
 
 Bindings take `{kind, default?}` with text defaults (`team` or `state` for `linear`,
 `repository` for `github`). Reference `$<id>.<name>` or use the bare ID as a trigger source.
@@ -93,15 +91,23 @@ Flat bindings sharing an integration's ID or binding name fail with
 
 Each file gives steps, finalizers, and recovery handlers its integration variables.
 Dropped providers' names stay unset in that subtree despite `environmentPassthrough`.
-Missing values stay unset. Names are `GH_TOKEN`,
-`GITLAB_TOKEN`, `USEFUL_LINEAR_ACCESS_TOKEN`, `MERGIFY_TOKEN`, `BUILDKITE_API_TOKEN`, and
-`CLOUDFLARE_API_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CODE_OAUTH_TOKEN`,
+Missing values stay unset. Names are `GH_TOKEN`, `GITLAB_TOKEN`,
+`USEFUL_LINEAR_ACCESS_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CODE_OAUTH_TOKEN`,
 `ANTHROPIC_API_KEY`, and `CODEX_HOME`. By default Cloud credentials take precedence over
 host values and logins.
 Mode `host` uses only host credentials. Mode `cloud` offers only Cloud credentials.
 Cloud issues tokens by `as`, trying the member
 first and then the org if refused for `any`.
-`useful workflow doctor` lists integrations. `useful workflow run show` lists token sources.
+`useful workflow doctor` lists integration and secret requirements. `useful workflow run show`
+lists their sources.
+
+Nodes receive required secret keys and file partners regardless of `environmentPassthrough`.
+Dropped keys stay out of the subtree unless a required provider supplies the name. Admission
+strips runner-private values such as `GITHUB_TOKEN` from the launching environment. Outside
+`host` mode, a runner offers a stored secret under its key and `_FILE` partner ahead of
+provider values. An unset mode allows host values to fill remaining names.
+Declare `MERGIFY_TOKEN`, `BUILDKITE_API_TOKEN`, or `CLOUDFLARE_API_TOKEN` under
+`requires.secrets` for those services.
 
 Admission probes `tools` alone. `useful workflow run resume` runs `check: {argv: [host-check]}`
 only for host waits. The bare program name resolves via `programs` and `PATH`.
@@ -117,6 +123,9 @@ requires:
         done: {kind: state, default: Done}
     github: {}
     claude_code: {}
+  secrets:
+    DEPLOY_KEY: {as: org}
+    SIGNING_KEY: {}
 ```
 
 Execution inherits only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`,
@@ -144,23 +153,20 @@ even when recovery never activates. An ordinary `cmd` step may also list
 `recovery`: an execution that exits with one fails classified `infrastructure`, the host's
 failure, and starts no recovery round.
 
-`workspace: new` and `none` always start in an empty `workspaces/<step>/` in the run
-directory. Only `new` establishes a workspace. `write` (default) and `read` inherit.
-Dependents cannot rely on a reader's edits.
-
-Inherit prerequisites' common workspace (`dependsOn`, body and condition references,
-including `firstOf`), or the execution root if none. If workspaces differ,
-use the one shared by `dependsOn` or fail with `workspace_ambiguous`. `none` passes
-it on, or none if ambiguous. A missing inherited directory fails at `start` with
-`working_directory_unavailable`. Continuations rebuild needed lost workspaces with
-`new`, usually keeping `none` and `read` results if inputs match and the reader's
-prior writers didn't rerun. Handlers use their step's directory. Finalizers and child
-runs start in the execution root.
+`new` and `none` start empty under `workspaces/<step>/`. Only `new` establishes a
+workspace. `write` (default) and `read` inherit. No dependent relies on a read's edits.
+Inherit the workspace shared by dependencies, including body and condition references
+and `firstOf`, or the workflow's starting workspace if it has none. Use `dependsOn` to resolve conflicts, else
+`workspace_ambiguous`. `none` passes on the lineage. A missing workspace fails at
+`start` with `working_directory_unavailable`. Replay rebuilds the selected entry
+from needed writers and starting files, keeping eligible results. Handlers and
+rechecks use the current workspace. A child passes its current workspace to the
+next sequential stage. A `new` step starts empty before its body runs.
 
 `cwd` on `new` gives `new_workspace_cwd`, on `none` gives `none_workspace_cwd`.
 A `git_branch` output on `none` or in an established workspace gives
 `established_workspace_git_branch`. Other values and `workspace` on a `workflow`
-step, finalizer or handler give `invalid_workflow_structure`.
+step or handler give `invalid_workflow_structure`.
 
 - `dependsOn` names unique ordinary steps for control ordering.
 - An `outputs.<step>.<output>` reference infers a direct data edge. Naming its producer
@@ -184,31 +190,19 @@ step, finalizer or handler give `invalid_workflow_structure`.
 
 ## Provider tokens from credentials
 
-To call GitHub, GitLab.com, or Linear as the person who started the run, declare it under
-`requires.integrations` or pass its two variables (above) in the root
-`environmentPassthrough`; a step's own list must keep passed names. By default, a Cloud token
-takes both names. The host's values are the fallback when Cloud issues none. Cloud's member side
-uses the run actor's OAuth credential if authorized for the runner (`useful account credential
-connect`, then `authorize`). GitHub's org side uses the App installation for the run's one
-repository when its authorization covers the run (`runs: app` for app runs, `runs: all` for
-every run). An app run can use the org side with `org` or `any`. `useful workflow run show`
-prints `credential FILE INTEGRATION REQUIREMENT: PICK` or `credential INTEGRATION: PICK`
-for a whole-run pick, with `at step STEP, PICK (REASON)` for a change. A local run uses its
-environment. The variable is fixed at step start and the file stays current.
-Tokens live about 8 hours
-(GitHub), 2 (GitLab.com), or 24 (Linear) and are replaced a fifth of that before expiry,
-ending the old one, so a long step rereads the file; an installation token lives an hour, is
-replaced about twelve minutes before expiry, and works until its hour ends. For Git, with
-either GitHub token (user `oauth2` and `$GITLAB_TOKEN_FILE` for GitLab.com):
+Declare GitHub, GitLab.com or Linear in `requires.integrations`, or pass its variables
+through `environmentPassthrough` where allowed. The Cloud member side uses the run actor's
+OAuth credential when authorized for the runner. GitHub's org side uses the repository's
+App installation when authorized for the run. See the full language reference for
+authorization and refresh timing. The variable is fixed when the step starts. Long steps
+reread the token file, which the runner updates on refresh and removes if authorization
+ends or requires reconnection. For GitHub with Git:
 
 ```sh
 git -c credential.helper= \
   -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$(cat "$GH_TOKEN_FILE")"; }; f' \
   clone https://github.com/OWNER/REPO.git
 ```
-
-When Cloud refuses a refresh because the credential or authorization ended or needs
-reconnection, the runner removes the file.
 
 ## Conditional steps and finalizers
 
@@ -311,12 +305,10 @@ Each config is closed. Do not guess a model, translate effort values between har
 or add a fallback. Every agent node starts a fresh harness process, session, and
 conversation.
 
-For `claude_code`, session-specific transcript/resource symlinks live under
-`CLAUDE_CONFIG_DIR` (default `$HOME/.claude`) in project-history directories created
-as needed. Existing session entries are never replaced. After process-tree quiescence,
-only unchanged links created by Useful Machinery are removed; empty directories may remain.
-Missing or empty transcripts emit the `Claude Code native transcript capture missing`
-warning. Retained transcripts are diagnostic only.
+Claude Code retains native transcripts for diagnosis. Session links live under
+`CLAUDE_CONFIG_DIR` (default `$HOME/.claude`). The runner preserves existing entries and
+removes only unchanged links it created, after the process tree stops. Missing or empty
+transcripts raise a warning.
 
 ```yaml
 inputs:
@@ -414,6 +406,10 @@ Finalizers replace ordinary `dependsOn` with:
   selects all three ordinary outcomes.
 - `after`: unique finalizer IDs that must become terminal first.
 
+Finalizers follow the workspace rules above with `after` in place of `dependsOn`.
+An omitted declaration or a `read` or `write` finalizer with no prerequisites uses the
+workflow's starting workspace, or the current workspace after an edge-scheduled workflow's last stage.
+
 Finalizer output references infer edges within the finalizer DAG. A consumer's `when`
 set must be a subset of a referenced finalizer producer's set. A required finalizer
 issue turns an ordinary success into failure; advisory finalizer issues stay visible but
@@ -456,9 +452,9 @@ steps:
   location. A child declares `workflow` steps only as a nested workflow (below) and may
   not carry `name`, `version`, `subject`, or a root-only block
   (`child_workflow_root_blocks`), except a `requires` without `tools` or `check`, whose
-  integrations are judged against the parent workflow during tree validation. The child file
-  and the static files it names join the parent's closure and digest. These step failures
-  are at location `step_workflow`.
+  integrations and secrets are judged against the parent workflow during tree validation.
+  The child file and the static files it names join the parent's closure and digest.
+  These step failures are at location `step_workflow`.
 - `inputs` maps the child's input names to references of the parent's inputs or of an
   earlier step's outputs. Every child input that is neither optional nor defaulted must
   be mapped (`child_input_missing`), only declared names may be mapped
@@ -633,8 +629,9 @@ after every ordinary outcome.
 - Inputs and profiles are data, not permission to access files, processes, networks,
   tools, secrets, credentials, or repositories.
 
-Workflow V1 has no workflow-declared retry, timeout, loop, matrix, fan-out, concurrency,
-secret, or environment-setting field.
+Workflow V1 has no workflow-declared retry, timeout, loop, matrix, fan-out, or
+concurrency field. A workflow file has no field for an environment variable value or a
+secret value.
 
 ## Schema retrieval and authoritative validation
 

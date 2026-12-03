@@ -19,16 +19,16 @@ use time::format_description::well_known::Rfc3339;
 use useful_execution::{
     CLOUD_SOURCE, CancellationReason, FailingNodeState, LocalRunDirectoryError, MirrorAction,
     MirrorHook, MirrorSkipReason, MirrorWrite, MirrorWriteOutcome, RUN_ENDED, WaitQuestions,
-    WaitRelease, WaitRule, WorkflowNodeRole, event_literal, read_durable_record, wait_failed_child,
-    wait_identity, wait_questions,
+    WaitRelease, WaitRule, WorkflowNodeRole, event_literal, read_durable_record, wait_credential,
+    wait_failed_child, wait_identity, wait_questions,
 };
 use useful_runner_protocol::{
-    TreeExit, TreeExport, TreeProgressExecutionRootStep, TreeProgressFailedChild,
-    TreeProgressFailedChildRole, TreeProgressFailedChildState, TreeProgressWaitAccepts,
+    TreeExit, TreeExport, TreeProgressFailedChild, TreeProgressFailedChildRole,
+    TreeProgressFailedChildState, TreeProgressWaitAccepts, TreeProgressWaitCredential,
     TreeProgressWaitQuestion, TreeProgressWaitQuestions, TreeProgressWaitRelease,
     TreeStepObservation,
 };
-use useful_support::is_diagnostic_slug;
+use useful_support::{is_diagnostic_slug, is_identifier};
 
 use super::activity::RunRead;
 use crate::control_protocol::{OverviewWait, StepPathPart};
@@ -181,8 +181,8 @@ pub(in crate::service) fn mirror_read_failure(error: &LocalRunDirectoryError) ->
 pub(in crate::service) const MIRROR_READER_LOST: &str = "mirror_reader_lost";
 
 /// What `wait.json` reads: the wait's kind, start and step, its rule's source, for an
-/// `answer` wait the questions it reports and, for a wait of any kind, the failed child
-/// it reports.
+/// `answer` wait the questions it reports, for a `credential` wait its credential facts and,
+/// for a wait of any kind, the failed child it reports.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::service) struct TreeWait {
     pub(in crate::service) kind: String,
@@ -191,6 +191,7 @@ pub(in crate::service) struct TreeWait {
     pub(in crate::service) source: String,
     pub(in crate::service) accepts: Option<TreeProgressWaitAccepts>,
     pub(in crate::service) release: Option<TreeProgressWaitRelease>,
+    pub(in crate::service) credential: Option<TreeProgressWaitCredential>,
     /// `None` when the wait reports no questions: another kind, a payload that is not an
     /// object, or questions outside the bounds Cloud admits.
     pub(in crate::service) questions: Option<TreeProgressWaitQuestions>,
@@ -210,14 +211,25 @@ impl TreeWait {
     pub(in crate::service) fn awaits_delivery_or_control(&self) -> bool {
         matches!(self.source.as_str(), "um" | CLOUD_SOURCE)
     }
+
+    /// Whether this wait may give up its assignment: the engine recorded where another
+    /// runner would resume, and Cloud can continue the released run without this runner.
+    pub(in crate::service) fn can_release_runner(&self) -> bool {
+        (self.kind == "credential" || self.awaits_delivery_or_control()) && self.release.is_some()
+    }
 }
 
 /// Reads `<run directory>/wait.json`; `None` when it is absent, unreadable as `read_json`
-/// reads it, or not a wait record. Neither a question nor a failed child makes it `None`.
+/// reads it, or not a wait record. A credential wait must carry facts Cloud admits.
 pub(in crate::service) fn read_wait(run_directory: &Path) -> Option<TreeWait> {
     let wait = read_json(run_directory, "wait.json")?;
     let kind = wait["kind"].as_str()?.to_owned();
     let payload = wait["payload"].as_object();
+    let credential = if kind == "credential" {
+        Some(reported_credential(payload?)?)
+    } else {
+        None
+    };
     let questions = if kind == "answer" {
         payload.and_then(answer_questions)
     } else {
@@ -231,9 +243,28 @@ pub(in crate::service) fn read_wait(run_directory: &Path) -> Option<TreeWait> {
         source: wait["rule"]["source"].as_str()?.to_owned(),
         accepts: accepts_cloud_event(&wait["rule"]),
         release: reported_release(&wait["release"]),
+        credential,
         questions,
         failed_child,
     })
+}
+
+/// The credential facts in a wait's payload, once the engine's reader and Cloud both
+/// admit them. Use the validated payload's spellings for the reason and repairers.
+fn reported_credential(payload: &Map<String, Value>) -> Option<TreeProgressWaitCredential> {
+    let facts = wait_credential(payload)?;
+    let record = &payload["credential"];
+    let repairers = record["repairers"]
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    TreeProgressWaitCredential::new(
+        facts.provider.as_str(),
+        record["reason"].as_str()?,
+        &repairers,
+        facts.resets_at.as_deref(),
+    )
 }
 
 /// The literal subscription Cloud can route from a resolved wait rule.
@@ -247,19 +278,10 @@ fn accepts_cloud_event(rule: &Value) -> Option<TreeProgressWaitAccepts> {
     TreeProgressWaitAccepts::new(run_id, outcome)
 }
 
-/// The engine's handover judgment, reported whole when it fits the frame.
+/// The local handover judgment also signals that the wait may release its runner.
 fn reported_release(value: &Value) -> Option<TreeProgressWaitRelease> {
     let release: WaitRelease = serde_json::from_value(value.clone()).ok()?;
-    let steps = release.execution_root_steps.map(|steps| {
-        steps
-            .into_iter()
-            .map(|step| TreeProgressExecutionRootStep {
-                id: step.id,
-                child: step.child,
-            })
-            .collect()
-    });
-    TreeProgressWaitRelease::new(release.permitted, steps)
+    TreeProgressWaitRelease::new(release.resumes_from, release.hand_back_resumes_from)
 }
 
 /// The questions an `answer` wait's `payload` asks, read as `useful workflow run answer` reads
@@ -338,7 +360,7 @@ pub(in crate::service) enum TransportResult {
     Cancelled {
         reason: CancellationReason,
     },
-    /// The runner's own shutdown or lease loss ended the run.
+    /// The runner's own shutdown ended the run.
     Interrupted {
         reason: CancellationReason,
     },
@@ -476,11 +498,45 @@ pub(in crate::service) fn read_recorded_result(run_directory: &Path) -> Option<E
 /// `currentAttemptNumber`, once its result is recorded `published`; `None` otherwise.
 pub(super) fn published_attempt(state: &Value) -> Option<&Value> {
     let current = state["currentAttemptNumber"].as_u64()?;
+    recorded_attempt(state, current).filter(|attempt| attempt["result"]["status"] == "published")
+}
+
+fn recorded_attempt(state: &Value, number: u64) -> Option<&Value> {
     state["attempts"]
         .as_array()?
         .iter()
-        .find(|attempt| attempt["attemptNumber"].as_u64() == Some(current))
-        .filter(|attempt| attempt["result"]["status"] == "published")
+        .find(|attempt| attempt["attemptNumber"].as_u64() == Some(number))
+}
+
+/// The root steps the given attempt resumed from, within the progress frame's bounds.
+pub(super) fn read_resume_steps(run_directory: &Path, attempt: u64) -> Option<Vec<String>> {
+    let state = read_json(run_directory, "state.json")?;
+    let record = recorded_attempt(&state, attempt)?;
+    if attempt == 1 && record["continuation"].is_null() {
+        // A full start has no continuation partition. Use the first committed start,
+        // breaking simultaneous starts in the engine's recorded step order.
+        let (_, first) = record["progress"]["steps"]
+            .as_array()?
+            .iter()
+            .filter_map(|step| {
+                let started = OffsetDateTime::parse(step["startedAt"].as_str()?, &Rfc3339).ok()?;
+                Some((started, step["id"].as_str().filter(|id| is_identifier(id))?))
+            })
+            .min_by_key(|(started, _)| *started)?;
+        return Some(vec![first.to_owned()]);
+    }
+    let steps = record["continuation"]["fromSteps"].as_array()?;
+    if !(1..=useful_execution::MAXIMUM_WORKFLOW_NODES).contains(&steps.len()) {
+        return None;
+    }
+    steps
+        .iter()
+        .map(|step| {
+            step.as_str()
+                .filter(|id| is_identifier(id))
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// The primary issue of the result an attempt recorded `published`: the `primaryIssue` of
@@ -505,7 +561,7 @@ fn published_issue(run_directory: &Path, published: &Value) -> Option<Value> {
 /// diagnostic stage `tree_run_adopted_failure` when it was read from the run's record, or
 /// `cancelled`. No engine result, or a failure without its issue, has no truthful result.
 /// The loop ends on a record that does not read `exited`, or before `create` wrote one,
-/// only when the runner's shutdown or lease loss stopped it, which is an interruption
+/// only when the runner's shutdown stopped it, which is an interruption
 /// without an outcome; any other unsettled or missing record has no truthful result.
 pub(in crate::service) fn conclude(
     record: Option<&TreeRecord>,
@@ -514,14 +570,11 @@ pub(in crate::service) fn conclude(
 ) -> TreeConclusion {
     let record = match record {
         Some(record) if record.state == RecordState::Exited => record,
-        // No exited record: the runner's shutdown or lease loss interrupted the attempt,
+        // No exited record: the runner's shutdown interrupted the attempt,
         // before `create` wrote the record or with the record as it stands.
         unsettled => {
             return match cancellation {
-                Some(
-                    reason @ (CancellationReason::RunnerShutdown
-                    | CancellationReason::ExecutionLeaseExpired),
-                ) => {
+                Some(reason @ CancellationReason::RunnerShutdown) => {
                     let result = TransportResult::Interrupted { reason };
                     TreeConclusion::Terminal {
                         transitions: result.gate_transitions(),
@@ -568,13 +621,12 @@ pub(in crate::service) fn conclude(
 }
 
 /// The result of a run the runner's `cancellation` ended: an interruption for the runner's
-/// shutdown or lease loss, otherwise a cancellation, by force when the abort was forced.
+/// shutdown, otherwise a cancellation, by force when the abort was forced.
 fn cancelled_result(cancellation: Option<CancellationReason>) -> TransportResult {
     match cancellation {
-        Some(
-            reason @ (CancellationReason::RunnerShutdown
-            | CancellationReason::ExecutionLeaseExpired),
-        ) => TransportResult::Interrupted { reason },
+        Some(reason @ CancellationReason::RunnerShutdown) => {
+            TransportResult::Interrupted { reason }
+        }
         Some(CancellationReason::ForceAbort) => TransportResult::Cancelled {
             reason: CancellationReason::ForceAbort,
         },

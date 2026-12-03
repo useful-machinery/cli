@@ -22,9 +22,12 @@ pub struct WorkflowProblemDetail {
     pub current_revision: Option<i32>,
     #[serde(rename = "bindingKey", skip_serializing_if = "Option::is_none")]
     pub binding_key: Option<String>,
-    /// The integration a `binding-missing` or `binding-unresolved` refusal is about; with `bindingKey` naming the binding under it, alone when the integration itself is at fault. A `definition-not-startable` refusal whose `startCheck` is `integration` names here the integration whose account is not active, with no `bindingKey`.
+    /// The integration a `binding-missing` or `binding-unresolved` refusal is about; with `bindingKey` naming the binding under it, `repository` naming a declared GitHub repository, or alone when the integration itself is at fault. A `definition-not-startable` refusal whose `startCheck` is `integration` names here the integration whose account is not active, with no `bindingKey`.
     #[serde(rename = "integration", skip_serializing_if = "Option::is_none")]
     pub integration: Option<String>,
+    /// The declared GitHub repository a `binding-unresolved` refusal is about.
+    #[serde(rename = "repository", skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     #[serde(rename = "startCheck", skip_serializing_if = "Option::is_none")]
     pub start_check: Option<StartCheck>,
     #[serde(rename = "triggerKey", skip_serializing_if = "Option::is_none")]
@@ -53,6 +56,7 @@ impl WorkflowProblemDetail {
             current_revision: None,
             binding_key: None,
             integration: None,
+            repository: None,
             start_check: None,
             trigger_key: None,
             holder_run_id: None,

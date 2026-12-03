@@ -1,11 +1,13 @@
+use rustix::io::Errno;
+
+use super::super::workspace::WorkspaceCaptureError;
 use super::*;
+use useful_runner_protocol::{
+    AssignmentAnswer, AssignmentAnswerAnswer, HeldAssignmentEntry, HeldAssignmentState,
+};
 
 impl AssignmentManager {
-    pub(in crate::service) fn new(
-        config: &Config,
-        lease_clock: LeaseClock,
-        dependencies: AssignmentDependencies,
-    ) -> Self {
+    pub(in crate::service) fn new(config: &Config, dependencies: AssignmentDependencies) -> Self {
         let AssignmentDependencies {
             work_root,
             root_preparer,
@@ -20,7 +22,12 @@ impl AssignmentManager {
             disk: disk_reading,
         } = dependencies;
         let (event_sender, events) = mpsc::unbounded_channel();
-        let outbox = ObservationOutbox::new().with_events(Arc::clone(&runner_events));
+        let outbox = ObservationOutbox::in_directory(
+            work_root.observation_queue_path(),
+            Arc::clone(&runner_events),
+            recorder.clone(),
+            Arc::clone(&sleeper),
+        );
         let allow_insecure_artifact_uploads =
             config.endpoint().scheme() == "ws" && crate::is_loopback(config.endpoint());
         let artifact_delivery = ArtifactDeliveryBroker::new(
@@ -44,7 +51,6 @@ impl AssignmentManager {
             agent_login_setup: None,
             grant_token_refresh: None,
             execution_version,
-            lease_clock,
             sleeper,
             source_broker,
             input_broker,
@@ -56,7 +62,6 @@ impl AssignmentManager {
             run_events: BTreeMap::new(),
             offer_facts: BTreeMap::new(),
             recent_assignments: Ring::new(RECENT_ASSIGNMENTS),
-            lease_policy: None,
             held: BTreeMap::new(),
             holds: 0,
             reporting: BTreeMap::new(),
@@ -68,11 +73,13 @@ impl AssignmentManager {
             events,
             event_sender,
             shutting_down: false,
+            authority_shutdown: false,
+            stop_within: config.stop_within(),
+            stop_at: None,
+            stopping_notice_pending: false,
             shutdown_cleanup_deadline: None,
-            lease_clock_failed: false,
-            lease_clock_failure_report: None,
             cleanup_failed: false,
-            cleanup_failure_report: None,
+            cleanup_failure_reports: BTreeMap::new(),
             quiescence_failure: None,
             deferred_successor: None,
             deferred_offer_failure: None,
@@ -105,52 +112,81 @@ impl AssignmentManager {
         self.grant_token_refresh = Some(GrantTokenRefreshing { sleeper, status });
     }
 
-    /// Accepts a connection's `welcome`: retains its lease policy (`retain_lease_policy`),
-    /// then asks Cloud again at once for the next lease of every running assignment whose
-    /// request Cloud acknowledged and has not answered. A request still in the outbox is
-    /// replayed by the outbox, so a second welcome on one connection adds nothing.
-    pub(in crate::service) fn accept_welcome(
-        &mut self,
-        policy: &ExecutionLeasePolicy,
-    ) -> Result<(), WelcomePolicyFailure> {
-        self.retain_lease_policy(policy)?;
+    /// Takes the snapshot the next hello will advertise. A retained hello keeps this
+    /// snapshot when it is replayed, irrespective of progress after it was encoded.
+    pub(in crate::service) fn held_assignments(&mut self) -> Vec<HeldAssignmentEntry> {
         self.drain_events();
-        let clock_failure = self.held.values().find_map(|held| {
-            let HeldAssignment::Running(running) = held else {
-                return None;
-            };
-            running
-                .causal_lease
-                .repeat_renewal_request(
-                    running.current_grant.sequence,
-                    &running.identity.assignment_id,
-                    &running.identity.attempt_id,
-                    &self.lease_clock,
-                    &self.outbox,
-                )
-                .err()
-                .map(|error| (running.identity.assignment_id.clone(), error))
-        });
-        if let Some((assignment_id, error)) = clock_failure {
-            // The connection loop observes the failure as it does one met in a renewal.
-            self.fail_lease_clock(&assignment_id, error);
-        }
-        Ok(())
+        self.held
+            .values()
+            .map(|held| HeldAssignmentEntry {
+                assignment_id: held.assignment_id().to_owned(),
+                state: match held {
+                    HeldAssignment::Preparing(_) => HeldAssignmentState::Preparing,
+                    HeldAssignment::Accepted(_) => HeldAssignmentState::Accepted,
+                    HeldAssignment::Running(_) => HeldAssignmentState::Running,
+                    HeldAssignment::Finishing(_) | HeldAssignment::Releasing(_) => {
+                        HeldAssignmentState::Finishing
+                    }
+                },
+            })
+            .chain(
+                self.reporting
+                    .values()
+                    .map(|reporting| HeldAssignmentEntry {
+                        assignment_id: reporting.identity.assignment_id.clone(),
+                        state: HeldAssignmentState::Finished,
+                    }),
+            )
+            .collect()
     }
 
-    pub(in crate::service) fn retain_lease_policy(
+    /// Reconciles the opening hello, returning whether Cloud continued an assignment
+    /// that is no longer held or reporting.
+    pub(in crate::service) fn accept_welcome(
         &mut self,
-        policy: &ExecutionLeasePolicy,
-    ) -> Result<(), WelcomePolicyFailure> {
-        validate_lease_policy(policy)?;
-        match &self.lease_policy {
-            Some(retained) if retained != policy => Err(WelcomePolicyFailure::Changed),
-            Some(_) => Ok(()),
-            None => {
-                self.lease_policy = Some(policy.clone());
-                Ok(())
+        held_assignments: &[HeldAssignmentEntry],
+        answers: &[AssignmentAnswer],
+    ) -> Result<bool, WelcomePolicyFailure> {
+        let mut unanswered: BTreeSet<_> = held_assignments
+            .iter()
+            .map(|held| held.assignment_id.as_str())
+            .collect();
+        if answers
+            .iter()
+            .any(|answer| !unanswered.remove(answer.assignment_id.as_str()))
+            || !unanswered.is_empty()
+        {
+            return Err(WelcomePolicyFailure::InvalidAssignmentAnswers);
+        }
+        for answer in answers {
+            match answer.answer {
+                AssignmentAnswerAnswer::Continue => {}
+                AssignmentAnswerAnswer::Stop => self.stop_welcome_assignment(&answer.assignment_id),
+                AssignmentAnswerAnswer::Drop => self.drop_welcome_assignment(&answer.assignment_id),
             }
         }
+        self.drain_events();
+        Ok(answers.iter().any(|answer| {
+            answer.answer == AssignmentAnswerAnswer::Continue
+                && !self.held.contains_key(&answer.assignment_id)
+                && !self.reporting.contains_key(&answer.assignment_id)
+        }))
+    }
+
+    #[cfg(test)]
+    pub(in crate::service) fn finish_running_fixture_without_report(
+        &mut self,
+        assignment_id: &str,
+    ) {
+        self.take_held(assignment_id, HeldAssignment::running)
+            .expect("the fixture holds a running assignment");
+        self.finish_without_reporting(
+            assignment_id.to_owned(),
+            None,
+            ProcessQuiescence::Proven,
+            WorkspaceDisposition::Retain(RetentionReason::Failed),
+            false,
+        );
     }
 
     pub(in crate::service) fn handle_offer(
@@ -519,25 +555,6 @@ impl AssignmentManager {
         Ok(())
     }
 
-    /// The other tree runs the manager holds, as the agent-login pass of the admission of
-    /// `assignment_id` reads them without the manager's lock: the activity of each `Running`
-    /// tree run but that assignment. The offer rule took the offer only while each held
-    /// assignment waited, and none is taken while this one is prepared, so the set only
-    /// shrinks; an ended assignment that only reports or releases holds no process and is
-    /// not in it.
-    fn runs_beside(&self, assignment_id: &str) -> HeldRuns {
-        HeldRuns::Waiting(
-            self.held
-                .iter()
-                .filter(|(id, _)| id.as_str() != assignment_id)
-                .filter_map(|(_, held)| match held {
-                    HeldAssignment::Running(running) => running.activity.clone(),
-                    _ => None,
-                })
-                .collect(),
-        )
-    }
-
     pub(super) fn begin_source_admission(
         &mut self,
         offer: AssignmentOffer,
@@ -571,7 +588,6 @@ impl AssignmentManager {
         let mut runtime = self.admission_runtime(&offer.assignment_id);
         let agent_login_directory = self.agent_login_directory.clone();
         let agent_login_setup = self.agent_login_setup.clone();
-        let runs_beside = self.runs_beside(&offer.assignment_id);
         let grant_token_refresh = self.grant_token_refresh.clone();
         let sender = self.event_sender.clone();
         let wake = self.outbox.clone();
@@ -602,27 +618,14 @@ impl AssignmentManager {
             // environment built for it go by this one value, and nothing here reads the
             // runner's cell.
             let credential_mode = worker_offer.credential_mode;
-            // The admission sets agent logins up for itself first, a
-            // continuation's included, so it is offered a replaced generation
-            // and nothing of a revoked login; nothing has been offered yet,
-            // and nothing is installed or removed once it has. Beside other
-            // runs it asks Cloud only while each waits, and installs or
-            // removes only while none also has a command in flight, holding
-            // their activities and never the manager's lock; otherwise it is
-            // offered what is on disk. Then it
-            // asks Cloud for its assignment's grant tokens, whatever the
-            // gate answered, now that Cloud counts the assignment as
-            // preparing, as for its source credential, and keeps them
-            // until the assignment ends,
-            // keeping each file current while it runs.
-            // Whatever the setup meets, a panic included, the admission goes
-            // on with what is on disk.
+            // Prepare native logins before resolving the run's credentials,
+            // deferring changes to each login held by a step. Then request
+            // the assignment's own grant tokens and learn the host declarations.
             let (grant_tokens, declarations) = agent_login_setup
                 .as_ref()
                 .and_then(|setup| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         setup.set_up(
-                            &runs_beside,
                             credential_mode,
                             &worker_offer.run_id,
                             &worker_offer.assignment_id,
@@ -691,24 +694,11 @@ impl AssignmentManager {
                     setup.report_sources(&worker_offer.assignment_id, sources);
                 }));
             }
-            // A tree run admitted in `cloud` is checked, once its tree is published, against
-            // what this offer and the hold settled: the names it blocks, the provider table's
-            // rows, what it holds and what Cloud answered each request. None for any other mode.
-            let credential_check = crate::agent_login::required::CredentialCheck::of_admission(
-                &offered,
-                grant_tokens.as_ref(),
-            );
             runtime.environment = offered.environment;
             // Each command of a tree run builds its own environment from the same process
             // environment and directory when it starts, keeping the token variables this
             // offer added.
             runtime.command_environment = offered.commands;
-            // How the provider answers each agent step given a login the
-            // runner added is noted for the next pass, never for a variable
-            // the service carried.
-            runtime.harness_login_observer = agent_login_setup
-                .as_ref()
-                .and_then(|setup| setup.observer(offered.offered));
             if let Some(tree) = &worker_offer.execution_spec.workflow_tree {
                 let mut root = root;
                 let preparation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -720,7 +710,6 @@ impl AssignmentManager {
                         environment: &environment,
                         offer: &worker_offer,
                         tree,
-                        credential_check: credential_check.as_ref(),
                         deadline,
                         cancellation: &worker_cancellation,
                         sleeper: Arc::clone(&sleeper),
@@ -772,13 +761,11 @@ impl AssignmentManager {
                     .workflow_source_closure_digest
                     .value;
                 if let Some(continuation) = &worker_offer.continuation {
-                    runtime.prove_continuation(
+                    runtime.claim_retained_continuation(
                         &worker_offer,
                         continuation,
                         &mut root,
-                        deadline,
-                        &worker_cancellation,
-                        sleeper.as_ref(),
+                        false,
                     )?;
                 }
                 let separate_definition = worker_offer.execution_spec.schema_version == 3;
@@ -844,6 +831,16 @@ impl AssignmentManager {
                 let mut materialized =
                     super::super::source::resolve_checkout(checkout, &worker_cancellation)
                         .map_err(materialization_decline)?;
+                if let Some(continuation) = &worker_offer.continuation {
+                    runtime.report_continuation_ready(
+                        &worker_offer,
+                        continuation,
+                        &mut root,
+                        deadline,
+                        &worker_cancellation,
+                        sleeper.as_ref(),
+                    )?;
+                }
                 if separate_definition {
                     // Both initial admission and continuation resolve immutable
                     // definition bytes in private, then execute only in the claimed
@@ -1008,8 +1005,6 @@ impl AssignmentManager {
                         .start_authorization
                         .as_ref()
                         .is_some_and(|authorization| authorization.effect_id == cancel.effect_id)
-                    || decision.renewals.contains_key(&cancel.effect_id)
-                    || decision.rejected_renewals.contains_key(&cancel.effect_id)
             })
             || self.held.values().any(|held| {
                 matches!(held,
@@ -1237,25 +1232,21 @@ fn handing_over(
 }
 
 impl AdmissionRuntime {
-    /// Proves the retained workspace a continuation offer names, on the calling blocking
-    /// worker: the offer's boot is this one, the retained chain is claimed for the new
-    /// attempt and quiesced, the workspace is snapshotted, and `continuation_ready` is
-    /// sent and acknowledged before preparation goes on.
-    fn prove_continuation(
+    /// Claim and quiesce the workspace a continuation offer names on this runner boot.
+    fn claim_retained_continuation(
         &self,
         offer: &AssignmentOffer,
         continuation: &ContinuationOffer,
         root: &mut AssignmentRoot,
-        deadline: PreparationDeadline,
-        cancellation: &CaptureCancellation,
-        sleeper: &dyn Sleeper,
-    ) -> Result<(), AssignmentDecline> {
+        allow_missing_anchor: bool,
+    ) -> Result<Option<super::super::workspace::MissingWorkspaceAnchor>, AssignmentDecline> {
         if self.work_root.boot_id() != Some(continuation.required_runner_boot_id.as_str()) {
             self.preparation_failure(offer, "continuation_boot_identity", "boot_mismatch");
             return Err(environment_unavailable());
         }
-        self.work_root
-            .claim_retained_for_attempt(
+        let (_, anchor) = self
+            .work_root
+            .claim_retained(
                 root,
                 super::super::workspace::RetainedClaimRequest {
                     assignment_id: &offer.assignment_id,
@@ -1265,6 +1256,7 @@ impl AdmissionRuntime {
                     prior_attempt_id: &continuation.prior_attempt_id,
                     recorded_root: Path::new(&continuation.execution_root),
                 },
+                allow_missing_anchor,
             )
             .inspect_err(|&error| {
                 self.preparation_failure(
@@ -1287,6 +1279,18 @@ impl AdmissionRuntime {
                 ),
                 _ => environment_unavailable(),
             })?;
+        Ok(anchor)
+    }
+
+    fn report_continuation_ready(
+        &self,
+        offer: &AssignmentOffer,
+        continuation: &ContinuationOffer,
+        root: &mut AssignmentRoot,
+        deadline: PreparationDeadline,
+        cancellation: &CaptureCancellation,
+        sleeper: &dyn Sleeper,
+    ) -> Result<(), AssignmentDecline> {
         // Snapshot after the durable claim, on this blocking worker.
         // An unavailable snapshot is explicit evidence, not a reason
         // to substitute null or to read the unclaimed workspace.
@@ -1358,16 +1362,64 @@ struct TreeAdmission<'a> {
     environment: &'a EnvironmentSnapshot,
     offer: &'a AssignmentOffer,
     tree: &'a useful_runner_protocol::WorkflowTreeV1RunnerProjection,
-    /// The check of a tree run admitted in `cloud`, which its preparation makes once the tree
-    /// is published; a continuation, which publishes nothing, makes none, and neither does a
-    /// handover, which publishes once it has started.
-    credential_check: Option<&'a crate::agent_login::required::CredentialCheck>,
     deadline: PreparationDeadline,
     cancellation: &'a CaptureCancellation,
     sleeper: Arc<dyn Sleeper>,
 }
 
+impl From<WorkspaceCaptureError> for AssignmentDecline {
+    fn from(error: WorkspaceCaptureError) -> Self {
+        let decline = environment_unavailable();
+        let (stage, source) = match error {
+            WorkspaceCaptureError::DuplicateParent(source) => {
+                ("workspace_parent_duplicate", source)
+            }
+            WorkspaceCaptureError::StatDirectory(source) => ("workspace_directory_stat", source),
+            WorkspaceCaptureError::OpenDirectory(source) => ("workspace_directory_open", source),
+            WorkspaceCaptureError::StatOpenedDirectory(source) => {
+                ("workspace_directory_fstat", source)
+            }
+            WorkspaceCaptureError::RestatDirectory(source) => {
+                ("workspace_directory_restat", source)
+            }
+            WorkspaceCaptureError::UnprovenDirectory => {
+                return decline.diagnosed("workspace_replay", "ownership_unproven");
+            }
+            WorkspaceCaptureError::MissingAssignmentMarker => {
+                return decline.diagnosed("workspace_replay", "assignment_marker_missing");
+            }
+        };
+        let cause = match source {
+            Errno::NOTDIR => "not_a_directory",
+            Errno::LOOP => "symlink_refused",
+            _ => io_error_kind(&source.into()),
+        };
+        decline.diagnosed(stage, cause)
+    }
+}
+
 impl TreeAdmission<'_> {
+    fn materialize_workspace_source(
+        &self,
+        root: &AssignmentRoot,
+    ) -> Result<Option<Arc<str>>, AssignmentDecline> {
+        let Some(source) = self.workspace_source() else {
+            return Ok(None);
+        };
+        let checkout = super::super::source::checkout(
+            Arc::clone(self.broker.ok_or_else(invalid_source_projection)?),
+            self.environment,
+            &self.offer.assignment_id,
+            &source,
+            self.cancellation,
+            &root.workspace.path(),
+            &root.private,
+        )
+        .map_err(materialization_decline)?;
+        // Dropping the GitLab checkout restores its canonical origin.
+        Ok(checkout.relay_origin())
+    }
+
     fn prepare(
         self,
         root: &mut AssignmentRoot,
@@ -1375,28 +1427,7 @@ impl TreeAdmission<'_> {
         let offer = self.offer;
         let spec = &offer.execution_spec;
         let workspace = root.workspace.path();
-        let relay_origin = if let Some(projection) = &spec.source {
-            let source = super::super::source::MaterializationRequest::from_validated(
-                projection,
-                spec.schema_version,
-            )
-            .for_workspace(&projection.primary_workspace_source.commit_oid);
-            let checkout = super::super::source::checkout(
-                Arc::clone(self.broker.ok_or_else(invalid_source_projection)?),
-                self.environment,
-                &offer.assignment_id,
-                &source,
-                self.cancellation,
-                &workspace,
-                &root.private,
-            )
-            .map_err(materialization_decline)?;
-            // Dropping the GitLab checkout restores its canonical origin.
-            checkout.relay_origin()
-        } else {
-            // The workspace root was created empty.
-            None
-        };
+        let relay_origin = self.materialize_workspace_source(root)?;
         root.execution.clone_from(&workspace);
         self.runtime.run_event.enter(RunPhase::Preparation);
         let start = if let Some(handover) = &offer.handover {
@@ -1426,28 +1457,59 @@ impl TreeAdmission<'_> {
                 private: &root.private,
                 workspace: &workspace,
                 environment: &self.runtime.command_environment,
-                credential_check: self.credential_check,
                 deadline: self.deadline,
                 cancellation: self.cancellation,
                 sleeper: Arc::clone(&self.sleeper),
             },
             start,
         )?;
-        let Some(origin) = relay_origin else {
-            return Ok(prepared);
-        };
-        // Installed once the tree is published, as the engine path installs after
-        // `resolve_checkout`; a continuation, which clones nothing, reads the origin back.
-        super::super::tree_run::record_origin(&root.private, &origin).map_err(|error| {
-            self.runtime.preparation_failure(
-                offer,
-                "workflow_git_origin_record",
-                io_error_kind(&error),
-            );
-            environment_unavailable()
-        })?;
-        self.install_relay(root, origin)?;
-        Ok(prepared)
+        if let Some(origin) = relay_origin {
+            // Installed once the tree is published, as the engine path installs after
+            // `resolve_checkout`; a continuation reads the recorded origin.
+            super::super::tree_run::record_origin(&root.private, &origin).map_err(|error| {
+                self.runtime.preparation_failure(
+                    offer,
+                    "workflow_git_origin_record",
+                    io_error_kind(&error),
+                );
+                environment_unavailable()
+            })?;
+            self.install_relay(root, origin)?;
+        }
+        self.with_repair_workspace(prepared, root)
+    }
+
+    fn with_repair_workspace(
+        &self,
+        run: super::super::tree_run::TreeRun,
+        root: &AssignmentRoot,
+    ) -> Result<super::super::tree_run::TreeRun, AssignmentDecline> {
+        let workspace = root.workspace_replay()?;
+        let source = self
+            .workspace_source()
+            .map(|request| {
+                Ok::<_, AssignmentDecline>(super::super::tree_run::RepairSource {
+                    broker: Arc::clone(self.broker.ok_or_else(invalid_source_projection)?),
+                    environment: self.environment.clone(),
+                    assignment_id: self.offer.assignment_id.clone(),
+                    request,
+                    relay: root.workflow_git(),
+                })
+            })
+            .transpose()?;
+        Ok(run.with_repair_workspace(workspace, source))
+    }
+
+    fn workspace_source(&self) -> Option<super::super::source::MaterializationRequest> {
+        let spec = &self.offer.execution_spec;
+        let projection = spec.source.as_ref()?;
+        Some(
+            super::super::source::MaterializationRequest::from_validated(
+                projection,
+                spec.schema_version,
+            )
+            .for_workspace(&projection.primary_workspace_source.commit_oid),
+        )
     }
 
     /// Installs the workspace's Git relay for `origin` in the execution root, leaving the
@@ -1504,14 +1566,9 @@ impl TreeAdmission<'_> {
         continuation: &ContinuationOffer,
     ) -> Result<super::super::tree_run::TreeRun, AssignmentDecline> {
         let offer = self.offer;
-        self.runtime.prove_continuation(
-            offer,
-            continuation,
-            root,
-            self.deadline,
-            self.cancellation,
-            self.sleeper.as_ref(),
-        )?;
+        let missing_anchor =
+            self.runtime
+                .claim_retained_continuation(offer, continuation, root, true)?;
         self.runtime.run_event.enter(RunPhase::Preparation);
         self.runtime.progress(offer, 2, "workflow_admission")?;
         let creators = root
@@ -1537,6 +1594,25 @@ impl TreeAdmission<'_> {
             )
             .diagnosed("workflow_tree_adoption", "tree_run_home_unavailable"));
         };
+        let home = super::super::tree_run::tree_home(creator);
+        let selected = self.tree_run.retained_workspace(
+            &home,
+            Path::new(&continuation.execution_root),
+            &continuation.reexecuted_steps,
+        );
+        let available = match selected {
+            useful_execution::RetainedWorkspace::Ready => missing_anchor.is_none(),
+            useful_execution::RetainedWorkspace::NeedsExecutionRoot {
+                needs_starting_source: false,
+            } => missing_anchor.is_some() || root.uses_recreated_anchor(),
+            _ => false,
+        };
+        if !available {
+            return Err(AssignmentDecline::RunnerUnable(
+                RunnerUnableReason::RetainedWorkspaceUnavailable,
+            )
+            .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable"));
+        }
         // Only a GitHub project's first attempt records its origin. The workspace's own
         // remotes are not read: a step may have rewritten or added them.
         let origin = super::super::tree_run::recorded_origin(creator).map_err(|error| {
@@ -1547,12 +1623,38 @@ impl TreeAdmission<'_> {
             );
             environment_unavailable()
         })?;
+        if let Some(anchor) = missing_anchor {
+            if self.materialize_workspace_source(root)? != origin {
+                self.runtime.preparation_failure(
+                    offer,
+                    "continuation_tree_origin",
+                    "source_origin_mismatch",
+                );
+                return Err(environment_unavailable());
+            }
+            anchor.install(root).map_err(|_| {
+                self.runtime.preparation_failure(
+                    offer,
+                    "continuation_retained_claim",
+                    "anchor_ownership_unproven",
+                );
+                AssignmentDecline::RunnerUnable(RunnerUnableReason::OwnershipUnproven)
+            })?;
+        }
+        self.runtime.report_continuation_ready(
+            offer,
+            continuation,
+            root,
+            self.deadline,
+            self.cancellation,
+            self.sleeper.as_ref(),
+        )?;
         let run = super::super::tree_run::adopt(
             self.tree_run,
             &super::super::tree_run::TreeAdoption {
                 attempt_id: &offer.attempt_id,
                 assignment_id: &offer.assignment_id,
-                home: &super::super::tree_run::tree_home(creator),
+                home: &home,
                 private: &root.private,
                 environment: &self.runtime.command_environment,
                 execution_spec: &offer.execution_spec,
@@ -1564,6 +1666,6 @@ impl TreeAdmission<'_> {
         if let Some(origin) = origin {
             self.install_relay(root, origin)?;
         }
-        Ok(run)
+        self.with_repair_workspace(run, root)
     }
 }

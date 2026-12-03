@@ -12,8 +12,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::admission::{
-    CancellationReason, CancellationSource, EnvironmentSnapshot, HarnessLoginOutcome,
-    StepCredentialOutcome, StepCredentialRequest,
+    CancellationReason, CancellationSource, EnvironmentSnapshot, FailedStepCredential,
+    HarnessLoginOutcome, StepCredentialRequest,
 };
 use super::agent_diagnostics::AgentDiagnosticSession;
 use super::cancellation::CancellationFlag;
@@ -1006,6 +1006,14 @@ pub(crate) struct HarnessFailureDiagnostic {
     pub(crate) resets_at: Option<u64>,
 }
 
+pub(crate) use super::wait::CredentialWaitReason as CredentialFailureReason;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CredentialFailure {
+    pub(crate) reason: CredentialFailureReason,
+    pub(crate) resets_at: Option<u64>,
+}
+
 impl HarnessFailureDiagnostic {
     pub(crate) fn from_code(code: &str, http_status: Option<u16>) -> Self {
         let harness_error = match code {
@@ -1146,6 +1154,7 @@ pub(crate) enum AgentProtocolRejectionProfile {
 pub struct AgentFailure {
     cause: AgentFailureCause,
     protocol_rejection: Option<Box<AgentProtocolRejectionDiagnostic>>,
+    pub(crate) failed_credential: Option<Box<FailedStepCredential>>,
 }
 
 impl AgentFailure {
@@ -1153,6 +1162,7 @@ impl AgentFailure {
         Self {
             cause,
             protocol_rejection: None,
+            failed_credential: None,
         }
     }
 
@@ -1163,6 +1173,7 @@ impl AgentFailure {
         Self {
             cause,
             protocol_rejection: Some(Box::new(protocol_rejection)),
+            failed_credential: None,
         }
     }
 
@@ -1176,6 +1187,22 @@ impl AgentFailure {
 }
 
 impl AgentFailureCause {
+    pub(crate) fn credential_failure(&self) -> Option<CredentialFailure> {
+        let Self::HarnessFailed { detail } = self else {
+            return None;
+        };
+        let diagnostic = detail.diagnostic()?;
+        let (reason, resets_at) = match (diagnostic.harness_error, diagnostic.resets_at) {
+            (Some("unauthorized"), _) => (CredentialFailureReason::Refused, None),
+            (Some("usage_limit_exceeded"), resets_at)
+            | (Some("rate_limited"), resets_at @ Some(_)) => {
+                (CredentialFailureReason::Exhausted, resets_at)
+            }
+            _ => return None,
+        };
+        Some(CredentialFailure { reason, resets_at })
+    }
+
     pub(crate) fn start_failure(stage: &'static str, error: impl std::fmt::Display) -> Self {
         Self::HarnessStartFailed {
             stage,
@@ -1235,38 +1262,45 @@ pub enum AgentOutcome {
 }
 
 impl AgentOutcome {
-    /// What this outcome says of the login the invocation's harness received: accepted when
-    /// the invocation succeeded, refused when it failed with the harness error class
-    /// `unauthorized`, and nothing for any other failure or a cancellation.
+    /// What this outcome says of the login the invocation's harness received.
+    /// A failed invocation uses the same classification as a credential wait.
     pub(crate) fn harness_login_outcome(&self) -> Option<HarnessLoginOutcome> {
-        match self.step_credential_outcome() {
-            StepCredentialOutcome::Accepted => Some(HarnessLoginOutcome::Accepted),
-            StepCredentialOutcome::Refused => Some(HarnessLoginOutcome::Refused),
-            StepCredentialOutcome::Exhausted { .. } | StepCredentialOutcome::Other => None,
+        match self {
+            Self::Completed(_) => Some(HarnessLoginOutcome::Accepted),
+            Self::Failed(failure) => {
+                failure
+                    .cause()
+                    .credential_failure()
+                    .and_then(|failure| match failure.reason {
+                        CredentialFailureReason::Refused => Some(HarnessLoginOutcome::Refused),
+                        CredentialFailureReason::Exhausted => {
+                            Some(HarnessLoginOutcome::Exhausted {
+                                resets_at: failure.resets_at,
+                            })
+                        }
+                        _ => None,
+                    })
+            }
+            Self::Cancelled { .. } => None,
         }
     }
 
-    pub(super) fn step_credential_outcome(&self) -> StepCredentialOutcome {
-        let diagnostic = match self {
-            Self::Completed(_) => return StepCredentialOutcome::Accepted,
-            Self::Failed(failure) => match failure.cause() {
-                AgentFailureCause::HarnessFailed { detail } => detail.diagnostic(),
-                _ => None,
-            },
-            Self::Cancelled { .. } => None,
-        };
-        match diagnostic {
-            Some(HarnessFailureDiagnostic {
-                harness_error: Some("unauthorized"),
-                ..
-            }) => StepCredentialOutcome::Refused,
-            Some(HarnessFailureDiagnostic {
-                harness_error: Some("usage_limit_exceeded" | "billing_error"),
-                resets_at,
-                ..
-            }) => StepCredentialOutcome::Exhausted { resets_at },
-            _ => StepCredentialOutcome::Other,
+    /// What this outcome says of an API key its harness received. A billing error reports
+    /// exhaustion; a rate limit says nothing of the key.
+    pub(crate) fn api_key_outcome(&self) -> Option<HarnessLoginOutcome> {
+        if let Self::Failed(failure) = self
+            && let AgentFailureCause::HarnessFailed { detail } = failure.cause()
+            && let Some(diagnostic) = detail.diagnostic()
+        {
+            match diagnostic.harness_error {
+                Some("billing_error") => {
+                    return Some(HarnessLoginOutcome::Exhausted { resets_at: None });
+                }
+                Some("rate_limited") => return None,
+                _ => {}
+            }
         }
+        self.harness_login_outcome()
     }
 }
 

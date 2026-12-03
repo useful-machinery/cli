@@ -158,27 +158,65 @@ impl GrantApi {
     }
 
     /// Starts a consent that creates the identity link and the grant together at the provider
-    /// its wire name names.
-    pub fn start(&self, provider: &str, key: &str) -> Result<GrantSession, GrantFailure> {
+    /// its wire name names, within the organization that owns it when scoped.
+    pub fn start(
+        &self,
+        provider: &str,
+        organization_id: Option<&str>,
+        key: &str,
+    ) -> Result<GrantSession, GrantFailure> {
+        let mut request = models::CreateProviderCredentialSessionRequest::new(provider.to_owned());
+        request.organization = organization_id.map(str::to_owned);
         let session = apis::principals_api::create_provider_credential_session(
             &self.configuration,
             key,
-            models::CreateProviderCredentialSessionRequest::new(provider.to_owned()),
+            request,
             Some(PROVIDER_VOCABULARY),
         )
         .map_err(classify_error)?;
         let session = validate_session(session, None)?;
-        if session.provider != provider {
+        if session.provider != provider || session.organization_id.as_deref() != organization_id {
             return Err(invalid());
         }
         Ok(session)
+    }
+
+    /// Starts an owner's consent to create or replace the organization's OAuth credential.
+    pub fn start_designated(
+        &self,
+        organization: &str,
+        provider: &str,
+        provider_organization: Option<&str>,
+        audience: models::OrganizationProviderCredentialAudience,
+        key: &str,
+    ) -> Result<GrantSession, GrantFailure> {
+        let session = apis::organizations_api::create_organization_provider_credential_session(
+            &self.configuration,
+            organization,
+            key,
+            models::CreateOrganizationProviderCredentialSessionRequest::new(
+                provider.to_owned(),
+                audience,
+            ),
+        )
+        .map_err(classify_error)?;
+        if session.provider != provider
+            || session.organization_id.as_deref() != provider_organization
+            || session.audience != Some(audience)
+            || session.designated_organization_id.is_none()
+            || (useful_support::valid_typed_id(organization, "org_")
+                && session.designated_organization_id.as_deref() != Some(organization))
+        {
+            return Err(invalid());
+        }
+        validate_session(session, None)
     }
 
     // The generated GET discards response headers on errors. Observe the same generated
     // model through its configured client so Retry-After survives rate-limited polling.
     pub fn session(&self, id: &str) -> Result<GrantSession, GrantFailure> {
         let endpoint = format!(
-            "{}/v1/me/provider-credential-sessions/{}",
+            "{}/v2/me/provider-credential-sessions/{}",
             self.configuration.base_path.trim_end_matches('/'),
             apis::urlencode(id)
         );
@@ -222,10 +260,46 @@ impl Drop for GrantApi {
     }
 }
 
-fn valid_grant(value: &Grant) -> bool {
-    useful_support::valid_typed_id(&value.id, "pgr_")
+pub(crate) fn valid_organization_owner(
+    owner: models::CredentialOwner,
+    audience: models::CredentialAudience,
+    identity_id: Option<&str>,
+    connected_by: Option<&str>,
+    connected_at: Option<&str>,
+    subject: Option<&str>,
+) -> bool {
+    owner == models::CredentialOwner::CredentialOwnerOrganization
+        && matches!(
+            audience,
+            models::CredentialAudience::CredentialAudienceAppRuns
+                | models::CredentialAudience::CredentialAudienceAllRuns
+        )
+        && identity_id.is_none()
+        && connected_by.is_some_and(|id| useful_support::valid_typed_id(id, "prn_"))
+        && connected_at.is_some_and(|time| !time.is_empty())
+        && subject.is_some_and(|subject| !subject.is_empty())
+}
+
+fn valid_grant(value: &Grant, designated: bool) -> bool {
+    let matches_owner = if designated {
+        valid_organization_owner(
+            value.owner,
+            value.audience,
+            value.identity_id.as_deref(),
+            value.connected_by.as_deref(),
+            value.connected_at.as_deref(),
+            value.subject.as_deref(),
+        )
+    } else {
+        value.owner == models::CredentialOwner::CredentialOwnerMember
+            && value
+                .identity_id
+                .as_deref()
+                .is_some_and(|id| useful_support::valid_typed_id(id, "idn_"))
+    };
+    matches_owner
+        && useful_support::valid_typed_id(&value.id, "pgr_")
         && oauth_provider(&value.provider)
-        && useful_support::valid_typed_id(&value.identity_id, "idn_")
         && !value.created_at.is_empty()
         && [
             &value.last_used_at,
@@ -249,9 +323,27 @@ fn valid_use(value: &GrantUse, grant_id: &str) -> bool {
 fn validate_session(value: GrantSession, id: Option<&str>) -> Result<GrantSession, GrantFailure> {
     let pending = value.status == GrantSessionStatus::ProviderCredentialSessionStatusPending;
     let completed = value.status == GrantSessionStatus::ProviderCredentialSessionStatusCompleted;
+    let designated = match (&value.designated_organization_id, value.audience) {
+        (None, None) => false,
+        (Some(organization), Some(_))
+            if useful_support::valid_typed_id(organization, "org_")
+                && value.identity_id.is_none()
+                && value
+                    .organization_id
+                    .as_ref()
+                    .is_none_or(|id| id == organization) =>
+        {
+            true
+        }
+        _ => return Err(invalid()),
+    };
     if !useful_support::valid_typed_id(&value.id, "pgs_")
         || id.is_some_and(|id| value.id != id)
         || !oauth_provider(&value.provider)
+        || value
+            .organization_id
+            .as_deref()
+            .is_some_and(|id| !useful_support::valid_typed_id(id, "org_"))
         || value.created_at.is_empty()
         || value.expires_at.is_empty()
         || (!pending && value.authorization_url.is_some())
@@ -260,10 +352,14 @@ fn validate_session(value: GrantSession, id: Option<&str>) -> Result<GrantSessio
             .authorization_url
             .as_deref()
             .is_some_and(|url| !valid_authorization_url(url))
-        || value
-            .result_credential
-            .as_deref()
-            .is_some_and(|grant| !valid_grant(grant))
+        || value.result_credential.as_deref().is_some_and(|grant| {
+            !valid_grant(grant, designated)
+                || grant.organization_id != value.organization_id
+                || (designated
+                    && (grant.provider != value.provider
+                        || value.audience.map(models::CredentialAudience::from)
+                            != Some(grant.audience)))
+        })
     {
         return Err(invalid());
     }
@@ -314,7 +410,7 @@ mod tests {
         let request = server.finish_one();
         assert!(
             request.starts_with(
-                "GET /api/v1/me/provider-credential-sessions/pgs_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 "
+                "GET /api/v2/me/provider-credential-sessions/pgs_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 "
             ),
             "{request}"
         );

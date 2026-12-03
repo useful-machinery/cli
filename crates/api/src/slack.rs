@@ -3,7 +3,7 @@ use reqwest::StatusCode;
 
 use super::generated::{
     apis,
-    apis::{integrations_api, organizations_api},
+    apis::{integrations_api, principals_api},
     models,
 };
 use super::http_client::zeroize_generated_bearer_access_token;
@@ -13,6 +13,8 @@ use super::resource::{
 };
 use super::{HttpTransportPolicy, UnreachableCategory, generated_api_request, problem};
 
+pub type NotificationSettings = models::CurrentPrincipalNotificationSettings;
+pub type NotificationSettingsList = models::CurrentPrincipalNotificationSettingsList;
 pub type SlackSession = models::SlackAuthorizationSession;
 pub type SlackConnection = models::SlackIntegration;
 pub type SlackConnectionList = models::SlackIntegrationList;
@@ -152,10 +154,17 @@ impl SlackApi {
         Ok(Self { configuration })
     }
 
-    pub fn notification_setting(&self, organization: &str) -> Result<bool, SlackFailure> {
-        organizations_api::get_slack_notification_setting(&self.configuration, organization)
-            .map(|setting| setting.enabled)
-            .map_err(|error| classify_problem_error(error, NOTIFICATION_PROBLEMS))
+    pub fn notification_settings(
+        &self,
+        limit: Option<i32>,
+        cursor: Option<&str>,
+    ) -> Result<NotificationSettingsList, SlackFailure> {
+        principals_api::list_current_principal_notification_settings(
+            &self.configuration,
+            limit,
+            cursor,
+        )
+        .map_err(|error| classify_problem_error(error, NOTIFICATION_PROBLEMS))
     }
 
     pub fn set_notification_setting(
@@ -164,7 +173,7 @@ impl SlackApi {
         key: &str,
         enabled: bool,
     ) -> Result<bool, SlackFailure> {
-        let setting = organizations_api::set_slack_notification_setting(
+        let setting = principals_api::set_current_principal_slack_notification_setting(
             &self.configuration,
             organization,
             key,

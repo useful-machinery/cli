@@ -948,6 +948,30 @@ fn input_failure(
 }
 
 // Decode strictly before session acquisition; a 64-KiB cap also bounds standard input.
+/// The lifecycle event types a subscription may select. A selection lists each at most once.
+const EVENT_TYPES: [&str; 20] = [
+    "run.queued",
+    "run.started",
+    "run.succeeded",
+    "run.failed",
+    "run.cancelled",
+    "run.interrupted",
+    "run.runner_unreachable",
+    "run.rejected",
+    "step.started",
+    "step.succeeded",
+    "step.failed",
+    "step.skipped",
+    "step.cancelled",
+    "step.blocked",
+    "step.not_run",
+    "publication.published",
+    "publication.no_changes",
+    "publication.already_merged",
+    "publication.failed",
+    "publication.unavailable",
+];
+
 fn acquire(path: &Path, patch: bool, credential_stdin: bool) -> anyhow::Result<Map<String, Value>> {
     if path == Path::new("-") && credential_stdin {
         return Err(anyhow!(
@@ -1015,7 +1039,7 @@ fn acquire(path: &Path, patch: bool, credential_stdin: bool) -> anyhow::Result<M
         }
     }
     for (field, maximum, nonempty) in [
-        ("eventTypes", 14, true),
+        ("eventTypes", EVENT_TYPES.len(), true),
         ("workflowPaths", 64, true),
         ("steps", 64, true),
         ("contextKeys", 32, false),
@@ -1053,29 +1077,7 @@ fn acquire(path: &Path, patch: bool, credential_stdin: bool) -> anyhow::Result<M
                     }
                 }
                 "eventTypes" => {
-                    if ![
-                        "run.queued",
-                        "run.started",
-                        "run.succeeded",
-                        "run.failed",
-                        "run.cancelled",
-                        "run.interrupted",
-                        "run.rejected",
-                        "step.started",
-                        "step.succeeded",
-                        "step.failed",
-                        "step.skipped",
-                        "step.cancelled",
-                        "step.blocked",
-                        "step.not_run",
-                        "publication.published",
-                        "publication.no_changes",
-                        "publication.already_merged",
-                        "publication.failed",
-                        "publication.unavailable",
-                    ]
-                    .contains(&entry.as_str().unwrap_or(""))
-                    {
+                    if !EVENT_TYPES.contains(&entry.as_str().unwrap_or("")) {
                         return Err(anyhow!("error: invalid event type"));
                     }
                 }
@@ -1126,4 +1128,40 @@ fn valid_secret(encoded: &str) -> bool {
 
 fn short(value: Option<&str>) -> bool {
     value.is_some_and(|s| !s.is_empty() && s.len() <= 64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EVENT_TYPES, acquire};
+    use serde_json::json;
+
+    #[test]
+    fn every_event_type_is_one_selection() -> anyhow::Result<()> {
+        let config = tempfile::NamedTempFile::new()?;
+        let selection = json!(EVENT_TYPES);
+        let document =
+            json!({"url": "https://receiver.example.test/events", "eventTypes": selection});
+        std::fs::write(config.path(), serde_json::to_vec(&document)?)?;
+        let parsed = acquire(config.path(), false, false)?;
+        assert_eq!(parsed.get("eventTypes"), Some(&selection));
+        Ok(())
+    }
+
+    #[test]
+    fn runner_unreachable_is_a_create_and_update_selection() -> anyhow::Result<()> {
+        let config = tempfile::NamedTempFile::new()?;
+        let selection = json!(["run.runner_unreachable"]);
+        for (patch, document) in [
+            (
+                false,
+                json!({"url": "https://receiver.example.test/events", "eventTypes": selection}),
+            ),
+            (true, json!({"eventTypes": selection})),
+        ] {
+            std::fs::write(config.path(), serde_json::to_vec(&document)?)?;
+            let parsed = acquire(config.path(), patch, false)?;
+            assert_eq!(parsed.get("eventTypes"), Some(&selection));
+        }
+        Ok(())
+    }
 }

@@ -13,7 +13,6 @@ use super::workflow_definition::Home;
 use super::workflow_run::{
     INHERITED_SOURCE_COMMIT, TreeBundle, assert_run_view_accepts, given_source_revision,
     isolated_command, progress_records, result_step, run_record, source_revision_options,
-    workflow_run_schema,
 };
 use super::workflow_run_control::{
     attempt_result, control_command, failed_stage_line, plain_status, summary_row,
@@ -120,14 +119,15 @@ steps:
 /// `done` after that.
 const NESTED_TREE_PROGRAM: &str = "#!/bin/sh
 set -eu
+fixture=.
 stage=$1
 part=-
 if [ -f \"${USEFUL_STEP_INPUTS:-}/values/part\" ]; then
   part=$(cat \"$USEFUL_STEP_INPUTS/values/part\")
 fi
-printf '%s %s\\n' \"$stage\" \"$part\" >> stages.log
-printf 'visible=%s hidden=%s\\n' \"${NESTED_VISIBLE-unset}\" \"${NESTED_HIDDEN-unset}\" >> \"seen-$stage-$part\"
-printf '%s\\n' \"${USEFUL_SOURCE_COMMIT_OID-unset}\" \"${USEFUL_SOURCE_BRANCH-unset}\" \"${USEFUL_WORKFLOW_SOURCE_BRANCH-unset}\" \"${USEFUL_WORKFLOW_SOURCE_COMMIT_OID-unset}\" >> \"source-$stage-$part\"
+printf '%s %s\\n' \"$stage\" \"$part\" >> \"$fixture/stages.log\"
+printf 'visible=%s hidden=%s\\n' \"${NESTED_VISIBLE-unset}\" \"${NESTED_HIDDEN-unset}\" >> \"$fixture/seen-$stage-$part\"
+printf '%s\\n' \"${USEFUL_SOURCE_COMMIT_OID-unset}\" \"${USEFUL_SOURCE_BRANCH-unset}\" \"${USEFUL_WORKFLOW_SOURCE_BRANCH-unset}\" \"${USEFUL_WORKFLOW_SOURCE_COMMIT_OID-unset}\" >> \"$fixture/source-$stage-$part\"
 case $stage in
   work) printf worked ;;
   check) if [ -e \"checked-$part\" ]; then printf done; else : > \"checked-$part\"; printf again; fi ;;
@@ -532,6 +532,73 @@ finalizers:
     }
 }
 
+// SC-SECRET-1
+#[test]
+fn a_stage_that_narrows_its_secrets_reads_only_the_keys_it_keeps() {
+    let command = |file: &str| {
+        format!(
+            r#"    command:
+      argv: [sh, -c, 'printf "%s %s %s" "${{DEPLOY_KEY-unset}}" "${{DEPLOY_KEY_FILE-unset}}" "${{NOTIFY_TOKEN-unset}}" > {file}.txt']
+"#
+        )
+    };
+    let bundle = TreeBundle::new(&format!(
+        r#"schemaVersion: 1
+environmentPassthrough: [DEPLOY_KEY]
+requires:
+  secrets: {{DEPLOY_KEY: {{}}, NOTIFY_TOKEN: {{}}}}
+steps:
+  stage:
+    kind: workflow
+    workflow: stage.yaml
+    on:
+      succeeded: exit.succeeded
+      failed: exit.failed
+finalizers:
+  observe:
+    when: [succeeded]
+    kind: cmd
+{}"#,
+        command("root")
+    ));
+    bundle.write_source(
+        "stage.yaml",
+        &format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [DEPLOY_KEY]
+requires: {{secrets: {{NOTIFY_TOKEN: {{}}}}}}
+steps:
+  observe:
+    kind: cmd
+{}"#,
+            command("stage")
+        ),
+    );
+
+    let output = isolated_command(&bundle.args(&bundle.result("secret-environment")))
+        .env("DEPLOY_KEY", "local-deploy-key")
+        .env("DEPLOY_KEY_FILE", "/local/deploy-key")
+        .env("NOTIFY_TOKEN", "local-notify-token")
+        .output()
+        .unwrap();
+    let terminal = completed(&output);
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+
+    for (file, expected) in [
+        (
+            "root",
+            "local-deploy-key /local/deploy-key local-notify-token",
+        ),
+        ("stage", "unset unset local-notify-token"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(bundle.execution_root().join(format!("{file}.txt"))).unwrap(),
+            expected,
+            "{file}.yaml"
+        );
+    }
+}
+
 /// The nested workflow of the asking tree: `ask` waits for answers when it is blocked, and
 /// `work` after it waits for a repair when it fails; each wait continues at its own step.
 pub(super) const ASKING_TREE_PART: &str = "schemaVersion: 1
@@ -571,7 +638,12 @@ steps:
 /// A stage that runs `nested-step NAME VERDICT` for its `part`. `ask` and `prepareChange`
 /// take answers and export questions and a summary. `applyDecision` takes answers and the
 /// draft. `work` runs `prep` before `decide`.
-fn asking_tree_stage(name: &str, outcomes: &str, verdict: &str) -> String {
+fn asking_tree_stage(
+    name: &str,
+    outcomes: &str,
+    verdict: &str,
+    separate_workspace: bool,
+) -> String {
     let answers = "  answers:\n    kind: json\n    optional: true\n";
     let mapped_answers = "      answers:\n        ref: inputs.answers\n";
     let (inputs, mapped, prep, exported) = match name {
@@ -596,6 +668,11 @@ fn asking_tree_stage(name: &str, outcomes: &str, verdict: &str) -> String {
         _ => (String::new(), String::new(), "", ""),
     };
     let decide = if prep.is_empty() { "  decide:\n" } else { "" };
+    let workspace = if separate_workspace {
+        "    workspace: new\n"
+    } else {
+        ""
+    };
     format!(
         "schemaVersion: 1
 inputs:
@@ -607,7 +684,7 @@ outcome:
   onFailure: failed
 steps:
 {prep}{decide}    kind: cmd
-    inputs:
+{workspace}    inputs:
       part:
         ref: inputs.part
 {mapped}    command:
@@ -629,35 +706,36 @@ steps:
 /// the part. The question comes from `question-NAME-PART` when that file exists.
 const ASKING_TREE_PROGRAM: &str = "#!/bin/sh
 set -eu
+fixture=.
 stage=$1
 part=-
 if [ -f \"${USEFUL_STEP_INPUTS:-}/values/part\" ]; then
   part=$(cat \"$USEFUL_STEP_INPUTS/values/part\")
 fi
-printf '%s %s\\n' \"$stage\" \"$part\" >> stages.log
+printf '%s %s\\n' \"$stage\" \"$part\" >> \"$fixture/stages.log\"
 if [ -f \"${USEFUL_STEP_INPUTS:-}/values/answers\" ]; then
   answers=$(cat \"$USEFUL_STEP_INPUTS/values/answers\")
   if [ \"$answers\" != null ]; then
-    printf '%s' \"$answers\" > \"answers-$stage-$part\"
+    printf '%s' \"$answers\" > \"$fixture/answers-$stage-$part\"
   fi
 fi
 if [ -f \"${USEFUL_STEP_INPUTS:-}/values/draft\" ]; then
-  cat \"$USEFUL_STEP_INPUTS/values/draft\" > \"draft-$stage-$part\"
+  cat \"$USEFUL_STEP_INPUTS/values/draft\" > \"$fixture/draft-$stage-$part\"
 fi
-if [ -e \"hold-$stage-$part\" ]; then
-  : > \"held-$stage-$part\"
-  while [ ! -e \"release-$stage-$part\" ]; do sleep 0.1; done
+if [ -e \"$fixture/hold-$stage-$part\" ]; then
+  : > \"$fixture/held-$stage-$part\"
+  while [ ! -e \"$fixture/release-$stage-$part\" ]; do sleep 0.1; done
 fi
-if [ -e \"fail-$stage-$part\" ]; then
+if [ -e \"$fixture/fail-$stage-$part\" ]; then
   exit 1
 fi
-if [ -e \"verdict-$stage-$part\" ]; then
-  cat \"verdict-$stage-$part\" > \"verdict-$stage.txt\"
+if [ -e \"$fixture/verdict-$stage-$part\" ]; then
+  cat \"$fixture/verdict-$stage-$part\" > \"verdict-$stage.txt\"
 else
   printf '%s' \"$2\" > \"verdict-$stage.txt\"
 fi
-if [ -e \"question-$stage-$part\" ]; then
-  cat \"question-$stage-$part\" > questions.txt
+if [ -e \"$fixture/question-$stage-$part\" ]; then
+  cat \"$fixture/question-$stage-$part\" > questions.txt
 else
   printf '1. which way for %s?' \"$part\" > questions.txt
 fi
@@ -667,24 +745,37 @@ printf '%s needs a decision' \"$part\" > summary.txt
 /// `nested-prep` appends `prep PART` to the execution root's `preps.log`.
 const ASKING_TREE_PREP: &str = "#!/bin/sh
 set -eu
-printf 'prep %s\\n' \"$(cat \"$USEFUL_STEP_INPUTS/values/part\")\" >> preps.log
+fixture=.
+printf 'prep %s\\n' \"$(cat \"$USEFUL_STEP_INPUTS/values/part\")\" >> \"$fixture/preps.log\"
 ";
 
 /// The nested tree whose nested workflow is `ASKING_TREE_PART`: `outer` fans out over parts
 /// `a` and `b` into `ask` and then `work`, and `finish` follows.
 pub(super) fn asking_tree() -> TreeBundle {
+    asking_tree_with_workspaces(false)
+}
+
+fn asking_tree_with_workspaces(separate: bool) -> TreeBundle {
     let bundle = nested_tree();
     bundle.write_source("part.yaml", ASKING_TREE_PART);
     bundle.write_source(
         "ask.yaml",
-        &asking_tree_stage("ask", "asked, blocked, failed", "asked"),
+        &asking_tree_stage("ask", "asked, blocked, failed", "asked", separate),
     );
     bundle.write_source(
         "work.yaml",
-        &asking_tree_stage("work", "worked, failed", "worked"),
+        &asking_tree_stage("work", "worked, failed", "worked", separate),
     );
-    bundle.write_program("bin/nested-step", ASKING_TREE_PROGRAM);
-    bundle.write_program("bin/nested-prep", ASKING_TREE_PREP);
+    if separate {
+        install_external_nested_controls(&bundle);
+        bundle.write_fixture_program(
+            "bin/nested-prep",
+            &ASKING_TREE_PREP.replace("fixture=.", "fixture=FIXTURE_DIR"),
+        );
+    } else {
+        bundle.write_program("bin/nested-step", ASKING_TREE_PROGRAM);
+        bundle.write_program("bin/nested-prep", ASKING_TREE_PREP);
+    }
     bundle
 }
 
@@ -726,17 +817,30 @@ steps:
 ";
 
 fn decision_tree() -> TreeBundle {
+    decision_tree_with_workspaces(false)
+}
+
+fn decision_tree_with_workspaces(separate: bool) -> TreeBundle {
     let bundle = nested_tree();
     bundle.write_source("part.yaml", DECISION_TREE_PART);
     bundle.write_source(
         "prepare.yaml",
-        &asking_tree_stage("prepareChange", "prepared, blocked, failed", "prepared"),
+        &asking_tree_stage(
+            "prepareChange",
+            "prepared, blocked, failed",
+            "prepared",
+            separate,
+        ),
     );
     bundle.write_source(
         "decision.yaml",
-        &asking_tree_stage("applyDecision", "applied, failed", "applied"),
+        &asking_tree_stage("applyDecision", "applied, failed", "applied", separate),
     );
-    bundle.write_program("bin/nested-step", ASKING_TREE_PROGRAM);
+    if separate {
+        install_external_nested_controls(&bundle);
+    } else {
+        bundle.write_program("bin/nested-step", ASKING_TREE_PROGRAM);
+    }
     bundle
 }
 
@@ -1230,8 +1334,11 @@ fn last_document(output: &std::process::Output) -> serde_json::Value {
 /// The asking tree's run whose element 2 waits for answers at `[outer, {item: 2}, ask]`,
 /// with its one question answered.
 fn answered_nested_run(bundle: &TreeBundle, name: &str) -> std::path::PathBuf {
-    let execution = bundle.execution_root();
-    fs::write(execution.join("verdict-ask-b"), "blocked").unwrap();
+    answered_nested_run_at(bundle, bundle.execution_root(), name)
+}
+
+fn answered_nested_run_at(bundle: &TreeBundle, fixture: &Path, name: &str) -> PathBuf {
+    fs::write(fixture.join("verdict-ask-b"), "blocked").unwrap();
     assert_eq!(
         completed(&create_nested(bundle, name))["outcome"],
         "waiting"
@@ -1408,16 +1515,16 @@ fn retry_nested_repair(
 }
 
 #[test]
-fn a_carried_release_wait_restarts_the_nested_run_only_on_handover() {
+fn a_carried_release_wait_reuses_the_nested_run_in_place_and_on_handover() {
     let bundle = nested_repair_tree(Some("new"), Some("release"));
     let home = Home::new();
     let base = bundle.execution_root().parent().unwrap();
     let new_root = base.join("handover");
     fs::create_dir(&new_root).unwrap();
-    let permitted = serde_json::json!({"permitted": true});
+    let release = serde_json::json!({"resumesFrom": "outer"});
 
     let counter = base.join("handover-calls");
-    let run = nested_repair_wait(&bundle, &home, &counter, Some(permitted.clone()));
+    let run = nested_repair_wait(&bundle, &home, &counter, Some(release.clone()));
     chained(&retry_nested_repair(
         &home,
         &run,
@@ -1425,14 +1532,12 @@ fn a_carried_release_wait_restarts_the_nested_run_only_on_handover() {
         &["--execution-root", new_root.to_str().unwrap(), "--handover"],
     ));
     assert_eq!(run_record(&run)["outcome"], "landed");
-    assert_eq!(
-        ordinals_of(&run.join("children/outer")),
-        ["000001", "000002"]
-    );
-    assert_eq!(fs::read_to_string(&counter).unwrap(), "prepare\nprepare\n");
+    assert_eq!(ordinals_of(&run.join("children/outer")), ["000001"]);
+    assert_eq!(attempt_count(&run.join("children/outer/000001")), 2);
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "prepare\n");
 
     let counter = base.join("in-place-calls");
-    let run = nested_repair_wait(&bundle, &home, &counter, Some(permitted));
+    let run = nested_repair_wait(&bundle, &home, &counter, Some(release));
     chained(&retry_nested_repair(&home, &run, &counter, &[]));
     assert_eq!(run_record(&run)["outcome"], "landed");
     assert_eq!(ordinals_of(&run.join("children/outer")), ["000001"]);
@@ -1441,7 +1546,7 @@ fn a_carried_release_wait_restarts_the_nested_run_only_on_handover() {
 }
 
 #[test]
-fn a_carried_release_wait_names_the_nested_step_that_needs_the_execution_root() {
+fn handover_reuses_a_carried_release_wait_that_uses_the_execution_root() {
     let bundle = nested_repair_tree(None, Some("release"));
     let home = Home::new();
     let base = bundle.execution_root().parent().unwrap();
@@ -1452,10 +1557,7 @@ fn a_carried_release_wait_names_the_nested_step_that_needs_the_execution_root() 
         &bundle,
         &home,
         &counter,
-        Some(serde_json::json!({
-            "permitted": false,
-            "executionRootSteps": [{"id": "outer", "child": "work.build"}]
-        })),
+        Some(serde_json::json!({"resumesFrom": "outer"})),
     );
     let output = retry_nested_repair(
         &home,
@@ -1463,16 +1565,10 @@ fn a_carried_release_wait_names_the_nested_step_that_needs_the_execution_root() 
         &counter,
         &["--execution-root", new_root.to_str().unwrap(), "--handover"],
     );
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(workflow_run_schema().is_valid(&result), "{result}");
-    assert_eq!(result["outcome"], "rejected", "{result}");
-    assert_eq!(result["phase"], "continuation", "{result}");
-    assert!(result["diagnostics"].as_array().unwrap().iter().any(|diagnostic|
-        diagnostic["code"] == "handover_execution_root_required"
-            && diagnostic["location"] == serde_json::json!({"kind": "execution_root_step", "id": "outer", "child": "work.build"})
-    ), "{result}");
+    chained(&output);
+    assert_eq!(run_record(&run)["outcome"], "landed");
     assert_eq!(ordinals_of(&run.join("children/outer")), ["000001"]);
+    assert_eq!(attempt_count(&run.join("children/outer/000001")), 2);
     assert_eq!(fs::read_to_string(counter).unwrap(), "prepare\n");
 }
 
@@ -1489,14 +1585,14 @@ fn a_carried_wait_without_runner_release_has_no_release_judgment() {
 // succeeded `prep` inherited, until the root exits with its outcome.
 #[test]
 fn a_carried_wait_continues_its_nested_run_in_place() {
-    let bundle = asking_tree();
-    let execution = bundle.execution_root().to_owned();
-    let run = answered_nested_run(&bundle, "walkthrough");
+    let bundle = asking_tree_with_workspaces(true);
+    let fixture = bundle.fixture_dir();
+    let run = answered_nested_run_at(&bundle, &fixture, "walkthrough");
     let nested = nested_run(&run, 2);
     assert_eq!(attempt_count(&nested), 1);
 
-    fs::remove_file(execution.join("verdict-ask-b")).unwrap();
-    fs::write(execution.join("fail-work-b"), "").unwrap();
+    fs::remove_file(fixture.join("verdict-ask-b")).unwrap();
+    fs::write(fixture.join("fail-work-b"), "").unwrap();
     let terminal = completed(&super::workflow_continue::resume(&run));
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
 
@@ -1511,12 +1607,12 @@ fn a_carried_wait_continues_its_nested_run_in_place() {
         "{resumed}"
     );
     assert_eq!(
-        read_json(&execution.join("answers-ask-b")),
+        read_json(&fixture.join("answers-ask-b")),
         serde_json::json!({"1": "left"})
     );
-    assert!(!execution.join("answers-ask-a").exists());
+    assert!(!fixture.join("answers-ask-a").exists());
     assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
+        fs::read_to_string(fixture.join("stages.log")).unwrap(),
         "ask a\nwork a\nask b\nask b\nwork b\n"
     );
     assert_eq!(
@@ -1538,7 +1634,7 @@ fn a_carried_wait_continues_its_nested_run_in_place() {
     assert_eq!(nested_wait["step"], serde_json::json!(["work"]));
 
     // The retry continues the failed stage in place; `prep` is not run again.
-    fs::remove_file(execution.join("fail-work-b")).unwrap();
+    fs::remove_file(fixture.join("fail-work-b")).unwrap();
     let output = super::workflow_run_control::run_control(None, "retry", &run, &[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let terminal = last_document(&output);
@@ -1573,11 +1669,11 @@ fn a_carried_wait_continues_its_nested_run_in_place() {
         "{stage_result}"
     );
     assert_eq!(
-        fs::read_to_string(execution.join("preps.log")).unwrap(),
+        fs::read_to_string(fixture.join("preps.log")).unwrap(),
         "prep a\nprep b\n"
     );
     assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
+        fs::read_to_string(fixture.join("stages.log")).unwrap(),
         "ask a\nwork a\nask b\nask b\nwork b\nwork b\nfinish -\n"
     );
 }
@@ -1587,9 +1683,9 @@ fn a_carried_wait_continues_its_nested_run_in_place() {
 // starts a new decision stage while preserving the failed stage's record.
 #[test]
 fn a_carried_wait_continues_its_nested_run_at_another_step() {
-    let bundle = decision_tree();
-    let execution = bundle.execution_root();
-    fs::write(execution.join("verdict-prepareChange-b"), "blocked").unwrap();
+    let bundle = decision_tree_with_workspaces(true);
+    let fixture = bundle.fixture_dir();
+    fs::write(fixture.join("verdict-prepareChange-b"), "blocked").unwrap();
     let terminal = completed(&create_nested(&bundle, "decision"));
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
     let run = fs::canonicalize(bundle.result("decision")).unwrap();
@@ -1605,7 +1701,7 @@ fn a_carried_wait_continues_its_nested_run_at_another_step() {
     assert_eq!(wait["nestedThen"], "applyDecision", "{wait}");
     assert_eq!(nested_wait["then"], "applyDecision", "{nested_wait}");
 
-    fs::write(execution.join("fail-applyDecision-b"), "").unwrap();
+    fs::write(fixture.join("fail-applyDecision-b"), "").unwrap();
     let answer = super::workflow_run_control::run_control(
         None,
         "answer",
@@ -1626,18 +1722,18 @@ fn a_carried_wait_continues_its_nested_run_at_another_step() {
         "{resumed}"
     );
     assert_eq!(
-        read_json(&execution.join("answers-applyDecision-b")),
+        read_json(&fixture.join("answers-applyDecision-b")),
         serde_json::json!({"1": "left"})
     );
     assert_eq!(
-        fs::read_to_string(execution.join("draft-applyDecision-b")).unwrap(),
+        fs::read_to_string(fixture.join("draft-applyDecision-b")).unwrap(),
         "b needs a decision"
     );
     for stage in ["prepareChange-a", "prepareChange-b", "applyDecision-a"] {
-        assert!(!execution.join(format!("answers-{stage}")).exists());
+        assert!(!fixture.join(format!("answers-{stage}")).exists());
     }
     assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
+        fs::read_to_string(fixture.join("stages.log")).unwrap(),
         "prepareChange a\napplyDecision a\nprepareChange b\napplyDecision b\n"
     );
 
@@ -1650,8 +1746,8 @@ fn a_carried_wait_continues_its_nested_run_at_another_step() {
     assert_eq!(wait["nestedThen"], "prepareChange", "{wait}");
     assert_eq!(nested_wait["then"], "prepareChange", "{nested_wait}");
 
-    fs::remove_file(execution.join("verdict-prepareChange-b")).unwrap();
-    fs::remove_file(execution.join("fail-applyDecision-b")).unwrap();
+    fs::remove_file(fixture.join("verdict-prepareChange-b")).unwrap();
+    fs::remove_file(fixture.join("fail-applyDecision-b")).unwrap();
     let retry = super::workflow_run_control::run_control(None, "retry", &run, &[]);
     assert_eq!(retry.status.code(), Some(0), "{retry:?}");
     let terminal = last_document(&retry);
@@ -1673,7 +1769,7 @@ fn a_carried_wait_continues_its_nested_run_at_another_step() {
     assert_eq!(run_record(&failed)["outcome"], "failed");
     assert_eq!(run_record(&stage.join("000002"))["outcome"], "applied");
     assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
+        fs::read_to_string(fixture.join("stages.log")).unwrap(),
         "prepareChange a\napplyDecision a\nprepareChange b\napplyDecision b\nprepareChange b\napplyDecision b\nfinish -\n"
     );
 }
@@ -1821,7 +1917,12 @@ fn a_nested_step_that_asks_after_receiving_an_answer_takes_its_own_answer() {
             "      applied: exit.checked\n      blocked:\n        wait: answer\n        then: applyDecision",
         ),
     );
-    let decision = asking_tree_stage("applyDecision", "applied, blocked, failed", "applied");
+    let decision = asking_tree_stage(
+        "applyDecision",
+        "applied, blocked, failed",
+        "applied",
+        false,
+    );
     bundle.write_source(
         "decision.yaml",
         &format!(
@@ -2356,7 +2457,7 @@ fn abandoned_while_held(bundle: &TreeBundle, name: &str, held: &str) -> std::pat
     kill_while_held(
         nested_command(bundle, name),
         &destination,
-        bundle.execution_root(),
+        &bundle.fixture_dir(),
         held,
     );
     let run = fs::canonicalize(&destination).unwrap();
@@ -2365,8 +2466,8 @@ fn abandoned_while_held(bundle: &TreeBundle, name: &str, held: &str) -> std::pat
 }
 
 /// Kills the run command while the named stage holds, then releases the orphaned stage.
-fn kill_while_held(mut command: std::process::Command, run: &Path, execution: &Path, held: &str) {
-    fs::write(execution.join(format!("hold-{held}")), "").unwrap();
+fn kill_while_held(mut command: std::process::Command, run: &Path, fixture: &Path, held: &str) {
+    fs::write(fixture.join(format!("hold-{held}")), "").unwrap();
     let mut live = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2375,13 +2476,30 @@ fn kill_while_held(mut command: std::process::Command, run: &Path, execution: &P
         .unwrap();
     super::poll_until(
         "the nested stage's held step",
-        || execution.join(format!("held-{held}")).exists() && crate::probe_run_ownership(run),
+        || fixture.join(format!("held-{held}")).exists() && crate::probe_run_ownership(run),
         |held| *held,
     );
     live.kill().unwrap();
     assert!(!live.wait().unwrap().success());
-    fs::remove_file(execution.join(format!("hold-{held}"))).unwrap();
-    fs::write(execution.join(format!("release-{held}")), "").unwrap();
+    fs::remove_file(fixture.join(format!("hold-{held}"))).unwrap();
+    fs::write(fixture.join(format!("release-{held}")), "").unwrap();
+}
+
+fn abandoning_asking_tree() -> TreeBundle {
+    let bundle = asking_tree();
+    install_external_nested_controls(&bundle);
+    bundle
+}
+
+fn install_external_nested_controls(bundle: &TreeBundle) {
+    bundle.write_fixture_program(
+        "bin/nested-step",
+        &ASKING_TREE_PROGRAM.replace("fixture=.", "fixture=FIXTURE_DIR"),
+    );
+    bundle.write_fixture_program(
+        "bin/stage",
+        &NESTED_TREE_PROGRAM.replace("fixture=.", "fixture=FIXTURE_DIR"),
+    );
 }
 
 /// `useful workflow run resume RUN --json` of the abandoned `run`, once the killed process's lock
@@ -2400,8 +2518,8 @@ fn resumed_once_abandoned(run: &Path) -> std::process::Output {
 // with its outcome.
 #[test]
 fn resuming_an_abandoned_root_continues_its_running_nested_run_in_place() {
-    let bundle = asking_tree();
-    let execution = bundle.execution_root().to_owned();
+    let bundle = abandoning_asking_tree();
+    let fixture = bundle.fixture_dir();
     let run = abandoned_while_held(&bundle, "abandoned-stage", "work-a");
     assert_eq!(
         run_record(&run)["position"],
@@ -2440,7 +2558,7 @@ fn resuming_an_abandoned_root_continues_its_running_nested_run_in_place() {
     assert_eq!(attempt_count(&stage.join("000001")), 2);
     assert_eq!(ordinals_of(&nested.join("children/ask")), ["000001"]);
     assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
+        fs::read_to_string(fixture.join("stages.log")).unwrap(),
         "ask a\nwork a\nwork a\nask b\nwork b\nfinish -\n"
     );
 }
@@ -2450,9 +2568,9 @@ fn resuming_an_abandoned_root_continues_its_running_nested_run_in_place() {
 // continues that nested run in place.
 #[test]
 fn resuming_an_abandoned_root_enters_the_wait_its_nested_run_recorded() {
-    let bundle = asking_tree();
-    let execution = bundle.execution_root().to_owned();
-    fs::write(execution.join("verdict-ask-b"), "blocked").unwrap();
+    let bundle = abandoning_asking_tree();
+    let fixture = bundle.fixture_dir();
+    fs::write(fixture.join("verdict-ask-b"), "blocked").unwrap();
     let run = abandoned_while_held(&bundle, "abandoned-wait", "ask-b");
     let nested = nested_run(&run, 2);
     // The nested run, resumed on its own, records its wait as it would have before the root;
@@ -2464,10 +2582,7 @@ fn resuming_an_abandoned_root_enters_the_wait_its_nested_run_recorded() {
     assert_eq!(run_record(&run)["state"], "running");
     assert!(!run.join("wait.json").exists());
     let log = "ask a\nwork a\nask b\nask b\n";
-    assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
-        log
-    );
+    assert_eq!(fs::read_to_string(fixture.join("stages.log")).unwrap(), log);
 
     let terminal = completed(&super::workflow_continue::resume(&run));
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
@@ -2490,12 +2605,9 @@ fn resuming_an_abandoned_root_enters_the_wait_its_nested_run_recorded() {
     assert_eq!(attempt_count(&run), 2);
     assert_eq!(attempt_count(&nested), 2);
     assert_eq!(ordinals_of(&run.join("children/outer/000002")), ["000001"]);
-    assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
-        log
-    );
+    assert_eq!(fs::read_to_string(fixture.join("stages.log")).unwrap(), log);
 
-    fs::remove_file(execution.join("verdict-ask-b")).unwrap();
+    fs::remove_file(fixture.join("verdict-ask-b")).unwrap();
     let terminal = completed(&super::workflow_run_control::run_control(
         None,
         "answer",
@@ -2506,11 +2618,11 @@ fn resuming_an_abandoned_root_enters_the_wait_its_nested_run_recorded() {
     assert_eq!(run_record(&run)["outcome"], "landed");
     assert_eq!(attempt_count(&nested), 3);
     assert_eq!(
-        read_json(&execution.join("answers-ask-b")),
+        read_json(&fixture.join("answers-ask-b")),
         serde_json::json!({"1": "left"})
     );
     assert_eq!(
-        fs::read_to_string(execution.join("stages.log")).unwrap(),
+        fs::read_to_string(fixture.join("stages.log")).unwrap(),
         format!("{log}ask b\nwork b\nfinish -\n")
     );
 }
@@ -2794,16 +2906,19 @@ fn withdrawing_a_successor_ends_a_carried_wait_it_imported() {
     assert_eq!(attempt_count(&nested_run(&predecessor, 2)), 1);
 }
 
-// A stage's established workspace belongs to its child run. The next stage starts from
-// the run's execution root.
+// SC-STEPWS-4
 #[test]
-fn a_child_run_keeps_its_own_workspaces_and_the_next_stage_starts_in_the_execution_root() {
+fn a_child_run_keeps_its_own_workspace_and_passes_it_to_the_next_stage() {
     let bundle = TreeBundle::new(
         "schemaVersion: 1
 steps:
   first:
     kind: workflow
     workflow: first.yaml
+    on: {succeeded: isolated, failed: exit.failed}
+  isolated:
+    kind: workflow
+    workflow: isolated.yaml
     on: {succeeded: second, failed: exit.failed}
   second:
     kind: workflow
@@ -2819,6 +2934,22 @@ steps:
     kind: cmd
     workspace: new
     command: {argv: [touch, stage.txt]}
+  skipped:
+    kind: cmd
+    workspace: new
+    dependsOn: [make]
+    condition: {disposition: {node: make, is: failed}}
+    command: {argv: ['false']}
+",
+    );
+    bundle.write_source(
+        "isolated.yaml",
+        "schemaVersion: 1
+steps:
+  write:
+    kind: cmd
+    workspace: none
+    command: {argv: [sh, -c, 'test ! -e stage.txt && touch isolated.txt']}
 ",
     );
     bundle.write_source(
@@ -2827,7 +2958,7 @@ steps:
 steps:
   check:
     kind: cmd
-    command: {argv: [sh, -c, 'test -f root.txt && test ! -e stage.txt']}
+    command: {argv: [sh, -c, 'test -f stage.txt && test ! -e root.txt && test ! -e isolated.txt']}
 ",
     );
     fs::write(bundle.execution_root().join("root.txt"), b"").unwrap();

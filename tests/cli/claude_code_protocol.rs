@@ -142,8 +142,34 @@ impl Replay {
     #[track_caller]
     fn assert_failure(&self, code: &str, diagnostic: Option<Value>) {
         self.assert_exit(1);
-        let step = &self.result["steps"][0];
         assert_eq!(self.result["outcome"], "failed", "{}", self.result);
+        self.assert_failed_step(code, diagnostic);
+    }
+
+    /// A refused login or a reported limit fails the step and leaves the run waiting for
+    /// the credential, with the reset time the failure kept.
+    #[track_caller]
+    fn assert_credential_wait(&self, reason: &str, diagnostic: Value) {
+        self.assert_exit(0);
+        assert_eq!(self.result["outcome"], "waiting", "{}", self.result);
+        assert_eq!(self.result["credentialWaitStep"], "answer");
+        let report: Value = serde_json::from_slice(&self.output.stdout).unwrap();
+        let wait = &report["wait"];
+        assert_eq!(wait["kind"], "credential", "{wait}");
+        let credential = &wait["payload"]["credential"];
+        assert_eq!(credential["provider"], "claude_code", "{wait}");
+        assert_eq!(credential["reason"], reason, "{wait}");
+        assert_eq!(
+            credential.get("resetsAt"),
+            diagnostic.get("resetsAt"),
+            "{wait}"
+        );
+        self.assert_failed_step("harness_failed", Some(diagnostic));
+    }
+
+    #[track_caller]
+    fn assert_failed_step(&self, code: &str, diagnostic: Option<Value>) {
+        let step = &self.result["steps"][0];
         assert_eq!(step["state"], "failed", "{step}");
         assert_eq!(step["detail"]["code"], code, "{step}");
         assert_eq!(step.get("diagnostic"), diagnostic.as_ref(), "{step}");
@@ -372,7 +398,13 @@ fn terminal_reasons_classify_provider_failures_and_only_limits_retain_the_reset(
         if matches!(class, "rate_limited" | "usage_limit_exceeded") {
             diagnostic["resetsAt"] = json!("2025-10-24T20:00:00Z");
         }
-        run.assert_failure("harness_failed", Some(diagnostic));
+        match class {
+            "unauthorized" => run.assert_credential_wait("refused", diagnostic),
+            "rate_limited" | "usage_limit_exceeded" => {
+                run.assert_credential_wait("exhausted", diagnostic);
+            }
+            _ => run.assert_failure("harness_failed", Some(diagnostic)),
+        }
         assert_eq!(run.diagnostics("warning").len(), 1, "{reason}");
         run.assert_milestone_count("turn_completed", 1);
     }
@@ -443,7 +475,12 @@ fn api_error_class_and_status_are_scoped_to_the_next_result() {
             error_message(code, message_status),
             failure("api_error", result_status),
         ]);
-        run.assert_failure("harness_failed", Some(model_error(class, expected_status)));
+        let diagnostic = model_error(class, expected_status);
+        match class {
+            "unauthorized" => run.assert_credential_wait("refused", diagnostic),
+            "usage_limit_exceeded" => run.assert_credential_wait("exhausted", diagnostic),
+            _ => run.assert_failure("harness_failed", Some(diagnostic)),
+        }
         assert_eq!(run.diagnostics("error"), [PRIVATE_ERROR]);
         for path in [
             run.destination.join(ATTEMPT).join("result/result.json"),

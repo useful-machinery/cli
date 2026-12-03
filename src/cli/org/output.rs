@@ -15,6 +15,7 @@ use useful_api::{
     OrganizationMembershipHistoryEntry, OrganizationState, PrincipalType, ResourceFailure,
     SlackFailure, UpdateOrganizationMembershipOutcome, UpdateOrganizationOutcome,
 };
+use useful_execution::visible_text;
 
 use super::super::{membership_role, membership_state, write_page_footer};
 
@@ -458,6 +459,27 @@ fn write_audit_records_human(
                     subject.id
                 )?;
                 writeln!(stdout, "changes: {}", changes.len())?;
+                if matches!(
+                    subject.kind,
+                    OrganizationAuditSubjectKind::OrganizationProviderRow
+                        | OrganizationAuditSubjectKind::OrganizationProviderCredential
+                ) {
+                    for change in changes {
+                        let field = &change.field;
+                        let before = change.before.as_deref().map(visible_text);
+                        let after = change.after.as_deref().map(visible_text);
+                        match (before, after) {
+                            (Some(before), Some(after)) => {
+                                writeln!(stdout, "{field}: {before} → {after}")?;
+                            }
+                            (Some(before), None) => {
+                                writeln!(stdout, "{field}: {before} → (removed)")?;
+                            }
+                            (None, Some(after)) => writeln!(stdout, "{field}: {after}")?,
+                            (None, None) => {}
+                        }
+                    }
+                }
                 writeln!(
                     stdout,
                     "retention: {} · retain until: {}\n",
@@ -510,6 +532,10 @@ fn write_audit_actor(output: &mut impl Write, actor: &AuditActor) -> io::Result<
 const fn audit_subject_kind(kind: OrganizationAuditSubjectKind) -> &'static str {
     match kind {
         OrganizationAuditSubjectKind::Organization => "organization",
+        OrganizationAuditSubjectKind::OrganizationProviderRow => "organization_provider_row",
+        OrganizationAuditSubjectKind::OrganizationProviderCredential => {
+            "organization_provider_credential"
+        }
         OrganizationAuditSubjectKind::ArtifactSet => "artifact_set",
         OrganizationAuditSubjectKind::Run => "run",
         OrganizationAuditSubjectKind::Publication => "publication",
@@ -712,7 +738,7 @@ fn write_common_organization_operation_failure(
     write_organization_operation_failure(deployment, outcome, category, &message, class, json)
 }
 
-pub(super) fn write_slack_notification_failure(
+pub(in crate::cli) fn write_slack_notification_failure(
     deployment: &str,
     failure: &SlackFailure,
     authentication: super::super::PrincipalAuthenticationKind,

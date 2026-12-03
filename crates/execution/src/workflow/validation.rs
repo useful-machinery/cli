@@ -28,7 +28,7 @@ use super::validated::{
 };
 use super::wait::{CLOUD_SOURCE, Operand, parse_where};
 
-const MAXIMUM_WORKFLOW_NODES: usize = 256;
+use super::MAXIMUM_WORKFLOW_NODES;
 const MAXIMUM_CONDITION_DEPTH: usize = 16;
 const MAXIMUM_CONDITION_NODES: usize = 256;
 const MAXIMUM_CONDITION_CHILDREN: usize = 64;
@@ -112,11 +112,14 @@ pub(crate) enum ValidationFailureKind {
     SubjectInputUndeclared,
     SubjectInputNotText,
     EnvironmentPassthroughUndeclared,
+    SecretKeyProtected,
+    SecretFilePartnerClash,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ValidationLocation {
     Workflow { key: &'static str },
+    Secret { key: String },
     WorkflowGraph,
     WorkflowNamespace,
     Step { step: String },
@@ -136,6 +139,7 @@ pub(crate) enum ValidationLocation {
     StepWorkflow { step: String },
     StepEdge { step: String, outcome: String },
     StepForEach { step: String },
+    Finalizer { finalizer: String },
     FinalizerAfter { finalizer: String, index: usize },
     FinalizerInput { finalizer: String, input: String },
     FinalizerMessageText { finalizer: String, index: usize },
@@ -195,6 +199,7 @@ pub(crate) struct ChildWorkflowSummary {
     pub(crate) inputs: BTreeMap<String, (WorkflowValueType, bool)>,
     pub(crate) nesting: ChildNesting,
     pub(crate) has_root_blocks: bool,
+    pub(crate) environment_passthrough: BTreeSet<String>,
     /// The canonical paths the child's resolution reached, its own file included; empty
     /// for a child past the bound, which is not resolved.
     pub(crate) paths: BTreeSet<String>,
@@ -264,6 +269,7 @@ impl ChildWorkflowSummary {
                 })
                 .collect(),
             nesting: nesting_of(child),
+            environment_passthrough: child.environment_passthrough.clone(),
             has_root_blocks: child
                 .root
                 .as_ref()
@@ -284,6 +290,7 @@ impl ChildWorkflowSummary {
             inputs: BTreeMap::new(),
             nesting: ChildNesting::PastBound,
             has_root_blocks: false,
+            environment_passthrough: BTreeSet::new(),
             paths: BTreeSet::new(),
         }
     }
@@ -372,6 +379,7 @@ pub(crate) fn validate_with_children(
     children: &BTreeMap<String, ChildWorkflowSummary>,
 ) -> Result<ValidatedWorkflow, ValidationFailure> {
     validate_node_namespace(&document)?;
+    validate_secret_keys(document.root.as_ref())?;
     let scheduling = validate_scheduling(&document)?;
     document.derived_outputs = derive_child_outputs(&document, children);
     validate_workflow_condition_bounds(&document)?;
@@ -394,7 +402,7 @@ pub(crate) fn validate_with_children(
         replaced_agent_profiles.insert(name.clone(), profile.harness.clone());
     }
     let step_graph = validate_step_graph(&document)?;
-    let finalizer_graph = validate_finalizer_graph(&document)?;
+    let (finalizer_graph, finalizer_workspace_prerequisites) = validate_finalizer_graph(&document)?;
     validate_output_rules(&document)?;
 
     let mut declared_inputs = document
@@ -521,9 +529,7 @@ pub(crate) fn validate_with_children(
         recoveries.insert(step_name.clone(), recovery);
     }
 
-    if scheduling == Scheduling::Dataflow {
-        resolve_step_workspaces(&document, &step_graph, &mut steps)?;
-    }
+    let mut workspace_lineage = resolve_step_workspaces(&document, &step_graph, &mut steps)?;
 
     let mut finalizers = BTreeMap::new();
     for (finalizer_name, finalizer) in &document.finalizers {
@@ -543,6 +549,26 @@ pub(crate) fn validate_with_children(
                 when: finalizer.when.clone(),
             },
         );
+    }
+    for name in &finalizer_graph.presentation_order {
+        // Omission preserves the execution-root default even when there are prerequisites.
+        let (access, prerequisites) = match document.finalizers[name].workspace {
+            Some(access) => (access, finalizer_workspace_prerequisites[name].as_slice()),
+            None => (DeclaredWorkspace::Write, &[][..]),
+        };
+        let role = WorkflowNodeRole::Finalizer;
+        let workspace =
+            resolve_node_workspace(name, access, prerequisites, role, &mut workspace_lineage)?;
+        let finalizer = finalizers.get_mut(name).ok_or_else(|| {
+            ValidationFailure::new(
+                ValidationFailureKind::MissingDependency,
+                node_location(name, role),
+            )
+        })?;
+        let common = finalizer.body.common_mut();
+        common.workspace = workspace;
+        common.workspace_use = access;
+        check_workspace_restrictions(name, common, role)?;
     }
 
     let exports = document
@@ -597,6 +623,29 @@ pub(crate) fn validate_with_children(
         root: document.root,
         scheduling,
     })
+}
+
+fn validate_secret_keys(root: Option<&RootBlocks>) -> Result<(), ValidationFailure> {
+    let Some(requires) = root.and_then(|root| root.requires.as_ref()) else {
+        return Ok(());
+    };
+    for key in requires.secrets.keys() {
+        let partner = format!("{key}_FILE");
+        let kind = if super::admission::is_protected_secret_environment_name(key)
+            || super::admission::is_protected_secret_environment_name(&partner)
+        {
+            ValidationFailureKind::SecretKeyProtected
+        } else if requires.secrets.contains_key(&partner) {
+            ValidationFailureKind::SecretFilePartnerClash
+        } else {
+            continue;
+        };
+        return Err(ValidationFailure::new(
+            kind,
+            ValidationLocation::Secret { key: key.clone() },
+        ));
+    }
+    Ok(())
 }
 
 /// `subject` names a declared root input of kind `text`.
@@ -816,7 +865,14 @@ fn validate_workflow_step(
             prerequisites: Vec::new(),
             evidence_prerequisites: Vec::new(),
             cwd: None,
-            environment_passthrough: None,
+            // A child receives the names both it and its parent allow.
+            environment_passthrough: Some(
+                child
+                    .environment_passthrough
+                    .intersection(&document.environment_passthrough)
+                    .cloned()
+                    .collect(),
+            ),
             outputs,
         },
         workflow: node.workflow.clone(),
@@ -1203,111 +1259,150 @@ fn validate_step_graph(document: &WorkflowDocument) -> Result<ValidatedGraph, Va
     )
 }
 
-fn resolve_step_workspaces(
+type WorkspaceLineage<'a> = BTreeMap<&'a str, Option<StepWorkspace>>;
+
+fn resolve_step_workspaces<'a>(
     document: &WorkflowDocument,
-    graph: &ValidatedGraph,
+    graph: &'a ValidatedGraph,
     steps: &mut BTreeMap<String, ValidatedStep>,
-) -> Result<(), ValidationFailure> {
-    let mut passed_on: BTreeMap<&str, Option<StepWorkspace>> = BTreeMap::new();
+) -> Result<WorkspaceLineage<'a>, ValidationFailure> {
+    let mut lineage = WorkspaceLineage::new();
+    let role = WorkflowNodeRole::Step;
     for name in &graph.presentation_order {
-        let workspace_use = document.steps[name]
+        let access = document.steps[name]
             .workspace
             .unwrap_or(DeclaredWorkspace::Write);
-        // A control path selects the workspace even when data arrives from other paths.
-        let prerequisites = &graph.direct_prerequisites[name];
-        let has_control = prerequisites.iter().any(|source| source.control);
-        let mut candidates = prerequisites
-            .iter()
-            .filter(|source| !has_control || source.control)
-            .map(|source| {
-                passed_on
-                    .get(source.producer.as_str())
-                    .and_then(Option::as_ref)
-            });
-        let inherited = match candidates.next() {
-            None => Some(StepWorkspace::Starting),
-            Some(Some(first)) if candidates.all(|next| next == Some(first)) => Some(first.clone()),
-            _ => None,
-        };
-        let workspace = match workspace_use {
-            DeclaredWorkspace::New | DeclaredWorkspace::None => {
-                StepWorkspace::Established { by: name.clone() }
-            }
-            DeclaredWorkspace::Write | DeclaredWorkspace::Read => {
-                inherited.clone().ok_or_else(|| {
-                    ValidationFailure::new(
-                        ValidationFailureKind::WorkspaceAmbiguous,
-                        ValidationLocation::Step { step: name.clone() },
-                    )
-                })?
-            }
-        };
-        // A none step uses its own directory while dependents inherit through it.
-        let forwarded = if workspace_use == DeclaredWorkspace::None {
-            inherited
-        } else {
-            Some(workspace.clone())
-        };
-        passed_on.insert(name, forwarded);
+        let workspace = resolve_node_workspace(
+            name,
+            access,
+            &graph.direct_prerequisites[name],
+            role,
+            &mut lineage,
+        )?;
         let step = steps.get_mut(name).ok_or_else(|| {
             ValidationFailure::new(
                 ValidationFailureKind::MissingDependency,
-                ValidationLocation::Step { step: name.clone() },
+                node_location(name, role),
             )
         })?;
         let common = step.common_mut();
         common.workspace = workspace;
-        common.workspace_use = workspace_use;
+        common.workspace_use = access;
     }
 
     for (name, step) in steps.iter() {
-        let common = step.common();
-        let cwd_failure = match common.workspace_use {
-            DeclaredWorkspace::New => Some(ValidationFailureKind::NewWorkspaceCwd),
-            DeclaredWorkspace::None => Some(ValidationFailureKind::NoneWorkspaceCwd),
-            DeclaredWorkspace::Write | DeclaredWorkspace::Read => None,
-        };
-        if common.cwd.is_some()
-            && let Some(kind) = cwd_failure
-        {
-            return Err(ValidationFailure::new(
-                kind,
-                ValidationLocation::Step { step: name.clone() },
-            ));
+        check_workspace_restrictions(name, step.common(), role)?;
+    }
+    Ok(lineage)
+}
+
+fn resolve_node_workspace<'a>(
+    name: &'a str,
+    access: DeclaredWorkspace,
+    prerequisites: &[ResolvedDirectPrerequisite],
+    role: WorkflowNodeRole,
+    lineage: &mut WorkspaceLineage<'a>,
+) -> Result<StepWorkspace, ValidationFailure> {
+    // An explicit control path selects the workspace even when data arrives from other paths.
+    let has_control = prerequisites.iter().any(|source| source.control);
+    let mut candidates = prerequisites
+        .iter()
+        .filter(|source| !has_control || source.control)
+        .map(|source| {
+            lineage
+                .get(source.producer.as_str())
+                .and_then(Option::as_ref)
+        });
+    let inherited = match candidates.next() {
+        None => Some(StepWorkspace::Starting),
+        Some(Some(first)) if candidates.all(|next| next == Some(first)) => Some(first.clone()),
+        _ => None,
+    };
+    let workspace = match access {
+        DeclaredWorkspace::New | DeclaredWorkspace::None => StepWorkspace::Established {
+            by: name.to_owned(),
+        },
+        DeclaredWorkspace::Write | DeclaredWorkspace::Read => {
+            inherited.clone().ok_or_else(|| {
+                ValidationFailure::new(
+                    ValidationFailureKind::WorkspaceAmbiguous,
+                    node_location(name, role),
+                )
+            })?
         }
-        if matches!(common.workspace, StepWorkspace::Established { .. })
-            && let Some((output, _)) = common
-                .outputs
-                .iter()
-                .find(|(_, output)| matches!(output.definition, Output::GitBranchWorkspace))
-        {
-            return Err(output_failure(
-                ValidationFailureKind::EstablishedWorkspaceGitBranch,
-                name,
-                WorkflowNodeRole::Step,
-                output,
-            ));
-        }
+    };
+    // A none node uses its own directory while dependents inherit through it.
+    let forwarded = if access == DeclaredWorkspace::None {
+        inherited
+    } else {
+        Some(workspace.clone())
+    };
+    lineage.insert(name, forwarded);
+    Ok(workspace)
+}
+
+fn check_workspace_restrictions(
+    name: &str,
+    common: &ValidatedCommonStep,
+    role: WorkflowNodeRole,
+) -> Result<(), ValidationFailure> {
+    let cwd_failure = match common.workspace_use {
+        DeclaredWorkspace::New => Some(ValidationFailureKind::NewWorkspaceCwd),
+        DeclaredWorkspace::None => Some(ValidationFailureKind::NoneWorkspaceCwd),
+        DeclaredWorkspace::Write | DeclaredWorkspace::Read => None,
+    };
+    if common.cwd.is_some()
+        && let Some(kind) = cwd_failure
+    {
+        return Err(ValidationFailure::new(kind, node_location(name, role)));
+    }
+    if matches!(common.workspace, StepWorkspace::Established { .. })
+        && let Some((output, _)) = common
+            .outputs
+            .iter()
+            .find(|(_, output)| matches!(output.definition, Output::GitBranchWorkspace))
+    {
+        return Err(output_failure(
+            ValidationFailureKind::EstablishedWorkspaceGitBranch,
+            name,
+            role,
+            output,
+        ));
     }
     Ok(())
 }
 
+type DirectPrerequisites = BTreeMap<String, Vec<ResolvedDirectPrerequisite>>;
+
 fn validate_finalizer_graph(
     document: &WorkflowDocument,
-) -> Result<ValidatedGraph, ValidationFailure> {
-    let direct_prerequisites = document
+) -> Result<(ValidatedGraph, DirectPrerequisites), ValidationFailure> {
+    let workspace_prerequisites = document
         .finalizers
         .iter()
         .map(|(finalizer_name, finalizer)| {
             resolve_finalizer_prerequisites(finalizer_name, finalizer, document)
                 .map(|prerequisites| (finalizer_name.clone(), prerequisites))
         })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    validate_graph(
+        .collect::<Result<DirectPrerequisites, _>>()?;
+    // The phase barrier already orders ordinary references. Only workspaces need them.
+    let direct_prerequisites = workspace_prerequisites
+        .iter()
+        .map(|(name, prerequisites)| {
+            let finalizer_prerequisites = prerequisites
+                .iter()
+                .filter(|source| document.finalizers.contains_key(&source.producer))
+                .cloned()
+                .collect();
+            (name.clone(), finalizer_prerequisites)
+        })
+        .collect();
+    let graph = validate_graph(
         direct_prerequisites,
         &document.finalizer_order,
         document.finalizers.len(),
-    )
+    )?;
+    Ok((graph, workspace_prerequisites))
 }
 
 fn validate_graph(
@@ -1610,9 +1705,7 @@ fn infer_condition_prerequisites(
                     condition_location(consumer_name, consumer_role),
                 ));
             }
-            if consumer_role == target_role {
-                direct_prerequisite(prerequisites, node).disposition_control = true;
-            }
+            direct_prerequisite(prerequisites, node).disposition_control = true;
         }
     }
     Ok(())
@@ -1677,9 +1770,7 @@ fn infer_condition_value_reference(
                 common_node(producer_body).failure_policy,
                 &location,
             )?;
-            if consumer_role == producer_role {
-                mark_data_prerequisite(prerequisites, &reference.node, true);
-            }
+            mark_data_prerequisite(prerequisites, &reference.node, true);
             Ok(())
         }
     }
@@ -1850,45 +1941,29 @@ fn infer_reference_prerequisite(
         | ValueReference::ControlsAnswers
         | ValueReference::Item { .. } => return Ok(()),
         ValueReference::Output(reference) => {
-            let producer_role = check_output_reference(
-                consumer_name,
-                consumer_role,
-                reference,
-                document,
-                &location,
-            )?;
-            if consumer_role == producer_role {
-                mark_data_prerequisite(prerequisites, &reference.node, false);
-            }
+            check_output_reference(consumer_name, consumer_role, reference, document, &location)?;
+            mark_data_prerequisite(prerequisites, &reference.node, false);
         }
         // Each source is checked as a single reference in this place is and orders the
         // consumer, but may be skipped, so it is never a data prerequisite.
         ValueReference::FirstOf(sources) => {
             for source in sources {
-                let producer_role = check_output_reference(
-                    consumer_name,
-                    consumer_role,
-                    source,
-                    document,
-                    &location,
-                )?;
-                if consumer_role == producer_role {
-                    direct_prerequisite(prerequisites, &source.node).first_of = true;
-                }
+                check_output_reference(consumer_name, consumer_role, source, document, &location)?;
+                direct_prerequisite(prerequisites, &source.node).first_of = true;
             }
         }
     }
     Ok(())
 }
 
-/// Checks an output reference in a node's body and answers its producer's role.
+/// Checks an output reference in a node's body.
 fn check_output_reference(
     consumer_name: &str,
     consumer_role: WorkflowNodeRole,
     reference: &OutputReference,
     document: &WorkflowDocument,
     location: &ValidationLocation,
-) -> Result<WorkflowNodeRole, ValidationFailure> {
+) -> Result<(), ValidationFailure> {
     let failure = |kind| Err(ValidationFailure::new(kind, location.clone()));
     let (producer_role, producer_body, output) =
         declared_output(document, reference, location.clone())?;
@@ -1910,7 +1985,7 @@ fn check_output_reference(
         common_node(producer_body).failure_policy,
         location,
     )?;
-    Ok(producer_role)
+    Ok(())
 }
 
 fn mark_data_prerequisite(
@@ -3163,6 +3238,17 @@ fn node_outputs<'a>(
             .get(name)
             .unwrap_or(&WORKFLOW_STEP_COMMON.outputs),
         NodeBody::Command(_) | NodeBody::Agent(_) => &common_node(body).outputs,
+    }
+}
+
+fn node_location(name: &str, role: WorkflowNodeRole) -> ValidationLocation {
+    match role {
+        WorkflowNodeRole::Step => ValidationLocation::Step {
+            step: name.to_owned(),
+        },
+        WorkflowNodeRole::Finalizer => ValidationLocation::Finalizer {
+            finalizer: name.to_owned(),
+        },
     }
 }
 

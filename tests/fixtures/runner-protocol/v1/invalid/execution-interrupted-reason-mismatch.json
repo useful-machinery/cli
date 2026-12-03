@@ -9,14 +9,19 @@
   "type": "execution_interrupted",
   "payloadVersion": 1,
   "payload": {
+    "occurredAt": "2026-07-23T00:00:10Z",
     "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
     "attemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
     "finalExecutionEventSequence": 2,
     "reason": "graceful_shutdown",
     "terminalOutcome": {
       "outcome": "cancelled",
-      "reason": "execution_lease_expired",
+      "reason": "termination_request",
       "forceAbort": null
+    },
+    "artifactDelivery": {
+      "outcome": "prepared",
+      "artifactSetId": "ats_01k0z6r1w8f4jy2m7q9v3x5abc"
     }
   }
 }

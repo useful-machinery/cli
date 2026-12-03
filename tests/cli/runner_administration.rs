@@ -123,8 +123,7 @@ fn registration_body() -> serde_json::Value {
         },
         "connectivity": {
             "state": "online",
-            "connectedAt": "2026-08-09T12:03:00Z",
-            "lastSeenAt": "2026-08-09T12:04:00Z"
+            "connectedAt": "2026-08-09T12:03:00Z"
         },
         "activity": {"state": "assigned", "currentAssignmentCount": 1},
         "advertisedMetadata": {
@@ -132,6 +131,17 @@ fn registration_body() -> serde_json::Value {
             "protocolVersion": 1
         }
     })
+}
+
+const UNREACHABLE_SINCE: &str = "2026-08-09T12:04:00Z";
+
+fn unreachable_registration_body() -> serde_json::Value {
+    let mut runner = registration_body();
+    runner["connectivity"] = serde_json::json!({
+        "state": "unreachable",
+        "unreachableSince": UNREACHABLE_SINCE
+    });
+    runner
 }
 
 fn rate_limit_response() -> Vec<u8> {
@@ -364,6 +374,42 @@ fn deletion_by_name_resolves_once_and_emits_exact_success_json() {
         assert_eq!(key.len(), 64);
         assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
+}
+
+#[test]
+fn deletion_names_the_unreachable_runner_before_taking_its_runs() {
+    let (server, _directory, credential_path) = prepared_runner(vec![
+        json_http_response("200 OK", unreachable_registration_body()),
+        deletion_success_response(),
+    ]);
+    let output = run_with_env(
+        &[
+            "runner",
+            "delete",
+            RUNNER_ID,
+            "--org",
+            ORGANIZATION,
+            "--yes",
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &deployment_environment(&server.api_url, &credential_path),
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.lines().any(|line| {
+            line.contains("builder-one")
+                && line.contains("unreachable")
+                && line.contains(UNREACHABLE_SINCE)
+        }),
+        "{warning}"
+    );
+    let requests = server.finish();
+    let path = format!("/api/v1/organizations/{ORGANIZATION}/runner-registrations/{RUNNER_ID}");
+    assert!(requests[0].starts_with(&format!("GET {path} ")));
+    assert!(requests[1].starts_with(&format!("DELETE {path} ")));
 }
 
 #[test]
@@ -2546,6 +2592,39 @@ fn runner_list_with_a_pool_reads_every_page_and_prints_only_the_pools_runners() 
 }
 
 #[test]
+fn runner_list_reports_unreachable_runners_and_when_they_lost_contact() {
+    let (server, _directory, credential_path) = prepared_runner(vec![json_http_response(
+        "200 OK",
+        serde_json::json!({"items": [unreachable_registration_body()]}),
+    )]);
+    let environment = deployment_environment(&server.api_url, &credential_path);
+
+    let output = run_with_env(
+        &[
+            "runner",
+            "list",
+            "--org",
+            ORGANIZATION,
+            "--allow-insecure-http",
+        ],
+        &environment,
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains(RUNNER_ID)
+                && line.contains("Connectivity: unreachable")
+                && line.contains(UNREACHABLE_SINCE)
+        }),
+        "{stdout}"
+    );
+    assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
 fn pool_update_sends_the_rename_and_reports_the_renamed_pool() {
     let mut renamed = pool_body();
     renamed["name"] = serde_json::json!("renamed");
@@ -2769,7 +2848,7 @@ fn pool_status_body() -> serde_json::Value {
     serde_json::json!({
         "runnerPoolId": POOL_ID,
         "queuedRuns": 5,
-        "runners": {"total": 7, "online": 4, "offline": 3, "busy": 2, "idle": 1}
+        "runners": {"total": 7, "online": 4, "unreachable": 3, "busy": 2, "idle": 1}
     })
 }
 
@@ -2835,7 +2914,7 @@ fn pool_show_reads_the_pool_then_its_status_and_reports_its_load() {
             let runners = position("Runners:");
             assert!(identity < waiting && waiting < runners, "{stdout}");
             assert!(lines[waiting].trim_end().ends_with(" 5"), "{stdout}");
-            for count in ["4 online", "2 busy", "1 idle", "3 offline"] {
+            for count in ["4 online", "2 busy", "1 idle", "3 unreachable"] {
                 assert!(lines[runners].contains(count), "{count}: {stdout}");
             }
         }
@@ -3309,6 +3388,40 @@ fn runner_show_reports_independent_cloud_and_informational_projections() {
         header_value(&request, "authorization"),
         format!("Bearer {TOKEN}")
     );
+}
+
+#[test]
+fn runner_show_reports_when_an_unreachable_runner_lost_contact() {
+    let (server, _directory, credential_path) = prepared_runner(vec![json_http_response(
+        "200 OK",
+        unreachable_registration_body(),
+    )]);
+    let environment = deployment_environment(&server.api_url, &credential_path);
+
+    let output = run_with_env(
+        &[
+            "runner",
+            "show",
+            RUNNER_ID,
+            "--org",
+            ORGANIZATION,
+            "--allow-insecure-http",
+        ],
+        &environment,
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .map(str::trim)
+            .any(|line| line.starts_with("State:") && line.ends_with("unreachable")),
+        "{stdout}"
+    );
+    assert!(stdout.lines().map(str::trim).any(|line| line.starts_with("Unreachable since:") && line.ends_with(UNREACHABLE_SINCE)), "{stdout}");
+    assert_eq!(server.finish().len(), 1);
 }
 
 const JOIN_KEY_ID: &str = "rjk_01k0z6r1w8f4jy2m7q9v3x5abc";

@@ -49,7 +49,7 @@ pub struct RunWorkflowWait {
         skip_serializing_if = "Option::is_none"
     )]
     pub accepts: Option<Option<Box<models::RunWorkflowWaitAccepts>>>,
-    /// The runner's judgment for a wait that requests release, or null when the runner reported none. Cloud sends the member on every wait. A deployment that predates it omits it.
+    /// The steps another runner would resume from after release, or null when the runner reported none. Cloud sends the member on every wait.
     #[serde(
         rename = "release",
         default,
@@ -57,6 +57,14 @@ pub struct RunWorkflowWait {
         skip_serializing_if = "Option::is_none"
     )]
     pub release: Option<Option<Box<models::RunWorkflowWaitRelease>>>,
+    /// The facts the runner reported for a credential wait, or null for any other kind. Cloud sends the member on every wait. The facts are task data.
+    #[serde(
+        rename = "credential",
+        default,
+        with = "crate::nullable::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential: Option<Option<Box<models::RunWorkflowCredentialWait>>>,
 }
 
 impl RunWorkflowWait {
@@ -74,6 +82,7 @@ impl RunWorkflowWait {
             failed_child: None,
             accepts: None,
             release: None,
+            credential: None,
         }
     }
 }
@@ -93,6 +102,8 @@ pub enum Kind {
     RunWorkflowWaitChildren,
     #[serde(rename = "host")]
     RunWorkflowWaitHost,
+    #[serde(rename = "credential")]
+    RunWorkflowWaitCredential,
 }
 
 impl Default for Kind {

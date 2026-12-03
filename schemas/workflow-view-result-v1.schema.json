@@ -2033,6 +2033,32 @@
           "definitionSource",
           "workspace"
         ],
+        "if": {
+          "properties": {
+            "request": {
+              "properties": {"fromSteps": {"minItems": 1}}
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "fromSteps": {"minItems": 1},
+            "reexecutedSteps": {"minItems": 1}
+          }
+        },
+        "else": {
+          "required": ["reason"],
+          "properties": {
+            "reason": {"const": "resume"},
+            "fromSteps": {"maxItems": 0},
+            "rebuiltWorkspaces": false,
+            "definitionSource": {"properties": {"kind": {"const": "inherited"}}},
+            "workspace": {
+              "required": ["preparation"],
+              "properties": {"preparation": {"const": "ready"}}
+            }
+          }
+        },
         "properties": {
           "request": {
             "type": "object",
@@ -2044,7 +2070,6 @@
             "properties": {
               "fromSteps": {
                 "type": "array",
-                "minItems": 1,
                 "items": {
                   "type": "string",
                   "minLength": 1
@@ -2113,7 +2138,6 @@
           },
           "fromSteps": {
             "type": "array",
-            "minItems": 1,
             "items": {
               "type": "string",
               "minLength": 1
@@ -2121,7 +2145,6 @@
           },
           "reexecutedSteps": {
             "type": "array",
-            "minItems": 1,
             "items": {
               "type": "string",
               "minLength": 1
@@ -2375,6 +2398,10 @@
             "continued"
           ]
         },
+        "credentialWaitStep": {
+          "description": "The failed agent step that entered this attempt's credential wait.",
+          "$ref": "#/$defs/Identifier"
+        },
         "cancellation": {
           "$ref": "#/$defs/Cancellation"
         },
@@ -2425,6 +2452,20 @@
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "credentialWaitStep"
+            ]
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "waiting"
+              }
+            }
+          }
+        },
         {
           "if": {
             "properties": {
@@ -2536,7 +2577,8 @@
             "stop",
             "external",
             "children",
-            "host"
+            "host",
+            "credential"
           ]
         },
         "since": {
@@ -2612,26 +2654,11 @@
         "release": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["permitted"],
+          "required": ["resumesFrom"],
           "properties": {
-            "permitted": { "type": "boolean" },
-            "executionRootSteps": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {
-                  "id": { "$ref": "#/$defs/Identifier" },
-                  "child": { "type": "string", "minLength": 1 }
-                }
-              }
-            }
-          },
-          "if": { "properties": { "permitted": { "const": false } } },
-          "then": { "required": ["executionRootSteps"] },
-          "else": { "not": { "required": ["executionRootSteps"] } }
+            "resumesFrom": { "$ref": "#/$defs/Identifier" },
+            "handBackResumesFrom": { "$ref": "#/$defs/Identifier" }
+          }
         },
         "payload": {
           "type": "object"

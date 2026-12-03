@@ -46,6 +46,8 @@ pub enum Kind {
     RunControlWaitChildren,
     #[serde(rename = "host")]
     RunControlWaitHost,
+    #[serde(rename = "credential")]
+    RunControlWaitCredential,
 }
 
 impl Default for Kind {

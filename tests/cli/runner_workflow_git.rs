@@ -10,7 +10,7 @@ use useful_test_support::split_request;
 use useful_test_support::watchdog::host_scaled_watchdog;
 
 use super::assignment::{
-    AssignmentFixture, AssignmentSession, Source, WATCHDOG, effect, source_response,
+    AssignmentFixture, AssignmentSession, Source, WATCHDOG, cloud_frame, source_response,
     wait_for_step_pid, wire_time,
 };
 use super::gateway::{GIT_SOURCE_TOKEN, GitSourceServer, RunnerHttpReply};
@@ -497,6 +497,8 @@ async fn releasing_the_assignment_fences_a_step_blocked_on_credential_fill() {
         Source::Available,
         &format!(
             r#"{GIT_FILL}
+            # Keep Git running through the initial interruption signal.
+            trap '' INT
             printf '%s\n' "$$" > "$1"
             fill "$path" > "$3"
             printf accepted > "$3.accepted"
@@ -505,25 +507,32 @@ async fn releasing_the_assignment_fences_a_step_blocked_on_credential_fill() {
     );
     let server = serve(&fixture).await;
     let broker = Broker::new(&server, Provider::GitHub);
-    let (held, request) = oneshot::channel();
+    let (held, issuance) = oneshot::channel();
     let held = Mutex::new(Some(held));
-    let (answer, response) = oneshot::channel();
-    let response = Mutex::new(Some(response));
-    let routes = broker.clone();
+    let (send_reply, reply) = oneshot::channel();
+    let reply = Mutex::new(Some(reply));
     let mut session = AssignmentSession::connect(
         None,
         None,
         move |route, request| {
-            if route == ISSUE {
-                let (_, body) = split_request(request).unwrap();
-                let body: Value = serde_json::from_slice(body).unwrap();
-                held.lock().unwrap().take().unwrap().send(body).unwrap();
-                Some(RunnerHttpReply::Deferred(
-                    response.lock().unwrap().take().unwrap(),
-                ))
-            } else {
-                routes.answer(route, request)
+            let answer = broker.answer(route, request);
+            if route != ISSUE {
+                return answer;
             }
+            let Some(RunnerHttpReply::Immediate(answer)) = answer else {
+                panic!("the broker did not issue a credential");
+            };
+            let (_, body) = split_request(request).unwrap();
+            let body: Value = serde_json::from_slice(body).unwrap();
+            held.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send((body, answer))
+                .unwrap();
+            Some(RunnerHttpReply::Deferred(
+                reply.lock().unwrap().take().unwrap(),
+            ))
         },
         &[],
     )
@@ -531,41 +540,41 @@ async fn releasing_the_assignment_fences_a_step_blocked_on_credential_fill() {
 
     let offer = &fixture.offer;
     session.start(offer).await;
-    let issued = host_scaled_watchdog("step to request its credential", WATCHDOG, request)
-        .await
-        .unwrap();
-    assert_eq!(issued["assignmentId"], *assignment(offer));
+    let (request, answer) =
+        host_scaled_watchdog("step to request its credential", WATCHDOG, issuance)
+            .await
+            .unwrap();
+    assert_eq!(request["assignmentId"], *assignment(offer));
     let pid_witness = fixture.step_pids.clone();
     let pid = tokio::task::spawn_blocking(move || wait_for_step_pid(&pid_witness))
         .await
         .unwrap();
-    let release = effect(
-        offer,
-        "assignment_release",
-        4,
-        json!({"reason": "execution_lease_expired"}),
-    );
-    session.socket.send_frame(&release).await;
+
     session
-        .until("assignment release receipt", |frame| {
-            frame["type"] == "effect_acknowledged"
-                && frame["payload"]["effectId"] == release["payload"]["effectId"]
-        })
-        .await;
-    answer
-        .send(broker.credential(
-            assignment(offer),
-            "fixture-fenced-token",
-            &wire_time(time::Duration::hours(1)),
+        .socket
+        .send_frame(&cloud_frame(
+            "authority_withdrawn",
+            4,
+            json!({"reason": "registration_disabled"}),
         ))
-        .unwrap();
+        .await;
+    // The pong confirms the runner handled the withdrawal on this session.
+    session.flush_observations().await;
+    send_reply.send(answer).unwrap();
+    let interrupted = |frame: &Value| {
+        frame["type"] == "execution_interrupted"
+            && frame["payload"]["assignmentId"] == *assignment(offer)
+    };
+    if !session.observed.iter().any(interrupted) {
+        session.until("execution interrupted", interrupted).await;
+    }
     session.wait_for_idle().await;
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "linux")]
         let _ = poll_until(
             "fenced step process to exit",
-            || super::workflow_run::process_state(pid),
-            |state| matches!(state, None | Some(b'Z' | b'X' | b'x')),
+            || super::workflow_run::process_is_live(pid),
+            |live| !live,
         );
         #[cfg(not(target_os = "linux"))]
         let _ = poll_until(

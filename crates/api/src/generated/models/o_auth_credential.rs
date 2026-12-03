@@ -15,18 +15,30 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// OAuthCredential : A member's consent at one provider through one linked identity; it never carries the credential's material.
+/// OAuthCredential : An OAuth credential granted to a member or designated for an organization; it never carries the credential's material.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OAuthCredential {
     /// The OAuth credential's opaque, stable identifier.
     #[serde(rename = "id")]
     pub id: String,
-    /// The member's identity link the credential is bound to.
-    #[serde(rename = "identityId")]
-    pub identity_id: String,
+    /// The linked identity for a member's OAuth credential.
+    #[serde(rename = "identityId", skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
     /// The provider the credential authorizes.
     #[serde(rename = "provider")]
     pub provider: String,
+    /// The organization that owns the provider, present when the OAuth credential uses an organization's provider.
+    #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    /// The member who connected this generation, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "connectedBy", skip_serializing_if = "Option::is_none")]
+    pub connected_by: Option<String>,
+    /// When the current generation was connected, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "connectedAt", skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<String>,
+    /// The provider's subject, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "subject", skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// The scopes the provider reported granting.
     #[serde(rename = "scopes")]
     pub scopes: Vec<String>,
@@ -56,10 +68,9 @@ pub struct OAuthCredential {
 }
 
 impl OAuthCredential {
-    /// A member's consent at one provider through one linked identity; it never carries the credential's material.
+    /// An OAuth credential granted to a member or designated for an organization; it never carries the credential's material.
     pub fn new(
         id: String,
-        identity_id: String,
         provider: String,
         scopes: Vec<String>,
         state: models::CredentialState,
@@ -70,8 +81,12 @@ impl OAuthCredential {
     ) -> OAuthCredential {
         OAuthCredential {
             id,
-            identity_id,
+            identity_id: None,
             provider,
+            organization_id: None,
+            connected_by: None,
+            connected_at: None,
+            subject: None,
             scopes,
             state,
             reason: None,

@@ -1991,6 +1991,7 @@ fn design_summary() -> ChildWorkflowSummary {
         .collect(),
         nesting: ChildNesting::Stage,
         has_root_blocks: false,
+        environment_passthrough: BTreeSet::new(),
         paths: BTreeSet::new(),
     }
 }
@@ -2009,6 +2010,7 @@ fn build_summary() -> ChildWorkflowSummary {
         .collect(),
         nesting: ChildNesting::Stage,
         has_root_blocks: false,
+        environment_passthrough: BTreeSet::new(),
         paths: BTreeSet::new(),
     }
 }
@@ -2549,6 +2551,7 @@ fn host_wait_summaries() -> BTreeMap<String, ChildWorkflowSummary> {
         inputs: BTreeMap::new(),
         nesting: ChildNesting::Stage,
         has_root_blocks: false,
+        environment_passthrough: BTreeSet::new(),
         paths: BTreeSet::new(),
     };
     [
@@ -2698,6 +2701,7 @@ fn external_wait_summaries() -> BTreeMap<String, ChildWorkflowSummary> {
         inputs: BTreeMap::new(),
         nesting: ChildNesting::Stage,
         has_root_blocks: false,
+        environment_passthrough: BTreeSet::new(),
         paths: BTreeSet::new(),
     };
     [
@@ -4606,6 +4610,117 @@ finalizers:
         workflow.finalizers["cleanup"].body.common().workspace,
         StepWorkspace::Starting
     );
+}
+
+#[test]
+fn finalizer_workspace_declarations() {
+    use super::super::document::DeclaredWorkspace;
+    use super::super::validated::StepWorkspace;
+
+    let source = r#"schemaVersion: 1
+agentProfiles:
+  coding:
+    harness: {kind: pi, config: {model: openai/gpt-5, thinking: high}}
+steps:
+  work:
+    kind: cmd
+    workspace: new
+    command: {argv: ["true"]}
+    outputs: {value: {kind: text, from: path, path: value}}
+finalizers:
+  prepare:
+    kind: cmd
+    workspace: new
+    command: {argv: ["true"]}
+    outputs: {value: {kind: text, from: path, path: value}}
+  observe:
+    kind: agent
+    workspace: read
+    after: [prepare]
+    agent:
+      profile: coding
+      systemPrompt: prompt.md
+      message: {text: [{file: prompt.md}]}
+  isolate:
+    kind: cmd
+    workspace: none
+    after: [observe]
+    command: {argv: ["true"]}
+  update:
+    kind: cmd
+    workspace: write
+    after: [prepare, isolate]
+    inputs: {value: {ref: outputs.work.value}}
+    command: {argv: ["true"]}
+  default:
+    kind: cmd
+    after: [update, report]
+    command: {argv: ["true"]}
+  report:
+    kind: cmd
+    workspace: read
+    inputs: {value: {ref: outputs.work.value}}
+    command: {argv: ["true"]}
+  condition:
+    kind: cmd
+    workspace: write
+    condition: {disposition: {node: work, is: failed}}
+    command: {argv: ["true"]}
+  root:
+    kind: cmd
+    workspace: read
+    command: {argv: ["true"]}
+"#;
+    let workflow = validate_yaml(source).unwrap();
+    for (name, access, established_by) in [
+        ("prepare", DeclaredWorkspace::New, Some("prepare")),
+        ("observe", DeclaredWorkspace::Read, Some("prepare")),
+        ("isolate", DeclaredWorkspace::None, Some("isolate")),
+        ("update", DeclaredWorkspace::Write, Some("prepare")),
+        ("default", DeclaredWorkspace::Write, None),
+        ("report", DeclaredWorkspace::Read, Some("work")),
+        ("condition", DeclaredWorkspace::Write, Some("work")),
+        ("root", DeclaredWorkspace::Read, None),
+    ] {
+        let common = workflow.finalizers[name].body.common();
+        assert_eq!(common.workspace_use, access, "{name}");
+        let expected = established_by.map_or(StepWorkspace::Starting, |by| {
+            StepWorkspace::Established { by: by.into() }
+        });
+        assert_eq!(common.workspace, expected, "{name}");
+    }
+
+    let default_location = ValidationLocation::Finalizer {
+        finalizer: "default".into(),
+    };
+    for (declaration, kind, location) in [
+        (
+            "workspace: read\n    after: [update, report]",
+            ValidationFailureKind::WorkspaceAmbiguous,
+            default_location.clone(),
+        ),
+        (
+            "workspace: new\n    cwd: sub\n    after: [update, report]",
+            ValidationFailureKind::NewWorkspaceCwd,
+            default_location.clone(),
+        ),
+        (
+            "workspace: none\n    cwd: sub\n    after: [update, report]",
+            ValidationFailureKind::NoneWorkspaceCwd,
+            default_location,
+        ),
+        (
+            "workspace: write\n    after: [update]\n    outputs: {changes: {kind: git_branch, from: workspace}}",
+            ValidationFailureKind::EstablishedWorkspaceGitBranch,
+            ValidationLocation::FinalizerOutput {
+                finalizer: "default".into(),
+                output: "changes".into(),
+            },
+        ),
+    ] {
+        let rejected = source.replace("after: [update, report]", declaration);
+        assert_failure(&rejected, kind, location);
+    }
 }
 
 #[test]

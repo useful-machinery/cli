@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -33,18 +33,18 @@ use crate::agent_login::cloud::{
     AgentLoginCloud, CloudFailure, CredentialPicksFailure, CredentialPicksRequest, Delivery,
     DeliveryFailure, DeliveryRefusal, DeliveryRequest, GrantAccessToken, GrantProvider,
     GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
-    GrantTokenRequest, HostDeclaration, HostDeclarationReport, IssuedToken, IssuedTokenSide,
-    Issuer, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin, StatusRequest,
-    TokenFailureReportFailure, TokenFailureRequest,
+    GrantTokenRequest, HostDeclaration, HostDeclarationReport, IssuedSecret, IssuedToken,
+    IssuedTokenSide, Issuer, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin,
+    SecretFailure, SecretRefusal, SecretRequest, StatusRequest, TokenFailureReportFailure,
+    TokenFailureRequest,
 };
 use crate::agent_login::readiness::Installation;
-use crate::agent_login::setup::{AssignmentGate, SetupDependencies};
+use crate::agent_login::setup::SetupDependencies;
 use crate::control_protocol::{AgentLoginCheckCause, AgentLoginProvider, CredentialMode};
 use crate::credential::Credential;
 use crate::service::config::{AssignmentConfig, Config, ConfigError, RepositoryUrlPolicy};
 use crate::service::connection::{ConnectionError, FrameSource, run_established_shared};
 use crate::service::execution::{AssignmentRunView, RunnerExecutionInstant};
-pub(crate) use crate::service::lease_clock::fixture_lease_clock;
 use crate::service::{
     ConnectionAttempt, ConnectionFuture, Connector, Shutdown, ShutdownFuture, Sleeper,
 };
@@ -853,6 +853,24 @@ pub(crate) fn welcome_with_registration_mode(
     Message::Text(frame.to_string().into())
 }
 
+pub(crate) fn welcome_with_assignment_answers(answers: Value) -> Message {
+    let mut frame = welcome_frame();
+    frame["payload"]["assignmentAnswers"] = answers;
+    Message::Text(frame.to_string().into())
+}
+
+pub(crate) fn welcome_continuing_hello(hello: &Value, pong_timeout_seconds: u64) -> Message {
+    let mut frame = welcome_frame();
+    frame["payload"]["pongTimeoutSeconds"] = json!(pong_timeout_seconds);
+    frame["payload"]["assignmentAnswers"] = hello["payload"]["heldAssignments"]
+        .as_array()
+        .expect("hello held assignments")
+        .iter()
+        .map(|held| json!({ "assignmentId": held["assignmentId"], "answer": "continue" }))
+        .collect();
+    Message::Text(frame.to_string().into())
+}
+
 pub(crate) fn welcome_with_pong_timeout(seconds: u64) -> Message {
     let mut frame = welcome_frame();
     frame["payload"]["pongTimeoutSeconds"] = json!(seconds);
@@ -871,14 +889,7 @@ fn welcome_frame() -> Value {
             "sessionId": "rsn_01k0z6r1w8f4jy2m7q9v3x5abc",
             "pingIntervalSeconds": 1,
             "pongTimeoutSeconds": 2,
-            "leasePolicy": {
-                "schemaVersion": 2,
-                "forceStopAndReapBudgetMilliseconds": 5000,
-                "terminalReportDeliveryBudgetMilliseconds": 5000,
-                "renewalDeliveryBudgetMilliseconds": 5000,
-                "leaseDurationMilliseconds": 371000,
-                "fencingMarginMilliseconds": 11000
-            }
+            "assignmentAnswers": []
         }
     })
 }
@@ -1172,7 +1183,7 @@ pub(crate) fn fake_claude_code_authorized(
 
 /// The grant the fake Cloud issues tokens from.
 pub(crate) const FAKE_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-/// The integration token the fake Cloud issues a token service's tokens
+/// The integration token the fake Cloud issues a key service's keys
 /// from when a test asks it to.
 pub(crate) const FAKE_INTEGRATION_TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
 /// The connection authorization the fake Cloud issues `github`'s tokens
@@ -1216,8 +1227,6 @@ where
 enum FakeGrantRequest {
     /// A request for an assignment's providers.
     Providers(GrantProvidersRequest),
-    /// A request for an assignment's token services.
-    TokenServices(GrantProvidersRequest),
     /// A request for the names of the provider table's rows.
     CredentialProviders(GrantProvidersRequest),
     /// A request for one provider's token.
@@ -1230,7 +1239,7 @@ pub(crate) enum FakeGrantToken {
     /// Issues `fake_grant_token` from `FAKE_GRANT_ID` at this generation.
     Issue(u64),
     /// Issues `fake_grant_token` from `FAKE_INTEGRATION_TOKEN_ID` at this
-    /// version, as Cloud issues a token service's token.
+    /// version, as Cloud issues a key service's key.
     IssueIntegrationToken(u64),
     /// Issues `fake_grant_token` under this grant, connection authorization
     /// or integration token ID at this generation, as Cloud issues the token
@@ -1252,6 +1261,7 @@ pub(crate) fn fake_grant_expiry() -> time::OffsetDateTime {
 
 /// A hook the fake Cloud calls with each grant-token request as it arrives.
 type GrantRequestHook = Box<dyn Fn(&GrantTokenRequest) + Send + Sync>;
+type FakeSecretAnswer = Result<(IssuedTokenSide, u64), SecretFailure>;
 
 /// Cloud's side of agent-login setup for service tests: answers each status
 /// request with what the test last set, or the next one only with what it set
@@ -1272,12 +1282,14 @@ pub(crate) struct FakeAgentLoginCloud {
     /// The wait and the expiry each issued token carries.
     grant_terms: Mutex<(Duration, time::OffsetDateTime)>,
     grant_providers_answer: Mutex<Result<Vec<ListedProvider>, GrantProvidersFailure>>,
-    token_services_answer: Mutex<Result<Vec<ListedProvider>, GrantProvidersFailure>>,
     credential_providers_answer: Mutex<Result<Vec<ListedProvider>, GrantProvidersFailure>>,
-    /// Each provider-list, token-service-list, credential-provider-list and
+    /// Each OAuth-provider-list, credential-provider-list and
     /// grant-token request, in the order they arrived.
     grant_requests: Mutex<Vec<FakeGrantRequest>>,
     grant_request_hook: Mutex<Option<GrantRequestHook>>,
+    secrets: Mutex<Vec<(String, IntegrationAs, FakeSecretAnswer)>>,
+    secret_terms: Mutex<(Duration, time::OffsetDateTime)>,
+    secret_requests: Mutex<Vec<SecretRequest>>,
     credential_picks_answer: Mutex<Result<(), CredentialPicksFailure>>,
     credential_pick_reports: Mutex<Vec<CredentialPicksRequest>>,
     credential_pick_reported: Notify,
@@ -1301,10 +1313,12 @@ impl FakeAgentLoginCloud {
             grant_tokens: Mutex::new(Vec::new()),
             grant_terms: Mutex::new((FAKE_GRANT_REFRESH_AFTER, fake_grant_expiry())),
             grant_providers_answer: Mutex::new(Err(GrantProvidersFailure::NoRoute)),
-            token_services_answer: Mutex::new(Err(GrantProvidersFailure::NoRoute)),
             credential_providers_answer: Mutex::new(Err(GrantProvidersFailure::NoRoute)),
             grant_requests: Mutex::new(Vec::new()),
             grant_request_hook: Mutex::new(None),
+            secrets: Mutex::new(Vec::new()),
+            secret_terms: Mutex::new((FAKE_GRANT_REFRESH_AFTER, fake_grant_expiry())),
+            secret_requests: Mutex::new(Vec::new()),
             credential_picks_answer: Mutex::new(Err(CredentialPicksFailure::NoRoute)),
             credential_pick_reports: Mutex::new(Vec::new()),
             credential_pick_reported: Notify::new(),
@@ -1313,6 +1327,31 @@ impl FakeAgentLoginCloud {
             declaration_answer: Mutex::new(Ok(Vec::new())),
             declaration_reports: Mutex::default(),
         })
+    }
+
+    pub(crate) fn secret_value(key: &str, version: u64) -> String {
+        format!("fixture-{key}-{version}")
+    }
+
+    pub(crate) fn answer_secret(&self, key: &str, side: IntegrationAs, answer: FakeSecretAnswer) {
+        let mut secrets = self.secrets.lock().expect("fake Cloud mutex poisoned");
+        secrets.retain(|(stored_key, stored_side, _)| stored_key != key || *stored_side != side);
+        secrets.push((key.to_owned(), side, answer));
+    }
+
+    pub(crate) fn issue_secret_with(
+        &self,
+        refresh_after: Duration,
+        expires_at: time::OffsetDateTime,
+    ) {
+        *self.secret_terms.lock().expect("fake Cloud mutex poisoned") = (refresh_after, expires_at);
+    }
+
+    pub(crate) fn secret_requests(&self) -> Vec<SecretRequest> {
+        self.secret_requests
+            .lock()
+            .expect("fake Cloud mutex poisoned")
+            .clone()
     }
 
     pub(crate) fn answer_token_failure(&self, answer: Result<(), TokenFailureReportFailure>) {
@@ -1433,19 +1472,16 @@ impl FakeAgentLoginCloud {
             FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized));
         let member = member.unwrap_or(unauthorized);
         let org = org.unwrap_or(unauthorized);
-        match member {
-            FakeGrantToken::Fail(GrantTokenFailure::Refused(refusal))
-                if refusal != GrantTokenRefusal::AssignmentNotCurrent =>
-            {
-                if matches!(org, FakeGrantToken::Fail(GrantTokenFailure::Refused(reason)) if reason != GrantTokenRefusal::AssignmentNotCurrent)
-                    && member != unauthorized
-                {
-                    (IntegrationAs::Member, member)
-                } else {
-                    (IntegrationAs::Org, org)
-                }
-            }
-            _ => (IntegrationAs::Member, member),
+        let refused = |answer| match answer {
+            FakeGrantToken::Fail(failure) => failure
+                .refusal()
+                .is_some_and(|reason| reason != GrantTokenRefusal::AssignmentNotCurrent),
+            _ => false,
+        };
+        if refused(member) && (member == unauthorized || !refused(org)) {
+            (IntegrationAs::Org, org)
+        } else {
+            (IntegrationAs::Member, member)
         }
     }
 
@@ -1457,18 +1493,6 @@ impl FakeAgentLoginCloud {
     ) {
         *self
             .grant_providers_answer
-            .lock()
-            .expect("fake Cloud mutex poisoned") = answer;
-    }
-
-    /// What later token-service-list requests answer; until a test sets
-    /// one, each is answered as by a Cloud without the route.
-    pub(crate) fn answer_token_services(
-        &self,
-        answer: Result<Vec<ListedProvider>, GrantProvidersFailure>,
-    ) {
-        *self
-            .token_services_answer
             .lock()
             .expect("fake Cloud mutex poisoned") = answer;
     }
@@ -1512,9 +1536,7 @@ impl FakeAgentLoginCloud {
             .iter()
             .filter_map(|request| match request {
                 FakeGrantRequest::Token(request) => Some(request.clone()),
-                FakeGrantRequest::Providers(_)
-                | FakeGrantRequest::TokenServices(_)
-                | FakeGrantRequest::CredentialProviders(_) => None,
+                FakeGrantRequest::Providers(_) | FakeGrantRequest::CredentialProviders(_) => None,
             })
             .collect()
     }
@@ -1525,21 +1547,7 @@ impl FakeAgentLoginCloud {
     pub(crate) fn grant_providers_requests(&self) -> Vec<(usize, GrantProvidersRequest)> {
         self.list_requests(|request| match request {
             FakeGrantRequest::Providers(request) => Some(request),
-            FakeGrantRequest::TokenServices(_)
-            | FakeGrantRequest::CredentialProviders(_)
-            | FakeGrantRequest::Token(_) => None,
-        })
-    }
-
-    /// Each token-service-list request answered so far, in the order they
-    /// arrived, each with the number of grant-token requests that arrived
-    /// before it.
-    pub(crate) fn token_services_requests(&self) -> Vec<(usize, GrantProvidersRequest)> {
-        self.list_requests(|request| match request {
-            FakeGrantRequest::TokenServices(request) => Some(request),
-            FakeGrantRequest::Providers(_)
-            | FakeGrantRequest::CredentialProviders(_)
-            | FakeGrantRequest::Token(_) => None,
+            FakeGrantRequest::CredentialProviders(_) | FakeGrantRequest::Token(_) => None,
         })
     }
 
@@ -1549,9 +1557,7 @@ impl FakeAgentLoginCloud {
     pub(crate) fn credential_providers_requests(&self) -> Vec<(usize, GrantProvidersRequest)> {
         self.list_requests(|request| match request {
             FakeGrantRequest::CredentialProviders(request) => Some(request),
-            FakeGrantRequest::Providers(_)
-            | FakeGrantRequest::TokenServices(_)
-            | FakeGrantRequest::Token(_) => None,
+            FakeGrantRequest::Providers(_) | FakeGrantRequest::Token(_) => None,
         })
     }
 
@@ -1723,6 +1729,12 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             Issuer::IntegrationToken(_) if answered_at == IntegrationAs::Org => {
                 IssuedTokenSide::Org
             }
+            Issuer::Grant(_)
+                if answered_at == IntegrationAs::Org
+                    && request.provider.supports_organization_grant() =>
+            {
+                IssuedTokenSide::Org
+            }
             Issuer::Grant(_) | Issuer::IntegrationToken(_) => IssuedTokenSide::Member,
             Issuer::ConnectionAuthorization(_) => IssuedTokenSide::Org,
         };
@@ -1760,18 +1772,36 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .clone()
     }
 
-    fn token_services(
-        &self,
-        request: &GrantProvidersRequest,
-    ) -> Result<Vec<ListedProvider>, GrantProvidersFailure> {
-        self.grant_requests
+    fn secret(&self, request: &SecretRequest) -> Result<IssuedSecret, SecretFailure> {
+        self.secret_requests
             .lock()
             .expect("fake Cloud mutex poisoned")
-            .push(FakeGrantRequest::TokenServices(request.clone()));
-        self.token_services_answer
+            .push(request.clone());
+        let (side, version) = self
+            .secrets
             .lock()
             .expect("fake Cloud mutex poisoned")
-            .clone()
+            .iter()
+            .find(|(key, side, _)| key == &request.key && *side == request.side)
+            .map_or(
+                Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+                |(_, _, answer)| *answer,
+            )?;
+        if !side.matches_request(request.side) {
+            return Err(CloudFailure::InvalidResponse.into());
+        }
+        let (refresh_after, expires_at) =
+            *self.secret_terms.lock().expect("fake Cloud mutex poisoned");
+        Ok(IssuedSecret {
+            key: request.key.clone(),
+            secret_id: "itk_00000000000000000000000001".to_owned(),
+            side,
+            version,
+            value: GrantAccessToken::new(Self::secret_value(&request.key, version).as_bytes())
+                .expect("fixture value is a valid secret"),
+            expires_at,
+            refresh_after,
+        })
     }
 
     fn credential_providers(
@@ -1829,54 +1859,6 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .lock()
             .expect("fake Cloud mutex poisoned")
             .clone()
-    }
-}
-
-/// An assignment gate that lets setup act for a number of calls, at either
-/// level, and refuses after them, as when a held run starts working while a
-/// pass runs.
-pub(crate) struct CountedGate {
-    pub(crate) idle_calls: AtomicUsize,
-}
-
-impl CountedGate {
-    /// A gate that is always idle.
-    pub(crate) fn idle() -> Self {
-        Self {
-            idle_calls: AtomicUsize::new(usize::MAX),
-        }
-    }
-
-    /// A gate that is always busy.
-    pub(crate) fn busy() -> Self {
-        Self {
-            idle_calls: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl CountedGate {
-    /// Counts one call, answering whether it is one of the idle ones.
-    fn count_call(&self) -> bool {
-        self.idle_calls
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-    }
-}
-
-impl AssignmentGate for CountedGate {
-    fn none_working(&self) -> bool {
-        self.count_call()
-    }
-
-    fn while_still(&self, change: &mut dyn FnMut()) -> bool {
-        let idle = self.count_call();
-        if idle {
-            change();
-        }
-        idle
     }
 }
 
@@ -2141,8 +2123,7 @@ pub(in crate::service) mod tree_fixture {
     };
 
     use super::{
-        CountedGate, FakeAgentLoginCloud, FakeGrantToken, fake_agent_login_setup_serving,
-        run_fixture_git,
+        FakeAgentLoginCloud, FakeGrantToken, fake_agent_login_setup_serving, run_fixture_git,
     };
     use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
     use crate::agent_login::directory::LoginDirectory;
@@ -2170,8 +2151,8 @@ pub(in crate::service) mod tree_fixture {
     /// `$TREE_TEST_OUTCOME`, answering with `$TREE_TEST_RESULT` as the document's `result`, the
     /// engine's `{"outcome":"succeeded"}` when it is unset: for state `waiting`
     /// beside a `wait.json` of kind `$TREE_TEST_WAIT_KIND` whose rule names
-    /// `$TREE_TEST_WAIT_SOURCE` unless `$TREE_TEST_WAIT_RULE` supplies the rule, with release
-    /// from `$TREE_TEST_WAIT_RELEASE` when set, its `step` and the record's `position` the JSON
+    /// `$TREE_TEST_WAIT_SOURCE` unless `$TREE_TEST_WAIT_RULE` supplies the rule, its `step`
+    /// and the record's `position` the JSON
     /// `$TREE_TEST_POSITION` (`["merge"]` when unset), its `then` `$TREE_TEST_THEN` (`merge`
     /// when unset) and its `payload` the JSON `$TREE_TEST_WAIT_PAYLOAD` (`{}` when unset), the
     /// record first reading `running` at that position while
@@ -2337,7 +2318,7 @@ case "$1 $2 $3" in
     fi
     wait_rule="$TREE_TEST_WAIT_RULE"
     [ -n "$wait_rule" ] || wait_rule=$(printf '{"source":"%s","event":"pull_request.merged"}' "$TREE_TEST_WAIT_SOURCE")
-    printf '{"kind":"%s","since":"2026-07-23T00:00:05Z","step":%s,"then":"%s","rule":%s,"payload":%s%s}\n' "$TREE_TEST_WAIT_KIND" "$position" "${TREE_TEST_THEN:-merge}" "$wait_rule" "$wait_payload" "${TREE_TEST_WAIT_RELEASE:+,\"release\":$TREE_TEST_WAIT_RELEASE}" > "$run/wait.json"
+    printf '{"kind":"%s","since":"2026-07-23T00:00:05Z","step":%s,"then":"%s","rule":%s,"payload":%s}\n' "$TREE_TEST_WAIT_KIND" "$position" "${TREE_TEST_THEN:-merge}" "$wait_rule" "$wait_payload" > "$run/wait.json"
     printf '{"state":"waiting","outcome":null,"attempts":1,"position":%s}\n' "$position" > "$run/run.json"
     ;;
   exited)
@@ -3260,6 +3241,7 @@ esac
         run_fixture_git(&source, &["commit", "--quiet", "-m", "fixture"]);
         let commit = run_fixture_git(&source, &["rev-parse", "HEAD"]);
         let useful = useful(temporary.path());
+        let injected_shell_driver = useful == temporary.path().join("useful");
 
         let (endpoint, capability_requests) = capability_server(files);
         let config = Config::new(
@@ -3292,14 +3274,20 @@ esac
                     .map(|(name, value)| (*name, std::ffi::OsString::from(value))),
             ),
         );
+        let dependencies = if injected_shell_driver {
+            TreeRunDependencies::with_retained_workspace_check(
+                Some(Arc::new(broker)),
+                Arc::new(|_, _, _| useful_execution::RetainedWorkspace::Ready),
+            )
+        } else {
+            TreeRunDependencies::new(Some(Arc::new(broker)))
+        }
+        .with_executable(useful)
+        .with_helper_executable(built_useful());
         let manager = tree_run_manager(
             &config,
             source_broker(&source),
-            tune(
-                TreeRunDependencies::new(Some(Arc::new(broker)))
-                    .with_executable(useful)
-                    .with_helper_executable(built_useful()),
-            ),
+            tune(dependencies),
             environment,
             recorder,
         );
@@ -3423,7 +3411,6 @@ esac
                 state.path(),
                 recorder,
             ),
-            Arc::new(CountedGate::idle()),
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ));
         let status = Arc::new(LiveStatus::new(

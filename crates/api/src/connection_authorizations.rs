@@ -1,18 +1,21 @@
 //! An organization's connection authorizations: the permission an owner gives one runner to
-//! use one of the organization's connections in one project, listed, made and ended as
+//! use one of the organization's connections, listed, made and ended as
 //! operations of the member grant client, whose session and failure the grant commands hold.
 //!
 //! A record decodes leniently into the generated models where a later Cloud may say more, and a
 //! generated error or a record is never formatted. An authorization holds no credential.
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Deserializer, de::Error as _};
 
-use super::generated::{apis, models};
+use super::generated::models;
+use super::generated_api_request;
 use super::member_grants::{
     MemberGrantApi, MemberGrantFailure, ORGANIZATION_PROBLEMS, SHARED_PROBLEMS, invalid,
     valid_provider_id,
 };
 use super::resource::{
-    ProblemRow, classify_problem_error, confirmed_delete, organization, serialize_body,
+    ProblemRow, confirmed_delete, expect_problem_status, organization, receive_raw, serialize_body,
+    validate_json_media_type,
 };
 
 pub type ConnectionAuthorization = models::IntegrationAuthorization;
@@ -26,10 +29,10 @@ pub type GitHubInstallationPermission = models::GitHubInstallationPermission;
 /// A refusal only the connection authorization routes answer, each its own problem type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionAuthorizationRefusal {
-    /// The project is unknown or another organization's.
-    ProjectNotFound,
     /// The runner is unknown, deleted or another organization's.
     RunnerNotFound,
+    /// The pool is absent from the organization.
+    RunnerPoolNotFound,
     /// The organization has no such connection at the named provider.
     ConnectionNotFound,
     /// The authorization to end is unknown or another organization's.
@@ -38,7 +41,7 @@ pub enum ConnectionAuthorizationRefusal {
     ProviderIneligible,
     /// The organization's connection is not `active`.
     ConnectionInactive,
-    /// An authorization is in force for the project, the runner and the provider already.
+    /// An authorization is in force for the runner and integration already.
     AlreadyAuthorized,
     /// The organization's connection's authority was never verified.
     ConnectionUnverified,
@@ -64,13 +67,13 @@ static AUTHORIZATION_PROBLEMS: [ProblemRow<MemberGrantFailure>; 8] = {
     [
         row(
             S::NOT_FOUND,
-            "https://api.usefulmachinery.com/problems/integration-authorization-project-not-found",
-            R::ProjectNotFound,
+            "https://api.usefulmachinery.com/problems/integration-authorization-runner-not-found",
+            R::RunnerNotFound,
         ),
         row(
             S::NOT_FOUND,
-            "https://api.usefulmachinery.com/problems/integration-authorization-runner-not-found",
-            R::RunnerNotFound,
+            "https://api.usefulmachinery.com/problems/integration-authorization-runner-pool-not-found",
+            R::RunnerPoolNotFound,
         ),
         row(
             S::NOT_FOUND,
@@ -118,29 +121,28 @@ fn problems() -> impl Iterator<Item = &'static ProblemRow<MemberGrantFailure>> {
 /// those that name exactly that value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConnectionAuthorizationFilter<'a> {
-    pub project_id: Option<&'a str>,
     pub runner_id: Option<&'a str>,
+    pub runner_pool_id: Option<&'a str>,
     pub provider: Option<&'a str>,
     pub connection_id: Option<&'a str>,
 }
 
 impl ConnectionAuthorizationFilter<'_> {
     fn keeps(&self, authorization: &ConnectionAuthorization) -> bool {
-        let kept = |wanted: Option<&str>, value: &str| wanted.is_none_or(|wanted| wanted == value);
-        kept(self.project_id, &authorization.project_id)
-            && kept(self.runner_id, &authorization.runner_id)
-            && kept(self.provider, &authorization.provider)
-            && kept(self.connection_id, &authorization.integration_id)
+        let kept = |wanted: Option<&str>, value: Option<&str>| wanted.is_none() || wanted == value;
+        kept(self.runner_id, authorization.runner_id.as_deref())
+            && kept(self.runner_pool_id, authorization.runner_pool_id.as_deref())
+            && kept(self.provider, Some(&authorization.provider))
+            && kept(self.connection_id, Some(&authorization.integration_id))
     }
 }
 
-/// Which runs of its project on its runner a connection authorization covers, fixed when it is
-/// made.
+/// Which runs on the runner the authorization covers, fixed when it is made.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionAuthorizationRuns {
-    /// The project's app runs alone.
+    /// App runs alone.
     App,
-    /// Every run of the project, whoever its actor is.
+    /// Every run, whoever its actor is.
     All,
 }
 
@@ -172,15 +174,88 @@ impl ConnectionAuthorizationRuns {
     }
 }
 
-/// What a connection authorization is made for: one runner, one connection of a provider, in
-/// one project, and which of the project's runs on the runner it covers.
+/// The runner or pool that one credential authorization names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialAuthorizationTarget<'a> {
+    Runner(&'a str),
+    Pool(&'a str),
+}
+
+impl<'a> CredentialAuthorizationTarget<'a> {
+    pub(crate) const fn ids(self) -> (Option<&'a str>, Option<&'a str>) {
+        match self {
+            Self::Runner(id) => (Some(id), None),
+            Self::Pool(id) => (None, Some(id)),
+        }
+    }
+}
+
+pub type AuthorizedPoolRunner = models::AuthorizedPoolRunner;
+
+/// Verifies that the response describes one runner or one pool with its current runners.
+pub(crate) fn valid_target(
+    runner_id: Option<&str>,
+    runner_name: Option<&str>,
+    pool_id: Option<&str>,
+    pool_name: Option<&str>,
+    runners: Option<&[AuthorizedPoolRunner]>,
+) -> bool {
+    match (runner_id, runner_name, pool_id, pool_name, runners) {
+        (Some(id), Some(_), None, None, None) => useful_support::valid_typed_id(id, "rnr_"),
+        (None, None, Some(id), Some(_), Some(runners)) => {
+            useful_support::valid_typed_id(id, "rpl_")
+                && runners
+                    .iter()
+                    .all(|runner| useful_support::valid_typed_id(&runner.runner_id, "rnr_"))
+        }
+        _ => false,
+    }
+}
+
+/// What an authorization names: the runner or pool, the integration and which runs it covers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionAuthorizationRequest<'a> {
-    pub project_id: &'a str,
-    pub runner_id: &'a str,
+    pub target: CredentialAuthorizationTarget<'a>,
     pub provider: &'a str,
     pub connection_id: &'a str,
     pub runs: ConnectionAuthorizationRuns,
+}
+
+/// An older deployment returns project-scoped authorizations from this route. Refuse those
+/// records so they cannot be mistaken for grants that cover an installation on the runner.
+#[derive(Deserialize)]
+struct AuthorizationResponse {
+    #[serde(flatten)]
+    authorization: ConnectionAuthorization,
+    #[serde(
+        rename = "projectId",
+        default,
+        deserialize_with = "reject_project_scope"
+    )]
+    _project_id: (),
+    #[serde(
+        rename = "projectName",
+        default,
+        deserialize_with = "reject_project_scope"
+    )]
+    _project_name: (),
+    #[serde(
+        default,
+        rename = "repository",
+        deserialize_with = "reject_project_scope"
+    )]
+    _repository: (),
+}
+
+fn reject_project_scope<'de, D: Deserializer<'de>>(_deserializer: D) -> Result<(), D::Error> {
+    Err(D::Error::custom("project-scoped integration authorization"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthorizationPage {
+    items: Vec<AuthorizationResponse>,
+    next_cursor: Option<String>,
 }
 
 impl MemberGrantApi {
@@ -207,17 +282,36 @@ impl MemberGrantApi {
         limit: Option<i32>,
         cursor: Option<&str>,
     ) -> Result<ConnectionAuthorizationList, MemberGrantFailure> {
-        let page = apis::organizations_api::list_integration_authorizations(
+        let mut request = generated_api_request(
             &self.configuration,
-            organization,
-            limit,
-            cursor,
-            filter.project_id,
-            filter.runner_id,
-            filter.provider,
-            filter.connection_id,
-        )
-        .map_err(|error| classify_problem_error(error, problems()))?;
+            Method::GET,
+            &self.connection_authorization_route(organization, None),
+        );
+        let limit = limit.map(|limit| limit.to_string());
+        for (key, value) in [
+            ("limit", limit.as_deref()),
+            ("cursor", cursor),
+            ("runnerId", filter.runner_id),
+            ("runnerPoolId", filter.runner_pool_id),
+            ("provider", filter.provider),
+            ("integrationId", filter.connection_id),
+        ] {
+            if let Some(value) = value {
+                request = request.query(&[(key, value)]);
+            }
+        }
+        let response = expect_problem_status(receive_raw(request)?, StatusCode::OK, problems())?;
+        validate_json_media_type(&response.headers)?;
+        let decoded: AuthorizationPage =
+            serde_json::from_slice(&response.body).map_err(|_| invalid())?;
+        let page = ConnectionAuthorizationList {
+            items: decoded
+                .items
+                .into_iter()
+                .map(|item| item.authorization)
+                .collect(),
+            next_cursor: decoded.next_cursor,
+        };
         if !page.items.iter().all(|authorization| {
             filter.keeps(authorization) && valid_authorization(authorization, organization)
         }) {
@@ -226,7 +320,7 @@ impl MemberGrantApi {
         Ok(page)
     }
 
-    /// Authorizes one runner for one of the organization's connections in one project for the
+    /// Authorizes one runner or pool for one of the organization's connections for the
     /// runs `request` names, sent on every request, answering the authorization with its
     /// scope as the provider grants it now. An answer of other runs than asked is not this
     /// request's.
@@ -236,25 +330,25 @@ impl MemberGrantApi {
         request: &ConnectionAuthorizationRequest<'_>,
         key: &str,
     ) -> Result<ConnectionAuthorization, MemberGrantFailure> {
+        let (runner_id, runner_pool_id) = request.target.ids();
         let body = serialize_body(&models::CreateIntegrationAuthorizationRequest {
+            runner_id: runner_id.map(str::to_owned),
+            runner_pool_id: runner_pool_id.map(str::to_owned),
+            provider: request.provider.to_owned(),
+            integration_id: request.connection_id.to_owned(),
             runs: Some(request.runs.requested()),
-            ..models::CreateIntegrationAuthorizationRequest::new(
-                request.project_id.to_owned(),
-                request.runner_id.to_owned(),
-                request.provider.to_owned(),
-                request.connection_id.to_owned(),
-            )
         })?;
-        let authorization: ConnectionAuthorization = self.post(
+        let response: AuthorizationResponse = self.post(
             &self.connection_authorization_route(organization, None),
             key,
             &body,
             &[StatusCode::CREATED],
             problems(),
         )?;
+        let authorization = response.authorization;
         let asked = ConnectionAuthorizationFilter {
-            project_id: Some(request.project_id),
-            runner_id: Some(request.runner_id),
+            runner_id,
+            runner_pool_id,
             provider: Some(request.provider),
             connection_id: Some(request.connection_id),
         };
@@ -300,7 +394,7 @@ impl MemberGrantApi {
 }
 
 /// An authorization of the organization `reference` names: typed IDs for itself, its
-/// organization, project, runner, connection and maker, a provider id, when it was made, and a
+/// organization, runner, connection and maker, a provider id, when it was made, and a
 /// scope whose GitHub permissions each have a name and an access. Where `reference` is an ID the
 /// record's organization is that one; a slug is not checked, since a record names its
 /// organization by ID. The scope of a provider this release does not decode is kept as it is.
@@ -310,8 +404,13 @@ fn valid_authorization(authorization: &ConnectionAuthorization, reference: &str)
         && useful_support::valid_typed_id(organization, "org_")
         && (!useful_support::valid_typed_id(reference, "org_") || organization == reference)
         && valid_provider_id(&authorization.provider)
-        && useful_support::valid_typed_id(&authorization.project_id, "prj_")
-        && useful_support::valid_typed_id(&authorization.runner_id, "rnr_")
+        && valid_target(
+            authorization.runner_id.as_deref(),
+            authorization.runner_name.as_deref(),
+            authorization.runner_pool_id.as_deref(),
+            authorization.runner_pool_name.as_deref(),
+            authorization.runners.as_deref(),
+        )
         && ["ghi_", "lcn_", "glc_"]
             .iter()
             .any(|prefix| useful_support::valid_typed_id(&authorization.integration_id, prefix))
@@ -339,7 +438,6 @@ mod tests {
     const KEY: &str = "connection-authorization-unit-test-idempotency-key";
     const ORG_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5abc";
     const AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
-    const PROJECT_ID: &str = "prj_01k0z6r1w8f4jy2m7q9v3x5abc";
     const RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
     const CONNECTION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
     const ROUTE: &str = "/api/v1/organizations/acme/integration-authorizations";
@@ -389,13 +487,10 @@ mod tests {
             "id": AUTHORIZATION_ID,
             "organizationId": ORG_ID,
             "provider": "github",
-            "projectId": PROJECT_ID,
-            "projectName": "website",
             "runnerId": RUNNER_ID,
             "runnerName": "build-host-1",
             "integrationId": CONNECTION_ID,
             "integrationAccount": "acme-labs",
-            "repository": "acme-labs/website",
             "runs": "app",
             "authorizedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
             "createdAt": "2026-11-18T09:00:00Z",
@@ -423,8 +518,7 @@ mod tests {
 
     const fn request() -> ConnectionAuthorizationRequest<'static> {
         ConnectionAuthorizationRequest {
-            project_id: PROJECT_ID,
-            runner_id: RUNNER_ID,
+            target: CredentialAuthorizationTarget::Runner(RUNNER_ID),
             provider: "github",
             connection_id: CONNECTION_ID,
             runs: ConnectionAuthorizationRuns::App,
@@ -438,8 +532,8 @@ mod tests {
     #[test]
     fn the_list_sends_each_filter_it_was_given_and_answers_the_page_and_its_next_cursor() {
         let full = ConnectionAuthorizationFilter {
-            project_id: Some(PROJECT_ID),
             runner_id: Some(RUNNER_ID),
+            runner_pool_id: None,
             provider: Some("github"),
             connection_id: Some(CONNECTION_ID),
         };
@@ -449,16 +543,9 @@ mod tests {
                 "limit=200&cursor=authorizations-2".to_owned(),
             ),
             (
-                ConnectionAuthorizationFilter {
-                    project_id: Some(PROJECT_ID),
-                    ..ConnectionAuthorizationFilter::default()
-                },
-                format!("limit=200&cursor=authorizations-2&projectId={PROJECT_ID}"),
-            ),
-            (
                 full,
                 format!(
-                    "limit=200&cursor=authorizations-2&projectId={PROJECT_ID}&runnerId={RUNNER_ID}\
+                    "limit=200&cursor=authorizations-2&runnerId={RUNNER_ID}\
                      &provider=github&integrationId={CONNECTION_ID}"
                 ),
             ),
@@ -480,7 +567,7 @@ mod tests {
 
         // An item the filter does not keep is not this list's answer.
         let other = page(vec![record(
-            &serde_json::json!({"projectId": "prj_01k0z6r1w8f4jy2m7q9v3x5xyz"}),
+            &serde_json::json!({"integrationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5xyz"}),
         )]);
         let (got, _) = exchange(answer("200 OK", false, Some(&other)), |api| {
             api.connection_authorizations("acme", full, None, None)
@@ -493,7 +580,8 @@ mod tests {
         for (members, valid) in [
             (serde_json::json!({}), true),
             (serde_json::json!({"scope": {"state": "unavailable"}}), true),
-            (serde_json::json!({"repository": null}), true),
+            (serde_json::json!({"repository": null}), false),
+            (serde_json::json!({"projectName": "website"}), false),
             // A later provider's scope is a member this release does not decode.
             (
                 serde_json::json!({"scope": {"state": "current", "gitlab": {"level": 30}}}),
@@ -509,7 +597,7 @@ mod tests {
                 false,
             ),
             (
-                serde_json::json!({"projectId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc"}),
+                serde_json::json!({"projectId": "prj_01k0z6r1w8f4jy2m7q9v3x5abc"}),
                 false,
             ),
             (
@@ -562,9 +650,7 @@ mod tests {
                 false,
                 Some(&page(vec![
                     record(&serde_json::json!({})),
-                    record(
-                        &serde_json::json!({"scope": {"state": "unavailable"}, "repository": null}),
-                    ),
+                    record(&serde_json::json!({"scope": {"state": "unavailable"}})),
                 ])),
             ),
             |api| {
@@ -589,11 +675,6 @@ mod tests {
         );
         assert_eq!(github.app_slug, "useful-machinery");
         assert_eq!(
-            got.items[0].repository.as_deref(),
-            Some("acme-labs/website")
-        );
-        assert_eq!(got.items[1].repository, None);
-        assert_eq!(
             github
                 .permissions
                 .iter()
@@ -609,7 +690,37 @@ mod tests {
     }
 
     #[test]
-    fn an_authorization_sends_its_key_and_exactly_its_five_members_and_answers_the_record() {
+    fn a_listed_authorization_requires_exactly_one_target() {
+        let runner = record(&serde_json::json!({}));
+        let mut both = runner.clone();
+        both["runnerPoolId"] = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+        both["runnerPoolName"] = "builders".into();
+        both["runners"] = serde_json::json!([]);
+        let mut pool = both.clone();
+        pool.as_object_mut().unwrap().remove("runnerId");
+        pool.as_object_mut().unwrap().remove("runnerName");
+        let mut neither = runner;
+        neither.as_object_mut().unwrap().remove("runnerId");
+        neither.as_object_mut().unwrap().remove("runnerName");
+        for (record, valid) in [(both, false), (neither, false), (pool, true)] {
+            let (got, _) = exchange(answer("200 OK", false, Some(&page(vec![record]))), |api| {
+                api.connection_authorizations(
+                    "acme",
+                    ConnectionAuthorizationFilter::default(),
+                    None,
+                    None,
+                )
+            });
+            if valid {
+                assert!(got.is_ok(), "{got:?}");
+            } else {
+                assert_eq!(got, Err(INVALID));
+            }
+        }
+    }
+
+    #[test]
+    fn an_authorization_sends_its_key_and_exactly_its_four_members_and_answers_the_record() {
         for (runs, wire) in [
             (ConnectionAuthorizationRuns::App, "app"),
             (ConnectionAuthorizationRuns::All, "all"),
@@ -628,7 +739,6 @@ mod tests {
             assert_eq!(
                 sent_body(&sent),
                 serde_json::json!({
-                    "projectId": PROJECT_ID,
                     "runnerId": RUNNER_ID,
                     "provider": "github",
                     "integrationId": CONNECTION_ID,
@@ -637,8 +747,8 @@ mod tests {
             );
         }
 
-        // An answer that does not echo the key, or names another project, runner, provider,
-        // connection or runs than asked, is not this request's answer.
+        // The answer must echo the key and match the requested runner, provider, integration and
+        // runs. A project-scoped answer is also refused.
         let (got, _) = exchange(
             answer("201 Created", false, Some(&record(&serde_json::json!({})))),
             |api| api.authorize_connection("acme", &request(), KEY),
@@ -710,13 +820,13 @@ mod tests {
         for (status, slug, want) in [
             (
                 404,
-                "integration-authorization-project-not-found",
-                refused(R::ProjectNotFound),
+                "integration-authorization-runner-not-found",
+                refused(R::RunnerNotFound),
             ),
             (
                 404,
-                "integration-authorization-runner-not-found",
-                refused(R::RunnerNotFound),
+                "integration-authorization-runner-pool-not-found",
+                refused(R::RunnerPoolNotFound),
             ),
             (
                 404,

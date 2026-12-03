@@ -56,6 +56,7 @@ pub(crate) mod result_validation;
 pub(crate) mod run_record;
 pub(crate) mod run_timing;
 pub(crate) mod run_view_model;
+mod runner_loss;
 pub(crate) mod runtime;
 mod schema;
 mod schema_common;
@@ -101,6 +102,7 @@ pub use profile_replacement::{
     AGENT_PROFILE_REPLACEMENT_SCHEMA, AgentProfileReplacementDocument,
     MAXIMUM_AGENT_PROFILE_REPLACEMENT_BYTES, ResolvedAgentProfileReplacement,
 };
+pub use runner_loss::{RunnerLoss, RunnerLossAfter, RunnerLossHandling};
 pub use slack::{SlackBlock, SlackTransition};
 pub use tree::{
     TreeDiagnostic, TreeFile, TreeLocation, TreeTriggerKind, ValidatedTree, is_workflow_tree,
@@ -111,6 +113,7 @@ pub const STRUCTURAL_SCHEMA: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../schemas/workflow-v1.schema.json"
 ));
+pub const MAXIMUM_WORKFLOW_NODES: usize = 256;
 pub const MAXIMUM_PARALLEL_STEPS: usize = 256;
 pub const MAXIMUM_RETAINED_BYTES_PER_STREAM: u64 = 4 * 1024 * 1024;
 pub(crate) const RUN_LOG_BYTE_BUDGET: u64 = 64 * 1024 * 1024;

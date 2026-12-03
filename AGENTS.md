@@ -58,21 +58,16 @@ Rust. A violation still in the code is a defect to fix, not precedent for new co
 
 ## Release policy
 
-Keep `release.toml` at schema 2 with only the static initial version, development
-version, and pre-1.0 breaking-impact policy. Keep the Cargo package fallback permanently
-at `0.0.0-dev`; Nix development builds and official release builds inject their
-revision-bearing or exact authoritative versions. Source validation must not fetch,
-synchronize, or inspect public tags. Run the release fixture suites when changing this
-policy or its pure impact arithmetic.
+Keep the Cargo package fallback and the Nix development version at `0.0.0-dev`.
+Nix development builds inject a source-derived build identity. Canonical candidates
+use `0.<N>.0`, where `N` is the revision count from canonical history, and embed
+the canonical source commit. Source validation runs offline with respect to public tags.
 
-Public release execution is fail-forward: public `main` is a rolling untagged candidate
-that managed Buildkite advances, GitHub Actions verifies and builds, and a human approves
-before the final write-scoped job publishes. Never derive a version from public tags or
-the frozen archive. Preserve read-only permissions for checks, verification, and native
-builds; grant write only to the final reconcile job; pin every action by commit; and keep
-pull requests and ordinary checks incapable of publication. Repair a pre-tag failure by
-advancing `main` with a corrected candidate; never reset the branch, move a stable tag,
-or edit a published release. The complete candidate contract is in
+The canonical pipeline builds Linux candidates and appends to public `main`.
+The public `Check` workflow builds the macOS candidate using the version and
+source commit in the mirror commit's trailers. Keep its contents permissions
+read-only and pin every action by commit. Candidate delivery has no approval step.
+Use `SHA256SUMS` to verify an archive downloaded from GitHub Releases. See
 [`CONTRIBUTING.md`](CONTRIBUTING.md#release-policy-and-archived-notes).
 
 ## Release-note archive

@@ -21,8 +21,9 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::workflow::admission::{
     CancellationOperationId, CancellationPolicy, CancellationReason, CancellationSource,
-    CaptureLimits, EnvironmentSnapshot, ExecutionContext, ExecutionPolicyLimits, InputLimits,
-    ResolvedAttachment, ResolvedInput, ResolvedInputs, admit_workflow,
+    CaptureLimits, EnvironmentSnapshot, ExecutionContext, ExecutionPolicyLimits,
+    HarnessLoginOutcome, InputLimits, ResolvedAttachment, ResolvedInput, ResolvedInputs,
+    StepCredentialLease, admit_workflow,
 };
 use crate::workflow::agent::{AgentProcessDirective, agent_process_control_channel};
 use crate::workflow::artifact::{
@@ -3437,8 +3438,14 @@ async fn prelaunch_cancellation_releases_inputs_before_reporting_quiescence() {
         assert!(agent_deadline.is_none());
         wake.unwrap().send(()).unwrap();
 
-        let execution =
-            runtime.execute_registered_step(step, start.id, inputs, input_sources, cancellation);
+        let execution = runtime.execute_registered_step(
+            step,
+            start.id,
+            TargetExecutionNumber::FIRST,
+            inputs,
+            input_sources,
+            cancellation,
+        );
         tokio::pin!(execution);
         std::future::poll_fn(|context| match execution.as_mut().poll(context) {
             Poll::Ready(result) => panic!("quiescence bypassed channel backpressure: {result:?}"),
@@ -3645,11 +3652,13 @@ async fn cancellation_during_diagnostic_join_waits_for_readers() {
         );
         let mut launched = LaunchedStepBody::fixture(child, pending);
         let settlement_runtime = runtime.clone();
+        let mut leases = StepCredentialLeases::default();
         let settlement = settlement_runtime.settle_launched(
             "task".to_owned(),
             start.id,
             &mut launched,
             Some(Ok(status)),
+            &mut leases,
         );
         tokio::pin!(settlement);
         std::future::poll_fn(|context| {
@@ -6330,6 +6339,7 @@ async fn an_interrupted_child_routes_its_step_to_the_repair_wait() {
             Some("children/design/000000"),
             None,
             None,
+            crate::workflow::wait::CredentialWaitContext::default(),
         );
         assert_eq!(payload["child"], "children/design/000000");
         assert_eq!(payload["outcome"], "failed");
@@ -6495,6 +6505,7 @@ async fn an_interruption_before_a_continuations_child_starts_keeps_its_wait() {
             on_hand_back: None,
             rule: None,
             interrupted: None,
+            credential: None,
             kept: None,
             counted: false,
         };
@@ -7350,6 +7361,684 @@ async fn the_start_gate_holds_no_workflow_step_finalizer_or_recovery_handler_but
         runtime.shutdown().await;
         try_step_exclusion(&contender).unwrap();
         assert!(reads.try_recv().is_err());
+    })
+    .await;
+}
+
+type CredentialReleases = Arc<Mutex<Vec<(StepCredentialLease, Option<HarnessLoginOutcome>)>>>;
+
+struct StepCredentialScript {
+    provider: crate::workflow::document::IntegrationProvider,
+    replies: Mutex<std::collections::VecDeque<crate::workflow::admission::StepCredentialAnswer>>,
+    requests: mpsc::UnboundedSender<crate::workflow::admission::StepCredentialRequest>,
+    releases: CredentialReleases,
+}
+
+impl crate::workflow::admission::StepCredentialResolver for StepCredentialScript {
+    fn resolve(
+        &self,
+        request: crate::workflow::admission::StepCredentialRequest,
+    ) -> io::Result<crate::workflow::admission::StepCredentialAnswer> {
+        assert!(
+            request
+                .requirements
+                .iter()
+                .any(|requirement| requirement.provider == self.provider)
+        );
+        let mut replies = self.replies.lock().unwrap();
+        let response = replies.pop_front().expect("unexpected credential reread");
+        let _ = self.requests.send(request);
+        Ok(response)
+    }
+
+    fn release(
+        &self,
+        lease: StepCredentialLease,
+        outcome: Option<HarnessLoginOutcome>,
+    ) -> io::Result<()> {
+        self.releases.lock().unwrap().push((lease, outcome));
+        Ok(())
+    }
+}
+
+fn admit_credential_fixture(
+    root: &Path,
+    source: &str,
+    provider: crate::workflow::document::IntegrationProvider,
+    replies: impl IntoIterator<Item = crate::workflow::admission::StepCredentialAnswer>,
+    embedded: bool,
+) -> (
+    AdmittedWorkflow,
+    mpsc::UnboundedReceiver<crate::workflow::admission::StepCredentialRequest>,
+    CredentialReleases,
+) {
+    let execution_root = root.join("execution");
+    fs::create_dir(&execution_root).unwrap();
+    fs::write(root.join("prompt.md"), "Run the credential fixture.").unwrap();
+    fs::write(root.join("workflow.yaml"), source).unwrap();
+    let workflow = resolution::resolve(root, Path::new("workflow.yaml")).unwrap();
+    let (requests, receive) = mpsc::unbounded_channel();
+    let releases = CredentialReleases::default();
+    let context = ExecutionContext::new(
+        execution_root,
+        ExecutionPolicyLimits::new(
+            2,
+            CaptureLimits::new(1024, 1024 * 1024, 64 * 1024 * 1024),
+            InputLimits::new(1024, 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024),
+            1024 * 1024,
+        ),
+        EnvironmentSnapshot::new([("GH_TOKEN", "stale"), ("CLAUDE_CODE_OAUTH_TOKEN", "stale")]),
+        CancellationPolicy::new(CancellationSource::new(), Duration::from_secs(1)),
+    )
+    .with_step_credentials(Arc::new(StepCredentialScript {
+        provider,
+        replies: Mutex::new(replies.into_iter().collect()),
+        requests,
+        releases: Arc::clone(&releases),
+    }))
+    .with_claude_code_installation(
+        crate::claude_code::ValidatedClaudeCodeInstallation::fixture(PathBuf::from(
+            "/validated/claude",
+        )),
+    );
+    let admit = if embedded {
+        crate::workflow::admission::admit_runner_workflow
+    } else {
+        admit_workflow
+    };
+    let admitted = admit(workflow, ResolvedInputs::default(), context).unwrap();
+    assert!(
+        admitted
+            .execution()
+            .integration_requirement()
+            .contains_key(&provider)
+    );
+    (admitted, receive, releases)
+}
+
+const CREDENTIAL_COMMAND_WORKFLOW: &str = r#"schemaVersion: 1
+requires:
+  integrations:
+    github: {}
+steps:
+  task:
+    kind: cmd
+    command:
+      argv: ["/bin/sh", "-c", "printf '%s' \"${GH_TOKEN-unset}\" > marker"]
+"#;
+
+const CREDENTIAL_AGENT_WORKFLOW: &str = r#"schemaVersion: 1
+requires:
+  integrations:
+    claude_code: {}
+agentProfiles:
+  coding:
+    harness:
+      kind: claude_code
+      config: {model: claude-opus-4-1, effort: high}
+steps:
+  task:
+    kind: agent
+    agent:
+      profile: coding
+      systemPrompt: prompt.md
+      message:
+        text:
+          - file: prompt.md
+"#;
+
+fn credential_answer(
+    provider: crate::workflow::document::IntegrationProvider,
+    outcome: crate::workflow::admission::StepCredentialOutcome,
+    variables: &[(&str, &str)],
+) -> crate::workflow::admission::StepCredentialAnswer {
+    crate::workflow::admission::StepCredentialAnswer {
+        environment: variables
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect(),
+        outcomes: BTreeMap::from([(provider, outcome)]),
+        ..crate::workflow::admission::StepCredentialAnswer::default()
+    }
+}
+
+#[derive(Clone)]
+struct RecordingCredentialAgent(Arc<Mutex<Vec<String>>>);
+
+impl AgentInvocationDispatcher for RecordingCredentialAgent {
+    async fn invoke(
+        &self,
+        invocation: AgentInvocation,
+        _started: crate::workflow::agent::AgentStartCallback,
+    ) -> AgentOutcome {
+        self.0
+            .lock()
+            .unwrap()
+            .push(invocation.identity().step().to_owned());
+        failed_agent_outcome(AgentFailureCause::HarnessProtocolFailed)
+    }
+}
+
+#[tokio::test]
+async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::wait::{
+        CredentialWaitContext, CredentialWaitReason, wait_credential, wait_payload,
+    };
+
+    with_watchdog(async {
+        for (provider, reason, source, resets_at, expected_reset) in [
+            (
+                IntegrationProvider::Github,
+                CredentialWaitReason::ScopeMissing,
+                CREDENTIAL_COMMAND_WORKFLOW,
+                None,
+                None,
+            ),
+            (
+                IntegrationProvider::ClaudeCode,
+                CredentialWaitReason::Exhausted,
+                CREDENTIAL_AGENT_WORKFLOW,
+                Some(4_102_444_800),
+                Some("2100-01-01T00:00:00Z"),
+            ),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let (admitted, mut requests, _releases) = admit_credential_fixture(
+                temporary.path(),
+                source,
+                provider,
+                [credential_answer(
+                    provider,
+                    StepCredentialOutcome::Unmet { reason, resets_at },
+                    &[],
+                )],
+                false,
+            );
+            let marker = admitted.execution().root().join("marker");
+            let artifacts = test_artifacts(&admitted);
+            let dispatcher = RecordingCredentialAgent(Arc::default());
+            let staging =
+                AgentInputStaging::create(admitted.execution(), temporary.path()).unwrap();
+            let directory = rustix::fs::open(
+                temporary.path(),
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let sessions =
+                AgentDiagnosticSessionStore::create_transient(&directory, temporary.path())
+                    .unwrap();
+            let (commits, _committed) = mpsc::unbounded_channel();
+            let result = execute_workflow_observed(
+                admitted,
+                &artifacts.staging,
+                &artifacts.inputs,
+                &StepDiagnosticLog::default(),
+                TestClock,
+                RecordingCommitPort { commits },
+                NoopExecutionObserver,
+                AgentExecution::enabled(
+                    Arc::<str>::from("credential-fixture").into(),
+                    staging,
+                    sessions,
+                    dispatcher.clone(),
+                ),
+                WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+            )
+            .await
+            .unwrap();
+            let WorkflowState::Waiting { wait } = &result.state.workflow else {
+                panic!("the run did not wait: {:?}", result.state.workflow);
+            };
+            assert_eq!(
+                (wait.step(), wait.kind_name(), wait.then()),
+                ("task", "credential", "task")
+            );
+            let facts = wait_credential(&wait_payload(
+                wait,
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+                CredentialWaitContext::default(),
+            ))
+            .unwrap();
+            assert_eq!((facts.provider, facts.reason), (provider, reason));
+            assert_eq!(facts.resets_at.as_deref(), expected_reset);
+            assert!(not_reached_step(&result, "task"));
+            assert!(!marker.exists());
+            assert!(dispatcher.0.lock().unwrap().is_empty());
+            assert_eq!(requests.try_recv().unwrap().step, "task");
+            assert!(requests.try_recv().is_err());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_step_continued_by_a_credential_retry_gets_the_retry_request() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = format!(
+            "{CREDENTIAL_COMMAND_WORKFLOW}  later:\n    kind: cmd\n    dependsOn: [task]\n    command: {{argv: [/bin/sh, -c, 'exit 0']}}\n"
+        );
+        let provider = IntegrationProvider::Github;
+        let reply = || credential_answer(provider, StepCredentialOutcome::Met, &[]);
+        let (admitted, mut requests, _releases) = admit_credential_fixture(
+            temporary.path(),
+            &source,
+            provider,
+            [reply(), reply()],
+            false,
+        );
+        let artifacts = test_artifacts(&admitted);
+        let (commits, _committed) = mpsc::unbounded_channel();
+        let result = execute_workflow_observed(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &StepDiagnosticLog::default(),
+            TestClock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default())
+                .with_retried_credential_step(Some("task".to_owned())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+        let task = requests.try_recv().unwrap();
+        let later = requests.try_recv().unwrap();
+        assert_eq!((task.step.as_str(), task.retrying_credential_wait), ("task", true));
+        assert_eq!((later.step.as_str(), later.retrying_credential_wait), ("later", false));
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unanswered_requirement_releases_the_step_pass_until_it_can_start() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let provider = IntegrationProvider::Github;
+        let source = r#"schemaVersion: 1
+requires:
+  integrations:
+    github: {}
+steps:
+  task:
+    kind: cmd
+    workspace: new
+    command:
+      argv:
+        - /bin/sh
+        - -c
+        - |
+          until [ -e release ]; do /bin/sleep 0.1; done
+          printf '%s' "${GH_TOKEN-unset}" > marker
+"#;
+        let (admitted, mut requests, _releases) = admit_credential_fixture(
+            temporary.path(),
+            source,
+            provider,
+            [
+                credential_answer(provider, StepCredentialOutcome::Unanswered, &[]),
+                credential_answer(
+                    provider,
+                    StepCredentialOutcome::Met,
+                    &[("GH_TOKEN", "current")],
+                ),
+            ],
+            false,
+        );
+        let run = temporary.path().join("run");
+        fs::create_dir(&run).unwrap();
+        let directory = fs::File::open(&run).unwrap().into();
+        let workspace = run.join("workspaces/task");
+        let admitted = admitted
+            .with_step_workspaces(crate::StepWorkspaces::new(Arc::new(directory), run))
+            .unwrap();
+        let artifacts = test_artifacts(&admitted);
+        let now = TestInstant(Duration::from_secs(7));
+        let (clock, mut clock_control) = AdvancingClock::new(now);
+        let (fence, contender) = test_step_fence(temporary.path());
+        let (gate, mut reads) = queued_start_gate(vec![
+            DISK_LOW,
+            StartGateReading::Open,
+            StartGateReading::Open,
+            DISK_LOW,
+            StartGateReading::Open,
+        ]);
+        let observer = HeldStartRecorder::default();
+        let (commits, mut committed) = mpsc::unbounded_channel();
+        let diagnostics = StepDiagnosticLog::default();
+        let execution = execute_workflow_observed(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &diagnostics,
+            clock,
+            RecordingCommitPort { commits },
+            observer.clone(),
+            AgentExecution::disabled(),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default())
+                .with_start_gate(gate)
+                .with_step_fence(fence),
+        );
+        let held = async {
+            assert_eq!(reads.recv().await, Some(DISK_LOW));
+            let initial_disk_retry = clock_control.next_deadline().await;
+            assert_eq!(initial_disk_retry, now + START_GATE_REREAD);
+            clock_control.advance_to(initial_disk_retry);
+
+            assert_eq!(reads.recv().await, Some(StartGateReading::Open));
+            assert_eq!(requests.recv().await.unwrap().step, "task");
+            let credential_poll = clock_control.next_deadline().await;
+            assert_eq!(credential_poll, initial_disk_retry + START_GATE_REREAD);
+            let mut last = committed.recv().await.unwrap();
+            while let Ok(commit) = committed.try_recv() {
+                last = commit;
+            }
+            assert_eq!(last.state.steps["task"].state, StepState::Starting);
+            assert!(!workspace.exists());
+            assert!(requests.try_recv().is_err());
+            assert_eq!(observer.held().len(), 1);
+            try_step_exclusion(&contender).expect("reclaim can take the fence during the hold");
+            clock_control.advance_to(credential_poll);
+
+            assert_eq!(reads.recv().await, Some(StartGateReading::Open));
+            let fence_retry = clock_control.next_deadline().await;
+            assert_eq!(fence_retry, credential_poll + STEP_FENCE_RETRY);
+            assert!(!workspace.exists());
+            rustix::fs::flock(&contender, rustix::fs::FlockOperation::Unlock).unwrap();
+            clock_control.advance_to(fence_retry);
+
+            assert_eq!(reads.recv().await, Some(DISK_LOW));
+            let disk_retry = clock_control.next_deadline().await;
+            assert_eq!(disk_retry, fence_retry + START_GATE_REREAD);
+            assert!(!workspace.exists());
+            clock_control.advance_to(disk_retry);
+            assert_eq!(reads.recv().await, Some(StartGateReading::Open));
+            assert_eq!(requests.recv().await.unwrap().step, "task");
+            while committed.recv().await.unwrap().state.steps["task"].state != StepState::Running {}
+            let locked = try_step_exclusion(&contender);
+            fs::write(workspace.join("release"), []).unwrap();
+            assert_eq!(locked, Err(rustix::io::Errno::WOULDBLOCK));
+        };
+        let (result, ()) = tokio::join!(execution, held);
+        assert_eq!(result.unwrap().state.workflow, WorkflowState::Succeeded);
+        assert_eq!(
+            fs::read_to_string(workspace.join("marker")).unwrap(),
+            "current"
+        );
+        assert_eq!(observer.held().len(), 1);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finalizers_recovery_targets_and_embedded_steps_fail_open_on_unmet_credentials() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::wait::CredentialWaitReason;
+
+    with_watchdog(async {
+        let provider = IntegrationProvider::Github;
+        let recover = CREDENTIAL_COMMAND_WORKFLOW.replace(
+            "    command:\n",
+            "    recovery: {retries: 1}\n    command:\n",
+        ).replace(
+            "printf '%s'",
+            "if [ ${GH_TOKEN-unset} = first ]; then exit 1; fi; printf '%s'",
+        );
+        let with_finalizer = format!(
+            "{CREDENTIAL_COMMAND_WORKFLOW}finalizers:\n  notify:\n    kind: cmd\n    command:\n      argv: [\"/bin/sh\", \"-c\", \"test -z \\\"${{GH_TOKEN:-}}\\\" && : > finalized\"]\n"
+        );
+        for (source, embedded, calls, evidence, expected) in [
+            (CREDENTIAL_COMMAND_WORKFLOW, true, 1, "marker", "unset"),
+            (recover.as_str(), false, 2, "marker", "unset"),
+            (with_finalizer.as_str(), false, 2, "finalized", ""),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let mut replies = Vec::new();
+            if calls == 2 {
+                replies.push(credential_answer(provider, StepCredentialOutcome::Met, &[("GH_TOKEN", "first")]));
+            }
+            replies.push(credential_answer(provider, StepCredentialOutcome::unmet(CredentialWaitReason::Missing), &[]));
+            let (admitted, mut requests, _releases) = admit_credential_fixture(temporary.path(), source, provider, replies, embedded);
+            let marker = admitted.execution().root().join(evidence);
+            let artifacts = test_artifacts(&admitted);
+            let (commits, _committed) = mpsc::unbounded_channel();
+            let result = execute_workflow_observed(
+                admitted, &artifacts.staging, &artifacts.inputs, &StepDiagnosticLog::default(),
+                TestClock, RecordingCommitPort { commits }, NoopExecutionObserver,
+                AgentExecution::disabled(), WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+            ).await.unwrap();
+            assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+            assert_eq!(fs::read_to_string(marker).unwrap(), expected);
+            for _ in 0..calls {
+                requests.try_recv().unwrap();
+            }
+            assert!(requests.try_recv().is_err());
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn a_step_starting_beside_a_credential_wait_joins_it_unlaunched() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::wait::CredentialWaitReason;
+
+    with_watchdog(async {
+        let provider = IntegrationProvider::Github;
+        let source = format!(
+            "{CREDENTIAL_COMMAND_WORKFLOW}  beside:\n    kind: cmd\n    command:\n      argv: [\"/bin/sh\", \"-c\", \": > beside\"]\n"
+        );
+        let temporary = tempfile::tempdir().unwrap();
+        let unmet = || {
+            credential_answer(
+                provider,
+                StepCredentialOutcome::unmet(CredentialWaitReason::Missing),
+                &[],
+            )
+        };
+        let (admitted, mut requests, _releases) = admit_credential_fixture(
+            temporary.path(),
+            &source,
+            provider,
+            [unmet(), unmet()],
+            false,
+        );
+        let root = admitted.execution().root().to_path_buf();
+        let artifacts = test_artifacts(&admitted);
+        let (commits, _committed) = mpsc::unbounded_channel();
+        let result = execute_workflow_observed(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &StepDiagnosticLog::default(),
+            TestClock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+        )
+        .await
+        .unwrap();
+        let WorkflowState::Waiting { wait } = &result.state.workflow else {
+            panic!("the run did not wait: {:?}", result.state.workflow);
+        };
+        assert_eq!(wait.kind_name(), "credential");
+        // Both steps asked, so both were starting when the first wait was entered.
+        assert!(requests.try_recv().is_ok() && requests.try_recv().is_ok());
+        assert!(not_reached_step(&result, "task") && not_reached_step(&result, "beside"));
+        assert!(!root.join("marker").exists() && !root.join("beside").exists());
+    })
+    .await;
+}
+
+fn leased_claude_credential() -> (
+    crate::workflow::admission::StepCredentialAnswer,
+    StepCredentialLease,
+) {
+    let lease = StepCredentialLease {
+        id: "lease".to_owned(),
+        variable: "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+    };
+    let mut answer = credential_answer(
+        crate::workflow::document::IntegrationProvider::ClaudeCode,
+        StepCredentialOutcome::Met,
+        &[("CLAUDE_CODE_OAUTH_TOKEN", "fixture")],
+    );
+    answer.leases.push(lease.clone());
+    (answer, lease)
+}
+
+#[tokio::test]
+async fn a_command_releases_its_lease_on_every_end() {
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::evidence::FailurePhase;
+
+    with_watchdog(async {
+        for (case, argv) in [
+            ("succeeded", r#"["/bin/sh", "-c", "test -n \"$CLAUDE_CODE_OAUTH_TOKEN\""]"#),
+            ("failed", r#"["/bin/sh", "-c", "exit 23"]"#),
+            ("cancelled", r#"["/bin/sh", "-c", "read -r hold < gate"]"#),
+            ("start_failed", r#"["/missing-fixture-command"]"#),
+        ] {
+            let source = format!(
+                "schemaVersion: 1\nrequires:\n  integrations:\n    claude_code: {{}}\nsteps:\n  task:\n    kind: cmd\n    command: {{argv: {argv}}}\n"
+            );
+            let temporary = tempfile::tempdir().unwrap();
+            let (answer, lease) = leased_claude_credential();
+            let (admitted, _requests, releases) = admit_credential_fixture(
+                temporary.path(),
+                &source,
+                IntegrationProvider::ClaudeCode,
+                [answer],
+                false,
+            );
+            if case == "cancelled" {
+                nix::unistd::mkfifo(
+                    &admitted.execution().root().join("gate"),
+                    nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+                )
+                .unwrap();
+            }
+            let source = admitted.execution().cancellation().source().clone();
+            let artifacts = test_artifacts(&admitted);
+            let (commits, mut committed) = mpsc::unbounded_channel();
+            let diagnostics = StepDiagnosticLog::default();
+            let execution = execute_workflow_observed(
+                admitted,
+                &artifacts.staging,
+                &artifacts.inputs,
+                &diagnostics,
+                TestClock,
+                RecordingCommitPort { commits },
+                NoopExecutionObserver,
+                AgentExecution::disabled(),
+                WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+            );
+            let cancel = async {
+                if case == "cancelled" {
+                    while committed.recv().await.unwrap().state.steps["task"].state
+                        != StepState::Running
+                    {
+                    }
+                    assert!(releases.lock().unwrap().is_empty());
+                    assert!(source.request_cancellation(CancellationReason::UserRequest));
+                }
+            };
+            let (result, ()) = tokio::join!(execution, cancel);
+            let result = result.unwrap();
+            let state = &result.state.steps["task"].state;
+            match case {
+                "succeeded" => assert!(matches!(state, StepState::Succeeded { .. })),
+                "failed" => assert!(matches!(state, StepState::Failed { detail } if detail.phase == FailurePhase::Execution)),
+                "cancelled" => assert!(matches!(state, StepState::Cancelled { .. })),
+                "start_failed" => assert!(matches!(state, StepState::Failed { detail } if detail.phase == FailurePhase::Start)),
+                _ => panic!("unknown command lifecycle fixture"),
+            }
+            assert_eq!(*releases.lock().unwrap(), [(lease, None)], "{case}");
+        }
+    })
+    .await;
+}
+
+#[derive(Clone)]
+struct AcceptingCredentialAgent;
+
+impl AgentInvocationDispatcher for AcceptingCredentialAgent {
+    async fn invoke(
+        &self,
+        _invocation: AgentInvocation,
+        started: crate::workflow::agent::AgentStartCallback,
+    ) -> AgentOutcome {
+        started.report().unwrap();
+        AgentOutcome::Completed(CompletedAgentInvocation::NoValue)
+    }
+}
+
+#[tokio::test]
+async fn an_agent_releases_the_lease_for_its_login_with_the_harness_outcome() {
+    use crate::workflow::document::IntegrationProvider;
+
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let (answer, lease) = leased_claude_credential();
+        let (admitted, _requests, releases) = admit_credential_fixture(
+            temporary.path(),
+            CREDENTIAL_AGENT_WORKFLOW,
+            IntegrationProvider::ClaudeCode,
+            [answer],
+            false,
+        );
+        let artifacts = test_artifacts(&admitted);
+        let staging = AgentInputStaging::create(admitted.execution(), temporary.path()).unwrap();
+        let directory = rustix::fs::open(
+            temporary.path(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let sessions =
+            AgentDiagnosticSessionStore::create_transient(&directory, temporary.path()).unwrap();
+        let (commits, _committed) = mpsc::unbounded_channel();
+        let result = execute_workflow_observed(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &StepDiagnosticLog::default(),
+            TestClock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::enabled(
+                Arc::<str>::from("credential-fixture").into(),
+                staging,
+                sessions,
+                AcceptingCredentialAgent,
+            ),
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+        assert_eq!(
+            *releases.lock().unwrap(),
+            [(lease, Some(HarnessLoginOutcome::Accepted))]
+        );
     })
     .await;
 }

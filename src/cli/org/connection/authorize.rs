@@ -1,61 +1,79 @@
-//! `useful org credential authorize`: authorizes a runner of the organization to be issued the
-//! organization's token of a token service, or every token of it, or, with `--project`, to use
-//! one of the organization's connections for the runs of that project `--runs` names, offering
-//! the guided setup of a GitHub installation that is not ready. `deauthorize` ends either,
-//! through the same dispatch.
+//! Authorizes or deauthorizes an organization's token credential, OAuth credential, secret or
+//! integration for a runner, and a token credential or integration for a pool.
+//! For GitHub installations, authorization can guide the owner through setup first.
 
 use anyhow::{Context as _, anyhow};
-use clap::{Args, ValueEnum};
-use useful_api::{ConnectionAuthorizationRuns, MemberGrantApi};
+use clap::Args;
+use useful_api::{
+    ConnectionAuthorizationRuns, CredentialAuthorizationTarget, MemberGrantApi, RunnerPool,
+};
 use useful_human_auth::Deployment;
 
+use super::Runs;
 use super::authorization::{self, CONNECTION_DEAUTHORIZE, Reaching, RouteFailure, Scope, Unready};
-use super::list::{Options, Provider};
+use super::list::{Options, Provider, Record};
 use super::target::{self, Integration, Target};
-use super::token::{GROUP, ORG_TOKEN_AUTHORIZE, OrgTokens, member_session};
+use super::token::{
+    GROUP, ORG_SECRET_AUTHORIZE, ORG_TOKEN_AUTHORIZE, OrgTokens, Stored, member_session,
+};
 use crate::cli::account::grant::authorization::Holder;
 use crate::cli::account::grant::confirmation::{
-    self, Confirmation, Kind, Stated, Statement, TOKEN_DEAUTHORIZE,
+    self, Confirmation, Kind, SECRET_DEAUTHORIZE, Stated, Statement, TOKEN_DEAUTHORIZE,
 };
 use crate::cli::account::grant::output::Family;
 use crate::cli::account::grant::{InForce, RUNNER_HELP, runner_choice};
-use crate::cli::context::{self, ContextFailure, OrgArgs, ProjectRef, ProjectSubject};
-use crate::cli::{
-    ApiFailureReport, CommandFailure, CommandResult, PrincipalAuthenticationKind,
-    with_human_session_api,
-};
-use crate::exit_code::{ExitCode, OutcomeClass};
+use crate::cli::context::OrgArgs;
+use crate::cli::entity::PoolArg;
+use crate::cli::integration_token;
+use crate::cli::{CommandFailure, CommandResult, with_human_session_api};
+use crate::exit_code::ExitCode;
 use useful_api::{ConnectionAuthorizationRefusal, MemberGrantFailure};
+use useful_execution::visible_text;
 
-pub(super) const ABOUT: &str = "Authorize a runner to use the organization's token credential, or one of its integrations in a project";
-pub(super) const PROJECT_HELP: &str =
-    "Project ID or exact name whose runs may use the integration; required for an integration";
+pub(super) const ABOUT: &str = "Authorize a runner or pool to use the organization's token credential or integration, or a runner to use its OAuth credential or one of its secrets";
 
+pub(super) const POOL_AUTHORIZE: &str =
+    "every runner the pool holds now or later can use the credential without further approval";
+/// What ending a pool's authorization for an integration does.
+pub(super) const POOL_DEAUTHORIZE: &[&str] = &[
+    "no runner is issued the credential through the pool again",
+    "each runner's own authorization stays in force",
+    "a token already issued stays valid until it expires",
+    "no run is asked to stop",
+];
+/// What ending a pool's authorization for the organization's token does.
+pub(super) const POOL_TOKEN_DEAUTHORIZE: &[&str] = &[
+    "no runner is issued the token through the pool again; a running assignment relying on this \
+     authorization loses it at its next refresh, within five minutes",
+    "each runner's own authorization stays in force",
+];
 #[derive(Debug, Args)]
-#[group(id = "target", args = ["integration", "all"], required = true, multiple = false)]
+#[group(id = "target", args = ["integration", "all", "secret"], required = true, multiple = false)]
 pub(super) struct Command {
     #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
     integration: Option<Integration>,
 
+    #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, conflicts_with = "integration", help = integration_token::SECRET_HELP)]
+    secret: Option<String>,
+
     #[arg(
         long,
-        conflicts_with = "project",
-        help = "Authorize the runner for every token credential of the organization, in place of CREDENTIAL"
+        conflicts_with = "runs",
+        help = "Authorize the runner for every token credential and secret of the organization, in place of CREDENTIAL"
     )]
     all: bool,
 
     #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
     runner: Option<String>,
 
-    #[arg(long, value_name = ProjectRef::VALUE_NAME, help = PROJECT_HELP)]
-    project: Option<ProjectRef>,
+    #[arg(long, value_name = PoolArg::VALUE_NAME, help = PoolArg::HELP, conflicts_with_all = ["runner", "all"])]
+    pool: Option<PoolArg>,
 
     #[arg(
         long,
         value_enum,
         value_name = "RUNS",
-        requires = "project",
-        help = "With --project, which runs on the runner are eligible for the installation: app for app runs (the default), or all for every run. GitHub attributes actions taken with the installation token to the GitHub App"
+        help = "Which runs on the runner are eligible for the integration: app for app runs (the default), or all for every run. GitHub attributes actions taken with the installation token to the GitHub App"
     )]
     runs: Option<Runs>,
 
@@ -69,13 +87,6 @@ pub(super) struct Command {
     options: Options,
 }
 
-/// The value of `--runs`.
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Runs {
-    App,
-    All,
-}
-
 impl From<Runs> for ConnectionAuthorizationRuns {
     fn from(runs: Runs) -> Self {
         match runs {
@@ -86,30 +97,32 @@ impl From<Runs> for ConnectionAuthorizationRuns {
 }
 
 /// Who can use the organization's token once the runner is authorized for it. What
-/// authorizing a runner for a connection in a project reaches is stated once the command
+/// authorizing a runner for a connection reaches is stated once the command
 /// has read it.
 impl Stated for Command {
     const COMMAND: &'static str = "useful org credential authorize";
-    const STATEMENT: Statement = Statement(&[(Kind::OrgToken, ORG_TOKEN_AUTHORIZE)]);
+    const STATEMENT: Statement = Statement(&[
+        (Kind::OrgToken, ORG_TOKEN_AUTHORIZE),
+        (Kind::OrgSecret, ORG_SECRET_AUTHORIZE),
+    ]);
     const ACTION: &'static str = "to authorize the runner";
     const ASKS: bool = true;
 }
 
 impl Command {
     pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
-        let target = match (self.integration, self.all) {
-            (Some(integration), false) => Some(integration),
-            _ => None,
+        let target = if self.all {
+            None
+        } else {
+            Integration::selected(self.integration, self.secret)
         };
         run::<Self>(
             Leaf::Authorize,
             Arguments {
                 target,
                 runner: self.runner,
-                project: self.project,
-                runs: self
-                    .runs
-                    .map_or(ConnectionAuthorizationRuns::App, Into::into),
+                pool: self.pool,
+                runs: self.runs,
                 yes: self.confirmation.yes,
                 org: self.org,
                 options: self.options,
@@ -120,28 +133,31 @@ impl Command {
 }
 
 /// `useful org credential deauthorize`: ends a runner's authorization for the organization's
-/// token of a token service, or, with `--project`, for one of its connections in that
-/// project.
+/// token of a token service or for one of its connections.
 pub(super) mod deauthorize {
     use super::{
-        Arguments, CONNECTION_DEAUTHORIZE, CommandResult, Confirmation,
-        ConnectionAuthorizationRuns, Deployment, Integration, Kind, Leaf, Options, OrgArgs,
-        PROJECT_HELP_ENDING, ProjectRef, RUNNER_HELP, Stated, Statement, TOKEN_DEAUTHORIZE, run,
+        Arguments, CONNECTION_DEAUTHORIZE, CommandResult, Confirmation, Deployment, Integration,
+        Kind, Leaf, Options, OrgArgs, PoolArg, RUNNER_HELP, SECRET_DEAUTHORIZE, Stated, Statement,
+        TOKEN_DEAUTHORIZE, run,
     };
+    use anyhow::Context as _;
     use clap::Args;
 
-    pub(in crate::cli::org::connection) const ABOUT: &str = "End a runner's authorization for the organization's token credential, or for one of its integrations in a project";
+    pub(in crate::cli::org::connection) const ABOUT: &str = "End a runner's or pool's authorization for the organization's token credential or integration, or a runner's for its OAuth credential";
 
     #[derive(Debug, Args)]
     pub(in crate::cli::org::connection) struct Command {
-        #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
-        integration: Integration,
+        #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP, required_unless_present = "secret")]
+        integration: Option<Integration>,
+
+        #[arg(long, value_name = "KEY", value_parser = super::integration_token::parse_key, conflicts_with = "integration", help = super::integration_token::SECRET_HELP)]
+        secret: Option<String>,
 
         #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
         runner: Option<String>,
 
-        #[arg(long, value_name = ProjectRef::VALUE_NAME, help = PROJECT_HELP_ENDING)]
-        project: Option<ProjectRef>,
+        #[arg(long, value_name = PoolArg::VALUE_NAME, help = PoolArg::HELP, conflicts_with = "runner")]
+        pool: Option<PoolArg>,
 
         #[command(flatten)]
         confirmation: Confirmation<Self>,
@@ -159,6 +175,7 @@ pub(super) mod deauthorize {
         const COMMAND: &'static str = "useful org credential deauthorize";
         const STATEMENT: Statement = Statement(&[
             (Kind::OrgToken, TOKEN_DEAUTHORIZE),
+            (Kind::OrgSecret, SECRET_DEAUTHORIZE),
             (Kind::Connection, CONNECTION_DEAUTHORIZE),
         ]);
         const ACTION: &'static str = "to end the runner's authorization";
@@ -173,11 +190,13 @@ pub(super) mod deauthorize {
             run::<Self>(
                 Leaf::Deauthorize,
                 Arguments {
-                    target: Some(self.integration),
+                    target: Some(
+                        Integration::selected(self.integration, self.secret)
+                            .context("choose a credential or --secret KEY")?,
+                    ),
                     runner: self.runner,
-                    project: self.project,
-                    // Ending names no runs: the one authorization in force is ended.
-                    runs: ConnectionAuthorizationRuns::App,
+                    pool: self.pool,
+                    runs: None,
                     yes: self.confirmation.yes,
                     org: self.org,
                     options: self.options,
@@ -188,47 +207,60 @@ pub(super) mod deauthorize {
     }
 }
 
-const PROJECT_HELP_ENDING: &str =
-    "Project ID or exact name of the authorization to end; required for an integration";
-
 /// Which of the two leaves runs.
 #[derive(Clone, Copy)]
-enum Leaf {
+pub(super) enum Leaf {
     Authorize,
     Deauthorize,
 }
 
 impl Leaf {
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Authorize => "authorize",
             Self::Deauthorize => "deauthorize",
         }
     }
+
+    const fn pool_action(self) -> &'static str {
+        match self {
+            Self::Authorize => "to authorize the pool",
+            Self::Deauthorize => "to end the pool's authorization",
+        }
+    }
+
+    /// What acting on a pool does, for the organization's token or for an integration.
+    const fn pool_lines(self, token: bool) -> &'static [&'static str] {
+        match (self, token) {
+            (Self::Authorize, _) => &[POOL_AUTHORIZE],
+            (Self::Deauthorize, true) => POOL_TOKEN_DEAUTHORIZE,
+            (Self::Deauthorize, false) => POOL_DEAUTHORIZE,
+        }
+    }
+}
+
+pub(super) fn named_pool(pool: &RunnerPool) -> String {
+    format!("{} ({})", visible_text(&pool.name), pool.id)
 }
 
 /// What the command line of either leaf gave: the integration, or none for `authorize --all`.
 struct Arguments {
     target: Option<Integration>,
     runner: Option<String>,
-    project: Option<ProjectRef>,
-    runs: ConnectionAuthorizationRuns,
+    pool: Option<PoolArg>,
+    runs: Option<Runs>,
     yes: bool,
     org: OrgArgs,
     options: Options,
 }
 
-/// Refuses with exit 2 before any request what the command line cannot act on: `--project` for a
-/// token, and no `--project` for a connection, naming the form that authorizes a runner for it
-/// in one project, and a service API key, which reaches none of this; asks before acting where
-/// `--runner` is given without `--yes` and the command can ask, and refuses a missing `--yes`
-/// elsewhere, `authorize` of a connection once it has read and stated what the authorization
-/// reaches; then acts in the organization in effect.
+/// Checks the command line, asks for confirmation where needed, and acts in the organization
+/// in effect. Authorizing an integration states what it reaches after resolving it.
 fn run<C: Stated>(leaf: Leaf, arguments: Arguments, deployment: &Deployment) -> CommandResult {
     let Arguments {
         target,
         runner,
-        project,
+        pool,
         runs,
         yes,
         org,
@@ -251,166 +283,160 @@ fn run<C: Stated>(leaf: Leaf, arguments: Arguments, deployment: &Deployment) -> 
             target::NAME_ANOTHER,
         );
     }
-    let acting = match (target, project) {
-        (Some(Integration::HostCredential(provider)), _) => {
+    let acting = match target {
+        Some(Integration::HostCredential(provider)) => {
             let command = match leaf {
                 Leaf::Authorize => super::host_credential::declare_remedy(provider),
                 Leaf::Deauthorize => format!("{GROUP} disconnect {provider} --runner RUNNER --yes"),
             };
             return usage(format!(
-                "{name} applies to integrations and token credentials. For a host credential declaration, run:\n  {command}"
+                "{name} applies to integrations, OAuth or token credentials and secrets. For a host credential declaration, run:\n  {command}"
             ));
         }
-        (Some(Integration::Token(service)), Some(_)) => {
+        Some(Integration::Token(service)) if runs.is_some() => {
             return usage(format!(
-                "--project does not apply to a token credential\n\nA runner is authorized for the \
-                 organization's {service} token in every project:\n  {GROUP} {name} {service} \
-                 --runner RUNNER --yes"
+                "--runs applies to integrations. Authorize a runner for the organization's {service} credential with:\n  {GROUP} {name} {service} --runner RUNNER --yes"
             ));
         }
-        (Some(Integration::Token(service)), None) => Acting::Token(service),
-        (Some(Integration::Connection(target)), Some(project)) => {
-            Acting::Connection(target, project)
-        }
-        (Some(Integration::Connection(target)), None) => {
-            let named = target_name(&target);
+        Some(Integration::Secret(secret)) if runs.is_some() => {
+            let argument = secret.argument();
             return usage(format!(
-                "an integration is authorized for a runner in one project, which --project names\n\n\
-                 Name the project:\n  {GROUP} {name} {named} --runner RUNNER --project PROJECT \
-                 --yes"
+                "--runs applies to integrations. Authorize a runner for the organization's secret with:\n  {GROUP} {name} {argument} --runner RUNNER --yes"
             ));
         }
-        // `--all` conflicts with `--project`.
-        (None, _) => Acting::EveryToken,
+        Some(Integration::Secret(secret)) if pool.is_some() => {
+            let argument = secret.argument();
+            return usage(format!(
+                "a secret is authorized for a runner, not for a pool\n\nName the runner:\n  {GROUP} {name} {argument} --runner RUNNER --yes"
+            ));
+        }
+        Some(Integration::Token(service)) => Acting::Stored(Stored::Service(service)),
+        Some(Integration::Secret(secret)) => Acting::Stored(Stored::Secret(secret)),
+        Some(Integration::Connection(target)) => Acting::Connection(target),
+        None => Acting::EveryToken,
     };
     member_session(
         &options.authentication,
-        "the organization's token credentials or integration authorizations",
+        "the organization's OAuth or token credentials, secrets or integration authorizations",
     )?;
-    // Authorizing for a connection states what it reaches once it has read it, so a missing
-    // `--yes` is asked for or refused after that statement.
-    let deferred = matches!((leaf, &acting), (Leaf::Authorize, Acting::Connection(..)));
+    if let Some(pool) = &pool
+        && !yes
+        && (options.json || !confirmation::can_ask())
+    {
+        confirmation::state(
+            format_args!("Runner pool {}:", visible_text(pool)),
+            leaf.pool_lines(matches!(acting, Acting::Stored(_))),
+        )
+        .context("write pool authorization statement")?;
+        let line = format!("{} CREDENTIAL --pool POOL --yes", C::COMMAND);
+        if let Err(exit) =
+            confirmation::go_on_or_refuse(true, options.json, leaf.pool_action(), &line)?
+        {
+            return Ok(exit);
+        }
+    }
+    // For a connection, an explicit runner's statement follows the installation read. A name
+    // that may be an OAuth or a token credential is stated once it has been read.
+    let deferred = matches!(
+        (leaf, &acting),
+        (
+            Leaf::Authorize,
+            Acting::Connection(_) | Acting::Stored(Stored::Service(_))
+        )
+    );
     let asks = match runner {
         Some(_) if deferred => !yes,
         Some(_) => match confirmation::asks::<C>(yes, options.json)? {
             Ok(asks) => asks,
             Err(exit) => return Ok(exit),
         },
-        None => false,
+        None => pool.is_some() && !yes,
     };
     let runner = runner.as_deref();
-    let service = match acting {
-        Acting::Connection(target, project) => {
-            return connection(
-                (leaf, C::COMMAND, C::ACTION),
-                (target, project, runs),
-                (runner, asks),
-                org,
-                options,
+    target::execute_in(org, options, deployment, |options, organization| {
+        let policy = options.http.transport_policy();
+        let pool = if let Some(pool) = &pool {
+            // Get the record once, like PoolArg::resolve_id, and keep its name for confirmation.
+            match crate::cli::runner::with_api(
                 deployment,
-            );
-        }
-        Acting::Token(service) => Some(service),
-        Acting::EveryToken => None,
-    };
-    super::target::execute_in(org, options, deployment, |options, organization| {
+                policy,
+                &options.authentication,
+                |api| api.get_pool(organization, pool),
+            )? {
+                Ok(pool) => Some(pool),
+                Err(failure) => {
+                    return crate::cli::runner::write_failure(
+                        deployment,
+                        &failure,
+                        &options.authentication,
+                        options.json,
+                    )
+                    .map_err(Into::into);
+                }
+            }
+        } else {
+            None
+        };
         let tokens = OrgTokens {
             deployment,
-            policy: options.http.transport_policy(),
+            policy,
             json: options.json,
             organization,
         };
-        match (leaf, service) {
-            (Leaf::Authorize, Some(service)) => tokens.authorize(&service, runner, asks),
-            (Leaf::Deauthorize, Some(service)) => tokens.deauthorize(&service, runner, asks),
-            (_, None) => tokens.authorize_all(runner, asks),
+        match acting {
+            Acting::Connection(target) => {
+                let scope = Scope {
+                    command: C::COMMAND,
+                    organization,
+                    target: &target,
+                    runs: runs.map_or(ConnectionAuthorizationRuns::App, Into::into),
+                    pool: pool.as_ref(),
+                };
+                match leaf {
+                    Leaf::Authorize => authorize_connection(
+                        deployment,
+                        &options,
+                        &scope,
+                        (runner, asks),
+                        if pool.is_some() {
+                            leaf.pool_action()
+                        } else {
+                            C::ACTION
+                        },
+                    ),
+                    Leaf::Deauthorize => {
+                        end_connection_authorization(deployment, &options, &scope, runner, asks)
+                            .map_err(Into::into)
+                    }
+                }
+            }
+            Acting::Stored(stored) => match (leaf, &pool) {
+                (_, Some(pool)) => tokens
+                    .act_on_pool(&stored, pool, leaf, asks)
+                    .map_err(Into::into),
+                (Leaf::Authorize, None) => tokens
+                    .authorize::<C>(&stored, runner, asks)
+                    .map_err(Into::into),
+                (Leaf::Deauthorize, None) => tokens
+                    .deauthorize(&stored, runner, asks)
+                    .map_err(Into::into),
+            },
+            Acting::EveryToken => tokens.authorize_all(runner, asks).map_err(Into::into),
         }
     })
 }
 
-/// Runs `leaf` on the connection `target` names in the project `project` names, both in the
-/// organization in effect, for the runs `runs` names.
-fn connection(
-    (leaf, command, action): (Leaf, &'static str, &'static str),
-    (target, project, runs): (Target, ProjectRef, ConnectionAuthorizationRuns),
-    (runner, asks): (Option<&str>, bool),
-    org: OrgArgs,
-    options: Options,
-    deployment: &Deployment,
-) -> CommandResult {
-    context::execute_in_project_keeping_exit(
-        org,
-        ProjectSubject::Named(project),
-        options,
-        deployment,
-        write_context_failure,
-        |options, organization, project_id| {
-            let scope = Scope {
-                command,
-                organization,
-                project_id,
-                target: &target,
-                runs,
-            };
-            match leaf {
-                Leaf::Authorize => {
-                    authorize_connection(deployment, &options, &scope, (runner, asks), action)
-                }
-                Leaf::Deauthorize => {
-                    end_connection_authorization(deployment, &options, &scope, runner, asks)
-                        .map_err(Into::into)
-                }
-            }
-        },
-    )
-}
-
 /// What a leaf acts on once its command line is checked.
 enum Acting {
-    /// A runner's authorization for a connection in the project `--project` names.
-    Connection(Target, ProjectRef),
-    /// The organization's token of a token service.
-    Token(String),
-    /// Every token of the organization: `authorize --all`.
+    /// A runner's authorization for a connection of the organization.
+    Connection(Target),
+    /// The organization's token of a token service, or one of its secrets.
+    Stored(Stored),
+    /// Every token and secret of the organization: `authorize --all`.
     EveryToken,
 }
 
-/// The connection as the command line named it, for a remedy.
-fn target_name(target: &Target) -> &str {
-    match target {
-        Target::Id(_, id) => id,
-        Target::Provider(provider) => provider.as_str(),
-    }
-}
-
-/// A failed read of the organization or of the project `--project` names: a refusal as every
-/// leaf of the family writes one, and a name no project of the organization has as
-/// `project_not_found`.
-fn write_context_failure(
-    deployment: &str,
-    failure: &ContextFailure,
-    authentication: PrincipalAuthenticationKind,
-    json: bool,
-) -> anyhow::Result<ExitCode> {
-    match failure {
-        ContextFailure::Refused(failure) => {
-            super::super::output::write_context_failure(deployment, failure, authentication, json)
-        }
-        ContextFailure::UnknownProject => ApiFailureReport::new(
-            "project_not_found",
-            "error: the organization in effect has no project of that name",
-            "List the organization's projects:\n  useful project list",
-            OutcomeClass::GeneralFailure,
-        )
-        .write(deployment, json),
-    }
-}
-
-/// Authorizes the runner for the connection `scope` names, in its project, for the runs it
-/// names: reads what it acts on, for `github` the project and the installation that holds its
-/// repository, and refuses with nothing sent where it cannot be authorized, unless that
-/// installation is not ready and the member, on a terminal and without `--json`, accepts to set
-/// it up first and the setup completes it; then authorizes as [`authorize_reached`] does.
+/// Resolves the integration in the organization and authorizes the runner for it.
 fn authorize_connection(
     deployment: &Deployment,
     options: &Options,
@@ -426,7 +452,11 @@ fn authorize_connection(
         Reaching::Unready(unready) => {
             // Offered whatever `--yes` says: it confirms the authorization, and the setup needs
             // the member at GitHub anyway.
-            if json || !confirmation::can_ask() || !offer_setup(scope, &unready)? {
+            if !unready.can_set_up()
+                || json
+                || !confirmation::can_ask()
+                || !offer_setup(scope, &unready)?
+            {
                 return Ok(scope.unready(&unready).write(api_url, json)?);
             }
             match scope.set_up(deployment, options, unready)? {
@@ -450,7 +480,7 @@ fn offer_setup(scope: &Scope<'_>, unready: &Unready) -> anyhow::Result<bool> {
 
 /// Authorizes the runner for `reached`, the connection [`authorize_connection`] read: the runner
 /// `--runner` names, an ID or a name among the organization's runners; given none, names those
-/// that hold no authorization in force for the project and the provider and exits 2. It states
+/// that hold no authorization in force for the integration and exits 2. It states
 /// what the authorization reaches, asks where `asks` on a terminal and without `--json` and
 /// refuses with exit 2 elsewhere, and sends the authorization under one key, once more under it
 /// when the answer was lost.
@@ -458,86 +488,98 @@ fn authorize_reached(
     deployment: &Deployment,
     options: &Options,
     scope: &Scope<'_>,
-    reached: &authorization::Reached,
+    connection: &Record,
     (runner, asks): (Option<&str>, bool),
     action: &str,
 ) -> anyhow::Result<ExitCode> {
     let api_url = deployment.fingerprint().api_url();
     let json = options.json;
     let policy = options.http.transport_policy();
-    let connection = &reached.connection;
     let holder = Some(Holder::Connection(connection.id()));
     let example = |runner_id: &str| scope.command_line(runner_id, Some(connection.id()));
     let in_organization = || runner_choice::in_organization(deployment, policy, scope.organization);
-    let Some(named) = runner else {
-        let read = with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
-            scope.in_force(api, None)
-        })?;
-        let in_force: Vec<_> = match RouteFailure::answered(read) {
-            Ok(in_force) => in_force
-                .into_iter()
-                .map(|authorization| authorization.runner_id)
-                .collect(),
-            Err(failure) => return scope.report(api_url, &failure).write(api_url, json),
+    let resolved;
+    let (target, named, id) = if let Some(pool) = scope.pool {
+        let id = pool.id.as_str();
+        (
+            CredentialAuthorizationTarget::Pool(id),
+            named_pool(pool),
+            id,
+        )
+    } else {
+        let Some(named) = runner else {
+            let read = with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
+                scope.in_force(api, None, connection.id())
+            })?;
+            let in_force: Vec<_> = match RouteFailure::answered(read) {
+                Ok(in_force) => in_force
+                    .into_iter()
+                    .filter_map(|authorization| authorization.runner_id)
+                    .collect(),
+                Err(failure) => return scope.report(api_url, &failure).write(api_url, json),
+            };
+            let offer = runner_choice::unauthorized(in_organization(), |runner_id| {
+                in_force.iter().any(|authorized| authorized == runner_id)
+            })?;
+            return runner_choice::refuse(
+                deployment,
+                json,
+                offer,
+                holder,
+                GROUP,
+                &format!(
+                    "to authorize for the {} integration {}",
+                    connection.provider().as_str(),
+                    connection.id()
+                ),
+                example,
+            );
         };
-        let offer = runner_choice::unauthorized(in_organization(), |runner_id| {
-            in_force.iter().any(|authorized| authorized == runner_id)
-        })?;
-        return runner_choice::refuse(
+        resolved = match runner_choice::resolve(
             deployment,
             json,
-            offer,
+            Family::Document,
+            named,
             holder,
-            GROUP,
-            &format!(
-                "to authorize for the {} integration {}",
-                connection.provider().as_str(),
-                connection.id()
-            ),
+            in_organization,
             example,
-        );
-    };
-    let runner = match runner_choice::resolve(
-        deployment,
-        json,
-        Family::Document,
-        named,
-        holder,
-        in_organization,
-        example,
-    )? {
-        Ok(runner) => runner,
-        Err(exit) => return Ok(exit),
+        )? {
+            Ok(runner) => runner,
+            Err(exit) => return Ok(exit),
+        };
+
+        let id = resolved.id.as_str();
+        (
+            CredentialAuthorizationTarget::Runner(id),
+            resolved.named,
+            id,
+        )
     };
     confirmation::state(
-        format_args!("{}", scope.heading(&runner.named, connection)),
-        &scope.statement(reached),
+        format_args!("{}", scope.heading(&named, connection)),
+        &scope.statement(connection),
     )?;
     if let Err(exit) =
-        confirmation::go_on_or_refuse(asks, json, action, &scope.command_line(&runner.id, None))?
+        confirmation::go_on_or_refuse(asks, json, action, &scope.command_line(id, None))?
     {
         return Ok(exit);
     }
     let key = useful_support::generate_idempotency_key()
         .context("generate integration authorization request key")?;
     let made = with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
-        scope.authorize(api, connection.id(), &runner.id, &key)
+        scope.authorize(api, connection.id(), target, &key)
     })?;
     match RouteFailure::answered(made) {
         Ok(made) => authorization::write_authorized(api_url, &made, json),
         Err(failure) => scope
-            .refused_authorization(api_url, &failure)
+            .refused_authorization(api_url, &failure, connection.id())
             .write(api_url, json),
     }
 }
 
-/// Ends the runner's authorization for the connection `scope` names, in its project: finds it
-/// among the organization's authorizations in force for the project and the provider, of the
-/// connection `CREDENTIAL` names by ID where it names one, and of the runner `--runner` names,
-/// an ID or a name among the runners that hold one; given none, names those runners and exits 2.
-/// None is reported `authorization_not_found`, with nothing more sent. It states that the
-/// permission ends, asks where `asks`, and ends it under one key, once more under it when the
-/// answer was lost.
+/// Finds the runner's authorization for the selected integration and ends it after
+/// confirmation. Without a runner, names the runners that hold one. With no matching
+/// authorization, reports `authorization_not_found`.
 fn end_connection_authorization(
     deployment: &Deployment,
     options: &Options,
@@ -557,73 +599,81 @@ fn end_connection_authorization(
         ))
         .write(api_url, json)
     };
-    // A runner named by its ID keeps its authorization alone; a name is looked up among the
-    // runners of every one in force.
+    let connection_id = match scope.ending_connection(deployment, options, runner)? {
+        Ok(connection_id) => connection_id,
+        Err(exit) => return Ok(exit),
+    };
+    // A runner named by ID filters the read. A name is looked up among runners with a grant.
     let runner_id = runner.filter(|runner| useful_support::valid_typed_id(runner, "rnr_"));
     let read = with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
-        scope.to_end(api, runner_id)
+        scope.in_force(api, runner_id, &connection_id)
     })?;
     let in_force = match RouteFailure::answered(read) {
         Ok(in_force) if in_force.is_empty() => return not_found(),
         Ok(in_force) => in_force,
         Err(failure) => return report(&failure).write(api_url, json),
     };
-    // The connection every authorization in force names, which the runner list names.
-    let connection = in_force
-        .first()
-        .map(|first| first.integration_id.as_str())
-        .filter(|first| {
-            in_force
-                .iter()
-                .all(|authorization| authorization.integration_id == *first)
-        });
-    let holder = connection.map(Holder::Connection);
-    let example = |runner_id: &str| scope.command_line(runner_id, None);
-    let holding = || {
-        let in_force: Vec<_> = in_force
+    let (named, authorization, lines) = if let Some(pool) = scope.pool {
+        let Some(authorization) = in_force
             .iter()
-            .map(|authorization| InForce {
-                id: &authorization.id,
-                runner_id: &authorization.runner_id,
-                organization_id: &authorization.organization_id,
-            })
-            .collect();
-        runner_choice::holding(deployment, policy, &in_force)
-    };
-    let Some(named) = runner else {
-        let offer = runner_choice::to_deauthorize(holding())?;
-        return runner_choice::refuse(
+            .find(|authorization| authorization.runner_pool_id.as_deref() == Some(&pool.id))
+        else {
+            return not_found();
+        };
+        (named_pool(pool), authorization, POOL_DEAUTHORIZE)
+    } else {
+        let holder = Some(Holder::Connection(&connection_id));
+        let example = |runner_id: &str| scope.command_line(runner_id, Some(&connection_id));
+        let holding = || {
+            let in_force: Vec<_> = in_force
+                .iter()
+                .filter_map(|authorization| {
+                    Some(InForce {
+                        id: &authorization.id,
+                        runner_id: authorization.runner_id.as_deref()?,
+                        organization_id: &authorization.organization_id,
+                    })
+                })
+                .collect();
+            runner_choice::holding(deployment, policy, &in_force)
+        };
+        let Some(named) = runner else {
+            let offer = runner_choice::to_deauthorize(holding())?;
+            return runner_choice::refuse(
+                deployment,
+                json,
+                offer,
+                holder,
+                GROUP,
+                "whose authorization for the integration to end",
+                example,
+            );
+        };
+        let runner = match runner_choice::resolve(
             deployment,
             json,
-            offer,
+            Family::Document,
+            named,
             holder,
-            GROUP,
-            "whose authorization for the integration to end",
+            holding,
             example,
-        );
-    };
-    let runner = match runner_choice::resolve(
-        deployment,
-        json,
-        Family::Document,
-        named,
-        holder,
-        holding,
-        example,
-    )? {
-        Ok(runner) => runner,
-        Err(exit) => return Ok(exit),
-    };
-    // Cloud holds at most one in force for the project, the runner and the provider.
-    let Some(authorization) = in_force
-        .iter()
-        .find(|authorization| authorization.runner_id == runner.id)
-    else {
-        return not_found();
+        )? {
+            Ok(runner) => runner,
+            Err(exit) => return Ok(exit),
+        };
+        // Cloud holds at most one authorization in force per runner and integration.
+        let Some(authorization) = in_force
+            .iter()
+            .find(|authorization| authorization.runner_id.as_deref() == Some(&runner.id))
+        else {
+            return not_found();
+        };
+
+        (runner.named, authorization, CONNECTION_DEAUTHORIZE)
     };
     confirmation::state(
-        format_args!("{}", scope.ending_heading(&runner.named, authorization)),
-        CONNECTION_DEAUTHORIZE,
+        format_args!("{}", scope.ending_heading(&named, authorization)),
+        lines,
     )?;
     if let Err(exit) = confirmation::go_on(asks)? {
         return Ok(exit);

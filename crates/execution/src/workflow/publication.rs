@@ -690,7 +690,8 @@ pub(crate) enum WorkflowOutcomeV1 {
     Cancelled,
     /// The attempt ended on a wait.
     Waiting,
-    /// The attempt took a backward or limited edge.
+    /// The attempt took a backward or limited edge, or entered a wait whose recorded
+    /// resolution a handover replays.
     Continued,
 }
 
@@ -792,6 +793,13 @@ pub struct WorkflowResultV1 {
     pub(crate) execution: WorkflowExecutionV1,
     pub(crate) command_output_policy: CommandOutputPolicyV1,
     pub(crate) outcome: WorkflowOutcomeV1,
+    /// The failed agent step that entered this attempt's credential wait.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) credential_wait_step: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_non_null_option",
@@ -2136,6 +2144,17 @@ pub struct PreparedResultDestination {
     target: PublicationTarget,
 }
 
+impl PreparedResultDestination {
+    /// Publishes an attempt whose wait was resolved by replay and chains a continuation.
+    pub fn publish_replayed_wait(
+        &self,
+        artifacts: &ArtifactStaging,
+        run: &WorkflowRunResult,
+    ) -> Result<WorkflowRunTerminalResultV1, LocalPublicationError> {
+        publish_prepared_with_observer(self, artifacts, run, true, &mut NoopPublicationObserver)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn prepare_result_destination(
     destination: &Path,
@@ -2163,7 +2182,13 @@ pub fn publish_prepared_workflow_result(
     artifacts: &ArtifactStaging,
     run: &WorkflowRunResult,
 ) -> Result<WorkflowRunTerminalResultV1, LocalPublicationError> {
-    publish_prepared_with_observer(destination, artifacts, run, &mut NoopPublicationObserver)
+    publish_prepared_with_observer(
+        destination,
+        artifacts,
+        run,
+        false,
+        &mut NoopPublicationObserver,
+    )
 }
 
 #[cfg(test)]
@@ -2439,13 +2464,14 @@ fn publish_with_observer(
     observer: &mut impl PublicationObserver,
 ) -> Result<WorkflowRunTerminalResultV1, LocalPublicationError> {
     let destination = prepare_result_destination(destination)?;
-    publish_prepared_with_observer(&destination, artifacts, run, observer)
+    publish_prepared_with_observer(&destination, artifacts, run, false, observer)
 }
 
 fn publish_prepared_with_observer(
     destination: &PreparedResultDestination,
     artifacts: &ArtifactStaging,
     run: &WorkflowRunResult,
+    replayed_wait: bool,
     observer: &mut impl PublicationObserver,
 ) -> Result<WorkflowRunTerminalResultV1, LocalPublicationError> {
     let target = &destination.target;
@@ -2469,7 +2495,10 @@ fn publish_prepared_with_observer(
         LocalPublicationFailureKind::SerializationUnavailable,
         None,
     )?;
-    let result = build_result(run, exports)?;
+    let mut result = build_result(run, exports)?;
+    if replayed_wait {
+        result.outcome = WorkflowOutcomeV1::Continued;
+    }
     let result_file = staging.write_result_streamed(&result, run.maximum_result_bytes)?;
     observer
         .close_staged_file(result_file, &StagedFile::Result)
@@ -3045,6 +3074,17 @@ fn build_result_with_provenance(
         RunOutcome::Waiting { .. } => (WorkflowOutcomeV1::Waiting, None),
         RunOutcome::Continued { .. } => (WorkflowOutcomeV1::Continued, None),
     };
+    let credential_wait_step = match &run.outcome {
+        RunOutcome::Waiting { wait }
+            if wait.credential_provider().is_some()
+                && run.steps.iter().any(|step| {
+                    step.id == wait.step() && matches!(step.state, StepState::Failed { .. })
+                }) =>
+        {
+            Some(wait.step().to_owned())
+        }
+        _ => None,
+    };
     let cancellation = run
         .cancellation
         .as_ref()
@@ -3166,6 +3206,7 @@ fn build_result_with_provenance(
             maximum_retained_bytes_per_stream: run.maximum_retained_bytes_per_stream,
         },
         outcome,
+        credential_wait_step,
         primary_issue,
         cancellation,
         force_abort,
@@ -3966,7 +4007,6 @@ pub(super) fn cancellation_reason(reason: CancellationReason) -> CancellationRea
         CancellationReason::TerminationRequest => CancellationReasonV1::TerminationRequest,
         CancellationReason::CallerOutputFailure => CancellationReasonV1::CallerOutputFailure,
         CancellationReason::RunnerShutdown => CancellationReasonV1::RunnerShutdown,
-        CancellationReason::ExecutionLeaseExpired => CancellationReasonV1::ExecutionLeaseExpired,
         CancellationReason::ForceAbort => CancellationReasonV1::ForceAbort,
     }
 }
@@ -4015,7 +4055,6 @@ fn execution_outcome(run: &WorkflowRunResult, outcome: WorkflowOutcomeV1) -> Exe
                             cancellation.reason,
                             CancellationReason::CallerOutputFailure
                                 | CancellationReason::RunnerShutdown
-                                | CancellationReason::ExecutionLeaseExpired
                                 | CancellationReason::ForceAbort
                         )
                     })
@@ -4060,7 +4099,6 @@ const fn signal_outcome(reason: CancellationReason) -> ExecutionOutcome {
         CancellationReason::TerminationRequest => ExecutionOutcome::Terminated,
         CancellationReason::CallerOutputFailure
         | CancellationReason::RunnerShutdown
-        | CancellationReason::ExecutionLeaseExpired
         | CancellationReason::ForceAbort => ExecutionOutcome::Failed,
     }
 }

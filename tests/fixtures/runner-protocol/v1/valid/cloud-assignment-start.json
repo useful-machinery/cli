@@ -10,9 +10,6 @@
     "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abn",
     "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abp",
     "executionSpecId": "xsp_01k0z6r1w8f4jy2m7q9v3x5abq",
-    "lease": {
-      "leaseSequence": 1
-    },
     "attemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc"
   }
 }

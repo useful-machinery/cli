@@ -29,14 +29,13 @@ use super::{
     runner_supply,
 };
 
-pub(super) const ABOUT: &str =
-    "Connect a service through the provider's own sign-in or with a token credential";
+pub(super) const ABOUT: &str = "Connect a service through the provider's own sign-in or with a token credential, or store a secret";
 
 // The help of the options `create` and `reconnect` share.
 pub(super) const LOGIN_HELP: &str = "Run Codex's sign-in, as when no other source is named";
 pub(super) const DEVICE_HELP: &str =
     "Sign in to Codex with a device code, which any browser can complete";
-pub(super) const FROM_FILE_HELP: &str = "Read a Codex auth.json or a token service's token from an owned mode-0600 file, or - for standard input";
+pub(super) const FROM_FILE_HELP: &str = "Read a Codex auth.json, a token service's token or a secret value from an owned mode-0600 file, or - for standard input";
 pub(super) const TOKEN_FILE_HELP: &str = "Read the token claude setup-token printed from an owned mode-0600 file, or - for standard input";
 pub(super) const NO_WAIT_HELP: &str =
     "Return after starting a consent instead of waiting for the callback; OAuth providers only";
@@ -47,7 +46,7 @@ pub(super) const NO_WAIT_HELP: &str =
 #[command(group(ArgGroup::new("source").multiple(false)))]
 #[command(group(
     ArgGroup::new("selector")
-        .args(["provider", "all", "workflows"])
+        .args(["provider", "all", "workflows", "secret"])
         .required(true)
 ))]
 pub(super) struct Command {
@@ -57,6 +56,21 @@ pub(super) struct Command {
         help = "Service to connect: github, gitlab.com, linear, claude_code, codex or the id of another OAuth provider or token service your deployment serves"
     )]
     provider: Option<ProviderName>,
+
+    #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, help = integration_token::SECRET_HELP)]
+    secret: Option<String>,
+
+    // Clap waives `requires` where the option required conflicts with one given, as `--secret`
+    // does with each other selector, so those conflicts are stated here too.
+    #[arg(
+        long,
+        value_name = "TIME",
+        requires = "secret",
+        conflicts_with_all = ["provider", "all", "workflows"],
+        value_parser = integration_token::parse_expiry,
+        help = integration_token::EXPIRES_HELP
+    )]
+    expires_at: Option<String>,
 
     #[arg(
         long,
@@ -68,7 +82,7 @@ pub(super) struct Command {
     #[arg(
         long = "workflow",
         value_name = "FILE",
-        conflicts_with_all = ["provider", "all"],
+        conflicts_with_all = ["provider", "all", "secret"],
         help = "Sign in to only the providers this workflow file, or the tree a directory holds, and the workflows it runs call for; repeats"
     )]
     workflows: Vec<PathBuf>,
@@ -80,7 +94,7 @@ pub(super) struct Command {
         long,
         value_name = "ROOT",
         requires = "workflows",
-        conflicts_with_all = ["provider", "all"],
+        conflicts_with_all = ["provider", "all", "secret"],
         help = "Directory boundary for the --workflow files"
     )]
     source_root: Option<PathBuf>,
@@ -90,7 +104,7 @@ pub(super) struct Command {
         long,
         value_name = "RUNNER",
         requires = "workflows",
-        conflicts_with_all = ["provider", "all"],
+        conflicts_with_all = ["provider", "all", "secret"],
         help = super::RUNNER_HELP
     )]
     runner: Option<String>,
@@ -143,7 +157,7 @@ pub(in crate::cli) struct Flow<'a> {
     pub(in crate::cli) json: bool,
     /// Whether the requests may use insecure HTTP.
     pub(in crate::cli) allow_insecure_http: bool,
-    /// The organization a coding agent's grant is for, by ID or exact slug, as `--org` or
+    /// The organization a scoped grant is for, by ID or exact slug, as `--org` or
     /// `USEFUL_ORG` named it; without one, the checkout or the member's only active membership
     /// names it.
     pub(in crate::cli) organization: Option<&'a str>,
@@ -198,6 +212,7 @@ fn parse_provider(value: &str) -> Result<ProviderName, String> {
 struct NamedProvider {
     name: String,
     title: String,
+    organization_id: Option<String>,
 }
 
 impl NamedProvider {
@@ -211,6 +226,7 @@ impl NamedProvider {
                 .display_name
                 .clone()
                 .unwrap_or_else(|| served.name.clone()),
+            organization_id: served.organization_id.clone(),
         })
     }
 
@@ -219,17 +235,24 @@ impl NamedProvider {
         ConsentProvider {
             name: &self.name,
             title: &self.title,
+            organization_id: self.organization_id.as_deref(),
             reconnects: None,
         }
     }
 }
 
-/// The OAuth provider with no built-in name whose id is `name`, among those `served` names.
-fn served_oauth(served: &[ServedGrantProvider], name: &str) -> Option<NamedProvider> {
+/// The OAuth provider with no built-in name by its id and owning organization.
+fn served_oauth(
+    served: &[ServedGrantProvider],
+    name: &str,
+    organization_id: Option<&str>,
+) -> Option<NamedProvider> {
     served
         .iter()
-        .filter_map(NamedProvider::of)
-        .find(|provider| provider.name == name)
+        .find(|provider| {
+            provider.name == name && provider.organization_id.as_deref() == organization_id
+        })
+        .and_then(NamedProvider::of)
 }
 
 /// A provider in the order `useful account credential connect` signs in to several in: one of the
@@ -269,11 +292,7 @@ fn order(served: &[ServedGrantProvider]) -> Vec<Ordered> {
             ProviderArg::from_name(name)
                 .map(Ordered::BuiltIn)
                 .or_else(|| {
-                    served
-                        .iter()
-                        .find(|served| served.name == name)
-                        .and_then(NamedProvider::of)
-                        .map(Ordered::Served)
+                    served_oauth(served, name, provider.organization_id()).map(Ordered::Served)
                 })
         })
         .collect()
@@ -360,18 +379,15 @@ impl ProviderArg {
     }
 
     /// The provider whose grant a kind a workflow calls for names; `gitlab` is
-    /// GitLab.com. A token service has none.
-    const fn of_kind(kind: CredentialKind) -> Option<Self> {
-        Some(match kind {
+    /// GitLab.com.
+    const fn of_kind(kind: CredentialKind) -> Self {
+        match kind {
             CredentialKind::Github => Self::Github,
             CredentialKind::Gitlab => Self::GitlabCom,
             CredentialKind::Linear => Self::Linear,
             CredentialKind::ClaudeCode => Self::ClaudeCode,
             CredentialKind::Codex => Self::Codex,
-            CredentialKind::Mergify | CredentialKind::Buildkite | CredentialKind::Cloudflare => {
-                return None;
-            }
-        })
+        }
     }
 }
 
@@ -399,7 +415,7 @@ struct Selection {
     /// The providers wanted, in [`order`].
     order: Vec<Ordered>,
     /// The OAuth providers consented to, by name.
-    consents: Vec<String>,
+    consents: Vec<(String, Option<String>)>,
     natives: Option<Natives>,
     /// The coding agents passed over without a sign-in because the deployment does not serve
     /// them.
@@ -453,10 +469,14 @@ impl Selection {
         let provider = match provider {
             Ordered::BuiltIn(provider) => *provider,
             Ordered::Served(provider) => {
+                let consent = provider.consent();
                 return self
                     .consents
-                    .contains(&provider.name)
-                    .then(|| Step::Consent(provider.consent()));
+                    .iter()
+                    .any(|(name, org)| {
+                        name == consent.name && org.as_deref() == consent.organization_id
+                    })
+                    .then_some(Step::Consent(consent));
             }
         };
         if let Some(reconnect) = self
@@ -470,7 +490,7 @@ impl Selection {
             return self
                 .consents
                 .iter()
-                .any(|selected| selected == consent.name)
+                .any(|(name, org)| name == consent.name && org.is_none())
                 .then_some(Step::Consent(consent));
         }
         if self.unavailable.contains(&provider) {
@@ -705,7 +725,7 @@ pub(in crate::cli) fn host_supplies(
     kind: CredentialKind,
     runner_id: &str,
 ) -> bool {
-    ProviderArg::of_kind(kind).is_some_and(|provider| supplied_on(grants, provider, runner_id))
+    supplied_on(grants, ProviderArg::of_kind(kind), runner_id)
 }
 
 impl Command {
@@ -713,9 +733,12 @@ impl Command {
     /// makes its grant: by the provider's consent, for a provider outside the five once the
     /// deployment is found to serve it, or by importing a coding agent's login. With `--all`,
     /// makes a grant of each provider the member lacks, and with `--workflow` of each the
-    /// workflows call for. The organization `--org` or `USEFUL_ORG` names is read before any
-    /// request, except for an OAuth `PROVIDER`, whose grant is the member's alone.
+    /// workflows call for. For a provider outside the five, the served entry determines whether
+    /// the command uses `--org` or `USEFUL_ORG` to select an organization.
     pub(super) fn run(self, deployment: &Deployment) -> super::super::super::CommandResult {
+        if let Some(key) = &self.secret {
+            return self.connect_secret(deployment, key);
+        }
         let Some(provider) = &self.provider else {
             let named = self.org.named_in_process()?;
             let flow = self.flow(named.as_ref());
@@ -836,15 +859,19 @@ impl Command {
                 ));
             }
         };
-        self.refuse_unsuited_to_consent(name)?;
+        self.refuse_unsuited_to_consent(name, false)?;
         Ok(SignIn::Consent(consent))
     }
 
     /// Refuses with exit 2 an option an OAuth provider's consent, `name`'s, does not take: a
-    /// source of a coding agent's login, and `--org`, since the grant is the member's alone.
-    fn refuse_unsuited_to_consent(&self, name: &str) -> Result<(), CommandFailure> {
+    /// source of a coding agent's login, and `--org` for a deployment provider.
+    fn refuse_unsuited_to_consent(
+        &self,
+        name: &str,
+        organization_provider: bool,
+    ) -> Result<(), CommandFailure> {
         match first_given([
-            (self.org.given(), "--org"),
+            (self.org.given() && !organization_provider, "--org"),
             (self.login, "--login"),
             (self.device, "--device"),
             (self.from_file.is_some(), "--from-file"),
@@ -853,10 +880,17 @@ impl Command {
             Some(option) => Err(unsuited(
                 option,
                 name,
-                &format!(
-                    "A {name} credential is made by the provider's consent and is yours alone:\n  \
-                     useful account credential connect {name}"
-                ),
+                &if organization_provider {
+                    format!(
+                        "A {name} credential is made by the provider's consent in its organization:\n  \
+                         useful account credential connect {name} --org ORG"
+                    )
+                } else {
+                    format!(
+                        "A {name} credential is made by the provider's consent and is yours alone:\n  \
+                         useful account credential connect {name}"
+                    )
+                },
             )),
             None => Ok(()),
         }
@@ -883,11 +917,117 @@ impl Command {
         if let Some(service) = token_services.iter().find(|service| service.name == name) {
             return self.connect_token(deployment, service);
         }
-        let Some(provider) = served_oauth(&served, name) else {
+        if let Some(provider) = served_oauth(&served, name, None) {
+            self.refuse_unsuited_to_consent(name, false)?;
+            return flow.consent_unheld(deployment, provider.consent());
+        }
+        let mut organizations: Vec<_> = served
+            .iter()
+            .filter(|provider| provider.name == name)
+            .filter_map(|provider| {
+                provider.organization_id.as_ref().map(|id| Organization {
+                    id: id.clone(),
+                    slug: None,
+                })
+            })
+            .collect();
+        if organizations.is_empty() {
             return Err(not_served(name, &served, &token_services));
-        };
-        self.refuse_unsuited_to_consent(name)?;
-        flow.consent_unheld(deployment, provider.consent())
+        }
+        self.refuse_unsuited_to_consent(name, true)?;
+        let named = self.org.named_in_process()?;
+        match self.flow(named.as_ref()).resolve_organization(deployment)? {
+            Ok(Ok(organization)) => {
+                if let Some(provider) = served_oauth(&served, name, Some(&organization.id)) {
+                    return flow.consent_unheld(deployment, provider.consent());
+                }
+            }
+            Ok(Err(active)) => {
+                // With no organization in effect, one serving organization leaves no choice.
+                if let [only] = organizations.as_slice()
+                    && let Some(provider) = served_oauth(&served, name, Some(&only.id))
+                {
+                    return flow.consent_unheld(deployment, provider.consent());
+                }
+                for organization in &mut organizations {
+                    organization.slug = active
+                        .iter()
+                        .find(|member| member.id == organization.id)
+                        .and_then(|member| member.slug.clone());
+                }
+                if organizations.len() > 1 {
+                    return Err(context::unresolved(&organizations));
+                }
+            }
+            Err(MemberGrantFailure::OrganizationNotFound) => {}
+            Err(failure) => return flow.write_read_refusal(deployment, &failure),
+        }
+        let organizations = organizations
+            .iter()
+            .map(|organization| organization.slug.as_deref().unwrap_or(&organization.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(CommandFailure::with_exit_code(
+            anyhow!(
+                "Name an organization that serves {name}: {organizations}\n\n  \
+                 useful account credential connect {name} --org ORG"
+            ),
+            ExitCode::UsageError,
+        ))
+    }
+
+    /// Stores the member's first secret under `name`, once the options of a sign-in are refused
+    /// with exit 2: a held key is refused with exit 2 naming `reconnect`, before any value is
+    /// read.
+    fn connect_secret(
+        &self,
+        deployment: &Deployment,
+        name: &str,
+    ) -> super::super::super::CommandResult {
+        if let Some(option) = first_given([
+            (self.login, "--login"),
+            (self.device, "--device"),
+            (self.token_file.is_some(), "--token-file"),
+            (self.no_wait, "--no-wait"),
+            (self.wait.timeout.is_some(), "--timeout"),
+            (self.org.given(), "--org"),
+        ]) {
+            return Err(unsuited(
+                option,
+                name,
+                &format!(
+                    "Your {name} secret is read from --from-file PATH, from standard input or \
+                     at a prompt:\n  useful account credential connect --secret {name}"
+                ),
+            ));
+        }
+        let api_url = deployment.fingerprint().api_url();
+        integration_token::Store {
+            deployment,
+            policy: self.options.http.transport_policy(),
+            json: self.options.json,
+            owner: IntegrationTokenOwner::Member,
+            slug: None,
+            stored: integration_token::Stored::Secret {
+                key: name,
+                expires_at: self.expires_at.as_deref(),
+            },
+            from_file: self.from_file.as_deref(),
+        }
+        .connect(
+            |failure| output::secret_store_report(api_url, failure, name),
+            |held| {
+                CommandFailure::with_exit_code(
+                    anyhow!(
+                        "you already hold the secret {name}: {}\n\nStore a new value as its next \
+                         version, which keeps its ID and the runners it is authorized for:\n  \
+                         useful account credential reconnect --secret {name}",
+                        held.id
+                    ),
+                    ExitCode::UsageError,
+                )
+            },
+        )
     }
 
     /// Connects the member's token of `service`, once the options of a sign-in are refused
@@ -924,7 +1064,7 @@ impl Command {
             json: self.options.json,
             owner: IntegrationTokenOwner::Member,
             slug: None,
-            service,
+            stored: integration_token::Stored::Service(service),
             from_file: self.from_file.as_deref(),
         }
         .connect(
@@ -1019,7 +1159,7 @@ impl Flow<'_> {
         let wanted: Vec<_> = credentials
             .requirements
             .iter()
-            .filter_map(|requirement| ProviderArg::of_kind(requirement.kind))
+            .map(|requirement| ProviderArg::of_kind(requirement.kind))
             .collect();
         // What the workflows declare is in the reported requirements, not the inference.
         let declared: Vec<_> = derived
@@ -1027,7 +1167,7 @@ impl Flow<'_> {
             .requirements
             .iter()
             .filter(|requirement| requirement.declared())
-            .filter_map(|requirement| ProviderArg::of_kind(requirement.kind))
+            .map(|requirement| ProviderArg::of_kind(requirement.kind))
             .collect();
         let selection = if wanted.is_empty() {
             Selection::NONE
@@ -1044,13 +1184,13 @@ impl Flow<'_> {
         let planned: Vec<_> = credentials
             .requirements
             .iter()
-            .filter_map(|requirement| {
-                let provider = ProviderArg::of_kind(requirement.kind)?;
-                Some(workflow::Planned {
+            .map(|requirement| {
+                let provider = ProviderArg::of_kind(requirement.kind);
+                workflow::Planned {
                     provider: provider.grant().as_str(),
                     state: selection.planned(provider),
                     requirement,
-                })
+                }
             })
             .collect();
         workflow::write_plan(
@@ -1240,8 +1380,13 @@ impl Flow<'_> {
         let consents = ordered
             .iter()
             .filter_map(Ordered::consent)
-            .filter(|consent| held_by_name(consent.name, None).is_empty())
-            .map(|consent| consent.name.to_owned())
+            .filter(|consent| held_by_name(consent.name, consent.organization_id).is_empty())
+            .map(|consent| {
+                (
+                    consent.name.to_owned(),
+                    consent.organization_id.map(str::to_owned),
+                )
+            })
             .collect();
         let selected = ordered
             .iter()
@@ -1389,7 +1534,7 @@ impl Flow<'_> {
                 api,
                 consent.name,
                 MemberGrantKind::ProviderCredentialKindOAuth,
-                None,
+                consent.organization_id,
             )
         })?;
         let held = match read {
@@ -1407,10 +1552,15 @@ impl Flow<'_> {
         &self,
         deployment: &Deployment,
         name: &str,
+        organization_id: Option<&str>,
     ) -> Result<Result<String, ExitCode>, CommandFailure> {
         match self.with_api(deployment, MemberGrantApi::served_providers)? {
-            Ok(served) => Ok(Ok(served_oauth(&served.unwrap_or_default(), name)
-                .map_or_else(|| name.to_owned(), |provider| provider.title))),
+            Ok(served) => Ok(Ok(served_oauth(
+                &served.unwrap_or_default(),
+                name,
+                organization_id,
+            )
+            .map_or_else(|| name.to_owned(), |provider| provider.title))),
             Err(failure) => self.write_read_refusal(deployment, &failure).map(Err),
         }
     }
@@ -1562,7 +1712,7 @@ impl Flow<'_> {
         }
     }
 
-    /// The organization in effect a coding agent's grant is for: the one
+    /// The organization in effect a scoped grant is for: the one
     /// [`Flow::organization`] names, or else the one the checkout or the member's only active
     /// membership names, or else the member's active organizations, none or several.
     fn resolve_organization(

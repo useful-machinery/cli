@@ -412,6 +412,34 @@ async fn a_check_without_the_login_variable_starts_nothing() {
 }
 
 #[tokio::test]
+async fn a_claude_code_check_with_a_rejected_usage_window_answers_exhausted() {
+    with_watchdog("claude code exhausted", async {
+        let mut frames = claude_api_error("rate_limit", 429);
+        frames.insert(
+            1,
+            json!({
+                "type": "rate_limit_event",
+                "session_id": "@SESSION@",
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "rateLimitType": "seven_day",
+                    "resetsAt": 1_794_445_200,
+                },
+            }),
+        );
+        let (stand_in, installation) = claude_stand_in(&frames, false);
+        let check = check_claude_code(&stand_in, &installation).await;
+        assert_eq!(
+            check,
+            HarnessLoginCheck::Exhausted {
+                resets_at: Some(1_794_445_200)
+            }
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_codex_turn_that_completes_is_accepted() {
     with_watchdog("codex accepted", async {
         let (stand_in, installation, home) = codex_stand_in("login-check-completed");

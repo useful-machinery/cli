@@ -172,6 +172,7 @@ exports:
         let attempt = destination.join("attempts/000001");
         let result = attempt.join("result");
         let carrier = result.join(exports["prior"]["path"].as_str().unwrap());
+        assert_eq!(fs::read(&carrier).unwrap(), b"prior-bytes", "{setup}");
         let published: Vec<_> = fs::read_dir(result.join("exports"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -184,13 +185,18 @@ exports:
             std::io::ErrorKind::NotFound,
             "{setup}"
         );
-        assert!(
-            fs::read_dir(destination.join(".private"))
-                .unwrap()
-                .next()
-                .is_none(),
-            "{setup}"
-        );
+        let staging: Vec<_> = fs::read_dir(destination.join(".private"))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| {
+                !(matches!(
+                    entry.file_name().to_str(),
+                    Some("workspace-sources" | "retained-checkouts")
+                ) && entry.file_type().unwrap().is_dir())
+            })
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(staging.is_empty(), "{setup}: {staging:?}");
     }
 }
 

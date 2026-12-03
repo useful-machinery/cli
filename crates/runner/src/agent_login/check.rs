@@ -13,13 +13,14 @@ use std::time::Duration;
 use useful_execution::{
     CLAUDE_CODE_CLOUD_SELECTORS, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
     ClaudeCodeCloudProvider, CoordinatorClock, EnvironmentSnapshot, HarnessLoginCheck,
-    HarnessLoginCheckCause, MINIMUM_CANCELLATION_GRACE, ValidatedClaudeCodeInstallation,
-    ValidatedCodexInstallation, check_claude_code_login, check_codex_login,
+    HarnessLoginCheckCause, HarnessLoginOutcome, MINIMUM_CANCELLATION_GRACE,
+    ValidatedClaudeCodeInstallation, ValidatedCodexInstallation, check_claude_code_login,
+    check_codex_login,
 };
 
 use super::blocked::BlockedNames;
 use super::directory::LoginDirectory;
-use super::readiness::{Installation, UseOutcome};
+use super::readiness::Installation;
 use super::{ServiceEnvironment, claude_code, codex};
 use crate::control_protocol::{AgentLoginCheckCause, AgentLoginProvider, CredentialMode};
 
@@ -33,8 +34,8 @@ pub(crate) const CHECK_ALLOWANCE: Duration = CHECK_BOUND.saturating_add(MINIMUM_
 /// What a check of a login found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LoginCheckOutcome {
-    /// The provider accepted or refused the login: its last use.
-    Answered(UseOutcome),
+    /// The provider gave an answer about the login: its last use.
+    Answered(HarnessLoginOutcome),
     /// The check gave no answer, which says nothing of the login.
     NoAnswer(AgentLoginCheckCause),
 }
@@ -248,8 +249,11 @@ impl<Clock: CoordinatorClock> LoginCheck for ProgramLoginCheck<Clock> {
 /// What the execution component's check found, as the runner records it.
 fn outcome(found: HarnessLoginCheck) -> LoginCheckOutcome {
     match found {
-        HarnessLoginCheck::Accepted => LoginCheckOutcome::Answered(UseOutcome::Accepted),
-        HarnessLoginCheck::Refused => LoginCheckOutcome::Answered(UseOutcome::Refused),
+        HarnessLoginCheck::Accepted => LoginCheckOutcome::Answered(HarnessLoginOutcome::Accepted),
+        HarnessLoginCheck::Refused => LoginCheckOutcome::Answered(HarnessLoginOutcome::Refused),
+        HarnessLoginCheck::Exhausted { resets_at } => {
+            LoginCheckOutcome::Answered(HarnessLoginOutcome::Exhausted { resets_at })
+        }
         HarnessLoginCheck::NoAnswer(cause) => LoginCheckOutcome::NoAnswer(match cause {
             HarnessLoginCheckCause::Preparation { .. }
             | HarnessLoginCheckCause::StartFailed { .. } => AgentLoginCheckCause::StartFailed,

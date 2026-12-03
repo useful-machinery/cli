@@ -56,7 +56,7 @@ pub(super) mod continuation_command_tests {
         run["continuation"] = serde_json::json!({
             "runner": "retaining",
             "request": {"fromSteps": ["build", "test"], "definition": "inherited", "expectedRunVersion": 7},
-            "fromSteps": ["build", "test"], "reexecutedSteps": ["build", "test"],
+            "fromSteps": ["build", "test"], "resumedFrom": null, "reexecutedSteps": ["build", "test"],
             "inheritedSteps": [{"id":"source", "priorState":"inherited", "definitionChanged":false}],
             "definitionSource": {"kind":"inherited", "manifestDigest": {"algorithm":"sha256", "value":PRIOR},
                 "priorManifestDigest":{"algorithm":"sha256", "value":PRIOR}},
@@ -106,7 +106,24 @@ pub(super) mod continuation_command_tests {
     }
 
     fn execute(steps: &[&str], args: &[&str]) -> (Output, Vec<String>) {
-        execute_with_env(steps, args, &[])
+        if args.contains(&"--from") && !steps.is_empty() {
+            execute_after_runner_read(steps, args, &[])
+        } else {
+            execute_with_env(steps, args, &[])
+        }
+    }
+
+    /// Gives the command a connected runner before exercising the continuation itself.
+    pub(crate) fn execute_after_runner_read(
+        steps: &[&str],
+        args: &[&str],
+        environment: &[(&'static str, &str)],
+    ) -> (Output, Vec<String>) {
+        let mut responses = vec!["show-running"];
+        responses.extend_from_slice(steps);
+        let (output, mut requests) = execute_with_env(&responses, args, environment);
+        assert!(requests.remove(0).starts_with("GET "));
+        (output, requests)
     }
 
     /// Runs `useful` with `args` and `environment` against a server that answers one accepted
@@ -114,8 +131,9 @@ pub(super) mod continuation_command_tests {
     /// Besides the named fixtures, `show-failed-at-build` answers a read of the run failed at
     /// `build`, `show-failed-waiting-at-build` that run with the `repair` wait it ended at still
     /// in its last progress report, `submitted` admits the POSTed request as it was sent, as Cloud
-    /// admits a definition-backed run, and `violation:CODE` refuses it with that one admission
-    /// violation, `conflict:SLUG` answers 409 with that problem type and no violation list, and
+    /// admits a definition-backed run, `submitted-record` admits it with a kept record on a
+    /// replacement runner, `violation:CODE` refuses it with that one admission violation,
+    /// `conflict:SLUG` answers 409 with that problem type and no violation list, and
     /// `gone:SLUG` answers 410 with that problem type.
     pub(crate) fn execute_with_env(
         steps: &[&str],
@@ -123,7 +141,8 @@ pub(super) mod continuation_command_tests {
         environment: &[(&'static str, &str)],
     ) -> (Output, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let api_url = format!("http://{}/api", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let api_url = format!("http://{address}/api");
         let directory = private_credential_directory();
         let credentials = directory.path().join("credentials.json");
         write_credential_fixture(&credentials, &api_url, TOKEN, "2999-01-01T00:00:00Z");
@@ -137,6 +156,9 @@ pub(super) mod continuation_command_tests {
             for step in steps {
                 let (mut stream, _) = listener.accept().unwrap();
                 let captured = request_text(&mut stream);
+                if captured.is_empty() {
+                    break;
+                }
                 if step == "truncated-401" {
                     stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/problem+json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}").unwrap();
                 } else if step != "lost" {
@@ -156,7 +178,16 @@ pub(super) mod continuation_command_tests {
                         headers.push(("Idempotency-Key", key));
                     }
                     let mut body = if step == "show-running" {
-                        projection("running")
+                        let mut run = projection("running");
+                        run["continuation"]["resumedFrom"] = serde_json::json!(["build"]);
+                        run
+                    } else if step == "show-unreachable-at-build" {
+                        let mut run = run_with_unreachable_runner();
+                        run["workflowProgress"] = serde_json::json!({
+                            "attempt": 2, "position": ["build"], "wait": null,
+                            "reportedAt": "2026-08-10T12:03:01Z",
+                        });
+                        run
                     } else if step == "show-failed-at-build"
                         || step == "show-failed-waiting-at-build"
                     {
@@ -183,18 +214,15 @@ pub(super) mod continuation_command_tests {
                     if step == "changed-receipt" {
                         body["request"]["acceptedAt"] = serde_json::json!("2026-08-11T12:00:00Z");
                     }
-                    if step == "submitted" {
-                        let mut submitted: serde_json::Value =
+                    if step == "submitted" || step == "submitted-record" {
+                        let submitted: serde_json::Value =
                             serde_json::from_str(captured.split("\r\n\r\n").nth(1).unwrap())
                                 .unwrap();
                         let steps = submitted["fromSteps"].clone();
                         body = envelope("preparing");
                         body["request"]["reexecutedSteps"] = steps.clone();
                         body["request"]["inheritedSteps"] = serde_json::json!([]);
-                        if submitted.as_object_mut().unwrap().remove("runner")
-                            == Some(serde_json::json!("replacement"))
-                        {
-                            body["request"]["runner"] = serde_json::json!("replacement");
+                        if step == "submitted-record" {
                             body["request"]["record"] = serde_json::json!({
                                 "attemptNumber": 1, "sequence": 4, "storedAt": "2026-08-10T11:59:00Z"
                             });
@@ -215,22 +243,18 @@ pub(super) mod continuation_command_tests {
                             .take()
                             .expect("a previously submitted continuation");
                         body["run"]["state"] = serde_json::json!("succeeded");
+                        body["run"]["continuation"]["resumedFrom"] = serde_json::json!(["design"]);
                     }
                     if step == "changed-request" {
                         body["run"]["continuation"]["request"]["fromSteps"] =
                             serde_json::json!(["test", "build"]);
                     }
                     let violation_code = step.strip_prefix("violation:");
-                    let response = if step == "admission-version"
-                        || step == "admission-workspace"
-                        || violation_code.is_some()
-                    {
+                    let response = if step == "admission-version" || violation_code.is_some() {
                         let violation = if let Some(code) = violation_code {
                             serde_json::json!({ "code": code })
-                        } else if step == "admission-version" {
-                            serde_json::json!({"code":"expected_run_version_conflict"})
                         } else {
-                            serde_json::json!({"code":"retained_workspace_unavailable"})
+                            serde_json::json!({"code":"expected_run_version_conflict"})
                         };
                         http_response_with_headers("409 Conflict", Some("application/problem+json"), &[],
                             &serde_json::to_vec(&serde_json::json!({"type":"https://api.usefulmachinery.com/problems/continuation-admission-invalid", "title":"Continuation admission invalid", "status":409, "continuationViolations":[violation]})).unwrap())
@@ -262,6 +286,8 @@ pub(super) mod continuation_command_tests {
             .chain(environment.iter().copied())
             .collect::<Vec<_>>();
         let output = run_with_env(args, &environment);
+        // Unblock a remaining scripted response when the command exits without sending its request.
+        drop(std::net::TcpStream::connect(address));
         (output, server.join().unwrap())
     }
 
@@ -407,9 +433,13 @@ pub(super) mod continuation_command_tests {
 
     #[test]
     fn run_show_reads_current_ready_and_boot_loss_projection_without_mutation() {
-        for (state, marker) in [
-            ("show-running", "preparation: ready"),
-            ("show-interrupted", "retained_workspace_unavailable"),
+        for (state, marker, resumed_from) in [
+            ("show-running", "preparation: ready", "build"),
+            (
+                "show-interrupted",
+                "retained_workspace_unavailable",
+                "not yet reported",
+            ),
         ] {
             let (output, requests) = execute(
                 &[state, "slack-messages"],
@@ -428,6 +458,12 @@ pub(super) mod continuation_command_tests {
             assert!(requests.iter().all(|request| request.starts_with("GET ")));
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(text.contains(marker));
+            assert_eq!(
+                text.lines()
+                    .find_map(|line| line.trim_start().strip_prefix("resumed from: ")),
+                Some(resumed_from),
+                "{text}"
+            );
             assert!(text.contains("reexecution partition: build, test"));
             assert!(text.contains("modified: unknown"));
             assert!(text.contains("portable result: absent"));
@@ -471,6 +507,7 @@ pub(super) mod continuation_command_tests {
         let (ready, reached) = mpsc::sync_channel(0);
         let (release, released) = mpsc::sync_channel(0);
         let server = std::thread::spawn(move || {
+            serve_runner_read(&listener);
             let (mut post, _) = listener.accept().unwrap();
             let captured = request_text(&mut post);
             let key = header_value(&captured, "idempotency-key").to_owned();
@@ -622,7 +659,6 @@ pub(super) mod continuation_command_tests {
     fn admission_violations_are_reported_by_code() {
         for (step, code) in [
             ("admission-version", "expected_run_version_conflict"),
-            ("admission-workspace", "retained_workspace_unavailable"),
             (
                 "violation:continuation_attempt_unavailable",
                 "continuation_attempt_unavailable",
@@ -642,11 +678,12 @@ pub(super) mod continuation_command_tests {
         }
         let mut human_args = args();
         human_args.retain(|arg| *arg != "--json");
-        let (output, requests) = execute(&["admission-workspace"], &human_args);
+        let (output, requests) =
+            execute(&["violation:continuation_attempt_unavailable"], &human_args);
         assert_eq!(requests.len(), 1);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("retained_workspace_unavailable"));
+        assert!(stderr.contains("continuation_attempt_unavailable"));
     }
 
     #[test]
@@ -780,6 +817,7 @@ mod retry_command_tests {
             .map(|(state, code)| (state.to_string(), code.map(str::to_owned)))
             .collect();
         let server = std::thread::spawn(move || {
+            serve_runner_read(&listener);
             let mut requests = Vec::new();
             for (state, code) in script {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -1087,6 +1125,7 @@ mod retry_command_tests {
         let server_path = path.clone();
         let (release, released) = mpsc::sync_channel(0);
         let server = std::thread::spawn(move || {
+            serve_runner_read(&listener);
             let (mut post, _) = listener.accept().unwrap();
             let request = request_text(&mut post);
             let replacement = server_path.with_extension("replacement");
@@ -1228,6 +1267,7 @@ mod retry_command_tests {
             let (ready, reached) = mpsc::sync_channel(0);
             let (release, released) = mpsc::sync_channel(0);
             let server = std::thread::spawn(move || {
+                serve_runner_read(&listener);
                 let (mut post, _) = listener.accept().unwrap();
                 let request = request_text(&mut post);
                 let key = header_value(&request, "idempotency-key").to_owned();
@@ -1314,6 +1354,7 @@ mod retry_command_tests {
         write_credential_fixture(&path, &api_url, TOKEN, "2999-01-01T00:00:00Z");
         let (release, released) = mpsc::sync_channel(0);
         let server = std::thread::spawn(move || {
+            serve_runner_read(&listener);
             let (mut post, _) = listener.accept().unwrap();
             let request = request_text(&mut post);
             let key = header_value(&request, "idempotency-key");
@@ -1469,6 +1510,18 @@ mod retry_command_tests {
 
 fn request_text(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8(read_request(stream)).expect("scripted peer request should be UTF-8")
+}
+
+fn serve_runner_read(listener: &std::net::TcpListener) {
+    let (mut stream, _) = listener.accept().unwrap();
+    let request = request_text(&mut stream);
+    assert!(
+        request.starts_with(&format!(
+            "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID} "
+        )),
+        "{request}"
+    );
+    stream.write_all(&unwaiting_read()).unwrap();
 }
 
 pub(super) fn prepared_run(responses: Vec<Vec<u8>>) -> (ScriptedServer, tempfile::TempDir, String) {
@@ -1772,7 +1825,6 @@ pub(super) fn run_body_with_state(state: &str) -> serde_json::Value {
             "phase": "running",
             "cause": "executor_shutdown",
             "executorFault": null,
-            "leaseLoss": null,
             "stopConfirmed": true
         })
     } else {
@@ -2001,42 +2053,59 @@ fn run_show_reports_credential_picks_in_answer_order() {
     let recorded_at = "2026-11-17T11:00:00Z";
     let picks = serde_json::json!([
         {
-            "workflowPath": null, "integration": "linear", "requirement": null, "step": null,
+            "workflowPath": null, "kind": "integration", "integration": "linear", "replacedIntegration": null, "requirement": null, "step": null,
             "source": "host", "side": null, "principalId": null, "connectedBy": null,
             "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
         },
         {
-            "workflowPath": "build.yaml", "integration": "github", "requirement": "any",
+            "workflowPath": "build.yaml", "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "org_integration", "side": "org", "principalId": null,
             "connectedBy": principal, "tokenVersion": null, "cloudProvider": null,
             "reason": null, "recordedAt": recorded_at
         },
         {
-            "workflowPath": "build.yaml", "integration": "github", "requirement": "any",
+            "workflowPath": "build.yaml", "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
             "step": "write", "source": "credential", "side": "member", "principalId": principal,
             "connectedBy": null, "tokenVersion": null, "cloudProvider": null,
             "reason": "preferred_credential_available",
             "recordedAt": "2026-11-17T11:01:00Z"
         },
         {
-            "workflowPath": "release.yaml", "integration": "mergify", "requirement": "any",
+            "workflowPath": "build.yaml", "kind": "secret", "integration": "GH_TOKEN", "requirement": "any",
+            "step": null, "source": "secret", "side": "member", "principalId": null,
+            "connectedBy": principal, "tokenVersion": 3, "cloudProvider": null, "reason": null,
+            "replacedIntegration": "github", "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "release.yaml", "kind": "secret", "integration": "MERGIFY_TOKEN", "replacedIntegration": null, "requirement": "any",
+            "step": null, "source": "secret", "side": "member", "principalId": null,
+            "connectedBy": principal, "tokenVersion": 1, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "release.yaml", "kind": "secret", "integration": "MERGIFY_TOKEN", "replacedIntegration": null, "requirement": "any",
+            "step": "publish", "source": "secret", "side": "org", "principalId": null,
+            "connectedBy": principal, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
+            "recordedAt": "2026-11-17T11:02:00Z"
+        },
+        {
+            "workflowPath": "release.yaml", "kind": "integration", "integration": "claude_code", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "token", "side": "member", "principalId": null,
             "connectedBy": principal, "tokenVersion": 1, "cloudProvider": null,
             "reason": null, "recordedAt": recorded_at
         },
         {
-            "workflowPath": "release.yaml", "integration": "mergify", "requirement": "any",
+            "workflowPath": "release.yaml", "kind": "integration", "integration": "claude_code", "replacedIntegration": null, "requirement": "any",
             "step": "publish", "source": "token", "side": "org", "principalId": null,
             "connectedBy": principal, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
             "recordedAt": "2026-11-17T11:02:00Z"
         },
         {
-            "workflowPath": "release.yaml", "integration": "slack", "requirement": "any",
+            "workflowPath": "release.yaml", "kind": "integration", "integration": "slack", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "none", "side": null, "principalId": null, "connectedBy": null,
             "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
         },
         {
-            "workflowPath": "deploy.yaml", "integration": "claude_code", "requirement": "org",
+            "workflowPath": "deploy.yaml", "kind": "integration", "integration": "claude_code", "replacedIntegration": null, "requirement": "org",
             "step": null, "source": "declared_host", "side": "org", "principalId": null,
             "connectedBy": principal, "tokenVersion": null, "cloudProvider": "bedrock",
             "reason": null, "recordedAt": recorded_at
@@ -2054,10 +2123,19 @@ fn run_show_reports_credential_picks_in_answer_order() {
                     "credential build.yaml github any: at step write, member credential of {principal} (preferred_credential_available)"
                 ),
                 format!(
-                    "credential release.yaml mergify any: member token, connected by {principal}, token v1"
+                    "credential build.yaml secret GH_TOKEN any: member secret, version 3, stored by {principal} in place of github"
                 ),
                 format!(
-                    "credential release.yaml mergify any: at step publish, the organization's token, connected by {principal}, token v2 (revoked)"
+                    "credential release.yaml secret MERGIFY_TOKEN any: member secret, version 1, stored by {principal}"
+                ),
+                format!(
+                    "credential release.yaml secret MERGIFY_TOKEN any: at step publish, the organization's secret, version 2, stored by {principal} (revoked)"
+                ),
+                format!(
+                    "credential release.yaml claude_code any: member token, connected by {principal}, token v1"
+                ),
+                format!(
+                    "credential release.yaml claude_code any: at step publish, the organization's token, connected by {principal}, token v2 (revoked)"
                 ),
                 "credential release.yaml slack any: not provided".to_owned(),
                 format!(
@@ -2208,6 +2286,80 @@ fn run_show_names_the_workflow_state_and_the_wait() {
 }
 
 #[test]
+fn run_show_names_a_credential_wait_and_how_to_repair_it() {
+    let principal = "prn_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let resets_at = "2026-08-10T14:00:00Z";
+    let mut body = waiting_for_repair(run_body(), serde_json::json!(["build"]));
+    let wait = &mut body["workflowProgress"]["wait"];
+    wait["kind"] = serde_json::json!("credential");
+    wait["credential"] = serde_json::json!({
+        "provider": "linear", "reason": "missing", "repairers": ["member"], "resetsAt": null,
+    });
+    let mut exhausted = body.clone();
+    exhausted["workflowProgress"]["wait"]["credential"]["reason"] = serde_json::json!("exhausted");
+    exhausted["workflowProgress"]["wait"]["credential"]["resetsAt"] = serde_json::json!(resets_at);
+    body["actor"] = serde_json::json!({"kind": "member", "requesterPrincipalId": principal});
+
+    // The organization's command is printed only in a form `useful org credential connect`
+    // accepts: GitLab by its organization name, and none for a coding agent's login.
+    for (provider, org_command) in [
+        ("linear", Some("`useful org credential connect linear`")),
+        ("gitlab.com", Some("`useful org credential connect gitlab`")),
+        ("claude_code", None),
+        ("codex", None),
+    ] {
+        let mut either = body.clone();
+        let credential = &mut either["workflowProgress"]["wait"]["credential"];
+        credential["provider"] = serde_json::json!(provider);
+        credential["repairers"] = serde_json::json!(["member", "org"]);
+        let report = run_show_plain(either);
+        assert!(
+            report.contains(&format!("useful account credential connect {provider}")),
+            "{report}"
+        );
+        match org_command {
+            Some(command) => assert!(report.contains(command), "{report}"),
+            None => assert!(!report.contains("useful org credential"), "{report}"),
+        }
+    }
+
+    let report = run_show_plain(body);
+    let progress = report.split_once("progress: attempt").unwrap().1;
+    let progress = progress.split_once("exits:").unwrap().0;
+    for expected in [
+        "linear",
+        "missing",
+        principal,
+        "useful account credential connect linear",
+        "useful account credential authorize linear --runner RUNNER --yes",
+        &format!("useful workflow run retry {RUN_ID}"),
+    ] {
+        assert!(
+            progress.contains(expected),
+            "missing {expected:?} in {report}"
+        );
+    }
+
+    let report = run_show_plain(exhausted);
+    for expected in [
+        "linear",
+        "exhausted",
+        "the run's member",
+        resets_at,
+        "resumes automatically",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected:?} in {report}"
+        );
+    }
+    assert!(
+        !report.contains("useful account credential connect"),
+        "{report}"
+    );
+}
+
+#[test]
 fn run_show_names_the_released_state_and_wait() {
     let report = run_show_plain(released_wait());
     assert!(
@@ -2220,13 +2372,42 @@ fn run_show_names_the_released_state_and_wait() {
             .any(|line| line.contains("external at merge")),
         "{report}"
     );
+    assert!(
+        report.lines().any(|line| line.starts_with("release:")
+            && line.split_whitespace().any(|part| part == "merge")),
+        "{report}"
+    );
+
+    let mut body = released_wait();
+    body["workflowProgress"]["wait"]["release"] =
+        serde_json::json!({"resumesFrom": "review", "handBackResumesFrom": "prepare"});
+    let report = run_show_plain(body);
+    let release = report
+        .lines()
+        .find(|line| line.starts_with("release:"))
+        .unwrap_or_else(|| panic!("{report}"));
+    for step in ["review", "prepare"] {
+        assert!(
+            release.split_whitespace().any(|part| part == step),
+            "{report}"
+        );
+    }
+
+    let report = run_show_plain(waiting_for_repair(
+        run_body_with_state("running"),
+        serde_json::json!(["merge"]),
+    ));
+    assert!(
+        !report.lines().any(|line| line.starts_with("release:")),
+        "{report}"
+    );
 }
 
 fn released_wait() -> serde_json::Value {
     let mut body = waiting_for_repair(run_body_with_state("waiting"), serde_json::json!(["merge"]));
     body["workflowProgress"]["wait"]["kind"] = serde_json::json!("external");
     body["workflowProgress"]["wait"]["release"] =
-        serde_json::json!({"permitted": true, "executionRootSteps": null});
+        serde_json::json!({"resumesFrom": "merge", "handBackResumesFrom": null});
     body
 }
 
@@ -2608,6 +2789,7 @@ fn cancellation_signal_after_acceptance_stops_observation_without_new_post() {
     let key = "accepted-signal-key";
     let pending = cancellation_envelope("pending", "force", serde_json::Value::Null);
     let mut server = ScriptedServer::respond_with_paused_last_response(vec![
+        unwaiting_read(),
         cancellation_response("202 Accepted", key, pending.clone()),
         http_response_with_headers(
             "200 OK",
@@ -2654,6 +2836,10 @@ fn cancellation_signal_after_acceptance_stops_observation_without_new_post() {
     let home = tempfile::tempdir().unwrap();
     command.env("USEFUL_HOME", home.path());
     let child = command.spawn().unwrap();
+    let read = server.next_request();
+    assert!(read.starts_with(&format!(
+        "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID} "
+    )));
     let first = server.next_request();
     assert!(first.contains("/cancellation-requests HTTP/1.1"));
     let second = server.next_request();
@@ -2682,7 +2868,6 @@ fn cancellation_observation_failure_retains_reconciliation_identity_without_post
     for (json, definition) in [(true, false), (false, false), (false, true)] {
         let mut run = run_body_with_state("interrupted");
         run["interruption"]["cause"] = serde_json::json!("execution_lease_expired");
-        run["interruption"]["leaseLoss"] = serde_json::json!("lease_revoked_by_cloud");
         if definition {
             run["definition"] = workflow_run_cloud::definition_run()["definition"].clone();
             run["artifactDelivery"] = serde_json::json!({
@@ -2753,9 +2938,11 @@ fn cancellation_observation_failure_retains_reconciliation_identity_without_post
                     |line| line == "artifact delivery: failed (upload: carrier_upload_failed)"
                 ));
             }
-            let mut lines = report.lines();
-            assert!(lines.any(|line| line == "interruption cause: execution_lease_expired"));
-            assert!(lines.any(|line| line == "lease loss: lease_revoked_by_cloud"));
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line == "interruption cause: execution_lease_expired")
+            );
         }
         let requests = server.finish();
         assert_eq!(requests.len(), 3);
@@ -2769,7 +2956,8 @@ fn cancellation_observation_failure_retains_reconciliation_identity_without_post
 #[test]
 fn plain_force_cancellation_unknown_retains_requested_mode() {
     let key = "unknown-force-key";
-    let (server, _directory, credential_path) = prepared_run(vec![Vec::new(), Vec::new()]);
+    let (server, _directory, credential_path) =
+        prepared_run(vec![unwaiting_read(), Vec::new(), Vec::new()]);
     let output = run_with_env(
         &[
             "workflow",
@@ -2793,10 +2981,11 @@ fn plain_force_cancellation_unknown_retains_requested_mode() {
     assert!(report.contains("request: not observed"));
     assert!(report.contains("run state: not observed"));
     let requests = server.finish();
-    assert_eq!(requests.len(), 2);
-    for request in requests {
-        assert_eq!(header_value(&request, "idempotency-key"), key);
-        assert_eq!(request_body(&request)["mode"], "force");
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("GET "));
+    for request in &requests[1..] {
+        assert_eq!(header_value(request, "idempotency-key"), key);
+        assert_eq!(request_body(request)["mode"], "force");
     }
 }
 
@@ -2926,6 +3115,7 @@ fn cancellation_wait_requires_resolved_receipt_and_terminal_run() {
         "mode": "force", "gracefulRequestId": null, "forceRequestId": CANCELLATION_ID
     });
     let (server, _directory, credential_path) = prepared_run(vec![
+        unwaiting_read(),
         cancellation_response("202 Accepted", key, pending),
         http_response_with_headers(
             "200 OK",
@@ -2962,9 +3152,10 @@ fn cancellation_wait_requires_resolved_receipt_and_terminal_run() {
     );
     assert_eq!(result["run"]["interruption"]["cause"], "executor_shutdown");
     let requests = server.finish();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].contains("/cancellation-requests HTTP/1.1"));
-    assert!(requests[1].contains(&format!(
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("GET "));
+    assert!(requests[1].contains("/cancellation-requests HTTP/1.1"));
+    assert!(requests[2].contains(&format!(
         "/cancellation-requests/{CANCELLATION_ID} HTTP/1.1"
     )));
 }
@@ -3028,6 +3219,7 @@ fn explicit_force_escalation_uses_a_separate_key_and_never_reuses_graceful_stren
             normal_key,
             cancellation_envelope("pending", "graceful", run_body()),
         ),
+        unwaiting_read(),
         cancellation_response(
             "202 Accepted",
             force_key,
@@ -3061,12 +3253,13 @@ fn explicit_force_escalation_uses_a_separate_key_and_never_reuses_graceful_stren
         );
     }
     let requests = server.finish();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(requests[0].starts_with("GET "));
+    assert!(requests[2].starts_with("GET "));
     assert_eq!(header_value(&requests[1], "idempotency-key"), normal_key);
-    assert_eq!(header_value(&requests[2], "idempotency-key"), force_key);
+    assert_eq!(header_value(&requests[3], "idempotency-key"), force_key);
     assert_eq!(request_body(&requests[1])["mode"], "graceful");
-    assert_eq!(request_body(&requests[2])["mode"], "force");
+    assert_eq!(request_body(&requests[3])["mode"], "force");
 }
 
 #[test]
@@ -3136,13 +3329,16 @@ fn cancellation_definite_rate_limit_is_not_reported_as_unknown_acceptance() {
 #[test]
 fn cancellation_key_conflict_does_not_send_escalation_or_claim_acceptance() {
     let key = "same-key-mode-conflict";
-    let (server, _directory, credential_path) = prepared_run(vec![problem_http_response(
-        "409 Conflict",
-        serde_json::json!({
-            "type": "https://api.usefulmachinery.com/problems/idempotency-conflict",
-            "title": "Conflict", "status": 409
-        }),
-    )]);
+    let (server, _directory, credential_path) = prepared_run(vec![
+        unwaiting_read(),
+        problem_http_response(
+            "409 Conflict",
+            serde_json::json!({
+                "type": "https://api.usefulmachinery.com/problems/idempotency-conflict",
+                "title": "Conflict", "status": 409
+            }),
+        ),
+    ]);
     let environment = deployment_environment(&server.api_url, &credential_path);
     let output = run_with_env(
         &[
@@ -3167,7 +3363,7 @@ fn cancellation_key_conflict_does_not_send_escalation_or_claim_acceptance() {
     assert_eq!(result["error"]["idempotencyKey"], key);
     assert_eq!(result["error"]["requestedMode"], "force");
     assert!(result["cancellationRequest"].is_null());
-    assert_eq!(server.finish().len(), 1);
+    assert_eq!(server.finish().len(), 2);
 }
 
 #[test]
@@ -3178,6 +3374,7 @@ fn cancellation_retry_reuses_key_and_mode_without_a_second_control() {
         "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Type: application/json\r\nIdempotency-Key: {key}\r\nContent-Length: 4096\r\n\r\n{{"
     ).into_bytes();
     let (server, _directory, credential_path) = prepared_run(vec![
+        unwaiting_read(),
         truncated,
         cancellation_response("202 Accepted", key, pending),
     ]);
@@ -3204,9 +3401,10 @@ fn cancellation_retry_reuses_key_and_mode_without_a_second_control() {
     assert_eq!(document["cancellationRequest"]["state"], "pending");
     assert_eq!(document["run"], serde_json::Value::Null);
     let requests = server.finish();
-    assert_eq!(requests.len(), 2);
-    for request in requests {
-        assert_eq!(header_value(&request, "idempotency-key"), key);
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("GET "));
+    for request in &requests[1..] {
+        assert_eq!(header_value(request, "idempotency-key"), key);
         assert!(request.contains("\"mode\":\"force\""));
     }
 }
@@ -3216,14 +3414,14 @@ fn cancellation_terminal_noop_and_explicit_force_preserve_receipt_and_run() {
     for (mode, flag) in [("graceful", None), ("force", Some("--force"))] {
         let key = "same-key-for-reconciliation";
         let body = run_body_with_state("succeeded");
-        let mut responses = vec![cancellation_response(
-            "200 OK",
-            key,
-            cancellation_envelope("resolved", mode, body.clone()),
-        )];
-        if flag.is_none() {
-            responses.insert(0, unwaiting_read());
-        }
+        let responses = vec![
+            unwaiting_read(),
+            cancellation_response(
+                "200 OK",
+                key,
+                cancellation_envelope("resolved", mode, body.clone()),
+            ),
+        ];
         let (server, _directory, credential_path) = prepared_run(responses);
         let environment = deployment_environment(&server.api_url, &credential_path);
         let mut args = vec![
@@ -3253,7 +3451,7 @@ fn cancellation_terminal_noop_and_explicit_force_preserve_receipt_and_run() {
         assert_eq!(document["replayed"], serde_json::Value::Null);
         assert_eq!(document["error"], serde_json::Value::Null);
         let requests = server.finish();
-        assert_eq!(requests.len(), if flag.is_none() { 2 } else { 1 });
+        assert_eq!(requests.len(), 2);
         let request = requests.last().unwrap();
         assert_eq!(header_value(request, "idempotency-key"), key);
         assert!(request.contains(&format!("\"mode\":\"{mode}\"")));
@@ -5744,9 +5942,15 @@ fn run_show_reports_the_complete_projection_in_plain_and_json_modes() {
             "placement": {"runnerId": "runner-b", "runnerName": "second",
                 "poolId": "pool-b", "poolName": "work"},
             "assignment": {"id": "assignment-b", "state": "active", "runnerId": "runner-b",
-                "bootId": "boot-b", "presenceGeneration": 2, "leaseSequence": 9,
-                "leaseExpiresAt": "2026-08-03T13:00:00Z", "leaseValid": false,
-                "runnerConnected": true, "runnerLastSeenAt": null},
+                "bootId": "boot-b", "presenceGeneration": 2,
+                "runnerConnectivity": if json {
+                    serde_json::json!({
+                        "state": "unreachable",
+                        "unreachableSince": "2026-08-03T12:00:00Z"
+                    })
+                } else {
+                    serde_json::json!({"state": "online", "connectedAt": "2026-08-03T11:00:00Z"})
+                }},
             "lastTransition": {"attemptId": "attempt-a", "eventSequence": 3,
                 "transitionSequence": 2, "recordedAt": "2026-08-03T11:00:00Z",
                 "kind": "step_state_changed", "stepId": "build", "targetState": "running"},
@@ -5825,6 +6029,7 @@ fn run_show_reports_the_complete_projection_in_plain_and_json_modes() {
                 "updated: 2026-08-10T12:05:00Z".to_owned(),
                 "  runner: second (runner-b)".to_owned(),
                 "  assignment: assignment-b (active)".to_owned(),
+                "  matching runner: online".to_owned(),
                 "  recorded: 2026-08-03T11:00:00Z (attempt attempt-a)".to_owned(),
             ] {
                 assert!(
@@ -5838,6 +6043,45 @@ fn run_show_reports_the_complete_projection_in_plain_and_json_modes() {
             "GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID} HTTP/1.1\r\n"
         )));
     }
+}
+
+#[test]
+fn run_show_reports_when_its_unreachable_runner_lost_contact() {
+    let mut body = run_body();
+    body["observation"] = observation_held_with_two_runs();
+    let unreachable_since = "2026-08-03T12:00:00Z";
+    body["observation"]["assignment"]["runnerConnectivity"] = serde_json::json!({
+        "state": "unreachable",
+        "unreachableSince": unreachable_since
+    });
+    let (server, _directory, credential_path) = prepared_run(path_run_responses(body));
+    let environment = deployment_environment(&server.api_url, &credential_path);
+
+    let output = run_with_env(
+        &[
+            "workflow",
+            "run",
+            "show",
+            RUN_ID,
+            "--org",
+            ORGANIZATION,
+            "--allow-insecure-http",
+        ],
+        &environment,
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| {
+            line.trim_start().starts_with("matching runner:")
+                && line.contains("unreachable")
+                && line.contains(unreachable_since)
+        }),
+        "{stdout}"
+    );
+    server.finish();
 }
 
 #[test]
@@ -5902,9 +6146,8 @@ fn observation_held_with_two_runs() -> serde_json::Value {
         "placement": {"runnerId": "runner-b", "runnerName": "second",
             "poolId": "pool-b", "poolName": "work"},
         "assignment": {"id": "assignment-b", "state": "active", "runnerId": "runner-b",
-            "bootId": "boot-b", "presenceGeneration": 2, "leaseSequence": 9,
-            "leaseExpiresAt": "2026-08-03T13:00:00Z", "leaseValid": true,
-            "runnerConnected": true, "runnerLastSeenAt": "2026-08-03T12:00:00Z"},
+            "bootId": "boot-b", "presenceGeneration": 2,
+            "runnerConnectivity": {"state": "online", "connectedAt": "2026-08-03T11:00:00Z"}},
         "lastTransition": null,
         "lastDecline": null,
         "heldWith": [
@@ -5912,6 +6155,18 @@ fn observation_held_with_two_runs() -> serde_json::Value {
             {"runId": HELD_WAITING_RUN, "state": "waiting"}
         ]
     })
+}
+
+pub(super) const RUNNER_UNREACHABLE_SINCE: &str = "2026-08-03T12:00:00Z";
+
+fn run_with_unreachable_runner() -> serde_json::Value {
+    let mut run = run_body();
+    run["observation"] = observation_held_with_two_runs();
+    run["observation"]["assignment"]["runnerConnectivity"] = serde_json::json!({
+        "state": "unreachable",
+        "unreachableSince": RUNNER_UNREACHABLE_SINCE
+    });
+    run
 }
 
 /// The plain report's list of the other runs the run's runner holds, in Cloud's order, or
@@ -6783,7 +7038,6 @@ fn run_show_renders_cancellation_interruption_and_artifact_delivery() {
         "phase": "running",
         "cause": "executor_fault",
         "executorFault": "runner_internal_failure",
-        "leaseLoss": null,
         "stopConfirmed": true
     });
     body["artifactDelivery"] = serde_json::json!({
@@ -6825,6 +7079,22 @@ fn run_show_renders_cancellation_interruption_and_artifact_delivery() {
         );
     }
     server.finish();
+}
+
+#[test]
+fn run_show_reports_a_force_taken_run_with_an_unconfirmed_stop() {
+    let mut run = run_body_with_state("cancelled");
+    run["cancellation"] = serde_json::json!({
+        "mode": "force", "gracefulRequestId": null, "forceRequestId": CANCELLATION_ID
+    });
+    run["interruption"] = serde_json::json!({
+        "phase": "running", "cause": "runner_taken", "executorFault": null, "stopConfirmed": false
+    });
+
+    let text = run_show_plain(run);
+    assert!(text.contains("state: cancelled"), "{text}");
+    assert!(text.contains("cause: runner_taken"), "{text}");
+    assert!(text.contains("stop confirmed: no"), "{text}");
 }
 
 #[test]
@@ -7336,7 +7606,6 @@ fn run_show_requires_confirmed_stops_for_contained_interruptions() {
             "phase": "running",
             "cause": cause,
             "executorFault": executor_fault,
-            "leaseLoss": null,
             "stopConfirmed": false
         });
 
@@ -7348,18 +7617,13 @@ fn run_show_requires_confirmed_stops_for_contained_interruptions() {
 }
 
 #[test]
-fn run_show_accepts_lease_expiry_with_either_stop_confirmation() {
-    for (stop_confirmed, lease_loss) in [
-        (false, None),
-        (true, None),
-        (true, Some("lease_start_late")),
-    ] {
+fn run_show_accepts_historical_lease_expiry_with_either_stop_confirmation() {
+    for stop_confirmed in [false, true] {
         let mut body = run_body_with_state("interrupted");
         body["interruption"] = serde_json::json!({
             "phase": "running",
             "cause": "execution_lease_expired",
             "executorFault": null,
-            "leaseLoss": lease_loss,
             "stopConfirmed": stop_confirmed
         });
 
@@ -7369,66 +7633,13 @@ fn run_show_accepts_lease_expiry_with_either_stop_confirmation() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["outcome"], "shown");
         assert_eq!(
+            result["run"]["interruption"]["cause"],
+            "execution_lease_expired"
+        );
+        assert_eq!(
             result["run"]["interruption"]["stopConfirmed"],
             stop_confirmed
         );
-        server.finish();
-    }
-}
-
-#[test]
-fn run_show_prints_the_lease_loss_reason_after_the_cause() {
-    for lease_loss in [Some("lease_renewal_unreachable"), None] {
-        let mut body = run_body_with_state("interrupted");
-        body["interruption"]["cause"] = serde_json::json!("execution_lease_expired");
-        body["interruption"]["leaseLoss"] = serde_json::json!(lease_loss);
-        let (server, _directory, credential_path) = prepared_run(path_run_responses(body.clone()));
-        let output = run_with_env(
-            &[
-                "workflow",
-                "run",
-                "show",
-                RUN_ID,
-                "--org",
-                ORGANIZATION,
-                "--allow-insecure-http",
-            ],
-            &deployment_environment(&server.api_url, &credential_path),
-        );
-        assert!(output.status.success());
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let mut lines = stdout.lines();
-        assert!(lines.any(|line| line == "  cause: execution_lease_expired"));
-        if lease_loss.is_some() {
-            assert!(lines.any(|line| line == "  lease loss: lease_renewal_unreachable"));
-        } else {
-            assert!(!stdout.lines().any(|line| line.starts_with("  lease loss:")));
-        }
-        server.finish();
-
-        let (output, server) = run_show_with_responses(path_run_responses(body));
-        assert!(output.status.success());
-        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            result["run"]["interruption"].get("leaseLoss"),
-            Some(&serde_json::json!(lease_loss))
-        );
-        server.finish();
-    }
-}
-
-#[test]
-fn run_show_refuses_lease_loss_outside_a_confirmed_lease_expiry() {
-    for (cause, stop_confirmed) in [
-        ("executor_shutdown", true),
-        ("execution_lease_expired", false),
-    ] {
-        let mut body = run_body_with_state("interrupted");
-        body["interruption"]["cause"] = serde_json::json!(cause);
-        body["interruption"]["stopConfirmed"] = serde_json::json!(stop_confirmed);
-        body["interruption"]["leaseLoss"] = serde_json::json!("lease_renewal_late");
-        let (output, server) = run_show_with_response(run_response(body));
-        assert_invalid_response(&output);
         server.finish();
     }
 }
@@ -8453,6 +8664,40 @@ mod workflow_run_cloud {
         }
     }
 
+    #[test]
+    fn cloud_show_reports_runner_unreachable_slack_message() {
+        let home = tempfile::tempdir().unwrap();
+        let [opening, mut alert] = slack_messages("succeeded", "pending", None);
+        alert["kind"] = serde_json::json!("runner_unreachable");
+        alert["outcome"] = serde_json::Value::Null;
+        let items = [opening, alert];
+        for json in [true, false] {
+            let (output, _) = show_in_cloud(
+                RUN_ID,
+                if json { &["--json"] } else { &[] },
+                vec![
+                    run_response(run_body_with_state("running")),
+                    slack_messages_response(&items, false),
+                ],
+                home.path(),
+            );
+            assert!(output.status.success(), "{output:?}");
+            if json {
+                assert_eq!(document(&output)["slackMessages"], serde_json::json!(items));
+            } else {
+                let text = String::from_utf8(output.stdout).unwrap();
+                let (_, lines) = reported_list(&text, "slack messages").unwrap();
+                assert_eq!(
+                    lines,
+                    [
+                        "run_started · attempt 1 · posted",
+                        "runner_unreachable · attempt 1 · pending",
+                    ]
+                );
+            }
+        }
+    }
+
     // SC-SLACKTHREAD-5: a run without a member or owner records both messages as skipped.
     #[test]
     fn cloud_show_explains_both_skipped_slack_messages_when_the_run_has_no_member() {
@@ -9238,8 +9483,7 @@ mod workflow_run_cloud {
 
     /// The definition-backed run its runner withdrew: its attempt exited `withdrawn` with the
     /// outcome's state write and a confirmed claim release. The runner reports that exit as a
-    /// `cancelled` finish Cloud did not ask for, so until AUTO-665 is fixed the run's `state`
-    /// reads `running` and then, once its lease expires, `interrupted`, never `cancelled`.
+    /// `cancelled` finish Cloud did not ask for, so this fixture still reads `running`.
     fn withdrawn_run() -> serde_json::Value {
         let mut run = definition_run();
         run["state"] = serde_json::json!("running");
@@ -10268,56 +10512,76 @@ mod workflow_run_cloud {
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
-    // `cancel --force` of a Cloud run sends the force request with no read before it, under
-    // the key `--idempotency-key` gives, and a 404 of that request is the lookup's miss.
     #[test]
-    fn cloud_cancel_with_force_sends_the_force_request_without_a_read() {
+    fn cloud_cancel_with_force_warns_about_the_unreachable_runner_before_requesting() {
         let home = tempfile::tempdir().unwrap();
         let key = "force-key";
         let (output, requests) = in_cloud(
             "cancel",
             RUN_ID,
             &["--force", "--idempotency-key", key, "--json"],
-            vec![cancellation_response(
-                "202 Accepted",
-                key,
-                cancellation_envelope("pending", "force", serde_json::Value::Null),
-            )],
+            vec![
+                run_response(run_with_unreachable_runner()),
+                cancellation_response(
+                    "202 Accepted",
+                    key,
+                    cancellation_envelope("pending", "force", serde_json::Value::Null),
+                ),
+            ],
             home.path(),
         );
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
         assert_eq!(
             route(&requests[0]),
+            format!("GET /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}")
+        );
+        assert_eq!(
+            route(&requests[1]),
             format!(
                 "POST /api/v1/organizations/{ORGANIZATION}/runs/{RUN_ID}/cancellation-requests"
             )
         );
-        assert_eq!(body(&requests[0]), serde_json::json!({"mode": "force"}));
-        assert_eq!(header_value(&requests[0], "idempotency-key"), key);
+        assert_eq!(body(&requests[1]), serde_json::json!({"mode": "force"}));
+        assert_eq!(header_value(&requests[1], "idempotency-key"), key);
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            warning.lines().any(|line| {
+                line.contains("runner-b")
+                    && line.contains("unreachable")
+                    && line.contains(RUNNER_UNREACHABLE_SINCE)
+            }),
+            "{warning}"
+        );
         let accepted = document(&output);
         assert_eq!(accepted["operation"], "cancel", "{accepted}");
         assert_eq!(accepted["outcome"], "accepted", "{accepted}");
         assert_eq!(accepted["cancellationRequest"]["mode"], "force");
 
-        let (output, requests) = in_cloud(
-            "cancel",
-            RUN_ID,
-            &["--force", "--json"],
-            vec![problem_http_response(
+        let not_found = || {
+            problem_http_response(
                 "404 Not Found",
                 serde_json::json!({"type": "https://api.usefulmachinery.com/problems/not-found", "title": "Not Found", "status": 404}),
-            )],
-            home.path(),
-        );
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert_eq!(requests.len(), 1);
-        let missed = document(&output);
-        assert_eq!(missed["command"], "useful workflow run cancel");
-        assert_eq!(
-            missed["diagnostics"][0]["code"], "run_not_found",
-            "{missed}"
-        );
+            )
+        };
+        for read in [not_found(), Vec::new()] {
+            let (output, requests) = in_cloud(
+                "cancel",
+                RUN_ID,
+                &["--force", "--json"],
+                vec![read, not_found()],
+                home.path(),
+            );
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(requests.len(), 2);
+            assert_eq!(body(&requests[1]), serde_json::json!({"mode": "force"}));
+            let missed = document(&output);
+            assert_eq!(missed["command"], "useful workflow run cancel");
+            assert_eq!(
+                missed["diagnostics"][0]["code"], "run_not_found",
+                "{missed}"
+            );
+        }
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
@@ -10361,11 +10625,7 @@ mod workflow_run_cloud {
         }
     }
 
-    // `retry` with neither `--from` nor `--all` of a Cloud run reads it and, ended other than
-    // `succeeded`, sends the continuation from the step its reported position names; a run that
-    // names none is refused `continuation_step_required`, a succeeded run
-    // `latest_attempt_succeeded` and a running one `run_not_waiting`, each sending nothing; a local
-    // option is a usage error before any request.
+    // Default retry continues an ended run or takes a running run from its unreachable runner.
     #[test]
     fn cloud_retry_continues_an_ended_run_from_its_position_or_refuses() {
         let home = tempfile::tempdir().unwrap();
@@ -10401,11 +10661,13 @@ mod workflow_run_cloud {
             assert_eq!(refused["command"], "useful workflow run retry", "{refused}");
             assert_eq!(refused["diagnostics"][0]["code"], code, "{refused}");
         }
+        let mut connected = waiting_run(None);
+        connected["observation"] = observation_held_with_two_runs();
         let (output, requests) = in_cloud(
             "retry",
             RUN_ID,
             &["--json"],
-            vec![run_response(waiting_run(None))],
+            vec![run_response(connected)],
             home.path(),
         );
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -10418,7 +10680,11 @@ mod workflow_run_cloud {
         // A run whose runner never reported the end of its wait, the runner lost or the run
         // ended by Cloud, still reads that wait in its last progress report; it is an ended
         // run all the same, continued from its position with no control sent.
-        for read in ["show-failed-at-build", "show-failed-waiting-at-build"] {
+        for read in [
+            "show-failed-at-build",
+            "show-failed-waiting-at-build",
+            "show-unreachable-at-build",
+        ] {
             let (output, requests) = super::continuation_command_tests::execute_with_env(
                 &[read, "submitted"],
                 &[

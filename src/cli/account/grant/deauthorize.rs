@@ -1,35 +1,44 @@
 use anyhow::Context;
 use clap::Args;
 
-use crate::exit_code::ExitCode;
+use crate::{cli::entity::PoolArg, exit_code::ExitCode};
 use useful_api::{
-    IntegrationTokenOwner, MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantKind,
+    IntegrationToken, IntegrationTokenOwner, MemberGrant, MemberGrantApi, MemberGrantFailure,
+    MemberGrantKind,
 };
 use useful_human_auth::Deployment;
 
-use super::authorization::{ended_authorization_views, write_deauthorized};
+use super::authorization::{EndedTarget, ended_authorization_views, write_deauthorized};
 use super::confirmation::{
-    Confirmation, Kind, NATIVE_DEAUTHORIZE, Stated, Statement, TOKEN_DEAUTHORIZE,
+    Confirmation, Kind, NATIVE_DEAUTHORIZE, PoolAction, SECRET_DEAUTHORIZE, Stated, Statement,
+    TOKEN_DEAUTHORIZE,
 };
 use super::{
-    GRANT_HELP, GrantArg, Options, RUNNER_HELP, RunnerArgs, Subject, replayed, runner_choice,
-    state_then_act, subject_and_runner,
+    GRANT_HELP, GrantArg, Options, POOL_HELP, PoolSelection, PoolTarget, RUNNER_HELP, RunnerArgs,
+    Subject, output, replayed, runner_choice, state_then_act, subject_and_runner,
 };
 
-pub(super) const ABOUT: &str = "End a runner or personal pool authorization for a credential";
+pub(super) const ABOUT: &str = "End a runner or pool authorization for a credential";
 
-/// End a personal pool authorization of a grant or a runner authorization of a grant or token.
+/// End a runner or pool authorization of a credential.
 #[derive(Debug, Args)]
 pub(in crate::cli) struct Command {
-    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
-    grant: GrantArg,
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP, required_unless_present = "secret")]
+    grant: Option<GrantArg>,
+
+    #[arg(long, value_name = "KEY", value_parser = crate::cli::integration_token::parse_key, conflicts_with = "grant", help = crate::cli::integration_token::SECRET_HELP)]
+    secret: Option<String>,
 
     #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
     runner: Option<String>,
 
+    #[arg(long, value_name = "POOL", conflicts_with_all = ["runner", "personal_pool", "secret"],
+        help = POOL_HELP)]
+    pool: Option<PoolArg>,
+
     #[arg(
         long,
-        conflicts_with = "runner",
+        conflicts_with_all = ["runner", "secret"],
         help = "Select your personal runner pool"
     )]
     personal_pool: bool,
@@ -62,6 +71,7 @@ impl Stated for Command {
             NATIVE_DEAUTHORIZE,
         ),
         (Kind::Token, TOKEN_DEAUTHORIZE),
+        (Kind::Secret, SECRET_DEAUTHORIZE),
     ]);
     const ACTION: &'static str = "to end the runner's authorization";
     const ASKS: bool = true;
@@ -69,45 +79,61 @@ impl Stated for Command {
 
 impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> crate::cli::CommandResult {
-        super::check_pool_org(&self.org, self.personal_pool)?;
-        if self.personal_pool {
-            return self.run_pool(deployment);
+        let pool = PoolTarget::from_args(self.pool.as_ref(), self.personal_pool);
+        super::check_pool_org(&self.org, pool)?;
+        if let Some(pool) = pool {
+            return self.run_pool(deployment, pool);
         }
         self.run_runner(deployment).map_err(Into::into)
     }
 
-    fn run_pool(&self, deployment: &Deployment) -> crate::cli::CommandResult {
+    fn run_pool(
+        &self,
+        deployment: &Deployment,
+        target: PoolTarget<'_>,
+    ) -> crate::cli::CommandResult {
+        let grant = super::selected(self.grant.clone(), self.secret.clone())
+            .context("choose a credential or --secret KEY")?;
         let options = &self.options;
-        let action = super::confirmation::PoolAction::Deauthorize;
-        let selection = match super::PoolSelection::read::<Self>(
-            action,
+        let selection = match PoolSelection::read::<Self>(
+            PoolAction::Deauthorize,
             deployment,
             options,
-            &self.grant,
+            &grant,
             &self.org,
+            target,
             self.confirmation.yes,
         )? {
             Ok(selection) => selection,
             Err(exit) => return Ok(exit),
         };
+        match &selection.subject {
+            Subject::Grant(grant) => self.end_pool_grant(deployment, &selection, grant),
+            Subject::Token(token) => self.end_pool_token(deployment, &selection, token),
+        }
+    }
+
+    fn end_pool_grant(
+        &self,
+        deployment: &Deployment,
+        selection: &PoolSelection<'_>,
+        before: &MemberGrant,
+    ) -> crate::cli::CommandResult {
+        let options = &self.options;
+        let pool = match selection.pool_id(deployment, options)? {
+            Ok(pool) => pool,
+            Err(exit) => return Ok(exit),
+        };
         let api_url = deployment.fingerprint().api_url();
-        let Some(authorization) = selection.authorization() else {
-            return super::output::pool_report(api_url, &MemberGrantFailure::AuthorizationNotFound)
+        let Some(authorization) = before.authorizations.iter().find(|authorization| {
+            authorization.runner_pool_id.as_deref() == Some(&pool)
+                && authorization.organization_id == selection.organization
+        }) else {
+            return output::pool_report(api_url, &MemberGrantFailure::AuthorizationNotFound)
                 .write(api_url, options.json)
                 .map_err(Into::into);
         };
-        let pool = authorization
-            .runner_pool_id
-            .as_deref()
-            .context("pool authorization omitted runnerPoolId")?;
-        let before = &selection.grant;
-        if let Err(exit) = selection.confirm::<Self>(
-            action,
-            format_args!(
-                "Ending your personal pool {pool}'s authorization for credential {}:",
-                before.id
-            ),
-        )? {
+        if let Err(exit) = confirm_pool_end(selection, &pool)? {
             return Ok(exit);
         }
         let key = useful_support::generate_idempotency_key()
@@ -117,7 +143,7 @@ impl Command {
         })? {
             Ok(after) => after,
             Err(failure) => {
-                return super::output::pool_report(api_url, &failure)
+                return output::pool_report(api_url, &failure)
                     .write(api_url, options.json)
                     .map_err(Into::into);
             }
@@ -141,13 +167,71 @@ impl Command {
             api_url,
             super::Holder::Grant(&before.id),
             &authorization.id,
-            super::authorization::EndedTarget::pool(pool, ended),
+            EndedTarget::pool(&pool, ended),
             options.json,
         )
         .map_err(Into::into)
     }
 
+    fn end_pool_token(
+        &self,
+        deployment: &Deployment,
+        selection: &PoolSelection<'_>,
+        token: &IntegrationToken,
+    ) -> crate::cli::CommandResult {
+        let options = &self.options;
+        let pool = match selection.pool_id(deployment, options)? {
+            Ok(pool) => pool,
+            Err(exit) => return Ok(exit),
+        };
+        let api_url = deployment.fingerprint().api_url();
+        let Some(authorization) = token.authorizations.iter().find(|authorization| {
+            authorization.runner_pool_id.as_deref() == Some(&pool)
+                && authorization.organization_id == selection.organization
+        }) else {
+            return output::pool_report(
+                api_url,
+                &MemberGrantFailure::IntegrationTokenAuthorizationNotFound,
+            )
+            .write(api_url, options.json)
+            .map_err(Into::into);
+        };
+        let pool_name = authorization
+            .runner_pool_name
+            .as_deref()
+            .context("token pool authorization omitted runnerPoolName")?;
+        if let Err(exit) = confirm_pool_end(selection, &pool)? {
+            return Ok(exit);
+        }
+        let key = useful_support::generate_idempotency_key()
+            .context("generate credential deauthorization request key")?;
+        match super::with_api(deployment, options, |api| {
+            end_token_authorization(
+                api,
+                IntegrationTokenOwner::Member,
+                token,
+                &authorization.id,
+                &key,
+            )
+        })? {
+            Ok(()) => write_deauthorized(
+                api_url,
+                selection.subject.holder(),
+                &authorization.id,
+                EndedTarget::CredentialPool {
+                    runner_pool_id: &pool,
+                    runner_pool_name: pool_name,
+                },
+                options.json,
+            ),
+            Err(failure) => output::pool_report(api_url, &failure).write(api_url, options.json),
+        }
+        .map_err(Into::into)
+    }
+
     fn run_runner(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
+        let grant = super::selected(self.grant.clone(), self.secret.clone())
+            .context("choose a credential or --secret KEY")?;
         let options = &self.options;
         let runner = RunnerArgs {
             named: self.runner.as_deref(),
@@ -156,7 +240,7 @@ impl Command {
         let target = match subject_and_runner::<Self>(
             deployment,
             options,
-            &self.grant,
+            &grant,
             &runner,
             |subject| {
                 runner_choice::to_deauthorize(runner_choice::authorized(
@@ -194,6 +278,20 @@ impl Command {
     }
 }
 
+fn confirm_pool_end(
+    selection: &PoolSelection<'_>,
+    pool: &str,
+) -> anyhow::Result<Result<(), ExitCode>> {
+    selection.confirm::<Command>(
+        PoolAction::Deauthorize,
+        format_args!(
+            "Ending {} {pool}'s authorization for {}:",
+            selection.target.description(),
+            selection.subject.named(),
+        ),
+    )
+}
+
 /// The ended authorization's ID and, for a native grant, the grant read after it ended, or
 /// `None` when that read failed or there was none to read.
 pub(in crate::cli) type Ended = (String, Option<MemberGrant>);
@@ -224,13 +322,21 @@ pub(in crate::cli) fn deauthorize(
         Subject::Token(token) => {
             let authorization_id = authorization_id
                 .ok_or(MemberGrantFailure::IntegrationTokenAuthorizationNotFound)?;
-            replayed(|| {
-                api.deauthorize_integration_token(owner, &token.id, &authorization_id, key)
-            })?;
+            end_token_authorization(api, owner, token, &authorization_id, key)?;
             // A token's runner reports nothing back, so nothing is read after.
             Ok((authorization_id, None))
         }
     }
+}
+
+fn end_token_authorization(
+    api: &MemberGrantApi,
+    owner: IntegrationTokenOwner<'_>,
+    token: &IntegrationToken,
+    id: &str,
+    key: &str,
+) -> Result<(), MemberGrantFailure> {
+    replayed(|| api.deauthorize_integration_token(owner, token.kind(), &token.id, id, key))
 }
 
 fn end_grant_authorization(

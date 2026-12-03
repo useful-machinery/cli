@@ -1,16 +1,19 @@
 //! The condition sources `useful workflow run resume` evaluates an `external` wait's rule
 //! against: each `(source, event)` pair this CLI observes and how. Admission refuses an
 //! `external` wait on any other pair. A `host` wait is evaluated by the execution crate's
-//! host condition, from this process's environment.
+//! host condition, from this process's environment. A `credential` wait can observe
+//! the reported reset time passing or a credential becoming usable on the runner.
 
 mod github;
 
 use std::env;
 use std::path::Path;
+use std::sync::Arc;
 
 use useful_execution::{
     ConditionError, ConditionSource, EnvironmentSnapshot, ExternalEvent, HOST_CHECK_BOUND,
-    LocalRunDirectoryError, RECORDED_CONDITIONS, WaitRecord, observe_host_condition,
+    LocalRunDirectoryError, RECORDED_CONDITIONS, StepCredentialResolver, WaitRecord,
+    observe_credential_condition, observe_host_condition,
 };
 
 type Observe = fn(&WaitRecord) -> Result<Vec<ExternalEvent>, ConditionError>;
@@ -18,6 +21,7 @@ type Observe = fn(&WaitRecord) -> Result<Vec<ExternalEvent>, ConditionError>;
 /// The conditions this CLI evaluates: `github` / `pull_request.queue_settled`.
 pub(super) struct Conditions {
     conditions: Vec<(&'static str, &'static str, Observe)>,
+    step_credentials: Option<Arc<dyn StepCredentialResolver>>,
 }
 
 impl Default for Conditions {
@@ -28,6 +32,7 @@ impl Default for Conditions {
                 github::QUEUE_SETTLED,
                 github::observe_queue_settled,
             )],
+            step_credentials: useful_runner::step_credentials_from_environment(),
         }
     }
 }
@@ -85,6 +90,15 @@ impl ConditionSource for Conditions {
             wait,
             &EnvironmentSnapshot::new(env::vars_os()),
             HOST_CHECK_BOUND,
+        )
+    }
+
+    fn observe_credential(&self, run_id: &str, wait: &WaitRecord) -> Vec<ExternalEvent> {
+        observe_credential_condition(
+            run_id,
+            wait,
+            useful_support::utc_now(),
+            self.step_credentials.as_deref(),
         )
     }
 }

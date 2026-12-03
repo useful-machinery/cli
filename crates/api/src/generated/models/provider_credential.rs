@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ProviderCredential : A member's credential of either kind; it never carries the credential's material. The members after `authorizations` are those its kind adds. A native credential is never `needs_attention`.
+/// ProviderCredential : A member's credential or an organization's OAuth credential; it never carries the credential's material. The members after `authorizations` are those its kind adds.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderCredential {
     /// The credential's opaque, stable identifier, `pgr_` for an OAuth credential and `agl_` for a native credential.
@@ -32,6 +32,9 @@ pub struct ProviderCredential {
     /// Present exactly when `state` is `needs_attention`.
     #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
     pub reason: Option<models::CredentialReason>,
+    /// For an exhausted native credential, the latest reported reset time when every runner still reporting exhaustion states a reset.
+    #[serde(rename = "resetsAt", skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
     #[serde(rename = "owner")]
     pub owner: models::CredentialOwner,
     #[serde(rename = "custody")]
@@ -47,9 +50,18 @@ pub struct ProviderCredential {
     /// The credential's runner and pool authorizations in force, oldest first.
     #[serde(rename = "authorizations")]
     pub authorizations: Vec<models::ProviderCredentialAuthorization>,
-    /// For an OAuth credential, the member's identity link the credential is bound to.
+    /// For a member's OAuth credential, the linked identity the credential is bound to.
     #[serde(rename = "identityId", skip_serializing_if = "Option::is_none")]
     pub identity_id: Option<String>,
+    /// The member who connected this generation, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "connectedBy", skip_serializing_if = "Option::is_none")]
+    pub connected_by: Option<String>,
+    /// When the current generation was connected, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "connectedAt", skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<String>,
+    /// The provider's subject, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "subject", skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// For an OAuth credential, the scopes the provider reported granting.
     #[serde(rename = "scopes", skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
@@ -62,7 +74,7 @@ pub struct ProviderCredential {
     /// For an OAuth credential, the provider-reported expiry of the current refresh material, when reported.
     #[serde(rename = "refreshExpiresAt", skip_serializing_if = "Option::is_none")]
     pub refresh_expires_at: Option<String>,
-    /// For a native credential, the organization it is bound to.
+    /// The organization a native credential is bound to or that owns the provider of an OAuth credential.
     #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
     /// For a native credential, the member's label, omitted when none was given.
@@ -92,7 +104,7 @@ pub struct ProviderCredential {
 }
 
 impl ProviderCredential {
-    /// A member's credential of either kind; it never carries the credential's material. The members after `authorizations` are those its kind adds. A native credential is never `needs_attention`.
+    /// A member's credential or an organization's OAuth credential; it never carries the credential's material. The members after `authorizations` are those its kind adds.
     pub fn new(
         id: String,
         kind: Kind,
@@ -111,6 +123,7 @@ impl ProviderCredential {
             provider,
             state,
             reason: None,
+            resets_at: None,
             owner,
             custody,
             audience,
@@ -118,6 +131,9 @@ impl ProviderCredential {
             created_at,
             authorizations,
             identity_id: None,
+            connected_by: None,
+            connected_at: None,
+            subject: None,
             scopes: None,
             last_used_at: None,
             access_expires_at: None,

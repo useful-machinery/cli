@@ -1718,6 +1718,10 @@ fn a_kept_wait_writes_no_mirror_record() {
         .held(&stub, "AUTO-1")
         .signal(rustix::process::Signal::INT);
     assert_eq!(output.status.code(), Some(130), "{output:?}");
+    // Restore the step's entry after the held child and its release guard have exited.
+    let execution = tree.bundle.execution_root();
+    fs::remove_file(execution.join("held-design")).unwrap();
+    fs::remove_file(execution.join("release-design")).unwrap();
     let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
     let run = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
     let written = mirror_names(&run);

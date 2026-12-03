@@ -52,6 +52,24 @@ fn continue_args(run: &Path, from: &[&str]) -> Vec<String> {
     args
 }
 
+fn in_checkout(mut args: Vec<String>, root: &Path) -> Vec<String> {
+    args.extend([
+        "--execution-root".to_owned(),
+        root.to_str().unwrap().to_owned(),
+    ]);
+    args
+}
+
+fn copy_checkout(root: &Path, destination: &Path) {
+    fs::create_dir(destination).unwrap();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), destination.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
 // A child's admitted empty JSON survives the retained-record round trip without
 // applying its object schema to null.
 #[test]
@@ -98,14 +116,16 @@ steps:
     let manifest_path = child.join("workflow/manifest.json");
     let original_manifest = fs::read(&manifest_path).unwrap();
     fs::write(bundle.execution_root().join("prepared.txt"), "changed").unwrap();
-    fs::write(bundle.execution_root().join("ready"), "").unwrap();
+    let checkout = bundle.result("prepared-checkout");
+    fs::create_dir(&checkout).unwrap();
+    fs::write(checkout.join("ready"), "").unwrap();
 
-    let output = isolated_command(&continue_args(&child, &["gate"]))
+    let output = isolated_command(&in_checkout(continue_args(&child, &["gate"]), &checkout))
         .candidate_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("final.txt")).unwrap(),
+        fs::read_to_string(checkout.join("final.txt")).unwrap(),
         "prepared"
     );
     assert_eq!(fs::read(manifest_path).unwrap(), original_manifest);
@@ -236,6 +256,7 @@ fn continuation_completes_an_optional_or_defaulted_input_the_replacement_adds() 
     fs::write(
         &replacement,
         r#"schemaVersion: 1
+environmentPassthrough: [WORKFLOW_MARKER]
 inputs:
   extra: {kind: text, optional: true}
   base: {kind: text, default: main}
@@ -249,7 +270,7 @@ steps:
       argv:
         - sh
         - -c
-        - 'printf "%s|%s" "$(cat "$USEFUL_STEP_INPUTS/values/extra")" "$(cat "$USEFUL_STEP_INPUTS/values/base")" > seen.txt && test -e ready'
+        - 'printf "%s|%s" "$(cat "$USEFUL_STEP_INPUTS/values/extra")" "$(cat "$USEFUL_STEP_INPUTS/values/base")" > "$WORKFLOW_MARKER/seen.txt" && test -e "$WORKFLOW_MARKER/ready"'
 "#,
     )
     .unwrap();
@@ -259,14 +280,19 @@ steps:
             .unwrap()
             .len()
     };
-    let seen = bundle.execution_root().join("seen.txt");
+    let observations = bundle.result("observations");
+    fs::create_dir(&observations).unwrap();
+    let seen = observations.join("seen.txt");
 
     let mut request = continue_args(&run, &["fail"]);
     request.extend([
         "--workflow".to_owned(),
         replacement.to_string_lossy().into_owned(),
     ]);
-    let output = isolated_command(&request).candidate_output().unwrap();
+    let output = isolated_command(&request)
+        .env("WORKFLOW_MARKER", &observations)
+        .candidate_output()
+        .unwrap();
     assert_eq!(attempts(), 2, "{output:?}");
     assert_eq!(fs::read_to_string(&seen).unwrap(), "|main", "{output:?}");
     assert_eq!(fs::read(&manifest_path).unwrap(), original_manifest);
@@ -274,8 +300,9 @@ steps:
     // With no replacement the attempt inherits the replaced attempt's definition, and the
     // inputs the run lacks are completed to the same values.
     fs::remove_file(&seen).unwrap();
-    fs::write(bundle.execution_root().join("ready"), "").unwrap();
+    fs::write(observations.join("ready"), "").unwrap();
     let output = isolated_command(&continue_args(&run, &["fail"]))
+        .env("WORKFLOW_MARKER", &observations)
         .candidate_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -617,6 +644,7 @@ fn invalid_selection_keeps_independent_immutable_input_diagnostics() {
 fn changed_inherited_json_schema_does_not_revalidate_producer_evidence() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
+environmentPassthrough: []
 steps:
   producer:
     kind: cmd
@@ -654,6 +682,7 @@ steps:
     fs::write(
         bundle.source_root().join("main.yaml"),
         r#"schemaVersion: 1
+environmentPassthrough: []
 steps:
   producer:
     kind: cmd
@@ -712,6 +741,7 @@ exports:
 steps:
   write:
     kind: cmd
+    workspace: none
     command: {argv: [sh, -ec, 'printf "{}" > value']}
     outputs:
       value: {kind: text, from: path, path: value}
@@ -764,9 +794,11 @@ exports:
 #[test]
 fn an_inherited_child_definition_changes_only_when_reached_bytes_change() {
     let initial_child = r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
 steps:
   write:
     kind: cmd
+    workspace: none
     command: {argv: [sh, -ec, 'printf "{}" > value.json']}
     outputs:
       value: {kind: json, from: path, path: value.json, schema: value.schema.json}
@@ -783,6 +815,7 @@ steps:
     ] {
         let bundle = TreeBundle::new(
             r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
 steps:
   cached: {kind: workflow, workflow: child.yaml, on: {succeeded: finish, failed: exit.failed}}
   finish: {kind: workflow, workflow: finish.yaml, on: {succeeded: exit.succeeded, failed: {wait: repair, then: finish}}}
@@ -796,7 +829,7 @@ steps:
         bundle.write_source("unused.md", "initial unreferenced bytes");
         bundle.write_source(
             "finish.yaml",
-            "schemaVersion: 1\nsteps:\n  check: {kind: cmd, command: {argv: [test, -e, ready]}}\n",
+            "schemaVersion: 1\nenvironmentPassthrough: [PHASE]\nsteps:\n  check: {kind: cmd, workspace: none, command: {argv: [sh, -c, 'test \"$PHASE\" = final']}}\n",
         );
         let run = bundle.result("child-definition-change");
         let initial = isolated_command(&bundle.args(&run))
@@ -804,7 +837,7 @@ steps:
             .unwrap();
         assert_eq!(completed(&initial)["wait"]["kind"], "repair");
         bundle.write_source(path, &replacement);
-        fs::write(bundle.execution_root().join("ready"), []).unwrap();
+
         let mut retry = continue_args(&run, &["finish"]);
         retry.extend([
             "--workflow".to_owned(),
@@ -814,7 +847,10 @@ steps:
                 .to_string_lossy()
                 .into_owned(),
         ]);
-        let output = isolated_command(&retry).candidate_output().unwrap();
+        let output = isolated_command(&retry)
+            .env("PHASE", "final")
+            .candidate_output()
+            .unwrap();
         assert_eq!(completed(&output)["outcome"], "succeeded", "{path}");
         let state = read_json(&run.join("state.json"));
         assert_eq!(
@@ -853,6 +889,7 @@ steps:
         text: [{file: message.md}]
   recoverable:
     kind: cmd
+    workspace: none
     command: {argv: ['true']}
     recovery:
       retries: 1
@@ -915,7 +952,7 @@ steps:
 #[test]
 fn chained_inheritance_rejects_a_referenced_output_without_retained_evidence() {
     let bundle = RunBundle::new(
-        "schemaVersion: 1\nsteps:\n  producer:\n    kind: cmd\n    command: {argv: [\"true\"]}\n  middle:\n    kind: cmd\n    dependsOn: [producer]\n    command: {argv: [\"false\"]}\n",
+        "schemaVersion: 1\nenvironmentPassthrough: []\nsteps:\n  producer:\n    kind: cmd\n    command: {argv: [\"true\"]}\n  middle:\n    kind: cmd\n    dependsOn: [producer]\n    command: {argv: [\"false\"]}\n",
     );
     let workflow_path = bundle.source_root().join("main.yaml");
     let run = bundle.result("missing-chained-output");
@@ -931,7 +968,7 @@ fn chained_inheritance_rejects_a_referenced_output_without_retained_evidence() {
     );
     fs::write(
         &workflow_path,
-        "schemaVersion: 1\nsteps:\n  producer:\n    kind: cmd\n    command: {argv: [\"true\"]}\n    outputs:\n      value: {kind: text, from: path, path: value.txt}\n  middle:\n    kind: cmd\n    dependsOn: [producer]\n    command: {argv: [\"false\"]}\n",
+        "schemaVersion: 1\nenvironmentPassthrough: []\nsteps:\n  producer:\n    kind: cmd\n    command: {argv: [\"true\"]}\n    outputs:\n      value: {kind: text, from: path, path: value.txt}\n  middle:\n    kind: cmd\n    dependsOn: [producer]\n    command: {argv: [\"false\"]}\n",
     )
     .unwrap();
     let mut second = continue_args(&run, &["middle"]);
@@ -956,11 +993,11 @@ fn chained_inheritance_rejects_a_referenced_output_without_retained_evidence() {
     );
     fs::write(
         &workflow_path,
-        "schemaVersion: 1\nsteps:\n  producer:\n    kind: cmd\n    command: {argv: [\"true\"]}\n    outputs:\n      value: {kind: text, from: path, path: value.txt}\n  consumer:\n    kind: cmd\n    inputs:\n      value: {ref: outputs.producer.value}\n    command: {argv: [\"true\"]}\n",
+        "schemaVersion: 1\nenvironmentPassthrough: []\nsteps:\n  producer:\n    kind: cmd\n    command: {argv: [\"true\"]}\n    outputs:\n      value: {kind: text, from: path, path: value.txt}\n  middle:\n    kind: cmd\n    dependsOn: [producer]\n    command: {argv: [\"false\"]}\n  consumer:\n    kind: cmd\n    inputs:\n      value: {ref: outputs.producer.value}\n    command: {argv: [\"true\"]}\n",
     )
     .unwrap();
     let before = fs::read(run.join("state.json")).unwrap();
-    let mut third = continue_args(&run, &["consumer"]);
+    let mut third = continue_args(&run, &["middle", "consumer"]);
     third.extend([
         "--workflow".to_owned(),
         workflow_path.to_string_lossy().into_owned(),
@@ -1058,6 +1095,7 @@ steps:
 fn continuation_accumulates_inheritance_and_executed_git_admission_failures() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
+environmentPassthrough: []
 steps:
   producer:
     kind: cmd
@@ -1074,6 +1112,7 @@ steps:
     fs::write(
         bundle.source_root().join("alternate.yaml"),
         r#"schemaVersion: 1
+environmentPassthrough: []
 steps:
   producer:
     kind: cmd
@@ -1247,6 +1286,7 @@ steps:
 fn an_inherited_disposition_runs_only_on_continuation() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
 steps:
   cached:
     kind: cmd
@@ -1259,7 +1299,7 @@ steps:
   finish:
     kind: cmd
     dependsOn: [observe]
-    command: {argv: [test, -e, ready]}
+    command: {argv: [sh, -c, 'test "$PHASE" = final']}
 "#,
     );
     let run = bundle.result("inherited-disposition");
@@ -1274,8 +1314,8 @@ steps:
     );
     assert!(!bundle.execution_root().join("observed").exists());
 
-    fs::write(bundle.execution_root().join("ready"), []).unwrap();
     let retry = isolated_command(&continue_args(&run, &["observe", "finish"]))
+        .env("PHASE", "final")
         .candidate_output()
         .unwrap();
     let terminal = completed(&retry);
@@ -1287,6 +1327,7 @@ steps:
 #[test]
 fn a_condition_can_read_a_skipped_source_across_continuations() {
     let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
 steps:
   gate:
     kind: cmd
@@ -1303,7 +1344,7 @@ steps:
   finish:
     kind: cmd
     dependsOn: [producer]
-    command: {argv: [test, -e, ready]}
+    command: {argv: [sh, -c, 'test "$PHASE" = final']}
 finalizers:
   cleanup:
     kind: cmd
@@ -1329,7 +1370,6 @@ finalizers:
         "{second:?}"
     );
 
-    fs::write(bundle.execution_root().join("ready"), []).unwrap();
     bundle.write_source(
         "main.yaml",
         definition.replace(
@@ -1353,7 +1393,10 @@ finalizers:
             .to_string_lossy()
             .into_owned(),
     ]);
-    let third = isolated_command(&retry).candidate_output().unwrap();
+    let third = isolated_command(&retry)
+        .env("PHASE", "final")
+        .candidate_output()
+        .unwrap();
     let terminal = completed(&third);
     assert_eq!(terminal["outcome"], "succeeded");
     let state = read_json(&run.join("state.json"));
@@ -1533,7 +1576,9 @@ fn continuation_chooses_a_first_of_again_and_refuses_it_when_every_source_was_sk
     };
     let resume = |run: &Path, from: &str| {
         fs::remove_file(&copied).unwrap();
-        let output = isolated_command(&continue_args(run, &[from]))
+        let checkout = run.with_extension("checkout");
+        copy_checkout(bundle.execution_root(), &checkout);
+        let output = isolated_command(&in_checkout(continue_args(run, &[from]), &checkout))
             .env("PHASE", "continuation")
             .candidate_output()
             .unwrap();
@@ -1552,7 +1597,7 @@ fn continuation_chooses_a_first_of_again_and_refuses_it_when_every_source_was_sk
             .iter()
             .map(|step| step["id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
-        (attempt, inherited)
+        (attempt, inherited, checkout)
     };
     let recorded = BTreeMap::from([(
         "c".to_owned(),
@@ -1560,27 +1605,33 @@ fn continuation_chooses_a_first_of_again_and_refuses_it_when_every_source_was_sk
     )]);
 
     let from_a = initial("from-a", "a");
-    let (attempt, inherited) = resume(&from_a, "a");
+    let (attempt, inherited, checkout) = resume(&from_a, "a");
     assert_eq!(
         attempt["continuation"]["reexecutedSteps"],
         serde_json::json!(["a", "c", "check"]),
         "{attempt}"
     );
     assert_eq!(inherited, ["b"]);
-    assert_eq!(fs::read_to_string(&copied).unwrap(), "from a");
+    assert_eq!(
+        fs::read_to_string(checkout.join("c.txt")).unwrap(),
+        "from a"
+    );
     assert_eq!(input_sources(&attempt["progress"]["steps"]), recorded);
 
     let from_c = initial("from-c", "a");
     // The re-executed `c` takes the value retained for the inherited `a`, not the file.
     fs::write(bundle.execution_root().join("a.txt"), "changed").unwrap();
-    let (attempt, inherited) = resume(&from_c, "c");
+    let (attempt, inherited, checkout) = resume(&from_c, "c");
     assert_eq!(
         attempt["continuation"]["reexecutedSteps"],
         serde_json::json!(["c", "check"]),
         "{attempt}"
     );
     assert_eq!(inherited, ["a", "b"]);
-    assert_eq!(fs::read_to_string(&copied).unwrap(), "from a");
+    assert_eq!(
+        fs::read_to_string(checkout.join("c.txt")).unwrap(),
+        "from a"
+    );
     assert_eq!(input_sources(&attempt["progress"]["steps"]), recorded);
 
     let neither = initial("neither", "neither");
@@ -1805,7 +1856,23 @@ fn inherited_zero_delta_git_keeps_original_producer_without_carrier() {
 
 #[test]
 fn continuation_git_capture_uses_initial_baseline_after_head_advances() {
-    let bundle = RunBundle::new(GIT_CONTINUATION_SOURCE);
+    let bundle = RunBundle::new(&GIT_CONTINUATION_SOURCE.replace(
+        "  capture:\n    kind: cmd\n",
+        r#"  advance:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf 'advanced\n' > tracked.txt
+          git add tracked.txt
+          git -c core.hooksPath=/dev/null commit --quiet -m advance
+  capture:
+    kind: cmd
+    dependsOn: [advance]
+"#,
+    ));
     initialize_git_repository(bundle.execution_root());
     let baseline = git(bundle.execution_root(), &["rev-parse", "HEAD"])
         .trim()
@@ -1823,12 +1890,6 @@ fn continuation_git_capture_uses_initial_baseline_after_head_advances() {
         "{} {}",
         String::from_utf8_lossy(&first.stdout),
         String::from_utf8_lossy(&first.stderr)
-    );
-    fs::write(bundle.execution_root().join("tracked.txt"), "advanced\n").unwrap();
-    git(bundle.execution_root(), &["add", "tracked.txt"]);
-    git(
-        bundle.execution_root(),
-        &["commit", "--quiet", "-m", "advance"],
     );
     let head = git(bundle.execution_root(), &["rev-parse", "HEAD"])
         .trim()
@@ -1859,7 +1920,7 @@ fn retry_after_failed_continuation_reruns_the_initial_definition_without_context
 steps:
   first:
     kind: cmd
-    command: {argv: ["sh", "-c", "test -z \"${USEFUL_CONTINUATION_CONTEXT:-}\"; echo first >> calls"]}
+    command: {argv: [sh, -ec, 'test -z "${USEFUL_CONTINUATION_CONTEXT:-}"; echo first >> "$WORKFLOW_MARKER"']}
   second:
     kind: cmd
     dependsOn: [first]
@@ -1867,15 +1928,17 @@ steps:
 finalizers:
   cleanup:
     kind: cmd
-    command: {argv: ["sh", "-c", "echo cleanup >> calls"]}
+    command: {argv: [sh, -c, 'echo cleanup >> "$WORKFLOW_MARKER"']}
 "#,
     );
     let run = bundle.result("retry-after-continuation");
+    let calls = bundle.result("calls");
     let mut initial = bundle.args(&run);
     initial.insert(initial.len() - 1, "--json".to_owned());
     assert_eq!(
         isolated_command(&initial)
             .env("PHASE", "initial")
+            .env("WORKFLOW_MARKER", &calls)
             .candidate_output()
             .unwrap()
             .status
@@ -1886,10 +1949,11 @@ finalizers:
     fs::write(
         &replacement,
         r#"schemaVersion: 1
+environmentPassthrough: [WORKFLOW_MARKER]
 steps:
   first:
     kind: cmd
-    command: {argv: ["sh", "-c", "echo replacement >> calls"]}
+    command: {argv: [sh, -c, 'echo replacement >> "$WORKFLOW_MARKER"']}
   second:
     kind: cmd
     dependsOn: [first]
@@ -1897,7 +1961,7 @@ steps:
 finalizers:
   cleanup:
     kind: cmd
-    command: {argv: ["sh", "-c", "echo replacement-cleanup >> calls"]}
+    command: {argv: [sh, -c, 'echo replacement-cleanup >> "$WORKFLOW_MARKER"']}
 "#,
     )
     .unwrap();
@@ -1909,6 +1973,7 @@ finalizers:
     assert_eq!(
         isolated_command(&continuation)
             .env("PHASE", "continued")
+            .env("WORKFLOW_MARKER", &calls)
             .candidate_output()
             .unwrap()
             .status
@@ -1926,6 +1991,7 @@ finalizers:
         "--json".to_owned(),
     ])
     .env("PHASE", "retry")
+    .env("WORKFLOW_MARKER", &calls)
     .candidate_output()
     .unwrap();
     assert!(
@@ -1943,8 +2009,8 @@ finalizers:
     assert_eq!(last["progress"]["steps"][1]["state"], "succeeded");
     assert_eq!(last["finalization"]["finalizers"][0]["state"], "succeeded");
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("calls")).unwrap(),
-        "first\ncleanup\nreplacement-cleanup\nfirst\ncleanup\n"
+        fs::read_to_string(calls).unwrap(),
+        "first\ncleanup\nreplacement\nreplacement-cleanup\nfirst\ncleanup\n"
     );
 }
 
@@ -2015,7 +2081,7 @@ exports:
 }
 
 #[test]
-fn continuation_recovery_handler_reads_bound_context_and_starts_fresh() {
+fn recovery_recheck_keeps_its_repair_workspace() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
 steps:
@@ -2037,7 +2103,10 @@ steps:
               set -eu
               if test "$PHASE" = resumed; then
                 test -r "$USEFUL_CONTINUATION_CONTEXT"
-                : > repaired
+                test -f partial.txt
+                test "$(cat plan.txt)" = baseline
+                rm partial.txt
+                printf repaired > plan.txt
               else
                 test -z "${USEFUL_CONTINUATION_CONTEXT:-}"
               fi
@@ -2050,13 +2119,22 @@ steps:
           set -eu
           if test "$PHASE" = resumed; then
             test -r "$USEFUL_CONTINUATION_CONTEXT"
-            test -f repaired
+            case "$(cat plan.txt)" in
+              baseline) touch partial.txt; exit 75 ;;
+              repaired) test ! -e partial.txt ;;
+              *) exit 1 ;;
+            esac
           else
             test -z "${USEFUL_CONTINUATION_CONTEXT:-}"
             exit 75
           fi
 "#,
     );
+    let checkout = bundle.execution_root();
+    initialize_git_repository(checkout);
+    fs::write(checkout.join("plan.txt"), "baseline").unwrap();
+    git(checkout, &["add", "plan.txt"]);
+    git(checkout, &["commit", "--quiet", "-m", "starting plan"]);
     let run = bundle.result("recovery-context");
     let mut initial = bundle.args(&run);
     initial.insert(initial.len() - 1, "--json".to_owned());
@@ -2081,7 +2159,9 @@ steps:
     );
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(run.join("state.json")).unwrap()).unwrap();
-    let attempt = &state["attempts"][1];
+    let attempts = state["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{state}");
+    let attempt = &attempts[1];
     assert_eq!(attempt["progress"]["steps"][0]["state"], "inherited");
     assert_eq!(attempt["progress"]["steps"][1]["state"], "succeeded");
     assert_eq!(
@@ -2093,7 +2173,7 @@ steps:
 #[test]
 fn a_continuation_reports_whether_the_workspace_changed_since_settlement() {
     let bundle = RunBundle::new(
-        "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [sh, -c, 'exit 3']}\n",
+        "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    workspace: none\n    command: {argv: [sh, -c, 'exit 3']}\n",
     );
     let root = bundle.execution_root();
     initialize_git_repository(root);
@@ -2230,7 +2310,7 @@ steps:
         - sh
         - -ec
         - |
-          echo producer >> calls
+          echo producer >> "$WORKFLOW_MARKER"
           echo inherited > output.txt
           echo cleanup-token > token.txt
     outputs:
@@ -2238,12 +2318,14 @@ steps:
       token: {kind: text, from: path, path: token.txt}
   consumer:
     kind: cmd
+    workspace: none
     inputs:
       value: {ref: outputs.producer.value}
-    command: {argv: [sh, -ec, 'echo consumer >> calls; test "$PHASE" = final']}
+    command: {argv: [sh, -ec, 'echo consumer >> "$WORKFLOW_MARKER"; test "$PHASE" = final']}
 finalizers:
   cleanup:
     kind: cmd
+    workspace: none
     inputs:
       token: {ref: outputs.producer.token}
     command:
@@ -2256,18 +2338,20 @@ finalizers:
           else
             test -z "$USEFUL_CONTINUATION_CONTEXT"
           fi
-          cat "$USEFUL_STEP_INPUTS/values/token" > cleanup-value.txt
-          echo cleanup >> calls
+          cat "$USEFUL_STEP_INPUTS/values/token" > "$WORKFLOW_MARKER.value"
+          echo cleanup >> "$WORKFLOW_MARKER"
 exports:
   retained: {ref: outputs.producer.value}
 "#,
     );
     let run = bundle.result("chain");
+    let calls = bundle.result("calls");
     let mut initial = bundle.args(&run);
     initial.insert(initial.len() - 1, "--json".to_owned());
     assert_eq!(
         isolated_command(&initial)
             .env("PHASE", "initial")
+            .env("WORKFLOW_MARKER", &calls)
             .candidate_output()
             .unwrap()
             .status
@@ -2275,10 +2359,11 @@ exports:
         Some(1)
     );
     fs::write(bundle.execution_root().join("token.txt"), "changed\n").unwrap();
-    fs::remove_file(bundle.execution_root().join("cleanup-value.txt")).unwrap();
+    fs::remove_file(calls.with_extension("value")).unwrap();
     assert_eq!(
         isolated_command(&continue_args(&run, &["consumer"]))
             .env("PHASE", "again")
+            .env("WORKFLOW_MARKER", &calls)
             .candidate_output()
             .unwrap()
             .status
@@ -2287,6 +2372,7 @@ exports:
     );
     let last = isolated_command(&continue_args(&run, &["consumer"]))
         .env("PHASE", "final")
+        .env("WORKFLOW_MARKER", &calls)
         .candidate_output()
         .unwrap();
     assert!(
@@ -2316,7 +2402,7 @@ exports:
         "succeeded"
     );
     assert_eq!(
-        fs::read(bundle.execution_root().join("cleanup-value.txt")).unwrap(),
+        fs::read(calls.with_extension("value")).unwrap(),
         b"cleanup-token\n"
     );
     let portable: serde_json::Value =
@@ -2346,7 +2432,7 @@ exports:
     .unwrap();
     assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&view));
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("calls")).unwrap(),
+        fs::read_to_string(&calls).unwrap(),
         "producer\nconsumer\ncleanup\nconsumer\ncleanup\nconsumer\ncleanup\n"
     );
     assert!(!run.join("attempts/000002/values/step/producer").exists());
@@ -2356,13 +2442,39 @@ exports:
 #[test]
 fn workflow_continue_inherits_prior_output_and_executes_only_downstream() {
     let bundle = RunBundle::new(
-        "schemaVersion: 1\nsteps:\n  first:\n    kind: cmd\n    command: {argv: [\"sh\", \"-c\", \"printf first > first.txt; echo first >> calls; test -z ${USEFUL_CONTINUATION_CONTEXT:-}\"]}\n    outputs:\n      value: {kind: text, from: path, path: first.txt}\n  second:\n    kind: cmd\n    inputs:\n      value: {ref: outputs.first.value}\n    command: {argv: [\"sh\", \"-c\", \"echo second >> calls; if test \\\"$PHASE\\\" = continuation; then test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; grep -q inheritedOutputs \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; else test -z ${USEFUL_CONTINUATION_CONTEXT:-}; false; fi\"]}\n",
+        r#"schemaVersion: 1
+steps:
+  first:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf first > first.txt; echo first >> "$WORKFLOW_MARKER"; test -z "${USEFUL_CONTINUATION_CONTEXT:-}"']}
+    outputs:
+      value: {kind: text, from: path, path: first.txt}
+  second:
+    kind: cmd
+    inputs:
+      value: {ref: outputs.first.value}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo second >> "$WORKFLOW_MARKER"
+          if test "$PHASE" = continuation; then
+            test -r "$USEFUL_CONTINUATION_CONTEXT"
+            grep -q inheritedOutputs "$USEFUL_CONTINUATION_CONTEXT"
+          else
+            test -z "${USEFUL_CONTINUATION_CONTEXT:-}"
+            false
+          fi
+"#,
     );
     let run = bundle.result("continuation");
+    let calls = bundle.result("calls");
     let mut initial = bundle.args(&run);
     initial.insert(initial.len() - 1, "--json".to_owned());
     let first = isolated_command(&initial)
         .env("PHASE", "initial")
+        .env("WORKFLOW_MARKER", &calls)
         .candidate_output()
         .unwrap();
     assert_eq!(
@@ -2374,6 +2486,7 @@ fn workflow_continue_inherits_prior_output_and_executes_only_downstream() {
     );
     let output = isolated_command(&continue_args(&run, &["second"]))
         .env("PHASE", "continuation")
+        .env("WORKFLOW_MARKER", &calls)
         .candidate_output()
         .unwrap();
     assert!(
@@ -2519,7 +2632,7 @@ fn workflow_continue_inherits_prior_output_and_executes_only_downstream() {
         .remove("preparation");
     assert!(validator.is_valid(&historical_view));
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("calls")).unwrap(),
+        fs::read_to_string(&calls).unwrap(),
         "first\nsecond\nsecond\n"
     );
     let before = fs::read(run.join("state.json")).unwrap();
@@ -2555,19 +2668,31 @@ fn retry_args(run: &Path) -> Vec<String> {
 #[test]
 fn retry_of_an_ended_run_continues_from_the_steps_its_attempt_left() {
     let bundle = RunBundle::new(
-        "schemaVersion: 1\nsteps:\n  first:\n    kind: cmd\n    command: {argv: [\"sh\", \"-c\", \"echo first >> calls\"]}\n  second:\n    kind: cmd\n    dependsOn: [first]\n    command: {argv: [\"sh\", \"-c\", \"echo second >> calls; test \\\"$PHASE\\\" = retry\"]}\n",
+        r#"schemaVersion: 1
+steps:
+  first:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo first >> "$WORKFLOW_MARKER"']}
+  second:
+    kind: cmd
+    dependsOn: [first]
+    command: {argv: [sh, -ec, 'echo second >> "$WORKFLOW_MARKER"; test "$PHASE" = retry']}
+"#,
     );
     let run = bundle.result("ended-failed");
+    let calls = bundle.result("calls");
     let mut initial = bundle.args(&run);
     initial.insert(initial.len() - 1, "--json".to_owned());
     let first = isolated_command(&initial)
         .env("PHASE", "initial")
+        .env("WORKFLOW_MARKER", &calls)
         .candidate_output()
         .unwrap();
     assert_eq!(first.status.code(), Some(1), "{first:?}");
 
     let output = isolated_command(&retry_args(&run))
         .env("PHASE", "retry")
+        .env("WORKFLOW_MARKER", &calls)
         .candidate_output()
         .unwrap();
     let terminal = completed(&output);
@@ -2584,7 +2709,7 @@ fn retry_of_an_ended_run_continues_from_the_steps_its_attempt_left() {
     assert_eq!(attempt["progress"]["steps"][0]["state"], "inherited");
     assert_eq!(attempt["progress"]["steps"][1]["state"], "succeeded");
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("calls")).unwrap(),
+        fs::read_to_string(calls).unwrap(),
         "first\nsecond\nsecond\n"
     );
 
@@ -2663,7 +2788,11 @@ fn retry_of_an_ended_edge_scheduled_run_continues_from_its_position() {
     assert_eq!(record["outcome"], "canceled", "{record}");
 
     decide(&bundle, "review", "approve");
-    let output = run_control(None, "retry", &run, &[]);
+    let checkout = bundle.result("retry-checkout");
+    copy_checkout(bundle.execution_root(), &checkout);
+    let output = isolated_command(&in_checkout(retry_args(&run), &checkout))
+        .output()
+        .unwrap();
     let terminal = completed(&output);
     assert_eq!(terminal["command"], "useful workflow run retry");
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
@@ -2693,7 +2822,11 @@ fn retry_of_a_run_withdrawn_past_its_first_stage_continues_from_the_stage_it_sto
 
     // A `design` that ran again would now wait on an answer.
     decide(&bundle, "design", "blocked");
-    let output = run_control(None, "retry", &run, &[]);
+    let checkout = bundle.result("retry-checkout");
+    copy_checkout(bundle.execution_root(), &checkout);
+    let output = isolated_command(&in_checkout(retry_args(&run), &checkout))
+        .output()
+        .unwrap();
     let terminal = completed(&output);
     assert_eq!(terminal["command"], "useful workflow run retry");
     assert_eq!(terminal["wait"]["kind"], "approval", "{terminal}");
@@ -2950,34 +3083,69 @@ steps:
 ";
 
 /// `decide NAME` records its nonempty step inputs as `seen-<input>` and reports the
-/// execution root's `verdict-NAME`, first taking it from the head of `verdicts-NAME` when
+/// fixture's `verdict-NAME`, first taking it from the head of `verdicts-NAME` when
 /// that queue holds one, and the pull request `verdict-NAME-pullRequest` names, if any;
-/// while the execution root holds `hold-NAME` it first writes `held-NAME` and sleeps until
+/// while the fixture holds `hold-NAME` it first writes `held-NAME` and sleeps until
 /// `release-NAME` appears.
 const WAIT_TREE_DECIDE: &str = "#!/bin/sh
 set -eu
-if [ -e \"hold-$1\" ]; then
-  : > \"held-$1\"
-  while [ ! -e \"release-$1\" ]; do sleep 0.1; done
+fixture=.
+if [ -e \"$fixture/hold-$1\" ]; then
+  : > \"$fixture/held-$1\"
+  while [ ! -e \"$fixture/release-$1\" ]; do sleep 0.1; done
 fi
-if [ -s \"verdicts-$1\" ]; then
-  printf '%s' \"$(head -n 1 \"verdicts-$1\")\" > \"verdict-$1\"
-  tail -n +2 \"verdicts-$1\" > \"verdicts-$1.tmp\"
-  mv -f \"verdicts-$1.tmp\" \"verdicts-$1\"
+if [ -s \"$fixture/verdicts-$1\" ]; then
+  printf '%s' \"$(head -n 1 \"$fixture/verdicts-$1\")\" > \"$fixture/verdict-$1\"
+  tail -n +2 \"$fixture/verdicts-$1\" > \"$fixture/verdicts-$1.tmp\"
+  mv -f \"$fixture/verdicts-$1.tmp\" \"$fixture/verdicts-$1\"
 fi
 for input in answers notes findings awaited; do
   if [ -s \"${USEFUL_STEP_INPUTS:-}/values/$input\" ]; then
-    cat \"$USEFUL_STEP_INPUTS/values/$input\" > \"seen-$input.tmp\"
-    mv -f \"seen-$input.tmp\" \"seen-$input\"
+    cat \"$USEFUL_STEP_INPUTS/values/$input\" > \"$fixture/seen-$input.tmp\"
+    mv -f \"$fixture/seen-$input.tmp\" \"$fixture/seen-$input\"
   fi
 done
-cat \"verdict-$1\" > \"verdict-$1.txt\"
-if [ -e \"verdict-$1-pullRequest\" ]; then
-  cat \"verdict-$1-pullRequest\" > \"pull-request-$1.txt\"
+cat \"$fixture/verdict-$1\" > \"verdict-$1.txt\"
+if [ -e \"$fixture/verdict-$1-pullRequest\" ]; then
+  cat \"$fixture/verdict-$1-pullRequest\" > \"pull-request-$1.txt\"
 else
   : > \"pull-request-$1.txt\"
 fi
 ";
+
+#[derive(Clone, Copy)]
+enum WaitTreeWorkspace {
+    Shared,
+    // Keep the entry root stable when the operator changes a fixture verdict.
+    Separate,
+}
+
+impl WaitTreeWorkspace {
+    fn controls(self, bundle: &TreeBundle) -> std::path::PathBuf {
+        match self {
+            Self::Shared => bundle.execution_root().to_owned(),
+            Self::Separate => bundle.fixture_dir(),
+        }
+    }
+
+    fn step_declaration(self) -> &'static str {
+        match self {
+            Self::Shared => "",
+            Self::Separate => "    workspace: new\n",
+        }
+    }
+
+    fn install_decide(self, bundle: &TreeBundle) {
+        match self {
+            Self::Shared => bundle.write_program("bin/decide", WAIT_TREE_DECIDE),
+            Self::Separate => bundle.write_fixture_program(
+                "bin/decide",
+                &(WAIT_TREE_DECIDE.replace("fixture=.", "fixture=FIXTURE_DIR")
+                    + "case $1 in\n  design) cp \"$fixture/questions.txt\" questions.txt ;;\n  review) if [ -f \"$fixture/findings.txt\" ]; then cp \"$fixture/findings.txt\" findings.txt; fi ;;\nesac\n"),
+            ),
+        }
+    }
+}
 
 /// The PI profile `design` declares and never uses, which a `control.retry` may replace.
 const UNUSED_PROFILE: &str = "agentProfiles:
@@ -3015,6 +3183,7 @@ fn wait_tree_child(
     outcomes: &str,
     input: Option<(&str, &str)>,
     questions: &Questions,
+    workspace: WaitTreeWorkspace,
 ) -> String {
     let (declared, mapped) = match input {
         Some((input, kind)) => (
@@ -3041,13 +3210,14 @@ fn wait_tree_child(
     } else {
         ("", String::new())
     };
+    let workspace = workspace.step_declaration();
     format!(
-        "schemaVersion: 1\n{profiles}{declared}outcomes: [{outcomes}]\noutcome:\n  from: outputs.decide.verdict\n  onFailure: failed\nsteps:\n  decide:\n    kind: cmd\n{mapped}    command:\n      argv: [decide, {name}]\n    outputs:\n      verdict:\n        kind: text\n        from: path\n        path: verdict-{name}.txt\n{questions}"
+        "schemaVersion: 1\n{profiles}{declared}outcomes: [{outcomes}]\noutcome:\n  from: outputs.decide.verdict\n  onFailure: failed\nsteps:\n  decide:\n    kind: cmd\n{workspace}{mapped}    command:\n      argv: [decide, {name}]\n    outputs:\n      verdict:\n        kind: text\n        from: path\n        path: verdict-{name}.txt\n{questions}"
     )
 }
 
 pub(super) fn wait_tree() -> TreeBundle {
-    let bundle = wait_tree_asking(&TEXT_QUESTIONS);
+    let bundle = wait_tree_asking(&TEXT_QUESTIONS, WaitTreeWorkspace::Shared);
     fs::write(
         bundle.execution_root().join(TEXT_QUESTIONS.path),
         "1. keep the cache?",
@@ -3059,7 +3229,7 @@ pub(super) fn wait_tree() -> TreeBundle {
 /// The wait tree whose `design` exports `questions` as JSON, the execution root's
 /// `questions.json`.
 pub(super) fn wait_tree_with_json_questions(questions: &serde_json::Value) -> TreeBundle {
-    let bundle = wait_tree_asking(&JSON_QUESTIONS);
+    let bundle = wait_tree_asking(&JSON_QUESTIONS, WaitTreeWorkspace::Shared);
     fs::write(
         bundle.execution_root().join(JSON_QUESTIONS.path),
         serde_json::to_vec(questions).unwrap(),
@@ -3068,7 +3238,18 @@ pub(super) fn wait_tree_with_json_questions(questions: &serde_json::Value) -> Tr
     bundle
 }
 
-fn wait_tree_asking(questions: &Questions) -> TreeBundle {
+/// The wait tree with fixture controls outside the entry root and declared outputs in step workspaces.
+pub(super) fn wait_tree_for_repair() -> TreeBundle {
+    let bundle = wait_tree_asking(&TEXT_QUESTIONS, WaitTreeWorkspace::Separate);
+    fs::write(
+        bundle.fixture_dir().join(TEXT_QUESTIONS.path),
+        "1. keep the cache?",
+    )
+    .unwrap();
+    bundle
+}
+
+fn wait_tree_asking(questions: &Questions, workspace: WaitTreeWorkspace) -> TreeBundle {
     let bundle = TreeBundle::new(WAIT_TREE_ROOT);
     for (name, outcomes, input) in [
         (
@@ -3082,7 +3263,7 @@ fn wait_tree_asking(questions: &Questions) -> TreeBundle {
     ] {
         bundle.write_source(
             &format!("{name}.yaml"),
-            &wait_tree_child(name, outcomes, input, questions),
+            &wait_tree_child(name, outcomes, input, questions, workspace),
         );
     }
     if let Some(schema) = questions.schema {
@@ -3091,16 +3272,16 @@ fn wait_tree_asking(questions: &Questions) -> TreeBundle {
             r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array"}"#,
         );
     }
-    bundle.write_program("bin/decide", WAIT_TREE_DECIDE);
+    workspace.install_decide(&bundle);
     bundle
 }
 
 pub(super) fn decide(bundle: &TreeBundle, step: &str, verdict: &str) {
-    fs::write(
-        bundle.execution_root().join(format!("verdict-{step}")),
-        verdict,
-    )
-    .unwrap();
+    decide_at(bundle.execution_root(), step, verdict);
+}
+
+pub(super) fn decide_at(fixture: &Path, step: &str, verdict: &str) {
+    fs::write(fixture.join(format!("verdict-{step}")), verdict).unwrap();
 }
 
 pub(super) fn resume(run: &Path) -> std::process::Output {
@@ -3191,6 +3372,19 @@ pub(super) fn waiting_run(
     verdict: &str,
 ) -> (std::path::PathBuf, serde_json::Value) {
     decide(bundle, "design", verdict);
+    launch_waiting_run(bundle, name)
+}
+
+pub(super) fn waiting_repair_tree_run(
+    bundle: &TreeBundle,
+    name: &str,
+    verdict: &str,
+) -> (std::path::PathBuf, serde_json::Value) {
+    decide_at(&bundle.fixture_dir(), "design", verdict);
+    launch_waiting_run(bundle, name)
+}
+
+fn launch_waiting_run(bundle: &TreeBundle, name: &str) -> (std::path::PathBuf, serde_json::Value) {
     let destination = bundle.result(name);
     let terminal = completed(
         &isolated_command(&bundle.args(&destination))
@@ -3834,7 +4028,13 @@ printf '%s %s\\n' \"$part\" \"$note\" >> builds.log\n"
     );
     bundle.write_source(
         "merge.yaml",
-        &wait_tree_child("merge", "again, landed, failed", None, &TEXT_QUESTIONS),
+        &wait_tree_child(
+            "merge",
+            "again, landed, failed",
+            None,
+            &TEXT_QUESTIONS,
+            WaitTreeWorkspace::Shared,
+        ),
     );
     bundle.write_program("bin/decide", WAIT_TREE_DECIDE);
     let root = bundle.execution_root();
@@ -3890,24 +4090,37 @@ fn a_repair_retry_adopts_its_independently_completed_child() {
                 "      failed:\n        wait: repair\n        then: build\n  merge:",
             ),
         );
-        if mode != "unrepaired" {
-            bundle.write_program(
-                "bin/build-decide",
-                &format!("{FAN_OUT_TREE_DECIDE}\ntest \"$(cat verdict-build.txt)\" != failed\n"),
-            );
-        }
+        // Isolate each child's verdict while leaving the checkout active for merge.
+        let mut build =
+            FAN_OUT_TREE_BUILD.replace("    kind: cmd\n", "    kind: cmd\n    workspace: none\n");
         if mode == "profiles" {
-            bundle.write_source(
-                "build.yaml",
-                &FAN_OUT_TREE_BUILD.replacen(
-                    "schemaVersion: 1\n",
-                    &format!("schemaVersion: 1\n{UNUSED_PROFILE}"),
-                    1,
-                ),
+            build = build.replacen(
+                "schemaVersion: 1\n",
+                &format!("schemaVersion: 1\n{UNUSED_PROFILE}"),
+                1,
             );
         }
+        bundle.write_source("build.yaml", &build);
+        let write_verdict = if mode == "unrepaired" {
+            "cat FIXTURE_DIR/\"verdict-build-$part\" > verdict-build.txt"
+        } else {
+            "verdict=$(cat FIXTURE_DIR/\"verdict-build-$part\")\ntest \"$verdict\" != failed\nprintf '%s' \"$verdict\" > verdict-build.txt"
+        };
+        bundle.write_fixture_program(
+            "bin/build-decide",
+            &FAN_OUT_TREE_DECIDE.replace(
+                "cat \"verdict-build-$part\" > verdict-build.txt",
+                write_verdict,
+            ),
+        );
         let root = bundle.execution_root();
-        fs::write(root.join("verdict-build-b"), "failed").unwrap();
+        let fixture = bundle.fixture_dir();
+        for (part, verdict) in [("a", "built"), ("b", "failed"), ("c", "built")] {
+            let name = format!("verdict-build-{part}");
+            fs::remove_file(root.join(&name)).unwrap();
+            fs::write(fixture.join(name), verdict).unwrap();
+        }
+        let verdict_b = fixture.join("verdict-build-b");
         let destination = bundle.result("repaired-child");
         let terminal = completed(
             &isolated_command(&bundle.args(&destination))
@@ -3919,22 +4132,26 @@ fn a_repair_retry_adopts_its_independently_completed_child() {
         let child = run.join("children/build/000002/000001");
         if mode == "refailed" {
             // The repair attempt fails again, so the retry must not adopt the child.
-            isolated_command(&continue_args(&child, &["decide"]))
+            let output = isolated_command(&continue_args(&child, &["decide"]))
                 .candidate_output()
                 .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(attempt_count(&child), 2);
             assert_eq!(run_record(&child)["outcome"], "failed");
         }
-        fs::write(root.join("verdict-build-b"), "built").unwrap();
+        fs::write(&verdict_b, "built").unwrap();
         if matches!(mode, "completed" | "profiles" | "unreadable") {
+            let checkout = bundle.result("repaired-checkout");
+            copy_checkout(root, &checkout);
             let resumed = completed(
-                &isolated_command(&continue_args(&child, &["decide"]))
+                &isolated_command(&in_checkout(continue_args(&child, &["decide"]), &checkout))
                     .candidate_output()
                     .unwrap(),
             );
             assert_eq!(resumed["outcome"], "succeeded", "{resumed}");
             assert_eq!(run_record(&child)["outcome"], "built");
         }
-        let profiles = root.join("replacement-profiles.json");
+        let profiles = fixture.join("replacement-profiles.json");
         if mode == "profiles" {
             fs::write(
                 &profiles,
@@ -3951,14 +4168,14 @@ fn a_repair_retry_adopts_its_independently_completed_child() {
         }
         if matches!(mode, "completed" | "unreadable") {
             // Only the child's retained result can finish b now; a fresh child would fail.
-            fs::remove_file(root.join("verdict-build-b")).unwrap();
+            fs::remove_file(&verdict_b).unwrap();
         }
         let extra = if mode == "profiles" {
             vec!["--agent-profiles", profiles.to_str().unwrap()]
         } else {
             Vec::new()
         };
-        let (state, hidden) = (child.join("state.json"), root.join("hidden-state.json"));
+        let (state, hidden) = (child.join("state.json"), fixture.join("hidden-state.json"));
         if mode == "unreadable" {
             fs::rename(&state, &hidden).unwrap();
         }
@@ -3975,8 +4192,8 @@ fn a_repair_retry_adopts_its_independently_completed_child() {
             output = resume(&run);
         }
         let retried = completed(&output);
-        assert_eq!(retried["outcome"], "succeeded", "{retried}");
-        assert_eq!(run_record(&run)["outcome"], "landed");
+        assert_eq!(retried["outcome"], "succeeded", "{mode}: {retried}");
+        assert_eq!(run_record(&run)["outcome"], "landed", "{mode}: {retried}");
         for item in ["000001", "000003"] {
             assert_eq!(
                 ordinals_of(&run.join("children/build").join(item)),
@@ -4125,8 +4342,9 @@ pub(super) fn ordinals_of(directory: &Path) -> Vec<String> {
 // its agent-profile replacement; a `control.withdraw` ends a run without another attempt.
 #[test]
 fn a_repair_wait_is_retried_with_replaced_profiles_or_withdrawn() {
-    let bundle = wait_tree();
-    let (run, terminal) = waiting_run(&bundle, "retried", "failed");
+    let bundle = wait_tree_for_repair();
+    let fixture = bundle.fixture_dir();
+    let (run, terminal) = waiting_repair_tree_run(&bundle, "retried", "failed");
     let wait = terminal["wait"].clone();
     assert_eq!(wait["kind"], "repair", "{terminal}");
     let recorded = read_json(&run.join("wait.json"));
@@ -4156,8 +4374,8 @@ fn a_repair_wait_is_retried_with_replaced_profiles_or_withdrawn() {
             serde_json::json!({"agentProfiles": profiles}),
         ),
     );
-    decide(&bundle, "design", "planned");
-    decide(&bundle, "review", "approve");
+    decide_at(&fixture, "design", "planned");
+    decide_at(&fixture, "review", "approve");
     let output = resume(&run);
     let terminal = completed(&output);
     assert_eq!(partition_event(&output)["continuation"]["reason"], "retry");
@@ -4170,7 +4388,7 @@ fn a_repair_wait_is_retried_with_replaced_profiles_or_withdrawn() {
     );
     assert_eq!(terminal["wait"]["kind"], "approval", "{terminal}");
 
-    let (run, terminal) = waiting_run(&bundle, "withdrawn", "failed");
+    let (run, terminal) = waiting_repair_tree_run(&bundle, "withdrawn", "failed");
     append_control(
         &run,
         &control(
@@ -4325,11 +4543,17 @@ pub(super) fn loop_tree() -> TreeBundle {
         LOOP_TREE_ROOT,
         "proceed, hand_back, failed",
         "admitted, landed, failed",
+        WaitTreeWorkspace::Shared,
     )
 }
 
 /// The loop tree's children under `root`, `review` and `merge` declaring the outcomes given.
-fn loop_tree_with(root: &str, review: &str, merge: &str) -> TreeBundle {
+fn loop_tree_with(
+    root: &str,
+    review: &str,
+    merge: &str,
+    workspace: WaitTreeWorkspace,
+) -> TreeBundle {
     let bundle = TreeBundle::new(root);
     for (name, outcomes, input) in [
         (
@@ -4342,30 +4566,30 @@ fn loop_tree_with(root: &str, review: &str, merge: &str) -> TreeBundle {
     ] {
         bundle.write_source(
             &format!("{name}.yaml"),
-            &wait_tree_child(name, outcomes, input, &TEXT_QUESTIONS),
+            &wait_tree_child(name, outcomes, input, &TEXT_QUESTIONS, workspace),
         );
     }
     bundle.write_source(
         "review.yaml",
-        &(wait_tree_child("review", review, None, &TEXT_QUESTIONS)
+        &(wait_tree_child("review", review, None, &TEXT_QUESTIONS, workspace)
             + "      findings:\n        kind: text\n        from: path\n        path: findings.txt\nexports:\n  findings:\n    ref: outputs.decide.findings\n"),
     );
-    bundle.write_program("bin/decide", WAIT_TREE_DECIDE);
-    let execution = bundle.execution_root();
-    fs::write(execution.join(TEXT_QUESTIONS.path), "1. keep the cache?").unwrap();
-    fs::write(execution.join("findings.txt"), "the cache is stale").unwrap();
+    workspace.install_decide(&bundle);
+    let controls = workspace.controls(&bundle);
+    fs::write(controls.join(TEXT_QUESTIONS.path), "1. keep the cache?").unwrap();
+    fs::write(controls.join("findings.txt"), "the cache is stale").unwrap();
     bundle
 }
 
 /// Queues `verdicts` for `step`, one per run of its `decide`, in order.
 pub(super) fn decide_each(bundle: &TreeBundle, step: &str, verdicts: &[&str]) {
+    decide_each_at(bundle.execution_root(), step, verdicts);
+}
+
+fn decide_each_at(fixture: &Path, step: &str, verdicts: &[&str]) {
     let mut queue = verdicts.join("\n");
     queue.push('\n');
-    fs::write(
-        bundle.execution_root().join(format!("verdicts-{step}")),
-        queue,
-    )
-    .unwrap();
+    fs::write(fixture.join(format!("verdicts-{step}")), queue).unwrap();
 }
 
 /// The documents a chaining command writes with `--json`, one per attempt, each valid; the
@@ -4803,12 +5027,19 @@ fn a_host_check_timeout_holds_the_wait_and_stops_its_descendants() {
 #[test]
 fn a_resolved_host_wait_adopts_its_independently_completed_child() {
     let bundle = host_check_tree();
+    bundle.write_fixture_program(
+        "bin/decide",
+        "#!/bin/sh\nset -eu\ntest -e FIXTURE_DIR/retry-ready || exit \"$(cat exit-code)\"\nprintf planned > verdict.txt\n",
+    );
     let root = bundle.execution_root();
     let run = host_waiting_run(&bundle, "host-adopted");
     let child = run.join("children/build/000001");
-    fs::write(root.join("exit-code"), "0").unwrap();
+    let checkout = bundle.result("repaired-checkout");
+    copy_checkout(root, &checkout);
+    let retry_ready = bundle.fixture_dir().join("retry-ready");
+    fs::write(&retry_ready, "").unwrap();
     let repaired = completed(
-        &isolated_command(&continue_args(&child, &["decide"]))
+        &isolated_command(&in_checkout(continue_args(&child, &["decide"]), &checkout))
             .candidate_output()
             .unwrap(),
     );
@@ -4816,11 +5047,16 @@ fn a_resolved_host_wait_adopts_its_independently_completed_child() {
     assert_eq!(run_record(&child)["outcome"], "planned");
 
     // Only the child's retained result can finish the stage now; a new attempt would fail.
-    fs::write(root.join("exit-code"), "1").unwrap();
+    fs::remove_file(&retry_ready).unwrap();
     fs::write(root.join("healthy"), "").unwrap();
-    let terminal = completed(&resume(&run));
+    let output = resume(&run);
+    let terminal = completed(&output);
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(terminal["result"]["continuation"]["reason"], "host");
+    assert_eq!(
+        partition_event(&output)["continuation"]["workspace"]["executionRoot"],
+        checkout.canonicalize().unwrap().to_str().unwrap()
+    );
     let record = run_record(&run);
     assert_eq!(record["outcome"], "landed", "{record}");
     assert_eq!(ordinals_of(&run.join("children/build")), ["000001"]);
@@ -4907,10 +5143,14 @@ fn a_limited_hand_back_and_a_backward_edge_chain_attempts_to_landing() {
 
 /// Runs the loop tree until its second hand-back exhausts the limit and the run waits for a
 /// repair at `review`.
-fn exhausted_loop(bundle: &TreeBundle, name: &str) -> (std::path::PathBuf, serde_json::Value) {
-    decide(bundle, "design", "planned");
-    decide_each(bundle, "review", &["hand_back", "hand_back"]);
-    decide(bundle, "fix", "built");
+fn exhausted_loop(
+    bundle: &TreeBundle,
+    fixture: &Path,
+    name: &str,
+) -> (std::path::PathBuf, serde_json::Value) {
+    decide_at(fixture, "design", "planned");
+    decide_each_at(fixture, "review", &["hand_back", "hand_back"]);
+    decide_at(fixture, "fix", "built");
     let destination = bundle.result(name);
     let documents = chained(
         &isolated_command(&bundle.args(&destination))
@@ -4939,14 +5179,20 @@ fn exhausted_loop(bundle: &TreeBundle, name: &str) -> (std::path::PathBuf, serde
 // `control.retry` continues from `review`.
 #[test]
 fn an_exhausted_limit_waits_for_a_repair_that_a_retry_continues() {
-    let bundle = loop_tree();
-    let (run, wait) = exhausted_loop(&bundle, "exhausted");
+    let bundle = loop_tree_with(
+        LOOP_TREE_ROOT,
+        "proceed, hand_back, failed",
+        "admitted, landed, failed",
+        WaitTreeWorkspace::Separate,
+    );
+    let fixture = bundle.fixture_dir();
+    let (run, wait) = exhausted_loop(&bundle, &fixture, "exhausted");
     append_control(
         &run,
         &control(&run, "control.retry", Some(&wait), serde_json::json!({})),
     );
-    decide_each(&bundle, "review", &["proceed"]);
-    decide(&bundle, "merge", "landed");
+    decide_each_at(&fixture, "review", &["proceed"]);
+    decide_at(&fixture, "merge", "landed");
     let output = resume(&run);
     let documents = chained(&output);
     assert_eq!(documents.len(), 1);
@@ -4977,6 +5223,7 @@ fn an_exhausted_limit_whose_else_is_an_exit_records_that_exit() {
         &root,
         "proceed, hand_back, failed",
         "admitted, landed, failed",
+        WaitTreeWorkspace::Shared,
     );
     decide(&bundle, "design", "planned");
     decide_each(&bundle, "review", &["hand_back", "hand_back"]);
@@ -5019,10 +5266,14 @@ fn remove_tree(path: &Path) {
 /// (`fix` built, backward to `review`) ended `continued`, before its process began the next:
 /// the record reads `running` with 2 attempts and no wait.
 fn interrupted_chain(bundle: &TreeBundle, name: &str) -> std::path::PathBuf {
-    let (run, _) = exhausted_loop(bundle, name);
+    let (run, _) = exhausted_loop(bundle, bundle.execution_root(), name);
     let mut state = read_json(&run.join("state.json"));
     state["attempts"].as_array_mut().unwrap().pop();
     state["currentAttemptNumber"] = 2.into();
+    let walk = &mut state["stageWalk"];
+    let visits = walk["visits"].as_array_mut().unwrap();
+    visits.retain(|visit| visit["attempt"].as_u64().unwrap() <= 2);
+    walk["cursor"] = visits.len().into();
     let mut bytes = serde_json::to_vec_pretty(&state).unwrap();
     bytes.push(b'\n');
     fs::write(run.join("state.json"), bytes).unwrap();
@@ -5531,6 +5782,7 @@ pub(super) fn cloud_wait_tree() -> TreeBundle {
         &root,
         "proceed, hand_back, failed",
         "admitted, landed, failed",
+        WaitTreeWorkspace::Shared,
     );
     fs::write(
         bundle.execution_root().join("verdict-design-pullRequest"),
@@ -5954,16 +6206,18 @@ fn the_engineering_shape_loops_repairs_and_lands_through_the_queue() {
         ENGINEERING_TREE_ROOT,
         "proceed, approve, hand_back, failed",
         "admitted, landed, repaired, dequeued, failed",
+        WaitTreeWorkspace::Separate,
     );
+    let fixture = bundle.fixture_dir();
     let stub = QueueStub::start(QueueAnswer::Queued);
     fs::write(
-        bundle.execution_root().join("verdict-design-pullRequest"),
+        fixture.join("verdict-design-pullRequest"),
         QUEUED_PULL_REQUEST,
     )
     .unwrap();
-    decide(&bundle, "design", "planned");
-    decide_each(&bundle, "review", &["hand_back", "hand_back", "hand_back"]);
-    decide(&bundle, "fix", "built");
+    decide_at(&fixture, "design", "planned");
+    decide_each_at(&fixture, "review", &["hand_back", "hand_back", "hand_back"]);
+    decide_at(&fixture, "fix", "built");
     let destination = bundle.result("engineering");
     let outcomes = chained_outcomes(
         &stub
@@ -5984,7 +6238,7 @@ fn the_engineering_shape_loops_repairs_and_lands_through_the_queue() {
     );
     let run = fs::canonicalize(&destination).unwrap();
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("seen-findings")).unwrap(),
+        fs::read_to_string(fixture.join("seen-findings")).unwrap(),
         "the cache is stale"
     );
     let wait = read_json(&run.join("wait.json"));
@@ -5997,8 +6251,8 @@ fn the_engineering_shape_loops_repairs_and_lands_through_the_queue() {
     assert_eq!(record["edges"], serde_json::json!({"review.hand_back": 2}));
 
     // The retried review proceeds; `merge` repairs itself twice and is admitted.
-    decide_each(&bundle, "review", &["proceed"]);
-    decide_each(&bundle, "merge", &["repaired", "repaired", "admitted"]);
+    decide_each_at(&fixture, "review", &["proceed"]);
+    decide_each_at(&fixture, "merge", &["repaired", "repaired", "admitted"]);
     let retry = stub
         .command(&[
             "workflow".to_owned(),
@@ -6041,7 +6295,7 @@ fn the_engineering_shape_loops_repairs_and_lands_through_the_queue() {
 
     // Merged: `resume` continues at `merge`, which lands.
     stub.answer(QueueAnswer::Merged);
-    decide(&bundle, "merge", "landed");
+    decide_at(&fixture, "merge", "landed");
     let output = stub
         .command(&continue_args(&run, &[]))
         .candidate_output()
@@ -6097,11 +6351,12 @@ fn the_engineering_shape_loops_repairs_and_lands_through_the_queue() {
 mod cloud {
     use std::process::Output;
 
-    use crate::CandidateCommand;
-
     use super::super::header_value;
     use super::super::run_command::RUN_ID;
-    use super::super::run_command::continuation_command_tests::execute_with_env;
+    use super::super::run_command::RUNNER_UNREACHABLE_SINCE;
+    use super::super::run_command::continuation_command_tests::{
+        execute_after_runner_read, execute_with_env,
+    };
 
     fn resume(steps: &[&str], from: &[&str], json: bool) -> (Output, Vec<String>) {
         let home = tempfile::tempdir().unwrap();
@@ -6120,7 +6375,12 @@ mod cloud {
             args.push("--json");
         }
         args.push("--allow-insecure-http");
-        execute_with_env(steps, &args, &[("USEFUL_HOME", home)])
+        let environment = [("USEFUL_HOME", home)];
+        if steps.is_empty() {
+            execute_with_env(steps, &args, &environment)
+        } else {
+            execute_after_runner_read(steps, &args, &environment)
+        }
     }
 
     fn body(request: &str) -> serde_json::Value {
@@ -6148,33 +6408,31 @@ mod cloud {
             "--allow-insecure-http",
         ];
         args.extend_from_slice(options);
-        execute_with_env(
-            steps,
-            &args,
-            &[("USEFUL_HOME", home.path().to_str().unwrap())],
-        )
+        let environment = [("USEFUL_HOME", home.path().to_str().unwrap())];
+        execute_with_env(steps, &args, &environment)
     }
 
-    // SC-HANDOVER-6, SC-HANDOVER-10
+    // SC-HANDOVER-6, SC-HANDOVER-10, SC-CLOUDCONTINUE-10
     #[test]
-    fn handover_reports_the_record_and_observes_the_replacement_attempt() {
+    fn retry_reports_the_record_and_observes_the_replacement_attempt() {
         for wait in [false, true] {
             let mut options = vec!["--from", "build", "--json"];
-            let mut replies = vec!["submitted"];
+            let mut replies = vec!["show-running", "submitted-record"];
             if wait {
                 options.push("--wait");
                 replies.push("submitted-succeeded");
             }
-            let (output, requests) = cloud_command(&replies, "handover", RUN_ID, &options);
+            let (output, requests) = cloud_command(&replies, "retry", RUN_ID, &options);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             assert_eq!(requests.len(), replies.len());
-            assert!(requests[0].starts_with(&format!(
+            assert!(requests[0].starts_with("GET "));
+            assert!(requests[1].starts_with(&format!(
                 "POST /api/v1/organizations/acme/runs/{RUN_ID}/continuation-requests "
             )));
             assert_eq!(
-                body(&requests[0]),
+                body(&requests[1]),
                 serde_json::json!({
-                    "definition": "inherited", "fromSteps": ["build"], "runner": "replacement"
+                    "definition": "inherited", "fromSteps": ["build"]
                 })
             );
             let result = document(&output);
@@ -6184,7 +6442,7 @@ mod cloud {
                 if wait { "observed" } else { "accepted" }
             );
             assert_eq!(result["request"]["attemptNumber"], 2);
-            assert_eq!(result["request"]["runner"], "replacement");
+            assert!(result["request"].get("runner").is_none(), "{result}");
             assert_eq!(
                 result["request"]["record"],
                 serde_json::json!({
@@ -6194,17 +6452,27 @@ mod cloud {
             assert_eq!(result["run"]["continuation"]["runner"], "replacement");
             if wait {
                 let receipt = result["request"]["requestId"].as_str().unwrap();
-                assert!(requests[1].starts_with(&format!(
+                assert!(requests[2].starts_with(&format!(
                     "GET /api/v1/organizations/acme/runs/{RUN_ID}/continuation-requests/{receipt} "
                 )));
                 assert_eq!(result["run"]["state"], "succeeded");
+                let continuation = &result["run"]["continuation"];
+                assert_eq!(
+                    continuation["request"]["fromSteps"],
+                    serde_json::json!(["build"])
+                );
+                assert_eq!(continuation["resumedFrom"], serde_json::json!(["design"]));
             }
         }
 
-        let (human, requests) =
-            cloud_command(&["submitted"], "handover", RUN_ID, &["--from", "build"]);
+        let (human, requests) = cloud_command(
+            &["show-running", "submitted-record"],
+            "retry",
+            RUN_ID,
+            &["--from", "build"],
+        );
         assert_eq!(human.status.code(), Some(0), "{human:?}");
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
         let text = String::from_utf8(human.stdout).unwrap();
         for detail in [
             "number 2",
@@ -6214,71 +6482,103 @@ mod cloud {
         ] {
             assert!(text.contains(detail), "{text}");
         }
+
+        let (waited, _) = cloud_command(
+            &["show-running", "submitted-record", "submitted-succeeded"],
+            "retry",
+            RUN_ID,
+            &["--from", "build", "--wait"],
+        );
+        assert_eq!(waited.status.code(), Some(0), "{waited:?}");
+        let text = String::from_utf8(waited.stdout).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.trim() == "resumed from: design"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn handover_reports_admission_refusals_and_their_remedies() {
-        for (reply, code, remedy) in [
-            (
-                "violation:continuation_attempt_unavailable",
-                "continuation_attempt_unavailable",
-                "execution lease",
-            ),
-            (
-                "conflict:run-record-unavailable",
-                "run_record_unavailable",
-                "retry RUN --all",
-            ),
+    fn explicit_continuations_name_the_unreachable_runner_before_taking_the_run() {
+        for (verb, options) in [
+            ("retry", &["--from", "build", "--json"][..]),
+            ("resume", &["--json"]),
         ] {
-            let (output, requests) = cloud_command(&[reply], "handover", RUN_ID, &["--json"]);
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert_eq!(requests.len(), 1);
-            let result = document(&output);
-            assert_eq!(result["code"], "continuation_admission_invalid");
-            assert_eq!(result["diagnostic"][0]["code"], code);
-            let (human, _) = cloud_command(&[reply], "handover", RUN_ID, &[]);
-            assert_eq!(human.status.code(), Some(1), "{human:?}");
-            assert!(String::from_utf8(human.stderr).unwrap().contains(remedy));
+            let (output, requests) = cloud_command(
+                &["show-unreachable-at-build", "submitted"],
+                verb,
+                RUN_ID,
+                options,
+            );
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let warning = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                warning.lines().any(|line| {
+                    line.contains("runner-b")
+                        && line.contains("unreachable")
+                        && line.contains(RUNNER_UNREACHABLE_SINCE)
+                }),
+                "{warning}"
+            );
+            assert!(
+                requests[0].starts_with(&format!("GET /api/v1/organizations/acme/runs/{RUN_ID} "))
+            );
+            assert!(requests[1].starts_with(&format!(
+                "POST /api/v1/organizations/acme/runs/{RUN_ID}/continuation-requests "
+            )));
+            assert!(body(&requests[1]).get("runner").is_none());
         }
     }
 
     #[test]
-    fn handover_usage_errors_name_the_applicable_command_or_option() {
-        let bundle = super::RunBundle::new(
-            "schemaVersion: 1\nsteps:\n  build: {kind: cmd, command: {argv: ['true']}}\n",
+    fn retry_reports_admission_refusals_and_their_remedies() {
+        let reply = "violation:continuation_attempt_unavailable";
+        let (output, requests) = cloud_command(
+            &["show-running", reply],
+            "retry",
+            RUN_ID,
+            &["--from", "build", "--json"],
         );
-        let directory = bundle.result("local");
-        let initial = super::isolated_command(&bundle.args(&directory))
-            .candidate_output()
-            .unwrap();
-        assert_eq!(initial.status.code(), Some(0), "{initial:?}");
-        for (verb, run, options, remedy) in [
-            (
-                "handover",
-                directory.to_str().unwrap(),
-                &[][..],
-                "retry RUN --execution-root ROOT --handover",
-            ),
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(requests.len(), 2);
+        let result = document(&output);
+        assert_eq!(result["code"], "continuation_admission_invalid");
+        assert_eq!(
+            result["diagnostic"][0]["code"],
+            "continuation_attempt_unavailable"
+        );
+        let (human, _) = cloud_command(
+            &["show-running", reply],
+            "retry",
+            RUN_ID,
+            &["--from", "build"],
+        );
+        assert_eq!(human.status.code(), Some(1), "{human:?}");
+        assert!(
+            String::from_utf8(human.stderr)
+                .unwrap()
+                .contains("connected runner")
+        );
+    }
+
+    #[test]
+    fn cloud_retry_and_resume_refuse_the_local_handover_option() {
+        for (verb, options) in [
             (
                 "retry",
-                RUN_ID,
-                &["--from", "build", "--handover", "--execution-root", "root"],
-                "useful workflow run handover",
+                &["--from", "build", "--handover", "--execution-root", "root"][..],
             ),
-            (
-                "resume",
-                RUN_ID,
-                &["--handover", "--execution-root", "root"],
-                "useful workflow run handover",
-            ),
-            ("handover", RUN_ID, &["--timeout", "5m"], "--wait"),
-            ("handover", RUN_ID, &["--from", "Build"], "--from"),
+            ("resume", &["--handover", "--execution-root", "root"]),
         ] {
-            let (output, requests) = cloud_command(&[], verb, run, options);
+            let (output, requests) = cloud_command(&[], verb, RUN_ID, options);
             assert_eq!(output.status.code(), Some(2), "{output:?}");
             assert!(requests.is_empty());
             let message = String::from_utf8(output.stderr).unwrap();
-            assert!(message.contains(remedy), "{message}");
+            assert!(message.contains("--handover"), "{message}");
+            assert!(
+                !message.contains("useful workflow run handover"),
+                "{message}"
+            );
         }
     }
 
@@ -6340,31 +6640,30 @@ mod cloud {
     // violation list; the CLI still names it by the code of the same name.
     #[test]
     fn an_admission_refusal_names_its_violation() {
-        for (slug, code) in [
-            ("continuation-step-required", "continuation_step_required"),
-            (
-                "tree-continuation-unavailable",
-                "tree_continuation_unavailable",
-            ),
-        ] {
-            let step = format!("conflict:{slug}");
-            let (output, requests) = resume(&[&step], &[], true);
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert_eq!(requests.len(), 1);
-            let result = document(&output);
-            assert_eq!(result["outcome"], "error");
-            assert_eq!(result["code"], "continuation_admission_invalid");
-            assert_eq!(
-                result["diagnostic"].as_array().unwrap().len(),
-                1,
-                "{result}"
-            );
-            assert_eq!(result["diagnostic"][0]["code"], code);
+        let reply = "conflict:continuation-step-required";
+        let (output, requests) = resume(&[reply], &[], true);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(requests.len(), 1);
+        let result = document(&output);
+        assert_eq!(result["outcome"], "error");
+        assert_eq!(result["code"], "continuation_admission_invalid");
+        assert_eq!(
+            result["diagnostic"].as_array().unwrap().len(),
+            1,
+            "{result}"
+        );
+        assert_eq!(
+            result["diagnostic"][0]["code"],
+            "continuation_step_required"
+        );
 
-            let (human, _) = resume(&[&step], &[], false);
-            assert_eq!(human.status.code(), Some(1), "{human:?}");
-            assert!(String::from_utf8(human.stderr).unwrap().contains(code));
-        }
+        let (human, _) = resume(&[reply], &[], false);
+        assert_eq!(human.status.code(), Some(1), "{human:?}");
+        assert!(
+            String::from_utf8(human.stderr)
+                .unwrap()
+                .contains("continuation_step_required")
+        );
     }
 
     #[test]
@@ -6417,7 +6716,7 @@ steps:
     command: {argv: [sh, -c, 'touch kept.txt']}
   second:
     kind: cmd
-    workspace: write
+    workspace: read
     dependsOn: [first]
     command: {argv: [sh, -c, 'test "$PHASE" = continuation && test -f kept.txt']}
 "#,
@@ -6505,11 +6804,12 @@ steps:
 fn a_revalidated_step_runs_again_only_when_its_input_changes() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
-environmentPassthrough: [PHASE, LOG]
+environmentPassthrough: [PHASE, LOG, INPUT_PATH]
 steps:
   plan:
     kind: cmd
-    command: {argv: [cp, input.txt, planned.txt]}
+    workspace: new
+    command: {argv: [sh, -ec, 'cp "$INPUT_PATH" planned.txt']}
     outputs:
       value: {kind: text, from: path, path: planned.txt}
   notify:
@@ -6520,18 +6820,20 @@ steps:
     command: {argv: [sh, -c, 'cat "$USEFUL_STEP_INPUTS/values/value" >> "$LOG"']}
   finish:
     kind: cmd
+    workspace: none
     dependsOn: [notify]
     command: {argv: [sh, -c, 'test "$PHASE" = pass']}
 "#,
     );
     let run = bundle.result("revalidate");
     let log = bundle.result("notifications");
-    let input = bundle.execution_root().join("input.txt");
+    let input = bundle.result("input.txt");
     fs::write(&input, "one\n").unwrap();
     let execute = |args: Vec<String>, phase: &str| {
         isolated_command(&args)
             .env("PHASE", phase)
             .env("LOG", &log)
+            .env("INPUT_PATH", &input)
             .candidate_output()
             .unwrap()
     };
@@ -6555,7 +6857,7 @@ steps:
     );
     assert_eq!(fs::read_to_string(&log).unwrap(), "one\n");
 
-    fs::write(input, "two\n").unwrap();
+    fs::write(&input, "two\n").unwrap();
     let retry = execute(continue_args(&run, &["plan"]), "pass");
     assert_eq!(completed(&retry)["outcome"], "succeeded");
     let show = status_document(&run);
@@ -6578,6 +6880,7 @@ steps:
       value: {kind: text, from: path, path: base.txt}
   plan:
     kind: cmd
+    workspace: new
     command: {argv: [sh, -c, 'printf plan > plan.txt']}
     outputs:
       value: {kind: text, from: path, path: plan.txt}
@@ -6592,6 +6895,7 @@ steps:
       receipt: {kind: text, from: path, path: receipt.txt}
   finish:
     kind: cmd
+    workspace: none
     dependsOn: [notify]
     command: {argv: [sh, -c, 'test "$PHASE" = pass']}
 "#,

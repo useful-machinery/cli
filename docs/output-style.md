@@ -169,7 +169,9 @@ Banned from human prose:
   its streaming variant describes newline-delimited events, and
   `PaginationArgs<MAX>` states the selected `--limit` bound. A command-local
   option that happens to reuse a long spelling for a different concept is a
-  different identity and need not have equal help.
+  different identity and need not have equal help. In `org credential`,
+  `--runs` on `authorize` applies to an installation, while `connect` and
+  `reconnect` set an OAuth credential's audience with different defaults.
 - Value placeholders are semantic nouns (`<WHEN>`, `<PATH>`); enumerations
   appear only in `[possible values:]`; sentinel values like `-` are explained
   in the description; static defaults appear only in `[default:]`, dynamic
@@ -204,9 +206,9 @@ separate entity family.
   of this closed set: `accept`, `add`, `answer`, `approve`, `archive`,
   `authorize`, `cancel`, `connect` (joins a service to its owner by the
   provider's sign-in or by a token), `create`, `credentials`, `deauthorize`, `decline`, `declare`,
-  `delete`, `deliver`, `disable`, `disconnect` (ends what `connect` joined), `doctor`,
+  `delete`, `deliver`, `disable`, `disconnect` (ends what `connect` joined), `discover`, `doctor`,
   `download`, `drain`, `enable`, `end`, `event`,
-  `hand-back`, `handover`, `interrupt`, `issue`, `leave`, `link`, `list`, `login`,
+  `hand-back`, `interrupt`, `issue`, `leave`, `link`, `list`, `login`,
   `logout`, `pause`, `propose`, `prune` (removes what a runner keeps on its host,
   and without `--yes` reports it), `publish`, `reconnect`, `reference`, `release`,
   `remove`, `replay`, `restore`, `resume`, `retry`, `revoke`, `rotate`,
@@ -252,20 +254,18 @@ separate entity family.
   except `project webhook secret revoke`, which ends only the overlap of a
   secret a rotation already replaced and takes no `--yes`. Of other leaves only
   `authorize` and `deauthorize` of `account credential` and `org credential`,
-  `org credential declare`, `project update` and `runner prune` have `--yes`. For
-  `project update` it confirms `--clear-repository` alone. The `authorize`
-  and `deauthorize` leaves and `account credential disconnect` check `--yes` themselves,
-  refusing its absence as clap does but with the statement of what the command
-  will do; since the refusal comes before the name is looked up, it states that
-  for an OAuth credential, a native credential and your token credential alike, or, for `org
-  credential authorize` and `deauthorize` given `--project`, for an
-  organization's integration authorization alone, and the leaf states only the
-  lines of what it acts on before it acts. `account credential authorize` and
-  `deauthorize` given `--runner` without `--yes`, where standard input and
-  standard error are terminals and `--json` is absent, make that statement and
-  ask a `[y/N]` question instead of refusing. `org credential declare` resolves
-  the runner and states who can use its credential, then asks the same question
-  on a terminal without `--json` and elsewhere refuses a missing `--yes`.
+  `org credential declare`, `project update` and `runner prune` have `--yes`.
+  `project update` uses it to confirm `--clear-repository`. The authorization
+  commands and `account credential disconnect` check `--yes` themselves and describe
+  the effects. Before looking up a credential, a missing-`--yes` refusal describes
+  each credential type the command accepts. When authorizing an integration,
+  `org credential authorize` resolves the integration first and describes what
+  the authorization covers. Before acting, the command describes the effects for
+  the selected credential. `account credential authorize` and `deauthorize` with
+  `--runner` and without `--yes` ask a `[y/N]` question when standard input and
+  standard error are terminals and `--json` is absent. `org credential declare`
+  resolves the runner and states who can use its credential. It asks the same
+  question on a terminal without `--json` and requires `--yes` elsewhere.
   This set covers permanent deletion, departure, delegation or invitation
   closure, and operations that grant or invalidate access. Reversible
   runner mode changes, including `runner disable` and `runner drain`, are not
@@ -291,6 +291,9 @@ Pagination:
   prints them as one list, so it has no continuation to offer: an organization
   holds few integrations, and GitLab's are capped at 100.
 
+  `org provider list` returns all of an organization's OAuth provider rows in one
+  response. An organization holds at most 16 rows.
+
   `org integration repository list` pages a GitLab integration's repositories, but
   of a GitHub binding it cannot offer bounded pagination: the public GitHub
   installation-repository API endpoint accepts neither a limit nor a cursor and
@@ -313,9 +316,14 @@ Pagination:
 
   `account credential list` reads every page of the member's credentials itself
   and prints them in one listing, followed by the providers the member holds
-  no credential of and then the member's token credentials: that closing list is true only of
+  no credential of and then the member's secrets: that closing list is true only of
   the whole set, so a page of it would misreport what the member holds. A
   member holds a few credentials, one per provider in the normal case, so the whole
   set is small. `account credential show CREDENTIAL` prints one credential, and
   for an OAuth credential the newest tokens issued from it: `--uses N` is how many,
   not a page size, and there is no cursor to follow.
+
+  `account notification list` reads every page of the person's notification
+  settings itself and prints them as one list, so it has no continuation to
+  offer: the command exists to show every organization at once, and a person
+  belongs to few.

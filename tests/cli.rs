@@ -27,6 +27,8 @@ use std::time::Duration;
 mod account_deletion;
 #[path = "cli/account_integration.rs"]
 mod account_integration;
+#[path = "cli/account_secret.rs"]
+mod account_secret;
 #[path = "cli/account_show.rs"]
 mod account_show;
 #[path = "cli/account_signup.rs"]
@@ -85,6 +87,12 @@ mod invitation;
 mod notification;
 #[path = "cli/org_integration.rs"]
 mod org_integration;
+#[path = "cli/org_oauth_credential.rs"]
+mod org_oauth_credential;
+#[path = "cli/org_provider.rs"]
+mod org_provider;
+#[path = "cli/org_secret.rs"]
+mod org_secret;
 #[path = "cli/organization.rs"]
 mod organization;
 #[path = "cli/organization_audit.rs"]
@@ -142,8 +150,6 @@ mod runner_grant_tokens;
 mod runner_harness;
 #[path = "cli/runner_home.rs"]
 mod runner_home;
-#[path = "cli/runner_lease.rs"]
-mod runner_lease;
 #[path = "cli/runner_login_check.rs"]
 mod runner_login_check;
 #[path = "cli/runner_protocol_corpus.rs"]

@@ -46,8 +46,8 @@ use super::schema_common::{
     parse_canonical_utc_timestamp,
 };
 use super::validated::{
-    ResolvedDirectPrerequisite, ResolvedOutputSource, SourceEnd, ValidatedMessageSource,
-    ValidatedStep, WorkflowNodeRole, WorkflowValueType,
+    ResolvedDirectPrerequisite, ResolvedOutputSource, SourceEnd, ValidatedHarness,
+    ValidatedMessageSource, ValidatedStep, WorkflowNodeRole, WorkflowValueType,
 };
 
 const SHA256_ALGORITHM: &str = "sha256";
@@ -796,8 +796,8 @@ fn validate_and_project_result(
         .as_ref()
         .map(|finalization| finalization.trigger)
         .unwrap_or(match result.outcome {
-            // A waiting or continued attempt's steps are terminal as a success's
-            // are.
+            // A waiting or continued attempt's steps are terminal as a success's are, with
+            // the failed agent of a credential wait checked separately.
             WorkflowOutcomeV1::Succeeded
             | WorkflowOutcomeV1::Waiting
             | WorkflowOutcomeV1::Continued => FinalizationTriggerV1::Succeeded,
@@ -806,10 +806,23 @@ fn validate_and_project_result(
         });
     validate_output_producers(attempt, result, workflow)
         .map_err(|()| ProjectionInvariant::OutputProducers)?;
-    let ordinary_steps = project_steps(&snapshot.root, attempt, result, workflow)
+    let prior = attempt.prior_attempt_number.and_then(|number| {
+        snapshot
+            .state
+            .attempts
+            .iter()
+            .find(|prior| prior.attempt_number == number)
+    });
+    let ordinary_steps = project_steps(&snapshot.root, attempt, prior, result, workflow)
         .map_err(|()| ProjectionInvariant::Steps)?;
-    validate_terminal_step_facts(ordinary_trigger, &ordinary_steps, workflow)
-        .map_err(|()| ProjectionInvariant::TerminalSteps)?;
+    validate_terminal_step_facts(
+        ordinary_trigger,
+        &ordinary_steps,
+        workflow,
+        result.credential_wait_step.as_deref(),
+        result.outcome == WorkflowOutcomeV1::Waiting,
+    )
+    .map_err(|()| ProjectionInvariant::TerminalSteps)?;
     let (finalization, finalizers) =
         project_finalization(&snapshot.root, attempt, result, workflow)
             .map_err(|()| ProjectionInvariant::Finalization)?;
@@ -835,7 +848,7 @@ fn validate_and_project_result(
         let ArchivedStepDetail::Evidence(NodeDetail::Cancellation(detail)) = &step.detail else {
             return false;
         };
-        let actual = archived_cancellation_reason(detail.code);
+        let actual = detail.code;
         match step.role {
             WorkflowNodeRole::Step => !ordinary_node_cancellation_matches(
                 actual,
@@ -910,6 +923,7 @@ fn validate_output_producers(
 fn project_steps(
     root: &OwnedFd,
     attempt: &LocalAttemptV1,
+    prior: Option<&LocalAttemptV1>,
     result: &WorkflowResultV1,
     workflow: &super::resolution::ResolvedWorkflow,
 ) -> Result<Vec<ArchivedStep>, ()> {
@@ -944,6 +958,20 @@ fn project_steps(
             {
                 return Err(());
             }
+            let replayed_failure = step.state == WorkflowStepStateV1::Failed
+                && step.started_at.is_none()
+                && step.command_output.is_none()
+                && attempt.continuation.as_ref().is_some_and(|record| {
+                    result_metadata::allows_replayed_step_failure(record, &step.id)
+                })
+                && prior.is_some_and(|prior| {
+                    prior.state == AttemptStateV1::WorkflowFailed
+                        && prior
+                            .progress
+                            .steps
+                            .iter()
+                            .any(|old| durable.replays_failure_from(old, definition))
+                });
             project_step(
                 step,
                 definition,
@@ -954,6 +982,7 @@ fn project_steps(
                     .get(&step.id)
                     .is_some_and(|outputs| !outputs.is_empty()),
                 durable.outputs.as_ref().map(Vec::len),
+                replayed_failure,
             )
         })
         .collect()
@@ -1049,6 +1078,7 @@ fn project_finalization(
                 maximum_stream_bytes,
                 false,
                 durable.outputs.as_ref().map(Vec::len),
+                false,
             )
         })
         .collect::<Result<Vec<_>, ()>>()?;
@@ -1354,7 +1384,20 @@ fn validate_terminal_step_facts(
     trigger: FinalizationTriggerV1,
     steps: &[ArchivedStep],
     workflow: &super::resolution::ResolvedWorkflow,
+    credential_wait_step: Option<&str>,
+    waiting: bool,
 ) -> Result<(), ()> {
+    if let Some(id) = credential_wait_step
+        && !matches!(
+            workflow.definition.steps.get(id),
+            Some(ValidatedStep::Agent(step)) if matches!(
+                &step.agent.harness,
+                ValidatedHarness::ClaudeCode(_) | ValidatedHarness::Codex(_)
+            )
+        )
+    {
+        return Err(());
+    }
     for step in steps {
         match &step.detail {
             ArchivedStepDetail::Evidence(NodeDetail::Blocked(detail)) => {
@@ -1385,7 +1428,11 @@ fn validate_terminal_step_facts(
                     }
                 }
             }
-            ArchivedStepDetail::Evidence(NodeDetail::NotRun(_)) => {
+            ArchivedStepDetail::Evidence(NodeDetail::NotRun(detail)) => {
+                // A wait ends the attempt before its unstarted steps, whatever they depend on.
+                if waiting && detail.code == NonExecutionCode::NotReached {
+                    continue;
+                }
                 let definition = workflow.definition.steps.get(&step.id).ok_or(())?;
                 if direct_prerequisites(definition)
                     .iter()
@@ -1405,7 +1452,9 @@ fn validate_terminal_step_facts(
     }
 
     let valid_outcome = match trigger {
-        FinalizationTriggerV1::Succeeded => steps.iter().all(step_succeeds_workflow),
+        FinalizationTriggerV1::Succeeded => steps.iter().all(|step| {
+            credential_wait_step == Some(step.id.as_str()) || step_succeeds_workflow(step)
+        }),
         FinalizationTriggerV1::Failed => true,
         FinalizationTriggerV1::Cancelled => {
             steps.iter().all(|step| {
@@ -1425,6 +1474,7 @@ fn project_step(
     maximum_stream_bytes: u64,
     inherited_data_available: bool,
     committed_outputs: Option<usize>,
+    replayed_failure: bool,
 ) -> Result<ArchivedStep, ()> {
     // Only a `succeeded` `workflow` step records its failed child.
     if step.failed_child.is_some()
@@ -1510,43 +1560,50 @@ fn project_step(
     };
     let timing_present = started_at.is_some();
     let output_present = command_output.is_some();
-    let valid_timing = match state {
-        WorkflowStepStateV1::Succeeded => timing_present,
-        WorkflowStepStateV1::Failed => match &detail {
-            ArchivedStepDetail::Evidence(NodeDetail::Failed(failure)) => {
-                timing_present == (failure.phase != super::evidence::FailurePhase::Condition)
+    let valid_timing = replayed_failure
+        || match state {
+            WorkflowStepStateV1::Succeeded => timing_present,
+            WorkflowStepStateV1::Failed => match &detail {
+                ArchivedStepDetail::Evidence(NodeDetail::Failed(failure)) => {
+                    timing_present == (failure.phase != super::evidence::FailurePhase::Condition)
+                }
+                _ => false,
+            },
+            WorkflowStepStateV1::Inherited
+            | WorkflowStepStateV1::Blocked
+            | WorkflowStepStateV1::Skipped
+            | WorkflowStepStateV1::NotRun => !timing_present,
+            WorkflowStepStateV1::Cancelled => !output_present || timing_present,
+        };
+    let valid_output = replayed_failure
+        || match (definition, &detail) {
+            (ValidatedStep::Agent(_) | ValidatedStep::Workflow(_), _) => !output_present,
+            (ValidatedStep::Command(_), ArchivedStepDetail::Succeeded) => output_present,
+            (
+                ValidatedStep::Command(_),
+                ArchivedStepDetail::Evidence(NodeDetail::Failed(failure)),
+            ) => {
+                output_present
+                    == !matches!(
+                        failure.phase,
+                        super::evidence::FailurePhase::Start
+                            | super::evidence::FailurePhase::Condition
+                    )
             }
-            _ => false,
-        },
-        WorkflowStepStateV1::Inherited
-        | WorkflowStepStateV1::Blocked
-        | WorkflowStepStateV1::Skipped
-        | WorkflowStepStateV1::NotRun => !timing_present,
-        WorkflowStepStateV1::Cancelled => !output_present || timing_present,
-    };
-    let valid_output = match (definition, &detail) {
-        (ValidatedStep::Agent(_) | ValidatedStep::Workflow(_), _) => !output_present,
-        (ValidatedStep::Command(_), ArchivedStepDetail::Succeeded) => output_present,
-        (ValidatedStep::Command(_), ArchivedStepDetail::Evidence(NodeDetail::Failed(failure))) => {
-            output_present
-                == !matches!(
-                    failure.phase,
-                    super::evidence::FailurePhase::Start | super::evidence::FailurePhase::Condition
-                )
-        }
-        (
-            ValidatedStep::Command(_),
-            ArchivedStepDetail::Evidence(
-                NodeDetail::Blocked(_)
-                | NodeDetail::Skipped(_)
-                | NodeDetail::NotRun(_)
-                | NodeDetail::Inherited(_),
-            ),
-        ) => !output_present,
-        (ValidatedStep::Command(_), ArchivedStepDetail::Evidence(NodeDetail::Cancellation(_))) => {
-            true
-        }
-    };
+            (
+                ValidatedStep::Command(_),
+                ArchivedStepDetail::Evidence(
+                    NodeDetail::Blocked(_)
+                    | NodeDetail::Skipped(_)
+                    | NodeDetail::NotRun(_)
+                    | NodeDetail::Inherited(_),
+                ),
+            ) => !output_present,
+            (
+                ValidatedStep::Command(_),
+                ArchivedStepDetail::Evidence(NodeDetail::Cancellation(_)),
+            ) => true,
+        };
     if !valid_timing || !valid_output {
         return Err(());
     }
@@ -1733,27 +1790,6 @@ fn project_cancellation(
         )
         .ok_or(())?,
     }))
-}
-
-fn archived_cancellation_reason(
-    reason: super::admission::CancellationReason,
-) -> CancellationReasonV1 {
-    match reason {
-        super::admission::CancellationReason::UserRequest => CancellationReasonV1::UserRequest,
-        super::admission::CancellationReason::TerminationRequest => {
-            CancellationReasonV1::TerminationRequest
-        }
-        super::admission::CancellationReason::CallerOutputFailure => {
-            CancellationReasonV1::CallerOutputFailure
-        }
-        super::admission::CancellationReason::RunnerShutdown => {
-            CancellationReasonV1::RunnerShutdown
-        }
-        super::admission::CancellationReason::ExecutionLeaseExpired => {
-            CancellationReasonV1::ExecutionLeaseExpired
-        }
-        super::admission::CancellationReason::ForceAbort => CancellationReasonV1::ForceAbort,
-    }
 }
 
 fn validate_exports(
@@ -2170,7 +2206,17 @@ mod tests {
             "detail": {"code": "not_reached"}
         }))
         .unwrap();
-        let project = |role| project_step(&step, &workflow.steps["build"], role, 1024, false, None);
+        let project = |role| {
+            project_step(
+                &step,
+                &workflow.steps["build"],
+                role,
+                1024,
+                false,
+                None,
+                false,
+            )
+        };
 
         let archived = project(WorkflowNodeRole::Step).unwrap();
         assert_eq!(
@@ -2197,6 +2243,7 @@ mod tests {
             inputs: BTreeMap::new(),
             nesting: super::super::validation::ChildNesting::Stage,
             has_root_blocks: false,
+            environment_passthrough: BTreeSet::new(),
             paths: BTreeSet::new(),
         };
         let stage = super::super::validation::validate_with_children(
@@ -2260,6 +2307,7 @@ mod tests {
                 1024,
                 false,
                 Some(1),
+                false,
             )
         };
 

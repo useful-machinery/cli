@@ -25,7 +25,7 @@ use super::assignment::{
 };
 use super::gateway::{
     RunnerHttpReply, RunnerSession, RunnerWelcome, accept_runner_connection_answering,
-    accept_runner_socket, cloud_welcome, open_runner_session, serve_runner_http,
+    accept_runner_socket, open_runner_session, serve_runner_http,
 };
 use super::run_records::{RunRecordStore, TreeFile};
 use super::runner_agent_login::{
@@ -247,7 +247,10 @@ async fn pending_hello(
 }
 
 async fn welcome(socket: &mut RunnerSession, hello: &Value) {
-    socket.send(cloud_welcome()).await.unwrap();
+    socket
+        .send(RunnerWelcome::default().continuing(hello))
+        .await
+        .unwrap();
     socket.acknowledge(hello).await.unwrap();
 }
 
@@ -402,9 +405,6 @@ fn promotion_credentials(route: &str, body: &Value) -> Option<RunnerHttpReply> {
                 600,
             ));
         }
-        "/v1/runner/credentials/token-providers" => json!({
-            "schemaVersion": 1, "providers": [],
-        }),
         "/v1/runner/credential-sources" => {
             return Some(http_response("204 No Content", None, b"").into());
         }
@@ -802,7 +802,7 @@ async fn a_pending_credential_connects_after_current_refusal_without_rejoining()
 }
 
 #[tokio::test]
-async fn a_refused_credential_leaves_an_accepted_assignment_in_place() {
+async fn a_refused_credential_gives_up_an_accepted_assignment() {
     let fixture = AssignmentFixture::new(false, Source::Available);
     let mut session = fixture.connect(None).await;
     session
@@ -814,8 +814,19 @@ async fn a_refused_credential_leaves_an_accepted_assignment_in_place() {
     let stream = session.accept_upgrade().await;
     answer_upgrade(stream, "401 Unauthorized", &session.socket.authorization).await;
 
-    let status = wait_for_connection(session.config_path(), "authentication_failed");
-    assert_eq!(status["assignmentCounts"]["accepted"], 1, "{status}");
+    // A runner Cloud refuses stops its runs rather than holding them for a later return.
+    let socket = config_path_field(session.config_path(), "controlSocketPath");
+    poll_until(
+        "the refused runner to give up its accepted assignment",
+        || runner_status(&socket),
+        |answer| {
+            answer.as_ref().is_ok_and(|answer| {
+                answer["status"]["connectionState"] == "authentication_failed"
+                    && answer["status"]["assignmentCounts"]["accepted"] == 0
+            })
+        },
+    )
+    .unwrap();
 }
 
 const STOP_INTERVAL: Duration = Duration::from_secs(1);
@@ -979,7 +990,6 @@ steps:
             2,
             json!({
                 "executionSpecId": spec,
-                "lease": {"leaseSequence": 1},
             }),
         ))
         .await;

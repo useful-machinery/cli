@@ -55,9 +55,8 @@ fn registration_body() -> Vec<u8> {
             "validCredentialCount": 1
         },
         "connectivity": {
-            "state": "online",
-            "connectedAt": "2026-08-09T12:03:00Z",
-            "lastSeenAt": "2026-08-09T12:04:00Z"
+            "state": "unreachable",
+            "unreachableSince": "2026-08-09T12:04:00Z"
         },
         "activity": {"state": "assigned", "currentAssignmentCount": 1,
             "currentAssignment": {
@@ -89,7 +88,11 @@ fn generated_runner_client_decodes_independent_cloud_and_advertised_projections(
     );
     assert_eq!(runner.enrollment.valid_credential_count, 1);
     assert_eq!(
-        runner.connectivity.last_seen_at.as_deref(),
+        runner.connectivity.state,
+        models::runner_connectivity::State::Unreachable
+    );
+    assert_eq!(
+        runner.connectivity.unreachable_since.as_deref(),
         Some("2026-08-09T12:04:00Z")
     );
     assert_eq!(runner.activity.current_assignment_count, 1);

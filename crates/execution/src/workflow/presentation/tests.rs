@@ -2326,6 +2326,7 @@ async fn a_waiting_stage_whose_child_failed_is_summarized_as_failed() {
             on_hand_back: None,
             rule: None,
             interrupted: None,
+            credential: None,
             kept: None,
             counted: false,
         },

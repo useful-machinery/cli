@@ -46,6 +46,31 @@ impl RunnerWatchBoundary for ScriptedTerminalBoundary {
 }
 
 #[test]
+fn a_cloud_wait_is_drawn_alongside_the_runs_steps() {
+    let mut overview = overview(BOOT_A);
+    overview.assignments[0].cloud_wait = Some(RunnerWatchCloudWait {
+        since: Some(timestamp("2026-11-19T14:12:34Z")),
+        steps: vec![(
+            "workflows/child.yaml".to_owned(),
+            "fetch-dependencies".to_owned(),
+        )],
+    });
+    let screen = RunnerWatchScreen::new(overview, observed_at(0));
+    for area in [MINIMUM, Rect::new(0, 0, 120, 30)] {
+        let mut interaction = RunnerWatchInteraction::new(area);
+        let drawn = buffer_text(&render_screen(&screen, &mut interaction, area, false));
+        for expected in [
+            "build › implement",
+            "Cloud",
+            "14:12:34Z",
+            "fetch-dependencies",
+        ] {
+            assert!(drawn.contains(expected), "missing {expected}: {drawn}");
+        }
+    }
+}
+
+#[test]
 fn overview_draws_each_fact_whole_and_without_color_at_the_minimum_size() {
     let mut screen = RunnerWatchScreen::new(overview(BOOT_A), observed_at(0));
     let mut interaction = RunnerWatchInteraction::new(MINIMUM);
@@ -58,8 +83,6 @@ fn overview_draws_each_fact_whole_and_without_color_at_the_minimum_size() {
         "build › implement",
         "external",
         "approval",
-        "lease ok 42s",
-        "lease renewing 51s",
         "1 working",
         "2 waiting",
         "succeeded",
@@ -624,7 +647,7 @@ fn an_opened_assignment_draws_its_facts_url_and_run() {
             let short = short_id(&entry.assignment_id).unwrap();
             assert!(drawn(&entry.assignment_id) || drawn(&short), "{rows:#?}");
             assert!(drawn("attempt 2"), "{rows:#?}");
-            assert!(words(&["running"]) && words(&["ok", "42s"]), "{rows:#?}");
+            assert!(words(&["running"]), "{rows:#?}");
             assert!(words(&["engineering"]), "{rows:#?}");
             assert!(words(&[id]), "missing {id}: {rows:#?}");
             if area == wide {
@@ -867,19 +890,17 @@ async fn a_run_absent_from_an_answer_keeps_the_last_one_drawn() {
             }
             // The facts row follows each answer.
             let mut entry = assignment("AUTO-751");
-            if let Some(lease) = &mut entry.lease {
-                lease.time_left = Duration::from_secs(39);
-            }
+            entry.attempt_number = 3;
             held(entry, None, None)
         });
         let mut watch = Watch::start(source, SteppingClock::new());
 
         watch.press(TerminalInputEvent::Enter);
         let frame = watch
-            .frame(|frame| opened_frame(frame) && rows_with(&frame_rows(frame), &["39s"]))
+            .frame(|frame| opened_frame(frame) && rows_with(&frame_rows(frame), &["attempt", "3"]))
             .await;
         let rows = frame_rows(&frame);
-        assert!(rows_with(&rows, &["attempt", "2"]), "{frame}");
+        assert!(rows_with(&rows, &["attempt", "3"]), "{frame}");
         for id in ids {
             assert_eq!(rows_with(&rows, &[id]), ever_given, "{id}: {frame}");
         }
@@ -1904,10 +1925,7 @@ fn overview(boot_id: &str) -> RunnerWatchOverview {
                 phase: "waiting".to_owned(),
                 mark: RunnerWatchMark::Pending,
                 held: Duration::from_secs(3 * 60),
-                lease: Some(RunnerWatchLease {
-                    health: "renewing".to_owned(),
-                    time_left: Duration::from_secs(51),
-                }),
+                cloud_wait: None,
                 detail: RunnerWatchAssignmentDetail::Wait(RunnerWatchWait {
                     kind: "external".to_owned(),
                     step: vec!["queue".to_owned()],
@@ -1925,7 +1943,7 @@ fn overview(boot_id: &str) -> RunnerWatchOverview {
                 phase: "waiting".to_owned(),
                 mark: RunnerWatchMark::Pending,
                 held: Duration::from_secs(3_600 + 2 * 60),
-                lease: None,
+                cloud_wait: None,
                 detail: RunnerWatchAssignmentDetail::Wait(RunnerWatchWait {
                     kind: "approval".to_owned(),
                     step: vec!["review".to_owned()],
@@ -1981,7 +1999,7 @@ fn overview(boot_id: &str) -> RunnerWatchOverview {
     }
 }
 
-/// A working assignment with one running step under a child run and a healthy lease.
+/// A working assignment with one running step under a child run.
 fn assignment(subject: &str) -> RunnerWatchAssignment {
     RunnerWatchAssignment {
         assignment_id: format!("asg_{subject}"),
@@ -1994,10 +2012,7 @@ fn assignment(subject: &str) -> RunnerWatchAssignment {
         phase: "running".to_owned(),
         mark: RunnerWatchMark::Active,
         held: Duration::from_secs(18 * 60),
-        lease: Some(RunnerWatchLease {
-            health: "ok".to_owned(),
-            time_left: Duration::from_secs(42),
-        }),
+        cloud_wait: None,
         detail: RunnerWatchAssignmentDetail::Steps {
             steps: vec![RunnerWatchStep {
                 path: vec!["build".to_owned(), "implement".to_owned()],

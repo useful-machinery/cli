@@ -141,7 +141,7 @@ fn organization_audit_list_preserves_one_privacy_safe_page_as_stable_json() {
     let requests = server.finish();
     assert_eq!(requests.len(), 1, "the CLI must return exactly one page");
     assert!(requests[0].starts_with(
-        "GET /api/v1/organizations/acme-research/audit-records?limit=100&cursor=opaque+%2F%2B%3D%3F%26&vocabulary=11 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/audit-records?limit=100&cursor=opaque+%2F%2B%3D%3F%26&vocabulary=13 HTTP/1.1\r\n"
     ));
     assert_eq!(
         header_value(&requests[0], "authorization"),
@@ -330,7 +330,7 @@ fn refused_organization_audit_listing_reports_outcome_and_exit_without_server_wo
     }
 }
 
-fn gitlab_audit_item(
+fn audit_item(
     record_id: &str,
     occurred_at: &str,
     actor: serde_json::Value,
@@ -364,7 +364,7 @@ fn gitlab_audit_page() -> serde_json::Value {
     });
     serde_json::json!({
         "items": [
-            gitlab_audit_item(
+            audit_item(
                 "aud_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "2026-10-20T12:00:00Z",
                 principal.clone(),
@@ -376,7 +376,7 @@ fn gitlab_audit_page() -> serde_json::Value {
                     "after": "[\"12\",\"34\"]"
                 }]),
             ),
-            gitlab_audit_item(
+            audit_item(
                 "aud_01k0z6r1w8f4jy2m7q9v3x5abd",
                 "2026-10-20T12:01:00Z",
                 principal,
@@ -384,7 +384,7 @@ fn gitlab_audit_page() -> serde_json::Value {
                 connection,
                 serde_json::json!([{ "field": "state", "before": "active", "after": "disconnected" }]),
             ),
-            gitlab_audit_item(
+            audit_item(
                 "aud_01k0z6r1w8f4jy2m7q9v3x5abe",
                 "2026-10-20T12:02:00Z",
                 serde_json::json!({ "kind": "system" }),
@@ -425,7 +425,7 @@ fn organization_audit_list_reads_gitlab_connection_and_candidate_records() {
     assert_eq!(document["items"], page["items"]);
     let requests = server.finish();
     assert!(requests[0].starts_with(
-        "GET /api/v1/organizations/acme-research/audit-records?vocabulary=11 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/audit-records?vocabulary=13 HTTP/1.1\r\n"
     ));
 
     let (server, _directory, _path, credential_path) =
@@ -458,7 +458,7 @@ fn organization_audit_list_reads_gitlab_connection_and_candidate_records() {
 #[test]
 fn organization_audit_list_reads_connection_authorization_records() {
     let page = serde_json::json!({
-        "items": [gitlab_audit_item(
+        "items": [audit_item(
             "aud_01k0z6r1w8f4jy2m7q9v3x5abc",
             "2026-11-18T12:00:00Z",
             serde_json::json!({
@@ -478,7 +478,7 @@ fn organization_audit_list_reads_connection_authorization_records() {
                 { "field": "runs", "before": "all" },
                 { "field": "state", "before": "active", "after": "revoked" }
             ]),
-        ), gitlab_audit_item(
+        ), audit_item(
             "aud_01k0z6r1w8f4jy2m7q9v3x5abd",
             "2026-11-18T11:00:00Z",
             serde_json::json!({
@@ -495,7 +495,7 @@ fn organization_audit_list_reads_connection_authorization_records() {
                 { "field": "project_id", "after": "prj_01k0z6r1w8f4jy2m7q9v3x5abc" },
                 { "field": "runner_id", "after": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc" },
                 { "field": "connection_id", "after": "gac_01k0z6r1w8f4jy2m7q9v3x5abc" },
-                { "field": "repository_connection_id", "after": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc" },
+                { "field": "repository_connection_ids", "after": r#"["rpc_01k0z6r1w8f4jy2m7q9v3x5abc","rpc_01k0z6r1w8f4jy2m7q9v3x5abd"]"# },
                 { "field": "run_id", "after": "run_01k0z6r1w8f4jy2m7q9v3x5abc" },
                 { "field": "permissions", "after": "contents:write,pull_requests:write" }
             ]),
@@ -557,7 +557,7 @@ fn organization_audit_list_reads_connection_authorization_records() {
 #[test]
 fn organization_audit_list_reads_a_workflow_definition_deletion_record() {
     let page = serde_json::json!({
-        "items": [gitlab_audit_item(
+        "items": [audit_item(
             "aud_01k0z6r1w8f4jy2m7q9v3x5abc",
             "2026-11-18T12:00:00Z",
             serde_json::json!({
@@ -624,4 +624,242 @@ fn organization_audit_list_reads_a_workflow_definition_deletion_record() {
         );
     }
     server.finish();
+}
+
+#[test]
+fn organization_audit_list_reads_organization_provider_row_records() {
+    let actor = serde_json::json!({
+        "kind": "principal",
+        "principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc"
+    });
+    let subject = serde_json::json!({
+        "kind": "organization_provider_row",
+        "id": "opr-01k0z6r1w8f4jy2m7q9v3x5abc"
+    });
+    let page = serde_json::json!({
+        "items": [
+            audit_item(
+                "aud_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "2026-11-19T12:00:00Z",
+                actor.clone(),
+                "organization_provider_row.created",
+                subject.clone(),
+                serde_json::json!([
+                    { "field": "provider", "after": "example-oauth" },
+                    { "field": "state", "after": "disabled" },
+                    { "field": "revision", "after": "1" },
+                    { "field": "client_stored", "after": "false" }
+                ]),
+            ),
+            audit_item(
+                "aud_01k0z6r1w8f4jy2m7q9v3x5abd",
+                "2026-11-19T12:01:00Z",
+                actor,
+                "organization_provider_row.updated",
+                subject,
+                serde_json::json!([
+                    { "field": "provider", "after": "example-oauth" },
+                    { "field": "state", "before": "disabled", "after": "disabled" },
+                    { "field": "revision", "before": "1", "after": "2" },
+                    { "field": "client_stored", "after": "false" },
+                    { "field": "changed_members", "after": "[\"displayName\"]" },
+                    { "field": "client_removed", "after": "false" },
+                    { "field": "disabled", "after": "false" }
+                ]),
+            ),
+        ],
+        "warnings": []
+    });
+    let response = json_http_response("200 OK", page.clone());
+    let (server, _directory, _path, credential_path) =
+        organization::prepared_organization(vec![response.clone(), response], TOKEN);
+    let environment = deployment_environment(&server.api_url, &credential_path);
+    let mut args = vec![
+        "org",
+        "audit",
+        "list",
+        "--org",
+        "acme-research",
+        "--allow-insecure-http",
+    ];
+
+    let human = run_with_env(&args, &environment);
+    args.push("--json");
+    let json = run_with_env(&args, &environment);
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(
+            request.lines().next().unwrap(),
+            "GET /api/v1/organizations/acme-research/audit-records?vocabulary=13 HTTP/1.1"
+        );
+    }
+
+    assert!(human.status.success(), "{human:?}");
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    for expected in [
+        "details: available",
+        "action: organization_provider_row.created",
+        "action: organization_provider_row.updated",
+        "target: organization_provider_row opr-01k0z6r1w8f4jy2m7q9v3x5abc",
+        "changes: 4",
+        "revision: 1",
+        "changes: 7",
+        "revision: 1 → 2",
+        "changed_members: [\"displayName\"]",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+
+    assert!(json.status.success(), "{json:?}");
+    let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(document["items"], page["items"]);
+}
+
+#[test]
+fn organization_audit_list_reads_organization_oauth_credential_records() {
+    let principal_id = "prn_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let runner_id = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let run_id = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let credential_id = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let subject = serde_json::json!({
+        "kind": "organization_provider_credential",
+        "id": credential_id,
+    });
+    let page = serde_json::json!({
+        "items": [
+            audit_item(
+                "aud_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "2026-11-19T12:00:00Z",
+                serde_json::json!({"kind": "principal", "principalId": principal_id}),
+                "organization_provider_credential.created",
+                subject.clone(),
+                serde_json::json!([
+                    {"field": "provider", "after": "jira"},
+                    {"field": "version", "after": "1"},
+                    {"field": "state", "after": "active"},
+                    {"field": "audience", "after": "app_runs"},
+                ]),
+            ),
+            audit_item(
+                "aud_01k0z6r1w8f4jy2m7q9v3x5abd",
+                "2026-11-19T12:01:00Z",
+                serde_json::json!({"kind": "runner", "runnerId": runner_id}),
+                "organization_provider_credential.token_issued",
+                subject,
+                serde_json::json!([
+                    {"field": "version", "after": "1"},
+                    {"field": "run_id", "after": run_id},
+                    {"field": "runner_id", "after": runner_id},
+                ]),
+            ),
+        ],
+        "warnings": [],
+    });
+    let response = json_http_response("200 OK", page.clone());
+    let (server, _directory, _path, credential_path) =
+        organization::prepared_organization(vec![response.clone(), response], TOKEN);
+    let environment = deployment_environment(&server.api_url, &credential_path);
+    let mut args = vec![
+        "org",
+        "audit",
+        "list",
+        "--org",
+        "acme-research",
+        "--allow-insecure-http",
+    ];
+
+    let human = run_with_env(&args, &environment);
+    args.push("--json");
+    let json = run_with_env(&args, &environment);
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(
+            request.lines().next().unwrap(),
+            "GET /api/v1/organizations/acme-research/audit-records?vocabulary=13 HTTP/1.1"
+        );
+    }
+
+    assert!(human.status.success(), "{human:?}");
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let records: Vec<_> = stdout.split("record: aud_").skip(1).collect();
+    assert_eq!(records.len(), 2, "{stdout}");
+    for (record, item) in records.into_iter().zip(page["items"].as_array().unwrap()) {
+        let actor = &item["actor"];
+        let actor = match actor["kind"].as_str().unwrap() {
+            "principal" => format!("principal {principal_id}"),
+            "runner" => format!("runner {runner_id}"),
+            kind => panic!("unexpected actor kind {kind}"),
+        };
+        let mut expected = vec![
+            "details: available".to_owned(),
+            format!("actor: {actor}"),
+            format!("action: {}", item["action"].as_str().unwrap()),
+            format!("target: organization_provider_credential {credential_id}"),
+        ];
+        expected.extend(item["changes"].as_array().unwrap().iter().map(|change| {
+            format!(
+                "{}: {}",
+                change["field"].as_str().unwrap(),
+                change["after"].as_str().unwrap()
+            )
+        }));
+        for line in expected {
+            assert!(record.lines().any(|value| value == line), "missing {line}");
+        }
+    }
+
+    assert!(json.status.success(), "{json:?}");
+    let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(document["items"], page["items"]);
+}
+
+#[test]
+fn organization_audit_reads_a_secret_key_change() {
+    let page = serde_json::json!({
+        "items": [audit_item(
+            "aud_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "2026-11-18T12:00:00Z",
+            serde_json::json!({
+                "kind": "principal",
+                "principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc"
+            }),
+            "integration_token.created",
+            serde_json::json!({
+                "kind": "integration_token",
+                "id": "itk_01k0z6r1w8f4jy2m7q9v3x5abc"
+            }),
+            serde_json::json!([
+                { "field": "key", "after": "DEPLOY_KEY" }
+            ]),
+        )],
+        "warnings": []
+    });
+    let (server, _directory, _path, credential_path) = organization::prepared_organization(
+        vec![json_http_response("200 OK", page.clone())],
+        TOKEN,
+    );
+    let output = run_with_env(
+        &[
+            "org",
+            "audit",
+            "list",
+            "--org",
+            "acme-research",
+            "--json",
+            "--allow-insecure-http",
+        ],
+        &deployment_environment(&server.api_url, &credential_path),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["items"], page["items"]);
+    let request = &server.finish()[0];
+    assert!(request.contains("vocabulary=13"), "{request}");
 }

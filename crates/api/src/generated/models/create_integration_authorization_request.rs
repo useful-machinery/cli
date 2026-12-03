@@ -15,44 +15,39 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CreateIntegrationAuthorizationRequest : The project, runner, provider and integration an owner authorizes, and which runs.
+/// CreateIntegrationAuthorizationRequest : The provider and integration an owner authorizes, and which runs. Exactly one of runnerId and runnerPoolId is required.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateIntegrationAuthorizationRequest {
-    /// A project of the organization, whose runs the authorization is for.
-    #[serde(rename = "projectId")]
-    pub project_id: String,
     /// A runner registration of the organization.
-    #[serde(rename = "runnerId")]
-    pub runner_id: String,
+    #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// A runner pool of the organization.
+    #[serde(rename = "runnerPoolId", skip_serializing_if = "Option::is_none")]
+    pub runner_pool_id: Option<String>,
     /// The provider of the integration, named as the provider table names it; only an eligible provider is authorized.
     #[serde(rename = "provider")]
     pub provider: String,
     /// An integration of the organization at the provider. For `github`, use the GitHub App installation's ID.
     #[serde(rename = "integrationId")]
     pub integration_id: String,
-    /// Which runs of the project on the runner the authorization covers, fixed when it is made. `app` covers the app runs alone and `all` every run, whoever its actor is. Absent is `app`.
+    /// Which runs the authorization covers, fixed when it is made. `app` covers the app runs alone and `all` every run, whoever its actor is. Absent is `app`.
     #[serde(rename = "runs", skip_serializing_if = "Option::is_none")]
     pub runs: Option<Runs>,
 }
 
 impl CreateIntegrationAuthorizationRequest {
-    /// The project, runner, provider and integration an owner authorizes, and which runs.
-    pub fn new(
-        project_id: String,
-        runner_id: String,
-        provider: String,
-        integration_id: String,
-    ) -> CreateIntegrationAuthorizationRequest {
+    /// The provider and integration an owner authorizes, and which runs. Exactly one of runnerId and runnerPoolId is required.
+    pub fn new(provider: String, integration_id: String) -> CreateIntegrationAuthorizationRequest {
         CreateIntegrationAuthorizationRequest {
-            project_id,
-            runner_id,
+            runner_id: None,
+            runner_pool_id: None,
             provider,
             integration_id,
             runs: None,
         }
     }
 }
-/// Which runs of the project on the runner the authorization covers, fixed when it is made. `app` covers the app runs alone and `all` every run, whoever its actor is. Absent is `app`.
+/// Which runs the authorization covers, fixed when it is made. `app` covers the app runs alone and `all` every run, whoever its actor is. Absent is `app`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Runs {
     #[serde(rename = "app")]

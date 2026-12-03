@@ -25,9 +25,9 @@ With --from STEP, repeatable, the run continues from the named ordinary steps: t
 
 With --all, every step runs again as a new attempt, from the run's retained workflow and inputs. The attempt runs in --execution-root, or in the previous attempt's execution root when it is omitted, and a root an earlier attempt used is reported with a warning.
 
-With neither, a run waiting for repair or for its host is retried from the stage that failed: the retry is recorded, with the replacement profiles of --agent-profiles when given, and the run continues in the same command; a host wait's retry runs no requires.check. On either wait, a stage whose child run failed continues that child in place, inheriting its completed steps and rerunning the rest. An ended run that did not succeed continues from the stage it stood at: for a workflow of edges the step its latest attempt started last, for a Cloud run the step of the position it reported, and otherwise every step its latest attempt left unfinished; a run that names none is refused, naming --from and --all. In any other state, a run that is running or waits on another kind of wait, the command changes nothing and names the commands that apply.
+With neither, a run waiting for repair or for its host is retried from the stage that failed, and a run waiting for a credential from the waiting step: the retry is recorded, with the replacement profiles of --agent-profiles when given, and the run continues in the same command; a host wait's retry runs no requires.check. On either wait, a stage whose child run failed continues that child in place, inheriting its completed steps and rerunning the rest. An ended run that did not succeed continues from the stage it stood at: for a workflow of edges the step its latest attempt started last, for a Cloud run the step of the position it reported, and otherwise every step its latest attempt left unfinished; a run that names none is refused, naming --from and --all. In any other state, a run that is running or waits on another kind of wait, the command changes nothing and names the commands that apply.
 
-A run under the home runs in the previous attempt's execution root unless --execution-root names another. For a Cloud run the command asks Cloud for the continuation, the retry, or the repair the runner applies, under one request key sent again if the response is lost; --expected-version requires the run's version, and --wait follows a continuation until it settles, within --timeout. A retry with --all is always followed. Cloud's acceptance is not the runner's application. If the Cloud run lost its runner, request a replacement with useful workflow run handover RUN.";
+A run under the home runs in the previous attempt's execution root unless --execution-root names another. For a Cloud run the command asks Cloud for the continuation, the retry, or the repair the runner applies, under one request key sent again if the response is lost; --expected-version requires the run's version, and --wait follows a continuation until it settles, within --timeout. A retry with --all is always followed. Cloud's acceptance is not the runner's application. Cloud prefers the eligible, free runner that kept the run's files. Another eligible runner restores the record when Cloud keeps one or starts from the beginning when Cloud keeps none.";
 
 const COMMAND: &str = "useful workflow run retry";
 
@@ -69,7 +69,7 @@ pub(super) struct Command {
         long,
         requires = "execution_root",
         conflicts_with = "all",
-        help = "Continue only if the selected work can run without the previous execution root"
+        help = "Continue without the files earlier attempts left in the previous execution root"
     )]
     handover: bool,
 
@@ -166,10 +166,8 @@ impl Command {
     /// Reruns the Cloud run the lookup found: `--from` as the continuation request, `--all` as
     /// the retry request, and neither as `CloudRun::retry` chooses.
     fn in_cloud(self, run: InCloud) -> super::super::super::CommandResult {
-        if self.handover {
-            return Err(super::handover::local_option_on_cloud());
-        }
         if let Some(option) = [
+            self.handover.then_some("--handover"),
             self.workflow.as_ref().map(|_| "--workflow"),
             self.execution_root.as_ref().map(|_| "--execution-root"),
             self.agent_profiles.as_ref().map(|_| "--agent-profiles"),
@@ -209,7 +207,7 @@ impl Command {
         } else if self.from_steps.is_empty() {
             cloud.retry(self.expected_version, wait)
         } else {
-            cloud.continue_from(COMMAND, self.from_steps, self.expected_version, wait, None)
+            cloud.continue_from(COMMAND, self.from_steps, self.expected_version, wait)
         }
     }
 
@@ -333,6 +331,7 @@ impl Command {
         };
         // With no `--execution-root` the attempt runs where the previous one ran, which the
         // reuse warning then names.
+        let check_inherited_workspace = execution_root.is_none();
         let execution_root = match execution_root {
             Some(execution_root) => execution_root,
             None => match pending.prior_execution_root() {
@@ -354,18 +353,28 @@ impl Command {
             (workflow.clone(), inputs.clone(), maximum_parallel_steps)
         };
         // A run admitted from a tree retries only from an unchanged copy.
-        let (pending, verified) = match tokio::task::spawn_blocking(move || {
-            let verified = pending.verify_tree_copy();
-            (pending, verified)
-        })
-        .await
-        {
-            Ok(verified) => verified,
-            Err(_) => {
-                signal_task.abort();
-                return Err(anyhow::anyhow!("verify local workflow tree copy").into());
-            }
-        };
+        let (pending, verified, inherited_workspace) =
+            match tokio::task::spawn_blocking(move || {
+                let verified = pending.verify_tree_copy();
+                let workspace = if check_inherited_workspace {
+                    pending.inherited_workspace().and_then(|origin| {
+                        origin
+                            .map(|origin| origin.open_child_workspace())
+                            .transpose()
+                    })
+                } else {
+                    Ok(None)
+                };
+                (pending, verified, workspace)
+            })
+            .await
+            {
+                Ok(verified) => verified,
+                Err(_) => {
+                    signal_task.abort();
+                    return Err(anyhow::anyhow!("verify local workflow tree copy").into());
+                }
+            };
         let tree = match verified {
             None => None,
             Some(Ok(tree)) => Some(tree),
@@ -377,6 +386,13 @@ impl Command {
                 return super::create::rejection_exit(
                     output.render_tree_copy_rejection(&workflow.source.workflow_path, &mismatch),
                 );
+            }
+        };
+        let inherited_workspace = match inherited_workspace {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                signal_task.abort();
+                return super::create::diagnose(error);
             }
         };
         let tree_copy = pending.tree_copy().map(|(copy_root, _)| copy_root);
@@ -407,6 +423,9 @@ impl Command {
                 return Err(anyhow::anyhow!("prepare local workflow retry context").into());
             }
         };
+        if let Some(workspace) = inherited_workspace {
+            context = context.with_child_workspace(workspace);
+        }
         if workflow.requires_git_capture() {
             context = context.with_local_git_baseline(pending.git_baseline().cloned());
         }
@@ -495,7 +514,11 @@ impl Command {
                 drop(controls);
                 return Ok(super::resume::Begun::Withdrawn(Box::new(pending)));
             }
-            let owned_run = pending.begin(&admitted_for_begin);
+            let owned_run = if super::create::is_runner_managed() {
+                pending.begin(&admitted_for_begin)
+            } else {
+                pending.begin_with_workspace_source(&admitted_for_begin)
+            };
             drop(controls);
             owned_run.map(|owned_run| super::resume::Begun::Owned(Box::new(owned_run)))
         })
@@ -571,8 +594,8 @@ impl Command {
         .await
     }
 
-    /// `retry` on a waiting run: on a `repair` or `host` wait, records `control.retry`
-    /// naming it and continues the run as `resume` does.
+    /// `retry` on a waiting run: on a `repair`, `host` or `credential` wait, records
+    /// `control.retry` naming it and continues the run as `resume` does.
     async fn retry_wait(
         &self,
         run_directory: &Path,
@@ -593,7 +616,10 @@ impl Command {
             | WaitInspection::Satisfied { wait, .. }
             | WaitInspection::RuleInvalid { wait, .. }
             | WaitInspection::ConditionUnavailable { wait, .. }
-                if !matches!(wait.kind, WaitKind::Repair | WaitKind::Host) =>
+                if !matches!(
+                    wait.kind,
+                    WaitKind::Repair | WaitKind::Host | WaitKind::Credential
+                ) =>
             {
                 return refuse(&target.run_directory, &target.refusal("wait_kind_mismatch"));
             }

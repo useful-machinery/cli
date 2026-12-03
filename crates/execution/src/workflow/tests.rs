@@ -780,6 +780,7 @@ fn root_requires_decodes_as_and_integrations_as_declared() {
                             default: None,
                         }
                     )]),
+                    ..Integration::default()
                 }
             ),
             (IntegrationProvider::Github, Integration::default()),
@@ -805,6 +806,67 @@ fn root_requires_decodes_any_at_both_levels() {
         requires.integrations[&IntegrationProvider::Github].acting_as,
         Some(IntegrationAs::Any)
     );
+}
+
+#[test]
+fn root_requires_secrets_validates_with_their_own_sides() {
+    let root = fixture_root().join("valid");
+    let resolved =
+        resolution::resolve_workflow_file(&root, &root.join("root-secrets.yaml")).unwrap();
+    let requires = resolved.definition.root.unwrap().requires.unwrap();
+    assert_eq!(
+        requires.secrets,
+        BTreeMap::from([
+            ("EXAMPLE_API_KEY".to_owned(), None),
+            ("GH_TOKEN".to_owned(), Some(IntegrationAs::Org)),
+            ("GITHUB_TOKEN".to_owned(), Some(IntegrationAs::Member)),
+        ])
+    );
+}
+
+#[test]
+fn root_requires_secrets_rejects_protected_keys_and_file_partner_clashes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("workflow.yaml");
+    for (secrets, code, key) in [
+        (
+            "USEFUL_STEP_INPUTS: {}",
+            "secret_key_protected",
+            "USEFUL_STEP_INPUTS",
+        ),
+        ("GIT_ASKPASS: {}", "secret_key_protected", "GIT_ASKPASS"),
+        ("PATH: {}", "secret_key_protected", "PATH"),
+        (
+            "GIT_CONFIG_KEY: {}",
+            "secret_key_protected",
+            "GIT_CONFIG_KEY",
+        ),
+        (
+            "DEPLOY_KEY: {}, DEPLOY_KEY_FILE: {}",
+            "secret_file_partner_clash",
+            "DEPLOY_KEY",
+        ),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "schemaVersion: 1\nrequires: {{secrets: {{{secrets}}}}}\n\
+                 steps: {{prepare: {{kind: cmd, command: {{argv: [true-command]}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        let failure = resolution::resolve_workflow_file(root.path(), &path).unwrap_err();
+        let diagnostic = rejection::RejectionDiagnostic::from_resolution(
+            &failure,
+            rejection::SourceRootName::Unnamed,
+        );
+        assert_eq!(diagnostic.code, code, "{secrets}");
+        assert_eq!(
+            serde_json::to_value(diagnostic.location).unwrap(),
+            serde_json::json!({"kind": "secret", "key": key}),
+            "{secrets}"
+        );
+    }
 }
 
 #[test]
@@ -840,6 +902,17 @@ fn root_slack_hooks_decode_by_step_and_transition() {
             ),
         ])
     );
+}
+
+#[test]
+fn root_runner_loss_decodes_handling_and_after() {
+    let source = fs::read(fixture_root().join("valid/root-runner-loss.yaml")).unwrap();
+    let workflow = decode(&source).expect("a workflow with runnerLoss should decode");
+    let policy = workflow.root.unwrap().runner_loss.unwrap();
+    assert_eq!(policy.handling, super::RunnerLossHandling::Abandon);
+    let after = policy.after.unwrap();
+    assert_eq!(after.as_str(), "15m");
+    assert_eq!(after.seconds(), 900);
 }
 
 #[test]
@@ -919,38 +992,8 @@ fn root_integration_bindings_decode_with_kinds_defaults_and_integration_referenc
 }
 
 #[test]
-fn root_requires_decodes_a_declared_token_service() {
-    let workflow = decode(
-        &fs::read(fixture_root().join("valid/root-integrations-token-services.yaml")).unwrap(),
-    )
-    .unwrap();
-    let requires = workflow.root.unwrap().requires.unwrap();
-    assert_eq!(requires.acting_as, Some(IntegrationAs::Member));
-    assert_eq!(
-        requires.integrations,
-        BTreeMap::from([
-            (
-                IntegrationProvider::Mergify,
-                Integration {
-                    acting_as: Some(IntegrationAs::Org),
-                    bindings: BTreeMap::new(),
-                }
-            ),
-            (IntegrationProvider::Buildkite, Integration::default()),
-            (
-                IntegrationProvider::Cloudflare,
-                Integration {
-                    acting_as: Some(IntegrationAs::Org),
-                    bindings: BTreeMap::new(),
-                }
-            ),
-        ])
-    );
-}
-
-#[test]
 fn declared_integrations_iterate_in_the_bytewise_order_of_their_ids() {
-    let source = "schemaVersion: 1\nrequires:\n  integrations:\n    mergify: {}\n    linear: {}\n    gitlab.com: {}\n    github: {}\n    codex: {}\n    claude_code: {}\n    cloudflare: {}\n    buildkite: {}\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
+    let source = "schemaVersion: 1\nrequires:\n  integrations:\n    linear: {}\n    gitlab.com: {}\n    github: {}\n    codex: {}\n    claude_code: {}\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
     let integrations = decode(source.as_bytes())
         .unwrap()
         .root
@@ -965,16 +1008,7 @@ fn declared_integrations_iterate_in_the_bytewise_order_of_their_ids() {
         .collect();
     assert_eq!(
         keys,
-        [
-            "buildkite",
-            "claude_code",
-            "cloudflare",
-            "codex",
-            "github",
-            "gitlab.com",
-            "linear",
-            "mergify"
-        ]
+        ["claude_code", "codex", "github", "gitlab.com", "linear",]
     );
 }
 
@@ -1311,6 +1345,7 @@ fn a_structural_failure_names_the_field_and_the_rule() {
     );
 
     let invalid_root = fixture_root().join("invalid");
+    let secret_key_pattern = serde_json::json!("^[A-Za-z_][A-Za-z0-9_]{0,63}$");
     for (fixture, field, rule, expected) in [
         (
             "unknown-step-field.yaml",
@@ -1334,6 +1369,12 @@ fn a_structural_failure_names_the_field_and_the_rule() {
         (
             "workspace-unknown-value.yaml",
             "steps.work.workspace",
+            "enum",
+            Some(serde_json::json!(["new", "write", "read", "none"])),
+        ),
+        (
+            "workspace-finalizer.yaml",
+            "finalizers.cleanup.workspace",
             "enum",
             Some(serde_json::json!(["new", "write", "read", "none"])),
         ),
@@ -1372,10 +1413,19 @@ fn a_structural_failure_names_the_field_and_the_rule() {
                 "gitlab.com",
                 "linear",
                 "claude_code",
-                "codex",
-                "mergify",
-                "buildkite",
-                "cloudflare"
+                "codex"
+            ])),
+        ),
+        (
+            "root-integration-retired-provider.yaml",
+            "requires.integrations.mergify",
+            "enum",
+            Some(serde_json::json!([
+                "github",
+                "gitlab.com",
+                "linear",
+                "claude_code",
+                "codex"
             ])),
         ),
         (
@@ -1415,6 +1465,30 @@ fn a_structural_failure_names_the_field_and_the_rule() {
             "requires.integrations.linear.bindings.team.default",
             "type",
             Some(serde_json::json!(["string"])),
+        ),
+        (
+            "root-secret-key-grammar.yaml",
+            "requires.secrets.BAD-NAME",
+            "pattern",
+            Some(secret_key_pattern.clone()),
+        ),
+        (
+            "root-secret-key-too-long.yaml",
+            "requires.secrets.?",
+            "pattern",
+            Some(secret_key_pattern),
+        ),
+        (
+            "root-secret-unknown-field.yaml",
+            "requires.secrets.DEPLOY_KEY.value",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-secret-as-unknown.yaml",
+            "requires.secrets.DEPLOY_KEY.as",
+            "enum",
+            Some(serde_json::json!(["member", "org", "any"])),
         ),
         (
             "root-slack-unknown-transition.yaml",

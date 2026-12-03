@@ -12,7 +12,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches};
 
 use crate::exit_code::ExitCode;
-use useful_api::MemberGrantKind;
+use useful_api::{CredentialAudience, MemberGrantKind};
 
 /// Who can use a native grant once a runner holds it.
 pub(in crate::cli) const NATIVE_AUTHORIZE: &[&str] = &[
@@ -37,19 +37,37 @@ pub(in crate::cli) const TOKEN_DEAUTHORIZE: &[&str] = &[
      within five minutes",
 ];
 
+/// What revoking an OAuth credential does.
+pub(in crate::cli) const OAUTH_REVOKE: &[&str] = &[
+    "Revoking this credential in Cloud also revokes it at the provider only where the provider supports revocation.",
+];
+
 /// What revoking a token does, whoever's it is.
 pub(in crate::cli) const TOKEN_REVOKE: &[&str] = &[
     "the token credential is erased from Cloud; it stays valid at the service until it is ended there",
 ];
 
+/// The effect of ending a runner's authorization for a secret.
+pub(in crate::cli) const SECRET_DEAUTHORIZE: &[&str] = &[
+    "the runner cannot be issued the secret again under this authorization",
+    "ending this authorization asks no run to stop",
+];
+
+/// What revoking a secret does, whoever's it is.
+pub(in crate::cli) const SECRET_REVOKE: &[&str] =
+    &["the secret is erased from Cloud and its runner authorizations end"];
+
 /// What a statement depends on: the kind of the grant a leaf acts on, or that it acts on the
-/// member's or the organization's token of a token service, or on a runner's authorization
-/// for one of the organization's connections in one project.
+/// member's or the organization's token of a token service or secret, or on a runner's authorization
+/// for one of the organization's connections.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::cli) enum Kind {
     Grant(MemberGrantKind),
     Token,
     OrgToken,
+    OrgOAuth(CredentialAudience),
+    Secret,
+    OrgSecret,
     Connection,
 }
 
@@ -61,6 +79,9 @@ impl Kind {
             Self::Grant(MemberGrantKind::ProviderCredentialKindNative) => "a native credential",
             Self::Token => "your token credential",
             Self::OrgToken => "the organization's token credential",
+            Self::OrgOAuth(_) => "the organization's OAuth credential",
+            Self::Secret => "your secret",
+            Self::OrgSecret => "the organization's secret",
             Self::Connection => "an integration",
         }
     }
@@ -94,7 +115,7 @@ impl Statement {
     }
 }
 
-/// What selecting a personal pool changes about a grant command's statement.
+/// What selecting a pool changes about a grant command's statement.
 #[derive(Clone, Copy)]
 pub(super) enum PoolAction {
     Authorize,
@@ -102,37 +123,54 @@ pub(super) enum PoolAction {
 }
 
 impl PoolAction {
-    pub(super) const fn action(self) -> &'static str {
-        match self {
-            Self::Authorize => "to authorize the personal pool",
-            Self::Deauthorize => "to end the personal pool's authorization",
+    pub(super) const fn action(self, personal: bool) -> &'static str {
+        match (self, personal) {
+            (Self::Authorize, true) => "to authorize the personal pool",
+            (Self::Authorize, false) => "to authorize the runner pool",
+            (Self::Deauthorize, true) => "to end the personal pool's authorization",
+            (Self::Deauthorize, false) => "to end the runner pool's authorization",
         }
     }
 
-    pub(super) fn lines<C: Stated>(self, kind: Option<MemberGrantKind>) -> Vec<String> {
-        let common = match self {
-            Self::Authorize => {
-                "every runner your personal pool holds now or later can use the credential without further approval"
-            }
-            Self::Deauthorize => "a runner's own authorization stays in force",
+    pub(super) fn lines<C: Stated>(self, kind: Option<Kind>, personal: bool) -> Vec<String> {
+        let common = match (self, personal) {
+            (Self::Authorize, true) if kind != Some(Kind::Token) => Some(
+                "every runner your personal pool holds now or later can use the credential without further approval",
+            ),
+            (Self::Authorize, false) if kind != Some(Kind::Token) => Some(
+                "every runner the pool holds now or later can use the credential without further approval",
+            ),
+            (Self::Authorize, _) => None,
+            (Self::Deauthorize, _) => Some("a runner's own authorization stays in force"),
         };
-        let mut lines = vec![common.to_owned()];
-        for grant_kind in [
-            MemberGrantKind::ProviderCredentialKindOAuth,
-            MemberGrantKind::ProviderCredentialKindNative,
+        let mut lines: Vec<_> = common.into_iter().map(str::to_owned).collect();
+        for subject in [
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindOAuth),
+            Kind::Grant(MemberGrantKind::ProviderCredentialKindNative),
+            Kind::Token,
         ] {
-            if kind.is_some_and(|kind| kind != grant_kind) {
+            if kind.is_some_and(|kind| kind != subject) {
                 continue;
             }
-            let subject = Kind::Grant(grant_kind);
-            let statements = match (self, grant_kind) {
-                (Self::Authorize, _) => C::STATEMENT.of(subject),
-                (Self::Deauthorize, MemberGrantKind::ProviderCredentialKindOAuth) => &[
-                    "no runner is issued a token through the pool again; a token already issued expires on its own lifetime",
+            let statements = match (self, subject) {
+                (Self::Authorize, Kind::Token) => &[
+                    "every run on any runner the pool holds now or later whose actor is you can be issued the token when its workflow declares, with side member or any, the service or, for a coding agent's API key, the coding agent",
+                    "the steps of such a run can read the token",
                 ][..],
-                (Self::Deauthorize, MemberGrantKind::ProviderCredentialKindNative) => &[
-                    "each runner holding the login only through the pool is asked to stop the run it serves, whichever member started it",
+                (Self::Deauthorize, Kind::Token) => &[
+                    "the token is no longer issued through the pool; a running assignment relying on this authorization loses the token at its next refresh, within five minutes",
                 ][..],
+                (Self::Deauthorize, Kind::Grant(MemberGrantKind::ProviderCredentialKindOAuth)) => {
+                    &[
+                        "no runner is issued a token through the pool again; a token already issued expires on its own lifetime",
+                    ][..]
+                }
+                (Self::Deauthorize, Kind::Grant(MemberGrantKind::ProviderCredentialKindNative)) => {
+                    &[
+                        "each runner holding the login only through the pool is asked to stop the run it serves, whichever member started it",
+                    ][..]
+                }
+                _ => C::STATEMENT.of(subject),
             };
             lines.extend(statements.iter().map(|line| match kind {
                 Some(_) => (*line).to_owned(),

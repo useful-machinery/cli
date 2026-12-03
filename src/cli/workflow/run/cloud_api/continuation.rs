@@ -3,11 +3,11 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use useful_api::{
-    Run, RunContinuationDefinition, RunContinuationEnvelope, RunContinuationRequest,
-    RunContinuationRequestRunner, RunFailure,
+    Run, RunContinuationDefinition, RunContinuationEnvelope, RunContinuationRequest, RunFailure,
 };
 use useful_human_auth::Deployment;
 
+use crate::cli::ObservationControl;
 use crate::exit_code::ExitCode;
 
 use super::{
@@ -29,7 +29,6 @@ pub(in crate::cli) fn parse_step(value: &str) -> Result<String, String> {
 
 #[derive(Clone)]
 struct Recovery {
-    handover: bool,
     key: String,
     envelope: Option<RunContinuationEnvelope>,
     diagnostic: Option<Vec<useful_api::ContinuationAdmissionViolation>>,
@@ -59,7 +58,6 @@ pub(in crate::cli) struct Submission {
     run: RunReference,
     from_steps: Vec<String>,
     expected_version: Option<i64>,
-    runner: Option<RunContinuationRequestRunner>,
     wait: RunWaitArgs,
     options: RunOptions,
 }
@@ -72,7 +70,6 @@ impl Submission {
         (organization, run_id): (String, String),
         from_steps: Vec<String>,
         expected_version: Option<i64>,
-        runner: Option<RunContinuationRequestRunner>,
         wait: RunWaitArgs,
         options: RunOptions,
     ) -> Self {
@@ -83,7 +80,6 @@ impl Submission {
             },
             from_steps,
             expected_version,
-            runner,
             wait,
             options,
         }
@@ -95,6 +91,7 @@ impl Submission {
         self,
         deployment: Deployment,
         missed: Missed,
+        inspect_runner: bool,
     ) -> crate::cli::CommandResult {
         let key = useful_support::generate_idempotency_key()
             .context("generate Cloud run continuation identity")?;
@@ -109,13 +106,14 @@ impl Submission {
         crate::cli::execute_mutation_with_signals_and_deferred_timeout(
             "Cloud run continuation",
             Recovery {
-                handover: self.runner == Some(RunContinuationRequestRunner::Replacement),
                 key,
                 envelope: None,
                 diagnostic: None,
             },
             timeout,
-            move |control, timer| self.execute_blocking(&deployment, control, timer, missed),
+            move |control, timer| {
+                self.execute_blocking(&deployment, control, timer, missed, inspect_runner)
+            },
             move |signal, snapshot| {
                 let recovery = snapshot.recovery;
                 render(
@@ -150,6 +148,7 @@ impl Submission {
         control: &crate::cli::OperationControl<Recovery>,
         timer: &crate::cli::DeferredObservationTimeoutStart,
         missed: Missed,
+        inspect_runner: bool,
     ) -> crate::cli::CommandResult {
         let mut recovery = control.recovery();
         let mut seen = HashSet::new();
@@ -168,7 +167,6 @@ impl Submission {
             RunContinuationDefinition::String("inherited".to_owned()),
         );
         request.expected_run_version = self.expected_version;
-        request.runner = self.runner;
         let result = pinned_submission(
             deployment,
             &self.run,
@@ -176,6 +174,7 @@ impl Submission {
             control,
             &recovery.key,
             &request,
+            inspect_runner,
         );
         let envelope = match result {
             Ok(Ok(envelope)) => envelope,
@@ -416,12 +415,16 @@ fn pinned_submission(
     control: &crate::cli::OperationControl<Recovery>,
     key: &str,
     request: &RunContinuationRequest,
+    inspect_runner: bool,
 ) -> anyhow::Result<Result<RunContinuationEnvelope, RunFailure>> {
     super::with_pinned_run_mutation(
         deployment,
         options,
         "acquire human session for Cloud run continuation",
         |api| {
+            if inspect_runner && !control.dispatched() && control.admit_read() {
+                super::warn_before_take(api, &run.organization, &run.run_id);
+            }
             api.request_continuation(&run.organization, &run.run_id, key, request, || {
                 control.begin_dispatch()
             })
@@ -429,14 +432,13 @@ fn pinned_submission(
     )
 }
 
-fn format_run_headline(handover: bool, outcome: &str, code: Option<&str>) -> String {
-    let operation = if handover { "Handover" } else { "Continuation" };
+fn format_run_headline(outcome: &str, code: Option<&str>) -> &'static str {
     if outcome == "accepted" {
-        format!("✓ {operation} accepted (execution not yet confirmed).")
+        "✓ Continuation accepted (execution not yet confirmed)."
     } else if code.is_some() {
-        format!("{operation} accepted; observation incomplete.")
+        "Continuation accepted; observation incomplete."
     } else {
-        format!("✓ {operation} observed.")
+        "✓ Continuation observed."
     }
 }
 
@@ -469,7 +471,7 @@ fn render(
     } else if let Some(envelope) = envelope {
         super::write_run_human(
             deployment.fingerprint().api_url(),
-            &format_run_headline(recovery.handover, outcome, code),
+            format_run_headline(outcome, code),
             &envelope.run,
         )?;
         let mut stdout = io::stdout().lock();
@@ -516,16 +518,8 @@ fn render(
         };
         for violation in recovery.diagnostic.as_deref().unwrap_or_default() {
             writeln!(stderr, "  {}", violation.code)?;
-            if recovery.handover {
-                match violation.code {
-                    "continuation_attempt_unavailable" => {
-                        guidance = "The run has not ended failed, cancelled or interrupted. A runner holding its execution lease keeps it. Request a handover once the run reads one of those states."
-                    }
-                    "run_record_unavailable" => {
-                        guidance = "Cloud keeps no record to continue from. Rerun every step with useful workflow run retry RUN --all."
-                    }
-                    _ => {}
-                }
+            if violation.code == "continuation_attempt_unavailable" {
+                guidance = "A connected runner holds the attempt. Request a continuation when the attempt ends, its wait releases the runner, or Cloud reports the runner unreachable.";
             }
         }
         writeln!(stderr, "\n{guidance}")?;
@@ -548,6 +542,10 @@ pub(super) fn write_run_continuation(out: &mut impl Write, run: &Run) -> anyhow:
         "  selected from: {}",
         continuation.from_steps.join(", ")
     )?;
+    match &continuation.resumed_from {
+        Some(steps) => writeln!(out, "  resumed from: {}", steps.join(", ")),
+        None => writeln!(out, "  resumed from: not yet reported"),
+    }?;
     writeln!(
         out,
         "  reexecution partition: {}",

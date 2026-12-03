@@ -166,10 +166,15 @@ fn watches_a_dependent_step_and_leaves_the_published_summary_in_scrollback() {
     // seen open with the dependent command not started.
     let mut terminal = start(&bundle, &destination);
     let initial = terminal.wait_for("interface opens with both commands listed", |screen| {
-        screen.alternate() && selected(screen, "prepare") && screen.row(5).contains("consume")
+        let footer = footer(screen);
+        screen.alternate()
+            && selected(screen, "prepare")
+            && screen.row(5).contains("consume")
+            && footer.contains("↵ open")
+            && footer.contains("^C cancel run")
+            && footer.contains("? help")
     });
     assert!(!bundle.execution_root().join("consume-started").exists());
-    assert_offers(&initial, &["↵ open", "^C cancel run", "? help"]);
     assert!(!quit_offered(&initial), "{initial:?}");
 
     checkpoint(
@@ -189,15 +194,13 @@ fn watches_a_dependent_step_and_leaves_the_published_summary_in_scrollback() {
             && screen.contains("● following · 2 lines")
     });
     terminal.press(b"j");
-    let inspect = checkpoint(&mut terminal, "inspect the dependent command", |screen| {
-        selected(screen, "consume") && screen.contains("inspect-argument")
+    checkpoint(&mut terminal, "inspect the dependent command", |screen| {
+        selected(screen, "consume")
+            && screen.contains("inspect-argument")
+            && screen
+                .rows()
+                .any(|row| row.contains("depends on") && row.contains("prepare"))
     });
-    assert!(
-        inspect
-            .rows()
-            .any(|row| row.contains("depends on") && row.contains("prepare")),
-        "{inspect:?}"
-    );
     assert!(!bundle.execution_root().join("consume-started").exists());
 
     release(&bundle, "next");

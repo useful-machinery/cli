@@ -527,7 +527,7 @@ fn a_status_transport_failure_keeps_the_runner_serving() {
 }
 
 #[tokio::test]
-async fn a_revocation_waits_for_the_running_command_to_end() {
+async fn a_revocation_is_applied_beside_a_running_command_given_no_login() {
     let cloud = Cloud::new(vec![codex(1)]);
     let routes = cloud.clone();
     let fixture = AssignmentFixture::new(true, Source::Available);
@@ -557,24 +557,10 @@ async fn a_revocation_waits_for_the_running_command_to_end() {
     assert!(installed.status.success(), "{installed:?}");
     assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
 
+    // Only a step given the login defers its removal: this command was given none.
     session.start(&fixture.offer).await;
     fixture.step_pid();
-    cloud.take_requests();
     cloud.status(vec![ended("revoked")]);
-    let busy = tokio::task::spawn_blocking({
-        let config = config.clone();
-        move || sync_command(&config)
-    })
-    .await
-    .unwrap();
-    assert_eq!(busy.status.code(), Some(4), "{busy:?}");
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("runner_busy"));
-    assert!(cloud.take_requests().is_empty());
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-
-    fixture.release_step();
-    session.finish(&fixture.offer, "succeeded").await;
-    session.wait_for_idle().await;
     let removed = tokio::task::spawn_blocking(move || sync_command(&config))
         .await
         .unwrap();
@@ -582,6 +568,9 @@ async fn a_revocation_waits_for_the_running_command_to_end() {
     let report: Value = serde_json::from_slice(&removed.stdout).unwrap();
     assert_eq!(readiness(&report, "codex")["state"], "revoked");
     assert!(!auth.exists());
+
+    fixture.release_step();
+    session.finish(&fixture.offer, "succeeded").await;
 }
 
 struct RejoinWhileHeld {

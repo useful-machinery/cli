@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 
 use crate::exit_code::ExitCode;
-use useful_api::GrantFailure;
+use useful_api::{GrantFailure, GrantSession, OrganizationProviderCredentialAudience};
 use useful_human_auth::Deployment;
 
 use super::super::super::{ceremony_poll_interval, retry_delay, wait_for_poll};
@@ -38,11 +38,18 @@ pub(in crate::cli) struct Consent<'a> {
     pub(in crate::cli) options: Options,
 }
 
+struct Designation {
+    organization: String,
+    audience: OrganizationProviderCredentialAudience,
+}
+
 /// A consent as it runs, apart from the command that began it, so the provider's name and title
 /// are its own: a served title is the deployment's text, not the CLI's.
 struct Running {
     name: String,
     title: String,
+    organization_id: Option<String>,
+    designation: Option<Designation>,
     /// The grant `reconnect` named, when it started the consent.
     reconnects: Option<String>,
     open: bool,
@@ -57,8 +64,31 @@ impl Running {
         ConsentProvider {
             name: &self.name,
             title: &self.title,
+            organization_id: self.organization_id.as_deref(),
             reconnects: self.reconnects.as_deref(),
         }
+    }
+
+    fn organization(&self) -> Option<&str> {
+        self.designation
+            .as_ref()
+            .map(|value| value.organization.as_str())
+    }
+
+    fn view<'a>(&'a self, session: &'a GrantSession) -> SessionView<'a> {
+        SessionView::new(session, self.provider(), self.organization())
+    }
+
+    fn check_result(&self, session: &GrantSession) -> Result<(), GrantFailure> {
+        if self.designation.is_some()
+            && session
+                .result_credential
+                .as_ref()
+                .is_some_and(|result| self.reconnects.as_ref().is_some_and(|id| *id != result.id))
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     /// Keeps the ID of the grant the settled consent `view` made, when it made one.
@@ -91,6 +121,31 @@ impl Consent<'_> {
         self,
         deployment: &Deployment,
     ) -> Result<Ended, super::super::super::CommandFailure> {
+        self.run(deployment, None)
+    }
+
+    /// Runs the same consent as an owner designating the organization as credential holder.
+    pub(in crate::cli) fn run_designated(
+        self,
+        deployment: &Deployment,
+        organization: &str,
+        audience: OrganizationProviderCredentialAudience,
+    ) -> super::super::super::CommandResult {
+        self.run(
+            deployment,
+            Some(Designation {
+                organization: organization.to_owned(),
+                audience,
+            }),
+        )
+        .map(|ended| ended.code)
+    }
+
+    fn run(
+        self,
+        deployment: &Deployment,
+        designation: Option<Designation>,
+    ) -> Result<Ended, super::super::super::CommandFailure> {
         let unavailable = Arc::new(AtomicBool::new(false));
         let answered_unavailable = Arc::clone(&unavailable);
         let key = useful_support::generate_idempotency_key()
@@ -100,7 +155,9 @@ impl Consent<'_> {
         let consent = Running {
             name: self.provider.name.to_owned(),
             title: self.provider.title.to_owned(),
+            organization_id: self.provider.organization_id.map(str::to_owned),
             reconnects: self.provider.reconnects.map(str::to_owned),
+            designation,
             open: self.open,
             no_wait: self.no_wait,
             options: self.options,
@@ -110,6 +167,8 @@ impl Consent<'_> {
         let json = consent.options.json;
         let signal_deployment = deployment.fingerprint().api_url().to_owned();
         let timeout_deployment = signal_deployment.clone();
+        let signal_organization = consent.organization().map(str::to_owned);
+        let timeout_organization = signal_organization.clone();
         let code = super::super::super::execute_mutation_with_signals_and_deferred_timeout(
             "OAuth credential consent",
             Recovery { session: None },
@@ -120,11 +179,22 @@ impl Consent<'_> {
                 }
                 let result = with_api(&deployment, &consent.options, |api| {
                     // A lost response may have started the consent. Replay only this key, once.
-                    let start = || api.start(&consent.name, &key);
-                    match start() {
+                    let start = || match &consent.designation {
+                        Some(designation) => api.start_designated(
+                            &designation.organization,
+                            &consent.name,
+                            consent.organization_id.as_deref(),
+                            designation.audience,
+                            &key,
+                        ),
+                        None => api.start(&consent.name, consent.organization_id.as_deref(), &key),
+                    };
+                    let session = match start() {
                         Err(GrantFailure::Unreachable { .. }) => start(),
                         result => result,
-                    }
+                    }?;
+                    consent.check_result(&session)?;
+                    Ok(session)
                 })?;
                 let api_url = deployment.fingerprint().api_url();
                 let session = match result {
@@ -137,6 +207,7 @@ impl Consent<'_> {
                             output::write_consent_failure(
                                 api_url,
                                 consent.provider(),
+                                consent.organization(),
                                 None,
                                 &failure,
                                 json,
@@ -149,7 +220,7 @@ impl Consent<'_> {
                 }) {
                     return Ok(ExitCode::Interrupted);
                 }
-                let view = SessionView::new(&session, consent.provider());
+                let view = consent.view(&session);
                 if !view.is_pending() {
                     consent.settled(&view);
                     return finish(control, || view.write_result(api_url, false, json));
@@ -171,17 +242,24 @@ impl Consent<'_> {
                 }
                 show()?;
                 timeout_start.start();
-                observe(&deployment, &consent, &session.id, control)
+                observe(&deployment, &consent, &session, control)
             },
             move |signal, snapshot| {
                 if !snapshot.dispatched {
                     return Ok(signal);
                 }
-                stopped(&signal_deployment, &snapshot.recovery, signal, json)
+                stopped(
+                    &signal_deployment,
+                    signal_organization.as_deref(),
+                    &snapshot.recovery,
+                    signal,
+                    json,
+                )
             },
             move |snapshot| {
                 stopped(
                     &timeout_deployment,
+                    timeout_organization.as_deref(),
                     &snapshot.recovery,
                     ExitCode::GeneralFailure,
                     json,
@@ -211,9 +289,10 @@ fn with_api<T>(
 fn observe(
     deployment: &Deployment,
     consent: &Running,
-    id: &str,
+    initial: &GrantSession,
     control: &OperationControl,
 ) -> super::super::super::CommandResult {
+    let id = &initial.id;
     let api_url = deployment.fingerprint().api_url();
     let json = consent.options.json;
     let mut next = ceremony_poll_interval();
@@ -221,12 +300,25 @@ fn observe(
         if !wait_for_poll(control, next, &super::super::super::SystemObservationClock) {
             return Ok(ExitCode::Interrupted);
         }
-        match with_api(deployment, &consent.options, |api| api.session(id))? {
-            Ok(session) if SessionView::new(&session, consent.provider()).is_pending() => {
+        let observed = with_api(deployment, &consent.options, |api| {
+            let session = api.session(id)?;
+            if session.organization_id != consent.organization_id
+                || (consent.designation.is_some()
+                    && (session.designated_organization_id != initial.designated_organization_id
+                        || session.audience != initial.audience
+                        || session.provider != initial.provider))
+            {
+                return Err(invalid());
+            }
+            consent.check_result(&session)?;
+            Ok(session)
+        })?;
+        match observed {
+            Ok(session) if consent.view(&session).is_pending() => {
                 next = ceremony_poll_interval();
             }
             Ok(session) => {
-                let view = SessionView::new(&session, consent.provider());
+                let view = consent.view(&session);
                 consent.settled(&view);
                 return finish(control, || view.write_result(api_url, true, json));
             }
@@ -236,6 +328,7 @@ fn observe(
                     output::write_consent_failure(
                         api_url,
                         consent.provider(),
+                        consent.organization(),
                         Some(id),
                         &failure,
                         json,
@@ -243,6 +336,12 @@ fn observe(
                 });
             }
         }
+    }
+}
+
+const fn invalid() -> GrantFailure {
+    GrantFailure::InvalidResponse {
+        credential_rejected: false,
     }
 }
 
@@ -255,6 +354,7 @@ fn finish(
 
 fn stopped(
     deployment: &str,
+    organization: Option<&str>,
     recovery: &Recovery,
     signal: ExitCode,
     json: bool,
@@ -264,6 +364,12 @@ fn stopped(
     } else {
         "observation_stopped"
     };
-    output::write_consent_stopped(deployment, recovery.session.as_deref(), outcome, json)?;
+    output::write_consent_stopped(
+        deployment,
+        organization,
+        recovery.session.as_deref(),
+        outcome,
+        json,
+    )?;
     Ok(signal)
 }

@@ -9,6 +9,7 @@ use super::admission::{
 };
 use super::condition::TerminalDisposition;
 use super::mirror::MirrorBlock;
+use super::runner_loss::RunnerLoss;
 use super::slack::SlackBlock;
 use super::validated::{ValidatedHarness, WorkflowValueType};
 
@@ -47,19 +48,21 @@ pub struct RootBlocks {
     pub triggers: BTreeMap<String, Trigger>,
     pub mirror: Option<MirrorBlock>,
     pub slack: Option<SlackBlock>,
+    pub runner_loss: Option<RunnerLoss>,
 }
 
 impl RootBlocks {
     /// The blocks a workflow file other than a tree's root may not carry: all of these but
-    /// a `requires` that holds neither `tools` nor `check`, which such a file may carry to
-    /// override its parent's integration requirement.
+    /// a `requires` that holds neither `tools`, `check` nor GitHub repositories, which such a
+    /// file may carry to override its parent's integration and secret requirements. Host
+    /// tools, a host check and GitHub repositories can only be declared at the root.
     pub(crate) fn without_override(&self) -> Self {
         let mut blocks = self.clone();
-        if blocks
-            .requires
-            .as_ref()
-            .is_some_and(|requires| requires.tools.is_empty() && requires.check.is_none())
-        {
+        if blocks.requires.as_ref().is_some_and(|requires| {
+            requires.tools.is_empty()
+                && requires.check.is_none()
+                && requires.github_repositories().is_empty()
+        }) {
             blocks.requires = None;
         }
         blocks
@@ -67,8 +70,8 @@ impl RootBlocks {
 }
 
 /// The `requires` block: the tools admission probes, the check the host condition runs,
-/// and the integrations the workflow declares with whose credentials act for them, kept as
-/// declared. Admission probes `tools` and keeps each effective integration's environment
+/// and the integrations and secrets the workflow declares, with their credential sides.
+/// Admission probes `tools` and keeps each effective integration's environment
 /// names for every step. The step credential resolver receives the effective sides.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RootRequires {
@@ -76,10 +79,21 @@ pub struct RootRequires {
     /// The argv of `requires.check`, which only the host condition runs; `None` when
     /// not written.
     pub check: Option<Vec<String>>,
-    /// The block's `as`, the default for every integration; `None` when not written.
+    /// The block's `as`, the default for every integration and secret; `None` when not written.
     pub acting_as: Option<IntegrationAs>,
     /// The declared integrations by provider id; empty when the block names none.
     pub integrations: BTreeMap<IntegrationProvider, Integration>,
+    /// Each declared secret key and its own `as`, if written.
+    pub secrets: BTreeMap<String, Option<IntegrationAs>>,
+}
+
+impl RootRequires {
+    pub(crate) fn github_repositories(&self) -> &[String] {
+        self.integrations
+            .get(&IntegrationProvider::Github)
+            .map(|integration| integration.repositories.as_slice())
+            .unwrap_or_default()
+    }
 }
 
 /// A provider id of `requires.integrations`: the schema's closed list. The variants are
@@ -87,12 +101,8 @@ pub struct RootRequires {
 /// sort.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum IntegrationProvider {
-    #[serde(rename = "buildkite")]
-    Buildkite,
     #[serde(rename = "claude_code")]
     ClaudeCode,
-    #[serde(rename = "cloudflare")]
-    Cloudflare,
     #[serde(rename = "codex")]
     Codex,
     #[serde(rename = "github")]
@@ -101,45 +111,34 @@ pub enum IntegrationProvider {
     GitlabCom,
     #[serde(rename = "linear")]
     Linear,
-    #[serde(rename = "mergify")]
-    Mergify,
 }
 
 impl IntegrationProvider {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Buildkite => "buildkite",
             Self::ClaudeCode => "claude_code",
-            Self::Cloudflare => "cloudflare",
             Self::Codex => "codex",
             Self::Github => "github",
             Self::GitlabCom => "gitlab.com",
             Self::Linear => "linear",
-            Self::Mergify => "mergify",
         }
     }
 
-    pub(super) const ALL: [Self; 8] = [
-        Self::Buildkite,
+    pub(super) const ALL: [Self; 5] = [
         Self::ClaudeCode,
-        Self::Cloudflare,
         Self::Codex,
         Self::Github,
         Self::GitlabCom,
         Self::Linear,
-        Self::Mergify,
     ];
 
     /// The environment names a run delivers to every step for a declared integration: the
     /// token and its file a runner offers an OAuth provider's grant token under, the
-    /// names a runner offers a coding agent's sign-in or key under, and the token and its file a
-    /// runner offers a token service's token under, the names Cloud lists for a reviewed
-    /// token row. None is a name admission strips as runner-private.
+    /// names a runner offers a coding agent's sign-in or key under. None is a name admission
+    /// strips as runner-private.
     pub fn environment_names(self) -> &'static [&'static str] {
         match self {
-            Self::Buildkite => &["BUILDKITE_API_TOKEN", "BUILDKITE_API_TOKEN_FILE"],
             Self::ClaudeCode => CLAUDE_CODE_CREDENTIAL_NAMES.split_at(2).0,
-            Self::Cloudflare => &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN_FILE"],
             Self::Codex => &[CODEX_LOGIN_VARIABLE],
             Self::Github => &["GH_TOKEN", "GH_TOKEN_FILE"],
             Self::GitlabCom => &["GITLAB_TOKEN", "GITLAB_TOKEN_FILE"],
@@ -147,7 +146,6 @@ impl IntegrationProvider {
                 "USEFUL_LINEAR_ACCESS_TOKEN",
                 "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
             ],
-            Self::Mergify => &["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"],
         }
     }
 
@@ -265,64 +263,90 @@ pub enum IntegrationAs {
 pub type IntegrationRequirement = BTreeMap<IntegrationProvider, IntegrationAs>;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum IntegrationRequirementRefusal {
+pub(crate) enum RequirementRefusal {
     Undeclared,
     SideWidened,
 }
 
-impl IntegrationRequirementRefusal {
-    pub(crate) fn code(self) -> &'static str {
+impl RequirementRefusal {
+    pub(crate) fn integration_code(self) -> &'static str {
         match self {
             Self::Undeclared => "integration_undeclared",
             Self::SideWidened => "integration_side_widened",
         }
     }
+
+    pub(crate) fn secret_code(self) -> &'static str {
+        match self {
+            Self::Undeclared => "secret_undeclared",
+            Self::SideWidened => "secret_side_widened",
+        }
+    }
 }
+
+type ResolvedRequirement<K> = (BTreeMap<K, IntegrationAs>, BTreeMap<K, RequirementRefusal>);
 
 /// Resolve a root declaration (`parent: None`) or a stage override. A stage with no
 /// integration entries keeps the parent's providers. The result omits refused entries.
 pub(crate) fn effective_integration_requirement(
     parent: Option<&IntegrationRequirement>,
     requires: Option<&RootRequires>,
-) -> (
-    IntegrationRequirement,
-    BTreeMap<IntegrationProvider, IntegrationRequirementRefusal>,
-) {
+) -> ResolvedRequirement<IntegrationProvider> {
+    effective_requirement(
+        parent,
+        requires.map(|requires| (&requires.integrations, requires.acting_as)),
+        |entry| entry.acting_as,
+    )
+}
+
+/// Resolve a root declaration or stage override. A stage that names no secret keys keeps
+/// its parent's keys. The result omits refused entries.
+pub(crate) fn effective_secret_requirement(
+    parent: Option<&BTreeMap<String, IntegrationAs>>,
+    requires: Option<&RootRequires>,
+) -> ResolvedRequirement<String> {
+    effective_requirement(
+        parent,
+        requires.map(|requires| (&requires.secrets, requires.acting_as)),
+        |side| *side,
+    )
+}
+
+fn effective_requirement<K: Clone + Ord, E>(
+    parent: Option<&BTreeMap<K, IntegrationAs>>,
+    declaration: Option<(&BTreeMap<K, E>, Option<IntegrationAs>)>,
+    entry_side: impl Fn(&E) -> Option<IntegrationAs>,
+) -> ResolvedRequirement<K> {
     let mut refused = BTreeMap::new();
-    let Some(requires) = requires else {
+    let Some((entries, default_side)) = declaration else {
         return (parent.cloned().unwrap_or_default(), refused);
     };
-    let entries = &requires.integrations;
-    let providers: Vec<_> = if entries.is_empty() {
-        parent
-            .into_iter()
-            .flat_map(BTreeMap::keys)
-            .copied()
-            .collect()
+    let keys: Vec<_> = if entries.is_empty() {
+        parent.into_iter().flat_map(BTreeMap::keys).collect()
     } else {
-        entries.keys().copied().collect()
+        entries.keys().collect()
     };
     let mut effective = BTreeMap::new();
-    for provider in providers {
+    for key in keys {
         let inherited = match parent {
             None => IntegrationAs::Any,
-            Some(parent) => match parent.get(&provider) {
+            Some(parent) => match parent.get(key) {
                 Some(&side) => side,
                 None => {
-                    refused.insert(provider, IntegrationRequirementRefusal::Undeclared);
+                    refused.insert(key.clone(), RequirementRefusal::Undeclared);
                     continue;
                 }
             },
         };
         let side = entries
-            .get(&provider)
-            .and_then(|entry| entry.acting_as)
-            .or(requires.acting_as)
+            .get(key)
+            .and_then(&entry_side)
+            .or(default_side)
             .unwrap_or(inherited);
         if inherited == IntegrationAs::Any || inherited == side {
-            effective.insert(provider, side);
+            effective.insert(key.clone(), side);
         } else {
-            refused.insert(provider, IntegrationRequirementRefusal::SideWidened);
+            refused.insert(key.clone(), RequirementRefusal::SideWidened);
         }
     }
     (effective, refused)
@@ -335,6 +359,8 @@ pub struct Integration {
     pub acting_as: Option<IntegrationAs>,
     /// The entry's bindings by name; empty when it declares none.
     pub bindings: BTreeMap<String, IntegrationBinding>,
+    /// The root's GitHub repositories in declaration order, empty when omitted.
+    pub repositories: Vec<String>,
 }
 
 /// An integration binding: a kind its provider lists, which the schema closes per
@@ -689,6 +715,7 @@ pub(crate) enum RecoveryHandler {
 pub(crate) struct FinalizerDefinition {
     pub(crate) body: NodeBody,
     pub(crate) after: Vec<String>,
+    pub(crate) workspace: Option<DeclaredWorkspace>,
     pub(crate) when: BTreeSet<FinalizationTrigger>,
 }
 
@@ -826,6 +853,7 @@ pub enum WaitKind {
     External,
     Children,
     Host,
+    Credential,
 }
 
 impl WaitKind {
@@ -839,6 +867,7 @@ impl WaitKind {
             Self::External => "external",
             Self::Children => "children",
             Self::Host => "host",
+            Self::Credential => "credential",
         }
     }
 }

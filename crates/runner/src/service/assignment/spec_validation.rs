@@ -13,45 +13,6 @@ const MAXIMUM_SOURCE_BRANCH_CHARACTERS: usize = 1024;
 const SHA1_HEX_CHARACTERS: usize = 40;
 const SHA256_HEX_CHARACTERS: usize = 64;
 
-pub(in crate::service) fn validate_lease_policy(
-    policy: &ExecutionLeasePolicy,
-) -> Result<(), WelcomePolicyFailure> {
-    if policy.schema_version != 2 {
-        return Err(WelcomePolicyFailure::Invalid);
-    }
-    let force_stop = nonnegative(policy.force_stop_and_reap_budget_milliseconds)?;
-    let terminal_report = nonnegative(policy.terminal_report_delivery_budget_milliseconds)?;
-    let renewal_delivery = nonnegative(policy.renewal_delivery_budget_milliseconds)?;
-    if policy.lease_duration_milliseconds == 0 || policy.fencing_margin_milliseconds == 0 {
-        return Err(WelcomePolicyFailure::Invalid);
-    }
-    let fencing_required = force_stop
-        .checked_add(terminal_report)
-        .ok_or(WelcomePolicyFailure::Invalid)?;
-    if policy.fencing_margin_milliseconds < fencing_required {
-        return Err(WelcomePolicyFailure::Invalid);
-    }
-    let maximum_cancellation_grace_milliseconds =
-        u64::try_from(MAXIMUM_CANCELLATION_GRACE.as_millis())
-            .map_err(|_| WelcomePolicyFailure::Invalid)?;
-    let cancellation_window = policy
-        .lease_duration_milliseconds
-        .checked_sub(policy.fencing_margin_milliseconds)
-        .and_then(|value| value.checked_sub(maximum_cancellation_grace_milliseconds))
-        .ok_or(WelcomePolicyFailure::Invalid)?;
-    let minimum_renewal_headroom_milliseconds = u64::try_from(MINIMUM_RENEWAL_HEADROOM.as_millis())
-        .map_err(|_| WelcomePolicyFailure::Invalid)?;
-    let renewal_lead = renewal_delivery.max(minimum_renewal_headroom_milliseconds);
-    if cancellation_window / 2 < renewal_lead {
-        return Err(WelcomePolicyFailure::Invalid);
-    }
-    Ok(())
-}
-
-pub(in crate::service) fn nonnegative(value: i64) -> Result<u64, WelcomePolicyFailure> {
-    u64::try_from(value).map_err(|_| WelcomePolicyFailure::Invalid)
-}
-
 pub(in crate::service) fn validate_execution_spec(
     execution_spec: &ExecutionSpecV1RunnerProjection,
 ) -> Result<(), AssignmentDecline> {

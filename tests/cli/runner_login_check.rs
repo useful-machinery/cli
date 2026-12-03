@@ -529,10 +529,11 @@ exec {} "$@""#,
                 .environment
                 .iter()
                 .find_map(|(name, value)| (name == "CODEX_HOME").then_some(Path::new(value)));
+            // A login refused at its last use is set aside: the next step starts without it.
             let expected_home = if host_step {
                 Some(service_codex_home.as_path())
             } else {
-                (!narrow_step).then_some(home.as_path())
+                (!narrow_step && last_refusal.is_none()).then_some(home.as_path())
             };
             assert_eq!(offered_home, expected_home);
 

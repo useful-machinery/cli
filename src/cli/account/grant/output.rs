@@ -19,7 +19,8 @@ use super::runner_choice::{Nothing, Runner};
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
     CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
-    GrantUse, MemberGrant, MemberGrantFailure, MemberGrantKind, RunnerFailure,
+    GrantUse, IntegrationTokenName, MemberGrant, MemberGrantFailure, MemberGrantKind,
+    RunnerFailure,
 };
 
 /// The names the member's other reads give a grant's account: each linked identity's, and
@@ -75,17 +76,32 @@ impl<'a> AccountView<'a> {
 /// after `status` are those `show` adds.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GrantView<'a> {
+pub(in crate::cli) struct GrantView<'a> {
     id: &'a str,
     provider: &'a str,
     kind: &'static str,
     owner: CredentialOwner,
-    account: AccountView<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<AccountView<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    organization_id: Option<&'a str>,
+    #[serde(skip)]
+    organization_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connected_by: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connected_by_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connected_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a str>,
     state: CredentialState,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<CredentialReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at: Option<&'a str>,
     custody: CredentialCustody,
     audience: CredentialAudience,
     generation: i64,
@@ -104,6 +120,8 @@ struct GrantView<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DetailView<'a> {
+    #[serde(skip)]
+    stored_oauth: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     scopes: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +178,8 @@ impl<'a> UseView<'a> {
 impl<'a> DetailView<'a> {
     fn new(grant: &'a MemberGrant) -> Self {
         Self {
+            stored_oauth: grant.kind == MemberGrantKind::ProviderCredentialKindOAuth
+                && grant.custody == CredentialCustody::CredentialCustodyStored,
             scopes: grant.scopes.as_deref(),
             last_used_at: grant.last_used_at.as_deref(),
             access_expires_at: grant.access_expires_at.as_deref(),
@@ -177,6 +197,13 @@ impl<'a> DetailView<'a> {
     }
 
     fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
+        if self.stored_oauth {
+            writeln!(
+                output,
+                "A runner receives a durable token. {}",
+                super::confirmation::OAUTH_REVOKE[0]
+            )?;
+        }
         match self.scopes {
             Some([]) => writeln!(output, "scopes: none")?,
             Some(scopes) => writeln!(output, "scopes: {}", scopes.join(", "))?,
@@ -200,6 +227,45 @@ impl<'a> DetailView<'a> {
 impl<'a> GrantView<'a> {
     /// The grant with its authorizations in force; with `detail`, what `show` adds.
     fn new(grant: &'a MemberGrant, accounts: &'a Accounts, detail: bool) -> Self {
+        let organization_name = grant
+            .organization_id
+            .as_deref()
+            .filter(|_| grant.kind == MemberGrantKind::ProviderCredentialKindOAuth)
+            .map(|id| accounts.organizations.get(id).map_or(id, String::as_str));
+        Self::project(
+            grant,
+            Some(AccountView::new(grant, accounts)),
+            organization_name,
+            None,
+            detail,
+        )
+    }
+
+    pub(in crate::cli) fn organization(
+        grant: &'a MemberGrant,
+        directory: &'a BTreeMap<String, String>,
+        detail: bool,
+    ) -> Self {
+        Self::project(
+            grant,
+            None,
+            grant.organization_id.as_deref(),
+            grant
+                .connected_by
+                .as_deref()
+                .and_then(|id| directory.get(id).map(String::as_str)),
+            detail,
+        )
+    }
+
+    fn project(
+        grant: &'a MemberGrant,
+        account: Option<AccountView<'a>>,
+        organization_name: Option<&'a str>,
+        connected_by_name: Option<&'a str>,
+        detail: bool,
+    ) -> Self {
+        let organization_credential = account.is_none();
         let subject = grant_subject(grant);
         // A native grant's exchange with each runner is part of its detail; an OAuth grant
         // has none.
@@ -212,32 +278,47 @@ impl<'a> GrantView<'a> {
                 AuthorizationTargetView::new(auth, Some((grant, &runners)), exchange)
             })
             .collect();
+        let organization_id = match grant.kind {
+            MemberGrantKind::ProviderCredentialKindOAuth => grant.organization_id.as_deref(),
+            MemberGrantKind::ProviderCredentialKindNative => None,
+        };
         Self {
             id: &grant.id,
             provider: grant.provider.as_str(),
             kind: grant.kind.as_str(),
             owner: grant.owner,
-            account: AccountView::new(grant, accounts),
+            account,
+            organization_id,
+            organization_name,
             label: grant.label.as_deref(),
+            connected_by: grant.connected_by.as_deref(),
+            connected_by_name,
+            connected_at: grant.connected_at.as_deref(),
+            subject: grant.subject.as_deref(),
             state: grant.state,
             reason: grant.reason,
+            resets_at: grant.resets_at.as_deref(),
             custody: grant.custody,
             audience: grant.audience,
             generation: grant.generation,
             created_at: &grant.created_at,
-            status: authorizations
-                .is_empty()
+            status: (authorizations.is_empty() && !organization_credential)
                 .then(|| MemberStatus::new(grant_authorization_status(grant, None), subject)),
             authorizations,
             detail: detail.then(|| DetailView::new(grant)),
         }
     }
 
-    fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
+    pub(in crate::cli) fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
         writeln!(output, "credential: {}", self.id)?;
         writeln!(output, "provider: {}", self.provider)?;
         writeln!(output, "kind: {}", self.kind)?;
-        self.account.write_human(output)?;
+        if let Some(account) = &self.account {
+            account.write_human(output)?;
+        }
+        if let Some(name) = self.organization_name {
+            writeln!(output, "organization: {name}")?;
+        }
         if let Some(label) = self.label {
             writeln!(output, "label: {label}")?;
         }
@@ -250,6 +331,18 @@ impl<'a> GrantView<'a> {
         writeln!(output, "audience: {}", self.audience)?;
         writeln!(output, "generation: {}", self.generation)?;
         writeln!(output, "created: {}", self.created_at)?;
+        if let Some(id) = self.connected_by {
+            match self.connected_by_name {
+                Some(name) => writeln!(output, "connected by: {name} ({id})")?,
+                None => writeln!(output, "connected by: {id}")?,
+            }
+        }
+        if let Some(connected_at) = self.connected_at {
+            writeln!(output, "connected: {connected_at}")?;
+        }
+        if let Some(subject) = self.subject {
+            writeln!(output, "subject: {subject}")?;
+        }
         if let Some(detail) = &self.detail {
             detail.write_human(output)?;
         }
@@ -296,8 +389,11 @@ impl<'a> GrantView<'a> {
 /// A provider the member holds no unrevoked grant of, with the status that names how to make
 /// one.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct NotConnectedView<'a> {
     provider: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    organization_id: Option<&'a str>,
     #[serde(flatten)]
     status: MemberStatus,
 }
@@ -312,15 +408,17 @@ struct ListResult<'a> {
     grants: &'a [GrantView<'a>],
     #[serde(rename = "tokenCredentials")]
     tokens: &'a Tokens,
+    secrets: &'a Tokens,
     not_connected: &'a [NotConnectedView<'a>],
 }
 
-/// Writes the member's unrevoked grants, then the member's `tokens`, then each of `providers`,
+/// Writes the member's unrevoked grants, then the member's `tokens` and `secrets`, then each of `providers`,
 /// in its order, they hold no grant of; it exits 0 whatever they report.
 pub(super) fn write_list(
     deployment: &str,
     grants: &[MemberGrant],
     tokens: &Tokens,
+    secrets: &Tokens,
     providers: &[Provider<'_>],
     accounts: &Accounts,
     json: bool,
@@ -331,14 +429,17 @@ pub(super) fn write_list(
         .collect();
     let not_connected: Vec<_> = providers
         .iter()
-        .filter(|provider| {
-            !grants
-                .iter()
-                .any(|grant| grant.provider.as_str() == provider.name())
-        })
-        .map(|provider| NotConnectedView {
-            provider: provider.name(),
-            status: provider.not_connected(),
+        .filter(|provider| !grants.iter().any(|grant| provider.has_grant(grant)))
+        .map(|provider| {
+            let organization_id = provider.organization_id();
+            let slug = organization_id
+                .and_then(|id| accounts.organizations.get(id))
+                .map(String::as_str);
+            NotConnectedView {
+                provider: provider.name(),
+                organization_id,
+                status: provider.not_connected_with_organization(slug),
+            }
         })
         .collect();
     if json {
@@ -348,6 +449,7 @@ pub(super) fn write_list(
             outcome: "listed",
             grants: &views,
             tokens,
+            secrets,
             not_connected: &not_connected,
         })?;
         return Ok(ExitCode::Success);
@@ -361,6 +463,7 @@ pub(super) fn write_list(
         view.write_human(&mut stdout)?;
     }
     tokens.write_human(&mut stdout)?;
+    secrets.write_human(&mut stdout)?;
     if !not_connected.is_empty() {
         writeln!(stdout, "\n── not connected ──")?;
     }
@@ -379,7 +482,7 @@ struct GrantResult<'a> {
     deployment: &'a str,
     outcome: &'static str,
     #[serde(rename = "credential")]
-    grant: GrantView<'a>,
+    grant: &'a GrantView<'a>,
 }
 
 /// Writes one grant in detail, with the tokens issued from it, newest first, when it is an OAuth
@@ -395,21 +498,31 @@ pub(super) fn write_grant(
     if let Some(detail) = &mut view.detail {
         detail.uses = uses.map(|uses| uses.iter().map(UseView::new).collect());
     }
-    if json {
-        write_json(&GrantResult {
-            schema_version: 1,
-            deployment,
-            outcome: "shown",
-            grant: view,
-        })?;
-        return Ok(ExitCode::Success);
+    view.write_shown(deployment, json)
+}
+
+impl GrantView<'_> {
+    pub(in crate::cli) fn write_shown(
+        &self,
+        deployment: &str,
+        json: bool,
+    ) -> anyhow::Result<ExitCode> {
+        if json {
+            write_json(&GrantResult {
+                schema_version: 1,
+                deployment,
+                outcome: "shown",
+                grant: self,
+            })?;
+            return Ok(ExitCode::Success);
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "✓ Credential shown.")?;
+        self.write_human(&mut stdout)?;
+        writeln!(stdout, "deployment: {deployment}")?;
+        stdout.flush()?;
+        Ok(ExitCode::Success)
     }
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Credential shown.")?;
-    view.write_human(&mut stdout)?;
-    writeln!(stdout, "deployment: {deployment}")?;
-    stdout.flush()?;
-    Ok(ExitCode::Success)
 }
 
 #[derive(Serialize)]
@@ -637,11 +750,6 @@ pub(super) fn write_nothing_offered(
         ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
     };
     let noun = holder.map_or("credential", Holder::noun);
-    // A connection is authorized in one project, which the command names.
-    let project = match holder {
-        Some(Holder::Connection(_)) => " --project PROJECT",
-        _ => "",
-    };
     match nothing {
         Nothing::RunnerNotFound => refused(
             "runner_not_found",
@@ -659,7 +767,7 @@ pub(super) fn write_nothing_offered(
             format!("error: this {noun} is authorized for no runner"),
             format!(
                 "Authorize a runner for it first:\n  {group} authorize CREDENTIAL --runner \
-                 RUNNER{project} --yes"
+                 RUNNER --yes"
             ),
         ),
     }
@@ -684,7 +792,7 @@ struct RevokeResult<'a> {
 /// Reports a revocation. For a native grant, `after` is the grant read after it,
 /// `Some(None)` when that read failed, which leaves the revocation done: each runner the
 /// grant was authorized for with its removal state and stop, and what neither covers.
-pub(super) fn write_revoke(
+pub(in crate::cli) fn write_revoke(
     deployment: &str,
     grant: &MemberGrant,
     after: Option<Option<&MemberGrant>>,
@@ -747,7 +855,10 @@ struct AuthorizedGrantView<'a> {
 struct AuthorizedTokenView<'a> {
     #[serde(rename = "credentialId")]
     integration_token_id: &'a str,
-    service: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
     owner: CredentialOwner,
     #[serde(skip_serializing_if = "Option::is_none")]
     organization_id: Option<&'a str>,
@@ -768,6 +879,7 @@ struct AuthorizeAllResult<'a> {
     // Present whatever it holds.
     #[serde(rename = "tokenCredentials")]
     tokens: &'a [AuthorizedTokenView<'a>],
+    secrets: &'a [AuthorizedTokenView<'a>],
 }
 
 /// Reports what `authorize --all` did with each grant and each token, and each refusal with its
@@ -808,6 +920,7 @@ pub(in crate::cli) fn write_authorize_all(
     }
     let mut grant_views = Vec::new();
     let mut token_views = Vec::new();
+    let mut secret_views = Vec::new();
     for (subject, outcome) in subjects.iter().zip(outcomes) {
         match subject {
             Subject::Grant(grant) => grant_views.push(AuthorizedGrantView {
@@ -817,14 +930,23 @@ pub(in crate::cli) fn write_authorize_all(
                 outcome: named(outcome),
                 authorization: made(outcome)?,
             }),
-            Subject::Token(token) => token_views.push(AuthorizedTokenView {
-                integration_token_id: &token.id,
-                service: &token.provider,
-                owner: token.owner,
-                organization_id: token.organization_id.as_deref(),
-                outcome: named(outcome),
-                authorization: made(outcome)?,
-            }),
+            Subject::Token(token) => {
+                let (views, service, key) = match &token.name {
+                    IntegrationTokenName::Service(service) => {
+                        (&mut token_views, Some(service.as_str()), None)
+                    }
+                    IntegrationTokenName::Key(key) => (&mut secret_views, None, Some(key.as_str())),
+                };
+                views.push(AuthorizedTokenView {
+                    integration_token_id: &token.id,
+                    service,
+                    key,
+                    owner: token.owner,
+                    organization_id: token.organization_id.as_deref(),
+                    outcome: named(outcome),
+                    authorization: made(outcome)?,
+                });
+            }
         }
     }
     let ended = ended.map(|report| (subjects.get(outcomes.len()), report));
@@ -841,6 +963,7 @@ pub(in crate::cli) fn write_authorize_all(
             runner_id,
             grants: &grant_views,
             tokens: &token_views,
+            secrets: &secret_views,
         })?;
         if let Some((_, report)) = &ended {
             // The command's exit status is 1 whatever the failure's own would be.
@@ -985,7 +1108,7 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         ),
         MemberGrantFailure::RunnerPoolNotFound => refused(
             "runner_pool_not_found",
-            "error: personal pool not found in the credential's organization",
+            "error: runner pool not found in an organization this credential can serve",
             "List the organization's pools:\n  useful runner pool list --org ORG",
         ),
         MemberGrantFailure::RunnerPoolUnavailable => refused(
@@ -996,7 +1119,7 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         MemberGrantFailure::RunnerHoldsLogin if pool => refused(
             "runner_holds_login",
             "error: the pool already holds another login for this coding agent",
-            "End the other login's pool authorization first:\n  useful account credential deauthorize CREDENTIAL --personal-pool --yes",
+            "The owner of the other login must end its pool authorization first:\n  useful account credential deauthorize CREDENTIAL --pool POOL --yes",
         ),
         MemberGrantFailure::AlreadyAuthorized if pool => refused(
             "already_authorized",
@@ -1005,13 +1128,13 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         ),
         MemberGrantFailure::AuthorizationNotFound if pool => refused(
             "authorization_not_found",
-            "error: the personal pool holds no authorization of this credential",
+            "error: the pool holds no authorization of this credential",
             "Show the credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
         MemberGrantFailure::RunnerHoldsLogin => refused(
             "runner_holds_login",
             "error: that runner already holds a login of this coding agent",
-            "The owner of the login that runner holds must end its authorization first, for the runner or for the personal pool that holds it:\n  useful account credential deauthorize CREDENTIAL --runner RUNNER --yes\n  useful account credential deauthorize CREDENTIAL --personal-pool --yes",
+            "The owner of the login that runner holds must end its authorization first, for the runner or for the pool that holds it:\n  useful account credential deauthorize CREDENTIAL --runner RUNNER --yes\n  useful account credential deauthorize CREDENTIAL --pool POOL --yes",
         ),
         MemberGrantFailure::AlreadyAuthorized => refused(
             "already_authorized",
@@ -1043,6 +1166,16 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
             "error: runner not found in an organization this token credential can serve",
             "List the organization's runners and use a runner ID:\n  useful runner list --org ORG",
         ),
+        MemberGrantFailure::IntegrationTokenAlreadyAuthorized if pool => refused(
+            "already_authorized",
+            "error: this token credential is already authorized for that pool",
+            "Show the token credential's authorizations:\n  useful account credential show CREDENTIAL",
+        ),
+        MemberGrantFailure::IntegrationTokenAuthorizationNotFound if pool => refused(
+            "authorization_not_found",
+            "error: that pool holds no authorization of this token credential",
+            "Show the token credential's authorizations:\n  useful account credential show CREDENTIAL",
+        ),
         MemberGrantFailure::IntegrationTokenAlreadyAuthorized => refused(
             "already_authorized",
             "error: this token credential is already authorized for that runner",
@@ -1062,7 +1195,75 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         // Only an organization's connection authorization routes answer such a refusal, and no
         // member command calls them, so here it is an answer no read or change defines.
         MemberGrantFailure::ConnectionAuthorizationRefused(_)
+        | MemberGrantFailure::ProviderRowRefused(_)
         | MemberGrantFailure::InvalidResponse { .. } => ApiFailureReport::invalid_response(SUBJECT),
+    }
+}
+
+/// A grant operation's failure where it acted on a secret: the stored-record refusals in a
+/// secret's words, and any other as [`report`] reads it.
+pub(in crate::cli) fn secret_report(
+    deployment: &str,
+    failure: &MemberGrantFailure,
+) -> ApiFailureReport {
+    let refused = |outcome: &'static str, summary: &str, remedy: &str| {
+        ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
+    };
+    match failure {
+        MemberGrantFailure::IntegrationTokenInvalid => refused(
+            "credential_invalid",
+            "error: the deployment did not accept the secret value",
+            "Give the secret value unchanged: 1 to 4096 printable characters with no space.",
+        ),
+        MemberGrantFailure::IntegrationTokenExists => refused(
+            "credential_exists",
+            "error: a secret under this key is already connected",
+            "Store its next version instead:\n  useful account credential reconnect --secret KEY",
+        ),
+        MemberGrantFailure::IntegrationTokenNotFound => refused(
+            "credential_not_found",
+            "error: secret not found",
+            "List your credentials:\n  useful account credential list",
+        ),
+        MemberGrantFailure::IntegrationTokenRunnerNotFound => refused(
+            "runner_not_found",
+            "error: runner not found in an organization this secret can serve",
+            "List the organization's runners and use a runner ID:\n  useful runner list --org ORG",
+        ),
+        MemberGrantFailure::IntegrationTokenAlreadyAuthorized => refused(
+            "already_authorized",
+            "error: this secret is already authorized for that runner",
+            "Show the secret's authorizations:\n  useful account credential show CREDENTIAL",
+        ),
+        MemberGrantFailure::IntegrationTokenAuthorizationNotFound => refused(
+            "authorization_not_found",
+            "error: that runner holds no authorization of this secret",
+            "Show the secret's authorizations:\n  useful account credential show CREDENTIAL",
+        ),
+        _ => report(deployment, failure),
+    }
+}
+
+/// A failure of `connect` or `reconnect` on the member's secret under `key`: a refusal of the
+/// member, a secret stored meanwhile with the `reconnect` that stores its next version, and any
+/// other as [`secret_report`] reads it.
+pub(super) fn secret_store_report(
+    deployment: &str,
+    failure: &MemberGrantFailure,
+    key: &str,
+) -> ApiFailureReport {
+    match failure {
+        MemberGrantFailure::Forbidden => ApiFailureReport::forbidden("credential"),
+        MemberGrantFailure::IntegrationTokenExists => ApiFailureReport::new(
+            "credential_exists",
+            format!("error: a {key} secret was connected while this command ran"),
+            format!(
+                "Store the next version of your secret instead:\n  \
+                 useful account credential reconnect --secret {key}"
+            ),
+            OutcomeClass::GeneralFailure,
+        ),
+        _ => secret_report(deployment, failure),
     }
 }
 
@@ -1087,6 +1288,15 @@ pub(super) fn token_report(
         ),
         _ => report(deployment, failure),
     }
+}
+
+/// Reports a failure of an operation on a secret, as [`failure`] reports a grant's.
+pub(super) fn secret_failure(
+    deployment: &str,
+    failure: &MemberGrantFailure,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    secret_report(deployment, failure).write(deployment, json)
 }
 
 /// Reports a grant operation's failure with the remedy a member can act on; `useful workflow

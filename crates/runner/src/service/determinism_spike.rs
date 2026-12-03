@@ -13,16 +13,17 @@ use super::assignment::test_support::{cleanup_complete, manager_with_dependencie
 use super::backoff::Backoff;
 use super::connection::{
     ActiveEffectEvent, ConnectionCause, ConnectionDependencies, ConnectionError,
-    ConnectionProgress, FrameSource, OpeningHello, opening_hello, run_established,
+    ConnectionProgress, EncodedOpeningHello, FrameSource, OpeningHello, opening_hello,
+    run_established,
 };
 use super::source::{SourceCredentialBroker, test_support::gated_unavailable_source_broker};
 use super::test_support::{
     ConfigFixture, ControlledShutdownTrigger, DeterminismTranscript, ScriptedConnection,
     ScriptedConnector, ScriptedInbound, ScriptedReader, ScriptedWriter, SleepRelease,
     assignment_offer, assignment_prepare, controlled_shutdown, controlled_sleeper_with_transcript,
-    deterministic_frame_source, effect_observation_acknowledgement, fixture_lease_clock,
-    fixture_sleeper, observation_acknowledgement, scripted_connector, scripted_duplex,
-    sleep_request, welcome, welcome_with_pong_timeout, with_watchdog,
+    deterministic_frame_source, effect_observation_acknowledgement, fixture_sleeper,
+    observation_acknowledgement, scripted_connector, scripted_duplex, sleep_request, welcome,
+    welcome_continuing_hello, with_watchdog,
 };
 use super::workspace::{
     CleanupCancellation, CleanupSleeper, OwnedTree, TreeRemover, WorkRootHook, WorkRootLease,
@@ -660,11 +661,28 @@ async fn run_reconnect_scenario() -> Vec<String> {
             5,
         );
         complete_handshake(&sixth, &mut sleep_requests, &sixth_hello, 2).await;
+        let stopping = next_outbound(&mut sixth.outbound).await;
+        let stopping = decode_text(&stopping, "runner shutdown notice");
+        assert_eq!(stopping["type"], "runner_stopping");
+        assert_eq!(stopping["sequence"], sixth_hello["sequence"]);
+        assert_ne!(stopping["messageId"], sixth_hello["messageId"]);
+        // The clock has not advanced since cancellation began.
+        assert_eq!(
+            stopping["payload"]["stopWithinSeconds"],
+            super::DEFAULT_STOP_WITHIN.as_secs()
+        );
         let replayed_preparing = next_outbound(&mut sixth.outbound).await;
         assert_eq!(
-            decode_text(&replayed_preparing, "preparation replay after reconnect")["type"],
-            "assignment_preparing"
+            decode_text(&replayed_preparing, "preparation replay after reconnect"),
+            preparing
         );
+        sixth.inbound.send(observation_acknowledgement(
+            stopping["messageId"].as_str().expect("shutdown notice ID"),
+            stopping["sequence"]
+                .as_u64()
+                .expect("shutdown notice sequence"),
+        ));
+        drop(sleep_request(&mut sleep_requests, Duration::from_secs(2)).await);
         sixth.inbound.send(assignment_prepare());
         let prepare_acknowledgement = next_outbound(&mut sixth.outbound).await;
         assert_eq!(
@@ -867,7 +885,7 @@ async fn complete_handshake(
     let welcome_timer = sleep_request(sleep_requests, Duration::from_secs(5)).await;
     connection
         .inbound
-        .send(welcome_with_pong_timeout(pong_timeout_seconds));
+        .send(welcome_continuing_hello(hello, pong_timeout_seconds));
     let first_silence_timer = sleep_request(sleep_requests, silence_timeout).await;
     connection.inbound.send(observation_acknowledgement(
         hello["messageId"].as_str().expect("opening message ID"),
@@ -883,7 +901,7 @@ struct EstablishedRuntime {
     frame_source: Arc<dyn FrameSource>,
     sleeper: Arc<dyn Sleeper>,
     source_broker: Arc<dyn SourceCredentialBroker>,
-    opening: Vec<u8>,
+    opening: EncodedOpeningHello,
 }
 
 impl EstablishedRuntime {
@@ -899,7 +917,6 @@ impl EstablishedRuntime {
         let assignment_manager = Mutex::new(manager_with_dependencies(
             &self.config,
             BOOT_ID.to_owned(),
-            fixture_lease_clock(),
             fixture_sleeper(),
             None,
             Some(Arc::clone(&self.source_broker)),
@@ -962,6 +979,7 @@ fn established_fixture(transcript: &DeterminismTranscript) -> EstablishedFixture
         1,
         "0.2.0",
         true,
+        Vec::new(),
     )
     .expect("encode deterministic opening hello");
     let (sleeper, sleep_requests) = controlled_sleeper_with_transcript(transcript.clone());
@@ -1006,7 +1024,6 @@ fn deterministic_connection_loop_dependencies(
         frame_source,
         sleeper,
         recorder,
-        lease_clock: fixture_lease_clock(),
         boot_id,
         source_broker: None,
         agent_login_setup: None,
@@ -1036,7 +1053,7 @@ async fn run_deterministic_connection_loop(
     .await
 }
 
-fn opening_frame(encoded: &[u8]) -> OpeningHello<'_> {
+fn opening_frame(encoded: &EncodedOpeningHello) -> OpeningHello<'_> {
     OpeningHello {
         boot_id: BOOT_ID,
         encoded,

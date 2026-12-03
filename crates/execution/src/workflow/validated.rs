@@ -96,6 +96,59 @@ pub enum Scheduling {
 }
 
 impl ValidatedWorkflow {
+    /// A dataflow call returns the unique workspace its reached terminal paths share.
+    pub(super) fn outgoing_workspace(
+        &self,
+        reached: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Option<&str> {
+        // Independent branches keep separate workspaces. Only one common outgoing
+        // lineage can replace the caller's incoming workspace.
+        let mut tips = BTreeMap::new();
+        let mut advanced = BTreeSet::new();
+        for id in reached {
+            let (name, node) = self.steps.get_key_value(id.as_ref()).or_else(|| {
+                self.finalizers
+                    .get_key_value(id.as_ref())
+                    .map(|(id, node)| (id, &node.body))
+            })?;
+            let common = node.common();
+            if common.workspace_use == DeclaredWorkspace::None {
+                continue;
+            }
+            tips.insert(name.as_str(), &common.workspace);
+            let mut pending = vec![node];
+            while let Some(node) = pending.pop() {
+                let predecessors = &node.common().prerequisites;
+                let control = predecessors.iter().any(|p| p.control);
+                for edge in predecessors.iter().filter(|p| !control || p.control) {
+                    if advanced.insert(edge.producer.as_str())
+                        && let Some(prior) = self.node(&edge.producer)
+                    {
+                        pending.push(prior);
+                    }
+                }
+            }
+        }
+        // Every ordinary path finishes before a finalizer can establish a checkout.
+        // Only other finalizer paths can still end in a different workspace.
+        if self.finalizers.iter().any(|(id, finalizer)| {
+            finalizer.body.common().workspace_use == DeclaredWorkspace::New
+                && tips.contains_key(id.as_str())
+        }) {
+            tips.retain(|id, _| self.finalizers.contains_key(*id));
+        }
+        let mut exits = tips
+            .into_iter()
+            .filter(|(id, _)| !advanced.contains(id))
+            .map(|(_, root)| root);
+        let StepWorkspace::Established { by } = exits.next()? else {
+            return None;
+        };
+        exits
+            .all(|root| matches!(root, StepWorkspace::Established { by: other } if by == other))
+            .then_some(by)
+    }
+
     /// Whether any ordinary step runs in the execution root.
     pub fn runs_steps_in_execution_root(&self) -> bool {
         self.steps
@@ -114,6 +167,31 @@ impl ValidatedWorkflow {
     /// narrow it.
     pub fn environment_passthrough(&self) -> &BTreeSet<String> {
         &self.environment_passthrough
+    }
+
+    /// The environment names this node inherits from the process.
+    pub(crate) fn node_passthrough(&self, node: &str) -> &BTreeSet<String> {
+        self.node(node)
+            .and_then(|body| body.common().environment_passthrough.as_ref())
+            .unwrap_or(&self.environment_passthrough)
+    }
+
+    pub(crate) fn recovery_handler_passthrough(&self, step: &str) -> &BTreeSet<String> {
+        self.recoveries
+            .get(step)
+            .and_then(Option::as_ref)
+            .and_then(|recovery| recovery.handler.as_ref())
+            .and_then(|handler| match handler {
+                ValidatedRecoveryHandler::Command {
+                    environment_passthrough,
+                    ..
+                }
+                | ValidatedRecoveryHandler::Agent {
+                    environment_passthrough,
+                    ..
+                } => environment_passthrough.as_ref(),
+            })
+            .unwrap_or_else(|| self.node_passthrough(step))
     }
 
     /// Whether a run may omit the declared input, because it is optional or defaulted.
@@ -295,7 +373,7 @@ pub(crate) struct ResolvedDirectPrerequisite {
 }
 
 /// The workspace selected during validation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum StepWorkspace {
     Starting,
     Established { by: String },
@@ -311,8 +389,8 @@ pub struct ValidatedCommonStep {
     pub(crate) prerequisites: Vec<ResolvedDirectPrerequisite>,
     pub(crate) evidence_prerequisites: Vec<Prerequisite>,
     pub(crate) cwd: Option<String>,
-    /// The node's own `environmentPassthrough`, each name one the root declares; `None`
-    /// when the node declares none.
+    /// The names this node admits, or `None` to inherit the root's grant. A child
+    /// workflow admits the names it and its parent both allow.
     pub(crate) environment_passthrough: Option<BTreeSet<String>>,
     pub(crate) outputs: BTreeMap<String, ValidatedOutput>,
 }

@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -12,20 +12,16 @@ use crate::agent_login::check::LoginCheck;
 use crate::agent_login::cloud::{
     AgentLoginCloud, CloudFailure, CredentialPick, CredentialPickSource, GrantProvidersFailure,
     GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal, Issuer, ListedProvider,
-    ReportedTokenService, TokenServiceSource,
 };
 use crate::agent_login::readiness::{ReadinessDocument, readiness_path};
-use crate::agent_login::setup::{
-    AdmissionSetup, AgentLoginSetup, AssignmentGate, SetupDependencies, SetupOutcome,
-};
+use crate::agent_login::setup::{AdmissionSetup, AgentLoginSetup, SetupDependencies, SetupOutcome};
 use crate::agent_login::{ProviderSource, ServiceEnvironment};
 use crate::control_protocol::{
     AgentLoginProvider, AgentLoginState, CredentialMode, CredentialSource,
 };
 use crate::service::{
-    CountedGate, FAKE_GRANT_ID, FAKE_GRANT_TOKEN_SENTINEL, FakeAgentLoginCloud, FakeGrantToken,
-    FakeLoginCheck, SleepRelease, controlled_sleeper, fake_grant_expiry, fake_grant_token,
-    with_watchdog,
+    FAKE_GRANT_ID, FAKE_GRANT_TOKEN_SENTINEL, FakeAgentLoginCloud, FakeGrantToken, FakeLoginCheck,
+    SleepRelease, controlled_sleeper, fake_grant_expiry, fake_grant_token, with_watchdog,
 };
 use crate::telemetry::{TestCapture, test_recorder};
 
@@ -94,7 +90,6 @@ impl Fixture {
                 &state.join("runner-state.json"),
                 recorder,
             ),
-            Arc::new(CountedGate::idle()) as Arc<dyn AssignmentGate>,
             move || OffsetDateTime::from_unix_timestamp(reading.load(Ordering::SeqCst)).unwrap(),
         ));
         Self {
@@ -314,14 +309,6 @@ impl Fixture {
             .collect()
     }
 
-    /// Lets Cloud list each of `entries` as a token service, with the names
-    /// its token and the path of its file are to be offered under, for each
-    /// assignment.
-    fn list_token_services(&self, entries: &[(&str, &str, &str)]) {
-        self.cloud
-            .answer_token_services(Ok(listed_entries(entries)));
-    }
-
     /// Leaves what an interrupted runner left in the directory of the
     /// assignment `ASSIGNMENT`, in a directory that cannot be written, so
     /// that the admission cannot clear it; answers that directory, which the
@@ -357,10 +344,6 @@ fn listed_entries(entries: &[(&str, &str, &str)]) -> Vec<ListedProvider> {
         .collect()
 }
 
-/// The token-service list entry of Mergify.
-const MERGIFY_ENTRY: (&str, &str, &str) = ("mergify", "MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE");
-
-/// The token service Cloud lists as `id`.
 fn token_service(id: &str) -> GrantProvider {
     GrantProvider::token_service(id).unwrap()
 }
@@ -444,34 +427,6 @@ fn a_declared_integration_names_exactly_the_variables_the_runner_offers_it_under
         IntegrationProvider::Codex.environment_names(),
         [CODEX_LOGIN_VARIABLE]
     );
-}
-
-#[test]
-fn a_declared_token_service_names_exactly_the_variables_cloud_lists_for_it() {
-    use useful_execution::IntegrationProvider;
-
-    let path = format!(
-        "{}/../../tests/fixtures/runner-credential-providers/v1/token-services.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let fixture: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-    let mut ids = Vec::new();
-    for entry in fixture["providers"].as_array().unwrap() {
-        let id = entry["provider"].as_str().unwrap();
-        let provider: IntegrationProvider =
-            serde_json::from_value(entry["provider"].clone()).unwrap();
-        assert_eq!(
-            provider.environment_names(),
-            [
-                entry["environment"]["token"].as_str().unwrap(),
-                entry["environment"]["tokenFile"].as_str().unwrap(),
-            ],
-            "{id}"
-        );
-        ids.push(id);
-    }
-    assert_eq!(ids, ["mergify", "buildkite"]);
 }
 
 #[test]
@@ -609,15 +564,9 @@ fn an_admission_asks_for_tokens_even_where_the_host_provides_a_name() {
 #[test]
 fn a_host_admission_asks_cloud_for_no_list_and_no_token_and_keeps_none() {
     let fixture = Fixture::serving(&[("GH_TOKEN", "service-github-token")]);
-    // Cloud lists the runner's three and a token service, and would issue
-    // each a token.
+    // Cloud lists the runner's three and would issue each a token.
     fixture.list(&["github", "gitlab.com", "linear"]);
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
     fixture.answer_all(FakeGrantToken::Issue(2));
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueIntegrationToken(2),
-    );
     // What an interrupted runner left in the admitted assignment's own
     // directory.
     fixture.leave_token_file_of(
@@ -629,7 +578,6 @@ fn a_host_admission_asks_cloud_for_no_list_and_no_token_and_keeps_none() {
     let admitted = fixture.admit_in(Some(CredentialMode::Host), ASSIGNMENT);
 
     assert_eq!(fixture.cloud.grant_providers_requests(), []);
-    assert_eq!(fixture.cloud.token_services_requests(), []);
     assert!(fixture.cloud.grant_requests().is_empty());
     // The assignment is held all the same, and its directory was cleared.
     assert!(admitted.tokens.files.holds(ASSIGNMENT));
@@ -637,7 +585,6 @@ fn a_host_admission_asks_cloud_for_no_list_and_no_token_and_keeps_none() {
         assert!(!admitted.tokens.holds(provider), "{provider:?}");
         assert!(!fixture.token_file(provider).exists(), "{provider:?}");
     }
-    assert!(!fixture.configured_file("mergify").exists());
     // Each of the three is `not_delivered` for the run, `github`, which the
     // host provides, with source `host`.
     assert_eq!(
@@ -657,20 +604,17 @@ fn a_host_admission_asks_cloud_for_no_list_and_no_token_and_keeps_none() {
             },
         ]
     );
-    assert!(fixture.records_naming("mergify").is_empty());
     assert_eq!(admitted.grants, Some(fixture.recorded()));
 }
 
 #[test]
 fn a_cloud_admission_asks_for_every_listed_token_whatever_the_service_carries() {
-    const ISSUED_FROM: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abe";
     // The service carries a name of `github`, of `gitlab.com`, of a
-    // configured provider and of a token service.
+    // configured provider.
     let service = [
         ("GH_TOKEN", "service-gh-token"),
         ("GITLAB_TOKEN_FILE", "/service/gitlab-token"),
         ("EXAMPLE_ACCESS_TOKEN", "service-example-token"),
-        ("MERGIFY_TOKEN_FILE", "/service/mergify-token"),
     ];
     let fixture = Fixture::serving(&service);
     fixture.list_named(&[
@@ -678,22 +622,14 @@ fn a_cloud_admission_asks_for_every_listed_token_whatever_the_service_carries() 
         ("gitlab.com", "GITLAB_TOKEN", "GITLAB_TOKEN_FILE"),
         EXAMPLE_ENTRY,
     ]);
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
     fixture.answer_all(FakeGrantToken::Issue(2));
     fixture
         .cloud
         .answer_grant_token(configured("example"), FakeGrantToken::Issue(2));
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueFrom(ISSUED_FROM, 2),
-    );
 
     let admitted = fixture.admit_in(Some(CredentialMode::Cloud), ASSIGNMENT);
 
-    assert_eq!(
-        fixture.asked_ids(),
-        ["example", "github", "gitlab.com", "mergify"]
-    );
+    assert_eq!(fixture.asked_ids(), ["example", "github", "gitlab.com"]);
     for provider in [AgentLoginProvider::Github, AgentLoginProvider::Gitlab] {
         assert!(admitted.tokens.holds(provider), "{provider:?}");
     }
@@ -745,12 +681,6 @@ fn a_cloud_admission_asks_for_every_listed_token_whatever_the_service_carries() 
             "EXAMPLE_ACCESS_TOKEN_FILE",
             fixture.configured_file("example"),
         ),
-        (
-            token_service("mergify"),
-            "MERGIFY_TOKEN",
-            "MERGIFY_TOKEN_FILE",
-            fixture.configured_file("mergify"),
-        ),
     ] {
         assert_eq!(
             variable(&offered, variable_name),
@@ -763,36 +693,25 @@ fn a_cloud_admission_asks_for_every_listed_token_whatever_the_service_carries() 
             "{file_variable}"
         );
     }
-    assert_eq!(
-        token_service_sources(&blocked.remove_from(&environment), Some(&admitted.tokens)),
-        [ReportedTokenService {
-            provider: "mergify".to_owned(),
-            source: TokenServiceSource::Token {
-                integration_token_id: ISSUED_FROM.to_owned(),
-            },
-        }]
-    );
 }
 
 #[test]
-fn a_cloud_admission_asks_for_the_provider_table_once_beside_the_two_lists_and_keeps_it() {
+fn a_cloud_admission_asks_for_the_provider_table_once_beside_the_oauth_list_and_keeps_it() {
     let fixture = Fixture::new();
     fixture.list_named(&[GITHUB_ENTRY]);
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
-    let table = listed_entries(&[GITHUB_ENTRY, MERGIFY_ENTRY, EXAMPLE_ENTRY]);
+    let table = listed_entries(&[GITHUB_ENTRY, EXAMPLE_ENTRY]);
     fixture.cloud.answer_credential_providers(Ok(table.clone()));
     fixture.answer_all(FakeGrantToken::Issue(1));
 
     let admitted = fixture.admit_in(Some(CredentialMode::Cloud), ASSIGNMENT);
 
-    // Each list was asked once, all three before any token.
+    // Both lists were asked once before any token.
     let request = GrantProvidersRequest {
         boot_id: BOOT.to_owned(),
         assignment_id: ASSIGNMENT.to_owned(),
     };
     for (list, requests) in [
         ("providers", fixture.cloud.grant_providers_requests()),
-        ("token services", fixture.cloud.token_services_requests()),
         (
             "credential providers",
             fixture.cloud.credential_providers_requests(),
@@ -1750,6 +1669,39 @@ fn a_listed_configured_providers_token_is_kept_in_a_file_of_its_own_and_offered_
 }
 
 #[test]
+fn a_configured_providers_organization_token_is_kept_and_offered_under_its_names() {
+    let fixture = Fixture::new();
+    let (id, token_name, file_name) = ("jira", "JIRA_ACCESS_TOKEN", "JIRA_ACCESS_TOKEN_FILE");
+    fixture.list_named(&[(id, token_name, file_name)]);
+    fixture.cloud.answer_grant_token_at(
+        configured(id),
+        IntegrationAs::Member,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized)),
+    );
+    fixture.cloud.answer_grant_token_at(
+        configured(id),
+        IntegrationAs::Org,
+        FakeGrantToken::Issue(2),
+    );
+
+    let admitted = fixture.admit(ASSIGNMENT);
+
+    let [held] = admitted.tokens.held.as_slice() else {
+        panic!("expected one kept token from the organization's credential");
+    };
+    assert_eq!(held.side, IssuedTokenSide::Org);
+    let file = fixture.configured_file(id);
+    let token = fake_grant_token(configured(id), 2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), token);
+    let offered = offered_alone(&admitted.tokens);
+    assert_eq!(
+        variable(&offered, token_name),
+        Some(std::ffi::OsStr::new(&token))
+    );
+    assert_eq!(variable(&offered, file_name), Some(file.as_os_str()));
+}
+
+#[test]
 fn a_configured_provider_is_asked_for_even_where_the_host_provides_a_name() {
     let service = [("EXAMPLE_ACCESS_TOKEN_FILE", "/srv/example-token")];
     let fixture = Fixture::serving(&service);
@@ -2114,438 +2066,162 @@ fn an_assignments_directory_that_cannot_be_cleared_asks_for_none_of_its_provider
     );
 }
 
-/// The request each admission of `ASSIGNMENT` lists its providers with.
-fn listing_request() -> GrantProvidersRequest {
-    GrantProvidersRequest {
-        boot_id: BOOT.to_owned(),
-        assignment_id: ASSIGNMENT.to_owned(),
-    }
-}
-
-/// The attributes of each record of the fixture, sorted by the provider
-/// each names.
-fn sorted_records(fixture: &Fixture) -> Vec<serde_json::Map<String, serde_json::Value>> {
-    let mut records: Vec<_> = fixture.records().iter().map(grant_attributes).collect();
-    records.sort_by_key(|record| {
-        record
-            .get("um.grant_token.provider")
-            .map(ToString::to_string)
-    });
-    records
-}
-
 #[test]
-fn a_listed_token_services_token_is_asked_for_beside_the_others_kept_and_offered_under_its_names() {
+fn an_agent_key_service_can_supply_its_step_environment() {
     let fixture = Fixture::new();
-    fixture.answer_all(FakeGrantToken::Issue(1));
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueIntegrationToken(2),
-    );
-
-    let admitted = fixture.admit(ASSIGNMENT);
-
-    fixture.assert_listed_once_first();
-    assert_eq!(
-        fixture.cloud.token_services_requests(),
-        [(0, listing_request())]
-    );
-    assert_eq!(
-        fixture.asked_ids(),
-        ["github", "gitlab.com", "linear", "mergify"]
-    );
-    assert!(
-        fixture
-            .cloud
-            .grant_requests()
-            .iter()
-            .any(|request| request.provider == token_service("mergify"))
-    );
-    let file = fixture.configured_file("mergify");
-    let token = fake_grant_token(token_service("mergify"), 2);
-    assert_eq!(fs::read_to_string(&file).unwrap(), token);
-    assert_eq!(mode(&file), 0o600);
-    let offered = offered_alone(&admitted.tokens);
-    assert_eq!(
-        variable(&offered, "MERGIFY_TOKEN"),
-        Some(std::ffi::OsStr::new(&token))
-    );
-    assert_eq!(
-        variable(&offered, "MERGIFY_TOKEN_FILE"),
-        Some(file.as_os_str())
-    );
-    assert_eq!(
-        fixture.records_naming("mergify"),
-        [attributes(&serde_json::json!({
-            "um.grant_token.provider": "mergify",
-            "um.grant_token.phase": "admission",
-            "um.grant_token.state": "delivered",
-            "um.grant_token.generation": 2,
-            "um.assignment.id": ASSIGNMENT,
-        }))]
-    );
-    // The readiness document's entries are the runner's three alone.
-    let document: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(readiness_path(&fixture.state_path())).unwrap())
-            .unwrap();
-    let mut entries: Vec<&str> = document["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["provider"].as_str().unwrap())
-        .collect();
-    entries.sort_unstable();
-    assert_eq!(entries, ["github", "gitlab", "linear"], "{document}");
-}
-
-#[test]
-fn a_token_services_source_is_the_token_while_its_kept_file_reads_back_and_none_after() {
-    const ISSUED_FROM: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abe";
-    let fixture = Fixture::new();
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueFrom(ISSUED_FROM, 1),
-    );
-    let admitted = fixture.admit(ASSIGNMENT);
-    let nothing = EnvironmentSnapshot::new(Vec::<(OsString, OsString)>::new());
-    assert_eq!(
-        token_service_sources(&nothing, Some(&admitted.tokens)),
-        [ReportedTokenService {
-            provider: "mergify".to_owned(),
-            source: TokenServiceSource::Token {
-                integration_token_id: ISSUED_FROM.to_owned(),
-            },
-        }]
-    );
-
-    // The file no longer holds a token of its form: `offer` offers none,
-    // and the service has no source.
-    fs::write(fixture.configured_file("mergify"), "").unwrap();
-
-    assert_eq!(
-        variable(&offered_alone(&admitted.tokens), "MERGIFY_TOKEN"),
-        None
-    );
-    assert_eq!(token_service_sources(&nothing, Some(&admitted.tokens)), []);
-}
-
-#[test]
-fn a_token_service_is_asked_for_even_where_the_host_provides_a_name() {
-    let service = [("MERGIFY_TOKEN_FILE", "/srv/mergify-token")];
-    let fixture = Fixture::serving(&service);
-    fixture.answer_all(FakeGrantToken::Issue(1));
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueIntegrationToken(1),
-    );
-
-    let admitted = fixture.admit(ASSIGNMENT);
-
-    assert_eq!(
-        fixture.asked_ids(),
-        ["github", "gitlab.com", "linear", "mergify"]
-    );
-    let file = fixture.configured_file("mergify");
-    let token = fake_grant_token(token_service("mergify"), 1);
-    assert_eq!(fs::read_to_string(&file).unwrap(), token);
-    let service = EnvironmentSnapshot::new(service);
-    let offered = offer(&service, Some(&admitted.tokens));
-    assert_eq!(
-        variable(&offered, "MERGIFY_TOKEN_FILE"),
-        Some(file.as_os_str())
-    );
-    assert_eq!(
-        variable(&offered, "MERGIFY_TOKEN"),
-        Some(std::ffi::OsStr::new(&token))
-    );
-    assert!(matches!(
-        token_service_sources(&service, Some(&admitted.tokens)).as_slice(),
-        [ReportedTokenService {
-            source: TokenServiceSource::Token { .. },
-            ..
-        }]
-    ));
-    fs::remove_file(file).unwrap();
-    assert_eq!(
-        token_service_sources(&service, Some(&admitted.tokens)),
-        [ReportedTokenService {
-            provider: "mergify".to_owned(),
-            source: TokenServiceSource::Host,
-        }]
-    );
-}
-
-#[test]
-fn a_cloud_without_the_token_service_list_is_asked_and_recorded_exactly_as_before() {
-    let fixture = Fixture::new();
-    fixture.answer_all(FakeGrantToken::Issue(1));
-    fixture.list_named(&[GITHUB_ENTRY]);
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueIntegrationToken(1),
-    );
-
-    let admitted = fixture.admit(ASSIGNMENT);
-
-    fixture.assert_listed_once_first();
-    assert_eq!(
-        fixture.cloud.token_services_requests(),
-        [(0, listing_request())]
-    );
-    assert_eq!(fixture.asked_ids(), ["github"]);
-    assert!(
-        !LoginDirectory::beside(&fixture.state_path())
-            .configured_grant_tokens(ASSIGNMENT)
-            .unwrap()
-            .exists()
-    );
-    assert_eq!(
-        offered_alone(&admitted.tokens)
-            .variables()
-            .keys()
-            .collect::<Vec<_>>(),
-        ["GH_TOKEN", "GH_TOKEN_FILE"]
-            .map(OsString::from)
-            .iter()
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        sorted_records(&fixture),
-        [
-            serde_json::json!({
-                "um.grant_token.provider": "github",
-                "um.grant_token.phase": "admission",
-                "um.grant_token.state": "delivered",
-                "um.grant_token.generation": 1,
-                "um.assignment.id": ASSIGNMENT,
-            }),
-            serde_json::json!({
-                "um.grant_token.provider": "gitlab",
-                "um.grant_token.phase": "admission",
-                "um.grant_token.state": "not_authorized",
-                "um.assignment.id": ASSIGNMENT,
-            }),
-            serde_json::json!({
-                "um.grant_token.provider": "linear",
-                "um.grant_token.phase": "admission",
-                "um.grant_token.state": "not_authorized",
-                "um.assignment.id": ASSIGNMENT,
-            }),
-        ]
-        .map(|record| record.as_object().unwrap().clone())
-    );
-}
-
-#[test]
-fn a_token_service_list_cloud_did_not_answer_asks_for_none_and_is_recorded_once_with_no_provider() {
-    let admit_with = |services: Result<Vec<ListedProvider>, GrantProvidersFailure>| {
-        let fixture = Fixture::new();
-        fixture.answer_all(FakeGrantToken::Issue(1));
-        fixture.list_named(&[GITHUB_ENTRY]);
-        fixture.cloud.answer_grant_token(
-            token_service("mergify"),
-            FakeGrantToken::IssueIntegrationToken(1),
-        );
-        fixture.cloud.answer_token_services(services);
-        drop(fixture.admit(ASSIGNMENT));
-        fixture
-    };
-    // What the runner asks and records when Cloud lists no token service.
-    let empty = admit_with(Ok(Vec::new()));
-    assert_eq!(empty.asked_ids(), ["github"]);
-    let expected = sorted_records(&empty);
-    assert_eq!(expected.len(), 3);
-
-    for (failure, cause, status) in [
-        (
-            GrantProvidersFailure::Cloud(CloudFailure::Status(503)),
-            "http_status",
-            Some(503),
-        ),
-        (
-            GrantProvidersFailure::AssignmentNotCurrent,
-            "http_status",
-            Some(409),
-        ),
-        (
-            GrantProvidersFailure::Cloud(CloudFailure::InvalidResponse),
-            "invalid_response",
-            None,
-        ),
-        (
-            GrantProvidersFailure::Cloud(CloudFailure::Transport),
-            "transport",
-            None,
-        ),
-    ] {
-        let fixture = admit_with(Err(failure));
-
-        assert_eq!(fixture.asked_ids(), empty.asked_ids(), "{failure:?}");
-        assert!(!fixture.configured_file("mergify").exists(), "{failure:?}");
-        let records = sorted_records(&fixture);
-        let mut list = serde_json::json!({
-            "um.grant_token.phase": "admission",
-            "um.grant_token.failure_stage": "list",
-            "um.grant_token.failure_cause": cause,
-            "um.assignment.id": ASSIGNMENT,
-        });
-        if let Some(status) = status {
-            list["um.grant_token.http_status"] = status.into();
-        }
-        // The record with no provider sorts first.
-        assert_eq!(
-            serde_json::Value::Object(records[0].clone()),
-            list,
-            "{failure:?}"
-        );
-        assert_eq!(records[1..], expected[..], "{failure:?}");
-    }
-}
-
-#[test]
-fn a_failed_oauth_list_still_asks_for_and_keeps_a_listed_token_services_token() {
-    let fixture = Fixture::new();
-    fixture.answer_all(FakeGrantToken::Issue(1));
+    fixture.list(&[]);
+    let admission = fixture.admit(ASSIGNMENT);
+    let tokens = admission.tokens.step_tokens().unwrap().upgrade().unwrap();
+    let provider = token_service("anthropic");
+    assert!(fixture.cloud.grant_requests().is_empty());
     fixture
         .cloud
-        .answer_grant_providers(Err(GrantProvidersFailure::Cloud(CloudFailure::Status(503))));
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueIntegrationToken(1),
-    );
+        .answer_grant_token(provider.clone(), FakeGrantToken::IssueIntegrationToken(3));
 
-    let admitted = fixture.admit(ASSIGNMENT);
-
-    assert_eq!(fixture.asked_ids(), ["mergify"]);
-    let file = fixture.configured_file("mergify");
+    let answer = tokens
+        .resolve(
+            "anthropic",
+            IntegrationAs::Any,
+            false,
+            ("workflow.yaml", "step"),
+        )
+        .unwrap();
+    let (held, token) = answer.token.unwrap();
+    let StepTokenMaterial::Token(token) = token else {
+        panic!("expected the key service's token");
+    };
+    assert_eq!(fixture.asked_ids(), ["anthropic"]);
+    assert_eq!(held.offering.provider, provider);
+    let environment: BTreeMap<_, _> = held.environment(&token).into_iter().collect();
     assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        fake_grant_token(token_service("mergify"), 1)
+        environment[OsStr::new("ANTHROPIC_API_KEY")],
+        OsStr::new(&fake_grant_token(provider, 3))
     );
     assert_eq!(
-        variable(&offered_alone(&admitted.tokens), "MERGIFY_TOKEN_FILE"),
-        Some(file.as_os_str())
-    );
-    for grant in fixture.grants() {
-        assert_eq!(grant.state, AgentLoginState::CloudUnavailable, "{grant:?}");
-    }
-    assert_eq!(
-        fixture.records_naming("mergify")[0]["um.grant_token.state"],
-        "delivered"
+        fs::read(&environment[OsStr::new("ANTHROPIC_API_KEY_FILE")]).unwrap(),
+        token.as_bytes()
     );
 }
 
 #[test]
-fn a_token_service_entry_sharing_a_name_or_an_id_with_another_is_asked_for_nothing_and_recorded() {
-    for (oauth, services) in [
-        // A name of the runner's three.
-        (
-            vec![GITHUB_ENTRY],
-            vec![("mergify", "GH_TOKEN", "MERGIFY_TOKEN_FILE")],
-        ),
-        // A name of a configured entry of the OAuth list.
-        (
-            vec![GITHUB_ENTRY, EXAMPLE_ENTRY],
-            vec![("mergify", "MERGIFY_TOKEN", "EXAMPLE_ACCESS_TOKEN_FILE")],
-        ),
-        // An id the OAuth list also names.
-        (
-            vec![
-                GITHUB_ENTRY,
-                ("mergify", "OAUTH_MERGIFY_TOKEN", "OAUTH_MERGIFY_TOKEN_FILE"),
-            ],
-            vec![MERGIFY_ENTRY],
-        ),
-    ] {
-        let fixture = Fixture::new();
-        fixture.answer_all(FakeGrantToken::Issue(1));
-        fixture.list_named(&oauth);
-        fixture.list_token_services(&services);
-        fixture.cloud.answer_grant_token(
-            token_service("mergify"),
-            FakeGrantToken::IssueIntegrationToken(1),
-        );
-
-        let admitted = fixture.admit(ASSIGNMENT);
-
-        assert!(
-            fixture
-                .cloud
-                .grant_requests()
-                .iter()
-                .all(|request| request.provider != token_service("mergify")),
-            "{services:?}"
-        );
-        assert!(!fixture.configured_file("mergify").exists(), "{services:?}");
-        let offered = offered_alone(&admitted.tokens);
-        assert_eq!(variable(&offered, "MERGIFY_TOKEN"), None, "{services:?}");
-        assert!(
-            fixture
-                .records_naming("mergify")
-                .contains(&attributes(&serde_json::json!({
-                    "um.grant_token.provider": "mergify",
-                    "um.grant_token.phase": "admission",
-                    "um.grant_token.state": "cloud_unavailable",
-                    "um.grant_token.failure_stage": "list",
-                    "um.grant_token.failure_cause": "invalid_response",
-                    "um.assignment.id": ASSIGNMENT,
-                }))),
-            "{services:?}"
-        );
-        assert_eq!(
-            fixture
-                .recorded()
-                .grant(AgentLoginProvider::Github)
-                .map(|grant| grant.state),
-            Some(AgentLoginState::Ready),
-            "{services:?}"
-        );
-    }
-}
-
-#[test]
-fn no_token_services_token_is_in_the_readiness_document_or_any_record() {
+fn a_token_the_runner_cannot_keep_does_not_repeat_an_earlier_refusal() {
     let fixture = Fixture::new();
-    fixture.list_token_services(&[MERGIFY_ENTRY]);
-    fixture.cloud.answer_grant_token(
-        token_service("mergify"),
-        FakeGrantToken::IssueIntegrationToken(3),
-    );
-    // Beside it, a failed token-service list's record.
-    let failed = Fixture::new();
-    failed
+    fixture.list(&["linear"]);
+    let admission = fixture.admit(ASSIGNMENT);
+    let tokens = admission.tokens.step_tokens().unwrap().upgrade().unwrap();
+    let provider = AgentLoginProvider::Linear;
+    let refusal = GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized);
+    fixture
         .cloud
-        .answer_token_services(Err(GrantProvidersFailure::Cloud(CloudFailure::Transport)));
+        .answer_grant_token(provider, FakeGrantToken::Fail(refusal));
+    let resolve = || {
+        tokens
+            .resolve(
+                IntegrationProvider::Linear.as_str(),
+                IntegrationAs::Member,
+                false,
+                ("workflow.yaml", "step"),
+            )
+            .unwrap()
+    };
+    assert_eq!(resolve().failure, Some(refusal));
 
-    let admitted = fixture.admit(ASSIGNMENT);
-    drop(failed.admit(ASSIGNMENT));
-
-    assert!(fixture.configured_file("mergify").exists());
-    for checked in [&fixture, &failed] {
-        let document = fs::read_to_string(readiness_path(&checked.state_path())).unwrap();
-        let records = serde_json::to_string(&checked.capture.events()).unwrap();
-        for (name, text) in [("readiness document", document), ("telemetry", records)] {
-            assert!(!text.contains(FAKE_GRANT_TOKEN_SENTINEL), "{name}: {text}");
-            assert!(
-                !text.contains(".token"),
-                "{name} names a token file: {text}"
-            );
-            assert!(
-                !text.contains("MERGIFY_TOKEN"),
-                "{name} names an offered variable: {text}"
-            );
-        }
+    let login = LoginDirectory::beside(&fixture.state_path());
+    let assignment = login.assignment(ASSIGNMENT).unwrap();
+    for private in [login.path(), &login.assignments(), &assignment] {
+        directory::ensure_private_directory(private).unwrap();
     }
-    let hold = format!("{:?}", admitted.tokens);
-    assert!(!hold.contains(FAKE_GRANT_TOKEN_SENTINEL), "{hold}");
+    fs::write(assignment.join("step-credentials"), b"not a directory").unwrap();
+    fixture
+        .cloud
+        .answer_grant_token(provider, FakeGrantToken::Issue(2));
+    let answer = resolve();
+    assert!(answer.token.is_none());
+    assert_eq!(answer.failure, None);
 }
-
 /// The wait the fake Cloud names with each token in the refresh tests.
 const WAIT: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn refreshing_a_secret_replaces_it_retries_transient_refusals_and_removes_it() {
+    let fixture = Fixture::new();
+    let (sleeper, mut sleeps) = controlled_sleeper();
+    let expires_at = sleeper.utc_now() + time::Duration::hours(1);
+    fixture.set_clock(sleeper.utc_now());
+    fixture.cloud.issue_secret_with(WAIT, expires_at);
+    fixture.cloud.answer_secret(
+        "DEPLOY_KEY",
+        IntegrationAs::Org,
+        Ok((IssuedTokenSide::Org, 1)),
+    );
+    fixture.cloud.answer_secret(
+        "SIGNING_KEY",
+        IntegrationAs::Org,
+        Ok((IssuedTokenSide::Org, 1)),
+    );
+    let mut admission = fixture.admit(ASSIGNMENT);
+    let tokens = admission.tokens.step_tokens().unwrap().upgrade().unwrap();
+    let (first, _) = tokens
+        .resolve_secret("DEPLOY_KEY", IntegrationAs::Org)
+        .unwrap()
+        .secret
+        .unwrap();
+    let (other, _) = tokens
+        .resolve_secret("SIGNING_KEY", IntegrationAs::Org)
+        .unwrap()
+        .secret
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&first.file).unwrap(),
+        FakeAgentLoginCloud::secret_value("DEPLOY_KEY", 1)
+    );
+    admission.tokens.keep_current(Arc::clone(&sleeper));
+
+    let (wait, advance) = with_watchdog(sleeps.recv()).await.unwrap().unwrap();
+    assert_eq!(wait, WAIT);
+    fixture.cloud.answer_secret(
+        "DEPLOY_KEY",
+        IntegrationAs::Org,
+        Ok((IssuedTokenSide::Org, 2)),
+    );
+    advance.release();
+    let (wait, mut advance) = with_watchdog(sleeps.recv()).await.unwrap().unwrap();
+    assert_eq!(wait, WAIT);
+    assert_eq!(
+        fs::read_to_string(&first.file).unwrap(),
+        FakeAgentLoginCloud::secret_value("DEPLOY_KEY", 2)
+    );
+
+    for refusal in [
+        SecretRefusal::AssignmentNotCurrent,
+        SecretRefusal::Unavailable,
+    ] {
+        fixture.cloud.answer_secret(
+            "DEPLOY_KEY",
+            IntegrationAs::Org,
+            Err(SecretFailure::Refused(refusal)),
+        );
+        advance.release();
+        let (_, next) = with_watchdog(sleeps.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(&first.file).unwrap(),
+            FakeAgentLoginCloud::secret_value("DEPLOY_KEY", 2)
+        );
+        advance = next;
+    }
+    fixture.cloud.answer_secret(
+        "DEPLOY_KEY",
+        IntegrationAs::Org,
+        Err(SecretFailure::Refused(SecretRefusal::Revoked)),
+    );
+    advance.release();
+    let _ = with_watchdog(sleeps.recv()).await.unwrap().unwrap();
+    assert!(!first.file.exists());
+    assert!(other.file.exists());
+
+    end_hold(admission.tokens);
+    assert!(!other.file.exists());
+}
 
 /// An assignment admitted with the token of generation 1 of `provider`,
 /// `github` unless a test lists another, whose hold keeps it current on a
@@ -2598,17 +2274,6 @@ impl Refreshing {
                 );
             }
         })
-    }
-
-    /// `start` for `mergify`, the one token service Cloud lists, whose
-    /// token Cloud issues from an integration token at version 1.
-    fn mergify(lifetime: time::Duration) -> Self {
-        Self::admitted(
-            lifetime,
-            token_service("mergify"),
-            FakeGrantToken::IssueIntegrationToken(1),
-            |fixture| fixture.list_token_services(&[MERGIFY_ENTRY]),
-        )
     }
 
     /// `start` for `provider`, issued `issued`, once `prepare` has set what
@@ -3373,81 +3038,17 @@ async fn each_held_assignments_tokens_are_its_own_until_it_ends() {
     }
 }
 
-#[tokio::test]
-async fn a_token_services_file_is_replaced_by_a_newer_version_and_removed_at_a_refusal() {
-    let mut run = Refreshing::mergify(time::Duration::days(1));
-    let file = run.fixture.configured_file("mergify");
-    assert_eq!(run.file(), file);
-    assert_eq!(run.token(), fake_grant_token(token_service("mergify"), 1));
-
-    assert_eq!(
-        run.pass(FakeGrantToken::IssueIntegrationToken(2)).await,
-        Some(WAIT)
-    );
-
-    assert_eq!(
-        run.refresh_requests(),
-        [GrantTokenRequest {
-            boot_id: BOOT.to_owned(),
-            assignment_id: ASSIGNMENT.to_owned(),
-            provider: token_service("mergify"),
-            side: IntegrationAs::Any,
-        }]
-    );
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        fake_grant_token(token_service("mergify"), 2)
-    );
-    assert_eq!(mode(&file), 0o600);
-    assert_eq!(
-        run.refresh_records(),
-        [attributes(&serde_json::json!({
-            "um.grant_token.provider": "mergify",
-            "um.grant_token.phase": "refresh",
-            "um.grant_token.state": "delivered",
-            "um.grant_token.generation": 2,
-            "um.assignment.id": ASSIGNMENT,
-        }))]
-    );
-
-    for (refusal, state) in [
-        (GrantTokenRefusal::Revoked, "revoked"),
-        (GrantTokenRefusal::Unauthorized, "not_authorized"),
-    ] {
-        let mut run = Refreshing::mergify(time::Duration::days(1));
-
-        // Its asking ends with the one token it held.
-        run.pass_ended(FakeGrantToken::Fail(GrantTokenFailure::Refused(refusal)))
-            .await;
-
-        assert!(!run.file().exists(), "{refusal:?}");
-        assert_eq!(
-            run.refresh_records(),
-            [attributes(&serde_json::json!({
-                "um.grant_token.provider": "mergify",
-                "um.grant_token.phase": "refresh",
-                "um.grant_token.state": state,
-                "um.assignment.id": ASSIGNMENT,
-            }))],
-            "{refusal:?}"
-        );
-    }
-}
-
-/// Another integration token Cloud issues a token service's tokens from: one
-/// revoked and stored again, say.
-const OTHER_INTEGRATION_TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abd";
 /// Another grant Cloud issues `github`'s tokens from: one revoked and
 /// created again, say.
 const OTHER_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abd";
 
 #[tokio::test]
 async fn each_answer_for_the_held_token_renews_the_expiry_its_file_stands_until() {
-    // Admitted at version 1 with a token that expires an hour ahead.
-    let mut run = Refreshing::mergify(time::Duration::hours(1));
-    let held = fake_grant_token(token_service("mergify"), 1);
+    // Admitted at generation 1 with a token that expires an hour ahead.
+    let mut run = Refreshing::example(time::Duration::hours(1));
+    let held = fake_grant_token(configured("example"), 1);
     let unavailable = FakeGrantToken::Fail(GrantTokenFailure::Cloud(CloudFailure::Status(503)));
-    // The refresh after the wait is answered version 1 again, which expires
+    // The refresh after the wait is answered generation 1 again, which expires
     // an hour after that answer and names a wait that ends 10 seconds after
     // the first expiry.
     let answered = run.started + WAIT;
@@ -3457,7 +3058,7 @@ async fn each_answer_for_the_held_token_renews_the_expiry_its_file_stands_until(
     );
 
     assert_eq!(
-        run.pass(FakeGrantToken::IssueIntegrationToken(1)).await,
+        run.pass(FakeGrantToken::Issue(1)).await,
         Some(Duration::from_secs(3550))
     );
     assert_eq!(run.refresh_records(), []);
@@ -3485,30 +3086,14 @@ fn inode(path: &Path) -> u64 {
 }
 
 #[tokio::test]
-async fn an_answer_from_another_grant_or_token_replaces_the_file_whatever_its_generation() {
-    let github = GrantProvider::try_from(AgentLoginProvider::Github).unwrap();
-    // The generation held is a later one, or the one the other grant or
-    // token answers at: a token stored again starts at version 1.
-    for (provider, held, other) in [
-        (github.clone(), 3, OTHER_GRANT_ID),
-        (github, 1, OTHER_GRANT_ID),
-        (token_service("mergify"), 3, OTHER_INTEGRATION_TOKEN_ID),
-        (token_service("mergify"), 1, OTHER_INTEGRATION_TOKEN_ID),
-    ] {
-        let issued = if provider.agent_login_provider().is_some() {
-            FakeGrantToken::Issue(held)
-        } else {
-            FakeGrantToken::IssueIntegrationToken(held)
-        };
+async fn an_answer_from_another_grant_replaces_the_file_whatever_its_generation() {
+    let provider = GrantProvider::try_from(AgentLoginProvider::Github).unwrap();
+    for held in [3, 1] {
         let mut run = Refreshing::admitted(
             time::Duration::days(1),
             provider.clone(),
-            issued,
-            |fixture| {
-                if provider.agent_login_provider().is_none() {
-                    fixture.list_token_services(&[MERGIFY_ENTRY]);
-                }
-            },
+            FakeGrantToken::Issue(held),
+            |_| {},
         );
         let file = run.file();
         assert_eq!(run.token(), fake_grant_token(provider.clone(), held));
@@ -3516,9 +3101,9 @@ async fn an_answer_from_another_grant_or_token_replaces_the_file_whatever_its_ge
         let expires_at = run.started + time::Duration::days(2);
         run.fixture.cloud.issue_grant_tokens_with(WAIT, expires_at);
 
-        // Generation 1 of another grant or token than the one held.
+        // Generation 1 of another grant than the one held.
         assert_eq!(
-            run.pass(FakeGrantToken::IssueFrom(other, 1)).await,
+            run.pass(FakeGrantToken::IssueFrom(OTHER_GRANT_ID, 1)).await,
             Some(WAIT),
             "{provider:?} {held}"
         );
@@ -3542,27 +3127,25 @@ async fn an_answer_from_another_grant_or_token_replaces_the_file_whatever_its_ge
             }))],
             "{provider:?} {held}"
         );
-        if provider.agent_login_provider().is_some() {
-            assert_eq!(
-                run.github(),
-                GrantReadiness {
-                    issued: Some(IssuedGrant {
-                        issuer: Issuer::Grant(OTHER_GRANT_ID.to_owned()),
-                        generation: 1,
-                        expires_at,
-                    }),
-                    ..ready(1, expires_at)
-                },
-                "{held}"
-            );
-        }
+        assert_eq!(
+            run.github(),
+            GrantReadiness {
+                issued: Some(IssuedGrant {
+                    issuer: Issuer::Grant(OTHER_GRANT_ID.to_owned()),
+                    generation: 1,
+                    expires_at,
+                }),
+                ..ready(1, expires_at)
+            },
+            "{held}"
+        );
 
-        // An answer of the grant or token now held, at the generation held,
+        // An answer of the grant now held, at the generation held,
         // still writes no file and no record.
         let written = inode(&file);
         let recorded = run.fixture.recorded();
         assert_eq!(
-            run.pass(FakeGrantToken::IssueFrom(other, 1)).await,
+            run.pass(FakeGrantToken::IssueFrom(OTHER_GRANT_ID, 1)).await,
             Some(WAIT),
             "{provider:?}"
         );

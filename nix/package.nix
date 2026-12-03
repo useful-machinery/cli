@@ -13,6 +13,8 @@
   # so the package, its dependency artifacts and its tests do not depend on it.
   lintCraneLib,
   python3,
+  releaseCraneLib ? craneLib,
+  releaseTarget ? null,
   stdenv,
   version,
 }:
@@ -86,7 +88,25 @@ let
     '';
   };
 
-  cargoArtifacts = craneLib.buildDepsOnly dependencyArgs;
+  canRunRelease = releaseTarget == null || stdenv.buildPlatform.canExecute releaseTarget.platform;
+  releaseTargetArgs = lib.optionalAttrs (releaseTarget != null) (
+    let
+      target = releaseTarget.platform.rust.rustcTarget;
+      cargoTarget = lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] target);
+      compiler = releaseTarget.compiler;
+      tool = name: "${compiler}/bin/${compiler.targetPrefix}${name}";
+    in
+    {
+      # Cargo still uses the native stdenv for its build scripts and proc macros.
+      CARGO_BUILD_TARGET = target;
+      "CARGO_TARGET_${cargoTarget}_LINKER" = tool "cc";
+      "CARGO_TARGET_${cargoTarget}_RUSTFLAGS" = "-C target-feature=+crt-static";
+      TARGET_CC = tool "cc";
+      TARGET_AR = tool "ar";
+    }
+  );
+
+  cargoArtifacts = releaseCraneLib.buildDepsOnly (dependencyArgs // releaseTargetArgs);
 
   testProfileEnv = {
     CARGO_PROFILE_DEV_DEBUG = "0";
@@ -293,8 +313,33 @@ let
     doInstallCargoArtifacts = false;
   };
 
-  package = craneLib.buildPackage (
+  # THIRD-PARTY-NOTICES.txt against the vendored crates of Cargo.lock and this
+  # toolchain's own notices. Cargo reads each crate's license files from the
+  # vendor directory, so the comparison needs no network.
+  thirdPartyNotices = craneLib.mkCargoDerivation {
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions (
+        releaseFiles
+        ++ [
+          ../THIRD-PARTY-NOTICES.txt
+          ../scripts/generate-third-party-notices
+          ../third-party-notices
+        ]
+      );
+    };
+    pname = "useful-third-party-notices";
+    version = "0.0.0-notices";
+    cargoArtifacts = null;
+    nativeBuildInputs = [ python3 ];
+    buildPhaseCargoCommand = "python3 scripts/generate-third-party-notices --check --require-toolchain-notices";
+    installPhaseCommand = "mkdir -p $out";
+    doInstallCargoArtifacts = false;
+  };
+
+  package = releaseCraneLib.buildPackage (
     commonArgs
+    // releaseTargetArgs
     // {
       inherit cargoArtifacts version;
       doCheck = false;
@@ -316,10 +361,11 @@ let
           testBuild
           testCargoArtifacts
           e2eTests
+          thirdPartyNotices
           ;
       };
 
-      postInstall = ''
+      postInstall = lib.optionalString canRunRelease ''
         expected="useful ${version}"
         for invocation in "version" "--version"; do
           actual="$($out/bin/useful "$invocation")"

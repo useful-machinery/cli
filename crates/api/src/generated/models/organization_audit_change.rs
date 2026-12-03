@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// OrganizationAuditChange : One typed string transition; omitted sides represent no prior or resulting value. A selected_repository_ids change carries each side as a JSON array of decimal GitLab project IDs.
+/// OrganizationAuditChange : One typed string transition; omitted sides represent no prior or resulting value. A selected_repository_ids change carries each side as a JSON array of decimal GitLab project IDs. A repository_connection_ids change carries each side as a JSON array of repository connection IDs. A changed_members change carries a JSON array of provider row member names.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrganizationAuditChange {
     #[serde(rename = "field")]
@@ -27,7 +27,7 @@ pub struct OrganizationAuditChange {
 }
 
 impl OrganizationAuditChange {
-    /// One typed string transition; omitted sides represent no prior or resulting value. A selected_repository_ids change carries each side as a JSON array of decimal GitLab project IDs.
+    /// One typed string transition; omitted sides represent no prior or resulting value. A selected_repository_ids change carries each side as a JSON array of decimal GitLab project IDs. A repository_connection_ids change carries each side as a JSON array of repository connection IDs. A changed_members change carries a JSON array of provider row member names.
     pub fn new(field: Field) -> OrganizationAuditChange {
         OrganizationAuditChange {
             field,
@@ -56,6 +56,8 @@ pub enum Field {
     RunnerPoolId,
     #[serde(rename = "repository_connection_id")]
     RepositoryConnectionId,
+    #[serde(rename = "repository_connection_ids")]
+    RepositoryConnectionIds,
     #[serde(rename = "provider_repository_id")]
     ProviderRepositoryId,
     #[serde(rename = "repository_full_name")]
@@ -152,6 +154,22 @@ pub enum Field {
     Permissions,
     #[serde(rename = "credential_mode")]
     CredentialMode,
+    #[serde(rename = "key")]
+    Key,
+    #[serde(rename = "revision")]
+    Revision,
+    #[serde(rename = "changed_members")]
+    ChangedMembers,
+    #[serde(rename = "client_stored")]
+    ClientStored,
+    #[serde(rename = "client_removed")]
+    ClientRemoved,
+    #[serde(rename = "disabled")]
+    Disabled,
+    #[serde(rename = "test_id")]
+    TestId,
+    #[serde(rename = "audience")]
+    Audience,
 }
 
 impl Default for Field {

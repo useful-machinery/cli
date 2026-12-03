@@ -34,14 +34,25 @@ pub(super) fn prepared(
 }
 
 pub(super) fn run_grant(server: &ScriptedServer, credential: &Path, args: &[&str]) -> Output {
+    run_grant_with_env(server, credential, args, &[])
+}
+
+fn run_grant_with_env(
+    server: &ScriptedServer,
+    credential: &Path,
+    args: &[&str],
+    extra_environment: &[(&str, &str)],
+) -> Output {
     let mut arguments = vec!["account", "credential"];
     arguments.extend_from_slice(args);
     arguments.push("--allow-insecure-http");
-    let environment = deployment_environment_with_issuer(
+    let mut environment = deployment_environment_with_issuer(
         &server.api_url,
         &server.issuer,
         credential.to_str().unwrap(),
-    );
+    )
+    .to_vec();
+    environment.extend_from_slice(extra_environment);
     let output = run_with_env(&arguments, &environment);
     assert_no_secret_output(&output, &[SENTINEL, TOKEN]);
     output
@@ -175,13 +186,17 @@ pub(super) fn ada() -> serde_json::Value {
 }
 
 pub(super) fn organization() -> Vec<u8> {
+    named_organization(ORGANIZATION_ID, "acme", "Acme")
+}
+
+fn named_organization(id: &str, slug: &str, display_name: &str) -> Vec<u8> {
     json_http_response(
         "200 OK",
         serde_json::json!({
-            "id": ORGANIZATION_ID,
+            "id": id,
             "state": "active",
-            "displayName": "Acme",
-            "slug": "acme",
+            "displayName": display_name,
+            "slug": slug,
             "createdAt": "2026-11-01T07:00:00Z",
             "updatedAt": "2026-11-01T07:00:00Z"
         }),
@@ -278,13 +293,13 @@ fn two_pages() -> [Vec<u8>; 2] {
 }
 
 pub(super) const LIST_FIRST_PAGE: &str =
-    "GET /api/v1/me/provider-credentials?kind=all&limit=200&vocabulary=2 HTTP/1.1";
+    "GET /api/v2/me/provider-credentials?kind=all&limit=200&vocabulary=2 HTTP/1.1";
 const LIST_SECOND_PAGE: &str =
-    "GET /api/v1/me/provider-credentials?kind=all&limit=200&cursor=grants-2&vocabulary=2 HTTP/1.1";
+    "GET /api/v2/me/provider-credentials?kind=all&limit=200&cursor=grants-2&vocabulary=2 HTTP/1.1";
 pub(super) const READ_IDENTITIES: &str =
     "GET /api/v1/me/identities?limit=200&vocabulary=2 HTTP/1.1";
 const READ_ORGANIZATION: &str = "GET /api/v1/organizations/org_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-const READ_USES: &str = "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/uses?limit=20&vocabulary=2 HTTP/1.1";
+const READ_USES: &str = "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/uses?limit=20&vocabulary=2 HTTP/1.1";
 
 #[test]
 fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_rest() {
@@ -292,6 +307,7 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
     for _ in 0..2 {
         responses.extend(two_pages());
         responses.push(predating_served());
+        responses.push(nothing_held());
         responses.push(organization());
         responses.push(identities(ada()));
     }
@@ -353,6 +369,7 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
             // A deployment that predates the served read serves no token service, so no token
             // list is read.
             "tokenCredentials": [],
+            "secrets": [],
             "notConnected": [
                 not_connected("gitlab.com"),
                 not_connected("linear"),
@@ -366,6 +383,7 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
     let text = stdout(&human);
     let (grants, rest) = text.split_once("── not connected ──").unwrap();
     let (oauth, native) = grants.split_once(NATIVE_GRANT_ID).unwrap();
+    assert!(!oauth.lines().any(|line| line.starts_with("organization:")));
     for name in [
         OAUTH_GRANT_ID,
         "provider: github",
@@ -403,11 +421,12 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
         LIST_FIRST_PAGE,
         LIST_SECOND_PAGE,
         READ_SERVED,
+        LIST_SECRETS,
         READ_ORGANIZATION,
         READ_IDENTITIES,
     ];
-    assert_eq!(request_lines(&requests[..5]), expected);
-    assert_eq!(request_lines(&requests[5..]), expected);
+    assert_eq!(request_lines(&requests[..6]), expected);
+    assert_eq!(request_lines(&requests[6..]), expected);
 }
 
 #[test]
@@ -421,6 +440,7 @@ fn an_account_the_member_cannot_name_is_printed_by_its_id() {
             None,
         ),
         predating_served(),
+        nothing_held(),
         problem("404 Not Found", 404, "not-found"),
         identities(serde_json::json!([])),
     ]);
@@ -443,6 +463,7 @@ fn an_account_the_member_cannot_name_is_printed_by_its_id() {
         [
             LIST_FIRST_PAGE,
             READ_SERVED,
+            LIST_SECRETS,
             READ_ORGANIZATION,
             READ_IDENTITIES
         ]
@@ -465,7 +486,12 @@ fn list_shows_empty_pool_and_each_runners_direct_or_pool_access() {
         .unwrap()
         .extend([direct, pool]);
     let grants = page(&[empty, covered], None);
-    let responses = [grants, predating_served(), identities(ada())];
+    let responses = [
+        grants,
+        predating_served(),
+        nothing_held(),
+        identities(ada()),
+    ];
     let (server, _directory, credential) = prepared([responses.clone(), responses].concat());
     let document = json_output(&run_grant(&server, &credential, &["list", "--json"]));
     let empty = &document["providerCredentials"][0];
@@ -482,7 +508,11 @@ fn list_shows_empty_pool_and_each_runners_direct_or_pool_access() {
     assert_eq!(runners[1]["access"], "pool");
     assert_eq!(runners[1]["runnerState"], "ready");
     let human = stdout(&run_grant(&server, &credential, &["list"]));
-    assert!(human.contains(&format!("pool: {POOL_ID} (personal)")));
+    assert!(
+        human
+            .lines()
+            .any(|line| line.trim() == format!("pool: {POOL_ID}"))
+    );
     assert!(human.contains("runners: none"));
     server.finish();
 }
@@ -528,9 +558,11 @@ fn list_names_the_command_that_authorizes_a_runner_for_an_oauth_grant_with_none(
     let responses = vec![
         page(&[oauth_grant_unauthorized(OAUTH_GRANT_ID)], None),
         predating_served(),
+        nothing_held(),
         identities(ada()),
         page(&[oauth_grant_unauthorized(OAUTH_GRANT_ID)], None),
         predating_served(),
+        nothing_held(),
         identities(ada()),
     ];
     let (server, _directory, credential) = prepared(responses);
@@ -620,6 +652,7 @@ fn list_maps_native_runner_reports_to_states_and_actions() {
         let (server, _directory, credential) = prepared(vec![
             page(&[grant], None),
             predating_served(),
+            nothing_held(),
             organization(),
         ]);
 
@@ -639,7 +672,12 @@ fn list_maps_native_runner_reports_to_states_and_actions() {
         assert_eq!(authorization["nextAction"], action, "{grant}");
         assert_eq!(
             request_lines(&server.finish()),
-            [LIST_FIRST_PAGE, READ_SERVED, READ_ORGANIZATION]
+            [
+                LIST_FIRST_PAGE,
+                READ_SERVED,
+                LIST_SECRETS,
+                READ_ORGANIZATION
+            ]
         );
     }
 }
@@ -718,7 +756,7 @@ fn show_prints_a_native_grants_exchange_and_ended_authorizations() {
     let requests = server.finish();
     assert_member_requests(&requests);
     let read =
-        "GET /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+        "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
     assert_eq!(
         request_lines(&requests),
         [read, READ_ORGANIZATION, read, READ_ORGANIZATION]
@@ -813,11 +851,29 @@ fn list_and_show_print_a_native_authorizations_last_use_and_when() {
     let untimed = native_grant_in_use();
     let mut timed = untimed.clone();
     timed["authorizations"][0]["report"]["lastUseAt"] = LAST_USE_AT.into();
+    const RESET_AT: &str = "2099-11-02T11:00:00Z";
+    let mut exhausted = timed.clone();
+    exhausted["state"] = "needs_attention".into();
+    exhausted["reason"] = "exhausted".into();
+    exhausted["resetsAt"] = RESET_AT.into();
+    exhausted["authorizations"][0]["report"]["lastUse"] = "exhausted".into();
+    exhausted["authorizations"][0]["report"]["resetsAt"] = RESET_AT.into();
     let cases = [
-        (timed, format!("last use: accepted at {LAST_USE_AT}")),
-        (untimed, "last use: accepted".to_owned()),
+        (
+            timed,
+            format!("last use: accepted at {LAST_USE_AT}"),
+            "ready",
+            "none",
+        ),
+        (untimed, "last use: accepted".to_owned(), "ready", "none"),
+        (
+            exhausted,
+            format!("last use: exhausted at {LAST_USE_AT}"),
+            "exhausted",
+            "wait_for_reset",
+        ),
     ];
-    for (grant, last_use) in &cases {
+    for (grant, last_use, runner_state, next_action) in &cases {
         let (server, _directory, credential) = prepared(vec![
             one(grant),
             organization(),
@@ -825,9 +881,11 @@ fn list_and_show_print_a_native_authorizations_last_use_and_when() {
             organization(),
             page(std::slice::from_ref(grant), None),
             predating_served(),
+            nothing_held(),
             organization(),
             page(std::slice::from_ref(grant), None),
             predating_served(),
+            nothing_held(),
             organization(),
         ]);
         let detail_json = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
@@ -842,15 +900,19 @@ fn list_and_show_print_a_native_authorizations_last_use_and_when() {
 
         // `show` carries the report as Cloud showed it and prints the last use with the
         // exchange.
-        assert_eq!(
-            json_output(&detail_json)["credential"]["authorizations"][0]["report"],
-            *report
-        );
+        let detail_json = json_output(&detail_json);
+        let shown = &detail_json["credential"];
+        assert_eq!(shown["authorizations"][0]["report"], *report);
+        assert_eq!(shown.get("resetsAt"), grant.get("resetsAt"));
         let text = stdout(&detail);
         let (in_force, _) = text.split_once("ended authorizations: 1").unwrap();
         assert!(
             in_force.lines().any(|line| line.trim() == last_use),
             "missing {last_use:?} in\n{text}"
+        );
+        assert!(
+            in_force.contains(&format!("runner state: {runner_state}")),
+            "{text}"
         );
 
         // `list` carries the last use on the authorization and prints it between when the
@@ -861,17 +923,28 @@ fn list_and_show_print_a_native_authorizations_last_use_and_when() {
             "organizationId": ORGANIZATION_ID,
             "createdAt": authorization["createdAt"],
             "access": "direct",
-            "lastUse": "accepted",
-            "runnerState": "ready",
-            "nextAction": "none"
+            "lastUse": report["lastUse"],
+            "runnerState": runner_state,
+            "nextAction": next_action
         });
         if let Some(time) = report.get("lastUseAt") {
             expected["lastUseAt"] = time.clone();
         }
-        assert_eq!(
-            json_output(&summary_json)["providerCredentials"][0]["authorizations"],
-            serde_json::json!([expected])
-        );
+        if let Some(time) = report.get("resetsAt") {
+            expected["resetsAt"] = time.clone();
+            for output in [&detail, &summary] {
+                let text = stdout(output);
+                assert!(
+                    text.lines()
+                        .any(|line| line.contains(*next_action) && line.contains(RESET_AT)),
+                    "{text}"
+                );
+            }
+        }
+        let summary_json = json_output(&summary_json);
+        let listed = &summary_json["providerCredentials"][0];
+        assert_eq!(listed["authorizations"], serde_json::json!([expected]));
+        assert_eq!(listed.get("resetsAt"), grant.get("resetsAt"));
         let text = stdout(&summary);
         let lines: Vec<_> = text.lines().map(str::trim).collect();
         let authorized = lines
@@ -879,7 +952,11 @@ fn list_and_show_print_a_native_authorizations_last_use_and_when() {
             .position(|line| *line == "authorized: 2026-11-02T10:05:00Z")
             .unwrap_or_else(|| panic!("no authorization in\n{text}"));
         assert_eq!(lines[authorized + 1], last_use, "{text}");
-        assert_eq!(lines[authorized + 2], "runner state: ready", "{text}");
+        assert_eq!(
+            lines[authorized + 2],
+            format!("runner state: {runner_state}"),
+            "{text}"
+        );
         server.finish();
     }
 }
@@ -931,11 +1008,13 @@ fn show_prints_an_oauth_grants_scopes_last_use_and_expiries() {
         assert!(text.contains(name), "missing {name:?} in\n{text}");
     }
     assert!(!text.contains("delivered:"), "{text}");
+    assert!(!text.contains("durable token"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("organization:")));
 
     let requests = server.finish();
     assert_member_requests(&requests);
     let read =
-        "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+        "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
     assert_eq!(
         request_lines(&requests),
         [
@@ -947,6 +1026,33 @@ fn show_prints_an_oauth_grants_scopes_last_use_and_expiries() {
             READ_IDENTITIES
         ]
     );
+}
+
+#[test]
+fn show_explains_stored_oauth_credential_custody() {
+    let mut grant = oauth_grant(OAUTH_GRANT_ID, "github", "active");
+    grant["custody"] = "stored".into();
+    let fields = grant.as_object_mut().unwrap();
+    fields.remove("accessExpiresAt");
+    fields.remove("refreshExpiresAt");
+    let (server, _directory, credential) = prepared(vec![
+        one(&grant),
+        uses(&[]),
+        identities(ada()),
+        one(&grant),
+        uses(&[]),
+        identities(ada()),
+    ]);
+    let json = run_grant(&server, &credential, &["show", OAUTH_GRANT_ID, "--json"]);
+    let human = run_grant(&server, &credential, &["show", OAUTH_GRANT_ID]);
+
+    assert_eq!(json.status.code(), Some(0));
+    assert_eq!(json_output(&json)["credential"]["custody"], "stored");
+    assert_eq!(human.status.code(), Some(0));
+    let text = stdout(&human);
+    assert!(text.contains("custody: stored"), "{text}");
+    assert!(text.contains("durable token"), "{text}");
+    server.finish();
 }
 
 #[test]
@@ -1011,7 +1117,7 @@ fn show_whose_identity_read_fails_prints_the_grant_and_a_diagnostic() {
     let requests = server.finish();
     assert_member_requests(&requests);
     let read =
-        "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+        "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
     assert_eq!(
         request_lines(&requests),
         [
@@ -1124,7 +1230,7 @@ fn show_lists_the_tokens_issued_from_an_oauth_grant_newest_first_as_many_as_uses
     let requests = server.finish();
     assert_member_requests(&requests);
     let read =
-        "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+        "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
     assert_eq!(
         request_lines(&requests),
         [
@@ -1132,7 +1238,7 @@ fn show_lists_the_tokens_issued_from_an_oauth_grant_newest_first_as_many_as_uses
             READ_USES,
             READ_IDENTITIES,
             read,
-            "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/uses?limit=50&vocabulary=2 HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/uses?limit=50&vocabulary=2 HTTP/1.1",
             READ_IDENTITIES
         ]
     );
@@ -1339,6 +1445,7 @@ fn a_grant_of_any_provider_is_listed_shown_and_revoked_by_its_provider() {
     let (server, _directory, credential) = prepared(vec![
         grants(),
         predating_served(),
+        nothing_held(),
         identities(ada()),
         grants(),
         uses(&[example_use]),
@@ -1390,14 +1497,15 @@ fn a_grant_of_any_provider_is_listed_shown_and_revoked_by_its_provider() {
     assert_eq!(
         request_lines(&requests),
         [
-            "GET /api/v1/me/provider-credentials?kind=all&limit=200&vocabulary=2 HTTP/1.1",
+            "GET /api/v2/me/provider-credentials?kind=all&limit=200&vocabulary=2 HTTP/1.1",
             READ_SERVED,
+            LIST_SECRETS,
             "GET /api/v1/me/identities?limit=200&vocabulary=2 HTTP/1.1",
             LIST_FIRST_PAGE,
-            "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abg/uses?limit=20&vocabulary=2 HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abg/uses?limit=20&vocabulary=2 HTTP/1.1",
             READ_IDENTITIES,
             LIST_FIRST_PAGE,
-            "DELETE /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abg HTTP/1.1",
+            "DELETE /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abg HTTP/1.1",
         ]
     );
 }
@@ -1405,11 +1513,12 @@ fn a_grant_of_any_provider_is_listed_shown_and_revoked_by_its_provider() {
 /// Acting as the GitHub App, the other choice `useful` names wherever the member's own GitHub
 /// sign-in is missing, failed or cannot be made.
 pub(super) const ACTING_AS_THE_APP: &str =
-    "useful org credential authorize github --runner RUNNER --project PROJECT --runs all";
+    "useful org credential authorize github --runner RUNNER --runs all";
 
 #[test]
 fn list_names_acting_as_the_github_app_in_the_step_that_connects_github() {
-    let (server, _directory, credential) = prepared(vec![nothing_held(), predating_served()]);
+    let (server, _directory, credential) =
+        prepared(vec![nothing_held(), predating_served(), nothing_held()]);
     let output = run_grant(&server, &credential, &["list"]);
     server.finish();
 
@@ -1446,9 +1555,11 @@ fn list_names_each_other_oauth_provider_served_that_the_member_holds_nothing_of(
     let (server, _directory, credential) = prepared(vec![
         github(),
         serving_example_early(),
+        nothing_held(),
         identities(ada()),
         github(),
         serving_example_early(),
+        nothing_held(),
         identities(ada()),
         github(),
         uses(&[]),
@@ -1492,9 +1603,11 @@ fn list_names_each_other_oauth_provider_served_that_the_member_holds_nothing_of(
         [
             LIST_FIRST_PAGE,
             READ_SERVED,
+            LIST_SECRETS,
             READ_IDENTITIES,
             LIST_FIRST_PAGE,
             READ_SERVED,
+            LIST_SECRETS,
             READ_IDENTITIES,
             LIST_FIRST_PAGE,
             READ_USES,
@@ -1639,6 +1752,264 @@ pub(super) fn pool_authorization(id: &str, org: &str) -> serde_json::Value {
         "createdAt": "2026-11-06T09:00:00Z", "runners": []})
 }
 
+const MEMBER_POOL_TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
+const MEMBER_TOKEN_POOL_AUTHORIZATION: &str = "ita_01k0z6r1w8f4jy2m7q9v3x5abc";
+
+fn holding_member_pool_token(authorizations: &[serde_json::Value]) -> Vec<Vec<u8>> {
+    vec![
+        nothing_held(),
+        json_http_response(
+            "200 OK",
+            serde_json::json!({"items": [{"provider": "mergify", "kind": "token"}]}),
+        ),
+        page(
+            &[serde_json::json!({
+                "id": MEMBER_POOL_TOKEN_ID,
+                "provider": "mergify",
+                "owner": "member",
+                "state": "active",
+                "custody": "stored",
+                "audience": "owner_runs",
+                "version": 1,
+                "connectedBy": MEMBER_ID,
+                "connectedAt": "2026-11-18T09:00:00Z",
+                "createdAt": "2026-11-18T09:00:00Z",
+                "authorizations": authorizations,
+            })],
+            None,
+        ),
+    ]
+}
+
+#[test]
+fn authorize_a_members_token_for_a_named_or_personal_pool() {
+    for (target, org, name) in [
+        (
+            &["--pool", "builders"][..],
+            OTHER_ORGANIZATION_ID,
+            "builders",
+        ),
+        (&["--personal-pool"][..], ORGANIZATION_ID, "personal"),
+    ] {
+        let mut authorization = pool_authorization(MEMBER_TOKEN_POOL_AUTHORIZATION, org);
+        authorization["runnerPoolName"] = name.into();
+        authorization["runners"] =
+            serde_json::json!([{"runnerId": RUNNER_ID, "runnerName": "build-1"}]);
+        let mut responses = holding_member_pool_token(&[]);
+        if target == ["--personal-pool"] {
+            responses.extend([current_principal_response(), personal_pools(org)]);
+        } else {
+            let mut pools = super::runner_administration::pool_list_body();
+            pools["items"][0]["organizationId"] = org.into();
+            responses.push(json_http_response("200 OK", pools));
+        }
+        responses.push(http_response_with_headers(
+            "201 Created",
+            Some("application/json"),
+            &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+            &serde_json::to_vec(&authorization).unwrap(),
+        ));
+        let (server, _directory, credential) = prepared(responses);
+        let args = [&["authorize", "mergify", "--org", org][..], target].concat();
+        let refusal = refusal_without_yes(&server, &credential, &args);
+        let output = run_grant(
+            &server,
+            &credential,
+            &[args.as_slice(), &["--yes", "--json"]].concat(),
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(json_output(&output)["authorization"], authorization);
+        let lines = statement(&output, MEMBER_POOL_TOKEN_ID);
+        assert_stated_by_the_refusal(&lines, &refusal);
+        assert!(lines.iter().any(|line| line.contains("now or later")));
+        assert!(lines.iter().any(|line| line.contains("member or any")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("steps") && line.contains("read"))
+        );
+        let requests = server.finish();
+        let pools = format!("GET /api/v1/organizations/{org}/runner-pools?limit=200 HTTP/1.1");
+        let post = format!(
+            "POST /api/v1/me/token-credentials/{MEMBER_POOL_TOKEN_ID}/authorizations HTTP/1.1"
+        );
+        let mut expected = vec![LIST_FIRST_PAGE, READ_SERVED, LIST_MEMBER_TOKENS];
+        if target == ["--personal-pool"] {
+            expected.push("GET /api/v1/me HTTP/1.1");
+        }
+        expected.extend([pools.as_str(), post.as_str()]);
+        assert_eq!(request_lines(&requests), expected);
+        assert_member_requests(&requests);
+        assert_eq!(
+            request_body(requests.last().unwrap()),
+            serde_json::json!({"runnerPoolId": POOL_ID})
+        );
+    }
+}
+
+#[test]
+fn deauthorize_a_members_token_pool_and_show_its_current_runners() {
+    let mut authorization = pool_authorization(MEMBER_TOKEN_POOL_AUTHORIZATION, ORGANIZATION_ID);
+    authorization["runnerPoolName"] = "builders".into();
+    authorization["runners"] = serde_json::json!([
+        {"runnerId": RUNNER_ID, "runnerName": "build-1"},
+        {"runnerId": NEW_RUNNER_ID, "runnerName": "build-2"}
+    ]);
+    let mut other_pool = pool_authorization("ita_01k0z6r1w8f4jy2m7q9v3x5abd", ORGANIZATION_ID);
+    other_pool["runnerPoolId"] = "rpl_01k0z6r1w8f4jy2m7q9v3x5abd".into();
+    other_pool["runnerPoolName"] = "other".into();
+    let held = || holding_member_pool_token(&[other_pool.clone(), authorization.clone()]);
+    // `list` reads the member's secrets after their token credentials.
+    let mut responses = [held(), vec![nothing_held()], held(), held()].concat();
+    responses.extend([
+        json_http_response("200 OK", super::runner_administration::pool_list_body()),
+        deleted(),
+    ]);
+    let (server, _directory, credential) = prepared(responses);
+    for args in [&["list"][..], &["show", "mergify"][..]] {
+        let shown = run_grant(&server, &credential, args);
+        assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+        let text = stdout(&shown);
+        for fact in [POOL_ID, "builders", RUNNER_ID, NEW_RUNNER_ID] {
+            assert!(text.contains(fact), "{fact} not in {text}");
+        }
+    }
+    let args = [
+        "deauthorize",
+        "mergify",
+        "--pool",
+        "builders",
+        "--org",
+        ORGANIZATION_ID,
+    ];
+    refusal_without_yes(&server, &credential, &args);
+    let ended = run_grant(
+        &server,
+        &credential,
+        &[args.as_slice(), &["--yes", "--json"]].concat(),
+    );
+    assert_eq!(ended.status.code(), Some(0), "{}", stderr(&ended));
+    let ended = json_output(&ended);
+    assert_eq!(ended["runnerPoolId"], POOL_ID);
+    assert_eq!(ended["authorizationId"], MEMBER_TOKEN_POOL_AUTHORIZATION);
+    let requests = server.finish();
+    let pools =
+        format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
+    let delete = format!(
+        "DELETE /api/v1/me/token-credentials/{MEMBER_POOL_TOKEN_ID}/authorizations/{MEMBER_TOKEN_POOL_AUTHORIZATION} HTTP/1.1"
+    );
+    let read = [LIST_FIRST_PAGE, READ_SERVED, LIST_MEMBER_TOKENS];
+    let mut expected = [&read[..], &[LIST_SECRETS], &read, &read].concat();
+    expected.extend([pools.as_str(), delete.as_str()]);
+    assert_eq!(request_lines(&requests), expected);
+}
+
+#[test]
+fn authorize_oauth_credential_for_a_named_pool() {
+    let authorization = pool_authorization("pga_01k0z6r1w8f4jy2m7q9v3x5abf", ORGANIZATION_ID);
+    let (server, _directory, credential) = prepared(vec![
+        one(&oauth_grant_unauthorized(OAUTH_GRANT_ID)),
+        json_http_response("200 OK", super::runner_administration::pool_list_body()),
+        http_response_with_headers(
+            "201 Created",
+            Some("application/json"),
+            &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+            &serde_json::to_vec(&authorization).unwrap(),
+        ),
+    ]);
+    let output = run_grant(
+        &server,
+        &credential,
+        &[
+            "authorize",
+            OAUTH_GRANT_ID,
+            "--pool",
+            "builders",
+            "--org",
+            ORGANIZATION_ID,
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(json_output(&output)["authorization"], authorization);
+    let requests = server.finish();
+    let pools =
+        format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
+    assert_eq!(
+        request_lines(&requests),
+        [READ_OAUTH, &pools, AUTHORIZE_OAUTH]
+    );
+    assert_eq!(
+        request_body(requests.last().unwrap()),
+        serde_json::json!({"runnerPoolId": POOL_ID})
+    );
+}
+
+#[test]
+fn authorize_native_credential_in_its_own_organization_even_with_another_in_effect() {
+    let mut native = native_grant(NATIVE_GRANT_ID, "active");
+    native["provider"] = "claude_code".into();
+    let authorization = pool_authorization("aga_01k0z6r1w8f4jy2m7q9v3x5abf", ORGANIZATION_ID);
+    let (server, _directory, credential) = prepared(vec![
+        page(&[native], None),
+        json_http_response("200 OK", super::runner_administration::pool_list_body()),
+        http_response_with_headers(
+            "201 Created",
+            Some("application/json"),
+            &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+            &serde_json::to_vec(&authorization).unwrap(),
+        ),
+    ]);
+    let output = run_grant_with_env(
+        &server,
+        &credential,
+        &[
+            "authorize",
+            "claude_code",
+            "--pool",
+            "builders",
+            "--yes",
+            "--json",
+        ],
+        &[("USEFUL_ORG", OTHER_ORGANIZATION_ID)],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(json_output(&output)["authorization"], authorization);
+    let requests = server.finish();
+    let pools =
+        format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
+    assert_eq!(
+        request_lines(&requests),
+        [LIST_FIRST_PAGE, &pools, AUTHORIZE_NATIVE]
+    );
+    assert_eq!(
+        request_body(requests.last().unwrap()),
+        serde_json::json!({"runnerPoolId": POOL_ID})
+    );
+}
+
+#[test]
+fn named_pool_conflicts_with_the_other_authorization_targets() {
+    let (server, _directory, credential) = prepared(vec![]);
+    for command in ["authorize", "deauthorize"] {
+        for target in [&["--runner", RUNNER_ID][..], &["--personal-pool"][..]] {
+            let args = [command, "mergify", "--pool", "builders", "--yes"];
+            let output = run_grant(&server, &credential, &[args.as_slice(), target].concat());
+            assert_eq!(output.status.code(), Some(2), "{command} {target:?}");
+            assert!(stderr(&output).contains(target[0]), "{}", stderr(&output));
+        }
+    }
+    let output = run_grant(
+        &server,
+        &credential,
+        &["authorize", "--all", "--pool", "builders", "--yes"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--all"), "{}", stderr(&output));
+    assert!(server.finish().is_empty());
+}
+
 // SC-CREDAUTH-1, SC-CREDAUTH-2
 #[test]
 fn authorize_personal_pool_binds_the_grants_organization_and_replays_the_same_key() {
@@ -1764,7 +2135,7 @@ fn personal_pool_refusals_name_the_outcome_and_its_remedy() {
             409,
             "credential-runner-conflict",
             "runner_holds_login",
-            "deauthorize CREDENTIAL --personal-pool",
+            "deauthorize CREDENTIAL --pool POOL",
         ),
         (
             409,
@@ -1895,11 +2266,11 @@ fn authorize_states_who_can_use_the_grant_then_authorizes_the_runner_with_one_ke
     assert_eq!(
         request_lines(&requests),
         [
-            "GET /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
-            "POST /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
-            "POST /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
-            "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
-            "POST /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
+            "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
+            "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
+            "POST /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
         ]
     );
     assert_eq!(
@@ -1951,8 +2322,8 @@ fn authorize_without_yes_states_the_runs_issued_oauth_tokens_and_the_steps_readi
     assert_eq!(
         request_lines(&server.finish()),
         [
-            "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
-            "POST /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
+            "POST /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1",
         ]
     );
 }
@@ -2043,11 +2414,11 @@ fn every_kind() -> Vec<u8> {
 }
 
 const AUTHORIZE_LINEAR: &str =
-    "POST /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abe/authorizations HTTP/1.1";
+    "POST /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abe/authorizations HTTP/1.1";
 const AUTHORIZE_CODEX: &str =
-    "POST /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+    "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
 const AUTHORIZE_CLAUDE_CODE: &str =
-    "POST /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abd/authorizations HTTP/1.1";
+    "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abd/authorizations HTTP/1.1";
 
 fn grant_outcomes(document: &serde_json::Value) -> Vec<(String, String)> {
     document["providerCredentials"]
@@ -2070,6 +2441,7 @@ fn authorize_all_authorizes_every_grant_that_can_serve_the_runner() {
         responses.extend([
             every_kind(),
             predating_served(),
+            nothing_held(),
             authorized(LINEAR_GRANT_ID, RUNNER_ID),
             authorized(NATIVE_GRANT_ID, RUNNER_ID),
             problem("404 Not Found", 404, "credential-runner-not-found"),
@@ -2132,19 +2504,18 @@ fn authorize_all_authorizes_every_grant_that_can_serve_the_runner() {
 
     let requests = server.finish();
     assert_member_requests(&requests);
-    // A deployment that predates the served read serves no token service, so no token list is
-    // read.
     let expected = [
         LIST_FIRST_PAGE,
         READ_SERVED,
+        LIST_SECRETS,
         AUTHORIZE_LINEAR,
         AUTHORIZE_CODEX,
         AUTHORIZE_CLAUDE_CODE,
     ];
-    assert_eq!(request_lines(&requests[..5]), expected);
-    assert_eq!(request_lines(&requests[5..]), expected);
+    assert_eq!(request_lines(&requests[..6]), expected);
+    assert_eq!(request_lines(&requests[6..]), expected);
     // Each grant's request carries a key of its own.
-    let keys: std::collections::BTreeSet<_> = requests[2..5]
+    let keys: std::collections::BTreeSet<_> = requests[3..6]
         .iter()
         .map(|request| header_value(request, "idempotency-key"))
         .collect();
@@ -2158,6 +2529,7 @@ fn authorize_all_exits_1_when_a_grant_is_refused_for_another_reason() {
         responses.extend([
             every_kind(),
             predating_served(),
+            nothing_held(),
             authorized(LINEAR_GRANT_ID, RUNNER_ID),
             problem("409 Conflict", 409, "credential-runner-conflict"),
             problem("404 Not Found", 404, "credential-runner-not-found"),
@@ -2205,7 +2577,7 @@ fn authorize_all_exits_1_when_a_grant_is_refused_for_another_reason() {
         text.contains("useful account credential deauthorize"),
         "{text}"
     );
-    assert_eq!(server.finish().len(), 10);
+    assert_eq!(server.finish().len(), 12);
 }
 
 #[test]
@@ -2225,9 +2597,11 @@ fn authorize_all_tells_a_codex_grant_authorized_elsewhere_from_one_authorized_he
     let (server, _directory, credential) = prepared(vec![
         grants(),
         predating_served(),
+        nothing_held(),
         elsewhere(),
         grants(),
         predating_served(),
+        nothing_held(),
         elsewhere(),
     ]);
     let json = run_grant(
@@ -2295,9 +2669,11 @@ fn authorize_all_tells_a_codex_grant_authorized_elsewhere_from_one_authorized_he
         [
             LIST_FIRST_PAGE,
             READ_SERVED,
+            LIST_SECRETS,
             AUTHORIZE_CODEX,
             LIST_FIRST_PAGE,
             READ_SERVED,
+            LIST_SECRETS,
             AUTHORIZE_CODEX
         ]
     );
@@ -2311,6 +2687,7 @@ fn authorize_all_reports_runner_not_found_when_no_grant_finds_the_runner() {
     let (server, _directory, credential) = prepared(vec![
         page(&[linear, native_grant(NATIVE_GRANT_ID, "active")], None),
         predating_served(),
+        nothing_held(),
         not_found(),
         not_found(),
     ]);
@@ -2336,6 +2713,7 @@ fn authorize_all_reports_runner_not_found_when_no_grant_finds_the_runner() {
         [
             LIST_FIRST_PAGE,
             READ_SERVED,
+            LIST_SECRETS,
             AUTHORIZE_LINEAR,
             AUTHORIZE_CODEX
         ]
@@ -2382,6 +2760,7 @@ fn authorize_all_reports_the_authorizations_made_before_a_failure_that_ends_it()
         responses.extend([
             grants(),
             predating_served(),
+            nothing_held(),
             authorized(LINEAR_GRANT_ID, RUNNER_ID),
             authorized(NATIVE_GRANT_ID, RUNNER_ID),
             rate_limited(),
@@ -2450,12 +2829,13 @@ fn authorize_all_reports_the_authorizations_made_before_a_failure_that_ends_it()
     let expected = [
         LIST_FIRST_PAGE,
         READ_SERVED,
+        LIST_SECRETS,
         AUTHORIZE_LINEAR,
         AUTHORIZE_CODEX,
         AUTHORIZE_CLAUDE_CODE,
     ];
-    assert_eq!(request_lines(&requests[..5]), expected);
-    assert_eq!(request_lines(&requests[5..]), expected);
+    assert_eq!(request_lines(&requests[..6]), expected);
+    assert_eq!(request_lines(&requests[6..]), expected);
 }
 
 // A Codex grant whose authorization for the runner ended while it was serving a run, as the
@@ -2485,7 +2865,15 @@ fn deauthorize_personal_pool_selects_only_the_oauth_organization_in_effect() {
         .as_array_mut()
         .unwrap()
         .push(pool_authorization(id, OTHER_ORGANIZATION_ID));
-    let (server, _dir, credential) = prepared(vec![one(&grant), one(&grant), deleted()]);
+    let (server, _dir, credential) = prepared(vec![
+        one(&grant),
+        current_principal_response(),
+        personal_pools(ORGANIZATION_ID),
+        one(&grant),
+        current_principal_response(),
+        personal_pools(OTHER_ORGANIZATION_ID),
+        deleted(),
+    ]);
     let run = |org: &str| {
         run_grant(
             &server,
@@ -2509,11 +2897,115 @@ fn deauthorize_personal_pool_selects_only_the_oauth_organization_in_effect() {
     assert_eq!(json_output(&ended)["runnerPoolId"], POOL_ID);
     assert!(json_output(&ended).get("runners").is_none());
     let delete = format!(
-        "DELETE /api/v1/me/provider-credentials/{OAUTH_GRANT_ID}/authorizations/{id} HTTP/1.1"
+        "DELETE /api/v2/me/provider-credentials/{OAUTH_GRANT_ID}/authorizations/{id} HTTP/1.1"
+    );
+    let pools = |org| format!("GET /api/v1/organizations/{org}/runner-pools?limit=200 HTTP/1.1");
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            READ_OAUTH,
+            "GET /api/v1/me HTTP/1.1",
+            &pools(ORGANIZATION_ID),
+            READ_OAUTH,
+            "GET /api/v1/me HTTP/1.1",
+            &pools(OTHER_ORGANIZATION_ID),
+            &delete,
+        ]
+    );
+}
+
+#[test]
+fn deauthorize_personal_pool_leaves_the_oauth_shared_pool_authorization_in_force() {
+    let shared_id = "pga_01k0z6r1w8f4jy2m7q9v3x5abe";
+    let personal_id = "pga_01k0z6r1w8f4jy2m7q9v3x5abf";
+    let mut shared = pool_authorization(shared_id, ORGANIZATION_ID);
+    shared["runnerPoolId"] = "rpl_01k0z6r1w8f4jy2m7q9v3x5abd".into();
+    let pools =
+        format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
+    for has_personal in [false, true] {
+        let mut grant = oauth_grant_unauthorized(OAUTH_GRANT_ID);
+        let mut authorizations = vec![shared.clone()];
+        let mut responses = vec![
+            current_principal_response(),
+            personal_pools(ORGANIZATION_ID),
+        ];
+        if has_personal {
+            authorizations.push(pool_authorization(personal_id, ORGANIZATION_ID));
+            responses.push(deleted());
+        }
+        grant["authorizations"] = authorizations.into();
+        responses.insert(0, one(&grant));
+        let (mut server, _directory, credential) = prepared(responses);
+        let output = run_grant(
+            &server,
+            &credential,
+            &[
+                "deauthorize",
+                OAUTH_GRANT_ID,
+                "--personal-pool",
+                "--org",
+                ORGANIZATION_ID,
+                "--yes",
+                "--json",
+            ],
+        );
+        let first_requests = [server.next_request(), server.next_request()];
+        assert_eq!(
+            request_lines(&first_requests),
+            [READ_OAUTH, "GET /api/v1/me HTTP/1.1"]
+        );
+        let result = json_output(&output);
+        let mut expected = vec![pools.clone()];
+        if has_personal {
+            assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+            assert_eq!(result["authorizationId"], personal_id);
+            assert_eq!(result["runnerPoolId"], POOL_ID);
+            expected.push(format!(
+                "DELETE /api/v2/me/provider-credentials/{OAUTH_GRANT_ID}/authorizations/{personal_id} HTTP/1.1"
+            ));
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(result["outcome"], "authorization_not_found");
+        }
+        assert_eq!(request_lines(&server.finish()), expected);
+    }
+}
+
+#[test]
+fn deauthorize_oauth_credential_for_a_named_pool() {
+    let id = "pga_01k0z6r1w8f4jy2m7q9v3x5abf";
+    let mut grant = oauth_grant_unauthorized(OAUTH_GRANT_ID);
+    grant["authorizations"] = serde_json::json!([pool_authorization(id, ORGANIZATION_ID)]);
+    let (server, _directory, credential) = prepared(vec![
+        one(&grant),
+        json_http_response("200 OK", super::runner_administration::pool_list_body()),
+        deleted(),
+    ]);
+    let output = run_grant_with_env(
+        &server,
+        &credential,
+        &[
+            "deauthorize",
+            OAUTH_GRANT_ID,
+            "--pool",
+            "builders",
+            "--yes",
+            "--json",
+        ],
+        &[("USEFUL_ORG", ORGANIZATION_ID)],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let result = json_output(&output);
+    assert_eq!(result["authorizationId"], id);
+    assert_eq!(result["runnerPoolId"], POOL_ID);
+    let pools =
+        format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
+    let delete = format!(
+        "DELETE /api/v2/me/provider-credentials/{OAUTH_GRANT_ID}/authorizations/{id} HTTP/1.1"
     );
     assert_eq!(
         request_lines(&server.finish()),
-        [READ_OAUTH, READ_OAUTH, &delete]
+        [READ_OAUTH, &pools, &delete]
     );
 }
 
@@ -2535,7 +3027,13 @@ fn deauthorize_personal_pool_reports_only_new_removals_of_pool_runners() {
         .as_array_mut()
         .unwrap()
         .push(newly_ended.clone());
-    let (server, _dir, credential) = prepared(vec![one(&before), deleted(), one(&after)]);
+    let (server, _dir, credential) = prepared(vec![
+        one(&before),
+        current_principal_response(),
+        personal_pools(ORGANIZATION_ID),
+        deleted(),
+        one(&after),
+    ]);
     let args = ["deauthorize", NATIVE_GRANT_ID, "--personal-pool"];
     let refusal = refusal_without_yes(&server, &credential, &args);
     let mut args = args.to_vec();
@@ -2554,20 +3052,28 @@ fn deauthorize_personal_pool_reports_only_new_removals_of_pool_runners() {
         }])
     );
     let delete = format!(
-        "DELETE /api/v1/me/provider-credentials/{NATIVE_GRANT_ID}/authorizations/{id} HTTP/1.1"
+        "DELETE /api/v2/me/provider-credentials/{NATIVE_GRANT_ID}/authorizations/{id} HTTP/1.1"
     );
+    let pools =
+        format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
     assert_eq!(
         request_lines(&server.finish()),
-        [READ_NATIVE, &delete, READ_NATIVE]
+        [
+            READ_NATIVE,
+            "GET /api/v1/me HTTP/1.1",
+            &pools,
+            &delete,
+            READ_NATIVE
+        ]
     );
 }
 
-const DEAUTHORIZE_NATIVE: &str = "DELETE /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/aga_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+const DEAUTHORIZE_NATIVE: &str = "DELETE /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/aga_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 
 #[test]
 fn deauthorize_ends_a_native_grants_authorization_and_reports_its_removal_and_stop() {
     let read =
-        "GET /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+        "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
     let (server, _directory, credential) = prepared(vec![
         one(&native_grant_in_use()),
         Vec::new(),
@@ -2700,7 +3206,7 @@ fn deauthorize_ends_an_oauth_grants_authorization_without_a_stop() {
         request_lines(&requests),
         [
             LIST_FIRST_PAGE,
-            "DELETE /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/pga_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1"
+            "DELETE /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/pga_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1"
         ]
     );
 }
@@ -2721,9 +3227,9 @@ fn native_grant_revoked() -> serde_json::Value {
 
 #[test]
 fn revoke_erases_a_native_grant_and_reports_each_runners_removal_and_stop() {
-    let delete = "DELETE /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+    let delete = "DELETE /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
     let read =
-        "GET /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+        "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
     let after = native_grant_revoked();
     let (server, _directory, credential) = prepared(vec![
         page(&[native_grant_in_use()], None),
@@ -2838,8 +3344,8 @@ fn revoke_revokes_an_oauth_grant_without_reading_it_after() {
     assert_eq!(
         request_lines(&requests),
         [
-            "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
-            "DELETE /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1"
+            "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
+            "DELETE /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1"
         ]
     );
     assert!(!header_value(&requests[1], "idempotency-key").is_empty());
@@ -2886,8 +3392,8 @@ fn each_refusal_these_leaves_meet_exits_1_with_its_remedy() {
                 problem("409 Conflict", 409, "credential-runner-conflict"),
             ],
             "runner_holds_login",
-            // The other login may reach the runner through its personal pool alone.
-            Some("useful account credential deauthorize CREDENTIAL --personal-pool"),
+            // The other login may reach the runner through its pool alone.
+            Some("useful account credential deauthorize CREDENTIAL --pool POOL"),
         ),
         // The runner holds no authorization in force, so nothing is deleted.
         (
@@ -2987,6 +3493,11 @@ pub(super) fn registration(
     connectivity: &str,
     mode: &str,
 ) -> serde_json::Value {
+    let connectivity = if connectivity == "online" {
+        serde_json::json!({"state": connectivity, "connectedAt": "2026-11-01T08:01:00Z"})
+    } else {
+        serde_json::json!({"state": connectivity})
+    };
     serde_json::json!({
         "id": id,
         "organizationId": organization_id,
@@ -2998,7 +3509,7 @@ pub(super) fn registration(
             "updatedAt": "2026-11-01T08:00:00Z"
         },
         "enrollment": {"state": "credentialed", "validCredentialCount": 1},
-        "connectivity": {"state": connectivity},
+        "connectivity": connectivity,
         "activity": {"state": "idle", "currentAssignmentCount": 0}
     })
 }
@@ -3012,11 +3523,11 @@ pub(super) const BRAVO: (&str, &str, &str) = (NEW_RUNNER_ID, ORGANIZATION_ID, "b
 pub(super) const CHARLIE: (&str, &str, &str) = (RUNNER_ID, ORGANIZATION_ID, "charlie");
 const DELTA: (&str, &str, &str) = (GLOBEX_RUNNER_ID, GLOBEX_ORGANIZATION_ID, "delta");
 
-// Acme's three runners: an offline one, an online draining one, and, listed last, the one
+// Acme's three runners: an unreachable one, an online draining one, and, listed last, the one
 // online and enabled.
 fn acme_runners() -> Vec<u8> {
     registrations(&[
-        registration(ALPHA, "offline", "enabled"),
+        registration(ALPHA, "unreachable", "enabled"),
         registration(BRAVO, "online", "draining"),
         registration(CHARLIE, "online", "enabled"),
     ])
@@ -3159,9 +3670,9 @@ fn deauthorize_without_a_runner_names_only_the_runners_the_grant_is_authorized_f
     assert_eq!(
         request_lines(&requests),
         [
-            "GET /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
             LIST_ACME_RUNNERS,
-            "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
+            "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1",
             LIST_ACME_RUNNERS,
         ]
     );
@@ -3289,23 +3800,23 @@ fn a_command_with_no_runner_to_offer_exits_1_with_why() {
 const BUILD_1: (&str, &str, &str) = (RUNNER_ID, ORGANIZATION_ID, "build-1");
 const GLOBEX_BUILD_1: (&str, &str, &str) = (GLOBEX_RUNNER_ID, GLOBEX_ORGANIZATION_ID, "build-1");
 
-// Acme's runners: an offline one, an online draining one, and `build-1`.
+// Acme's runners: an unreachable one, an online draining one, and `build-1`.
 fn acme_runners_with_build_1() -> Vec<u8> {
     registrations(&[
-        registration(ALPHA, "offline", "enabled"),
+        registration(ALPHA, "unreachable", "enabled"),
         registration(BRAVO, "online", "draining"),
         registration(BUILD_1, "online", "enabled"),
     ])
 }
 
 const AUTHORIZE_NATIVE: &str =
-    "POST /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+    "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
 const AUTHORIZE_OAUTH: &str =
-    "POST /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
+    "POST /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
 const READ_NATIVE: &str =
-    "GET /api/v1/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+    "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
 const READ_OAUTH: &str =
-    "GET /api/v1/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
+    "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
 
 #[test]
 fn a_runner_named_by_its_exact_name_is_sent_by_the_id_of_the_one_runner_that_has_it() {
@@ -3348,6 +3859,7 @@ fn a_runner_named_by_its_exact_name_is_sent_by_the_id_of_the_one_runner_that_has
                 acme_runners_with_build_1(),
                 page(&[native_grant(NATIVE_GRANT_ID, "active")], None),
                 predating_served(),
+                nothing_held(),
                 authorized(NATIVE_GRANT_ID, RUNNER_ID),
             ],
             0,
@@ -3356,6 +3868,7 @@ fn a_runner_named_by_its_exact_name_is_sent_by_the_id_of_the_one_runner_that_has
                 LIST_ACME_RUNNERS,
                 LIST_FIRST_PAGE,
                 READ_SERVED,
+                LIST_SECRETS,
                 AUTHORIZE_NATIVE,
             ],
         ),
@@ -3651,8 +4164,8 @@ const BROWSER_VARIABLES: [&str; 5] = [
     "WAYLAND_DISPLAY",
 ];
 pub(super) const LIST_OAUTH: &str =
-    "GET /api/v1/me/provider-credentials?kind=oauth&limit=200&vocabulary=2 HTTP/1.1";
-pub(super) const START_CONSENT: &str = "POST /api/v1/me/provider-credentials?vocabulary=2 HTTP/1.1";
+    "GET /api/v2/me/provider-credentials?kind=oauth&limit=200&vocabulary=2 HTTP/1.1";
+pub(super) const START_CONSENT: &str = "POST /api/v2/me/provider-credentials?vocabulary=2 HTTP/1.1";
 
 /// Where `useful account credential connect` runs.
 #[derive(Clone, Copy, Debug)]
@@ -3860,7 +4373,7 @@ fn events(output: &Output) -> Vec<serde_json::Value> {
 }
 
 fn poll_line() -> String {
-    format!("GET /api/v1/me/provider-credential-sessions/{SESSION_ID}?vocabulary=2 HTTP/1.1")
+    format!("GET /api/v2/me/provider-credential-sessions/{SESSION_ID}?vocabulary=2 HTTP/1.1")
 }
 
 #[test]
@@ -4469,6 +4982,310 @@ fn create_connects_any_oauth_provider_the_deployment_serves_titled_as_it_serves_
     }
 }
 
+fn serving_organization_providers(items: &[(&str, &str)]) -> Vec<u8> {
+    let items: Vec<_> = items
+        .iter()
+        .map(|(provider, organization)| {
+            serde_json::json!({"provider": provider, "kind": "oauth", "organizationId": organization})
+        })
+        .collect();
+    json_http_response("200 OK", serde_json::json!({"items": items}))
+}
+
+fn start_organization_consent(provider: &str, organization: &str) -> Vec<u8> {
+    let mut pending = consent_of(provider, "pending");
+    pending["organizationId"] = organization.into();
+    json_http_response("201 Created", pending)
+}
+
+#[test]
+fn create_connects_an_organization_provider_in_the_only_active_organization() {
+    let mut completed = consent_of("jira-acme", "completed");
+    completed["organizationId"] = ORGANIZATION_ID.into();
+    completed["resultCredential"]["organizationId"] = ORGANIZATION_ID.into();
+    let (server, _directory, credential) = prepared(vec![
+        serving_organization_providers(&[("jira-acme", ORGANIZATION_ID)]),
+        only_acme(),
+        nothing_held(),
+        start_organization_consent("jira-acme", ORGANIZATION_ID),
+        polled(completed),
+    ]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        &["jira-acme"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            READ_SERVED,
+            LIST_MEMBERSHIPS,
+            LIST_OAUTH,
+            START_CONSENT,
+            &poll_line()
+        ]
+    );
+    assert_eq!(
+        request_body(&requests[3]),
+        serde_json::json!({"provider": "jira-acme", "organization": ORGANIZATION_ID})
+    );
+}
+
+#[test]
+fn create_disambiguates_an_organization_provider_by_org_slug() {
+    const READ_GLOBEX: &str = "GET /api/v1/organizations/globex HTTP/1.1";
+    let serving = || {
+        serving_organization_providers(&[
+            ("jira", ORGANIZATION_ID),
+            ("jira", GLOBEX_ORGANIZATION_ID),
+        ])
+    };
+    let organizations = || {
+        memberships(&[
+            (ORGANIZATION_ID, "acme"),
+            (GLOBEX_ORGANIZATION_ID, "globex"),
+        ])
+    };
+    let (server, _directory, credential) = prepared(vec![
+        serving(),
+        organizations(),
+        serving(),
+        json_http_response(
+            "200 OK",
+            serde_json::json!({
+                "id": GLOBEX_ORGANIZATION_ID,
+                "state": "active",
+                "displayName": "Globex",
+                "slug": "globex",
+                "createdAt": "2026-11-01T09:00:00Z",
+                "updatedAt": "2026-11-01T09:00:00Z"
+            }),
+        ),
+        nothing_held(),
+        start_organization_consent("jira", GLOBEX_ORGANIZATION_ID),
+    ]);
+    let opener = Opener::new(0);
+    let ambiguous = run_create(&server, &credential, &opener, Place::Headless, &["jira"]);
+    assert_eq!(ambiguous.status.code(), Some(2), "{}", stderr(&ambiguous));
+    let diagnostic = stderr(&ambiguous);
+    for slug in ["acme", "globex"] {
+        assert!(diagnostic.contains(slug), "{diagnostic}");
+    }
+    let selected = run_create(
+        &server,
+        &credential,
+        &opener,
+        Place::Headless,
+        &["jira", "--org", "globex", "--no-wait"],
+    );
+    assert_eq!(selected.status.code(), Some(0), "{}", stderr(&selected));
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            READ_SERVED,
+            LIST_MEMBERSHIPS,
+            READ_SERVED,
+            READ_GLOBEX,
+            LIST_OAUTH,
+            START_CONSENT
+        ]
+    );
+    assert_eq!(
+        request_body(&requests[5]),
+        serde_json::json!({"provider": "jira", "organization": GLOBEX_ORGANIZATION_ID})
+    );
+}
+
+#[test]
+fn create_connects_an_organization_provider_only_one_of_several_organizations_serves() {
+    let (server, _directory, credential) = prepared(vec![
+        serving_organization_providers(&[("jira-acme", ORGANIZATION_ID)]),
+        memberships(&[
+            (ORGANIZATION_ID, "acme"),
+            (GLOBEX_ORGANIZATION_ID, "globex"),
+        ]),
+        nothing_held(),
+        start_organization_consent("jira-acme", ORGANIZATION_ID),
+    ]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        &["jira-acme", "--no-wait"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [READ_SERVED, LIST_MEMBERSHIPS, LIST_OAUTH, START_CONSENT]
+    );
+    assert_eq!(
+        request_body(&requests[3]),
+        serde_json::json!({"provider": "jira-acme", "organization": ORGANIZATION_ID})
+    );
+}
+
+#[test]
+fn create_refuses_organization_provider_scope_for_a_deployment_provider() {
+    let (server, _directory, credential) = prepared(vec![serving_example(None)]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        &["example", "--org", "acme"],
+    );
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(request_lines(&server.finish()), [READ_SERVED]);
+}
+
+#[test]
+fn list_and_show_name_an_organization_providers_credential() {
+    let mut grant = oauth_grant(OAUTH_GRANT_ID, "jira", "active");
+    grant["organizationId"] = ORGANIZATION_ID.into();
+    let unavailable = || problem("503 Service Unavailable", 503, "service-unavailable");
+    for (answer, name) in [(organization(), "acme"), (unavailable(), ORGANIZATION_ID)] {
+        // `list` reads the member's secrets after the served providers.
+        let (server, _directory, credential) = prepared(vec![
+            page(std::slice::from_ref(&grant), None),
+            serving_organization_providers(&[("jira", ORGANIZATION_ID)]),
+            nothing_held(),
+            answer.clone(),
+            identities(ada()),
+            page(std::slice::from_ref(&grant), None),
+            serving_organization_providers(&[("jira", ORGANIZATION_ID)]),
+            nothing_held(),
+            answer.clone(),
+            identities(ada()),
+            one(&grant),
+            answer.clone(),
+            uses(&[]),
+            identities(ada()),
+            one(&grant),
+            answer,
+            uses(&[]),
+            identities(ada()),
+        ]);
+        for args in [vec!["list"], vec!["show", OAUTH_GRANT_ID]] {
+            let human = run_grant(&server, &credential, &args);
+            assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+            let text = stdout(&human);
+            let organization = text
+                .lines()
+                .find_map(|line| line.strip_prefix("organization: "));
+            assert_eq!(organization, Some(name), "{text}");
+            assert!(text.contains(EMAIL), "{text}");
+
+            let mut json_args = args.clone();
+            json_args.push("--json");
+            let json = run_grant(&server, &credential, &json_args);
+            assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
+            let document = json_output(&json);
+            let shown = if args == ["list"] {
+                &document["providerCredentials"][0]
+            } else {
+                &document["credential"]
+            };
+            assert_eq!(shown["organizationId"], ORGANIZATION_ID);
+            assert_eq!(shown["account"]["id"], IDENTITY_ID);
+        }
+
+        let requests = server.finish();
+        assert_member_requests(&requests);
+        assert_eq!(
+            request_lines(&requests)
+                .into_iter()
+                .filter(|line| *line == READ_ORGANIZATION)
+                .count(),
+            4
+        );
+    }
+}
+
+#[test]
+fn list_shows_the_unconnected_organization_provider_beside_a_held_one() {
+    let mut grant = oauth_grant(OAUTH_GRANT_ID, "jira", "active");
+    grant["organizationId"] = ORGANIZATION_ID.into();
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        responses.extend([
+            page(std::slice::from_ref(&grant), None),
+            serving_organization_providers(&[
+                ("jira", ORGANIZATION_ID),
+                ("jira", GLOBEX_ORGANIZATION_ID),
+            ]),
+            nothing_held(),
+            organization(),
+            named_organization(GLOBEX_ORGANIZATION_ID, "globex", "Globex"),
+            identities(ada()),
+        ]);
+    }
+    let (server, _directory, credential) = prepared(responses);
+    let human = run_grant(&server, &credential, &["list"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(
+        text.contains("`useful account credential connect jira --org globex`"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("`useful account credential connect jira --org acme`"),
+        "{text}"
+    );
+
+    let json = run_grant(&server, &credential, &["list", "--json"]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
+    let document = json_output(&json);
+    let jira: Vec<_> = document["notConnected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|provider| provider["provider"] == "jira")
+        .collect();
+    let mut expected = not_connected("jira");
+    expected["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    assert_eq!(jira, [&expected]);
+    assert_member_requests(&server.finish());
+}
+
+#[test]
+fn list_accepts_an_organization_provider_id_served_by_two_organizations() {
+    let github = page(&[oauth_grant(OAUTH_GRANT_ID, "github", "active")], None);
+    let (server, _directory, credential) = prepared(vec![
+        github,
+        serving_organization_providers(&[
+            ("jira", ORGANIZATION_ID),
+            ("jira", GLOBEX_ORGANIZATION_ID),
+        ]),
+        nothing_held(),
+        organization(),
+        named_organization(GLOBEX_ORGANIZATION_ID, "globex", "Globex"),
+        identities(ada()),
+    ]);
+    let output = run_grant(&server, &credential, &["list", "--json"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        json_output(&output)["notConnected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|provider| provider["provider"] == "jira")
+            .count(),
+        2
+    );
+    server.finish();
+}
+
 #[test]
 fn a_provider_the_deployment_does_not_serve_as_oauth_is_refused_naming_those_that_can_be_given() {
     let mut with_example = BUILT_IN.to_vec();
@@ -4814,7 +5631,7 @@ fn reconnect_refuses_a_revoked_grant_and_an_option_its_provider_does_not_take() 
         }
     }
     let read_claude = format!(
-        "GET /api/v1/me/provider-credentials/{OTHER_NATIVE_GRANT_ID}?vocabulary=2 HTTP/1.1"
+        "GET /api/v2/me/provider-credentials/{OTHER_NATIVE_GRANT_ID}?vocabulary=2 HTTP/1.1"
     );
     assert_eq!(
         request_lines(&server.finish()),
@@ -4836,12 +5653,12 @@ const GLOBEX_ORGANIZATION_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5abe";
 const THIRD_NATIVE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abe";
 pub(super) const LIST_MEMBERSHIPS: &str = "GET /api/v1/me/memberships?limit=200 HTTP/1.1";
 const LIST_NATIVE: &str =
-    "GET /api/v1/me/provider-credentials?kind=native&limit=200&vocabulary=2 HTTP/1.1";
-const IMPORT_GRANT: &str = "POST /api/v1/me/provider-credential-imports HTTP/1.1";
+    "GET /api/v2/me/provider-credentials?kind=native&limit=200&vocabulary=2 HTTP/1.1";
+const IMPORT_GRANT: &str = "POST /api/v2/me/provider-credential-imports HTTP/1.1";
 pub(super) const READ_ACME: &str = "GET /api/v1/organizations/acme HTTP/1.1";
 
 fn replace_line(grant_id: &str) -> String {
-    format!("POST /api/v1/me/provider-credentials/{grant_id}/generations HTTP/1.1")
+    format!("POST /api/v2/me/provider-credentials/{grant_id}/generations HTTP/1.1")
 }
 
 // The member's memberships: an active one in each organization named, and an ended one, which
@@ -6666,6 +7483,7 @@ fn a_provider_the_deployment_does_not_serve_is_reported_and_passed_over_without_
     assert_eq!(start_body(&requests[3]), "linear");
 }
 
+const LIST_SECRETS: &str = "GET /api/v1/me/secrets?limit=200 HTTP/1.1";
 pub(super) const READ_SERVED: &str = "GET /api/v1/me/credential-providers HTTP/1.1";
 
 /// The deployment's answer naming the providers it serves, each with its kind.
@@ -7469,23 +8287,37 @@ impl Tree {
 /// A fake `git` that records each invocation's arguments beside itself, answers
 /// `rev-parse --show-toplevel` with the nearest directory at or above the physical working
 /// directory that holds a `.git` marker, and fails anything else, so no `origin` remote is found.
+/// The search stops before the suite's temporary root to exclude host markers such as `/tmp/.git`.
 pub(super) struct Git(pub(super) tempfile::TempDir);
 
 impl Git {
     pub(super) fn new() -> Self {
-        Self(fake_git(
-            "printf '%s\\n' \"$*\" >> \"${0%/*}/invoked\"\n\
-             if [ \"$1 $2\" = 'rev-parse --show-toplevel' ]; then\n\
-             directory=$(pwd -P)\n\
-             while [ -n \"$directory\" ]; do\n\
-             if [ -e \"$directory/.git\" ]; then echo \"$directory\"; exit 0; fi\n\
-             directory=${directory%/*}\n\
-             done\n\
-             echo 'fatal: not a git repository' >&2\n\
-             exit 128\n\
-             fi\n\
-             exit 1",
-        ))
+        Self::with_ceiling(&std::env::temp_dir().canonicalize().unwrap())
+    }
+
+    fn with_ceiling(ceiling: &Path) -> Self {
+        let git = fake_git(
+            r#"printf '%s\n' "$*" >> "${0%/*}/invoked"
+if [ "$1 $2" = 'rev-parse --show-toplevel' ]; then
+    # The suffix preserves trailing newlines in paths through command substitution.
+    ceiling=$(cd -P "${0%/*}/ceiling" && pwd -P && printf '.')
+    ceiling=${ceiling%??}
+    directory=$(pwd -P && printf '.')
+    directory=${directory%??}
+    while [ -n "$directory" ] && [ "$directory" != "$ceiling" ]; do
+        if [ -e "$directory/.git" ]; then
+            printf '%s\n' "$directory"
+            exit 0
+        fi
+        directory=${directory%/*}
+    done
+    echo 'fatal: not a git repository' >&2
+    exit 128
+fi
+exit 1"#,
+        );
+        std::os::unix::fs::symlink(ceiling, git.path().join("ceiling")).unwrap();
+        Self(git)
     }
 
     fn in_tree<'a>(&'a self, tree: &'a Tree) -> Option<Checkout<'a>> {
@@ -7500,6 +8332,41 @@ impl Git {
             .map(|record| record.lines().map(str::to_owned).collect())
             .unwrap_or_default()
     }
+}
+
+#[test]
+fn the_fake_git_finds_no_repository_at_or_above_its_ceiling() {
+    let outer = tempfile::tempdir().unwrap();
+    let below = outer.path().join("below");
+    let source = below.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir(outer.path().join(".git")).unwrap();
+    let git = Git::with_ceiling(&below.canonicalize().unwrap());
+    let rev_parse = || {
+        Command::new(git.0.path().join("git"))
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&source)
+            .output()
+            .unwrap()
+    };
+
+    let outside = rev_parse();
+    assert_eq!(outside.status.code(), Some(128), "{outside:?}");
+    assert!(outside.stdout.is_empty(), "{outside:?}");
+
+    fs::create_dir(source.join(".git")).unwrap();
+    let inside = rev_parse();
+    assert_eq!(inside.status.code(), Some(0), "{inside:?}");
+    assert_eq!(
+        inside.stdout.strip_suffix(b"\n"),
+        Some(
+            source
+                .canonicalize()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+        )
+    );
 }
 
 // The entry of the tree's plan for each provider in `entries`: its name, and its origins as the
@@ -7899,6 +8766,38 @@ fn create_workflow_holds_a_provider_with_a_healthy_grant_beside_one_that_needs_r
     );
 }
 
+#[test]
+fn create_workflow_counts_an_exhausted_login_as_held() {
+    let tree = Tree::linear_and_claude_code(true);
+    let git = Git::new();
+    let opener = Opener::new(0);
+    let claude = FakeProgram::claude();
+    let mut exhausted = claude_grant_refused(NATIVE_GRANT_ID);
+    exhausted["state"] = "needs_attention".into();
+    exhausted["reason"] = "exhausted".into();
+    exhausted["authorizations"][0]["report"]["lastUse"] = "exhausted".into();
+    let (server, _directory, credential) = prepared(vec![page(
+        &[oauth_grant(OAUTH_GRANT_ID, "linear", "active"), exhausted],
+        None,
+    )]);
+    let output = run_in(
+        &server,
+        &credential,
+        &opener,
+        &[&claude],
+        git.in_tree(&tree),
+        &["--workflow", "root.yaml", "--json"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let events = events(&output);
+    assert_eq!(providers_of(&events[0], "held"), ["linear", "claude_code"]);
+    assert!(providers_of(&events[0], "reconnect").is_empty());
+    assert_eq!(claude.recorded("arguments"), None);
+    assert!(opener.opened(0).is_empty());
+    assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
+}
+
 // A Claude Code grant in Acme that needs reconnecting, since another runner reported it refused at
 // its last use, and that is authorized for `RUNNER_ID` too, which last reported that its host
 // holds a Claude Code sign-in of its own.
@@ -8280,7 +9179,7 @@ steps:
 "#;
 
 fn authorize_line(grant_id: &str) -> String {
-    format!("POST /api/v1/me/provider-credentials/{grant_id}/authorizations HTTP/1.1")
+    format!("POST /api/v2/me/provider-credentials/{grant_id}/authorizations HTTP/1.1")
 }
 
 // SC-PROVCRED-4
@@ -8340,17 +9239,20 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
         // useful account credential list
         page(&held, None),
         predating_served(),
+        nothing_held(),
         organization(),
         identities(ada()),
         // useful account credential authorize --all --runner RUNNER --yes
         page(&held, None),
         predating_served(),
+        nothing_held(),
         authorized(OAUTH_GRANT_ID, RUNNER_ID),
         authorized(LINEAR_GRANT_ID, RUNNER_ID),
         authorized(NATIVE_GRANT_ID, RUNNER_ID),
         // useful account credential list
         page(&after, None),
         predating_served(),
+        nothing_held(),
         organization(),
         identities(ada()),
     ]);
@@ -8498,6 +9400,7 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
     let list = [
         LIST_FIRST_PAGE,
         READ_SERVED,
+        LIST_SECRETS,
         READ_ORGANIZATION,
         READ_IDENTITIES,
     ];
@@ -8516,7 +9419,7 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
     ]
     .into_iter()
     .chain(list)
-    .chain([LIST_FIRST_PAGE, READ_SERVED])
+    .chain([LIST_FIRST_PAGE, READ_SERVED, LIST_SECRETS])
     .chain(authorizations.iter().map(String::as_str))
     .chain(list)
     .collect();
@@ -8524,7 +9427,7 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
     assert_eq!(start_body(&requests[5]), "linear");
     // The Claude Code grant is made for Acme, which Ada did not name.
     assert_imported(&requests[9], ORGANIZATION_ID, CLAUDE_CODE);
-    for request in &requests[16..19] {
+    for request in &requests[18..21] {
         assert_eq!(
             request_body(request),
             serde_json::json!({"runnerId": RUNNER_ID})
@@ -8586,7 +9489,7 @@ fn failing(state: &str, code: &str) -> (String, String, Option<String>) {
 }
 
 // The request lines of the doctor's reads in `acme`: the organization's GitHub installations
-// and Linear connections, then the member's grants.
+// and Linear connections before the runner's authorizations and the member's grants.
 const LIST_ACME_INSTALLATIONS: &str =
     "GET /api/v1/organizations/acme/github/installations HTTP/1.1";
 const LIST_ACME_LINEAR: &str =
@@ -8621,6 +9524,7 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
     let after = page(&[github, linear, codex_refused_at(3)], None);
     let doctor_reads = |grants: Vec<u8>| {
         vec![
+            connection_page(&[], None),
             connection_page(&[], None),
             connection_page(&[], None),
             organization(),
@@ -8770,9 +9674,11 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
     assert_member_requests(&requests);
     let poll = poll_line();
     let replace = replace_line(NATIVE_GRANT_ID);
+    let authorizations = super::workflow_doctor::AUTHORIZATIONS_READ;
     let doctor_lines = [
         LIST_ACME_INSTALLATIONS,
         LIST_ACME_LINEAR,
+        authorizations.trim_end(),
         READ_ACME,
         LIST_EVERY_KIND,
     ];
@@ -8787,9 +9693,17 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
         ]
         .concat()
     );
-    assert_eq!(start_body(&requests[6]), "linear");
+    let start = requests
+        .iter()
+        .find(|request| request.starts_with(START_CONSENT))
+        .unwrap();
+    assert_eq!(start_body(start), "linear");
+    let stored = requests
+        .iter()
+        .find(|request| request.starts_with(&replace))
+        .unwrap();
     assert_eq!(
-        request_body(&requests[14]),
+        request_body(stored),
         serde_json::json!({
             "recordSchemaVersion": 1,
             "material": encoded(CODEX_MATERIAL.as_bytes())

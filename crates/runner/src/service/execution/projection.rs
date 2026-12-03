@@ -1,20 +1,5 @@
 use super::*;
 
-pub(super) fn is_lease_loss_terminal_transition(
-    transition: &TransitionObservation<RunnerExecutionInstant>,
-) -> bool {
-    matches!(
-        &transition.event,
-        TransitionEvent::Workflow { to, .. }
-            if matches!(
-                to.as_ref(),
-                WorkflowState::Cancelled {
-                    reason: CancellationReason::ExecutionLeaseExpired,
-                }
-            )
-    )
-}
-
 pub(super) fn terminal_recovery_summaries(
     recoveries: &BTreeMap<String, Option<StepRecoveryState<StepFailureCause>>>,
 ) -> Option<Value> {

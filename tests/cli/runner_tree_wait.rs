@@ -995,7 +995,7 @@ async fn stop_before_is_visible_in_the_waiting_assignment_and_its_run_log() {
 }
 
 #[tokio::test]
-async fn overview_records_lease_loss_and_a_retained_continuation() {
+async fn overview_records_a_stopped_run_and_its_retained_continuation() {
     let records = workflow_store(&[
         (ROOT, EXTERNAL_WORKFLOW),
         ("prepare.yaml", PREPARE_WORKFLOW),
@@ -1018,35 +1018,14 @@ async fn overview_records_lease_loss_and_a_retained_continuation() {
             commit.run_state.as_deref() == Some("waiting") && commit.outcome == "stored"
         })
         .await;
-    session
-        .socket
-        .send_frame(&effect(
-            &offer,
-            "assignment_release",
-            10,
-            json!({"reason": "execution_lease_expired"}),
-        ))
-        .await;
-    let interrupted = session.expect(&offer, "execution_interrupted").await;
-    assert_eq!(
-        interrupted["payload"]["leaseLoss"],
-        "lease_revoked_by_cloud"
-    );
+    // Cloud settled the run while the runner was away and answers stop on reconnect.
+    session.reconnect_answering("stop").await;
     let retained = session.expect(&offer, "workspace_retention_report").await;
     assert_eq!(retained["payload"]["state"], "retained", "{retained}");
     let recent = recent_assignment(&session, &offer).await;
-    assert_eq!(recent["result"], "interrupted", "{recent}");
-    assert_eq!(
-        recent["interruptionCause"], "execution_lease_expired",
-        "{recent}"
-    );
+    assert_eq!(recent["result"], "fenced", "{recent}");
     let shown = overview(&session);
     let events = shown["events"].as_array().unwrap();
-    assert!(
-        events.iter().any(|event| event["kind"] == "lease_lost"
-            && event["assignmentId"] == offer["payload"]["assignmentId"]),
-        "{shown}"
-    );
     assert!(
         !events.iter().any(|event| event["kind"] == "run_continued"),
         "{shown}"

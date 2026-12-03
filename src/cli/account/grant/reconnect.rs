@@ -1,7 +1,7 @@
 //! `useful account credential reconnect CREDENTIAL`: signs in again to a grant the member holds,
 //! which keeps its ID and the runners it is authorized for, or stores the next version of the
-//! member's token of a token service, which keeps its ID and authorizations too. Naming the grant
-//! or the token is the decision, so it asks nothing. A coding agent's login is read or signed in
+//! member's token of a token service or secret, which keeps its ID and authorizations too. Naming the grant,
+//! the token or the secret is the decision, so it asks nothing. A coding agent's login is read or signed in
 //! to as `create` does and stored as the grant's next generation; an OAuth grant's provider is
 //! consented to, and the account the member consents as decides which grant the consent renews; a
 //! token is read as `connect` reads one.
@@ -12,7 +12,7 @@ use anyhow::anyhow;
 use clap::{ArgGroup, Args};
 use zeroize::Zeroizing;
 
-use crate::cli::integration_token;
+use crate::cli::integration_token::{self, SecretTarget};
 use crate::cli::{CommandFailure, CommandResult};
 use crate::exit_code::ExitCode;
 use useful_api::{
@@ -26,7 +26,7 @@ use super::consent::{ConsentProvider, Options, write_not_reconnected, write_refu
 use super::create::{self, Flow, Login, ProviderArg, Store, first_given};
 use super::{GRANT_HELP, GrantArg, Resolved, material, output};
 
-pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential, keeping its ID and the runners it is authorized for";
+pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential or secret, keeping its ID and the runners it is authorized for";
 
 /// What `reconnect` acts on: the member's unrevoked grant, or the member's token with the token
 /// service the deployment serves it as.
@@ -44,8 +44,14 @@ enum Read {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("source").multiple(false)))]
 pub(super) struct Command {
-    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
-    grant: GrantArg,
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP, required_unless_present = "secret")]
+    grant: Option<GrantArg>,
+
+    #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, conflicts_with = "grant", help = integration_token::SECRET_HELP)]
+    secret: Option<String>,
+
+    #[arg(long, value_name = "TIME", value_parser = integration_token::parse_expiry, help = integration_token::EXPIRES_HELP)]
+    expires_at: Option<String>,
 
     #[arg(long, group = "source", help = create::LOGIN_HELP)]
     login: bool,
@@ -76,13 +82,23 @@ impl Command {
     /// before any sign-in or token read, and signs in to it again or stores the token's next
     /// version.
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
+        let target = super::selected(self.grant.clone(), self.secret.clone())
+            .ok_or_else(|| anyhow!("choose a credential or --secret KEY"))?;
+        if let GrantArg::Secret(secret) = &target {
+            return self.replace_secret(deployment, secret);
+        }
+        Self::refuse_unsuited(
+            "provider",
+            [(self.expires_at.is_some(), "--expires-at")],
+            || "Use --expires-at when storing a secret.".to_owned(),
+        )?;
         // A provider name that is no coding agent's names an OAuth grant, which takes no source,
         // or a token, whose `--from-file` is read as a token once it is found.
-        let read = match &self.grant {
-            GrantArg::Provider(_) if !self.grant.native() => None,
+        let read = match &target {
+            GrantArg::Provider(_) if !target.native() => None,
             _ => self.read_login()?,
         };
-        let found = match self.read_grant(deployment)? {
+        let found = match self.read_grant(deployment, &target)? {
             Ok(found) => found,
             Err(exit) => return Ok(exit),
         };
@@ -130,11 +146,12 @@ impl Command {
     fn read_grant(
         &self,
         deployment: &Deployment,
+        target: &GrantArg,
     ) -> anyhow::Result<Result<Reconnecting, ExitCode>> {
         let api_url = deployment.fingerprint().api_url();
         let json = self.options.json;
         let read = super::with_api(deployment, &self.options, |api| {
-            match (super::resolve(api, &self.grant), self.grant.token_service()) {
+            match (super::resolve(api, target), target.token_service()) {
                 (Ok(Resolved::Grant(grant)), _) if !super::unrevoked(&grant) => {
                     Err(MemberGrantFailure::GrantNotFound)
                 }
@@ -178,7 +195,7 @@ impl Command {
                 true,
             )?),
             Err(MemberGrantFailure::IntegrationTokenNotFound) => {
-                let service = self.grant.token_service().unwrap_or("SERVICE");
+                let service = target.token_service().unwrap_or("SERVICE");
                 Err(integration_token::write_refusal(
                     api_url,
                     &integration_token::not_held(
@@ -190,7 +207,7 @@ impl Command {
             }
             Err(failure) => {
                 let report = output::report(api_url, &failure);
-                Err(if self.grant.native() {
+                Err(if target.native() {
                     output::write_import_refusal(api_url, &report, json)?
                 } else {
                     write_refusal(api_url, None, &report, json)?
@@ -236,7 +253,7 @@ impl Command {
         token: &IntegrationToken,
         service: &ServedTokenService,
     ) -> CommandResult {
-        let name = token.provider.as_str();
+        let name = token.name.as_str();
         Self::refuse_unsuited_to(
             "token credential",
             name,
@@ -261,10 +278,77 @@ impl Command {
             json: self.options.json,
             owner: IntegrationTokenOwner::Member,
             slug: None,
-            service,
+            stored: integration_token::Stored::Service(service),
             from_file: self.from_file.as_deref(),
         }
         .store(true, |failure| output::token_report(api_url, failure, name))
+    }
+
+    /// Finds the secret `target` names before reading and storing its next value: the options
+    /// of a sign-in are refused with exit 2, and a secret the member does not hold is
+    /// `credential_not_found`, naming `connect`.
+    fn replace_secret(&self, deployment: &Deployment, target: &SecretTarget) -> CommandResult {
+        let argument = target.argument();
+        if let Some(option) = first_given([
+            (self.login, "--login"),
+            (self.device, "--device"),
+            (self.token_file.is_some(), "--token-file"),
+            (self.no_wait, "--no-wait"),
+            (self.wait.timeout.is_some(), "--timeout"),
+        ]) {
+            return Err(CommandFailure::with_exit_code(
+                anyhow!(
+                    "{option} does not apply to a secret.\n\n  useful account credential reconnect {argument}"
+                ),
+                ExitCode::UsageError,
+            ));
+        }
+        let api_url = deployment.fingerprint().api_url();
+        let json = self.options.json;
+        let read = super::with_api(deployment, &self.options, |api| {
+            integration_token::held_secret(api, IntegrationTokenOwner::Member, target)
+        })?;
+        let secret = match read {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                let remedy = match target {
+                    SecretTarget::Key(key) => {
+                        format!("useful account credential connect --secret {key}")
+                    }
+                    SecretTarget::Id(_) => {
+                        "useful account credential connect --secret KEY".to_owned()
+                    }
+                };
+                let report = integration_token::not_held(
+                    &format!("you hold no secret named by {argument}"),
+                    &remedy,
+                );
+                return Ok(integration_token::write_refusal(api_url, &report, json)?);
+            }
+            Err(failure) => {
+                return Ok(integration_token::write_refusal(
+                    api_url,
+                    &output::secret_report(api_url, &failure),
+                    json,
+                )?);
+            }
+        };
+        let key = secret.name.as_str();
+        integration_token::Store {
+            deployment,
+            policy: self.options.http.transport_policy(),
+            json,
+            owner: IntegrationTokenOwner::Member,
+            slug: None,
+            stored: integration_token::Stored::Secret {
+                key,
+                expires_at: self.expires_at.as_deref(),
+            },
+            from_file: self.from_file.as_deref(),
+        }
+        .store(true, |failure| {
+            output::secret_store_report(api_url, failure, key)
+        })
     }
 
     /// Runs the consent of the OAuth grant's provider, titled as `create` titles it. When the
@@ -290,9 +374,10 @@ impl Command {
             },
         )?;
         let flow = self.flow();
+        let organization_id = grant.organization_id.as_deref();
         let title = match ProviderArg::from_name(name).and_then(ProviderArg::consent) {
             Some(consent) => consent.title.to_owned(),
-            None => match flow.served_title(deployment, name)? {
+            None => match flow.served_title(deployment, name, organization_id)? {
                 Ok(title) => title,
                 Err(exit) => return Ok(exit),
             },
@@ -301,6 +386,7 @@ impl Command {
         let consent = ConsentProvider {
             name,
             title: &title,
+            organization_id,
             reconnects: Some(&grant.id),
         };
         let ended = flow.consent(deployment, consent)?;

@@ -1,6 +1,6 @@
 //! `useful org credential list`: the organization's connections to every provider in one
 //! list, each with the runners' authorizations in force for it, then the organization's
-//! tokens and host credential declarations.
+//! tokens, secrets and OAuth credentials, then the host credential declarations.
 use std::io::{self, Write};
 
 use anyhow::Context;
@@ -27,7 +27,7 @@ use crate::cli::{
 use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str =
-    "List organization integrations, token credentials and host credential declarations";
+    "List organization integrations, credentials, secrets and host credential declarations";
 /// The page size the paginated connection routes serve.
 const PAGE: i32 = 100;
 
@@ -119,6 +119,8 @@ struct Listed<'a> {
     unlisted: &'a [Unlisted],
     #[serde(rename = "tokenCredentials")]
     tokens: &'a Tokens,
+    secrets: &'a Tokens,
+    oauth_credentials: Vec<grant_output::GrantView<'a>>,
     host_credentials: &'a [HostCredential],
 }
 
@@ -268,14 +270,14 @@ fn list(
             }
         }
     }
-    let (tokens, host_credentials) = if session && only.is_none() {
+    let (credentials, host_credentials) = if session && only.is_none() {
         let tokens = OrgTokens {
             deployment,
             policy,
             json: options.json,
             organization,
         };
-        let tokens = match tokens.listed()? {
+        let credentials = match tokens.listed()? {
             Ok(tokens) => tokens,
             Err(failure) => {
                 return grant_output::report(api_url, &failure).write(api_url, options.json);
@@ -286,17 +288,30 @@ fn list(
             Ok(records) => records,
             Err(failure) => return declarations.write_refusal(&failure, None, "list"),
         };
-        (tokens, host_credentials)
+        (credentials, host_credentials)
     } else {
-        (Tokens::default(), Vec::new())
+        (Default::default(), Vec::new())
     };
+    let oauth_credentials = credentials
+        .oauth
+        .iter()
+        .map(|credential| {
+            grant_output::GrantView::organization(credential, &credentials.directory, false)
+        })
+        .collect();
     write_list(
-        api_url,
-        organization,
-        &items,
-        &unlisted,
-        &tokens,
-        &host_credentials,
+        &Listed {
+            schema_version: 1,
+            deployment: api_url,
+            organization_ref: organization,
+            outcome: "listed",
+            items: &items,
+            unlisted: &unlisted,
+            tokens: &credentials.tokens,
+            secrets: &credentials.secrets,
+            oauth_credentials,
+            host_credentials: &host_credentials,
+        },
         options.json,
     )?;
     Ok(ExitCode::Success)
@@ -465,31 +480,13 @@ fn row(id: &str, provider: &str, state: &str, name: Option<&str>) -> String {
     )
 }
 
-fn write_list(
-    deployment: &str,
-    organization: &str,
-    items: &[Item],
-    unlisted: &[Unlisted],
-    tokens: &Tokens,
-    host_credentials: &[HostCredential],
-    json: bool,
-) -> anyhow::Result<()> {
+fn write_list(listed: &Listed<'_>, json: bool) -> anyhow::Result<()> {
     if json {
-        return crate::cli::write_json_line(&Listed {
-            schema_version: 1,
-            deployment,
-            organization_ref: organization,
-            outcome: "listed",
-            items,
-            unlisted,
-            tokens,
-            host_credentials,
-        })
-        .context("write integration list");
+        return crate::cli::write_json_line(listed).context("write integration list");
     }
     let mut output = io::stdout().lock();
     writeln!(output, "✓ Integrations listed.")?;
-    for item in items {
+    for item in listed.items {
         let row = row(&item.id, item.provider, &item.state, item.name.as_deref());
         match &item.authority {
             Some(authority) => writeln!(output, "{row}  authority {authority}")?,
@@ -499,7 +496,7 @@ fn write_list(
             authorizations.write_human(&mut output, "  ")?;
         }
     }
-    for provider in unlisted {
+    for provider in listed.unlisted {
         writeln!(
             output,
             "not listed: {} ({})",
@@ -507,10 +504,15 @@ fn write_list(
             provider.reason.replace('_', " ")
         )?;
     }
-    tokens.write_human(&mut output)?;
-    for record in host_credentials {
+    listed.tokens.write_human(&mut output)?;
+    listed.secrets.write_human(&mut output)?;
+    for credential in &listed.oauth_credentials {
+        writeln!(output)?;
+        credential.write_human(&mut output)?;
+    }
+    for record in listed.host_credentials {
         host_credential::write_record(&mut output, record)?;
     }
-    writeln!(output, "deployment: {deployment}")?;
+    writeln!(output, "deployment: {}", listed.deployment)?;
     Ok(())
 }

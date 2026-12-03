@@ -945,16 +945,6 @@ where
                     "continuation_references_unsatisfied",
                     serde_json::json!({"kind":"reference","reference":reference}),
                 ),
-                super::continuation::AdmissionViolation::HandoverExecutionRootRequired {
-                    id,
-                    child,
-                } => {
-                    let mut location = serde_json::json!({"kind": "execution_root_step", "id": id});
-                    if let Some(path) = child {
-                        location["child"] = serde_json::json!(path);
-                    }
-                    ("handover_execution_root_required", location)
-                }
             };
             diagnostics.push(serde_json::json!({"code": code, "location": location}));
         }
@@ -1234,6 +1224,10 @@ fn tree_code_message(code: &str) -> &'static str {
         "integration_side_widened" => {
             "Use a side the parent workflow admits, or omit the side to inherit it."
         }
+        "secret_undeclared" => "Use a secret key required by the parent workflow.",
+        "secret_side_widened" => {
+            "Use a secret side the parent workflow admits, or omit the side to inherit it."
+        }
         "program_directory_missing" => {
             "Create the directory the root's `programs` names, or remove the entry."
         }
@@ -1270,6 +1264,15 @@ fn tree_code_message(code: &str) -> &'static str {
         "slack_step_undeclared" => "Name a declared root step or finalizer in `slack.onStep`.",
         "slack_variable_unknown" => {
             "Use only `{{run.url}}`, `{{run.id}}` and `{{step}}` placeholders in Slack messages."
+        }
+        "runner_loss_after_without_abandon" => {
+            "Remove `runnerLoss.after` or set `runnerLoss.handling` to `abandon`."
+        }
+        "runner_loss_after_out_of_range" => {
+            "Set `runnerLoss.after` to a duration from 5 minutes to 7 days."
+        }
+        "runner_loss_abandon_with_wait" => {
+            "Set `runnerLoss.handling` to `keep` and remove `runnerLoss.after` for a tree with waits."
         }
         "workflow_not_in_tree" => {
             "Select workflow.yaml or a workflow file directly under the tree root."
@@ -3007,7 +3010,9 @@ impl StepRecords<'_> {
             StepStateKind::Cancelling => {
                 let detail = match observed {
                     Some(ObservedStepTransition::Cancelling { detail }) => {
-                        cancellation_reason(detail.code)
+                        crate::workflow::archived_presentation::archived_cancellation_reason(
+                            detail.code,
+                        )
                     }
                     _ => "cancellation accepted",
                 };
@@ -3016,7 +3021,9 @@ impl StepRecords<'_> {
             StepStateKind::Cancelled => {
                 let detail = match observed {
                     Some(ObservedStepTransition::Cancelled { detail }) => {
-                        cancellation_reason(detail.code)
+                        crate::workflow::archived_presentation::archived_cancellation_reason(
+                            detail.code,
+                        )
                     }
                     _ => "cancelled",
                 };
@@ -3435,7 +3442,8 @@ fn summary_step(
         }
         StepState::Cancelled { detail } => Some((
             "cancelled",
-            cancellation_reason(detail.code).to_owned(),
+            crate::workflow::archived_presentation::archived_cancellation_reason(detail.code)
+                .to_owned(),
             TokenRole::Blocked,
         )),
         StepState::Pending

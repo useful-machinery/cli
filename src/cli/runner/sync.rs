@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use anyhow::{Context, anyhow};
 use clap::Args;
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_runner::{
     AgentLoginProvider, AgentLoginReadiness, ControlError, CredentialMode, CredentialSource,
     DeclarationReadiness, Operation, ProviderReadiness, RequestFailure, Response,
 };
-use useful_support::{CredentialStatus, NextAction};
+use useful_support::{CredentialStatus, NextAction, utc_now};
 
 use super::super::{CommandFailure, CommandResult, JsonArgs, RunnerJson};
 
@@ -63,7 +64,7 @@ struct ProviderView<'a> {
 }
 
 impl<'a> ReadinessView<'a> {
-    fn of(readiness: &'a AgentLoginReadiness) -> Self {
+    fn of(readiness: &'a AgentLoginReadiness, now: OffsetDateTime) -> Self {
         Self {
             updated_at: &readiness.updated_at,
             providers: readiness
@@ -71,7 +72,7 @@ impl<'a> ReadinessView<'a> {
                 .iter()
                 .map(|entry| ProviderView {
                     readiness: entry,
-                    status: entry.credential_status(),
+                    status: entry.credential_status_at(now),
                 })
                 .collect(),
             declarations: &readiness.declarations,
@@ -105,6 +106,7 @@ impl Command {
             }
         };
         let readiness = &synced.readiness;
+        let now = utc_now();
         let mut stdout = io::stdout().lock();
         if self.output.json {
             serde_json::to_writer_pretty(
@@ -112,7 +114,7 @@ impl Command {
                 &SyncOutput {
                     schema_version: 1,
                     outcome: "synced",
-                    credentials: ReadinessView::of(readiness),
+                    credentials: ReadinessView::of(readiness, now),
                     unanswered_checks: &synced.unanswered_checks,
                     credential_mode: synced.credential_mode,
                 },
@@ -120,7 +122,7 @@ impl Command {
             .context("write credential readiness")?;
             writeln!(stdout).context("write credential readiness")?;
         } else {
-            write_readiness(&mut stdout, readiness, synced.credential_mode)
+            write_readiness(&mut stdout, readiness, synced.credential_mode, now)
                 .and_then(|()| {
                     write_unanswered_checks(
                         &mut stdout,
@@ -137,7 +139,7 @@ impl Command {
             if readiness
                 .providers
                 .iter()
-                .any(ProviderReadiness::fails_readiness)
+                .any(|entry| entry.fails_readiness(now))
                 || readiness
                     .declarations
                     .iter()
@@ -155,7 +157,7 @@ fn control_failure(error: ControlError) -> CommandFailure {
     match error {
         ControlError::RunnerBusy => CommandFailure::with_exit_code(
             anyhow!(
-                "Runner Serve did not finish credential setup because a run it holds is working (runner_busy); retry once every run it holds is waiting or has ended"
+                "Runner Serve did not finish credential setup because a running step holds a login the setup would change (runner_busy); the change is applied when that step ends, so retry then"
             ),
             ExitCode::Unavailable,
         ),
@@ -182,13 +184,14 @@ fn control_failure(error: ControlError) -> CommandFailure {
 /// as of, the run left out where the entry names none, for a login the
 /// runner installed or a token it was issued the generation, its
 /// runner state with the next action and the step it names, for a login with
-/// one, its last use and when, the time left out where the serving process
-/// states none, and, where the entry records one, where the provider's
+/// one, its last use, when, and the usage-limit reset time when reported,
+/// and, where the entry records one, where the provider's
 /// credential comes from in [`source_words`].
 pub(super) fn write_readiness(
     output: &mut impl Write,
     readiness: &AgentLoginReadiness,
     mode: Option<CredentialMode>,
+    now: OffsetDateTime,
 ) -> io::Result<()> {
     for entry in &readiness.providers {
         let label = format!("{} credential:", super::show::enum_json(entry.provider)?);
@@ -198,7 +201,7 @@ pub(super) fn write_readiness(
             .generation
             .map(|generation| format!(" (generation {generation})"))
             .unwrap_or_default();
-        let status = entry.credential_status();
+        let status = entry.credential_status_at(now);
         let step = if entry.provider.is_brokered() {
             grant_step(status, entry.provider)
         } else if mode == Some(CredentialMode::Host)
@@ -222,13 +225,18 @@ pub(super) fn write_readiness(
             }
             None => String::new(),
         };
+        let reset = entry
+            .resets_at
+            .as_deref()
+            .map(|at| format!(" · resets at {at}"))
+            .unwrap_or_default();
         let source = match entry.source {
             Some(source) => format!(" · source: {}", source_words(source)),
             None => String::new(),
         };
         writeln!(
             output,
-            "{label:23} {state}{as_of}{generation}, {}{last_use}{source}",
+            "{label:23} {state}{as_of}{generation}, {}{last_use}{reset}{source}",
             status.text(step.as_deref())
         )?;
     }
@@ -384,6 +392,7 @@ pub(super) fn runner_step(status: CredentialStatus, login: Option<Login<'_>>) ->
         NextAction::None
         | NextAction::ResolveRunnerConflict
         | NextAction::WaitForRunner
+        | NextAction::WaitForReset
         | NextAction::AuthorizeRunner
         | NextAction::Connect => None,
     }

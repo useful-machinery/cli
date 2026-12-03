@@ -9,14 +9,7 @@
     "sessionId": "rsn_01k0z6r1w8f4jy2m7q9v3x5abj",
     "pingIntervalSeconds": 10,
     "pongTimeoutSeconds": 30,
-    "leasePolicy": {
-      "schemaVersion": 2,
-      "forceStopAndReapBudgetMilliseconds": 5000,
-      "terminalReportDeliveryBudgetMilliseconds": 5000,
-      "renewalDeliveryBudgetMilliseconds": 5000,
-      "leaseDurationMilliseconds": 371000,
-      "fencingMarginMilliseconds": 11000
-    },
-    "registrationMode": "draining"
+    "registrationMode": "draining",
+    "assignmentAnswers": []
   }
 }

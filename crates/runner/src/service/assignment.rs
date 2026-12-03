@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use opentelemetry::KeyValue;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant as TokioInstant;
 
 use super::Sleeper;
 use super::artifact_delivery::{
@@ -21,7 +22,6 @@ use super::execution::{
     InfrastructureInterruption,
 };
 use super::history::{EventLog, LoggedEvent, RECENT_ASSIGNMENTS, Ring};
-use super::lease_clock::{LeaseClock, LeaseClockError, LeaseInstant, LeaseWaitCancellation};
 use super::run_inputs::{HttpRunInputBroker, PreparationDeadline, RunInputBroker, RunInputFailure};
 use super::source::{HttpSourceCredentialBroker, MaterializationFailure, SourceCredentialBroker};
 use super::tree_run::{
@@ -32,7 +32,7 @@ use super::workspace::{
     AssignmentRoot, AssignmentRootCreationError, CleanupResult, ProcessQuiescence, RetentionReason,
     WorkRootLease, WorkspaceDisposition,
 };
-use crate::agent_login::grant_token::AssignmentGrantTokens;
+use crate::agent_login::grant_token::{AssignmentGrantTokens, CloudWaits};
 use crate::control_protocol::{AssignmentCounts, CredentialMode, OverviewRecentAssignment};
 use crate::telemetry::{Event as TelemetryEvent, Outcome as TelemetryOutcome};
 #[cfg(test)]
@@ -40,40 +40,34 @@ use useful_execution::RUNNER_TERMINAL_FRAME_BYTES;
 use useful_execution::{
     AdmissionFailure, AdmissionFailureKind, AdmittedWorkflow, CancellationPolicy,
     CancellationReason, CancellationSource, CaptureCancellation, CloudGitCaptureProjection,
-    ConditionCapacityBounds, EnvironmentSnapshot, ExecutionContext, HarnessLoginObserver,
-    MAXIMUM_CANCELLATION_GRACE, MAXIMUM_ENCODED_OUTBOX_BYTES, MAXIMUM_PARALLEL_STEPS,
-    MINIMUM_CANCELLATION_GRACE, OrdinaryCancellationRequestResult, ResolvedInputs,
-    ResolvedWorkflow, RunnerDiskGate, SourceRevisionProvenance, ValidatedClaudeCodeInstallation,
-    ValidatedCodexInstallation, ValidatedPiInstallation, WorkflowCapacityBudget,
-    admit_runner_workflow, default_execution_policy_limits, valid_condition_capacity,
+    ConditionCapacityBounds, EnvironmentSnapshot, ExecutionContext, MAXIMUM_CANCELLATION_GRACE,
+    MAXIMUM_PARALLEL_STEPS, MINIMUM_CANCELLATION_GRACE, OrdinaryCancellationRequestResult,
+    ResolvedInputs, ResolvedWorkflow, RunnerDiskGate, SourceRevisionProvenance,
+    ValidatedClaudeCodeInstallation, ValidatedCodexInstallation, ValidatedPiInstallation,
+    WorkflowCapacityBudget, admit_runner_workflow, default_execution_policy_limits,
+    valid_condition_capacity,
 };
 use useful_runner_protocol::{
     AssignmentDecline, CancellationApplicationDisposition, CancellationMode, ContinuationOffer,
-    ExecutionLeaseGrant, ExecutionLeasePolicy, ExecutionSpecInvalidReason,
-    ExecutionSpecV1RunnerProjection, MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES,
-    MAXIMUM_ORDINARY_FRAME_BYTES, MAXIMUM_TERMINAL_FRAME_BYTES,
-    PrimaryWorkspaceSourceV1RunnerProjection, RunnerEnvelope, RunnerFrame, RunnerUnableReason,
-    SourceDisplaySnapshotV1RunnerProjection, WorkflowDefinitionSourceV1RunnerProjection,
-    encode_runner_frame, is_condition_evidence_workflow_event,
+    ExecutionSpecInvalidReason, ExecutionSpecV1RunnerProjection,
+    MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES, MAXIMUM_ORDINARY_FRAME_BYTES,
+    MAXIMUM_TERMINAL_FRAME_BYTES, PrimaryWorkspaceSourceV1RunnerProjection, RunnerEnvelope,
+    RunnerFrame, RunnerUnableReason, SourceDisplaySnapshotV1RunnerProjection,
+    WorkflowDefinitionSourceV1RunnerProjection, encode_runner_frame,
+    is_condition_evidence_workflow_event,
 };
 
 mod admission;
-mod causal_lease;
 mod commands;
 mod events;
 mod finalization;
-mod lease_authority;
-mod lease_loss;
 mod observation;
 mod outbox;
 mod overview;
 mod root_preparation;
 mod spec_validation;
 
-pub(super) use causal_lease::*;
 pub(super) use commands::*;
-pub(super) use lease_authority::*;
-pub(super) use lease_loss::*;
 pub(super) use observation::*;
 pub(super) use outbox::*;
 use overview::OfferFacts;
@@ -85,10 +79,6 @@ const MAXIMUM_RETAINED_DECISIONS: usize = 256;
 /// `capacity_unavailable`. Half the retained decisions, so each held assignment's decision
 /// is kept with room for as many settled ones.
 pub(super) const MAXIMUM_HELD_ASSIGNMENTS: usize = MAXIMUM_RETAINED_DECISIONS / 2;
-pub(super) const MAXIMUM_SERVICE_OBSERVATIONS: usize = 1_344;
-pub(super) const OBSERVATION_RESERVE_BASE: usize = 64;
-const FINAL_ACKNOWLEDGEMENT_GRACE: Duration = Duration::from_secs(10);
-const MINIMUM_RENEWAL_HEADROOM: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AssignmentOffer {
@@ -135,26 +125,21 @@ impl AssignmentRootPreparer for WorkRootLease {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WelcomePolicyFailure {
-    Invalid,
-    Changed,
+    InvalidAssignmentAnswers,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AssignmentManagerFailure {
     ConflictingOffer,
     DecisionCapacity,
-    LeaseClock,
 }
 
 struct RetainedDecision {
     offer: AssignmentOffer,
     response: AssignmentDecision,
     response_observation_id: Option<u64>,
-    causal_lease: Option<CausalLease>,
     start: Option<AssignmentStart>,
     start_authorization: Option<AssignmentStartAuthorization>,
-    renewals: BTreeMap<String, AssignmentRenewal>,
-    rejected_renewals: BTreeMap<String, AssignmentRenewal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -305,7 +290,6 @@ pub(super) enum PhaseEnd {
     Failed,
     Cancelled,
     TimedOut,
-    LeaseLost(LeaseLossReason),
 }
 
 impl PhaseEnd {
@@ -314,7 +298,7 @@ impl PhaseEnd {
             Self::Succeeded => TelemetryOutcome::Success,
             Self::Failed => TelemetryOutcome::Failure,
             Self::Cancelled => TelemetryOutcome::Cancelled,
-            Self::TimedOut | Self::LeaseLost(_) => TelemetryOutcome::Timeout,
+            Self::TimedOut => TelemetryOutcome::Timeout,
         }
     }
 
@@ -323,20 +307,7 @@ impl PhaseEnd {
             Self::Succeeded | Self::Cancelled => None,
             Self::Failed => Some("runner_phase_failed"),
             Self::TimedOut => Some("runner_phase_timeout"),
-            Self::LeaseLost(reason) => Some(reason.as_str()),
         }
-    }
-}
-
-pub(super) fn lease_clock_cause(error: LeaseClockError) -> &'static str {
-    match error {
-        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
-        LeaseClockError::UnsupportedPlatform => "lease_platform_unsupported",
-        LeaseClockError::ClockUnavailable => "lease_clock_unavailable",
-        LeaseClockError::TimerUnavailable => "lease_timer_unavailable",
-        LeaseClockError::TimerWaitFailed => "lease_timer_wait_failed",
-        LeaseClockError::ArithmeticOverflow => "lease_arithmetic_overflow",
-        LeaseClockError::IncompatibleInstant => "lease_incompatible_instant",
     }
 }
 
@@ -426,13 +397,6 @@ impl RunEvent {
         }
     }
 
-    fn lease_loss(&self, reason: LeaseLossReason) {
-        self.set(KeyValue::new(
-            crate::telemetry::attribute::LEASE_LOSS_REASON,
-            reason.as_str(),
-        ));
-    }
-
     // Opens `phase` as a child of the run, closing an open phase as
     // `success`. Does nothing once the run has ended or when it never began.
     pub(super) fn enter(&self, phase: RunPhase) {
@@ -460,26 +424,6 @@ impl RunEvent {
         }
     }
 
-    fn lease_clock_failure(&self, error: LeaseClockError, stage: &'static str) {
-        self.result("aborted");
-        for (key, value) in [
-            (
-                crate::telemetry::attribute::FAILURE_CAUSE_TYPE,
-                lease_clock_cause(error),
-            ),
-            (crate::telemetry::attribute::DIAGNOSTIC_STAGE, stage),
-            (
-                crate::telemetry::attribute::EXECUTOR_FAULT_REASON,
-                "runner_internal_failure",
-            ),
-        ] {
-            self.set(KeyValue::new(key, value));
-        }
-    }
-
-    // Names the decline the runner sends for this run: its type and reason, a
-    // diagnosed decline's stage and cause, and a refused tree's validation code and
-    // location kind, never its path or step.
     fn decline(&self, decline: &AssignmentDecline) {
         use crate::telemetry::attribute;
         let (decline_type, reason) = decline.protocol_type_and_reason();
@@ -491,8 +435,11 @@ impl RunEvent {
             self.set(KeyValue::new(attribute::PROTOCOL_DECLINE_REASON, reason));
         }
         if let Some((stage, cause)) = decline.diagnostic_stage_and_cause() {
-            self.set(KeyValue::new(attribute::DIAGNOSTIC_STAGE, stage));
-            self.set(KeyValue::new(attribute::PROTOCOL_DECLINE_CAUSE, cause));
+            self.set(KeyValue::new(attribute::DIAGNOSTIC_STAGE, stage.to_owned()));
+            self.set(KeyValue::new(
+                attribute::PROTOCOL_DECLINE_CAUSE,
+                cause.to_owned(),
+            ));
         }
         if let Some(facts) = decline.validation_facts() {
             self.set(KeyValue::new(
@@ -527,11 +474,6 @@ impl RunEvent {
     }
 
     /// Whether the run's record takes `cause` as the cause of its interruption.
-    pub(super) fn interrupted_for(&self, cause: &str) -> bool {
-        self.state().interruption_cause.as_deref() == Some(cause)
-    }
-
-    /// Keeps the outcome a tree run's root chose for the run's end; no record carries it.
     pub(super) fn chosen_outcome(&self, outcome: Option<String>) {
         self.state().chosen_outcome = outcome;
     }
@@ -589,21 +531,18 @@ pub(super) struct RunEnd {
 struct RunningAssignment {
     identity: AssignmentIdentity,
     cancellation: CancellationSource,
-    lease_loss: LeaseLoss,
-    cancellation_grace: Duration,
-    current_grant: ExecutionLeaseGrant,
-    causal_lease: CausalLease,
-    authority_updates: tokio::sync::watch::Sender<LeaseAuthority>,
+    assignment_stop: CaptureCancellation,
     start_authority: tokio::sync::watch::Sender<bool>,
     infrastructure_interruption: tokio::sync::watch::Sender<Option<InfrastructureInterruption>>,
+    record_shutdown_deadline: Option<tokio::sync::watch::Sender<Option<TokioInstant>>>,
     workflow_git: Option<WorkflowGitAuthority>,
     engine_terminal: Arc<AtomicBool>,
     workspace_release: Option<CleanupResult>,
     run_event: RunEvent,
-    /// The assignment's grant token files, held only to be dropped: they are
-    /// removed when the manager lets go of the running assignment, whatever
-    /// ends it.
-    _grant_tokens: Option<AssignmentGrantTokens>,
+    /// The assignment's grant token files, removed when the manager lets go
+    /// of the running assignment, whatever ends it.
+    grant_tokens: Option<AssignmentGrantTokens>,
+    cloud_waits: CloudWaits,
     /// Whether a tree run is working, as its loop tracks reports and continuations. Agent-login
     /// setup and the offer rule read it. A run on the embedded engine always works.
     activity: Option<Arc<RunActivity>>,
@@ -613,6 +552,17 @@ struct RunningAssignment {
 }
 
 impl RunningAssignment {
+    fn interrupt_for_shutdown(&self, interruption: InfrastructureInterruption) {
+        self.infrastructure_interruption.send_modify(|current| {
+            if *current != Some(InfrastructureInterruption::AuthorityWithdrawn) {
+                *current = Some(interruption);
+            }
+        });
+        if let Some(tokens) = &self.grant_tokens {
+            tokens.stop_waiting();
+        }
+    }
+
     /// Whether the run reported a wait, which its end carries on; never for a run on the
     /// embedded engine.
     fn reported_wait(&self) -> bool {
@@ -818,8 +768,6 @@ pub(super) enum ManagerEvent {
     Finished {
         assignment_id: String,
         final_observation_id: Option<u64>,
-        final_delivery_deadline: Option<LeaseInstant>,
-        lease_clock_failed: bool,
         fenced: bool,
         retained_root: Option<Box<AssignmentRoot>>,
         quiescence: ProcessQuiescence,
@@ -834,10 +782,6 @@ pub(super) enum ManagerEvent {
     CleanupFinished {
         assignment_id: String,
         result: CleanupResult,
-    },
-    LeaseClockFailed {
-        assignment_id: String,
-        error: LeaseClockError,
     },
 }
 
@@ -871,9 +815,6 @@ struct AdmissionRuntime {
     /// What each `useful` command of the admission's tree run builds its environment from
     /// when it starts: the process environment until the admission's offer replaces it.
     command_environment: crate::agent_login::CommandEnvironment,
-    /// What notes how the provider answered each use of a login the
-    /// admission's offer added.
-    harness_login_observer: Option<Arc<dyn HarnessLoginObserver>>,
     execution_version: Arc<str>,
     outbox: ObservationOutbox,
     guard_processes: bool,
@@ -957,10 +898,6 @@ impl AdmissionRuntime {
                 self.claude_code_installation.as_ref(),
                 self.codex_installation.as_ref(),
             )?;
-            let context = match &self.harness_login_observer {
-                Some(observer) => context.with_harness_login_observer(Arc::clone(observer)),
-                None => context,
-            };
             let context = match self.command_environment.step_resolver() {
                 Some(resolver) => context.with_step_credentials(resolver),
                 None => context,
@@ -969,8 +906,7 @@ impl AdmissionRuntime {
             let transition_budget = self.outbox.reserve(
                 usize::try_from(carried.selected_maximum_transitions)
                     .map_err(|_| environment_unavailable())?,
-                carried.encoded_outbox_bytes,
-            )?;
+            );
             let admitted = admit_runner_workflow(workflow, inputs, context)
                 .map_err(|failure| admission_decline(failure, cloud_git_capture))?;
             authority.ensure_current()?;
@@ -1007,16 +943,17 @@ impl AdmissionRuntime {
     ) -> Result<AcceptedAssignment, Box<(AssignmentRoot, AssignmentDecline)>> {
         let carried = &offer.execution_spec.capacity;
         let transition_budget = authority.ensure_current().and_then(|()| {
-            self.outbox.reserve(
-                usize::try_from(carried.selected_maximum_transitions)
-                    .map_err(|_| environment_unavailable())?,
-                carried.encoded_outbox_bytes,
-            )
+            usize::try_from(carried.selected_maximum_transitions)
+                .map(|transitions| self.outbox.reserve(transitions))
+                .map_err(|_| environment_unavailable())
         });
         let transition_budget = match transition_budget {
             Ok(budget) => budget,
             Err(decline) => return Err(Box::new((root, decline))),
         };
+        if let Some(resolver) = self.command_environment.step_resolver() {
+            tree.activity().track_step_credentials(resolver);
+        }
         let workflow_git = root.workflow_git();
         self.accept(
             offer,
@@ -1159,6 +1096,9 @@ impl AssignmentDependencies {
         );
         let tree_broker = HttpTreeBroker::new(target.clone(), boot_id);
         let record_broker = HttpRecordBroker::new(target, boot_id);
+        let tree_run = TreeRunDependencies::new(Some(Arc::new(tree_broker)))
+            .with_record_broker(Arc::new(record_broker))
+            .with_children_lock(work_root.children_lock_path());
         Self::new(
             work_root,
             sleeper,
@@ -1168,10 +1108,7 @@ impl AssignmentDependencies {
             Some(recorder),
             true,
         )
-        .with_tree_run(
-            TreeRunDependencies::new(Some(Arc::new(tree_broker)))
-                .with_record_broker(Arc::new(record_broker)),
-        )
+        .with_tree_run(tree_run)
     }
 
     fn production_brokers(
@@ -1215,14 +1152,12 @@ pub(super) struct AssignmentManager {
     /// without protected state.
     grant_token_refresh: Option<GrantTokenRefreshing>,
     execution_version: Arc<str>,
-    lease_clock: LeaseClock,
     sleeper: Arc<dyn Sleeper>,
     source_broker: Option<Arc<dyn SourceCredentialBroker>>,
     input_broker: Option<Arc<dyn RunInputBroker>>,
     tree_run: TreeRunDependencies,
     recorder: Option<Arc<crate::telemetry::Recorder>>,
-    /// The log of the runner's own events the manager records a lost grant of time and an
-    /// accepted continuation in; its outbox records in it too.
+    /// The log of the runner's own events, including accepted continuations and outbox refusals.
     pub(in crate::service) runner_events: Arc<EventLog>,
     runner_id: String,
     /// The disk monitor's published reading, copied by the offer rule and never read from
@@ -1235,7 +1170,6 @@ pub(super) struct AssignmentManager {
     /// The assignments whose `runner.run` record ended most recently, which the overview
     /// lists once they are held no longer.
     recent_assignments: Ring<OverviewRecentAssignment>,
-    lease_policy: Option<ExecutionLeasePolicy>,
     /// The assignments the runner holds, by assignment ID.
     held: BTreeMap<String, HeldAssignment>,
     holds: u64,
@@ -1250,11 +1184,13 @@ pub(super) struct AssignmentManager {
     events: mpsc::UnboundedReceiver<ManagerEvent>,
     event_sender: mpsc::UnboundedSender<ManagerEvent>,
     shutting_down: bool,
-    shutdown_cleanup_deadline: Option<LeaseInstant>,
-    lease_clock_failed: bool,
-    lease_clock_failure_report: Option<u64>,
+    authority_shutdown: bool,
+    stop_within: Duration,
+    stop_at: Option<Instant>,
+    stopping_notice_pending: bool,
+    shutdown_cleanup_deadline: Option<TokioInstant>,
     cleanup_failed: bool,
-    cleanup_failure_report: Option<u64>,
+    cleanup_failure_reports: BTreeMap<u64, String>,
     quiescence_failure: Option<Vec<String>>,
     deferred_successor: Option<AssignmentOffer>,
     deferred_offer_failure: Option<AssignmentManagerFailure>,
@@ -1403,6 +1339,7 @@ impl Drop for AssignmentManager {
 
 #[cfg(test)]
 pub(super) mod test_support {
+    pub(in crate::service) use super::tests::wait_for_terminal;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
@@ -1413,15 +1350,10 @@ pub(super) mod test_support {
     };
     use super::*;
 
-    pub(in crate::service) fn manager(
-        config: &Config,
-        boot_id: String,
-        lease_clock: LeaseClock,
-    ) -> AssignmentManager {
+    pub(in crate::service) fn manager(config: &Config, boot_id: String) -> AssignmentManager {
         manager_with_dependencies(
             config,
             boot_id,
-            lease_clock,
             super::super::test_support::fixture_sleeper(),
             None,
             None,
@@ -1432,7 +1364,6 @@ pub(super) mod test_support {
     pub(in crate::service) fn manager_with_dependencies(
         config: &Config,
         boot_id: String,
-        lease_clock: LeaseClock,
         sleeper: Arc<dyn Sleeper>,
         recorder: Option<Arc<crate::telemetry::Recorder>>,
         source_broker: Option<Arc<dyn SourceCredentialBroker>>,
@@ -1462,268 +1393,14 @@ pub(super) mod test_support {
             recorder,
             guard_processes,
         );
-        AssignmentManager::new(config, lease_clock, dependencies)
+        AssignmentManager::new(config, dependencies)
     }
 
-    pub(in crate::service) struct RenewalTimingFixture {
-        clock: LeaseClock,
-        control: super::super::lease_clock::ControlledLeaseClock,
-        /// The clock's timer requests, which only the fixture that made the clock observes.
-        waits: Option<
-            tokio::sync::mpsc::UnboundedReceiver<(
-                Duration,
-                super::super::lease_clock::LeaseTimerRelease,
-            )>,
-        >,
-        bases: FixtureLeaseBases,
-        authority: tokio::sync::watch::Receiver<LeaseAuthority>,
-        causal_lease: CausalLease,
-        cancellation: CancellationSource,
-        lease_loss: LeaseLoss,
-        identity: AssignmentIdentity,
-        initial_cancellation_headroom: Duration,
-    }
-
-    /// When a renewal fixture's first lease was based and its renewal requested, and how
-    /// long ago that request was made.
-    #[derive(Clone, Copy)]
-    struct FixtureLeaseBases {
-        initial: LeaseInstant,
-        renewal: LeaseInstant,
-        elapsed_since_request: Duration,
-    }
-
-    impl RenewalTimingFixture {
-        pub(in crate::service) async fn start_execution_supervisor(
-            &mut self,
-        ) -> super::super::execution::test_support::LiveLeaseExecution {
-            let execution = super::super::execution::test_support::supervise_assignment_lease(
-                self.clock.clone(),
-                self.authority.clone(),
-                self.causal_lease.clone(),
-                self.cancellation.clone(),
-                self.lease_loss.clone(),
-                self.identity.assignment_id.clone(),
-                self.identity.attempt_id.clone(),
-            );
-            let waits = self
-                .waits
-                .as_mut()
-                .expect("only the fixture that made the lease clock observes its timers");
-            let (renewal_wait, renewal_release) =
-                super::super::test_support::with_watchdog(waits.recv())
-                    .await
-                    .expect("initial renewal timer was not armed")
-                    .expect("controlled lease clock closed before initial renewal timer");
-            assert_eq!(renewal_wait, Duration::ZERO);
-            renewal_release.release();
-            let (cancellation_wait, _cancellation_release) =
-                super::super::test_support::with_watchdog(waits.recv())
-                    .await
-                    .expect("initial cancellation timer was not armed")
-                    .expect("controlled lease clock closed before initial cancellation timer");
-            assert_eq!(cancellation_wait, self.initial_cancellation_headroom);
-            execution
-        }
-
-        pub(in crate::service) async fn wait_until_execution_observes_renewal(&mut self) {
-            // A renewal applied late in the window can leave the renewed authority's
-            // request already due, whose timer the controlled clock arms at zero.
-            let renewal_request = self.authority.borrow().renewal_request;
-            let now = self.clock.now().expect("read fixture lease clock");
-            let expected = match renewal_request
-                .checked_cmp(now)
-                .expect("compare fixture lease instants")
-            {
-                std::cmp::Ordering::Greater => renewal_request
-                    .checked_duration_since(now)
-                    .expect("measure renewed authority request"),
-                std::cmp::Ordering::Equal | std::cmp::Ordering::Less => Duration::ZERO,
-            };
-            let (renewal_wait, _renewal_release) = super::super::test_support::with_watchdog(
-                self.waits
-                    .as_mut()
-                    .expect("only the fixture that made the lease clock observes its timers")
-                    .recv(),
-            )
-            .await
-            .expect("renewed authority timer was not armed")
-            .expect("controlled lease clock closed before renewed authority timer");
-            assert_eq!(renewal_wait, expected);
-        }
-
-        pub(in crate::service) fn advance(&self, duration: Duration) {
-            self.control.advance(duration);
-        }
-
-        pub(in crate::service) fn authority_sequence(&self) -> u64 {
-            self.authority.borrow().sequence
-        }
-
-        pub(in crate::service) fn cancellation_headroom(&self) -> Option<Duration> {
-            self.authority
-                .borrow()
-                .cancellation_start
-                .checked_duration_since(self.clock.now().ok()?)
-                .ok()
-        }
-
-        pub(in crate::service) fn cancellation_started(&self) -> bool {
-            self.cancellation.cancellation_reason().is_some()
-        }
-    }
-
-    /// Installs `offer` as a running assignment whose renewal was requested at the initial
-    /// authority's `renewal_request` and whose clock stands one second before its
-    /// `cancellation_start`, so a renewal applied now has one second to spare.
-    pub(in crate::service) fn install_running_renewal_fixture(
+    /// Installs a running assignment without spawning a job.
+    pub(in crate::service) fn install_running_fixture(
         manager: &mut AssignmentManager,
         offer: AssignmentOffer,
-    ) -> RenewalTimingFixture {
-        install_running_renewal_fixture_after_request(manager, offer, |remainder| {
-            remainder
-                .checked_sub(Duration::from_secs(1))
-                .expect("fixture headroom fits the renewal remainder")
-        })
-    }
-
-    /// Installs `offer` as a running assignment whose renewal was requested at the initial
-    /// authority's `renewal_request` and whose clock still stands at that request, so the
-    /// grant a renewal applies now is not yet due for renewal itself.
-    pub(in crate::service) fn install_running_renewal_fixture_at_request(
-        manager: &mut AssignmentManager,
-        offer: AssignmentOffer,
-    ) -> RenewalTimingFixture {
-        install_running_renewal_fixture_after_request(manager, offer, |_| Duration::ZERO)
-    }
-
-    /// Installs `offer` as a running assignment beside the one `beside` installed, on the
-    /// same controlled lease clock and with the same lease timing, so a test can hold two
-    /// running assignments on one manager.
-    pub(in crate::service) fn install_running_renewal_fixture_beside(
-        manager: &mut AssignmentManager,
-        offer: AssignmentOffer,
-        beside: &RenewalTimingFixture,
-    ) -> RenewalTimingFixture {
-        install_running_assignment(
-            manager,
-            offer,
-            beside.clock.clone(),
-            beside.control.clone(),
-            None,
-            beside.bases,
-        )
-    }
-
-    fn renewal_fixture_policy() -> ExecutionLeasePolicy {
-        ExecutionLeasePolicy {
-            schema_version: 2,
-            force_stop_and_reap_budget_milliseconds: 5000,
-            terminal_report_delivery_budget_milliseconds: 5000,
-            renewal_delivery_budget_milliseconds: 5000,
-            lease_duration_milliseconds: 371_000,
-            fencing_margin_milliseconds: 11_000,
-        }
-    }
-
-    fn fixture_cancellation_grace(offer: &AssignmentOffer) -> Duration {
-        Duration::from_secs(
-            offer
-                .execution_spec
-                .execution_limits
-                .cancellation_grace_seconds,
-        )
-    }
-
-    /// Installs `offer` as a running assignment whose renewal was requested at the initial
-    /// authority's `renewal_request`, with the clock advanced past that request by what
-    /// `elapsed_since_request` answers for the remainder before `cancellation_start`.
-    fn install_running_renewal_fixture_after_request(
-        manager: &mut AssignmentManager,
-        offer: AssignmentOffer,
-        elapsed_since_request: impl FnOnce(Duration) -> Duration,
-    ) -> RenewalTimingFixture {
-        let (clock, control, waits) = super::super::lease_clock::controlled_lease_clock();
-        manager.lease_clock = clock.clone();
-        let initial = clock.now().expect("read fixture lease clock");
-        let initial_authority = LeaseAuthority::derive(
-            1,
-            initial,
-            &renewal_fixture_policy(),
-            fixture_cancellation_grace(&offer),
-        )
-        .expect("derive initial fixture authority");
-        control.advance(
-            initial_authority
-                .renewal_request
-                .checked_duration_since(initial)
-                .expect("measure fixture renewal schedule"),
-        );
-        let renewal = clock.now().expect("read fixture renewal basis");
-        let elapsed_since_request = elapsed_since_request(
-            initial_authority
-                .cancellation_start
-                .checked_duration_since(renewal)
-                .expect("measure fixture renewal remainder"),
-        );
-        control.advance(elapsed_since_request);
-        install_running_assignment(
-            manager,
-            offer,
-            clock,
-            control,
-            Some(waits),
-            FixtureLeaseBases {
-                initial,
-                renewal,
-                elapsed_since_request,
-            },
-        )
-    }
-
-    fn install_running_assignment(
-        manager: &mut AssignmentManager,
-        offer: AssignmentOffer,
-        clock: LeaseClock,
-        control: super::super::lease_clock::ControlledLeaseClock,
-        waits: Option<
-            tokio::sync::mpsc::UnboundedReceiver<(
-                Duration,
-                super::super::lease_clock::LeaseTimerRelease,
-            )>,
-        >,
-        bases: FixtureLeaseBases,
-    ) -> RenewalTimingFixture {
-        let policy = renewal_fixture_policy();
-        manager
-            .retain_lease_policy(&policy)
-            .expect("retain fixture lease policy");
-        let cancellation_grace = fixture_cancellation_grace(&offer);
-        let initial_authority =
-            LeaseAuthority::derive(1, bases.initial, &policy, cancellation_grace)
-                .expect("derive initial fixture authority");
-        let causal_lease = CausalLease::new(bases.initial);
-        {
-            let mut state = causal_lease.lock();
-            state.bases.insert(2, bases.renewal);
-            // Outbox ids start at 1, so the request has left the outbox and may be asked
-            // again; no acknowledgement of it is recorded.
-            state.renewal_requests.insert(
-                2,
-                RenewalRequest {
-                    observation_id: 0,
-                    enqueued_at: bases.renewal,
-                    acknowledged: false,
-                },
-            );
-        }
-        let remaining = initial_authority
-            .cancellation_start
-            .checked_duration_since(bases.renewal)
-            .expect("measure fixture cancellation headroom");
-        let initial_cancellation_headroom = remaining
-            .checked_sub(bases.elapsed_since_request)
-            .expect("fixture delay remains before cancellation");
+    ) -> CancellationSource {
         let identity = AssignmentIdentity::from_offer(&offer);
         manager.keep_offer_facts(&offer);
         let response = AssignmentDecision::Accepted {
@@ -1737,64 +1414,36 @@ pub(super) mod test_support {
             run_id: offer.run_id.clone(),
             attempt_id: offer.attempt_id.clone(),
             execution_spec_id: offer.execution_spec.execution_spec_id.clone(),
-            lease: ExecutionLeaseGrant { sequence: 1 },
         };
         manager.decisions.push_back(RetainedDecision {
             offer,
             response,
             response_observation_id: None,
-            causal_lease: Some(causal_lease.clone()),
             start: Some(start),
             start_authorization: None,
-            renewals: BTreeMap::new(),
-            rejected_renewals: BTreeMap::new(),
         });
         let cancellation = CancellationSource::new();
         let run_event = RunEvent::default();
-        let lease_loss = LeaseLoss::new(cancellation.clone(), run_event.clone());
-        let (authority_updates, authority) = tokio::sync::watch::channel(initial_authority);
         let (start_authority, _start_authority) = tokio::sync::watch::channel(true);
         let (infrastructure_interruption, _infrastructure_interruption) =
             tokio::sync::watch::channel(None);
-        let broker = manager
-            .source_broker
-            .clone()
-            .expect("fixture assignment source broker");
-        let workflow_git = super::super::workflow_git::test_support::lease_authority_fixture(
-            &identity.assignment_id,
-            broker,
-            Arc::clone(&manager.sleeper),
-        );
         manager.hold(HeldAssignment::Running(Box::new(RunningAssignment {
-            identity: identity.clone(),
+            identity,
             cancellation: cancellation.clone(),
-            lease_loss: lease_loss.clone(),
-            cancellation_grace,
-            current_grant: ExecutionLeaseGrant { sequence: 1 },
-            causal_lease: causal_lease.clone(),
-            authority_updates,
+            assignment_stop: CaptureCancellation::default(),
             start_authority,
             infrastructure_interruption,
-            workflow_git: Some(workflow_git),
+            record_shutdown_deadline: None,
+            workflow_git: None,
             engine_terminal: Arc::new(AtomicBool::new(false)),
             workspace_release: None,
             run_event,
-            _grant_tokens: None,
+            grant_tokens: None,
+            cloud_waits: CloudWaits::default(),
             activity: None,
             view: None,
         })));
-        RenewalTimingFixture {
-            clock,
-            control,
-            waits,
-            bases,
-            authority,
-            causal_lease,
-            cancellation,
-            lease_loss,
-            identity,
-            initial_cancellation_headroom,
-        }
+        cancellation
     }
 
     /// Gives the installed running assignment `assignment_id` the activity of a tree run,
@@ -1845,21 +1494,6 @@ pub(super) mod test_support {
         !manager.releasing_any()
     }
 
-    pub(in crate::service) fn enqueue_lease_clock_failure_report(manager: &mut AssignmentManager) {
-        let final_observation_id = manager
-            .outbox
-            .enqueue(AssignmentObservation::Execution {
-                assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                report: ExecutionReport::Aborted {
-                    last_execution_event_sequence: 40,
-                    reason: "runner_internal_failure".to_owned(),
-                },
-            })
-            .expect("enqueue fixture lease clock failure report");
-        manager.begin_lease_clock_failure_reporting(final_observation_id);
-    }
-
     pub(in crate::service) fn enqueue_transitions(manager: &AssignmentManager, count: u64) {
         for sequence in 1..=count {
             manager
@@ -1867,6 +1501,7 @@ pub(super) mod test_support {
                 .enqueue(AssignmentObservation::Execution {
                     assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
                     attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                    occurred_at: "2026-07-23T00:00:00Z".to_owned(),
                     report: ExecutionReport::Transition {
                         diagnostic: None,
                         execution_event_sequence: sequence,
@@ -1887,11 +1522,35 @@ pub(super) mod test_support {
     }
 
     pub(in crate::service) fn enqueue_finalization_terminal(manager: &AssignmentManager) {
+        enqueue_fixture_terminal(
+            manager,
+            "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
+        );
+    }
+
+    pub(in crate::service) fn report_fixture_terminal(
+        manager: &mut AssignmentManager,
+        offer: &AssignmentOffer,
+    ) {
+        enqueue_fixture_terminal(manager, &offer.assignment_id, &offer.attempt_id);
+        manager.report(ReportingAssignment {
+            identity: AssignmentIdentity::from_offer(offer),
+            reported_wait: true,
+        });
+    }
+
+    fn enqueue_fixture_terminal(
+        manager: &AssignmentManager,
+        assignment_id: &str,
+        attempt_id: &str,
+    ) {
         manager
             .outbox
             .enqueue(AssignmentObservation::Execution {
-                assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                assignment_id: assignment_id.to_owned(),
+                attempt_id: attempt_id.to_owned(),
+                occurred_at: "2026-07-23T00:00:00Z".to_owned(),
                 report: ExecutionReport::Finished {
                     diagnostic: None,
                     final_execution_event_sequence: 1,
@@ -2158,22 +1817,8 @@ pub(super) mod test_support {
             true,
         )
         .with_tree_run(tree_run);
-        let mut manager = AssignmentManager::new(
-            config,
-            super::super::lease_clock::fixture_lease_clock(),
-            dependencies,
-        );
+        let mut manager = AssignmentManager::new(config, dependencies);
         manager.environment = environment;
-        manager
-            .retain_lease_policy(&ExecutionLeasePolicy {
-                schema_version: 2,
-                force_stop_and_reap_budget_milliseconds: 5000,
-                terminal_report_delivery_budget_milliseconds: 5000,
-                renewal_delivery_budget_milliseconds: 5000,
-                lease_duration_milliseconds: 371_000,
-                fencing_margin_milliseconds: 11_000,
-            })
-            .unwrap();
         manager
     }
 
@@ -2315,7 +1960,7 @@ pub(super) mod test_support {
             .unwrap()
     }
 
-    /// Starts the accepted `offer` with its first lease and authorizes execution.
+    /// Starts the accepted `offer` and authorizes execution.
     pub(in crate::service) fn start_offered(
         manager: &mut AssignmentManager,
         offer: &AssignmentOffer,
@@ -2344,7 +1989,6 @@ pub(super) mod test_support {
                 run_id: offer.run_id.clone(),
                 attempt_id: offer.attempt_id.clone(),
                 execution_spec_id: offer.execution_spec.execution_spec_id.clone(),
-                lease: ExecutionLeaseGrant { sequence: 1 },
             })
             .unwrap()
             .expect("a valid start dispatches execution");
@@ -2394,94 +2038,6 @@ pub(super) mod test_support {
         manager.cleanup_failed
     }
 
-    /// Replaces the manager's lease clock with one whose time passes only as the returned
-    /// control advances it or as each of its timers is released through the returned
-    /// requests.
-    pub(in crate::service) fn control_lease_clock(
-        manager: &mut AssignmentManager,
-    ) -> (
-        super::super::lease_clock::ControlledLeaseClock,
-        tokio::sync::mpsc::UnboundedReceiver<(
-            Duration,
-            super::super::lease_clock::LeaseTimerRelease,
-        )>,
-    ) {
-        let (clock, control, waits) = super::super::lease_clock::controlled_lease_clock();
-        manager.lease_clock = clock;
-        (control, waits)
-    }
-
-    /// Puts `manager` on a lease clock whose time passes only as the returned control
-    /// advances it, the runner's own short waits (its containment polls) passing at once.
-    pub(in crate::service) fn hold_lease_time(
-        manager: &mut AssignmentManager,
-    ) -> super::super::lease_clock::ControlledLeaseClock {
-        let (control, mut timers) = control_lease_clock(manager);
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Some((duration, release)) = timers.recv().await {
-                if duration <= Duration::from_secs(1) {
-                    release.release();
-                } else {
-                    held.push(release);
-                }
-            }
-        });
-        control
-    }
-
-    /// Requests the next lease of the running `offer` as its lease supervision does when
-    /// the renewal falls due, at the lease clock's time, queuing the request for Cloud,
-    /// and returns the sequence of the lease it holds.
-    pub(in crate::service) fn request_lease_renewal(
-        manager: &mut AssignmentManager,
-        offer: &AssignmentOffer,
-    ) -> u64 {
-        let running = manager
-            .running(&offer.assignment_id)
-            .expect("the renewed assignment runs");
-        let sequence = running.current_grant.sequence;
-        let retry_interval = running.authority_updates.borrow().renewal_retry_interval;
-        running
-            .causal_lease
-            .request_renewal(
-                sequence,
-                retry_interval,
-                &offer.assignment_id,
-                &offer.attempt_id,
-                &manager.lease_clock,
-                &manager.outbox,
-            )
-            .expect("request the lease renewal");
-        sequence
-    }
-
-    /// Requests the next lease of the running `offer` (`request_lease_renewal`), then
-    /// applies Cloud's renewal of it under the effect `effect_id`, returning the renewal's
-    /// disposition.
-    pub(in crate::service) fn renew_lease(
-        manager: &mut AssignmentManager,
-        offer: &AssignmentOffer,
-        effect_id: &str,
-    ) -> &'static str {
-        let sequence = request_lease_renewal(manager, offer);
-        manager
-            .handle_renewal(AssignmentRenewal {
-                effect_id: effect_id.to_owned(),
-                assignment_id: offer.assignment_id.clone(),
-                run_id: offer.run_id.clone(),
-                attempt_id: offer.attempt_id.clone(),
-                lease: ExecutionLeaseGrant {
-                    sequence: sequence + 1,
-                },
-            })
-            .expect("apply the lease renewal")
-            .disposition
-            .as_str()
-    }
-
-    /// The execution reports queued, in order, with their observation IDs: those of
-    /// `assignment_id` alone, or every assignment's with none.
     fn queued_reports(
         manager: &mut AssignmentManager,
         assignment_id: Option<&str>,
@@ -2510,7 +2066,7 @@ pub(super) mod test_support {
         assignment_id: &str,
     ) -> Vec<ExecutionReport> {
         manager.drain_events();
-        queued_reports(manager, Some(assignment_id), MAXIMUM_SERVICE_OBSERVATIONS)
+        queued_reports(manager, Some(assignment_id), usize::MAX)
             .into_iter()
             .map(|(_, report)| report)
             .collect()
@@ -2551,7 +2107,7 @@ pub(super) mod test_support {
     ) -> Vec<ExecutionReport> {
         wait_until_ended(manager, assignment_id).await;
         let mut reports = Vec::new();
-        for (id, report) in queued_reports(manager, assignment_id, MAXIMUM_SERVICE_OBSERVATIONS) {
+        for (id, report) in queued_reports(manager, assignment_id, usize::MAX) {
             if report.is_terminal() {
                 manager.acknowledge_observation(id);
             }
@@ -2568,7 +2124,7 @@ pub(super) mod test_support {
             !manager.held.iter().any(|(held_id, held)| {
                 matches!(held, HeldAssignment::Running(_))
                     && assignment_id.is_none_or(|assignment_id| held_id == assignment_id)
-            }) && queued_reports(manager, assignment_id, MAXIMUM_SERVICE_OBSERVATIONS)
+            }) && queued_reports(manager, assignment_id, usize::MAX)
                 .iter()
                 .any(|(_, report)| report.is_terminal())
         })
@@ -2724,16 +2280,6 @@ fn build_execution_context(
         Some(installation) => context.with_codex_installation(installation.clone()),
         None => context,
     })
-}
-
-fn revoke_authority(running: &mut RunningAssignment, reason: LeaseLossReason) {
-    if let Some(workflow_git) = &running.workflow_git {
-        disable_workflow_git_off_thread(workflow_git);
-    }
-    running.lease_loss.lose(reason);
-    running.authority_updates.send_modify(|authority| {
-        authority.revoked = true;
-    });
 }
 
 fn disable_workflow_git_off_thread(workflow_git: &WorkflowGitAuthority) {
@@ -2999,7 +2545,7 @@ fn io_error_kind(error: &std::io::Error) -> &'static str {
     }
 }
 
-fn materialization_failure_name(failure: MaterializationFailure) -> &'static str {
+pub(super) fn materialization_failure_name(failure: MaterializationFailure) -> &'static str {
     match failure {
         MaterializationFailure::ProviderUnavailable => "provider_unavailable",
         MaterializationFailure::RepositoryUnavailable => "repository_unavailable",

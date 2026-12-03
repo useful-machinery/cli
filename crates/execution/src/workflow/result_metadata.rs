@@ -9,11 +9,9 @@ use serde_json::Value;
 
 use useful_support::{is_diagnostic_slug, valid_typed_id, valid_url_safe_name};
 
-use super::MAXIMUM_PARALLEL_STEPS;
 use super::document::FailurePolicy;
 use super::evidence::{
-    CancellationDetail, FailureDetail, NodeDetail, NonExecutionCode, PrimaryIssueDetail,
-    PrimaryIssueState,
+    FailureCode, FailureDetail, NodeDetail, NonExecutionCode, PrimaryIssueDetail, PrimaryIssueState,
 };
 use super::force_abort_evidence::{
     finalization_cancellation_matches_force_phase, finalization_node_cancellation_matches,
@@ -33,14 +31,15 @@ use super::schema_common::{
     is_canonical_absolute_path, is_canonical_relative_path, is_identifier, is_lowercase_hex,
     parse_canonical_utc_timestamp,
 };
+use super::{MAXIMUM_PARALLEL_STEPS, MAXIMUM_WORKFLOW_NODES};
 
-const MAXIMUM_STEPS: usize = 256;
 use super::artifact_limits::{MAXIMUM_CARRIERS, MAXIMUM_EXPORTS};
 pub(super) const MAXIMUM_EXPORT_MEDIA_TYPE_JSON_BYTES: u64 = MAXIMUM_EXPORTS as u64 * 128 * 12;
 // Durable capture reserves the live run byte budget independently for stdout and
 // stderr. Base64 expands their aggregate and may add one padded quartet per stream.
 pub(super) const MAXIMUM_ENCODED_RETAINED_STREAM_BYTES: u64 = 2
-    * (super::MAXIMUM_RETAINED_STREAM_BYTES_PER_RUN.div_ceil(3) * 4 + 2 * MAXIMUM_STEPS as u64 * 4);
+    * (super::MAXIMUM_RETAINED_STREAM_BYTES_PER_RUN.div_ceil(3) * 4
+        + 2 * MAXIMUM_WORKFLOW_NODES as u64 * 4);
 pub(crate) const MAXIMUM_RESULT_JSON_BYTES: u64 = super::capacity::MAXIMUM_PORTABLE_RESULT_BYTES;
 const SHA256_ALGORITHM: &str = "sha256";
 const BASE64_ENCODING: &str = "base64";
@@ -335,7 +334,7 @@ pub(crate) fn validate_with_invariant(result: &WorkflowResultV1) -> Result<(), R
                 .finalization
                 .as_ref()
                 .map_or(0, |finalization| finalization.finalizers.len())
-            > MAXIMUM_STEPS
+            > MAXIMUM_WORKFLOW_NODES
         || result.exports.len() > MAXIMUM_EXPORTS
     {
         return Err(RunResultInvariant::ResultStructure);
@@ -347,6 +346,7 @@ pub(crate) fn validate_with_invariant(result: &WorkflowResultV1) -> Result<(), R
         &result.workflow.provenance,
         WorkflowNodeRoleV1::Step,
         maximum_stream_bytes,
+        result.continuation.as_ref(),
         &mut ids,
     )
     .map_err(|_| RunResultInvariant::StepMetadata)?;
@@ -356,6 +356,7 @@ pub(crate) fn validate_with_invariant(result: &WorkflowResultV1) -> Result<(), R
             &result.workflow.provenance,
             WorkflowNodeRoleV1::Finalizer,
             maximum_stream_bytes,
+            None,
             &mut ids,
         )
         .map_err(|_| RunResultInvariant::FinalizationMetadata)?;
@@ -523,32 +524,44 @@ pub(super) fn matches_partition_steps<'a>(
 }
 
 pub(super) fn validate_continuation_record(record: &ContinuationRecordV1) -> bool {
-    let mut requested = BTreeSet::new();
     let mut partition = BTreeSet::new();
-    let mut rebuilt = BTreeSet::new();
-    if record.request.from_steps.is_empty()
-        || record.request.from_steps != record.from_steps
-        || record
-            .from_steps
+    let unique_members = |steps: &[String], partition: &BTreeSet<&str>| {
+        let mut seen = BTreeSet::new();
+        steps
             .iter()
-            .any(|id| !is_identifier(id) || !requested.insert(id.as_str()))
-        || record
-            .reexecuted_steps
-            .iter()
-            .any(|id| !is_identifier(id) || !partition.insert(id.as_str()))
-        || !requested.is_subset(&partition)
-        || record
-            .rebuilt_workspaces
-            .iter()
-            .any(|id| !partition.contains(id.as_str()) || !rebuilt.insert(id.as_str()))
-        || record
-            .revalidated_steps
-            .iter()
-            .any(|id| !is_identifier(id) || !partition.insert(id.as_str()))
+            .all(|id| partition.contains(id.as_str()) && seen.insert(id.as_str()))
+    };
+    // A completed child can revalidate its readers and replay finalizers without an
+    // operator or parent requesting an ordinary entry.
+    let completed_replay = record.request.from_steps.is_empty()
+        && record.reason == Some(super::publication::ContinuationReasonV1::Resume)
+        && record.workspace.preparation == ContinuationPreparationV1::Ready
+        && record.from_steps.is_empty()
+        && record.rebuilt_workspaces.is_empty()
+        && matches!(
+            record.definition_source,
+            ContinuationDefinitionSourceV1::Inherited { .. }
+        );
+    // A handover can start at a different stage and reach the requested stage in a later
+    // attempt. The request can name an inherited stage, while actual starts and rebuilt
+    // workspaces must be re-executed.
+    if record
+        .reexecuted_steps
+        .iter()
+        .any(|id| !is_identifier(id) || !partition.insert(id.as_str()))
+        || (record.from_steps.is_empty() && !completed_replay)
+        || !unique_members(&record.from_steps, &partition)
+        || !unique_members(&record.rebuilt_workspaces, &partition)
         || record
             .inherited_steps
             .iter()
             .any(|step| !is_identifier(&step.id) || !partition.insert(step.id.as_str()))
+        || (record.request.from_steps.is_empty() && !completed_replay)
+        || !unique_members(&record.request.from_steps, &partition)
+        || record
+            .revalidated_steps
+            .iter()
+            .any(|id| !is_identifier(id) || !partition.insert(id.as_str()))
     {
         return false;
     }
@@ -683,8 +696,21 @@ fn validate_outcome(result: &WorkflowResultV1) -> Result<(), ResultMetadataError
     {
         return Err(ResultMetadataError);
     }
+    let credential_wait_step = result.credential_wait_step.as_deref();
+    if let Some(id) = credential_wait_step
+        && (result.outcome != WorkflowOutcomeV1::Waiting || !result.steps.iter().any(|step| {
+            step.id == id
+                && step.kind == "agent"
+                && matches!(
+                    &step.detail,
+                    Some(NodeDetail::Failed(detail)) if detail.code == FailureCode::HarnessFailed
+                )
+        }))
+    {
+        return Err(ResultMetadataError);
+    }
     // A waiting or continued attempt ran no finalizer and every step is terminal as in a
-    // success.
+    // success, except the failed agent that entered a credential wait.
     if matches!(
         result.outcome,
         WorkflowOutcomeV1::Waiting | WorkflowOutcomeV1::Continued
@@ -693,7 +719,9 @@ fn validate_outcome(result: &WorkflowResultV1) -> Result<(), ResultMetadataError
             && result.primary_issue.is_none()
             && result.cancellation.is_none()
             && result.force_abort.is_none()
-            && result.steps.iter().all(step_succeeds_workflow))
+            && result.steps.iter().all(|step| {
+                credential_wait_step == Some(step.id.as_str()) || step_succeeds_workflow(step)
+            }))
         .then_some(())
         .ok_or(ResultMetadataError);
     }
@@ -826,7 +854,7 @@ fn validate_force_abort(result: &WorkflowResultV1) -> Result<(), ResultMetadataE
     let ordinary_cancellation = result
         .cancellation
         .as_ref()
-        .map(|cancellation| cancellation_detail(cancellation.reason).code);
+        .map(|cancellation| cancellation.reason);
     let first_force_abort_phase = force_abort.map(|force_abort| force_abort.phase.into());
     if result
         .steps
@@ -839,7 +867,7 @@ fn validate_force_abort(result: &WorkflowResultV1) -> Result<(), ResultMetadataE
             !ordinary_node_cancellation_matches(
                 detail.code,
                 ordinary_cancellation,
-                super::admission::CancellationReason::ForceAbort,
+                CancellationReasonV1::ForceAbort,
                 first_force_abort_phase,
             )
         })
@@ -1051,8 +1079,8 @@ fn validate_finalization(
                         };
                         finalization_node_cancellation_matches(
                             detail.code,
-                            Some(cancellation_detail(cancellation.reason).code),
-                            super::admission::CancellationReason::ForceAbort,
+                            Some(cancellation.reason),
+                            CancellationReasonV1::ForceAbort,
                             finalization.force_abort,
                         )
                     })
@@ -1063,16 +1091,15 @@ fn validate_finalization(
         .ok_or(ResultMetadataError)
 }
 
-fn cancellation_detail(reason: CancellationReasonV1) -> CancellationDetail {
-    use super::admission::CancellationReason as Canonical;
-    CancellationDetail::new(match reason {
-        CancellationReasonV1::UserRequest => Canonical::UserRequest,
-        CancellationReasonV1::TerminationRequest => Canonical::TerminationRequest,
-        CancellationReasonV1::CallerOutputFailure => Canonical::CallerOutputFailure,
-        CancellationReasonV1::RunnerShutdown => Canonical::RunnerShutdown,
-        CancellationReasonV1::ExecutionLeaseExpired => Canonical::ExecutionLeaseExpired,
-        CancellationReasonV1::ForceAbort => Canonical::ForceAbort,
-    })
+// The durable archive reader also verifies the failure against the preceding attempt.
+pub(super) fn allows_replayed_step_failure(record: &ContinuationRecordV1, id: &str) -> bool {
+    record.reason == Some(super::publication::ContinuationReasonV1::Resume)
+        && matches!(
+            record.definition_source,
+            ContinuationDefinitionSourceV1::Inherited { .. }
+        )
+        && record.workspace.execution_root != record.workspace.prior_execution_root
+        && record.reexecuted_steps.iter().any(|step| step == id)
 }
 
 fn validate_steps(
@@ -1080,6 +1107,7 @@ fn validate_steps(
     provenance: &WorkflowProvenanceV1,
     expected_role: WorkflowNodeRoleV1,
     maximum_stream_bytes: u64,
+    continuation: Option<&ContinuationRecordV1>,
     ids: &mut BTreeSet<String>,
 ) -> Result<(), ResultMetadataError> {
     for step in steps {
@@ -1130,50 +1158,58 @@ fn validate_steps(
         };
         let timing_present = step.started_at.is_some();
         let output_present = step.command_output.is_some();
-        let timing_valid = match step.state {
-            WorkflowStepStateV1::Succeeded => timing_present,
-            WorkflowStepStateV1::Failed => {
-                timing_present
-                    == !matches!(
-                        step.detail,
-                        Some(NodeDetail::Failed(ref detail))
-                            if detail.phase == super::evidence::FailurePhase::Condition
-                    )
-            }
-            WorkflowStepStateV1::Inherited
-            | WorkflowStepStateV1::Blocked
-            | WorkflowStepStateV1::Skipped
-            | WorkflowStepStateV1::NotRun => !timing_present,
-            WorkflowStepStateV1::Cancelled => !output_present || timing_present,
-        };
+        let replayed_failure = step.state == WorkflowStepStateV1::Failed
+            && !timing_present
+            && !output_present
+            && step.recovery.is_none()
+            && step.invocations.is_empty()
+            && continuation.is_some_and(|record| allows_replayed_step_failure(record, &step.id));
+        let timing_valid = replayed_failure
+            || match step.state {
+                WorkflowStepStateV1::Succeeded => timing_present,
+                WorkflowStepStateV1::Failed => {
+                    timing_present
+                        == !matches!(
+                            step.detail,
+                            Some(NodeDetail::Failed(ref detail))
+                                if detail.phase == super::evidence::FailurePhase::Condition
+                        )
+                }
+                WorkflowStepStateV1::Inherited
+                | WorkflowStepStateV1::Blocked
+                | WorkflowStepStateV1::Skipped
+                | WorkflowStepStateV1::NotRun => !timing_present,
+                WorkflowStepStateV1::Cancelled => !output_present || timing_present,
+            };
         let failure_phase = match step.detail.as_ref() {
             Some(NodeDetail::Failed(detail)) => Some(detail.phase),
             _ => None,
         };
-        let output_valid = match (step.kind.as_str(), step.state) {
-            // A `workflow` step, like an agent, has no command output.
-            ("agent" | "workflow", _) => !output_present,
-            ("cmd", WorkflowStepStateV1::Succeeded) => output_present,
-            ("cmd", WorkflowStepStateV1::Failed) => {
-                output_present
-                    == failure_phase.is_some_and(|phase| {
-                        !matches!(
-                            phase,
-                            super::evidence::FailurePhase::Start
-                                | super::evidence::FailurePhase::Condition
-                        )
-                    })
-            }
-            (
-                "cmd",
-                WorkflowStepStateV1::Inherited
-                | WorkflowStepStateV1::Blocked
-                | WorkflowStepStateV1::Skipped
-                | WorkflowStepStateV1::NotRun,
-            ) => !output_present,
-            ("cmd", WorkflowStepStateV1::Cancelled) => true,
-            _ => false,
-        };
+        let output_valid = replayed_failure
+            || match (step.kind.as_str(), step.state) {
+                // A `workflow` step, like an agent, has no command output.
+                ("agent" | "workflow", _) => !output_present,
+                ("cmd", WorkflowStepStateV1::Succeeded) => output_present,
+                ("cmd", WorkflowStepStateV1::Failed) => {
+                    output_present
+                        == failure_phase.is_some_and(|phase| {
+                            !matches!(
+                                phase,
+                                super::evidence::FailurePhase::Start
+                                    | super::evidence::FailurePhase::Condition
+                            )
+                        })
+                }
+                (
+                    "cmd",
+                    WorkflowStepStateV1::Inherited
+                    | WorkflowStepStateV1::Blocked
+                    | WorkflowStepStateV1::Skipped
+                    | WorkflowStepStateV1::NotRun,
+                ) => !output_present,
+                ("cmd", WorkflowStepStateV1::Cancelled) => true,
+                _ => false,
+            };
         // Only a failed node carries the classified diagnostic.
         let diagnostic_valid = step.diagnostic.as_ref().is_none_or(|diagnostic| {
             step.state == WorkflowStepStateV1::Failed && valid_failure_diagnostic(diagnostic)
@@ -1206,7 +1242,7 @@ fn validate_steps(
         {
             return Err(ResultMetadataError);
         }
-        validate_step_recovery(step, maximum_stream_bytes)?;
+        validate_step_recovery(step, maximum_stream_bytes, replayed_failure)?;
     }
     Ok(())
 }
@@ -1237,6 +1273,7 @@ pub(crate) fn valid_failure_diagnostic(diagnostic: &FailureDiagnosticV1) -> bool
 fn validate_step_recovery(
     step: &WorkflowStepV1,
     maximum_stream_bytes: u64,
+    replayed_failure: bool,
 ) -> Result<(), ResultMetadataError> {
     // A step with recovery is classified exactly when its recovery ended `infrastructure`;
     // a `cmd` step with none only by its exit status. Only a failed ordinary step is
@@ -1250,7 +1287,9 @@ fn validate_step_recovery(
                 )
         }
         None => {
-            step.failure_class.is_none() || (step.kind == "cmd" && exit_status_classifies(step))
+            step.failure_class.is_none()
+                || replayed_failure
+                || (step.kind == "cmd" && exit_status_classifies(step))
         }
     };
     if !classification_admitted
@@ -2326,6 +2365,40 @@ mod waiting_tests {
             "detail": {"phase": "execution", "code": "child_run_interrupted"}
         });
         assert!(!validates(&failed));
+    }
+
+    #[test]
+    fn a_credential_wait_result_accepts_its_failed_agent_step() {
+        let mut result = waiting_result();
+        result["steps"][0] = json!({
+            "id": "design",
+            "role": "step",
+            "kind": "agent",
+            "failurePolicy": "required",
+            "state": "failed",
+            "startedAt": "2026-08-02T12:01:44Z",
+            "durationMilliseconds": 1000,
+            "detail": {"phase": "execution", "code": "harness_failed"}
+        });
+        assert!(!validates(&result));
+        result["credentialWaitStep"] = json!("design");
+        assert!(validates(&result));
+
+        let mut other_step = result.clone();
+        other_step["credentialWaitStep"] = json!("review");
+        assert!(!validates(&other_step));
+
+        let mut other_failure = result.clone();
+        other_failure["steps"][0]["detail"]["code"] = json!("harness_protocol_failed");
+        assert!(!validates(&other_failure));
+
+        let mut failed_sibling = result.clone();
+        failed_sibling["steps"][1] = result["steps"][0].clone();
+        failed_sibling["steps"][1]["id"] = json!("review");
+        assert!(!validates(&failed_sibling));
+
+        result["outcome"] = json!("continued");
+        assert!(!validates(&result));
     }
 
     // A continued attempt, like a waiting one, ran no finalizer, has no primary issue and

@@ -160,7 +160,7 @@ independent roots correlated by their existing domain IDs.
 handshake progress, attempt-local frame and effect counts, a closed connection cause,
 and retry backoff selected by the service. `runner.effect_acknowledgement` bounds one
 offer from receipt through gateway confirmation of the transport acknowledgement. It
-includes safe effect, assignment, run, runner, boot, sequence, and lease context, but it
+includes safe effect, assignment, run, runner, boot, and sequence context, but it
 does not represent assignment acceptance or execution. `runner.run` bounds one
 assignment's execution, from its start authorization to its terminal observation.
 
@@ -271,7 +271,7 @@ refresh logic, or authorization scopes accidentally.
 The runner service coordinates cloud assignments and supplies each run's execution
 context, including its filesystem root and lifecycle. The connection adapter owns frame
 transport and effect receipt only; a service-scoped assignment manager retains the
-welcomed lease policy, single local assignment slot, admitted workflow, execution root,
+local assignment capacity, admitted workflow, execution root,
 and stable semantic decisions across reconnects. Development configuration maps exactly one
 Cloud workflow ID to a contained local workflow path, while assignment payloads supply
 no host path or diagnostic text.
@@ -306,12 +306,12 @@ The caller supplies the execution root and its lifecycle. A local invocation can
 its current directory or request a retained engine-owned root. Runner Serve always lends
 the verified checkout as a caller-owned retained root, supplies exact branch and commit
 provenance through engine-owned environment variables, and installs a token-free helper
-whose one-origin read authority exists only under the current execution lease. After
+whose one-origin read authority exists only while the assignment is held. After
 finalizers and capture quiesce, Runner Serve destroys that authority, verifies staged
 carriers, and releases the checkout before artifact delivery or terminal acknowledgement.
 
 Local execution and Runner Serve call the same execution component. Runner Serve adds
-source preparation, assignment, lease, durable observation, and cleanup behavior around
+source preparation, assignment, durable observation, and cleanup behavior around
 it; the connection adapter still does not schedule steps or interpret workflow outputs.
 
 The private npm project under
@@ -444,47 +444,23 @@ Organization parsing and credential policy live in `src/cli/org.rs`; its `audit.
 human text, schema-version-1 JSON, and process status. The command modules never expose
 generated DTOs or map raw HTTP statuses independently.
 
-`release.toml` schema 2 is a static public policy contract: initial version `0.1.0`,
-development version `0.0.0-dev`, and minor impact for breaking changes before `1.0`.
-It contains no next-series declaration. `scripts/release-impact` is pure over that
-policy, explicit impact, and an optional latest stable version. Source validation uses
-only checked-in bytes and cannot become stale when public releases move. `changes/` is a
-frozen legacy archive; new append-only intent is reviewed outside this exported tree.
+Native Cargo builds report the permanent `0.0.0-dev` fallback. Reproducible Nix
+builds inject `USEFUL_VERSION` and `USEFUL_BUILD_IDENTITY` at compile time. A candidate
+version is `0.<N>.0`, where `N` is the revision count from canonical history.
+The executable embeds the canonical commit as its build identity. Both `useful version`
+and `useful --version` report the version. Structured output also reports the resolved
+executable path and the build identity. Packaging verifies the executable's version
+and identity.
 
-Native Cargo builds report the permanent `0.0.0-dev` fallback. Reproducible Nix builds
-inject `USEFUL_VERSION` and `USEFUL_BUILD_IDENTITY` at compile time. Official release builds
-inject `USEFUL_VERSION` and the public release tag commit through `USEFUL_RELEASE_COMMIT`,
-which takes precedence over a development build identity. Both `useful version` and
-`useful --version` read the same version. Structured version output also reports the
-resolved executable path and separately injected build identity. Packaging must verify
-the installed executable reports these exact values. `scripts/check-release` validates static policy and fallback
-consistency. Release-only planning observes stable state after source validation and binds that
-snapshot into an untagged candidate commit. Public `main` is a rolling candidate rather
-than a release reservation. Managed Buildkite reads canonical source and private journal
-objects as data, verifies the canonical source-evidence artifact, renders notes, and
-advances only public `main` with a force-with-lease. Its ordered candidate contract binds
-the exact source revision and CLI tree, journal selection, public parent, stable refs,
-latest complete release, proposed version, and release notes. It creates no tag, release,
-or metadata ref.
+The canonical Buildkite pipeline stores the Linux candidates and appends the CLI
+subtree to public `main`, with `Source-Revision` and `Useful-Version` marking each
+mirror commit. The read-only GitHub Actions workflow builds the Apple Silicon macOS
+archive from that commit. A private collection build verifies and stores that archive
+under the canonical commit. The candidate path ends at registry storage. Archives
+downloaded from GitHub Releases are verified with the accompanying `SHA256SUMS`.
 
-Public GitHub Actions verifies the candidate contract and compiles every target, including
-macOS, before any release approval or write. The three release builds check out that exact
-candidate and build x86-64 and ARM64 Linux plus Apple Silicon macOS archives. Archives
-have a canonical inventory and metadata so a transient retry reproduces the same asset
-bytes. Only the final job names the protected `cli-release` environment and receives
-`contents: write` after a human approves its rendered notes.
-
-Before creating an absent tag, reconciliation requires the candidate to remain current
-public `main`. A pre-tag failure is repaired by advancing `main` to a corrected candidate;
-no version or recovery state blocks it. Once an exact direct tag exists, reconciliation
-accepts only tag-only state or a matching draft containing an unchanged subset of the four
-expected assets. It creates or completes the draft, verifies archive digests and
-`SHA256SUMS`, attests the four assets, and publishes. A tag at another commit, unrelated
-stable-tag movement, changed notes or identity, unexpected or changed assets, a
-conflicting draft, or a mismatched published release fails before a contents write. An
-exact published release is a successful no-op; stable tags and published releases are
-never moved or edited. Signing, notarization, installers, package-manager metadata, and
-update channels remain separate decisions.
+`changes/` is a frozen legacy archive. The canonical private repository's append-only
+release journal is the source of release notes.
 
 The runner and execution components should use owned state and explicit message passing
 rather than shared mutable global state. Protocol DTOs must be translated into domain
@@ -496,7 +472,7 @@ The following decisions remain open:
 
 - supported service managers for long-running runner installation;
 - release signing, notarization, installers, package-manager metadata, and update
-  channels beyond the published archives, `SHA256SUMS`, and attestations; and
+  channels beyond the published archives and `SHA256SUMS`; and
 - whether the runner eventually warrants a dedicated executable.
 
 Selecting any of these must preserve the public source and credential boundaries above.

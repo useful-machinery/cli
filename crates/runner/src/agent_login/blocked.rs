@@ -64,7 +64,7 @@ fn listed_names(grant_tokens: &AssignmentGrantTokens) -> impl Iterator<Item = &s
 }
 
 /// The blocked names of one assignment admitted in `cloud` mode: the fixed names, both names of every token its
-/// admission holds or token service it checked, and both names of every row
+/// admission holds, and both names of every row
 /// of Cloud's provider table it was answered that a step receives only by
 /// declaring it. Nothing outside the set is blocked, `HOME` and the
 /// `USEFUL_` names included.
@@ -84,8 +84,7 @@ impl BlockedNames {
     }
 
     /// The set of an admission that holds `grant_tokens`: the fixed names,
-    /// both names of each token the hold keeps and each token service it
-    /// checked (`AssignmentGrantTokens::offered_names`), and the checked
+    /// both names of each token the hold keeps (`AssignmentGrantTokens::offered_names`), and the checked
     /// names of the provider table's rows it was answered (`listed_names`).
     pub(crate) fn of_admission(grant_tokens: Option<&AssignmentGrantTokens>) -> Self {
         let Self { mut names } = Self::fixed();

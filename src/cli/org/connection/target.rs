@@ -1,5 +1,4 @@
-//! Parse a connection named by its ID or provider, or a credential that can also name a token
-//! service.
+//! Parse a connection named by its ID or provider, or a credential named by its provider.
 use std::io::{self, Write};
 
 use clap::ValueEnum;
@@ -11,6 +10,7 @@ use useful_human_auth::Deployment;
 use super::host_credential;
 use super::list::{self, Provider, Record};
 use crate::cli::context::{self, OrgArgs};
+use crate::cli::integration_token::SecretTarget;
 use crate::cli::{
     CommandFailure, CommandResult, CommonArgs, JsonOutputKind, PrincipalAuthenticationArgs,
 };
@@ -52,21 +52,31 @@ impl Target {
     }
 }
 
-/// What `CREDENTIAL` names on a leaf that also acts on the organization's token of a token
-/// service: a connection, or a token by its service, any provider id that is neither a built-in
-/// provider's nor `github`, `gitlab`, `linear` or `slack`.
+/// What `CREDENTIAL` names: a connection, a host credential, or an OAuth provider or
+/// token service by name.
 #[derive(Clone, Debug)]
 pub(in crate::cli) enum Integration {
     Connection(Target),
     HostCredential(HostCredentialCloudProvider),
     Token(String),
+    Secret(SecretTarget),
 }
 
 impl Integration {
     pub(super) const VALUE_NAME: &'static str = "CREDENTIAL";
-    pub(super) const HELP: &'static str = "Integration ID (ghi_, glc_, lcn_ or scn_), github, gitlab, linear or slack, bedrock, vertex or foundry for a host credential, or a token service";
+    pub(super) const HELP: &'static str = "Integration ID (ghi_, glc_, lcn_ or scn_), github, gitlab, linear or slack, bedrock, vertex or foundry for a host credential, an OAuth provider or token service, or an itk_ secret ID";
+
+    /// What a command acts on: the secret `--secret KEY` names where given, else `CREDENTIAL`.
+    pub(super) fn selected(connection: Option<Self>, secret: Option<String>) -> Option<Self> {
+        secret
+            .map(|key| Self::Secret(SecretTarget::Key(key)))
+            .or(connection)
+    }
 
     pub(super) fn parse(value: &str) -> Result<Self, String> {
+        if useful_support::valid_typed_id(value, "itk_") {
+            return Ok(Self::Secret(SecretTarget::Id(value.to_owned())));
+        }
         if let Ok(provider) = host_credential::parse(value) {
             return Ok(Self::HostCredential(provider));
         }
@@ -75,8 +85,8 @@ impl Integration {
                 && useful_api::MemberGrantProvider::from_wire(value).is_none())
             .then(|| Self::Token(value.to_owned()))
             .ok_or_else(|| {
-                "credential must be an exact ghi_, glc_, lcn_ or scn_ identifier, github, gitlab, linear, \
-                 slack, bedrock, vertex, foundry or a token service's name"
+                "credential must be an exact ghi_, glc_, lcn_, scn_ or itk_ identifier, github, gitlab, linear, \
+                 slack, bedrock, vertex, foundry, or an OAuth provider or token service"
                     .to_owned()
             })
         })

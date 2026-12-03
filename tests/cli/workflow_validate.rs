@@ -507,10 +507,7 @@ fn assert_structurally_invalid_fixtures(directory: &Path) {
                 "gitlab.com",
                 "linear",
                 "claude_code",
-                "codex",
-                "mergify",
-                "buildkite",
-                "cloudflare"
+                "codex"
             ])),
         ),
         (
@@ -1603,6 +1600,36 @@ fn structural_diagnostics_name_the_field_and_the_rule_without_the_value() {
 }
 
 #[test]
+fn tree_validation_reports_the_roots_effective_secrets() {
+    let tree = tempfile::tempdir().expect("temporary tree should be created");
+    let root = tree.path().join("workflow.yaml");
+    let tree_path = tree.path().to_str().expect("tree path should be UTF-8");
+    let validate_tree = || {
+        let output = run(&["workflow", "validate", tree_path, "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let source = "schemaVersion: 1\nsteps:\n  prepare: {kind: cmd, command: {argv: [\"true\"]}}\n";
+    fs::write(&root, source).expect("root workflow should be written");
+    assert!(validate_tree().get("requiresSecrets").is_none());
+
+    fs::write(
+        &root,
+        format!("{source}requires:\n  secrets: {{DEPLOY_KEY: {{}}, SIGNING_KEY: {{as: org}}}}\n"),
+    )
+    .expect("root workflow should declare its secrets");
+    fs::write(
+        tree.path().join("stage.yaml"),
+        format!("{source}requires:\n  secrets: {{DEPLOY_KEY: {{as: member}}}}\n"),
+    )
+    .expect("stage workflow should narrow its secrets");
+    assert_eq!(
+        validate_tree()["requiresSecrets"],
+        serde_json::json!({"DEPLOY_KEY": {"as": "any"}, "SIGNING_KEY": {"as": "org"}})
+    );
+}
+
+#[test]
 fn a_requires_integrations_declaration_validates_and_reports_nothing_more() {
     const BLOCK: &str = "requires:\n  as: member\n  integrations:\n    linear:\n      as: org\n      bindings:\n        team: {kind: team}\n    github: {}\n    claude_code: {}\n";
     let without_digest = |output: &std::process::Output| {
@@ -1641,10 +1668,7 @@ fn a_requires_integrations_declaration_validates_and_reports_nothing_more() {
                 "gitlab.com",
                 "linear",
                 "claude_code",
-                "codex",
-                "mergify",
-                "buildkite",
-                "cloudflare"
+                "codex"
             ],
         })
     );
@@ -1656,6 +1680,26 @@ fn a_requires_integrations_declaration_validates_and_reports_nothing_more() {
         .split_once("No workflow steps were executed.\n\n")
         .unwrap_or_else(|| panic!("{human_text:?}"));
     assert!(remedy.contains("requires.integrations.jira"), "{remedy}");
+}
+
+#[test]
+fn a_retired_integration_is_refused_in_a_root_workflow() {
+    let bundle = WorkflowBundle::valid();
+    let source = fs::read_to_string(bundle.workflow_path()).expect("workflow should be readable");
+    bundle.replace_workflow(&format!(
+        "{source}requires:\n  integrations:\n    buildkite: {{}}\n"
+    ));
+
+    let output = validate(&bundle, true);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"], "invalid_workflow_structure");
+    assert_eq!(
+        diagnostics[0]["location"]["field"],
+        "requires.integrations.buildkite"
+    );
 }
 
 #[test]

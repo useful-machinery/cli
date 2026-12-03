@@ -192,7 +192,7 @@ impl ShowCommand {
                     online: status.runners.online,
                     busy: status.runners.busy,
                     idle: status.runners.idle,
-                    offline: status.runners.offline,
+                    unreachable: status.runners.unreachable,
                     held_runs: status
                         .held_runs
                         .as_ref()

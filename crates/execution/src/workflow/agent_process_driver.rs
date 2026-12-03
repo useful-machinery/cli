@@ -571,6 +571,7 @@ impl<'a> Launch<'a> {
                 self.executable,
                 self.arguments,
                 self.environment,
+                self.guards.children_lock_path(),
                 self.cancellation,
                 bind,
             )
@@ -582,6 +583,7 @@ impl<'a> Launch<'a> {
                     self.executable,
                     self.arguments,
                     self.environment,
+                    self.guards.children_lock_path(),
                     self.cancellation,
                     bind,
                 )

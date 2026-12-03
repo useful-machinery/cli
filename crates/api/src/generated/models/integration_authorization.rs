@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// IntegrationAuthorization : An owner's permission for one runner to use one integration of the organization at one provider for the runs of one project that its `runs` names; it holds no credential.
+/// IntegrationAuthorization : An owner's permission for a runner or pool to use one integration of the organization at one provider for the runs its audience admits.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegrationAuthorization {
     /// The authorization's opaque identifier.
@@ -27,28 +27,28 @@ pub struct IntegrationAuthorization {
     /// The provider of the integration, named as the provider table names it.
     #[serde(rename = "provider")]
     pub provider: String,
-    /// The project whose runs the authorization is for.
-    #[serde(rename = "projectId")]
-    pub project_id: String,
-    /// The project's name.
-    #[serde(rename = "projectName")]
-    pub project_name: String,
-    /// The runner registration the authorization is for.
-    #[serde(rename = "runnerId")]
-    pub runner_id: String,
-    /// The runner registration's name.
-    #[serde(rename = "runnerName")]
-    pub runner_name: String,
+    /// The runner registration. Present with runnerName for a runner authorization.
+    #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// The runner registration's name. Present with runnerId for a runner authorization.
+    #[serde(rename = "runnerName", skip_serializing_if = "Option::is_none")]
+    pub runner_name: Option<String>,
+    /// The runner pool. Present with runnerPoolName and runners for a pool authorization.
+    #[serde(rename = "runnerPoolId", skip_serializing_if = "Option::is_none")]
+    pub runner_pool_id: Option<String>,
+    /// The runner pool's name. Present with runnerPoolId and runners for a pool authorization.
+    #[serde(rename = "runnerPoolName", skip_serializing_if = "Option::is_none")]
+    pub runner_pool_name: Option<String>,
+    /// The pool's active runner registrations, oldest first. Present with runnerPoolId and runnerPoolName for a pool authorization.
+    #[serde(rename = "runners", skip_serializing_if = "Option::is_none")]
+    pub runners: Option<Vec<models::AuthorizedPoolRunner>>,
     /// The integration of the organization the authorization names.
     #[serde(rename = "integrationId")]
     pub integration_id: String,
     /// The account the integration's own read names, for `github` the installation's account login. Mutable provider display metadata only; never an identity or authorization key.
     #[serde(rename = "integrationAccount")]
     pub integration_account: String,
-    /// The full name of the project's repository where it is an `active` repository of the authorization's integration, and null otherwise. Provider display metadata only; never an authorization key.
-    #[serde(rename = "repository", deserialize_with = "Option::deserialize")]
-    pub repository: Option<String>,
-    /// Which runs of the project on the runner the authorization covers. `app` covers the app runs alone and `all` every run, whoever its actor is.
+    /// Which runs the authorization covers. `app` covers the app runs alone and `all` every run, whoever its actor is.
     #[serde(rename = "runs")]
     pub runs: Runs,
     /// The member who made the authorization; a record that confers nothing.
@@ -62,18 +62,13 @@ pub struct IntegrationAuthorization {
 }
 
 impl IntegrationAuthorization {
-    /// An owner's permission for one runner to use one integration of the organization at one provider for the runs of one project that its `runs` names; it holds no credential.
+    /// An owner's permission for a runner or pool to use one integration of the organization at one provider for the runs its audience admits.
     pub fn new(
         id: String,
         organization_id: String,
         provider: String,
-        project_id: String,
-        project_name: String,
-        runner_id: String,
-        runner_name: String,
         integration_id: String,
         integration_account: String,
-        repository: Option<String>,
         runs: Runs,
         authorized_by: String,
         created_at: String,
@@ -83,13 +78,13 @@ impl IntegrationAuthorization {
             id,
             organization_id,
             provider,
-            project_id,
-            project_name,
-            runner_id,
-            runner_name,
+            runner_id: None,
+            runner_name: None,
+            runner_pool_id: None,
+            runner_pool_name: None,
+            runners: None,
             integration_id,
             integration_account,
-            repository,
             runs,
             authorized_by,
             created_at,
@@ -97,7 +92,7 @@ impl IntegrationAuthorization {
         }
     }
 }
-/// Which runs of the project on the runner the authorization covers. `app` covers the app runs alone and `all` every run, whoever its actor is.
+/// Which runs the authorization covers. `app` covers the app runs alone and `all` every run, whoever its actor is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Runs {
     #[serde(rename = "app")]

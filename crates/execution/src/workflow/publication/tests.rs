@@ -2773,6 +2773,7 @@ fn repair_wait(
                 reason,
                 step: "work".to_owned(),
             }),
+            credential: None,
             kept,
             counted: false,
         },
@@ -2868,4 +2869,54 @@ fn a_continued_attempt_held_back_by_an_interruption_exits_by_its_reason() {
     assert_eq!(terminal.exit_status(), 143);
     assert_eq!(terminal.execution_outcome(), ExecutionOutcome::Terminated);
     assert_eq!(serde_json::to_value(&terminal).unwrap()["exitStatus"], 143);
+}
+
+#[test]
+fn a_credential_wait_names_a_failed_step_only_in_result_metadata() {
+    use crate::workflow::agent::{CredentialFailure, CredentialFailureReason};
+    use crate::workflow::document::{IntegrationProvider, WaitKind, WaitRunner};
+    use crate::workflow::evidence::NonExecutionDetail;
+    use crate::workflow::runtime::{CredentialWaitOrigin, EnteredCredentialWait, EnteredWait};
+
+    let fixture = PublicationFixture::new();
+    let mut run = run_fixture(&fixture);
+    make_harness_failed(&mut run, 429);
+    run.outcome = RunOutcome::Waiting {
+        wait: EnteredWait {
+            step: "terminal".to_owned(),
+            outcome: None,
+            kind: WaitKind::Credential,
+            runner: WaitRunner::Keep,
+            then: "terminal".to_owned(),
+            on_hand_back: None,
+            rule: None,
+            interrupted: None,
+            credential: Some(Box::new(EnteredCredentialWait {
+                provider: IntegrationProvider::ClaudeCode,
+                failure: CredentialFailure {
+                    reason: CredentialFailureReason::Refused,
+                    resets_at: None,
+                },
+                origin: CredentialWaitOrigin::Failed(None),
+            })),
+            kept: None,
+            counted: false,
+        },
+    };
+    let failed = fixture.destination("failed-credential-wait");
+    publish_workflow_result(&failed, &fixture.artifacts, &run).unwrap();
+    let (bytes, result) = read_result(&failed);
+    assert_eq!(result["credentialWaitStep"], "terminal");
+    assert!(super::super::result_metadata::decode(&bytes).is_ok());
+
+    run.steps[1].state = StepState::NotRun {
+        detail: NonExecutionDetail::not_reached(),
+    };
+    run.steps[1].timing = None;
+    run.steps[1].command_output = None;
+    let unstarted = fixture.destination("unstarted-credential-wait");
+    publish_workflow_result(&unstarted, &fixture.artifacts, &run).unwrap();
+    let (bytes, result) = read_result(&unstarted);
+    assert!(result.get("credentialWaitStep").is_none());
+    assert!(super::super::result_metadata::decode(&bytes).is_ok());
 }

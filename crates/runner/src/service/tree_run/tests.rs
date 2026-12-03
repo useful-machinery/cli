@@ -26,16 +26,14 @@ use crate::control_protocol::{
 };
 use crate::service::assignment::test_support::{
     GITLAB_CANONICAL_URL, GitLabGrantBroker, accepted_assignment, accepted_roots,
-    assert_no_runner_git_wiring, cleanup_failed, control_lease_clock, ended_assignment_reports,
-    enqueue_transitions, finished_assignment_reports, finished_reports, hold_lease_time,
-    keep_agent_logins_in, prepare_continued, prepare_offered, queued_assignment_reports,
-    renew_lease, settled_observations, start_offered, start_offered_with,
-    wait_for_assignment_reports, wait_for_assignment_settled, wait_for_reports,
+    assert_no_runner_git_wiring, cleanup_failed, ended_assignment_reports, enqueue_transitions,
+    finished_assignment_reports, finished_reports, keep_agent_logins_in, prepare_continued,
+    prepare_offered, queued_assignment_reports, settled_observations, start_offered,
+    start_offered_with, wait_for_assignment_reports, wait_for_assignment_settled, wait_for_reports,
 };
 use crate::service::assignment::{
-    AssignmentCancel, AssignmentManager, AssignmentObservation, AssignmentOffer, AssignmentRelease,
+    AssignmentCancel, AssignmentManager, AssignmentObservation, AssignmentOffer,
     AssignmentRunControl, AssignmentRunWaitEvent, AssignmentTriggerDelivery, ExecutionReport,
-    LeaseLossReason, MAXIMUM_SERVICE_OBSERVATIONS, OBSERVATION_RESERVE_BASE,
 };
 use crate::service::source::test_support::{fixture_credential, fixture_source_broker};
 use crate::service::source::{
@@ -54,12 +52,13 @@ use useful_execution::{
     ResolvedInput, ResolvedInputs, ResolvedJsonInput, RunnerDiskGate,
 };
 use useful_runner_protocol::{
-    AssignmentDecline, CancellationMode, CloudFrame, ContinuationOffer, ExecutionSpecInvalidReason,
-    MAXIMUM_ORDINARY_FRAME_BYTES, RunControlApplication, RunControlOutcome, RunControlSkip,
-    RunnerEnvelope, RunnerFrame, RunnerUnableReason, SourceDisplayRepositoryV1RunnerProjection,
-    TreeExit, TreeExport, TriggerDelivery, TriggerDeliveryAction, TriggerDeliveryApplication,
-    TriggerDeliveryOutcome, TriggerIssueObservation, ValidationFacts,
-    WorkflowTreeV1RunnerProjection, decode_cloud_frame, encode_runner_frame,
+    AssignmentAnswer, AssignmentAnswerAnswer, AssignmentDecline, CancellationMode, CloudFrame,
+    ContinuationOffer, ExecutionSpecInvalidReason, MAXIMUM_ORDINARY_FRAME_BYTES,
+    RunControlApplication, RunControlOutcome, RunControlSkip, RunnerEnvelope, RunnerFrame,
+    RunnerUnableReason, SourceDisplayRepositoryV1RunnerProjection, TreeExit, TreeExport,
+    TriggerDelivery, TriggerDeliveryAction, TriggerDeliveryApplication, TriggerDeliveryOutcome,
+    TriggerIssueObservation, ValidationFacts, WorkflowTreeV1RunnerProjection, decode_cloud_frame,
+    encode_runner_frame,
 };
 
 const RUN_URL: &str = "https://usefulmachinery.com/acme/runs/run_01k0z6r1w8f4jy2m7q9v3x5abp";
@@ -689,6 +688,17 @@ const WORKFLOW_GIT_TOKEN: &str = "ghs_fixture-workflow-git";
 struct GitHubSourceBroker {
     origin: String,
     issued_workflow_git: AtomicUsize,
+    credential_expiry: time::OffsetDateTime,
+}
+
+impl GitHubSourceBroker {
+    fn new(source: &Path) -> Self {
+        Self {
+            origin: Url::from_file_path(source).unwrap().to_string(),
+            issued_workflow_git: AtomicUsize::new(0),
+            credential_expiry: useful_support::utc_now() + time::Duration::hours(1),
+        }
+    }
 }
 
 impl SourceCredentialBroker for GitHubSourceBroker {
@@ -718,7 +728,7 @@ impl SourceCredentialBroker for GitHubSourceBroker {
     ) -> Result<ProviderCredential, CredentialBrokerFailure> {
         self.issued_workflow_git.fetch_add(1, Ordering::SeqCst);
         let mut credential = fixture_credential(self.origin.clone(), WORKFLOW_GIT_TOKEN);
-        credential.expires_at = useful_support::utc_now() + time::Duration::hours(1);
+        credential.expires_at = self.credential_expiry;
         Ok(credential)
     }
 
@@ -730,7 +740,7 @@ impl SourceCredentialBroker for GitHubSourceBroker {
         Ok(WorkflowGitRevocation::GitHub {
             issuance_id: "wgi_fixture".to_owned(),
             outcome: WorkflowGitRevocationOutcome::Revoked,
-            provider_expires_at: useful_support::utc_now() + time::Duration::hours(1),
+            provider_expires_at: self.credential_expiry,
         })
     }
 }
@@ -760,10 +770,7 @@ fn github_tree_fixture() -> (Fixture, Arc<GitHubSourceBroker>, PathBuf) {
         None,
         tuned(super::command::SHORT_COMMAND_BOUND),
         |source| -> Arc<dyn SourceCredentialBroker> {
-            let broker = Arc::new(GitHubSourceBroker {
-                origin: Url::from_file_path(source).unwrap().to_string(),
-                issued_workflow_git: AtomicUsize::new(0),
-            });
+            let broker = Arc::new(GitHubSourceBroker::new(source));
             github = Some(Arc::clone(&broker));
             broker
         },
@@ -1269,12 +1276,20 @@ async fn a_tree_resolves_each_steps_github_side_and_picks_up_the_reconnected_mem
     .await
     .expect("the runner reports the new build pick");
     let expected: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/runner-credential-sources/v2/request.json",
+        "../../../../../tests/fixtures/runner-credential-sources/v3/request.json",
     ))
     .unwrap();
     assert_eq!(
         serde_json::to_value(last_report.picks).unwrap(),
-        expected["picks"]
+        serde_json::Value::Array(
+            expected["picks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|pick| pick["kind"] == "integration")
+                .cloned()
+                .collect()
+        ),
     );
     let reports = issued.cloud.credential_pick_reports();
     for report in reports {
@@ -1494,11 +1509,11 @@ fn holds_a_service_blocked_value(lines: &[String]) -> bool {
     })
 }
 
-/// The service's values of the names Cloud's provider table lists for `mergify`, whose token
+/// The service's values of the names Cloud's provider table lists for `example`, whose token
 /// Cloud does not issue the run.
-const SERVICE_MERGIFY_VALUES: [(&str, &str); 2] = [
-    ("MERGIFY_TOKEN", "service-value-of-mergify-token"),
-    ("MERGIFY_TOKEN_FILE", "/service/value-of-mergify-token-file"),
+const SERVICE_CONFIGURED_PROVIDER_VALUES: [(&str, &str); 2] = [
+    ("EXAMPLE_TOKEN", "service-value-of-example-token"),
+    ("EXAMPLE_TOKEN_FILE", "/service/value-of-example-token-file"),
 ];
 
 // the runtime that creates a run admitted in `cloud`
@@ -1515,9 +1530,12 @@ async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names()
 
     let service: Vec<(&str, &str)> = SERVICE_BLOCKED_VALUES
         .into_iter()
-        .chain(SERVICE_MERGIFY_VALUES)
+        .chain(SERVICE_CONFIGURED_PROVIDER_VALUES)
         .chain([
             ("OTHER_NAME", "service-other-value"),
+            ("MERGIFY_TOKEN", "service-value-of-mergify-token"),
+            ("BUILDKITE_API_TOKEN", "service-value-of-buildkite-token"),
+            ("CLOUDFLARE_API_TOKEN", "service-value-of-cloudflare-token"),
             ("HOME", "/service/home"),
         ])
         .collect();
@@ -1532,14 +1550,20 @@ async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names()
         let issued = issue_github_token(&mut fixture, &service);
         issued.cloud.answer_credential_providers(Ok(vec![
             row("github", "GH_TOKEN", "GH_TOKEN_FILE"),
-            row("mergify", "MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"),
+            row("example", "EXAMPLE_TOKEN", "EXAMPLE_TOKEN_FILE"),
             row("homes", "HOME", "USEFUL_HOME"),
         ]));
 
         execute(&mut fixture).await;
 
         let environment = logged_lines(&fixture.log, "create.env");
-        for name in ["OTHER_NAME", "HOME"] {
+        for name in [
+            "OTHER_NAME",
+            "HOME",
+            "MERGIFY_TOKEN",
+            "BUILDKITE_API_TOKEN",
+            "CLOUDFLARE_API_TOKEN",
+        ] {
             let (_, value) = service.iter().find(|(own, _)| *own == name).unwrap();
             assert!(
                 environment.contains(&format!("{name}={value}")),
@@ -1557,7 +1581,7 @@ async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names()
             assert!(issued.cloud.credential_providers_requests().is_empty());
             for (name, value) in SERVICE_BLOCKED_VALUES
                 .into_iter()
-                .chain(SERVICE_MERGIFY_VALUES)
+                .chain(SERVICE_CONFIGURED_PROVIDER_VALUES)
                 .filter(|(name, _)| !matches!(*name, "GH_TOKEN" | "GH_TOKEN_FILE"))
             {
                 assert!(
@@ -1575,9 +1599,9 @@ async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names()
                 .cloud
                 .grant_requests()
                 .iter()
-                .all(|request| request.provider.cloud_id() != "mergify")
+                .all(|request| request.provider.cloud_id() != "example")
         );
-        for (name, _) in SERVICE_MERGIFY_VALUES {
+        for (name, _) in SERVICE_CONFIGURED_PROVIDER_VALUES {
             assert!(
                 environment
                     .iter()
@@ -1609,14 +1633,36 @@ async fn a_cloud_run_is_offered_only_what_cloud_issued_under_the_blocked_names()
 /// A root that forwards `GH_TOKEN` to its two commands.
 const FORWARDING_TREE_FILES: &[TreeFile] = &[TreeFile {
     path: "workflow.yaml",
-    bytes: b"schemaVersion: 1\nname: build\nenvironmentPassthrough: [GH_TOKEN]\nsteps:\n  build:\n    kind: cmd\n    command:\n      argv: [/bin/sh, -c, 'exit 0']\n  review:\n    kind: cmd\n    dependsOn: [build]\n    command:\n      argv: [/bin/sh, -c, 'exit 0']\n",
+    bytes: br#"schemaVersion: 1
+name: build
+environmentPassthrough: [GH_TOKEN]
+steps:
+  build:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf "%s" "$GH_TOKEN" > github-token']}
+  review:
+    kind: cmd
+    dependsOn: [build]
+    command: {argv: [sh, -ec, 'printf "%s" "$GH_TOKEN" > review-token']}
+"#,
     executable: false,
 }];
 
-/// `FORWARDING_TREE_FILES` whose root also binds a `linear.team`, which calls for `linear`.
-const LINEAR_BOUND_TREE_FILES: &[TreeFile] = &[TreeFile {
+/// A tree whose first command requires the member's Linear credential.
+const LINEAR_MEMBER_TREE_FILES: &[TreeFile] = &[TreeFile {
     path: "workflow.yaml",
-    bytes: b"schemaVersion: 1\nname: build\nenvironmentPassthrough: [GH_TOKEN]\nbindings:\n  team: {kind: linear.team}\nsteps:\n  build:\n    kind: cmd\n    command:\n      argv: [/bin/sh, -c, 'exit 0']\n  review:\n    kind: cmd\n    dependsOn: [build]\n    command:\n      argv: [/bin/sh, -c, 'exit 0']\n",
+    bytes: br#"schemaVersion: 1
+name: build
+requires: {integrations: {linear: {as: member}}}
+outcomes: [landed, failed]
+outcome: {from: outputs.build.verdict, onFailure: failed}
+steps:
+  build:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf "%s" "$USEFUL_LINEAR_ACCESS_TOKEN" > linear-token; printf landed > verdict']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict}
+"#,
     executable: false,
 }];
 
@@ -1636,12 +1682,10 @@ fn listed_row(
     }
 }
 
-/// A fixture of `files` offered with `mode`, on a service that sets `GH_TOKEN`, over a Cloud
-/// that issues the assignment a GitHub token and answers the provider table with its GitHub
-/// row.
-fn credential_check_fixture(
-    files: &'static [TreeFile],
-    mode: Option<crate::control_protocol::CredentialMode>,
+/// A `cloud` fixture on a service with its own `GH_TOKEN`, listing only GitHub and issuing
+/// its token by default.
+fn cloud_credential_fixture(
+    tree: impl Into<OfferedTree>,
 ) -> (
     Fixture,
     crate::service::test_support::tree_fixture::IssuedGithubToken,
@@ -1655,16 +1699,50 @@ fn credential_check_fixture(
         None,
         tuned(super::command::SHORT_COMMAND_BOUND),
         fixture_source_broker,
-        files,
+        tree,
     );
-    fixture.offer.credential_mode = mode;
+    fixture.offer.credential_mode = Some(crate::control_protocol::CredentialMode::Cloud);
     let issued = issue_github_token(&mut fixture, &service);
-    issued.cloud.answer_credential_providers(Ok(vec![listed_row(
-        "github",
-        "GH_TOKEN",
-        "GH_TOKEN_FILE",
-    )]));
+    let github = || listed_row("github", "GH_TOKEN", "GH_TOKEN_FILE");
+    issued.cloud.answer_credential_providers(Ok(vec![github()]));
+    issued.cloud.answer_grant_providers(Ok(vec![github()]));
     (fixture, issued)
+}
+
+fn cloud_credential_wait_fixture(
+    files: &'static [TreeFile],
+) -> (
+    Fixture,
+    crate::service::test_support::tree_fixture::IssuedGithubToken,
+) {
+    let (mut fixture, issued) = cloud_credential_fixture(OfferedTree {
+        files,
+        useful: |_| built_useful(),
+    });
+    let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+    tree.digest = validated_digest(&built_useful(), files);
+    tree.bindings = json!({});
+    tree.resolution = json!({});
+    tree.stop_before = None;
+
+    (fixture, issued)
+}
+
+async fn wait_for_missing_credential(fixture: &mut Fixture, provider: &str, repairers: &[&str]) {
+    let expected = useful_runner_protocol::TreeProgressWaitCredential::new(
+        provider, "missing", repairers, None,
+    )
+    .unwrap();
+    wait_for_reports(&mut fixture.manager, |reports| {
+        reports.iter().any(|report| {
+            matches!(report, ExecutionReport::TreeProgress { progress, .. }
+                if progress.wait.as_ref().is_some_and(|wait|
+                    wait.kind == "credential"
+                        && wait.step == [json!("build")]
+                        && wait.credential.as_ref() == Some(&expected)))
+        })
+    })
+    .await;
 }
 
 // SC-RUNNERCRED-16: a `cloud` run whose tree forwards `GH_TOKEN`, which calls for
@@ -1672,11 +1750,10 @@ fn credential_check_fixture(
 // and not the service's.
 #[tokio::test]
 async fn a_cloud_run_whose_tree_calls_for_a_provider_it_holds_starts_with_what_cloud_issued() {
-    use crate::control_protocol::{AgentLoginProvider, CredentialMode};
+    use crate::control_protocol::AgentLoginProvider;
     use crate::service::test_support::fake_grant_token;
 
-    let (mut fixture, issued) =
-        credential_check_fixture(FORWARDING_TREE_FILES, Some(CredentialMode::Cloud));
+    let (mut fixture, issued) = cloud_credential_fixture(FORWARDING_TREE_FILES);
 
     let authorization = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
     issued.cloud.answer_grant_token(
@@ -1694,120 +1771,106 @@ async fn a_cloud_run_whose_tree_calls_for_a_provider_it_holds_starts_with_what_c
 }
 
 #[tokio::test]
-async fn cloud_mode_rejects_a_revoked_github_credential_even_when_the_host_has_a_token() {
+async fn cloud_mode_waits_for_a_revoked_github_credential_even_when_the_host_has_a_token() {
     use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
-    use crate::control_protocol::{AgentLoginProvider, CredentialMode};
+    use crate::control_protocol::AgentLoginProvider;
     use crate::service::test_support::FakeGrantToken;
 
-    let (mut fixture, issued) =
-        credential_check_fixture(FORWARDING_TREE_FILES, Some(CredentialMode::Cloud));
+    let (mut fixture, issued) = cloud_credential_wait_fixture(FORWARDING_TREE_FILES);
     issued.cloud.answer_grant_token(
         AgentLoginProvider::Github,
         FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)),
     );
-    let decline = prepare_offered(&mut fixture.manager, &fixture.offer).await;
     assert_eq!(
-        decline,
-        Some(
-            AssignmentDecline::ExecutionSpecInvalid(ExecutionSpecInvalidReason::GrantRequired)
-                .diagnosed("credential_check", "grant_missing")
-                .with_providers(useful_runner_protocol::DeclineProviders::new(["github"]))
-        )
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
     );
-    assert!(!fixture.log.join("create.args").exists());
-    assert!(issued.cloud.credential_pick_reports().is_empty());
+    let (workspace, private) = accepted_roots(&fixture.manager);
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    wait_for_missing_credential(&mut fixture, "github", &["member", "org"]).await;
+    assert!(!workspace.join("github-token").exists());
+    assert!(!workspace.join("review-token").exists());
+    // The waiting attempt reads back although `review` depends on the step that never started.
+    let only = |directory: PathBuf, prefix: &str| {
+        let entries: Vec<PathBuf> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(prefix)
+            })
+            .collect();
+        let [entry] = <[PathBuf; 1]>::try_from(entries).unwrap();
+        entry
+    };
+    let run = only(
+        only(private.join("home/workflows"), "def_").join("runs"),
+        "run_",
+    );
+    let waiting = useful_execution::load_local_archived_attempt(&run, None)
+        .unwrap_or_else(|error| panic!("the waiting attempt is unreadable: {error:?}"));
+    assert!(waiting.wait.is_some());
+    cancel_assignment(&mut fixture);
+    finished_reports(&mut fixture.manager).await;
 }
 
-// SC-RUNNERCRED-17: a `cloud` run whose tree also binds a `linear.team`, where
-// Cloud's provider list does not name `linear`, is rejected `grant_required` naming `linear`
-// alone, once the tree is published and before `create` starts.
+// SC-RUNNERCRED-17
 #[tokio::test]
-async fn a_cloud_run_whose_tree_calls_for_a_provider_cloud_gave_nothing_for_is_rejected() {
-    use crate::control_protocol::CredentialMode;
+async fn a_cloud_run_waits_at_the_first_command_for_its_members_linear_credential() {
+    use std::sync::atomic::AtomicBool;
 
-    let (mut fixture, issued) =
-        credential_check_fixture(LINEAR_BOUND_TREE_FILES, Some(CredentialMode::Cloud));
-    issued.cloud.answer_grant_providers(Ok(vec![listed_row(
-        "github",
-        "GH_TOKEN",
-        "GH_TOKEN_FILE",
-    )]));
+    use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
+    use crate::control_protocol::AgentLoginProvider;
+    use crate::service::test_support::{FakeGrantToken, fake_grant_token};
+    use useful_execution::IntegrationAs;
 
-    let decline = prepare_offered(&mut fixture.manager, &fixture.offer).await;
+    let linear = AgentLoginProvider::Linear;
+    let (mut fixture, issued) = cloud_credential_wait_fixture(LINEAR_MEMBER_TREE_FILES);
+    issued.cloud.answer_grant_token_at(
+        linear,
+        IntegrationAs::Member,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized)),
+    );
+    let connected = Arc::new(AtomicBool::new(false));
+    let member_connected = Arc::clone(&connected);
+    let cloud = Arc::downgrade(&issued.cloud);
+    issued.cloud.on_grant_request(Box::new(move |request| {
+        if request.provider.agent_login_provider() == Some(linear)
+            && request.side == IntegrationAs::Member
+            && member_connected.load(Ordering::Acquire)
+        {
+            cloud.upgrade().unwrap().answer_grant_token_at(
+                linear,
+                IntegrationAs::Member,
+                FakeGrantToken::Issue(3),
+            );
+        }
+    }));
 
     assert_eq!(
-        decline
-            .as_ref()
-            .and_then(AssignmentDecline::providers)
-            .map(|providers| providers.ids().collect::<Vec<_>>()),
-        Some(vec!["linear"])
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
     );
+    let (workspace, _) = accepted_roots(&fixture.manager);
+    let written = workspace.join("linear-token");
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    wait_for_missing_credential(&mut fixture, "linear", &["member"]).await;
+    assert!(!written.exists());
+
+    connected.store(true, Ordering::Release);
+    let reports = finished_reports(&mut fixture.manager).await;
     assert_eq!(
-        decline,
-        Some(
-            AssignmentDecline::ExecutionSpecInvalid(ExecutionSpecInvalidReason::GrantRequired)
-                .diagnosed("credential_check", "grant_missing")
-                .with_providers(useful_runner_protocol::DeclineProviders::new(["linear"]))
-        )
+        fs::read_to_string(written).unwrap(),
+        fake_grant_token(linear, 3)
     );
-    assert!(fixture.log.join("publish.args").exists());
-    assert!(!fixture.log.join("create.args").exists());
-}
-
-// the same run, where Cloud lists `linear` and does not answer its token
-// request, lacks it without its being missing: it is declined as unable, with the stage
-// `credential_check`, to be offered again.
-#[tokio::test]
-async fn a_cloud_run_whose_token_request_cloud_did_not_answer_is_declined_as_unable() {
-    use crate::agent_login::cloud::{CloudFailure, GrantTokenFailure};
-    use crate::control_protocol::{AgentLoginProvider, CredentialMode};
-    use crate::service::test_support::FakeGrantToken;
-
-    let (mut fixture, issued) =
-        credential_check_fixture(LINEAR_BOUND_TREE_FILES, Some(CredentialMode::Cloud));
-    issued.cloud.answer_grant_providers(Ok(vec![
-        listed_row("github", "GH_TOKEN", "GH_TOKEN_FILE"),
-        listed_row(
-            "linear",
-            "USEFUL_LINEAR_ACCESS_TOKEN",
-            "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
-        ),
-    ]));
-    issued.cloud.answer_grant_token(
-        AgentLoginProvider::Linear,
-        FakeGrantToken::Fail(GrantTokenFailure::Cloud(CloudFailure::Transport)),
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, exit, .. })
+            if outcome["outcome"] == "succeeded" && exit.chosen_outcome.as_deref() == Some("landed")),
+        "{reports:#?}"
     );
-
-    let decline = prepare_offered(&mut fixture.manager, &fixture.offer).await;
-
-    assert_eq!(
-        decline,
-        Some(
-            AssignmentDecline::RunnerUnable(RunnerUnableReason::InputServiceUnavailable)
-                .diagnosed("credential_check", "cloud_unanswered")
-        )
-    );
-    assert!(!fixture.log.join("create.args").exists());
-}
-
-// the tree that calls for `linear`, offered in `host` or with no mode, is never
-// checked: its run starts whatever Cloud's list names.
-#[tokio::test]
-async fn a_run_admitted_in_host_or_with_no_mode_is_not_checked() {
-    use crate::control_protocol::CredentialMode;
-
-    for mode in [Some(CredentialMode::Host), None] {
-        let (mut fixture, issued) = credential_check_fixture(LINEAR_BOUND_TREE_FILES, mode);
-        issued.cloud.answer_grant_providers(Ok(vec![listed_row(
-            "github",
-            "GH_TOKEN",
-            "GH_TOKEN_FILE",
-        )]));
-
-        execute(&mut fixture).await;
-
-        assert!(fixture.log.join("create.args").exists(), "{mode:?}");
-    }
 }
 
 // a run admitted in `cloud` on a service that has
@@ -1908,129 +1971,6 @@ async fn a_resumed_run_keeps_the_admissions_grant_token_variable() {
     assert!(!resumed.contains(&format!("GH_TOKEN={current}")));
 }
 
-/// Waits, taking `manager`'s lock only to look, until the execution reports it has queued
-/// satisfy `reached`; the agent-login setup's gate takes the same lock.
-async fn poll_reports(
-    manager: &Mutex<AssignmentManager>,
-    reached: impl Fn(&[ExecutionReport]) -> bool,
-) {
-    crate::service::test_support::with_watchdog(async {
-        loop {
-            let reports = manager
-                .lock()
-                .unwrap()
-                .pending_observations(&std::collections::BTreeSet::new(), 100)
-                .into_iter()
-                .filter_map(|pending| match pending.observation {
-                    AssignmentObservation::Execution { report, .. } => Some(report),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            if reached(&reports) {
-                return;
-            }
-            crate::service::Sleeper::sleep(
-                &crate::service::TokioSleeper,
-                Duration::from_millis(10),
-            )
-            .await;
-        }
-    })
-    .await
-    .expect("the reports were not queued");
-}
-
-// `sync` sets agent logins up while the one run the runner holds waits, and answers busy,
-// asking Cloud nothing, once a control has continued it.
-#[tokio::test]
-async fn sync_sets_up_agent_logins_while_the_held_run_waits_and_not_once_it_continues() {
-    use crate::agent_login::directory::LoginDirectory;
-    use crate::agent_login::setup::{AgentLoginSetup, AssignmentGate, SetupCaller, SetupOutcome};
-    use crate::control_protocol::{AgentLoginProvider, AgentLoginState};
-    use crate::service::test_support::{
-        FakeAgentLoginCloud, fake_agent_login_material, fake_agent_login_setup,
-        fake_codex_authorized,
-    };
-
-    let mut fixture = control_wait_fixture_tuned("answer", &[], |dependencies| {
-        tuned(super::command::SHORT_COMMAND_BOUND)(dependencies).with_resume_intervals(
-            ResumeIntervals {
-                record: Duration::from_secs(3600),
-                ..TEST_INTERVALS
-            },
-        )
-    });
-    // The run continued by the answer stays running until the test lets it land.
-    fs::remove_file(fixture.log.join("proceed")).unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let home = state.path().join("service-home");
-    fs::create_dir(&home).unwrap();
-    let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
-    let installed = crate::agent_login::codex::auth_path(&directory);
-    keep_agent_logins_in(&mut fixture.manager, directory);
-    start(&mut fixture).await;
-    wait_for_waiting(&mut fixture).await;
-    let answer = run_control(
-        &fixture,
-        CONTROL_ID,
-        json!({
-            "kind": "answer",
-            "wait": {"kind": "answer", "since": WAIT_SINCE},
-            "answers": [{"question": "scope", "text": "Only the API."}],
-        }),
-    );
-    let manager = Arc::new(Mutex::new(fixture.manager));
-    let gate = Arc::new(crate::service::HeldRunGate::new(Arc::clone(&manager)));
-    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-    let (recorder, _capture) = crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
-    let setup = Arc::new(AgentLoginSetup::new(
-        fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder),
-        Arc::clone(&gate) as Arc<dyn AssignmentGate>,
-        || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
-    ));
-    // The run can be reported waiting while `create`, which wrote its wait, is still in
-    // flight; the sync is asked once it has exited.
-    crate::service::test_support::with_watchdog(async {
-        while !gate.while_still(&mut || ()) {
-            crate::service::Sleeper::sleep(
-                &crate::service::TokioSleeper,
-                Duration::from_millis(10),
-            )
-            .await;
-        }
-    })
-    .await
-    .expect("the held run's command did not end");
-
-    let readiness = match setup.set_up(SetupCaller::Sync).await.outcome {
-        SetupOutcome::Recorded(readiness) => readiness,
-        other => panic!("a sync while the held run waits answered {other:?}"),
-    };
-    assert_eq!(
-        readiness
-            .login(AgentLoginProvider::Codex)
-            .map(|login| login.state),
-        Some(AgentLoginState::Ready)
-    );
-    assert_eq!(fs::read(&installed).unwrap(), fake_agent_login_material(1));
-
-    manager.lock().unwrap().handle_run_control(answer).unwrap();
-    crate::service::test_support::with_watchdog(poll_resumes_while(&fixture.log, |resumed| {
-        resumed == 0
-    }))
-    .await
-    .expect("the answer did not resume the run");
-    let asked = (cloud.status_requests(), cloud.deliveries());
-    assert_eq!(
-        setup.set_up(SetupCaller::Sync).await.outcome,
-        SetupOutcome::Busy(None)
-    );
-    assert_eq!((cloud.status_requests(), cloud.deliveries()), asked);
-
-    fs::write(fixture.log.join("proceed"), b"").unwrap();
-    poll_reports(&manager, |reports| terminal_count(reports) == 1).await;
-}
-
 #[tokio::test]
 async fn a_run_resumed_by_an_answer_reads_working_until_it_returns_to_the_wait() {
     let mut fixture = control_wait_fixture("answer", &[]);
@@ -2120,76 +2060,6 @@ async fn a_retry_reads_working_until_its_refusal_returns_the_run_to_the_wait() {
     );
 }
 
-/// What a setup's gate reads of one run that its loop last reported waiting.
-fn one_waiting_run() -> (Arc<super::RunActivity>, super::HeldRuns) {
-    let activity = super::RunActivity::new();
-    activity.reported(true);
-    let held = super::HeldRuns::Waiting(vec![Arc::clone(&activity)]);
-    (activity, held)
-}
-
-// While a command of a waiting run is in flight, an install or removal does not run, while a
-// login check may start; once it has ended the install runs.
-#[test]
-fn a_command_in_flight_holds_off_an_install_but_not_a_check() {
-    let (activity, held) = one_waiting_run();
-    let command = activity.start_command();
-    let mut installed = false;
-
-    assert!(!held.while_still(&mut || installed = true));
-    assert!(!installed);
-    assert!(held.none_working());
-
-    drop(command);
-    assert!(held.while_still(&mut || installed = true));
-    assert!(installed);
-}
-
-// A command of a waiting run that asks to start while an install runs starts only once the
-// install is done.
-#[tokio::test]
-async fn a_command_asked_for_during_an_install_starts_after_it() {
-    let (activity, held) = one_waiting_run();
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let (entered, installing) = tokio::sync::oneshot::channel();
-    let (finish, finishing) = std::sync::mpsc::channel::<()>();
-    let install = tokio::task::spawn_blocking({
-        let order = Arc::clone(&order);
-        move || {
-            let mut entered = Some(entered);
-            held.while_still(&mut || {
-                if let Some(entered) = entered.take() {
-                    entered.send(()).unwrap();
-                }
-                finishing.recv().unwrap();
-                order.lock().unwrap().push("install");
-            })
-        }
-    });
-    crate::service::test_support::with_watchdog(async {
-        installing.await.unwrap();
-        let command = tokio::task::spawn_blocking({
-            let order = Arc::clone(&order);
-            move || {
-                let _in_flight = activity.start_command();
-                order.lock().unwrap().push("command");
-            }
-        });
-        // A command that did not wait would start in this time.
-        crate::service::Sleeper::sleep(&crate::service::TokioSleeper, Duration::from_millis(100))
-            .await;
-        finish.send(()).unwrap();
-        assert!(install.await.unwrap());
-        command.await.unwrap();
-    })
-    .await
-    .expect("the install or the command did not end");
-
-    assert_eq!(*order.lock().unwrap(), ["install", "command"]);
-}
-
-// A command a tree run starts while the runner's command fence is held marks the hold
-// wanted and waits, so no command of the run starts until the hold is dropped.
 #[tokio::test]
 async fn a_command_asked_for_while_the_fence_is_held_starts_after_it() {
     let mut fixture = fixture(TREE_DIGEST, "exited", "\"planned\"");
@@ -2247,11 +2117,9 @@ fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     found
 }
 
-// The evaluation of a held wait is a command of the run in flight, so while it runs the
-// manager still reads the run as waiting and a login check may start, but an install or
-// removal does not run.
+// Evaluating an external wait keeps the run waiting while the command is in flight.
 #[tokio::test]
-async fn the_evaluation_of_a_held_wait_in_flight_holds_off_an_install() {
+async fn an_external_wait_stays_waiting_during_its_evaluation() {
     let mut fixture = fixture_with(
         TREE_DIGEST,
         "waiting",
@@ -2274,10 +2142,7 @@ async fn the_evaluation_of_a_held_wait_in_flight_holds_off_an_install() {
     .expect("the held wait was not evaluated");
 
     let held = fixture.manager.held_runs();
-    let mut installed = false;
     assert!(held.none_working());
-    assert!(!held.while_still(&mut || installed = true));
-    assert!(!installed);
 
     fs::remove_file(fixture.log.join("gate")).unwrap();
     let reports = finished_reports(&mut fixture.manager).await;
@@ -3105,6 +2970,7 @@ fn encode_finish(exit: TreeExit) -> Result<Vec<u8>, useful_runner_protocol::Enco
         },
         assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+        occurred_at: "2026-07-23T00:00:05Z".to_owned(),
         final_execution_event_sequence: 1,
         outcome: TransportResult::Succeeded.outcome(),
         artifact_delivery: json!({
@@ -3290,6 +3156,23 @@ fn progress(reports: &[ExecutionReport]) -> Vec<(u64, u64, &'static str, Value)>
         .collect()
 }
 
+/// The engine attempt and resume steps of each progress report, in report order.
+fn progress_resume_steps(reports: &[ExecutionReport]) -> Vec<(u64, Option<Vec<&str>>)> {
+    reports
+        .iter()
+        .filter_map(|report| match report {
+            ExecutionReport::TreeProgress { progress, .. } => Some((
+                progress.attempt,
+                progress
+                    .resumed_from
+                    .as_ref()
+                    .map(|steps| steps.iter().map(String::as_str).collect()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 fn terminal_count(reports: &[ExecutionReport]) -> usize {
     reports.iter().filter(|report| report.is_terminal()).count()
 }
@@ -3425,6 +3308,94 @@ async fn host_wait_is_evaluated_at_once_and_each_interval_until_it_continues() {
     );
     assert_eq!(terminal_count(&reports), 1);
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+}
+
+const CREDENTIAL_WAIT_FACTS: &str = r#"{"provider":"codex","reason":"exhausted","repairers":["member","host"],"resetsAt":"2026-07-23T00:05:00Z"}"#;
+
+fn credential_wait_fixture(resumes: &str) -> Fixture {
+    let payload = format!(r#"{{"credential":{CREDENTIAL_WAIT_FACTS}}}"#);
+    fixture_with(
+        TREE_DIGEST,
+        "waiting",
+        "null",
+        &[
+            ("TREE_TEST_WAIT_KIND", "credential"),
+            (
+                "TREE_TEST_WAIT_RULE",
+                r#"{"source":"credential","event":["credential.reset"],"where":"event.run == run.id and event.wait == wait.id"}"#,
+            ),
+            ("TREE_TEST_WAIT_PAYLOAD", &payload),
+            ("TREE_TEST_RESUMES", resumes),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn credential_wait_reports_its_facts_and_is_evaluated_until_it_continues() {
+    let mut fixture = credential_wait_fixture("held held continue");
+    start(&mut fixture).await;
+    wait_for_reports(&mut fixture.manager, |reports| {
+        progress(reports)
+            .iter()
+            .any(|(_, attempt, state, _)| *attempt == 2 && *state == "running")
+    })
+    .await;
+    fs::write(fixture.log.join("proceed"), b"").unwrap();
+    let reports = finished_reports(&mut fixture.manager).await;
+
+    assert_eq!(order(&fixture.log), ["resume", "resume", "resume"]);
+    assert_eq!(
+        progress(&reports),
+        [
+            (1, 1, "waiting", json!(["merge"])),
+            (2, 2, "running", json!(["merge"])),
+        ]
+    );
+    let facts: Value = serde_json::from_str(CREDENTIAL_WAIT_FACTS).unwrap();
+    let waits = reported_waits(&reports, &fixture.offer);
+    assert_eq!(waits.len(), 1);
+    // The host can repair this credential, so the wait requests no release.
+    assert_eq!(
+        waits[0].0,
+        json!({
+            "kind": "credential",
+            "since": WAIT_SINCE,
+            "step": ["merge"],
+            "credential": facts,
+        })
+    );
+    assert_eq!(terminal_count(&reports), 1);
+    assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+}
+
+#[test]
+fn credential_wait_is_unreadable_until_its_facts_are_valid() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wait.json");
+    let mut record = json!({
+        "kind": "credential",
+        "since": WAIT_SINCE,
+        "step": ["merge"],
+        "then": "merge",
+        "rule": {
+            "source": "credential",
+            "event": ["credential.reset"],
+            "where": "event.run == run.id and event.wait == wait.id",
+        },
+        "payload": {},
+    });
+    fs::write(&path, record.to_string()).unwrap();
+    assert!(super::records::read_wait(directory.path()).is_none());
+
+    let facts: Value = serde_json::from_str(CREDENTIAL_WAIT_FACTS).unwrap();
+    record["payload"]["credential"] = facts.clone();
+    record["payload"]["credential"]["repairers"] = json!(["member", "member"]);
+    fs::write(&path, record.to_string()).unwrap();
+    assert!(super::records::read_wait(directory.path()).is_none());
+
+    record["payload"]["credential"] = facts;
+    fs::write(&path, record.to_string()).unwrap();
+    assert!(super::records::read_wait(directory.path()).is_some());
 }
 
 /// The `since` of the wait the injected `useful` leaves a waiting run on.
@@ -3629,6 +3600,29 @@ async fn an_ungated_tree_runs_useful_commands_carry_no_disk_gate() {
     assert_eq!(resumed, Vec::<String>::new());
 }
 
+#[tokio::test]
+async fn an_ungated_tree_passes_the_previous_process_children_lock() {
+    let work_root = tempfile::tempdir().unwrap();
+    let lock_path = work_root
+        .path()
+        .join(super::super::workspace::CHILDREN_LOCK_FILE_NAME);
+    fs::File::create(&lock_path).unwrap();
+    let name = useful_execution::RUNNER_CHILDREN_LOCK_ENVIRONMENT;
+    let mut fixture = control_wait_fixture_tuned(
+        "answer",
+        &[(name, "/offered/children-lock")],
+        |dependencies| dependencies.with_children_lock(&lock_path),
+    );
+
+    answer_after(&mut fixture, || ()).await;
+
+    let expected = format!("{name}={}", lock_path.display());
+    for command in ["create.env", "resume.env"] {
+        let lines = logged_lines(&fixture.log, command);
+        assert!(lines.contains(&expected));
+    }
+}
+
 async fn wait_for_waiting(fixture: &mut Fixture) {
     wait_for_reports(&mut fixture.manager, |reports| {
         progress(reports)
@@ -3663,7 +3657,7 @@ async fn start_other(
     None
 }
 
-// The runner takes an offer while the run it holds waits, and neither run's lease or end
+// The runner takes an offer while the run it holds waits, and neither run's end
 // waits on the other.
 #[tokio::test]
 async fn an_offer_is_taken_while_the_held_run_waits_and_each_run_ends_alone() {
@@ -3676,7 +3670,6 @@ async fn an_offer_is_taken_while_the_held_run_waits_and_each_run_ends_alone() {
             ("TREE_TEST_WAIT_SOURCE", "github"),
         ],
     );
-    let lease_time = hold_lease_time(&mut fixture.manager);
     let first = fixture.offer.clone();
     let second = other_offer(&first, '6');
     let work = fixture._temporary.path().join("work").join(BOOT);
@@ -3703,16 +3696,6 @@ async fn an_offer_is_taken_while_the_held_run_waits_and_each_run_ends_alone() {
     })
     .await;
     assert!(first_directory.is_dir());
-
-    lease_time.advance(Duration::from_secs(1));
-    assert_eq!(
-        renew_lease(
-            &mut fixture.manager,
-            &first,
-            "eff_01k0z6r1w8f4jy2m7q9v3x5arn"
-        ),
-        "applied"
-    );
 
     fs::write(first_log.join("answer"), "continue").unwrap();
     let first_reports =
@@ -3927,7 +3910,7 @@ struct ReplacedBesideAWait {
     activity: Arc<super::RunActivity>,
     cloud: Arc<crate::service::test_support::FakeAgentLoginCloud>,
     installed: PathBuf,
-    _setup: Arc<crate::agent_login::setup::AgentLoginSetup>,
+    setup: Arc<crate::agent_login::setup::AgentLoginSetup>,
     state: tempfile::TempDir,
 }
 
@@ -3952,7 +3935,7 @@ async fn replaced_beside_a_wait_arranged(
     use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
     use crate::service::control::{AdmissionAgentLogins, LiveStatus};
     use crate::service::test_support::{
-        CountedGate, FakeAgentLoginCloud, fake_agent_login_material, fake_agent_login_setup,
+        FakeAgentLoginCloud, fake_agent_login_material, fake_agent_login_setup,
         fake_codex_authorized,
     };
 
@@ -3967,7 +3950,6 @@ async fn replaced_beside_a_wait_arranged(
     let (recorder, _capture) = crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
     let setup = Arc::new(AgentLoginSetup::new(
         fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder),
-        Arc::new(CountedGate::idle()),
         || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
     ));
     assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
@@ -3983,26 +3965,7 @@ async fn replaced_beside_a_wait_arranged(
     arrange(&mut fixture, &cloud, &status);
     start(&mut fixture).await;
     wait_for_waiting(&mut fixture).await;
-    // The run can be reported waiting while `create`, which wrote its wait, is still in
-    // flight; nothing of it runs once that has exited.
-    let activity = crate::service::test_support::with_watchdog(async {
-        loop {
-            let held = fixture.manager.held_runs();
-            if held.while_still(&mut || ()) {
-                let super::HeldRuns::Waiting(activities) = held else {
-                    panic!("the run is not held waiting");
-                };
-                return Arc::clone(&activities[0]);
-            }
-            crate::service::Sleeper::sleep(
-                &crate::service::TokioSleeper,
-                Duration::from_millis(10),
-            )
-            .await;
-        }
-    })
-    .await
-    .expect("the held run's command did not end");
+    let activity = waiting_activity(&mut fixture);
     assert_eq!(fs::read(&installed).unwrap(), fake_agent_login_material(1));
     cloud.answer(fake_codex_authorized(2));
     ReplacedBesideAWait {
@@ -4010,29 +3973,18 @@ async fn replaced_beside_a_wait_arranged(
         activity,
         cloud,
         installed,
-        _setup: setup,
+        setup,
         state,
     }
 }
 
-// An admission made while a run the runner holds waits with a command in flight is accepted
-// on the login the runner holds, installing nothing; with no command in flight its own setup
-// asks for the replaced generation and installs it before its run starts.
+// A command in flight leaves an unheld login available for the next admission to replace.
 #[tokio::test]
-async fn an_admission_beside_a_waiting_run_installs_only_while_none_of_its_commands_runs() {
+async fn an_admission_replaces_an_unheld_login_beside_an_in_flight_command() {
     use crate::service::test_support::fake_agent_login_material;
 
     let mut beside = replaced_beside_a_wait().await;
-    let command = beside.activity.start_command();
-    let second = other_offer(&beside.fixture.offer, '6');
-    assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
-    assert_eq!(
-        fs::read(&beside.installed).unwrap(),
-        fake_agent_login_material(1)
-    );
-    drop(command);
-
-    let mut beside = replaced_beside_a_wait().await;
+    let _command = beside.activity.start_command();
     let second = other_offer(&beside.fixture.offer, '6');
     let delivered = beside.cloud.deliveries();
     assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
@@ -4043,12 +3995,10 @@ async fn an_admission_beside_a_waiting_run_installs_only_while_none_of_its_comma
     );
 }
 
-// a run admitted with no mode keeps its GitHub
-// token file, and its refresh still asks Cloud, after an assignment is admitted beside it in
-// `host`; that admission's setup removes the installed Codex login only while the waiting run
-// has no command in flight, and the waiting run's next command is offered none.
+// A run admitted without a mode keeps its own GitHub token and refreshes it
+// after a host-mode admission. The admission can remove an unheld Codex login.
 #[tokio::test]
-async fn an_admission_in_host_beside_a_waiting_run_removes_the_login_only_between_its_commands() {
+async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login() {
     use crate::control_protocol::{AgentLoginProvider, CredentialMode};
     use crate::service::test_support::{
         FakeGrantToken, controlled_sleeper, fake_agent_login_material, fake_grant_token,
@@ -4059,9 +4009,11 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_the_login_only_betwee
         ..other_offer(offer, '6')
     };
 
-    // A command of the waiting run is in flight: nothing is removed or reported.
+    // The waiting run holds the login: nothing is removed or reported.
     let mut beside = replaced_beside_a_wait().await;
-    let command = beside.activity.start_command();
+    beside
+        .setup
+        .hold_login_for_test(AgentLoginProvider::Codex, 1);
     let second = in_host(&beside.fixture.offer);
     let reported = beside.cloud.status_requests();
     assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
@@ -4070,9 +4022,8 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_the_login_only_betwee
         fake_agent_login_material(1)
     );
     assert_eq!(beside.cloud.status_requests(), reported);
-    drop(command);
 
-    // None is: the login is removed and reported once, and the waiting run's tokens and
+    // The login is removed and reported once, and the waiting run's tokens and
     // refresh are its own.
     let mut first_log = PathBuf::new();
     let mut refreshes = None;
@@ -4224,16 +4175,10 @@ async fn each_held_run_applies_its_own_controls_and_deliveries() {
 fn cloud_wait_fixture() -> Fixture {
     control_wait_fixture(
         "external",
-        &[
-            (
-                "TREE_TEST_WAIT_RULE",
-                r#"{"source":"cloud","event":["run.ended"],"where":"event.runId == \"run_01k0z6r1w8f4jy2m7q9v3x5abt\" and event.outcome == \"ok\""}"#,
-            ),
-            (
-                "TREE_TEST_WAIT_RELEASE",
-                r#"{"permitted":false,"executionRootSteps":[{"id":"merge"}]}"#,
-            ),
-        ],
+        &[(
+            "TREE_TEST_WAIT_RULE",
+            r#"{"source":"cloud","event":["run.ended"],"where":"event.runId == \"run_01k0z6r1w8f4jy2m7q9v3x5abt\" and event.outcome == \"ok\""}"#,
+        )],
     )
 }
 
@@ -4309,7 +4254,7 @@ steps:
     },
 ];
 
-async fn released_workspace(fixture: &mut Fixture) -> (PathBuf, Value) {
+async fn released_workspace(fixture: &mut Fixture, release: Value) -> (PathBuf, Value) {
     let workspace = start_record_tree(fixture).await;
     let reports = finished_reports(&mut fixture.manager).await;
     let terminal = encoded_frame(reports.last().unwrap(), &fixture.offer);
@@ -4317,7 +4262,7 @@ async fn released_workspace(fixture: &mut Fixture) -> (PathBuf, Value) {
     assert_eq!(terminal["payload"]["finalExecutionEventSequence"], 0);
     assert_eq!(terminal_count(&reports), 1);
     let wait = reported_waits(&reports, &fixture.offer).pop().unwrap().0;
-    assert_eq!(wait["release"], json!({"permitted":true}));
+    assert_eq!(wait["release"], release);
     assert_eq!(
         retention_reports(&settled_observations(&mut fixture.manager).await),
         [(
@@ -4343,7 +4288,7 @@ async fn release_wait_stores_the_waiting_record_and_takes_another_offer() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, RELEASE_WAIT_TREE, shared.path());
-    released_workspace(&mut fixture).await;
+    released_workspace(&mut fixture, json!({"resumesFrom": "finish"})).await;
     assert_eq!(
         gateway.state.lock().unwrap().kept_run_state().as_deref(),
         Some("waiting")
@@ -4358,47 +4303,138 @@ async fn release_wait_stores_the_waiting_record_and_takes_another_offer() {
 }
 
 #[tokio::test]
-async fn release_wait_requiring_the_execution_root_holds_after_storage() {
-    const NEEDS_ROOT: &[TreeFile] = &[
-        TreeFile {
-            path: "workflow.yaml",
-            bytes: RELEASE_WAIT_TREE[0].bytes,
-            executable: false,
-        },
-        TreeFile {
-            path: "child.yaml",
-            bytes: br#"schemaVersion: 1
+async fn a_member_credential_wait_releases_then_holds_when_adopted() {
+    use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
+    use crate::control_protocol::{AgentLoginProvider, CredentialMode};
+    use crate::service::test_support::FakeGrantToken;
+    use useful_execution::IntegrationAs;
+
+    const TREE: &[TreeFile] = &[TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: build
+requires: {integrations: {linear: {as: member}}}
 steps:
-  work: {kind: cmd, command: {argv: [sh, -c, "true"]}}
+  build: {kind: cmd, workspace: new, command: {argv: ["true"]}}
 "#,
-            executable: false,
-        },
-    ];
+        executable: false,
+    }];
+    let gateway = RecordGateway::new(RecordFault::None);
+    let (mut fixture, _) = record_fixture_with_files(&gateway, TREE);
+    no_source_offer(&mut fixture);
+    fixture.offer.credential_mode = Some(CredentialMode::Cloud);
+    let issued = issue_github_token(&mut fixture, &[]);
+    let github = || listed_row("github", "GH_TOKEN", "GH_TOKEN_FILE");
+    issued.cloud.answer_credential_providers(Ok(vec![github()]));
+    issued.cloud.answer_grant_providers(Ok(vec![github()]));
+    issued.cloud.answer_grant_token_at(
+        AgentLoginProvider::Linear,
+        IntegrationAs::Member,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized)),
+    );
+
+    let workspace = start_record_tree(&mut fixture).await;
+    wait_for_missing_credential(&mut fixture, "linear", &["member"]).await;
+    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
+    assert_eq!(
+        reported_waits(&reports, &fixture.offer).pop().unwrap().0["release"],
+        json!({"resumesFrom": "build"})
+    );
+    let reports = finished_reports(&mut fixture.manager).await;
+    assert_eq!(
+        encoded_frame(reports.last().unwrap(), &fixture.offer)["type"],
+        "execution_released"
+    );
+    assert_eq!(
+        gateway.state.lock().unwrap().kept_run_state().as_deref(),
+        Some("waiting")
+    );
+    settled_observations(&mut fixture.manager).await;
+    acknowledge_retention(&mut fixture.manager);
+
+    let next = continuation_of(&fixture.offer, BOOT, &workspace, &[], "cn1");
+    assert_eq!(start_other(&mut fixture, &next, '6').await, None);
+    let document =
+        assignment_directory(&workspace, &next.assignment_id).join("private/tree-run.json");
+    wait_for_record_condition(|| {
+        fs::read(&document)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|reply| {
+                reply["command"] == "useful workflow run resume" && reply["outcome"] == "waiting"
+            })
+    })
+    .await;
+    let reports = queued_assignment_reports(&mut fixture.manager, &next.assignment_id);
+    assert_eq!(terminal_count(&reports), 0);
+    issued.cloud.answer_grant_token_at(
+        AgentLoginProvider::Linear,
+        IntegrationAs::Member,
+        FakeGrantToken::Issue(3),
+    );
+    let reports = finished_assignment_reports(&mut fixture.manager, &next.assignment_id).await;
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, .. })
+            if outcome["outcome"] == "succeeded"),
+        "{reports:#?}"
+    );
+}
+
+const NEEDS_ROOT: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: releaseWait
+environmentPassthrough: [SHARED]
+outcomes: [landed, failed]
+steps:
+  prepare:
+    kind: workflow
+    workflow: prepare.yaml
+    on:
+      succeeded:
+        wait: external
+        runner: release
+        then: finish
+        rule: {source: cloud, event: run.ended, where: 'event.runId == "run_01k0z6r1w8f4jy2m7q9v3x5abt" and event.outcome == "ok"'}
+      failed: exit.failed
+  finish:
+    kind: workflow
+    workflow: finish.yaml
+    on: {succeeded: exit.landed, failed: exit.failed}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "prepare.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  work: {kind: cmd, command: {argv: [sh, -c, 'echo prepare >> "$SHARED/calls"']}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "finish.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  work: {kind: cmd, command: {argv: [sh, -c, 'echo finish >> "$SHARED/calls"']}}
+"#,
+        executable: false,
+    },
+];
+
+// SC-CLOUDWAIT-2
+#[tokio::test]
+async fn release_wait_requiring_the_execution_root_releases_after_storage() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, NEEDS_ROOT, shared.path());
-    start_record_tree(&mut fixture).await;
-    wait_for_waiting(&mut fixture).await;
-    wait_for_record_condition(|| {
-        gateway.state.lock().unwrap().kept_run_state().as_deref() == Some("waiting")
-    })
-    .await;
-    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
-    let wait = reported_waits(&reports, &fixture.offer).pop().unwrap().0;
+    released_workspace(&mut fixture, json!({"resumesFrom": "prepare"})).await;
     assert_eq!(
-        wait["release"],
-        json!({"permitted":false, "executionRootSteps":[{"id":"finish","child":"work"}]})
-    );
-    let event = wait_event(
-        &fixture.offer,
-        &format!("external@{}", wait["since"].as_str().unwrap()),
-    );
-    fixture.manager.handle_run_wait_event(event).unwrap();
-    let reports = finished_reports(&mut fixture.manager).await;
-    assert_eq!(
-        chosen_outcome(&reports).as_deref(),
-        Some("landed"),
-        "{reports:#?}"
+        gateway.state.lock().unwrap().kept_run_state().as_deref(),
+        Some("waiting")
     );
 }
 
@@ -4452,7 +4488,7 @@ steps:
     assert_eq!(terminal_count(&reports), 0, "{reports:#?}");
     assert_eq!(
         reported_waits(&reports, &fixture.offer).pop().unwrap().0["release"],
-        json!({"permitted":true})
+        json!({"resumesFrom": "finish"})
     );
     cancel_assignment(&mut fixture);
     let reports = finished_reports(&mut fixture.manager).await;
@@ -4534,7 +4570,7 @@ async fn release_wait_handover_holds_for_a_matched_event() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut prior = handover_fixture(&gateway, RELEASE_WAIT_TREE, shared.path());
-    released_workspace(&mut prior).await;
+    released_workspace(&mut prior, json!({"resumesFrom": "finish"})).await;
     let mut replacement = handover_fixture(&gateway, RELEASE_WAIT_TREE, shared.path());
     replacement.offer = handover_of(&prior.offer, &[], "hn2");
     drop(prior);
@@ -4569,13 +4605,65 @@ async fn release_wait_handover_holds_for_a_matched_event() {
     );
 }
 
+// SC-CLOUDWAIT-11
+#[tokio::test]
+async fn release_wait_handover_replays_the_execution_root_and_uses_the_recorded_event() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let mut prior = handover_fixture(&gateway, NEEDS_ROOT, shared.path());
+    let (_, prior_wait) = released_workspace(&mut prior, json!({"resumesFrom": "prepare"})).await;
+    let since = prior_wait["since"].as_str().unwrap();
+
+    // Step-only progress can still carry the original wait while replay starts.
+    let reported_another_wait = |reports: &[ExecutionReport]| {
+        reports.iter().any(|report| {
+            let ExecutionReport::TreeProgress { progress, .. } = report else {
+                return false;
+            };
+            progress.wait.as_ref().is_some_and(|wait| {
+                progress.attempt != 1 || wait.kind != "external" || wait.since != since
+            })
+        })
+    };
+
+    let mut replacement = handover_fixture(&gateway, NEEDS_ROOT, shared.path());
+    replacement.offer = handover_of(&prior.offer, &[], "hn2");
+    drop(prior);
+    start_record_tree(&mut replacement).await;
+    wait_for_waiting(&mut replacement).await;
+    let reports =
+        queued_assignment_reports(&mut replacement.manager, &replacement.offer.assignment_id);
+    assert!(!reported_another_wait(&reports), "{reports:#?}");
+    assert_eq!(logged_lines(shared.path(), "calls"), ["prepare"]);
+
+    let event = wait_event(&replacement.offer, &format!("external@{since}"));
+    replacement.manager.handle_run_wait_event(event).unwrap();
+    wait_for_reports(&mut replacement.manager, |reports| {
+        terminal_count(reports) > 0 || reported_another_wait(reports)
+    })
+    .await;
+    let reports =
+        queued_assignment_reports(&mut replacement.manager, &replacement.offer.assignment_id);
+    assert!(!reported_another_wait(&reports), "{reports:#?}");
+    let reports = finished_reports(&mut replacement.manager).await;
+    assert_eq!(
+        chosen_outcome(&reports).as_deref(),
+        Some("landed"),
+        "{reports:#?}"
+    );
+    assert_eq!(
+        logged_lines(shared.path(), "calls"),
+        ["prepare", "prepare", "finish"]
+    );
+}
+
 // SC-CLOUDWAIT-3
 #[tokio::test]
 async fn release_wait_retaining_boot_resumes_at_then_on_a_matched_event() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, RELEASE_WAIT_TREE, shared.path());
-    let (workspace, _) = released_workspace(&mut fixture).await;
+    let (workspace, _) = released_workspace(&mut fixture, json!({"resumesFrom": "finish"})).await;
     let work = shared.path().join("work");
     assert_eq!(fs::read_to_string(&work).unwrap(), "work\n");
 
@@ -4622,7 +4710,11 @@ steps:
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, APPROVAL, shared.path());
-    let (workspace, _) = released_workspace(&mut fixture).await;
+    let (workspace, _) = released_workspace(
+        &mut fixture,
+        json!({"resumesFrom": "finish", "handBackResumesFrom": "review"}),
+    )
+    .await;
     let next = continuation_of(&fixture.offer, BOOT, &workspace, &[], "cn1");
     assert_eq!(start_other(&mut fixture, &next, '6').await, None);
     wait_for_assignment_reports(&mut fixture.manager, &next.assignment_id, |reports| {
@@ -4686,7 +4778,7 @@ steps:
   prepare:
     kind: cmd
     workspace: new
-    command: {argv: [sh, -ec, 'echo prepare >> "$SHARED/calls"; while test -f "$SHARED/hold"; do sleep 0.05; done']}
+    command: {argv: [sh, -ec, 'echo prepare >> "$SHARED/calls"']}
 "#,
     executable: false,
 };
@@ -4744,7 +4836,7 @@ steps:
   fix:
     kind: cmd
     workspace: new
-    command: {argv: [sh, -ec, 'touch "$SHARED/fixed"; echo fix >> "$SHARED/calls"']}
+    command: {argv: [sh, -ec, 'touch "$SHARED/fix-started"; while test -f "$SHARED/hold-fix"; do sleep 0.05; done; touch "$SHARED/fixed"; echo fix >> "$SHARED/calls"']}
 "#,
         executable: false,
     },
@@ -4758,7 +4850,6 @@ fn assert_nested_repair_wait(wait: &Value) {
 async fn pending_nested_repair_wait(
     manager: &mut AssignmentManager,
     offer: &AssignmentOffer,
-    release: Value,
 ) -> Value {
     wait_for_assignment_reports(manager, &offer.assignment_id, |reports| {
         reported_state(reports, "waiting")
@@ -4768,7 +4859,7 @@ async fn pending_nested_repair_wait(
     assert_eq!(terminal_count(&reports), 0, "{reports:#?}");
     let wait = reported_waits(&reports, offer).pop().unwrap().0;
     assert_nested_repair_wait(&wait);
-    assert_eq!(wait["release"], release);
+    assert_eq!(wait["release"], json!({"resumesFrom": "outer"}));
     wait
 }
 
@@ -4798,9 +4889,8 @@ async fn retry_nested_release_wait(
     manager: &mut AssignmentManager,
     offer: &AssignmentOffer,
     shared: &Path,
-    release: Value,
 ) {
-    let wait = pending_nested_repair_wait(manager, offer, release).await;
+    let wait = pending_nested_repair_wait(manager, offer).await;
     assert_eq!(logged_lines(shared, "calls"), ["prepare", "work"]);
     fs::write(shared.join("fixed"), b"").unwrap();
     send_nested_repair_retry(manager, offer, &wait);
@@ -4813,7 +4903,7 @@ async fn retry_nested_release_wait_into_fix(
     offer: &AssignmentOffer,
     shared: &Path,
 ) {
-    let wait = pending_nested_repair_wait(manager, offer, json!({"permitted": true})).await;
+    let wait = pending_nested_repair_wait(manager, offer).await;
     assert_eq!(logged_lines(shared, "calls"), ["prepare", "work"]);
     send_nested_repair_retry(manager, offer, &wait);
     let waiting_reports = |reports: &[ExecutionReport]| {
@@ -4844,18 +4934,12 @@ async fn release_wait_in_a_nested_workflow_continues_in_place_on_the_retaining_b
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, NESTED_RELEASE_WAIT_TREE, shared.path());
-    let (workspace, wait) = released_workspace(&mut fixture).await;
+    let (workspace, wait) = released_workspace(&mut fixture, json!({"resumesFrom": "outer"})).await;
     assert_nested_repair_wait(&wait);
 
     let next = continuation_of(&fixture.offer, BOOT, &workspace, &[], "cn1");
     assert_eq!(start_other(&mut fixture, &next, '6').await, None);
-    retry_nested_release_wait(
-        &mut fixture.manager,
-        &next,
-        shared.path(),
-        json!({"permitted": true}),
-    )
-    .await;
+    retry_nested_release_wait(&mut fixture.manager, &next, shared.path()).await;
     assert_eq!(
         logged_lines(shared.path(), "calls"),
         ["prepare", "work", "work"]
@@ -4864,11 +4948,11 @@ async fn release_wait_in_a_nested_workflow_continues_in_place_on_the_retaining_b
 
 // SC-CLOUDWAIT-7
 #[tokio::test]
-async fn release_wait_in_a_nested_workflow_restarts_the_nested_workflow_on_handover() {
+async fn release_wait_in_a_nested_workflow_retries_at_the_recorded_stage_on_handover() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut prior = handover_fixture(&gateway, NESTED_RELEASE_WAIT_TREE, shared.path());
-    let (_, wait) = released_workspace(&mut prior).await;
+    let (_, wait) = released_workspace(&mut prior, json!({"resumesFrom": "outer"})).await;
     assert_nested_repair_wait(&wait);
     assert_eq!(
         gateway.state.lock().unwrap().kept_run_state().as_deref(),
@@ -4879,22 +4963,16 @@ async fn release_wait_in_a_nested_workflow_restarts_the_nested_workflow_on_hando
     replacement.offer = handover_of(&prior.offer, &[], "hn2");
     drop(prior);
     start_record_tree(&mut replacement).await;
-    retry_nested_release_wait(
-        &mut replacement.manager,
-        &replacement.offer,
-        shared.path(),
-        json!({"permitted": true}),
-    )
-    .await;
+    retry_nested_release_wait(&mut replacement.manager, &replacement.offer, shared.path()).await;
     assert_eq!(
         logged_lines(shared.path(), "calls"),
-        ["prepare", "work", "prepare", "work"]
+        ["prepare", "work", "work"]
     );
 }
 
 // SC-CLOUDWAIT-7
 #[tokio::test]
-async fn release_wait_in_a_nested_workflow_holds_if_a_stage_needs_the_execution_root() {
+async fn release_wait_in_a_nested_workflow_continues_when_a_stage_needs_the_execution_root() {
     const NEEDS_ROOT: &[TreeFile] = &[
         NESTED_RELEASE_WAIT_ROOT,
         NESTED_RELEASE_WAIT_PART,
@@ -4914,18 +4992,12 @@ steps:
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, NEEDS_ROOT, shared.path());
-    start_record_tree(&mut fixture).await;
-    wait_for_record_condition(|| {
-        gateway.state.lock().unwrap().kept_run_state().as_deref() == Some("waiting")
-    })
-    .await;
-    retry_nested_release_wait(
-        &mut fixture.manager,
-        &fixture.offer,
-        shared.path(),
-        json!({"permitted": false, "executionRootSteps": [{"id": "outer", "child": "work.build"}]}),
-    )
-    .await;
+    let (workspace, wait) = released_workspace(&mut fixture, json!({"resumesFrom": "outer"})).await;
+    assert_nested_repair_wait(&wait);
+
+    let next = continuation_of(&fixture.offer, BOOT, &workspace, &[], "cn1");
+    assert_eq!(start_other(&mut fixture, &next, '6').await, None);
+    retry_nested_release_wait(&mut fixture.manager, &next, shared.path()).await;
     assert_eq!(
         logged_lines(shared.path(), "calls"),
         ["prepare", "work", "work"]
@@ -4938,7 +5010,7 @@ async fn release_wait_in_a_nested_workflow_continues_at_fix_on_the_retaining_boo
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut fixture = handover_fixture(&gateway, NESTED_RELEASE_WAIT_FIX_TREE, shared.path());
-    let (workspace, wait) = released_workspace(&mut fixture).await;
+    let (workspace, wait) = released_workspace(&mut fixture, json!({"resumesFrom": "outer"})).await;
     assert_nested_repair_wait(&wait);
 
     let next = continuation_of(&fixture.offer, BOOT, &workspace, &[], "cn1");
@@ -4952,11 +5024,11 @@ async fn release_wait_in_a_nested_workflow_continues_at_fix_on_the_retaining_boo
 
 // SC-CLOUDWAIT-8
 #[tokio::test]
-async fn release_wait_in_a_nested_workflow_continues_at_fix_after_replaying_the_wait_on_handover() {
+async fn release_wait_in_a_nested_workflow_continues_at_fix_after_restoring_the_wait_on_handover() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut prior = handover_fixture(&gateway, NESTED_RELEASE_WAIT_FIX_TREE, shared.path());
-    let (_, wait) = released_workspace(&mut prior).await;
+    let (_, wait) = released_workspace(&mut prior, json!({"resumesFrom": "outer"})).await;
     assert_nested_repair_wait(&wait);
 
     let mut replacement = handover_fixture(&gateway, NESTED_RELEASE_WAIT_FIX_TREE, shared.path());
@@ -4967,7 +5039,7 @@ async fn release_wait_in_a_nested_workflow_continues_at_fix_after_replaying_the_
         .await;
     assert_eq!(
         logged_lines(shared.path(), "calls"),
-        ["prepare", "work", "prepare", "work", "fix", "work"]
+        ["prepare", "work", "fix", "work"]
     );
 }
 
@@ -4977,24 +5049,20 @@ async fn release_wait_in_a_nested_workflow_uses_the_recorded_retry_on_a_second_h
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let mut prior = handover_fixture(&gateway, NESTED_RELEASE_WAIT_FIX_TREE, shared.path());
-    let (_, wait) = released_workspace(&mut prior).await;
+    let (_, wait) = released_workspace(&mut prior, json!({"resumesFrom": "outer"})).await;
     assert_nested_repair_wait(&wait);
 
     let mut replacement = handover_fixture(&gateway, NESTED_RELEASE_WAIT_FIX_TREE, shared.path());
     replacement.offer = handover_of(&prior.offer, &[], "hn2");
     drop(prior);
     start_record_tree(&mut replacement).await;
-    let wait = pending_nested_repair_wait(
-        &mut replacement.manager,
-        &replacement.offer,
-        json!({"permitted": true}),
-    )
-    .await;
-    let hold = shared.path().join("hold");
+    let wait = pending_nested_repair_wait(&mut replacement.manager, &replacement.offer).await;
+    let hold = shared.path().join("hold-fix");
+    let fix_started = shared.path().join("fix-started");
     fs::write(&hold, b"").unwrap();
     send_nested_repair_retry(&mut replacement.manager, &replacement.offer, &wait);
     wait_for_record_condition(|| {
-        logged_lines(shared.path(), "calls") == ["prepare", "work", "prepare"]
+        fix_started.exists()
             && gateway
                 .state
                 .lock()
@@ -5003,6 +5071,8 @@ async fn release_wait_in_a_nested_workflow_uses_the_recorded_retry_on_a_second_h
                 .is_some_and(|record| record["attempts"] == 2)
     })
     .await;
+    assert_eq!(logged_lines(shared.path(), "calls"), ["prepare", "work"]);
+    assert!(!shared.path().join("fixed").exists());
     lose_recovery_runner(&mut replacement).await;
     fs::remove_file(hold).unwrap();
 
@@ -5031,9 +5101,7 @@ async fn release_wait_in_a_nested_workflow_uses_the_recorded_retry_on_a_second_h
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
     assert_eq!(
         logged_lines(shared.path(), "calls"),
-        [
-            "prepare", "work", "prepare", "prepare", "work", "fix", "work"
-        ]
+        ["prepare", "work", "fix", "work"]
     );
 }
 
@@ -5050,10 +5118,7 @@ async fn cloud_event_for_the_current_wait_is_applied_once_and_the_run_resumes() 
         wait["accepts"],
         json!({"source":"cloud","event":"run.ended","runId":"run_01k0z6r1w8f4jy2m7q9v3x5abt","outcome":"ok"})
     );
-    assert_eq!(
-        wait["release"],
-        json!({"permitted":false,"executionRootSteps":[{"id":"merge"}]})
-    );
+    assert!(wait.get("release").is_none());
     crate::service::Sleeper::sleep(&crate::service::TokioSleeper, Duration::from_millis(200)).await;
     assert_eq!(resumes(&fixture.log), 0);
 
@@ -5446,7 +5511,7 @@ async fn retry_control_continues_the_run_itself() {
 // continues the run itself; no `resume` follows it.
 #[tokio::test]
 async fn retry_control_continues_a_run_waiting_for_its_host() {
-    let mut fixture = fixture_with(
+    let fixture = fixture_with(
         TREE_DIGEST,
         "waiting",
         "null",
@@ -5456,6 +5521,15 @@ async fn retry_control_continues_a_run_waiting_for_its_host() {
             ("TREE_TEST_RESUMES", "gated continue"),
         ],
     );
+    retry_held_wait(fixture, "host").await;
+}
+
+#[tokio::test]
+async fn retry_control_continues_a_run_waiting_for_a_credential() {
+    retry_held_wait(credential_wait_fixture("gated continue"), "credential").await;
+}
+
+async fn retry_held_wait(mut fixture: Fixture, kind: &str) {
     fs::write(fixture.log.join("gate"), b"").unwrap();
     fs::write(fixture.log.join("proceed"), b"").unwrap();
     start(&mut fixture).await;
@@ -5464,9 +5538,9 @@ async fn retry_control_continues_a_run_waiting_for_its_host() {
         resumed == 0
     }))
     .await
-    .expect("the host wait was not evaluated");
+    .expect("the held wait was not evaluated");
     // The control waits for the pause after the evaluation, which holds the wait.
-    send_control(&mut fixture, CONTROL_ID, resolving("retry", "host"));
+    send_control(&mut fixture, CONTROL_ID, resolving("retry", kind));
     fs::remove_file(fixture.log.join("gate")).unwrap();
     let reports = finished_reports(&mut fixture.manager).await;
 
@@ -5557,7 +5631,7 @@ fn refused(id: &str, code: &str) -> RunControlApplication {
 // `useful workflow run cancel --control=withdraw` under the run's environment, which ends the
 // run; no resume follows, and the exit reports the withdrawal with the command's outcome
 // write and the release it confirms. Cloud does not yet accept this `cancelled` finish, which
-// it did not request (AUTO-665): the run's `state` reads `interrupted` once its lease
+// it did not request (AUTO-665): the run's `state` reads `interrupted` once the assignment
 // expires. This pins what the runner sends.
 #[tokio::test]
 async fn withdraw_control_on_a_waiting_run_ends_it_withdrawn_without_a_resume() {
@@ -5846,91 +5920,35 @@ async fn cancellation_during_a_wait_cancels_the_run() {
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("canceled"));
 }
 
-/// Starts the fixture's run, releases it for a lost grant of time once it runs, and returns
-/// its reports, the terminal one acknowledged.
-async fn lose_lease(fixture: &mut Fixture) -> Vec<ExecutionReport> {
-    release_for_lease_loss(fixture).await;
-    finished_reports(&mut fixture.manager).await
-}
-
-/// Starts the fixture's run and, once it runs, releases it as Cloud does when its grant of
-/// time has lapsed.
-async fn release_for_lease_loss(fixture: &mut Fixture) {
-    start(fixture).await;
-    wait_for_reports(&mut fixture.manager, |reports| {
-        progress(reports)
-            .iter()
-            .any(|(_, _, state, _)| *state == "running")
-    })
-    .await;
-    release_running_lease(fixture);
-}
-
-fn release_running_lease(fixture: &mut Fixture) {
+fn stop_held_assignment(fixture: &mut Fixture) {
+    let held = fixture.manager.held_assignments();
     fixture
         .manager
-        .handle_release(AssignmentRelease {
-            effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5abr".to_owned(),
-            assignment_id: fixture.offer.assignment_id.clone(),
-            run_id: fixture.offer.run_id.clone(),
-            attempt_id: fixture.offer.attempt_id.clone(),
-            reason: "execution_lease_expired".to_owned(),
-        })
+        .accept_welcome(
+            &held,
+            &[AssignmentAnswer {
+                assignment_id: fixture.offer.assignment_id.clone(),
+                answer: AssignmentAnswerAnswer::Stop,
+            }],
+        )
         .unwrap();
 }
 
 #[tokio::test]
-async fn lease_loss_kills_the_process_and_reports_no_outcome() {
+async fn a_cloud_stop_ends_the_running_tree_without_reporting_an_outcome() {
     let mut fixture = fixture(TREE_DIGEST, "cancellable", "null");
-    let reports = lose_lease(&mut fixture).await;
+    start(&mut fixture).await;
+    wait_for_reports(&mut fixture.manager, |reports| {
+        reported_state(reports, "running")
+    })
+    .await;
+    stop_held_assignment(&mut fixture);
+    wait_for_assignment_settled(&mut fixture.manager, &fixture.offer.assignment_id).await;
 
     assert!(!fixture.log.join("cancel.args").exists());
-    // The killed process never ended its record.
     assert_eq!(local_record(&fixture.log)["state"], "running");
-    assert_eq!(terminal_count(&reports), 1);
-    assert!(
-        matches!(
-            reports.last(),
-            Some(ExecutionReport::Interrupted { reason, terminal_outcome, .. })
-                if reason == "execution_lease_expired"
-                    && terminal_outcome["reason"] == "execution_lease_expired"
-        ),
-        "{reports:#?}"
-    );
-}
-
-#[tokio::test]
-async fn lease_revocation_names_the_loss_on_the_run_and_execution_phase() {
-    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
-    let mut fixture = fixture_recording(TREE_DIGEST, "cancellable", "null", &[], Some(recorder));
-    let reports = lose_lease(&mut fixture).await;
-
-    let run = capture.event("runner.run");
-    assert_eq!(run["um.interruption.cause"], "execution_lease_expired");
-    assert_eq!(
-        run.get("um.lease.loss_reason"),
-        Some(&json!("lease_revoked_by_cloud"))
-    );
-    let report = reports.last().unwrap();
-    assert!(matches!(
-        report,
-        ExecutionReport::Interrupted {
-            lease_loss: Some(LeaseLossReason::RevokedByCloud),
-            ..
-        }
-    ));
-    assert_eq!(
-        encoded_frame(report, &fixture.offer)["payload"]["leaseLoss"],
-        run["um.lease.loss_reason"]
-    );
-    let phases: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|event| event["event.name"] == "runner.run.execution")
-        .collect();
-    assert_eq!(phases.len(), 1);
-    assert_eq!(phases[0]["um.outcome"], "timeout");
-    assert_eq!(phases[0]["error.type"], "lease_revoked_by_cloud");
+    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
+    assert_eq!(terminal_count(&reports), 0);
 }
 
 /// An event's kind, its count, and the run and assignment it names.
@@ -5950,47 +5968,6 @@ fn logged_runs(manager: &AssignmentManager) -> Vec<LoggedRun> {
         .into_iter()
         .map(|event| (event.kind, event.count, event.run_id, event.assignment_id))
         .collect()
-}
-
-// A run interrupted for a lost grant of time logs a `lease_lost` with its run and
-// assignment once the runner settles it, before Cloud acknowledges its report.
-#[tokio::test]
-async fn a_run_interrupted_for_lease_loss_logs_lease_lost_before_its_report_is_acknowledged() {
-    let mut fixture = fixture(TREE_DIGEST, "cancellable", "null");
-    release_for_lease_loss(&mut fixture).await;
-    let reports =
-        ended_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id).await;
-    assert!(
-        matches!(reports.last(), Some(ExecutionReport::Interrupted { reason, .. })
-            if reason == "execution_lease_expired"),
-        "{reports:#?}"
-    );
-
-    assert_eq!(
-        logged_runs(&fixture.manager),
-        [(
-            OpenWord::Known(RunnerEventKind::LeaseLost),
-            1,
-            Some(fixture.offer.run_id.clone()),
-            Some(fixture.offer.assignment_id.clone()),
-        )]
-    );
-}
-
-// A run interrupted for a lost grant of time is listed as recent with that cause and no
-// chosen outcome.
-#[tokio::test]
-async fn a_run_interrupted_for_lease_loss_is_listed_as_recent_with_its_cause() {
-    let mut fixture = fixture(TREE_DIGEST, "cancellable", "null");
-    lose_lease(&mut fixture).await;
-
-    let entry = recent_entry(&mut fixture).await;
-    assert_eq!(entry.result, OpenWord::Known(RunResult::Interrupted));
-    assert_eq!(
-        entry.interruption_cause.as_deref(),
-        Some("execution_lease_expired")
-    );
-    assert_eq!(entry.chosen_outcome, None);
 }
 
 /// The `run.json` of the run `create` made in the run-scoped home.
@@ -6891,13 +6868,6 @@ fn exited_records_conclude_from_the_engine_result_not_the_chosen_outcome() {
                 reason: CancellationReason::ForceAbort,
             },
         ),
-        (
-            "canceled",
-            Some(CancellationReason::ExecutionLeaseExpired),
-            TransportResult::Interrupted {
-                reason: CancellationReason::ExecutionLeaseExpired,
-            },
-        ),
     ] {
         // A late withdrawal records `withdrawn` over a result that reads `succeeded`.
         for document in [None, Some(result_document("succeeded"))] {
@@ -6937,36 +6907,31 @@ fn exited_records_conclude_from_the_engine_result_not_the_chosen_outcome() {
         let TreeConclusion::Terminal { result, exit, .. } = conclude(
             Some(&record),
             None,
-            Some(CancellationReason::ExecutionLeaseExpired),
+            Some(CancellationReason::RunnerShutdown),
         ) else {
-            panic!("lease loss interrupts an unsettled record");
+            panic!("shutdown interrupts an unsettled record");
         };
         assert_eq!(
             result,
             TransportResult::Interrupted {
-                reason: CancellationReason::ExecutionLeaseExpired
+                reason: CancellationReason::RunnerShutdown
             }
         );
         assert_eq!(exit.chosen_outcome, None);
     }
 }
 
-// A shutdown or lease loss that stops the run before `create` wrote its record is an
+// A shutdown that stops the run before `create` wrote its record is an
 // interruption like any other, with no outcome; with no record and any other end there is
 // no truthful result.
 #[test]
 fn interruption_before_the_run_record_exists_is_reported_interrupted() {
-    for reason in [
-        CancellationReason::RunnerShutdown,
-        CancellationReason::ExecutionLeaseExpired,
-    ] {
-        let TreeConclusion::Terminal { result, exit, .. } = conclude(None, None, Some(reason))
-        else {
-            panic!("{reason:?} before the record exists interrupts the attempt");
-        };
-        assert_eq!(result, TransportResult::Interrupted { reason });
-        assert_eq!(exit.chosen_outcome, None);
-    }
+    let reason = CancellationReason::RunnerShutdown;
+    let TreeConclusion::Terminal { result, exit, .. } = conclude(None, None, Some(reason)) else {
+        panic!("shutdown before the record exists interrupts the attempt");
+    };
+    assert_eq!(result, TransportResult::Interrupted { reason });
+    assert_eq!(exit.chosen_outcome, None);
     for cancellation in [None, Some(CancellationReason::UserRequest)] {
         assert_eq!(
             conclude(None, None, cancellation),
@@ -7569,9 +7534,10 @@ async fn report_for_steps_alone_restates_the_questions_of_the_wait() {
 #[tokio::test]
 async fn run_ending_in_its_first_command_flushes_its_steps_split_at_64_a_report() {
     let mut fixture = fixture(TREE_DIGEST, "exited", "\"planned\"");
-    let root = (0..70)
+    let mut root = (0..70)
         .map(|index| step(&format!("step{index}"), "succeeded"))
         .collect::<Vec<_>>();
+    root[0]["startedAt"] = json!("2026-01-01T00:00:00Z");
     stage_state(&fixture.log, "create", "", &[(1, root)]);
     stage(
         &fixture.log,
@@ -7590,7 +7556,11 @@ async fn run_ending_in_its_first_command_flushes_its_steps_split_at_64_a_report(
 
     assert_eq!(
         progress(&reports),
-        [(1, 1, "running", json!([])), (2, 1, "running", json!([])),]
+        [
+            (1, 1, "running", json!([])),
+            (2, 1, "running", json!([])),
+            (3, 1, "running", json!([])),
+        ]
     );
     let frames = step_frames(&reports);
     assert_eq!(
@@ -7598,7 +7568,7 @@ async fn run_ending_in_its_first_command_flushes_its_steps_split_at_64_a_report(
             .iter()
             .map(|(_, steps)| steps.len())
             .collect::<Vec<_>>(),
-        [64, 7]
+        [0, 64, 7]
     );
     let mut expected = (0..70)
         .map(|index| observed(json!([]), 1, &format!("step{index}"), "succeeded"))
@@ -7615,7 +7585,7 @@ async fn run_ending_in_its_first_command_flushes_its_steps_split_at_64_a_report(
         .rposition(|report| matches!(report, ExecutionReport::TreeProgress { .. }))
         .unwrap();
     assert_eq!(
-        last_progress, 2,
+        last_progress, 3,
         "the steps precede the transitions: {reports:#?}"
     );
     assert_eq!(terminal_count(&reports), 1);
@@ -7911,55 +7881,45 @@ async fn unreadable_state_records_report_nothing_and_leave_the_outcome() {
     let reports = execute(&mut fixture).await;
 
     assert_eq!(
-        step_frames(&reports),
-        [(
+        reported_steps(&reports),
+        [observed(
+            json!([{ "step": "design", "ordinal": 2 }]),
             1,
-            vec![observed(
-                json!([{ "step": "design", "ordinal": 2 }]),
-                1,
-                "write",
-                "succeeded"
-            )]
+            "write",
+            "succeeded"
         )]
     );
     assert_eq!(terminal_count(&reports), 1);
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("planned"));
 }
 
-// Step observations the outbox has no room for cost the run nothing. It ends as its record
-// reads, its own reports queued in the slots held back for them, and the refusal is on its
-// run event rather than a fault.
+// A long backlog can hold both step observations and the run's own final report.
 #[tokio::test]
-async fn step_report_the_outbox_refuses_leaves_the_result_and_is_recorded_on_the_run_event() {
+async fn a_long_report_backlog_keeps_step_observations_and_the_final_result() {
     let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
     let mut fixture = fixture_recording(TREE_DIGEST, "exited", "\"planned\"", &[], Some(recorder));
-    stage_state(
-        &fixture.log,
-        "create",
-        "",
-        &[(1, vec![step("build", "succeeded")])],
-    );
+    let mut build = step("build", "succeeded");
+    build["startedAt"] = json!("2026-07-23T00:00:05Z");
+    stage_state(&fixture.log, "create", "", &[(1, vec![build])]);
     assert_eq!(
         prepare_offered(&mut fixture.manager, &fixture.offer).await,
         None
     );
-    // Only the slots held back for a run's own reports are left.
-    enqueue_transitions(
-        &fixture.manager,
-        (MAXIMUM_SERVICE_OBSERVATIONS - OBSERVATION_RESERVE_BASE) as u64,
-    );
+    enqueue_transitions(&fixture.manager, 2_000);
     start_offered(&mut fixture.manager, &fixture.offer).spawn();
     let reports = finished_reports(&mut fixture.manager).await;
 
-    assert!(step_frames(&reports).is_empty());
+    assert!(!step_frames(&reports).is_empty());
+    // The resume steps are root news first, and the step report after it restates them.
+    assert_eq!(
+        progress_resume_steps(&reports),
+        [(1, Some(vec!["build"])), (1, Some(vec!["build"]))]
+    );
     assert_eq!(terminal_count(&reports), 1);
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("planned"));
     let run = capture.event("runner.run");
     assert_eq!(run["um.run.result"], "succeeded");
-    assert_eq!(
-        run["um.run.step_report_refusal"],
-        "start_observation_capacity_exceeded"
-    );
+    assert_eq!(run.get("um.run.step_report_refusal"), None);
     assert_eq!(run.get("um.executor_fault.reason"), None);
 }
 
@@ -8752,6 +8712,82 @@ async fn adopted_run_resumes_from_the_named_steps_in_the_adopting_environment() 
 }
 
 #[tokio::test]
+async fn fresh_tree_progress_reports_the_first_step_the_engine_started() {
+    const DEPENDENCY_FIRST: &[TreeFile] = &[TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: orderedEntry
+steps:
+  check: {kind: cmd, dependsOn: [setup], command: {argv: [test, -f, ready]}}
+  setup: {kind: cmd, command: {argv: [touch, ready]}}
+"#,
+        executable: false,
+    }];
+    let gateway = RecordGateway::new(RecordFault::None);
+    let (mut fixture, _) = record_fixture_with_files(&gateway, DEPENDENCY_FIRST);
+    no_source_offer(&mut fixture);
+    start_record_tree(&mut fixture).await;
+    let reports = finished_reports(&mut fixture.manager).await;
+    assert_eq!(
+        finished_payload(&reports, &fixture.offer)["outcome"]["outcome"],
+        "succeeded"
+    );
+    let reported = progress_resume_steps(&reports)
+        .into_iter()
+        .filter_map(|(_, steps)| steps)
+        .collect::<Vec<_>>();
+    assert!(!reported.is_empty());
+    assert!(
+        reported.iter().all(|steps| steps == &["setup"]),
+        "{reported:?}"
+    );
+}
+
+// On the boot that kept the run's files the resume steps are those of the attempt after the
+// adopted record's, whatever the attempts beside it record.
+#[tokio::test]
+async fn adopted_run_reports_the_steps_its_first_attempt_resumed_from() {
+    let adopted = adopted(record("exited", Some("failed"), 1, json!([])), None);
+    fs::write(adopted.log.join("proceed"), b"").unwrap();
+    let effective: Vec<_> = (0..255)
+        .map(|index| format!("writer{index}"))
+        .chain(["build".to_owned()])
+        .collect();
+    let attempt = |number: u64, from: Value| {
+        json!({
+            "attemptNumber": number,
+            "continuation": { "fromSteps": from },
+            "progress": { "steps": [] },
+        })
+    };
+    let state = json!({
+        "schemaVersion": 1,
+        "currentAttemptNumber": 2,
+        "attempts": [attempt(1, json!(["design"])), attempt(2, json!(effective)), attempt(3, json!(["review"]))],
+    });
+    fs::write(
+        adopted.run.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let (end, reports) = drive_adopted(&adopted, &["build"], "continue").await;
+
+    succeeded_with(&end, "landed");
+    let resumed = reports
+        .iter()
+        .map(|(_, progress)| (progress.attempt, progress.resumed_from.clone()))
+        .collect::<Vec<_>>();
+    assert!(
+        resumed.iter().any(|(attempt, _)| *attempt == 2),
+        "{resumed:?}"
+    );
+    for (attempt, from) in resumed {
+        assert_eq!(from, (attempt == 2).then(|| effective.clone()));
+    }
+}
+
+#[tokio::test]
 async fn refused_first_resume_ends_the_attempt_failed_with_the_refusal_code() {
     let adopted = adopted(record("exited", Some("failed"), 1, json!([])), None);
     let (end, _) = drive_adopted(&adopted, &["build"], "refuse continue").await;
@@ -8867,6 +8903,7 @@ fn encoded_frame_bytes(report: &ExecutionReport, offer: &AssignmentOffer) -> Vec
         },
         offer.assignment_id.clone(),
         offer.attempt_id.clone(),
+        "2026-07-23T00:00:00Z",
     );
     useful_runner_protocol::encode_runner_frame(&frame)
         .unwrap_or_else(|error| panic!("{report:#?} does not encode: {error:?}"))
@@ -9200,13 +9237,6 @@ async fn cancelled_first_resume_that_started_no_attempt_reports_nothing_of_the_a
                 reason: CancellationReason::RunnerShutdown,
             },
         ),
-        (
-            adopted(record("exited", Some("canceled"), 1, json!([])), None),
-            CancellationReason::ExecutionLeaseExpired,
-            TransportResult::Interrupted {
-                reason: CancellationReason::ExecutionLeaseExpired,
-            },
-        ),
     ];
     for (adopted, reason, expected) in cases {
         let retained = files(&adopted.run);
@@ -9246,7 +9276,7 @@ async fn adopted_run_cancelled_before_its_drive_applies_no_delivery_and_resumes_
         CancellationReason,
         TransportResult,
         &[TriggerDelivery],
-    ); 3] = [
+    ); 2] = [
         (
             adopted(record("exited", Some("landed"), 1, json!([])), None),
             CancellationReason::UserRequest,
@@ -9260,14 +9290,6 @@ async fn adopted_run_cancelled_before_its_drive_applies_no_delivery_and_resumes_
             CancellationReason::RunnerShutdown,
             TransportResult::Interrupted {
                 reason: CancellationReason::RunnerShutdown,
-            },
-            &[],
-        ),
-        (
-            adopted(record("exited", Some("canceled"), 1, json!([])), None),
-            CancellationReason::ExecutionLeaseExpired,
-            TransportResult::Interrupted {
-                reason: CancellationReason::ExecutionLeaseExpired,
             },
             &[],
         ),
@@ -10293,7 +10315,7 @@ async fn refused_first_resume_fails_the_attempt_and_leaves_the_run_continuable()
 }
 
 #[tokio::test]
-async fn lease_lost_while_waiting_reports_the_retained_workspace_and_continues_at_the_wait() {
+async fn a_cloud_stop_while_waiting_retains_the_workspace_and_continues_at_the_wait() {
     let mut fixture = fixture_with(
         TREE_DIGEST,
         "waiting",
@@ -10303,32 +10325,6 @@ async fn lease_lost_while_waiting_reports_the_retained_workspace_and_continues_a
             ("TREE_TEST_WAIT_SOURCE", "github"),
         ],
     );
-    let (_control, mut timers) = control_lease_clock(&mut fixture.manager);
-    let (lost, mut connection) = tokio::sync::watch::channel(false);
-    // Time passes for the lease only while the connection is lost; the runner's own
-    // containment polls pass at once.
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        loop {
-            tokio::select! {
-                request = timers.recv() => match request {
-                    Some(request) => held.push(request),
-                    None => return,
-                },
-                changed = connection.changed() => if changed.is_err() {
-                    return;
-                },
-            }
-            let passing = *connection.borrow();
-            let (due, waiting): (Vec<_>, Vec<_>) = held
-                .into_iter()
-                .partition(|(duration, _)| passing || *duration <= Duration::from_secs(1));
-            held = waiting;
-            for (_, release) in due {
-                release.release();
-            }
-        }
-    });
     start(&mut fixture).await;
     wait_for_reports(&mut fixture.manager, |reports| {
         progress(reports)
@@ -10344,11 +10340,9 @@ async fn lease_lost_while_waiting_reports_the_retained_workspace_and_continues_a
             .unwrap(),
     );
 
-    // The connection is lost and stays lost past the lease.
     fixture.manager.finish_transport();
-    lost.send(true).unwrap();
+    stop_held_assignment(&mut fixture);
     let settled = settled_observations(&mut fixture.manager).await;
-    lost.send(false).unwrap();
 
     // Back on the same boot, the session replays the retention report.
     fixture.manager.finish_transport();
@@ -10451,26 +10445,17 @@ async fn hanging_event_is_abandoned_with_its_group_when_the_assignment_is_cancel
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("canceled"));
 }
 
-// Lease loss abandons a hanging `event` at once, so the attempt is reported interrupted
-// rather than held to its containment deadline.
+// A Cloud stop abandons a hanging `event` and settles without a terminal report.
 #[tokio::test]
-async fn hanging_event_does_not_delay_lease_loss() {
+async fn hanging_event_does_not_delay_a_cloud_stop() {
     let mut fixture = hanging_event_fixture();
     start(&mut fixture).await;
     wait_for_waiting(&mut fixture).await;
     deliver(&mut fixture, delivery("wtd_01k0z6r1w8f4jy2m7q9v3x5abt"));
     let hang = hanging_event(&fixture.log).await;
-    fixture
-        .manager
-        .handle_release(AssignmentRelease {
-            effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5abr".to_owned(),
-            assignment_id: fixture.offer.assignment_id.clone(),
-            run_id: fixture.offer.run_id.clone(),
-            attempt_id: fixture.offer.attempt_id.clone(),
-            reason: "execution_lease_expired".to_owned(),
-        })
-        .unwrap();
-    let reports = finished_reports(&mut fixture.manager).await;
+    stop_held_assignment(&mut fixture);
+    wait_for_assignment_settled(&mut fixture.manager, &fixture.offer.assignment_id).await;
+    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
 
     assert!(
         ended(hang).await,
@@ -10478,13 +10463,7 @@ async fn hanging_event_does_not_delay_lease_loss() {
     );
     assert!(!fixture.log.join("cancel.args").exists());
     assert_eq!(applications(&reports), []);
-    assert!(
-        matches!(
-            reports.last(),
-            Some(ExecutionReport::Interrupted { reason, .. }) if reason == "execution_lease_expired"
-        ),
-        "{reports:#?}"
-    );
+    assert_eq!(terminal_count(&reports), 0);
 }
 
 /// An adopted run waiting on an external wait, which its next `resume` lands.
@@ -11251,6 +11230,303 @@ exports:
     },
 ];
 
+const CLAUDE_LOGIN_TREE: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: claudeLogin
+requires:
+  integrations:
+    claude_code: {}
+agentProfiles:
+  coding:
+    harness:
+      kind: claude_code
+      config: {model: fixture/claude, effort: high}
+steps:
+  check:
+    kind: agent
+    agent:
+      profile: coding
+      systemPrompt: prompt.md
+      message:
+        text: [{file: prompt.md}]
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "prompt.md",
+        bytes: b"Complete the fixture.",
+        executable: false,
+    },
+];
+
+fn useful_with_claude_login_fixture(directory: &Path) -> PathBuf {
+    let claude = directory.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+set -eu
+case "${1-}" in
+  --version)
+    echo '2.1.321 (Claude Code)'
+    exit 0
+    ;;
+  --help)
+    cat <<'HELP'
+Usage: claude [options] [command] [prompt]
+Options:
+  -p, --print Print response
+  --input-format <format> Input format: stream-json
+  --output-format <format> Output format: stream-json
+  --verbose Verbose mode
+  --include-partial-messages Include chunks
+  --forward-subagent-text Forward text
+  --session-id <uuid> Use session
+  --permission-mode <mode> Permission mode
+  --setting-sources <sources> Setting sources
+  --model <model> Model
+  --effort <level> Effort
+  --bare Context via --append-system-prompt[-file]
+  --allowedTools, --allowed-tools <tools...> Allow tools
+  --mcp-config <configs...> Load MCP servers from JSON files or strings
+HELP
+    exit 0
+    ;;
+esac
+test "$CLAUDE_CODE_OAUTH_TOKEN" = "$(cat "${0%/*}/expected-token")"
+printf 'called\n' >> "${0%/*}/claude-calls"
+model=
+session=
+previous=
+for argument in "$@"; do
+  if test "$previous" = --model; then model=$argument; fi
+  if test "$previous" = --session-id; then session=$argument; fi
+  previous=$argument
+done
+IFS= read -r _ || :
+printf '{"type":"system","subtype":"init","cwd":"%s","session_id":"%s","model":"%s","permissionMode":"auto","claude_code_version":"2.1.321"}\n' "$PWD" "$session" "$model"
+if test -f "${0%/*}/limit-token" && test "$CLAUDE_CODE_OAUTH_TOKEN" = "$(cat "${0%/*}/limit-token")"; then
+  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":4102444800},"session_id":"%s"}\n' "$session"
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"rate_limit","session_id":"%s"}\n' "$session"
+  exit 0
+fi
+printf '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-login","type":"message","role":"assistant","content":[],"model":"%s","usage":{"input_tokens":1,"output_tokens":0}}},"session_id":"%s","parent_tool_use_id":null}\n' "$model" "$session"
+printf '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"session_id":"%s","parent_tool_use_id":null}\n' "$session"
+printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}},"session_id":"%s","parent_tool_use_id":null}\n' "$session"
+printf '{"type":"assistant","message":{"id":"msg-login","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"%s"},"parent_tool_use_id":null,"session_id":"%s"}\n' "$model" "$session"
+printf '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":"%s","parent_tool_use_id":null}\n' "$session"
+printf '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}},"session_id":"%s","parent_tool_use_id":null}\n' "$session"
+printf '{"type":"stream_event","event":{"type":"message_stop"},"session_id":"%s","parent_tool_use_id":null}\n' "$session"
+printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"ok","session_id":"%s"}\n' "$session"
+"#,
+    )
+    .unwrap();
+    let useful = directory.join("useful-with-claude");
+    std::os::unix::fs::symlink(built_useful(), directory.join("useful-real")).unwrap();
+    fs::write(
+        &useful,
+        r#"#!/bin/sh
+export PATH="${0%/*}:$PATH"
+exec "${0%/*}/useful-real" "$@"
+"#,
+    )
+    .unwrap();
+    for executable in [&claude, &useful] {
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    useful
+}
+
+#[tokio::test]
+async fn a_tree_records_claude_login_use_against_the_generation_the_step_received() {
+    use crate::agent_login::directory::LoginDirectory;
+    use crate::agent_login::readiness::{ReadinessDocument, UseOutcome, readiness_path};
+    use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
+    use crate::control_protocol::{AgentLoginProvider, CredentialMode};
+    use crate::service::control::{AdmissionAgentLogins, LiveStatus};
+    use crate::service::test_support::{
+        FakeAgentLoginCloud, fake_agent_login_material, fake_agent_login_setup,
+        fake_claude_code_authorized,
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum LoginChange {
+        None,
+        BeforeStart,
+        ReplaceWhileWaiting,
+        RetryWhileWaiting,
+    }
+
+    for change in [
+        LoginChange::None,
+        LoginChange::BeforeStart,
+        LoginChange::ReplaceWhileWaiting,
+        LoginChange::RetryWhileWaiting,
+    ] {
+        let waits = matches!(
+            change,
+            LoginChange::ReplaceWhileWaiting | LoginChange::RetryWhileWaiting
+        );
+        let generation = if matches!(
+            change,
+            LoginChange::BeforeStart | LoginChange::ReplaceWhileWaiting
+        ) {
+            2
+        } else {
+            1
+        };
+        let state = tempfile::tempdir().unwrap();
+        let home = state.path().join("service-home");
+        fs::create_dir(&home).unwrap();
+        let mut fixture = fixture_sourced(
+            TREE_DIGEST,
+            "exited",
+            "null",
+            &[("HOME", home.to_str().unwrap())],
+            None,
+            tuned(super::command::SHORT_COMMAND_BOUND),
+            fixture_source_broker,
+            OfferedTree {
+                files: CLAUDE_LOGIN_TREE,
+                useful: useful_with_claude_login_fixture,
+            },
+        );
+        let expected_token = fixture._temporary.path().join("expected-token");
+        let limit_token = fixture._temporary.path().join("limit-token");
+        fs::write(
+            &expected_token,
+            fake_agent_login_material(if waits { 1 } else { generation }),
+        )
+        .unwrap();
+        if waits {
+            fs::write(&limit_token, fake_agent_login_material(1)).unwrap();
+        }
+        let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+        tree.digest = validated_digest(&built_useful(), CLAUDE_LOGIN_TREE);
+        tree.bindings = json!({});
+        tree.resolution = json!({});
+        tree.stop_before = None;
+        fixture.offer.credential_mode = Some(CredentialMode::Cloud);
+        let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
+        keep_agent_logins_in(&mut fixture.manager, directory.clone());
+        let cloud = FakeAgentLoginCloud::new(fake_claude_code_authorized(1));
+        cloud.answer_credential_providers(Ok(Vec::new()));
+        let (recorder, _capture) =
+            crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
+        let setup = Arc::new(AgentLoginSetup::new(
+            fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder),
+            || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
+        ));
+        let status = Arc::new(LiveStatus::new(
+            "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
+            "rrc_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
+            None,
+        ));
+        fixture
+            .manager
+            .set_up_agent_logins_with(AdmissionAgentLogins::new(&setup, status));
+
+        assert_eq!(
+            prepare_offered(&mut fixture.manager, &fixture.offer).await,
+            None
+        );
+        let readiness = || {
+            ReadinessDocument::load(&readiness_path(directory.path()))
+                .unwrap()
+                .unwrap()
+        };
+        let admitted = readiness();
+        let login = admitted.login(AgentLoginProvider::ClaudeCode).unwrap();
+        assert_eq!(login.installation().unwrap().generation, 1);
+        assert_eq!(login.last_use, None);
+        if change == LoginChange::BeforeStart {
+            cloud.answer(fake_claude_code_authorized(2));
+            assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
+        }
+        start_offered(&mut fixture.manager, &fixture.offer).spawn();
+        if waits {
+            let expected = useful_runner_protocol::TreeProgressWaitCredential::new(
+                "claude_code",
+                "exhausted",
+                &["member", "org"],
+                Some("2100-01-01T00:00:00Z"),
+            )
+            .unwrap();
+            let reported_wait = std::cell::OnceCell::new();
+            wait_for_reports(&mut fixture.manager, |reports| {
+                reports.iter().any(|report| match report {
+                    ExecutionReport::TreeProgress { progress, .. }
+                        if let Some(wait) = &progress.wait =>
+                    {
+                        reported_wait.get_or_init(|| wait.clone());
+                        true
+                    }
+                    _ => report.is_terminal(),
+                })
+            })
+            .await;
+            let wait = reported_wait.into_inner().expect("the agent did not wait");
+            assert_eq!(wait.kind, "credential", "{change:?}");
+            assert_eq!(wait.step, [json!("check")], "{change:?}");
+            assert_eq!(wait.credential, Some(expected), "{change:?}");
+            if change == LoginChange::ReplaceWhileWaiting {
+                fs::write(expected_token, fake_agent_login_material(2)).unwrap();
+                cloud.answer(fake_claude_code_authorized(2));
+                assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
+            } else {
+                fs::remove_file(limit_token).unwrap();
+                send_control(
+                    &mut fixture,
+                    CONTROL_ID,
+                    json!({
+                        "kind": "retry",
+                        "wait": {"kind": "credential", "since": wait.since},
+                    }),
+                );
+            }
+        }
+        let reports = finished_reports(&mut fixture.manager).await;
+        assert!(
+            matches!(
+                reports.last(),
+                Some(ExecutionReport::TreeFinished { outcome, .. }) if outcome["outcome"] == "succeeded"
+            ),
+            "{change:?}: {reports:#?}"
+        );
+        assert_eq!(
+            logged_lines(fixture._temporary.path(), "claude-calls").len(),
+            if waits { 2 } else { 1 },
+            "{change:?}"
+        );
+        if waits {
+            let expected = if change == LoginChange::RetryWhileWaiting {
+                vec![applied(CONTROL_ID, "succeeded")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(control_applications(&reports), expected, "{change:?}");
+            // A progress report of the continuing attempt can still carry the wait it
+            // continues, so the reports count as one wait while they name the same one.
+            let mut waited = reported_waits(&reports, &fixture.offer)
+                .into_iter()
+                .map(|(wait, _)| wait)
+                .collect::<Vec<_>>();
+            waited.dedup();
+            assert_eq!(waited.len(), 1, "{change:?}: {waited:#?}");
+        }
+        assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
+
+        let recorded = readiness();
+        let login = recorded.login(AgentLoginProvider::ClaudeCode).unwrap();
+        assert_eq!(login.installation().unwrap().generation, generation);
+        assert_eq!(
+            login.last_use.map(|last_use| last_use.outcome),
+            Some(UseOutcome::Accepted)
+        );
+    }
+}
+
 // The result the built `useful` publishes for a root that exports a text and a JSON
 // document is reported with the text alone, its bytes as the step wrote them.
 #[tokio::test]
@@ -11353,22 +11629,29 @@ steps:
 }];
 
 fn record_fixture(gateway: &RecordGateway) -> (Fixture, crate::telemetry::TestCapture) {
-    record_fixture_with_bound(gateway, RECORD_TREE, None)
+    record_fixture_with_files(gateway, RECORD_TREE)
 }
 
-fn record_fixture_with_bound(
+fn record_fixture_with_files(
     gateway: &RecordGateway,
     files: &'static [TreeFile],
-    bound: Option<Duration>,
 ) -> (Fixture, crate::telemetry::TestCapture) {
-    record_fixture_with_environment(gateway, files, bound, &[])
+    record_fixture_with_environment(gateway, files, &[])
 }
 
 fn record_fixture_with_environment(
     gateway: &RecordGateway,
     files: &'static [TreeFile],
-    bound: Option<Duration>,
     variables: &[(&str, &str)],
+) -> (Fixture, crate::telemetry::TestCapture) {
+    record_fixture_with_source_broker(gateway, files, variables, fixture_source_broker)
+}
+
+fn record_fixture_with_source_broker(
+    gateway: &RecordGateway,
+    files: &'static [TreeFile],
+    variables: &[(&str, &str)],
+    broker: impl FnOnce(&Path) -> Arc<dyn SourceCredentialBroker>,
 ) -> (Fixture, crate::telemetry::TestCapture) {
     let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
     let mut fixture = fixture_sourced(
@@ -11378,15 +11661,11 @@ fn record_fixture_with_environment(
         variables,
         Some(recorder),
         |deps| {
-            let deps = match bound {
-                Some(bound) => deps.with_record_delivery_timing(bound),
-                None => deps,
-            };
             tuned(super::command::SHORT_COMMAND_BOUND)(deps).with_record_broker(Arc::new(
                 super::HttpRecordBroker::for_test(&gateway.endpoint, "rbt_fixture"),
             ))
         },
-        fixture_source_broker,
+        broker,
         OfferedTree {
             files,
             useful: |_| built_useful(),
@@ -11630,53 +11909,56 @@ async fn final_record_delivery_on_shutdown_keeps_the_running_record() {
     );
 }
 
-// Losing the lease cancels a silent request before its transport timeout.
+// Stopping the assignment cancels a silent request before its transport timeout.
 #[tokio::test]
-async fn final_record_delivery_stops_on_lease_loss() {
+async fn final_record_delivery_stops_on_a_cloud_stop() {
     let (_release, wait) = std::sync::mpsc::channel();
     let gateway = RecordGateway::new(RecordFault::NeverAnswer(Arc::new(Mutex::new(wait))));
-    let (mut fixture, capture) = record_fixture(&gateway);
+    let (mut fixture, _capture) = record_fixture(&gateway);
     let _workspace = start_record_tree(&mut fixture).await;
     wait_for_record_condition(|| !gateway.state.lock().unwrap().requests.is_empty()).await;
-    release_running_lease(&mut fixture);
-    let reports = crate::service::test_support::with_bound(
+    stop_held_assignment(&mut fixture);
+    crate::service::test_support::with_bound(
         Duration::from_secs(3),
-        finished_reports(&mut fixture.manager),
+        wait_for_assignment_settled(&mut fixture.manager, &fixture.offer.assignment_id),
     )
     .await
     .unwrap();
-    assert_eq!(terminal_count(&reports), 1);
-    assert_eq!(
-        capture.event("runner.run")["um.run.record_delivery"],
-        "lease_lost"
-    );
+    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
+    assert_eq!(terminal_count(&reports), 0);
     wait_for_record_condition(|| gateway.state.lock().unwrap().disconnected).await;
 }
 
-// One final bound includes a request that started before exit.
 #[tokio::test]
-async fn final_record_delivery_bounds_a_silent_cloud() {
-    let (_release, wait) = std::sync::mpsc::channel();
+async fn final_record_delivery_waits_for_a_silent_cloud_to_recover() {
+    let (release, wait) = std::sync::mpsc::channel();
     let gateway = RecordGateway::new(RecordFault::NeverAnswer(Arc::new(Mutex::new(wait))));
-    let bound = Duration::from_millis(200);
-    let (mut fixture, capture) = record_fixture_with_bound(&gateway, RECORD_TREE, Some(bound));
+    let (mut fixture, capture) = record_fixture(&gateway);
     let workspace = start_record_tree(&mut fixture).await;
     wait_for_record_condition(|| !gateway.state.lock().unwrap().requests.is_empty()).await;
-    let released = useful_support::monotonic_now();
     fs::write(workspace.join("gate"), b"").unwrap();
-    let reports = crate::service::test_support::with_bound(
-        Duration::from_secs(4),
+    let premature = crate::service::test_support::with_bound(
+        Duration::from_secs(2),
         finished_reports(&mut fixture.manager),
     )
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        premature.is_err(),
+        "the run reported an outcome before Cloud had its record"
+    );
+    assert!(gateway.state.lock().unwrap().kept_manifest().is_none());
+    gateway.state.lock().unwrap().set_fault(RecordFault::None);
+    release.send(()).unwrap();
+    let reports = finished_reports(&mut fixture.manager).await;
     finished_exit(&reports);
-    assert!(useful_support::elapsed(released) >= bound);
+    assert_eq!(
+        gateway.state.lock().unwrap().kept_run_state().as_deref(),
+        Some("exited")
+    );
     assert_eq!(
         capture.event("runner.run")["um.run.record_delivery"],
-        "unstored"
+        "stored"
     );
-    wait_for_record_condition(|| gateway.state.lock().unwrap().disconnected).await;
 }
 
 /// Wait for the committed record through `producer`: its state shows the step succeeded and
@@ -11706,7 +11988,7 @@ async fn kept_checkpoint(gateway: &RecordGateway, payload: &[u8], producer: &str
 }
 
 async fn start_recovery(gateway: &RecordGateway) -> (Fixture, PathBuf, u64) {
-    let (mut fixture, _) = record_fixture_with_bound(gateway, RECOVERY_TREE, None);
+    let (mut fixture, _) = record_fixture_with_files(gateway, RECOVERY_TREE);
     let workspace = start_record_tree(&mut fixture).await;
     // The attempt's start is one delivery and each step's finish one more. Holding `first`
     // until the start's record is kept leaves its finish the only delivery outstanding.
@@ -11717,9 +11999,8 @@ async fn start_recovery(gateway: &RecordGateway) -> (Fixture, PathBuf, u64) {
 }
 
 async fn lose_recovery_runner(fixture: &mut Fixture) {
-    release_running_lease(fixture);
-    let reports = finished_reports(&mut fixture.manager).await;
-    assert_eq!(terminal_count(&reports), 1);
+    stop_held_assignment(fixture);
+    wait_for_assignment_settled(&mut fixture.manager, &fixture.offer.assignment_id).await;
 }
 
 async fn recovery_command(command: &mut tokio::process::Command) -> Value {
@@ -11830,6 +12111,7 @@ async fn restore_recovery_record(
         sleeper: Arc::new(crate::service::TokioSleeper),
         bound: super::command::SHORT_COMMAND_BOUND,
         disk_gate: None,
+        children_lock_path: None,
     };
     let delivery = super::Delivery::new(
         Arc::new(super::HttpRecordBroker::for_test(
@@ -11838,7 +12120,6 @@ async fn restore_recovery_record(
         )),
         super::Scope::new("replacement", "attempt-b"),
         layout.record_files,
-        Duration::from_secs(60),
     );
     let cancellation =
         super::CancellationPolicy::new(super::CancellationSource::new(), Duration::ZERO);
@@ -12149,14 +12430,96 @@ steps:
 ];
 
 fn handover_fixture(gateway: &RecordGateway, files: &'static [TreeFile], shared: &Path) -> Fixture {
-    let (mut fixture, _) = record_fixture_with_environment(
-        gateway,
-        files,
-        None,
-        &[("SHARED", shared.to_str().unwrap())],
-    );
+    let (mut fixture, _) =
+        record_fixture_with_environment(gateway, files, &[("SHARED", shared.to_str().unwrap())]);
     no_source_offer(&mut fixture);
     fixture
+}
+
+const HANDOVER_ROOT_STAGES: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: staged
+environmentPassthrough: [SHARED]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "design.yaml",
+        bytes: br#"schemaVersion: 1
+steps:
+  plan:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo design >> calls; touch plan']}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "build.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  build:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test -f plan; echo build >> calls; while test -f "$SHARED/hold"; do sleep 0.05; done']}
+"#,
+        executable: false,
+    },
+];
+
+// SC-HANDOVER-11
+#[tokio::test]
+async fn handover_reruns_root_stages_after_losing_the_runner_during_build() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let hold = shared.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    let mut prior = handover_fixture(&gateway, HANDOVER_ROOT_STAGES, shared.path());
+    let workspace = start_record_tree(&mut prior).await;
+    wait_for_record_condition(|| {
+        runner_logged(&workspace, "build")
+            && gateway
+                .state
+                .lock()
+                .unwrap()
+                .kept_json("run.json")
+                .is_some_and(|record| record["position"] == json!(["build"]))
+    })
+    .await;
+    wait_for_reports(&mut prior.manager, |reports| {
+        progress_resume_steps(reports)
+            .iter()
+            .any(|(_, steps)| steps.is_some())
+    })
+    .await;
+    let prior_reports = queued_assignment_reports(&mut prior.manager, &prior.offer.assignment_id);
+    assert_eq!(
+        progress_resume_steps(&prior_reports)
+            .into_iter()
+            .find(|(_, steps)| steps.is_some()),
+        Some((1, Some(vec!["design"])))
+    );
+    lose_recovery_runner(&mut prior).await;
+    fs::remove_file(hold).unwrap();
+
+    let mut replacement = handover_fixture(&gateway, HANDOVER_ROOT_STAGES, shared.path());
+    replacement.offer = handover_of(&prior.offer, &[], "hn2");
+    let workspace = accept_record_tree(&mut replacement).await;
+    let calls = fs::File::create_new(workspace.join("calls")).unwrap();
+    start_offered(&mut replacement.manager, &replacement.offer).spawn();
+    let reports = finished_reports(&mut replacement.manager).await;
+    let result = finished_payload(&reports, &replacement.offer);
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(std::io::read_to_string(calls).unwrap(), "design\nbuild\n");
+    let resume_steps = progress_resume_steps(&reports);
+    assert!(resume_steps.iter().any(|(attempt, _)| *attempt == 2));
+    for (attempt, from) in resume_steps {
+        assert_eq!(from, (attempt >= 2).then(|| vec!["design"]));
+    }
 }
 
 // SC-HANDOVER-3, SC-HANDOVER-9
@@ -12237,6 +12600,14 @@ async fn handover_builds_with_the_design_exports_on_a_replacement_runner() {
         );
         assert_eq!(logged_lines(shared.path(), "calls"), ["design", "build"]);
         assert!(reported_steps(&reports).contains(&observed(json!([]), 2, "design", "inherited")));
+        let resume_steps = progress_resume_steps(&reports);
+        assert!(resume_steps.iter().any(|(attempt, _)| *attempt == 2));
+        for (_, from) in resume_steps
+            .into_iter()
+            .filter(|(attempt, _)| *attempt == 2)
+        {
+            assert_eq!(from, Some(vec!["build"]));
+        }
         assert_eq!(
             gateway.state.lock().unwrap().kept_run_state().as_deref(),
             Some("exited")
@@ -12321,14 +12692,903 @@ async fn handover_rebuilds_the_workspace_before_the_requested_step() {
     );
 }
 
+const DIRTY_SHARED_ROOT_CONTINUATION: &[TreeFile] = &[TreeFile {
+    path: "workflow.yaml",
+    bytes: br#"schemaVersion: 1
+name: build
+environmentPassthrough: [SHARED]
+steps:
+  seed: {kind: cmd, command: {argv: [sh, -ec, 'printf baseline > plan.txt']}}
+  build:
+    kind: cmd
+    dependsOn: [seed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$(cat plan.txt)" = baseline
+          test ! -e partial.txt
+          if test ! -f "$SHARED/ready"; then
+            if test -f "$SHARED/dirty"; then touch partial.txt; fi
+            exit 75
+          fi
+          touch "$SHARED/ran"
+finalizers:
+  approve: {kind: cmd, when: [failed], command: {argv: [sh, -ec, 'if test -f "$SHARED/dirty"; then printf approved > plan.txt; fi']}}
+"#,
+    executable: false,
+}];
+
+#[tokio::test]
+async fn a_missing_shared_checkout_is_requeued_and_rebuilt_on_a_replacement() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    fs::write(shared.path().join("dirty"), b"").unwrap();
+    let mut prior = handover_fixture(&gateway, DIRTY_SHARED_ROOT_CONTINUATION, shared.path());
+    let workspace = retained_first_attempt(&mut prior).await;
+    assert_eq!(fs::read(workspace.join("plan.txt")).unwrap(), b"approved");
+    assert!(workspace.join("partial.txt").exists());
+    fs::write(shared.path().join("ready"), b"").unwrap();
+    let offer = continuation_of(&prior.offer, BOOT, &workspace, &["build"], "cn1");
+    fs::rename(&workspace, shared.path().join("lost-checkout")).unwrap();
+    let (decline, ready) =
+        prepare_continued(&mut prior.manager, &offer, "eff_01k0z6r1w8f4jy2m7q9v3x5pc1").await;
+    assert_eq!(
+        decline,
+        Some(
+            AssignmentDecline::RunnerUnable(RunnerUnableReason::RetainedWorkspaceUnavailable)
+                .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable")
+        )
+    );
+    assert!(!ready);
+    assert!(!shared.path().join("ran").exists());
+
+    let mut replacement = handover_fixture(&gateway, DIRTY_SHARED_ROOT_CONTINUATION, shared.path());
+    replacement.offer = handover_of(&prior.offer, &["build"], "hn2");
+    let reports = execute(&mut replacement).await;
+    let result = finished_payload(&reports, &replacement.offer);
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert!(shared.path().join("ran").exists());
+}
+
+#[tokio::test]
+async fn continuation_rebuilds_the_shared_root_at_selected_entry_keeps_a_matching_checkout() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let mut fixture = handover_fixture(&gateway, DIRTY_SHARED_ROOT_CONTINUATION, shared.path());
+    let workspace = retained_first_attempt(&mut fixture).await;
+    assert_eq!(fs::read(workspace.join("plan.txt")).unwrap(), b"baseline");
+    fs::write(shared.path().join("ready"), b"").unwrap();
+    let offer = continuation_of(&fixture.offer, BOOT, &workspace, &["build"], "cn1");
+    let reports = execute_continued(&mut fixture, &offer).await;
+    let result = finished_payload(&reports, &offer);
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert!(shared.path().join("ran").exists());
+}
+
+const REPAIR_ENTRY_TREE: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: repairEntry
+environmentPassthrough: [SHARED]
+outcomes: [landed, failed]
+steps:
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: build}}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "build.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  seed:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf baseline > plan.txt']}
+  build:
+    kind: cmd
+    dependsOn: [seed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          pwd -P >> "$SHARED/roots"
+          cat plan.txt >> "$SHARED/entries"
+          if test -e partial.txt; then echo ' partial' >> "$SHARED/entries"; else echo >> "$SHARED/entries"; fi
+          test "$(cat plan.txt)" = baseline
+          test ! -e partial.txt
+          test "$(git rev-parse HEAD)" = "$(cat "$SHARED/pin")"
+          if test ! -f "$SHARED/ready"; then
+            if test -f "$SHARED/dirty"; then touch partial.txt; fi
+            exit 75
+          fi
+          touch "$SHARED/ran"
+finalizers:
+  approve: {kind: cmd, when: [failed], command: {argv: [sh, -ec, 'if test -f "$SHARED/dirty"; then printf approved > plan.txt; fi']}}
+"#,
+        executable: false,
+    },
+];
+
+const KEPT_REPAIR_ENTRY_TREE: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: keptRepairEntry
+environmentPassthrough: [SHARED]
+outcomes: [landed, failed]
+steps:
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, then: build}}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "build.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  seed:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo seed >> "$SHARED/calls"; printf baseline > plan.txt']}
+  build:
+    kind: cmd
+    dependsOn: [seed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          pwd -P >> "$SHARED/roots"
+          cat plan.txt >> "$SHARED/entries"
+          if test -e partial.txt; then echo ' partial' >> "$SHARED/entries"; else echo >> "$SHARED/entries"; fi
+          if test -f "$SHARED/pin"; then
+            test "$(git rev-parse HEAD)" = "$(cat "$SHARED/pin")"
+            test "$(git config --local --get credential.useHttpPath)" = true
+          fi
+          if test ! -f "$SHARED/ready"; then
+            if test -f "$SHARED/dirty"; then touch partial.txt; fi
+            exit 75
+          fi
+finalizers:
+  approve: {kind: cmd, when: [failed], command: {argv: [sh, -ec, 'if test -f "$SHARED/dirty"; then printf approved > plan.txt; fi']}}
+"#,
+        executable: false,
+    },
+];
+
+#[tokio::test]
+async fn kept_repair_wait_retry_preserves_the_failed_child_checkout() {
+    use crate::control_protocol::CredentialMode;
+
+    for (dirty, sourced, mode) in [
+        (true, true, None),
+        (false, true, None),
+        (true, true, Some(CredentialMode::Host)),
+        (true, false, Some(CredentialMode::Cloud)),
+        (false, false, Some(CredentialMode::Cloud)),
+        (true, true, Some(CredentialMode::Cloud)),
+    ] {
+        let variant = format!("dirty={dirty}, sourced={sourced}, mode={mode:?}");
+        let gateway = RecordGateway::new(RecordFault::None);
+        let shared = tempfile::tempdir().unwrap();
+        let environment = [("SHARED", shared.path().to_str().unwrap())];
+        if dirty {
+            fs::write(shared.path().join("dirty"), b"").unwrap();
+        }
+        let mut broker = None;
+        let (mut fixture, capture) = record_fixture_with_source_broker(
+            &gateway,
+            KEPT_REPAIR_ENTRY_TREE,
+            &environment,
+            |source| {
+                let github = Arc::new(GitHubSourceBroker::new(source));
+                broker = Some(Arc::clone(&github));
+                github
+            },
+        );
+        if sourced {
+            let pin = run_fixture_git(&fixture.source, &["rev-parse", "HEAD"]);
+            fs::write(shared.path().join("pin"), pin).unwrap();
+        } else {
+            no_source_offer(&mut fixture);
+        }
+        fixture.offer.credential_mode = mode;
+        let issued = issue_github_token(&mut fixture, &environment);
+        issued.cloud.answer_credential_providers(Ok(Vec::new()));
+        let workspace = start_record_tree(&mut fixture).await;
+        let workspace_path = workspace.canonicalize().unwrap();
+        let offer = fixture.offer.clone();
+        wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+            reported_state(reports, "waiting") || terminal_count(reports) != 0
+        })
+        .await;
+        let reports = queued_assignment_reports(&mut fixture.manager, &offer.assignment_id);
+        if terminal_count(&reports) != 0 {
+            let reports =
+                finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+            let run = capture.event("runner.run");
+            panic!("{variant}: assignment stopped before waiting: {reports:#?}\n{run:#?}");
+        }
+        let wait = reported_waits(&reports, &offer).pop().unwrap().0;
+        assert_eq!(wait["kind"], "repair");
+        assert!(wait["release"].is_null());
+        let run = waiting_activity(&mut fixture).paths().directory.unwrap();
+        assert_no_local_workspace_baseline(&run);
+        assert_eq!(
+            fs::read_to_string(workspace.join("plan.txt")).unwrap(),
+            if dirty { "approved" } else { "baseline" }
+        );
+        assert_eq!(workspace.join("partial.txt").exists(), dirty);
+        assert_eq!(logged_lines(shared.path(), "calls"), ["seed"]);
+
+        if sourced {
+            run_fixture_git(
+                &fixture.source,
+                &[
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-m",
+                    "new source head",
+                ],
+            );
+        }
+        fs::write(shared.path().join("ready"), b"").unwrap();
+        send_nested_repair_retry(&mut fixture.manager, &offer, &wait);
+        wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+            terminal_count(reports) != 0 || !control_applications(reports).is_empty()
+        })
+        .await;
+        let reports = queued_assignment_reports(&mut fixture.manager, &offer.assignment_id);
+        let entries = logged_lines(shared.path(), "entries");
+        let expected = [
+            "baseline",
+            if dirty {
+                "approved partial"
+            } else {
+                "baseline"
+            },
+        ];
+        let run = if entries != expected && terminal_count(&reports) != 0 {
+            finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+            Some(capture.event("runner.run"))
+        } else {
+            None
+        };
+        assert_eq!(
+            entries, expected,
+            "{variant}: reports {reports:#?}, telemetry {run:#?}"
+        );
+        assert_eq!(
+            logged_lines(shared.path(), "roots"),
+            [workspace_path.to_str().unwrap(); 2],
+            "{variant}"
+        );
+        let reports = finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+        assert_nested_repair_landed(&reports);
+        assert_eq!(
+            broker.unwrap().issued_workflow_git.load(Ordering::SeqCst),
+            0,
+            "{variant}"
+        );
+        assert_eq!(logged_lines(shared.path(), "calls"), ["seed"], "{variant}");
+    }
+}
+
+#[tokio::test]
+async fn kept_host_wait_retry_preserves_the_failed_child_checkout() {
+    const HOST_ENTRY_TREE: &[TreeFile] = &[
+        TreeFile {
+            path: "workflow.yaml",
+            bytes: br#"schemaVersion: 1
+name: keptHostEntry
+environmentPassthrough: [SHARED]
+requires: {check: {argv: ["false"]}}
+outcomes: [landed, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on:
+      built: exit.landed
+      failed: exit.failed
+      host_failed: {wait: host, then: build, limit: 2, else: exit.failed}
+"#,
+            executable: false,
+        },
+        TreeFile {
+            path: "build.yaml",
+            bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+outcomes: [built, failed, host_failed]
+outcome: {from: outputs.work.verdict, onFailure: failed, onInfrastructure: host_failed}
+steps:
+  work:
+    kind: cmd
+    infrastructureExitCodes: [71]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -e partial; then echo present; else echo absent; fi >> "$SHARED/entries"
+          if test ! -e "$SHARED/ready"; then
+            touch partial
+            exit 71
+          fi
+          printf built > verdict.txt
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+"#,
+            executable: false,
+        },
+    ];
+
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let environment = [("SHARED", shared.path().to_str().unwrap())];
+    let (mut fixture, _) = record_fixture_with_environment(&gateway, HOST_ENTRY_TREE, &environment);
+    no_source_offer(&mut fixture);
+    let workspace = start_record_tree(&mut fixture).await;
+    let offer = fixture.offer.clone();
+    wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+        reported_state(reports, "waiting") || terminal_count(reports) != 0
+    })
+    .await;
+    let reports = queued_assignment_reports(&mut fixture.manager, &offer.assignment_id);
+    assert_eq!(terminal_count(&reports), 0, "{reports:#?}");
+    let wait = reported_waits(&reports, &offer).pop().unwrap().0;
+    assert_eq!(wait["kind"], "host");
+    assert!(wait["release"].is_null());
+    assert!(workspace.join("partial").is_file());
+    assert_eq!(logged_lines(shared.path(), "entries"), ["absent"]);
+
+    fs::write(shared.path().join("ready"), b"").unwrap();
+    let control = run_control_for(
+        &offer,
+        CONTROL_ID,
+        json!({"kind": "retry", "wait": {"kind": "host", "since": wait["since"]}}),
+    );
+    fixture.manager.handle_run_control(control).unwrap();
+    let reports = finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+    assert_eq!(
+        logged_lines(shared.path(), "entries"),
+        ["absent", "present"]
+    );
+    assert_eq!(
+        control_applications(&reports),
+        [applied(CONTROL_ID, "succeeded")]
+    );
+    assert_eq!(terminal_count(&reports), 1, "{reports:#?}");
+    assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+}
+
+/// Restarting a stage through a route or after a verdict keeps its live checkout.
+#[tokio::test]
+async fn kept_wait_retry_preserves_the_checkout_when_restarting_a_stage() {
+    const ROUTED_ROOT: &[u8] = br#"schemaVersion: 1
+name: keptStageEntry
+environmentPassthrough: [SHARED]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: exit.failed, host_failed: exit.failed}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: design}}
+"#;
+    const ROUTED_BUILD: &[u8] = br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  work: {kind: cmd, command: {argv: [sh, -ec, 'touch partial; test -e "$SHARED/ready"']}}
+"#;
+    const VERDICT_ROOT: &[u8] = br#"schemaVersion: 1
+name: keptStageEntry
+environmentPassthrough: [SHARED]
+requires: {check: {argv: ["false"]}}
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on:
+      succeeded: exit.landed
+      failed: {wait: repair, then: design}
+      host_failed: {wait: host, then: design, limit: 2, else: exit.failed}
+"#;
+    const DESIGN: &[u8] = br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+outcomes: [succeeded, failed, host_failed]
+outcome: {from: outputs.plan.verdict, onFailure: failed, onInfrastructure: host_failed}
+steps:
+  plan:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -e partial; then echo present; else echo absent; fi >> "$SHARED/entries"
+          if test -e "$SHARED/verdict" && test ! -e "$SHARED/ready"; then
+            touch partial
+            cat "$SHARED/verdict" > verdict.txt
+          else
+            printf succeeded > verdict.txt
+          fi
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+"#;
+    const DESIGN_FILE: TreeFile = TreeFile {
+        path: "design.yaml",
+        bytes: DESIGN,
+        executable: false,
+    };
+    const ROUTED: &[TreeFile] = &[
+        TreeFile {
+            path: "workflow.yaml",
+            bytes: ROUTED_ROOT,
+            executable: false,
+        },
+        DESIGN_FILE,
+        TreeFile {
+            path: "build.yaml",
+            bytes: ROUTED_BUILD,
+            executable: false,
+        },
+    ];
+    const VERDICT: &[TreeFile] = &[
+        TreeFile {
+            path: "workflow.yaml",
+            bytes: VERDICT_ROOT,
+            executable: false,
+        },
+        DESIGN_FILE,
+    ];
+
+    for (tree, kind, verdict) in [
+        (ROUTED, "repair", None),
+        (VERDICT, "repair", Some("failed")),
+        (VERDICT, "host", Some("host_failed")),
+    ] {
+        let variant = format!("{kind} wait, verdict {verdict:?}");
+        let gateway = RecordGateway::new(RecordFault::None);
+        let shared = tempfile::tempdir().unwrap();
+        if let Some(verdict) = verdict {
+            fs::write(shared.path().join("verdict"), verdict).unwrap();
+        }
+        let environment = [("SHARED", shared.path().to_str().unwrap())];
+        let (mut fixture, _) = record_fixture_with_environment(&gateway, tree, &environment);
+        no_source_offer(&mut fixture);
+        let workspace = start_record_tree(&mut fixture).await;
+        let offer = fixture.offer.clone();
+        wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+            reported_state(reports, "waiting") || terminal_count(reports) != 0
+        })
+        .await;
+        let reports = queued_assignment_reports(&mut fixture.manager, &offer.assignment_id);
+        assert_eq!(terminal_count(&reports), 0, "{variant}: {reports:#?}");
+        let wait = reported_waits(&reports, &offer).pop().unwrap().0;
+        assert_eq!(wait["kind"], kind, "{variant}");
+        assert!(workspace.join("partial").is_file(), "{variant}");
+        assert_eq!(logged_lines(shared.path(), "entries"), ["absent"]);
+
+        fs::write(shared.path().join("ready"), b"").unwrap();
+        let control = run_control_for(
+            &offer,
+            CONTROL_ID,
+            json!({"kind": "retry", "wait": {"kind": kind, "since": wait["since"]}}),
+        );
+        fixture.manager.handle_run_control(control).unwrap();
+        let reports = finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+        assert_eq!(
+            logged_lines(shared.path(), "entries"),
+            ["absent", "present"],
+            "{variant}"
+        );
+        assert_eq!(
+            control_applications(&reports),
+            [applied(CONTROL_ID, "succeeded")],
+            "{variant}"
+        );
+        assert_eq!(terminal_count(&reports), 1, "{variant}: {reports:#?}");
+        assert_eq!(
+            chosen_outcome(&reports).as_deref(),
+            Some("landed"),
+            "{variant}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reacquiring_an_external_wait_keeps_live_edits_and_declines_a_lost_checkout() {
+    const TREE: &[TreeFile] = &[
+        TreeFile { path: "workflow.yaml", executable: false, bytes: br#"schemaVersion: 1
+name: releaseEntry
+outcomes: [done, failed]
+steps:
+  prepare:
+    kind: workflow
+    workflow: prepare.yaml
+    on:
+      succeeded:
+        wait: external
+        runner: release
+        then: finish
+        rule: {source: cloud, event: run.ended, where: 'event.runId == "run_01k0z6r1w8f4jy2m7q9v3x5abt" and event.outcome == "ok"'}
+      failed: exit.failed
+  finish: {kind: workflow, workflow: finish.yaml, on: {succeeded: exit.done, failed: exit.failed}}
+"# },
+        TreeFile { path: "prepare.yaml", executable: false, bytes: b"schemaVersion: 1\nsteps:\n  write: {kind: cmd, command: {argv: [touch, required]}}\n" },
+        TreeFile { path: "finish.yaml", executable: false, bytes: b"schemaVersion: 1\nsteps:\n  check: {kind: cmd, workspace: read, command: {argv: [test, -f, required]}}\n" },
+    ];
+    let gateway = RecordGateway::new(RecordFault::None);
+    let (mut fixture, _) = record_fixture_with_files(&gateway, TREE);
+    no_source_offer(&mut fixture);
+    let (root, _) = released_workspace(&mut fixture, json!({"resumesFrom": "prepare"})).await;
+    let private = assignment_directory(&root, &fixture.offer.assignment_id).join("private");
+    let home = super::tree_home(&private);
+    fs::remove_file(root.join("required")).unwrap();
+    assert_eq!(
+        super::retained_workspace_on_disk(&home, &root, &[]),
+        useful_execution::RetainedWorkspace::Ready
+    );
+    fs::rename(&root, root.with_file_name("lost-workspace")).unwrap();
+    let offer = continuation_of(&fixture.offer, BOOT, &root, &[], "cn1");
+    assert_eq!(
+        start_other(&mut fixture, &offer, '6').await,
+        Some(
+            AssignmentDecline::RunnerUnable(RunnerUnableReason::RetainedWorkspaceUnavailable)
+                .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable")
+        )
+    );
+}
+
+#[tokio::test]
+async fn repair_wait_reuses_the_checkout_edited_on_the_retaining_boot() {
+    const TREE: &[TreeFile] = &[
+        TreeFile { path: "workflow.yaml", executable: false, bytes: br#"schemaVersion: 1
+name: liveRepair
+outcomes: [landed, failed]
+steps:
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: build}}}
+"# },
+        TreeFile { path: "build.yaml", executable: false, bytes: br#"schemaVersion: 1
+steps:
+  seed: {kind: cmd, command: {argv: [sh, -ec, 'printf initial > plan']}}
+  check: {kind: cmd, dependsOn: [seed], command: {argv: [sh, -ec, 'test "$(cat plan)" = repaired']}}
+"# },
+    ];
+    let gateway = RecordGateway::new(RecordFault::None);
+    let (mut fixture, _) = record_fixture_with_files(&gateway, TREE);
+    no_source_offer(&mut fixture);
+    let (root, wait) = released_workspace(&mut fixture, json!({"resumesFrom": "build"})).await;
+    assert_eq!(fs::read_to_string(root.join("plan")).unwrap(), "initial");
+    fs::write(root.join("plan"), "repaired").unwrap();
+    let offer = continuation_of(&fixture.offer, BOOT, &root, &[], "cn1");
+    assert_eq!(start_other(&mut fixture, &offer, '6').await, None);
+    wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+        reported_state(reports, "waiting") || terminal_count(reports) != 0
+    })
+    .await;
+    send_nested_repair_retry(&mut fixture.manager, &offer, &wait);
+    let reports = finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+    assert_nested_repair_landed(&reports);
+}
+
+#[tokio::test]
+async fn native_continuation_keeps_a_sibling_checkout_after_losing_the_outer_workspace() {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    const TREE: &[TreeFile] = &[
+        TreeFile { path: "workflow.yaml", executable: false, bytes: br#"schemaVersion: 1
+name: retainedSibling
+environmentPassthrough: [SHARED]
+outcomes: [landed, failed]
+steps:
+  prepare: {kind: workflow, workflow: prepare.yaml, on: {succeeded: work, failed: exit.failed}}
+  work: {kind: workflow, workflow: work.yaml, on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: work}}}
+"# },
+        TreeFile { path: "prepare.yaml", executable: false, bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  seed: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'pwd -P >> "$SHARED/checkout"; echo initial > state']}}
+"# },
+        TreeFile { path: "work.yaml", executable: false, bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  read: {kind: cmd, command: {argv: [sh, -ec, 'cat state >> "$SHARED/entries"; test -f "$SHARED/ready"']}}
+"# },
+    ];
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Case {
+        Unsourced,
+        Sourced,
+        MissingSelected,
+        UnknownStep,
+        ReboundToSymlink,
+        ReplacedAfterStop,
+    }
+    for case in [
+        Case::Unsourced,
+        Case::Sourced,
+        Case::MissingSelected,
+        Case::UnknownStep,
+        Case::ReboundToSymlink,
+        Case::ReplacedAfterStop,
+    ] {
+        let sourced = case == Case::Sourced;
+        let gateway = RecordGateway::new(RecordFault::None);
+        let shared = tempfile::tempdir().unwrap();
+        let environment = [("SHARED", shared.path().to_str().unwrap())];
+        let (mut fixture, _) =
+            record_fixture_with_source_broker(&gateway, TREE, &environment, |source| {
+                Arc::new(GitHubSourceBroker::new(source))
+            });
+        let auth = if sourced {
+            Some(issue_github_token(&mut fixture, &environment))
+        } else {
+            no_source_offer(&mut fixture);
+            None
+        };
+        if let Some(auth) = &auth {
+            auth.cloud.answer_credential_providers(Ok(Vec::new()));
+        }
+        let (outer, wait) =
+            released_workspace(&mut fixture, json!({"resumesFrom": "prepare"})).await;
+        let steps: &[&str] = if case == Case::UnknownStep {
+            &["unknown"]
+        } else {
+            &[]
+        };
+        let mut offer = continuation_of(&fixture.offer, BOOT, &outer, steps, "cn1");
+        let paths = logged_lines(shared.path(), "checkout");
+        let selected = Path::new(&paths[0]);
+        fs::write(selected.join("state"), b"operator repair\n").unwrap();
+        fs::rename(&outer, shared.path().join("retired-outer")).unwrap();
+        if case == Case::MissingSelected {
+            fs::rename(selected, shared.path().join("retired-named")).unwrap();
+        }
+        if case == Case::ReboundToSymlink {
+            std::os::unix::fs::symlink(shared.path().join("retired-outer"), &outer).unwrap();
+        }
+        let decline = start_other(&mut fixture, &offer, '6').await;
+        if case == Case::ReboundToSymlink {
+            assert_eq!(
+                decline.unwrap().protocol_type_and_reason(),
+                AssignmentDecline::RunnerUnable(RunnerUnableReason::OwnershipUnproven)
+                    .protocol_type_and_reason()
+            );
+            assert!(fs::symlink_metadata(&outer).unwrap().is_symlink());
+            assert_eq!(
+                fs::read(selected.join("state")).unwrap(),
+                b"operator repair\n"
+            );
+            continue;
+        }
+        if matches!(case, Case::MissingSelected | Case::UnknownStep) {
+            assert_eq!(
+                decline,
+                Some(
+                    AssignmentDecline::RunnerUnable(
+                        RunnerUnableReason::RetainedWorkspaceUnavailable
+                    )
+                    .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable")
+                )
+            );
+            assert!(!outer.exists());
+            continue;
+        }
+        assert_eq!(decline, None, "sourced={sourced}");
+        if sourced {
+            assert_eq!(
+                run_fixture_git(&outer, &["rev-parse", "HEAD"]),
+                run_fixture_git(&fixture.source, &["rev-parse", "HEAD"])
+            );
+        }
+        wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+            reported_state(reports, "waiting") || terminal_count(reports) != 0
+        })
+        .await;
+        if matches!(case, Case::Unsourced | Case::ReplacedAfterStop) {
+            fixture.offer.clone_from(&offer);
+            stop_held_assignment(&mut fixture);
+            wait_for_assignment_settled(&mut fixture.manager, &offer.assignment_id).await;
+            let retained = settled_observations(&mut fixture.manager).await;
+            assert!(
+                retention_reports(&retained)
+                    .iter()
+                    .any(|(id, _, path)| id == &offer.assignment_id && Path::new(path) == outer)
+            );
+            acknowledge_retention(&mut fixture.manager);
+            offer = continuation_of(&offer, BOOT, &outer, &[], "cn2");
+            if case == Case::ReplacedAfterStop {
+                fs::remove_dir(&outer).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&outer).unwrap();
+                fs::write(outer.join("keep"), b"unrelated").unwrap();
+                assert_eq!(
+                    start_other(&mut fixture, &offer, '7').await,
+                    Some(
+                        AssignmentDecline::RunnerUnable(
+                            RunnerUnableReason::RetainedWorkspaceUnavailable
+                        )
+                        .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable")
+                    )
+                );
+                assert_eq!(fs::read(outer.join("keep")).unwrap(), b"unrelated");
+                assert_eq!(
+                    fs::read(selected.join("state")).unwrap(),
+                    b"operator repair\n"
+                );
+                continue;
+            }
+            assert_eq!(
+                start_other(&mut fixture, &offer, '7').await,
+                None,
+                "re-adopt runner-created anchor after promised retention"
+            );
+            wait_for_assignment_reports(&mut fixture.manager, &offer.assignment_id, |reports| {
+                reported_state(reports, "waiting") || terminal_count(reports) != 0
+            })
+            .await;
+        }
+        fs::write(shared.path().join("ready"), b"").unwrap();
+        send_nested_repair_retry(&mut fixture.manager, &offer, &wait);
+        let reports = finished_assignment_reports(&mut fixture.manager, &offer.assignment_id).await;
+        assert_eq!(
+            chosen_outcome(&reports).as_deref(),
+            Some("landed"),
+            "{reports:#?}"
+        );
+        assert_eq!(
+            logged_lines(shared.path(), "entries"),
+            ["initial", "operator repair"]
+        );
+        assert_eq!(logged_lines(shared.path(), "checkout"), paths);
+    }
+}
+
+#[tokio::test]
+async fn repair_wait_requeues_when_the_retained_checkout_is_missing() {
+    use crate::control_protocol::CredentialMode;
+
+    for mode in [
+        None,
+        Some(CredentialMode::Host),
+        Some(CredentialMode::Cloud),
+    ] {
+        retry_released_repair_wait(mode, true).await;
+    }
+}
+
+#[tokio::test]
+async fn repair_wait_prefers_the_retaining_boot_for_a_matching_checkout() {
+    retry_released_repair_wait(None, false).await;
+}
+
+async fn retry_released_repair_wait(
+    mode: Option<crate::control_protocol::CredentialMode>,
+    dirty: bool,
+) {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let environment = [("SHARED", shared.path().to_str().unwrap())];
+    if dirty {
+        fs::write(shared.path().join("dirty"), b"").unwrap();
+    }
+    let (mut fixture, _) =
+        record_fixture_with_source_broker(&gateway, REPAIR_ENTRY_TREE, &environment, |source| {
+            Arc::new(GitHubSourceBroker::new(source))
+        });
+    fixture.offer.credential_mode = mode;
+    let issued = issue_github_token(&mut fixture, &environment);
+    issued.cloud.answer_credential_providers(Ok(Vec::new()));
+    let pin = run_fixture_git(&fixture.source, &["rev-parse", "HEAD"]);
+    fs::write(shared.path().join("pin"), pin).unwrap();
+
+    let (workspace, wait) = released_workspace(&mut fixture, json!({"resumesFrom": "build"})).await;
+    let workspace_path = workspace.canonicalize().unwrap();
+    assert_eq!(wait["kind"], "repair");
+    assert_eq!(logged_lines(shared.path(), "entries"), ["baseline"]);
+    assert_eq!(
+        fs::read_to_string(workspace.join("plan.txt")).unwrap(),
+        if dirty { "approved" } else { "baseline" }
+    );
+    assert_eq!(workspace.join("partial.txt").exists(), dirty);
+    let private = assignment_directory(&workspace, &fixture.offer.assignment_id).join("private");
+    let home = super::tree_home(&private);
+    let definition = super::command::only_entry(&home.join("workflows")).unwrap();
+    let run = super::command::only_entry(&definition.join("runs")).unwrap();
+    assert_no_local_workspace_baseline(&run);
+
+    let offer = continuation_of(&fixture.offer, BOOT, &workspace, &[], "cn1");
+    let lost = shared.path().join("lost-checkout");
+    if dirty {
+        fs::rename(&workspace, &lost).unwrap();
+    }
+    let decline = start_other(&mut fixture, &offer, '6').await;
+    let expected = dirty.then(|| {
+        AssignmentDecline::RunnerUnable(RunnerUnableReason::RetainedWorkspaceUnavailable)
+            .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable")
+    });
+    assert_eq!(decline, expected, "dirty={dirty}, mode={mode:?}");
+    let mut replacement;
+    let replacement_login;
+    let (placement, offer, retry_root) = if dirty {
+        assert!(lost.join("partial.txt").exists());
+        fs::remove_file(shared.path().join("dirty")).unwrap();
+        (replacement, _) =
+            record_fixture_with_source_broker(&gateway, REPAIR_ENTRY_TREE, &environment, |_| {
+                Arc::new(GitHubSourceBroker::new(&fixture.source))
+            });
+        replacement.offer = handover_of(&fixture.offer, &[], "hn2");
+        replacement_login = issue_github_token(&mut replacement, &environment);
+        replacement_login
+            .cloud
+            .answer_credential_providers(Ok(Vec::new()));
+        let replacement_root = start_record_tree(&mut replacement)
+            .await
+            .canonicalize()
+            .unwrap();
+        assert_ne!(replacement_root, workspace_path);
+        let offer = replacement.offer.clone();
+        (&mut replacement, offer, replacement_root)
+    } else {
+        (&mut fixture, offer, workspace_path.clone())
+    };
+    wait_for_assignment_reports(&mut placement.manager, &offer.assignment_id, |reports| {
+        reported_state(reports, "waiting") || terminal_count(reports) != 0
+    })
+    .await;
+    assert!(!shared.path().join("ran").exists());
+    let reports = queued_assignment_reports(&mut placement.manager, &offer.assignment_id);
+    assert_eq!(terminal_count(&reports), 0, "mode={mode:?}: {reports:#?}");
+    let held = reported_waits(&reports, &offer).pop().unwrap().0;
+    assert_eq!(held["since"], wait["since"]);
+    let run = waiting_activity(placement).paths().directory.unwrap();
+    assert_no_local_workspace_baseline(&run);
+    fs::write(shared.path().join("ready"), b"").unwrap();
+    send_nested_repair_retry(&mut placement.manager, &offer, &wait);
+    let reports = finished_assignment_reports(&mut placement.manager, &offer.assignment_id).await;
+    assert_nested_repair_landed(&reports);
+    assert!(shared.path().join("ran").exists());
+    assert_eq!(
+        logged_lines(shared.path(), "entries"),
+        ["baseline", "baseline"],
+        "mode={mode:?}"
+    );
+    assert_eq!(
+        logged_lines(shared.path(), "roots"),
+        [
+            workspace_path.to_str().unwrap(),
+            retry_root.to_str().unwrap()
+        ]
+    );
+}
+
+fn assert_no_local_workspace_baseline(run: &Path) {
+    let private = run.join(".private");
+    assert!(private.is_dir(), "{private:?}");
+    for name in ["workspace-sources", "workspace-baseline"] {
+        assert!(
+            !private.join(name).exists(),
+            "unexpected {name} in {private:?}"
+        );
+    }
+}
+
 // SC-HANDOVER-5
 #[tokio::test]
-async fn refused_handover_preserves_the_kept_record_and_a_full_retry_runs_every_step() {
+async fn handover_reruns_the_steps_that_used_the_execution_root() {
     let gateway = RecordGateway::new(RecordFault::None);
     let (mut prior, _, _) = start_recovery(&gateway).await;
     lose_recovery_runner(&mut prior).await;
-    let before = gateway.state.lock().unwrap().kept_manifest().unwrap();
-    let (mut replacement, _) = record_fixture_with_bound(&gateway, RECOVERY_TREE, None);
+    let (mut replacement, _) = record_fixture_with_files(&gateway, RECOVERY_TREE);
     replacement.offer = handover_of(&prior.offer, &["second"], "hn2");
     // Both runners' source brokers serve the same pinned commit.
     run_fixture_git(
@@ -12336,50 +13596,17 @@ async fn refused_handover_preserves_the_kept_record_and_a_full_retry_runs_every_
         &["fetch", prior.source.to_str().unwrap(), "HEAD"],
     );
     run_fixture_git(&replacement.source, &["reset", "--hard", "FETCH_HEAD"]);
-    let workspace = start_record_tree(&mut replacement).await;
+    let workspace = accept_record_tree(&mut replacement).await;
     for step in ["first", "second", "third"] {
         fs::write(workspace.join(format!("gate-{step}")), b"").unwrap();
     }
+    // The runner removes the workspace when the attempt succeeds.
+    let calls = fs::File::create_new(workspace.join("calls")).unwrap();
+    start_offered(&mut replacement.manager, &replacement.offer).spawn();
     let reports = finished_reports(&mut replacement.manager).await;
     let result = finished_payload(&reports, &replacement.offer);
-    assert_eq!(result["outcome"]["outcome"], "failed", "{result}");
-    assert_eq!(
-        result["diagnostic"],
-        json!({"stage":"tree_run_handover_refused", "declineCause":"handover_execution_root_required", "validationStep":"second"})
-    );
-    assert!(!workspace.join("calls").exists());
-    assert_eq!(
-        before,
-        gateway.state.lock().unwrap().kept_manifest().unwrap()
-    );
-
-    let retry = next_attempt(&replacement.offer, "hn3");
-    let (decline, ready) = prepare_continued(
-        &mut replacement.manager,
-        &retry,
-        "eff_01k0z6r1w8f4jy2m7q9v3x5hp3",
-    )
-    .await;
-    assert_eq!((decline, ready), (None, false));
-    let (workspace, _) = accepted_roots(&replacement.manager);
-    for step in ["first", "second", "third"] {
-        fs::write(workspace.join(format!("gate-{step}")), b"").unwrap();
-    }
-    let calls = fs::File::create_new(workspace.join("calls")).unwrap();
-    start_offered_with(
-        &mut replacement.manager,
-        &retry,
-        [
-            "eff_01k0z6r1w8f4jy2m7q9v3x5hs3",
-            "eff_01k0z6r1w8f4jy2m7q9v3x5ha3",
-        ],
-    )
-    .spawn();
-    let reports = finished_reports(&mut replacement.manager).await;
-    assert_eq!(
-        finished_payload(&reports, &retry)["outcome"]["outcome"],
-        "succeeded"
-    );
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_ne!(result["diagnostic"]["stage"], "tree_run_handover_refused");
     assert_eq!(
         std::io::read_to_string(calls).unwrap(),
         "first\nsecond\nthird\n"

@@ -1,10 +1,9 @@
 use super::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::service) enum ExecutionReport {
     AssignmentInterrupted {
         reason: String,
-        lease_loss: Option<LeaseLossReason>,
     },
     Started,
     Transition {
@@ -50,7 +49,6 @@ pub(in crate::service) enum ExecutionReport {
     Interrupted {
         final_execution_event_sequence: u64,
         reason: String,
-        lease_loss: Option<LeaseLossReason>,
         terminal_outcome: Value,
         artifact_delivery: Value,
     },
@@ -100,21 +98,21 @@ impl ExecutionReport {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: &str,
     ) -> RunnerFrame {
         match self {
-            Self::AssignmentInterrupted { reason, lease_loss } => {
-                RunnerFrame::AssignmentInterrupted {
-                    envelope,
-                    assignment_id,
-                    attempt_id,
-                    reason: reason.clone(),
-                    lease_loss: lease_loss.map(|reason| reason.as_str().to_owned()),
-                }
-            }
+            Self::AssignmentInterrupted { reason } => RunnerFrame::AssignmentInterrupted {
+                envelope,
+                assignment_id,
+                attempt_id,
+                occurred_at: occurred_at.to_owned(),
+                reason: reason.clone(),
+            },
             Self::Started => RunnerFrame::ExecutionStarted {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
             },
             Self::Transition {
                 execution_event_sequence,
@@ -124,6 +122,7 @@ impl ExecutionReport {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
                 execution_event_sequence: *execution_event_sequence,
                 workflow_event: workflow_event.clone(),
                 diagnostic: diagnostic.clone(),
@@ -166,6 +165,7 @@ impl ExecutionReport {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
                 final_execution_event_sequence: *final_execution_event_sequence,
                 outcome: outcome.clone(),
                 artifact_delivery: artifact_delivery.clone(),
@@ -182,6 +182,7 @@ impl ExecutionReport {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
                 final_execution_event_sequence: *final_execution_event_sequence,
                 outcome: outcome.clone(),
                 artifact_delivery: artifact_delivery.clone(),
@@ -191,16 +192,15 @@ impl ExecutionReport {
             Self::Interrupted {
                 final_execution_event_sequence,
                 reason,
-                lease_loss,
                 terminal_outcome,
                 artifact_delivery,
             } => RunnerFrame::ExecutionInterrupted {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
                 final_execution_event_sequence: *final_execution_event_sequence,
                 reason: reason.clone(),
-                lease_loss: lease_loss.map(|reason| reason.as_str().to_owned()),
                 terminal_outcome: terminal_outcome.clone(),
                 artifact_delivery: artifact_delivery.clone(),
             },
@@ -210,6 +210,7 @@ impl ExecutionReport {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
                 final_execution_event_sequence: *final_execution_event_sequence,
             },
             Self::Aborted {
@@ -219,6 +220,7 @@ impl ExecutionReport {
                 envelope,
                 assignment_id,
                 attempt_id,
+                occurred_at: occurred_at.to_owned(),
                 last_execution_event_sequence: *last_execution_event_sequence,
                 reason: reason.clone(),
             },
@@ -226,7 +228,7 @@ impl ExecutionReport {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::service) enum ArtifactRequest {
     RegisterCarrier {
         assignment_id: String,
@@ -341,7 +343,7 @@ impl ArtifactRequest {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::service) enum AssignmentObservation {
     Preparing {
         effect_id: String,
@@ -363,14 +365,11 @@ pub(in crate::service) enum AssignmentObservation {
     },
     Decision(AssignmentDecision),
     CancellationApplied(AssignmentCancellationApplication),
-    LeaseRenewalRequested {
-        assignment_id: String,
-        attempt_id: String,
-        current_lease_sequence: u64,
-    },
     Execution {
         assignment_id: String,
         attempt_id: String,
+        // Captured before the frame has an envelope, so sending or replaying it keeps the report time.
+        occurred_at: String,
         report: ExecutionReport,
     },
     WorkspaceRetention {
@@ -395,8 +394,7 @@ impl AssignmentObservation {
             | Self::ContinuationReady { assignment_id, .. } => assignment_id,
             Self::Decision(decision) => decision.assignment_id(),
             Self::CancellationApplied(application) => &application.assignment_id,
-            Self::LeaseRenewalRequested { assignment_id, .. }
-            | Self::Execution { assignment_id, .. }
+            Self::Execution { assignment_id, .. }
             | Self::WorkspaceRetention { assignment_id, .. } => assignment_id,
             Self::Artifact { request, .. } => request.assignment_id(),
         }
@@ -466,21 +464,17 @@ impl AssignmentObservation {
                 effective_mode: application.effective_mode,
                 disposition: application.disposition,
             },
-            Self::LeaseRenewalRequested {
-                assignment_id,
-                attempt_id,
-                current_lease_sequence,
-            } => RunnerFrame::ExecutionLeaseRenewalRequested {
-                envelope,
-                assignment_id: assignment_id.clone(),
-                attempt_id: attempt_id.clone(),
-                current_lease_sequence: *current_lease_sequence,
-            },
             Self::Execution {
                 assignment_id,
                 attempt_id,
+                occurred_at,
                 report,
-            } => report.runner_frame(envelope, assignment_id.clone(), attempt_id.clone()),
+            } => report.runner_frame(
+                envelope,
+                assignment_id.clone(),
+                attempt_id.clone(),
+                occurred_at,
+            ),
             Self::WorkspaceRetention {
                 assignment_id,
                 attempt_id,

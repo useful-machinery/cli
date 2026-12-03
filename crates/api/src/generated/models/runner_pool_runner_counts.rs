@@ -15,39 +15,39 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// RunnerPoolRunnerCounts : The pool's active runner registrations; online plus offline is total.
+/// RunnerPoolRunnerCounts : The total is the sum of the pool's online and unreachable registrations.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunnerPoolRunnerCounts {
     /// Every active runner registration in the pool.
     #[serde(rename = "total")]
     pub total: i32,
-    /// The runners whose presence is live.
+    /// The runners with an open connection.
     #[serde(rename = "online")]
     pub online: i32,
-    /// The runners that are not online, including those never enrolled.
-    #[serde(rename = "offline")]
-    pub offline: i32,
-    /// The runners working on a run, online or not.
+    /// The runners without an open connection, including those never enrolled.
+    #[serde(rename = "unreachable")]
+    pub unreachable: i32,
+    /// The runners working on a run, regardless of connectivity.
     #[serde(rename = "busy")]
     pub busy: i32,
-    /// The enabled, online runners with a valid credential that are working on no run, a runner whose held runs all wait included.
+    /// The enabled, online runners that are working on no run, including runners whose held runs all wait.
     #[serde(rename = "idle")]
     pub idle: i32,
 }
 
 impl RunnerPoolRunnerCounts {
-    /// The pool's active runner registrations; online plus offline is total.
+    /// The total is the sum of the pool's online and unreachable registrations.
     pub fn new(
         total: i32,
         online: i32,
-        offline: i32,
+        unreachable: i32,
         busy: i32,
         idle: i32,
     ) -> RunnerPoolRunnerCounts {
         RunnerPoolRunnerCounts {
             total,
             online,
-            offline,
+            unreachable,
             busy,
             idle,
         }

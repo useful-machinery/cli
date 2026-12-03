@@ -7,7 +7,8 @@ use useful_human_auth::Deployment;
 
 use super::{Options, accounts, every_grant, output, projection, unrevoked};
 
-pub(super) const ABOUT: &str = "List your provider and token credentials with where each may run";
+pub(super) const ABOUT: &str =
+    "List your provider credentials, token credentials and secrets with where each may run";
 
 #[derive(Debug, Args)]
 pub(super) struct Command {
@@ -20,8 +21,9 @@ impl Command {
     /// the other OAuth providers they hold nothing of, and, where that read names a token
     /// service, the member's tokens: against a deployment that serves none no token list is
     /// read. A deployment that predates the served read names none, and a read that fails
-    /// otherwise fails the command as a failed grant read does. Nothing of an organization's is
-    /// read.
+    /// otherwise fails the command as a failed grant read does. The member's secrets are read
+    /// every time. It reads the slug of each organization named by a grant or a served
+    /// provider, and nothing else of an organization's.
     pub(super) fn run(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
         let json = self.options.json;
         let read = super::with_api(deployment, &self.options, |api| {
@@ -37,11 +39,28 @@ impl Command {
                 _ => Vec::new(),
             };
             let providers = served.map(|served| served.providers).unwrap_or_default();
-            let organizations = accounts::organization_slugs(api, &grants);
-            Ok((grants, providers, Tokens::member(tokens), organizations))
+            let secrets = integration_token::every_secret(api, IntegrationTokenOwner::Member)?;
+            let organizations = accounts::organization_slugs(
+                api,
+                grants
+                    .iter()
+                    .filter_map(|grant| grant.organization_id.as_deref())
+                    .chain(
+                        providers
+                            .iter()
+                            .filter_map(|provider| provider.organization_id.as_deref()),
+                    ),
+            );
+            Ok((
+                grants,
+                providers,
+                Tokens::member(tokens),
+                Tokens::member(secrets),
+                organizations,
+            ))
         })?;
         let api_url = deployment.fingerprint().api_url();
-        let (grants, served, tokens, organizations) = match read {
+        let (grants, served, tokens, secrets, organizations) = match read {
             Ok(read) => read,
             Err(failure) => return output::failure(api_url, &failure, json),
         };
@@ -55,6 +74,7 @@ impl Command {
             api_url,
             &grants,
             &tokens,
+            &secrets,
             &projection::providers(&served),
             &accounts,
             json,

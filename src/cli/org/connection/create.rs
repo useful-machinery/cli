@@ -2,24 +2,24 @@
 //! organization's token of a token service.
 use std::path::PathBuf;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use clap::{Args, ValueEnum};
-use useful_api::{MemberGrantApi, ServedTokenService};
+use useful_api::MemberGrantApi;
 use useful_human_auth::Deployment;
 
 use super::list::Provider;
 use super::token::{OrgTokens, member_session};
-use super::{github, gitlab, host_credential, linear, slack, target};
+use super::{Runs, github, gitlab, host_credential, linear, oauth, slack, target};
 use crate::cli::context::OrgArgs;
 use crate::cli::integration_token;
 use crate::cli::{CommandFailure, CommandResult, WaitTimeoutArgs, with_human_session_api};
 use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str =
-    "Connect a provider to the organization, or store a token credential for it";
+    "Connect an integration or OAuth provider, or store a token credential for the organization";
 /// The help of `--from-file`, which `connect` and `reconnect` share.
-pub(super) const FROM_FILE_HELP: &str = "Read the organization's token of a token service from an owned mode-0600 file, or - for standard input";
-const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+pub(super) const FROM_FILE_HELP: &str = "Read the organization's token of a token service or a secret value from an owned mode-0600 file, or - for standard input";
+const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nAn OAuth provider opens its consent where this machine has a browser and waits unless\n  --no-wait is given. Use --runs to choose its audience.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
@@ -27,12 +27,31 @@ pub(super) struct Command {
     #[arg(
         value_name = "PROVIDER",
         value_parser = Connected::parse,
-        help = "Provider to connect, github, gitlab, linear or slack, or a token service your deployment serves"
+        required_unless_present = "secret",
+        help = "Provider to connect, github, gitlab, linear or slack, or an OAuth provider or token service your deployment serves"
     )]
-    provider: Connected,
+    provider: Option<Connected>,
+
+    #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, conflicts_with = "provider", help = integration_token::SECRET_HELP)]
+    secret: Option<String>,
+
+    // Clap waives `requires` where the option required conflicts with one given, as `--secret`
+    // does with PROVIDER, so that conflict is stated here too.
+    #[arg(
+        long,
+        value_name = "TIME",
+        requires = "secret",
+        conflicts_with = "provider",
+        value_parser = integration_token::parse_expiry,
+        help = integration_token::EXPIRES_HELP
+    )]
+    expires_at: Option<String>,
 
     #[arg(long, value_name = "PATH", help = FROM_FILE_HELP)]
     from_file: Option<PathBuf>,
+
+    #[arg(long, value_enum, value_name = "RUNS", help = oauth::CONNECT_RUNS_HELP)]
+    runs: Option<Runs>,
 
     #[arg(
         long,
@@ -61,11 +80,11 @@ pub(super) struct Command {
     options: linear::Options,
 }
 
-/// What `connect` connects: a provider, or the organization's token of a token service.
+/// What `connect` connects: an integration or another provider or service by name.
 #[derive(Clone, Debug)]
 enum Connected {
     Provider(Provider),
-    Service(String),
+    Named(String),
 }
 
 impl Connected {
@@ -82,26 +101,36 @@ impl Connected {
         if useful_api::valid_provider_id(value)
             && useful_api::MemberGrantProvider::from_wire(value).is_none()
         {
-            return Ok(Self::Service(value.to_owned()));
+            return Ok(Self::Named(value.to_owned()));
         }
         Err(
-            "provider must be github, gitlab, linear or slack, or a token service's name"
+            "provider must be github, gitlab, linear or slack, or an OAuth provider or token service"
                 .to_owned(),
         )
     }
 }
 
 impl Command {
-    pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
-        let provider = match self.provider {
+    pub(super) fn execute(mut self, deployment: &Deployment) -> CommandResult {
+        if let Some(key) = self.secret.take() {
+            return self.connect_secret(deployment, &key);
+        }
+        let provider = match self
+            .provider
+            .take()
+            .context("choose a provider or --secret KEY")?
+        {
             Connected::Provider(provider) => provider,
-            Connected::Service(ref service) => {
+            Connected::Named(ref service) => {
                 let service = service.clone();
-                return self.connect_token(deployment, &service);
+                return self.connect_named(deployment, &service);
             }
         };
         if self.from_file.is_some() {
             return Err(from_file_refused(provider));
+        }
+        if self.runs.is_some() {
+            return Err(oauth::refuse_option("--runs", provider.as_str()));
         }
         let Self {
             installation,
@@ -186,11 +215,89 @@ impl Command {
 }
 
 impl Command {
-    /// Stores the organization's token of `service`: the options of a connection are refused
-    /// with exit 2 before any request, then the providers the deployment serves are read, and
-    /// a name it serves as no token service is refused with exit 2, naming those it does,
-    /// before any token is read.
-    fn connect_token(self, deployment: &Deployment, service: &str) -> CommandResult {
+    /// Connects a named provider as the kind of credential the deployment serves for it.
+    fn connect_named(self, deployment: &Deployment, service: &str) -> CommandResult {
+        if let Some(option) = [
+            self.installation.is_some().then_some("--installation"),
+            self.instance.given(),
+            self.gitlab.given(),
+            self.linear.state_updates_given(),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        {
+            return Err(oauth::refuse_option(option, service));
+        }
+        member_session(&self.options.authentication, service)?;
+        target::execute_in(
+            self.org,
+            self.options,
+            deployment,
+            |options, organization| {
+                let policy = options.http.transport_policy();
+                let serving =
+                    with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
+                        oauth::Served::read(api, organization, service)
+                    })?;
+                let served = match serving {
+                    Ok(served) => served,
+                    Err(failure) => {
+                        let api_url = deployment.fingerprint().api_url();
+                        return Ok(integration_token::write_refusal(
+                            api_url,
+                            &crate::cli::account::grant::output::report(api_url, &failure),
+                            options.json,
+                        )?);
+                    }
+                };
+                if let Some(token) = served
+                    .token_services
+                    .iter()
+                    .find(|token| token.name == service)
+                {
+                    if let Some(option) = [
+                        self.runs.is_some().then_some("--runs"),
+                        self.linear.given(),
+                        self.wait.timeout.is_some().then_some("--timeout"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    {
+                        return Err(oauth::refuse_option(option, service));
+                    }
+                    return OrgTokens {
+                        deployment,
+                        policy,
+                        json: options.json,
+                        organization,
+                    }
+                    .connect(token, self.from_file.as_deref());
+                }
+                let Some(provider) = served
+                    .providers
+                    .iter()
+                    .find(|provider| provider.name == service)
+                else {
+                    return Err(served.refuse(service));
+                };
+                if self.from_file.is_some() {
+                    return Err(oauth::refuse_option("--from-file", service));
+                }
+                oauth::connect(
+                    deployment,
+                    organization,
+                    provider,
+                    self.runs.unwrap_or(Runs::App),
+                    oauth::ConsentOptions::new(options, self.linear.no_wait(), self.wait.timeout),
+                )
+            },
+        )
+    }
+    /// Stores the organization's first secret under `key`: the options of a connection are
+    /// refused with exit 2 before any request.
+    fn connect_secret(self, deployment: &Deployment, key: &str) -> CommandResult {
         let unsuited = [
             self.installation.is_some().then_some("--installation"),
             self.instance.given(),
@@ -204,65 +311,31 @@ impl Command {
         if let Some(option) = unsuited {
             return Err(CommandFailure::with_exit_code(
                 anyhow!(
-                    "{option} does not apply to a token service\n\nThe organization's {service} \
-                     token is read from --from-file PATH, from standard input or at a prompt:\n  \
-                     useful org credential connect {service}"
+                    "{option} does not apply to a secret\n\nThe organization's {key} \
+                     secret is read from --from-file PATH, from standard input or at a prompt:\n  \
+                     useful org credential connect --secret {key}"
                 ),
                 ExitCode::UsageError,
             ));
         }
-        member_session(
-            &self.options.authentication,
-            &format!(
-                "{service}, which is not github, gitlab, linear or slack and so can only name a token service"
-            ),
-        )?;
+        member_session(&self.options.authentication, "the organization's secrets")?;
         let from_file = self.from_file;
+        let expires_at = self.expires_at;
         target::execute_in(
             self.org,
             self.options,
             deployment,
             |options, organization| {
-                let policy = options.http.transport_policy();
-                let served =
-                    match with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
-                        integration_token::served(api)
-                    })? {
-                        Ok(served) => served,
-                        Err(failure) => {
-                            let api_url = deployment.fingerprint().api_url();
-                            return Ok(integration_token::write_refusal(
-                                api_url,
-                                &crate::cli::account::grant::output::report(api_url, &failure),
-                                options.json,
-                            )?);
-                        }
-                    };
-                let Some(served) = served.iter().find(|served| served.name == service) else {
-                    return Err(not_served(service, &served));
-                };
                 OrgTokens {
                     deployment,
-                    policy,
+                    policy: options.http.transport_policy(),
                     json: options.json,
                     organization,
                 }
-                .connect(served, from_file.as_deref())
+                .connect_secret(key, from_file.as_deref(), expires_at.as_deref())
             },
         )
     }
-}
-
-/// The refusal of `service`, which the deployment serves as no token service, naming the
-/// providers and the token services that can be given.
-fn not_served(service: &str, served: &[ServedTokenService]) -> CommandFailure {
-    CommandFailure::with_exit_code(
-        anyhow!(
-            "{}",
-            super::token::not_served(service, served, "useful org credential connect PROVIDER")
-        ),
-        ExitCode::UsageError,
-    )
 }
 
 /// The refusal of `--from-file` for a connection at `provider`, which reads no token from it.
@@ -270,7 +343,7 @@ pub(super) fn from_file_refused(provider: Provider) -> CommandFailure {
     CommandFailure::with_exit_code(
         anyhow!(
             "--from-file does not apply to {}\n\n--from-file reads the organization's token of \
-             a token service. Run the command without it.",
+             a token service or a secret value. Run the command without it.",
             provider.as_str()
         ),
         ExitCode::UsageError,

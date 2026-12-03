@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::document::BindingKey;
 use super::local_run::{LocalRunDirectoryError, MIRROR_DIRECTORY};
 use super::schema_common::{parse_canonical_utc_timestamp, utc_timestamp};
-use super::wait::{NumberedRecords, WaitRecord};
+use super::wait::{NumberedRecords, WaitKind, WaitRecord, credential_wait_summary};
 
 /// The decoded `mirror.linear` block. Templates and guards stay as written, since a bad one
 /// is a tree diagnostic rather than a decoding failure; they parse once the tree is valid.
@@ -595,9 +595,14 @@ impl Mirror {
         target: &dyn MirrorTarget,
         record: &WaitRecord,
     ) -> Result<(), LocalRunDirectoryError> {
-        let summary = match record.payload.get("summary") {
-            Some(Value::String(summary)) => summary.clone(),
-            _ => record.step_path(),
+        let summary = if record.kind == WaitKind::Credential
+            && let Some(facts) = record.credential()
+        {
+            credential_wait_summary(&facts, Some(&self.run.operator))
+        } else if let Some(Value::String(summary)) = record.payload.get("summary") {
+            summary.clone()
+        } else {
+            record.step_path()
         };
         self.comment(
             target,
@@ -790,7 +795,7 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::workflow::wait::{WaitKind, derive_rule};
+    use crate::workflow::wait::derive_rule;
 
     const ROOT_WORKFLOW: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -949,6 +954,20 @@ mod tests {
             release: None,
             rule: derive_rule(WaitKind::Approval, false).expect("approval derives a rule"),
             payload: Map::new(),
+        }
+    }
+
+    fn credential_wait(repairers: &[&str], summary: &str) -> WaitRecord {
+        let kind = WaitKind::Credential;
+        let payload = json!({
+            "credential": {"provider": "linear", "reason": "missing", "repairers": repairers},
+            "summary": summary,
+        });
+        WaitRecord {
+            kind,
+            rule: derive_rule(kind, false).unwrap(),
+            payload: payload.as_object().unwrap().clone(),
+            ..approval_wait()
         }
     }
 
@@ -1467,6 +1486,42 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_credential_wait_comment_names_the_operator_and_organization_as_repairers() {
+        let root = run_root();
+        let mirror = mirror(&root, Ok(engineering_bindings()));
+        let target = FakeTarget::new();
+        let wait = credential_wait(&["member", "org"], "linear credential missing");
+
+        mirror.wait(&target, &wait).unwrap();
+
+        let calls = target.calls();
+        let [Call::Comment(issue, body)] = calls.as_slice() else {
+            panic!("expected one wait comment, got {calls:?}");
+        };
+        assert_eq!(issue, "AUTO-143");
+        for expected in ["linear", "missing", "saeed", "organization"] {
+            assert!(body.contains(expected), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_credential_wait_comment_keeps_the_payload_summary_when_facts_are_invalid() {
+        let root = run_root();
+        let mirror = mirror(&root, Ok(engineering_bindings()));
+        let target = FakeTarget::new();
+        let wait = credential_wait(&[], "a retained wait summary");
+
+        mirror.wait(&target, &wait).unwrap();
+
+        let calls = target.calls();
+        let [Call::Comment(issue, body)] = calls.as_slice() else {
+            panic!("expected one wait comment, got {calls:?}");
+        };
+        assert_eq!(issue, "AUTO-143");
+        assert!(body.contains("a retained wait summary"), "{body}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The manager's overview of what it holds: one entry per assignment, from what its offer said,
-//! which the manager keeps by assignment ID from the offer to the assignment's end, the time
-//! Cloud granted a running one and the last read of its loop; and the assignments that ended
+//! which the manager keeps by assignment ID from the offer to the assignment's end, and the
+//! last read of a running one's loop; and the assignments that ended
 //! most recently, which the manager keeps in a ring of its own where it ends their `runner.run`
 //! records.
 //!
@@ -17,9 +17,8 @@ use super::super::history::kept_text;
 use super::super::tree_run::{RunPaths, RunRead};
 use super::*;
 use crate::control_protocol::{
-    AssignmentPhase, HeldRunState, LeaseHealth, LiveStepState, MAXIMUM_OVERVIEW_ASSIGNMENTS,
-    OpenWord, OverviewAssignment, OverviewCounts, OverviewLease, OverviewRecentAssignment,
-    OverviewRunningStep, RunResult,
+    AssignmentPhase, HeldRunState, LiveStepState, MAXIMUM_OVERVIEW_ASSIGNMENTS, OpenWord,
+    OverviewAssignment, OverviewCounts, OverviewRecentAssignment, OverviewRunningStep, RunResult,
 };
 use serde::Deserialize as _;
 use serde::de::IntoDeserializer as _;
@@ -144,7 +143,6 @@ impl AssignmentManager {
     pub(in crate::service) fn overview_assignments(&mut self) -> AssignmentOverview {
         let (counts, _) = self.status_assignments();
         let now = self.sleeper.now();
-        let lease_now = self.lease_clock.now().ok();
         let mut working = Vec::new();
         let mut waiting = Vec::new();
         let mut finishing = Vec::new();
@@ -165,7 +163,7 @@ impl AssignmentManager {
             let Some(facts) = self.offer_facts.get(assignment_id) else {
                 continue;
             };
-            let (group, entry) = held_entry(facts, assignment_id, held, is_working, now, lease_now);
+            let (group, entry) = held_entry(facts, assignment_id, held, is_working, now);
             match group {
                 EntryGroup::Working => working.push(entry),
                 EntryGroup::Waiting => waiting.push(entry),
@@ -231,15 +229,7 @@ impl AssignmentManager {
         let now = self.sleeper.now();
         let (entry, paths, view) = match self.held.get(assignment_id) {
             Some(held) => {
-                let lease_now = self.lease_clock.now().ok();
-                let (_, entry) = held_entry(
-                    facts,
-                    assignment_id,
-                    held,
-                    held.is_working(),
-                    now,
-                    lease_now,
-                );
+                let (_, entry) = held_entry(facts, assignment_id, held, held.is_working(), now);
                 let (paths, view) = match held {
                     HeldAssignment::Running(running) => (
                         running
@@ -298,17 +288,15 @@ enum EntryGroup {
     Finishing,
 }
 
-/// The entry of `assignment_id`, held as `held` and working as `is_working` says, at `now` and,
-/// for its lease, at `lease_now`, and where the overview lists it: the phase, `activity`, the
-/// time Cloud granted a running one and its loop's last read, or a single-workflow run's steps
-/// in flight as its view holds them.
+/// The entry of `assignment_id`, held as `held` and working as `is_working` says, at `now`,
+/// and where the overview lists it: the phase, `activity`, a running one's loop's last read,
+/// or a single-workflow run's steps in flight as its view holds them.
 fn held_entry(
     facts: &OfferFacts,
     assignment_id: &str,
     held: &HeldAssignment,
     is_working: bool,
     now: Instant,
-    lease_now: Option<LeaseInstant>,
 ) -> (EntryGroup, OverviewAssignment) {
     let entry = |phase| facts.entry(assignment_id, phase, now);
     match held {
@@ -321,7 +309,6 @@ fn held_entry(
             active(entry(AssignmentPhase::Accepted), HeldRunState::Working),
         ),
         HeldAssignment::Running(running) => {
-            let lease = lease_now.and_then(|now| lease(&running.authority_updates.borrow(), now));
             let read = running
                 .activity
                 .as_ref()
@@ -340,11 +327,12 @@ fn held_entry(
                 )
             };
             let entry = with_loop_read(active(entry(phase), state), read);
-            let entry = match &running.view {
+            let mut entry = match &running.view {
                 Some(view) => with_running_steps(entry, view.running_steps()),
                 None => entry,
             };
-            (group, OverviewAssignment { lease, ..entry })
+            entry.cloud_wait = running.cloud_waits.read();
+            (group, entry)
         }
         HeldAssignment::Finishing(_) | HeldAssignment::Releasing(_) => {
             (EntryGroup::Finishing, entry(AssignmentPhase::Finishing))
@@ -385,11 +373,11 @@ impl OfferFacts {
             activity: None,
             held_milliseconds: milliseconds(now.saturating_duration_since(self.held_at)),
             continues_earlier_attempt: self.continues_earlier_attempt,
-            lease: None,
             subject: self.subject.clone(),
             run_url: self.run_url.clone(),
             position: None,
             wait: None,
+            cloud_wait: None,
             running_steps: Vec::new(),
             running_steps_omitted: 0,
         }
@@ -445,38 +433,6 @@ fn live_step_state(state: String) -> OpenWord<LiveStepState> {
     let read: Result<OpenWord<LiveStepState>, serde::de::value::Error> =
         OpenWord::deserialize(state.as_str().into_deserializer());
     read.unwrap_or(OpenWord::Unknown(state))
-}
-
-/// The health of `authority` at `now` and the time left before the runner would begin
-/// cancelling the run, zero once it has begun; none when the clock cannot compare the two.
-fn lease(authority: &LeaseAuthority, now: LeaseInstant) -> Option<OverviewLease> {
-    let reached = |instant: LeaseInstant| {
-        now.checked_cmp(instant)
-            .ok()
-            .map(|order| order != std::cmp::Ordering::Less)
-    };
-    let cancelling = reached(authority.cancellation_start)?;
-    let health = if authority.revoked {
-        LeaseHealth::Revoked
-    } else if cancelling {
-        LeaseHealth::Expiring
-    } else if reached(authority.renewal_request)? {
-        LeaseHealth::Renewing
-    } else {
-        LeaseHealth::Ok
-    };
-    let time_left = if cancelling {
-        Duration::ZERO
-    } else {
-        authority
-            .cancellation_start
-            .checked_duration_since(now)
-            .ok()?
-    };
-    Some(OverviewLease {
-        health: health.into(),
-        time_left_milliseconds: milliseconds(time_left),
-    })
 }
 
 fn milliseconds(duration: Duration) -> u64 {

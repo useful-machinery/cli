@@ -1,5 +1,6 @@
 //! The assignment's credential resolver, reached by each supervised tree runtime.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
@@ -13,8 +14,9 @@ use tokio::net::UnixListener;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use useful_execution::{
-    StepCredentialEnvironment, StepCredentialObservation, StepCredentialOutcome,
-    StepCredentialRequest, StepCredentialResolver,
+    FailedStepCredential, HarnessLoginOutcome, IntegrationProvider, StepCredentialAnswer,
+    StepCredentialIdentity, StepCredentialLease, StepCredentialObservation, StepCredentialOutcome,
+    StepCredentialRequest, StepCredentialRequirement, StepCredentialResolver,
 };
 use zeroize::Zeroizing;
 
@@ -26,27 +28,46 @@ use super::workflow_git::{
 pub(super) const SOCKET_ENVIRONMENT: &str = "USEFUL_INTERNAL_STEP_CREDENTIALS_SOCKET";
 const SOCKET_FILE: &str = "step-credentials.sock";
 const MAXIMUM_REQUEST_BYTES: usize = 16 * 1024;
-const MAXIMUM_ANSWER_BYTES: usize = 1024 * 1024;
-
-type CredentialPairs = Vec<(OsString, OsString)>;
+// Unix OsString JSON can take four bytes per input byte. Allow 64 values of
+// 4096 bytes, their file paths, and the provider environment in one answer.
+const MAXIMUM_ANSWER_BYTES: usize = 3 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
-#[serde(
-    rename_all = "snake_case",
-    tag = "kind",
-    content = "request",
-    deny_unknown_fields
-)]
-enum SocketRequest {
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum CredentialRequest {
     Resolve(StepCredentialRequest),
+    Release {
+        lease: StepCredentialLease,
+        outcome: Option<HarnessLoginOutcome>,
+    },
+    Probe(StepCredentialRequirement),
+    ProbeRepair {
+        requirement: StepCredentialRequirement,
+        failed: FailedStepCredential,
+    },
     Observe(StepCredentialObservation),
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum SocketAnswer {
-    Resolution(Option<CredentialPairs>),
-    Observation(bool),
+enum CredentialReply {
+    Resolved(CredentialAnswer),
+    Released(ReleaseAcknowledgement),
+    Usable(bool),
+    Observed(bool),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseAcknowledgement {}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialAnswer {
+    environment: Vec<(OsString, OsString)>,
+    outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
+    leases: Vec<StepCredentialLease>,
+    identities: BTreeMap<IntegrationProvider, StepCredentialIdentity>,
 }
 
 pub(super) fn from_environment() -> Option<Arc<dyn StepCredentialResolver>> {
@@ -56,39 +77,73 @@ pub(super) fn from_environment() -> Option<Arc<dyn StepCredentialResolver>> {
 
 struct SocketResolver(PathBuf);
 
-impl StepCredentialResolver for SocketResolver {
-    fn resolve(&self, request: StepCredentialRequest) -> io::Result<StepCredentialEnvironment> {
-        let answer: Option<CredentialPairs> = self.exchange(&SocketRequest::Resolve(request))?;
-        answer
-            .map(|pairs| pairs.into_iter().collect())
-            .ok_or_else(|| io::Error::other("step credential resolver refused the request"))
-    }
-
-    fn observe(&self, observation: StepCredentialObservation) -> bool {
-        match observation.outcome {
-            StepCredentialOutcome::Refused | StepCredentialOutcome::Exhausted { .. } => self
-                .exchange(&SocketRequest::Observe(observation))
-                .unwrap_or(false),
-            StepCredentialOutcome::Accepted | StepCredentialOutcome::Other => false,
-        }
-    }
-}
-
 impl SocketResolver {
-    fn exchange<T: DeserializeOwned>(&self, request: &SocketRequest) -> io::Result<T> {
+    fn ask<T: DeserializeOwned>(&self, request: CredentialRequest) -> io::Result<T> {
         let mut stream = at(
             UnixStream::connect(&self.0),
             "connect step credential socket",
         )?;
         at(bound_helper_io(&stream), "bound step credential socket I/O")?;
         at(
-            write_json_line(&mut stream, request, MAXIMUM_REQUEST_BYTES),
+            write_json_line(&mut stream, &request, MAXIMUM_REQUEST_BYTES),
             "send step credential request",
         )?;
-        at(
+        if matches!(request, CredentialRequest::Resolve(_)) {
+            at(
+                stream.set_read_timeout(None),
+                "allow waiting for step credentials",
+            )?;
+        }
+        let answer: Option<T> = at(
             read_json_line(&mut stream, MAXIMUM_ANSWER_BYTES),
             "read step credential answer",
-        )
+        )?;
+        answer.ok_or_else(|| io::Error::other("step credential resolver refused the request"))
+    }
+}
+
+impl StepCredentialResolver for SocketResolver {
+    fn resolve(&self, request: StepCredentialRequest) -> io::Result<StepCredentialAnswer> {
+        let answer: CredentialAnswer = self.ask(CredentialRequest::Resolve(request))?;
+        Ok(StepCredentialAnswer {
+            environment: answer.environment.into_iter().collect(),
+            outcomes: answer.outcomes,
+            leases: answer.leases,
+            identities: answer.identities,
+        })
+    }
+
+    fn release(
+        &self,
+        lease: StepCredentialLease,
+        outcome: Option<HarnessLoginOutcome>,
+    ) -> io::Result<()> {
+        self.ask::<ReleaseAcknowledgement>(CredentialRequest::Release { lease, outcome })?;
+        Ok(())
+    }
+
+    fn probe(&self, requirement: &StepCredentialRequirement) -> io::Result<bool> {
+        self.ask(CredentialRequest::Probe(requirement.clone()))
+    }
+
+    fn probe_repair(
+        &self,
+        requirement: &StepCredentialRequirement,
+        failed: &FailedStepCredential,
+    ) -> io::Result<bool> {
+        self.ask(CredentialRequest::ProbeRepair {
+            requirement: requirement.clone(),
+            failed: failed.clone(),
+        })
+    }
+
+    fn observe(&self, observation: StepCredentialObservation) -> bool {
+        match observation.outcome {
+            HarnessLoginOutcome::Refused | HarnessLoginOutcome::Exhausted { .. } => self
+                .ask(CredentialRequest::Observe(observation))
+                .unwrap_or(false),
+            HarnessLoginOutcome::Accepted => false,
+        }
     }
 }
 
@@ -133,7 +188,7 @@ impl StepCredentialSocket {
         let (stop, stopping) = watch::channel(false);
         let worker = std::thread::Builder::new()
             .name("runner-step-credentials".to_owned())
-            .spawn(move || serve(&runtime, listener, resolver.as_ref(), stopping))
+            .spawn(move || serve(&runtime, listener, resolver, stopping))
             .context("start step credential socket worker")?;
         Ok(Self {
             address,
@@ -182,7 +237,7 @@ impl Drop for SocketFiles {
 fn serve(
     runtime: &Runtime,
     listener: UnixListener,
-    resolver: &dyn StepCredentialResolver,
+    resolver: Arc<dyn StepCredentialResolver>,
     mut stop: watch::Receiver<bool>,
 ) {
     while !*stop.borrow() {
@@ -196,34 +251,66 @@ fn serve(
         let Some(stream) = stream.filter(|_| !*stop.borrow()) else {
             break;
         };
-        let Ok(mut stream) = stream.into_std() else {
+        let Ok(stream) = stream.into_std() else {
             continue;
         };
-        let request = stream
-            .set_nonblocking(false)
-            .and_then(|()| bound_helper_io(&stream))
-            .and_then(|()| read_json_line(&mut stream, MAXIMUM_REQUEST_BYTES));
-        let Ok(request) = request else {
-            continue;
-        };
-        if *stop.borrow() {
-            break;
+        let resolver = Arc::clone(&resolver);
+        let stop = stop.clone();
+        let _ = std::thread::Builder::new()
+            .name("runner-step-credential-request".to_owned())
+            .spawn(move || serve_connection(stream, resolver.as_ref(), &stop));
+    }
+}
+
+fn serve_connection(
+    mut stream: UnixStream,
+    resolver: &dyn StepCredentialResolver,
+    stop: &watch::Receiver<bool>,
+) {
+    let request = stream
+        .set_nonblocking(false)
+        .and_then(|()| bound_helper_io(&stream))
+        .and_then(|()| read_json_line(&mut stream, MAXIMUM_REQUEST_BYTES));
+    let Ok(request) = request else {
+        return;
+    };
+    if *stop.borrow() {
+        return;
+    }
+    let answer = match request {
+        CredentialRequest::Resolve(request) => resolver.resolve(request).ok().map(|answer| {
+            CredentialReply::Resolved(CredentialAnswer {
+                environment: answer.environment.into_iter().collect(),
+                outcomes: answer.outcomes,
+                leases: answer.leases,
+                identities: answer.identities,
+            })
+        }),
+        CredentialRequest::Release { lease, outcome } => resolver
+            .release(lease, outcome)
+            .ok()
+            .map(|()| CredentialReply::Released(ReleaseAcknowledgement {})),
+        CredentialRequest::Probe(requirement) => resolver
+            .probe(&requirement)
+            .ok()
+            .map(CredentialReply::Usable),
+        CredentialRequest::ProbeRepair {
+            requirement,
+            failed,
+        } => resolver
+            .probe_repair(&requirement, &failed)
+            .ok()
+            .map(CredentialReply::Usable),
+        CredentialRequest::Observe(observation) => {
+            Some(CredentialReply::Observed(resolver.observe(observation)))
         }
-        let answer = match request {
-            SocketRequest::Resolve(request) => SocketAnswer::Resolution(
-                resolver
-                    .resolve(request)
-                    .ok()
-                    .map(|environment| environment.into_iter().collect()),
-            ),
-            SocketRequest::Observe(observation) => {
-                SocketAnswer::Observation(resolver.observe(observation))
-            }
-        };
-        if *stop.borrow() {
-            break;
+    };
+    if (*stop.borrow() || write_json_line(&mut stream, &answer, MAXIMUM_ANSWER_BYTES).is_err())
+        && let Some(CredentialReply::Resolved(answer)) = answer
+    {
+        for lease in answer.leases {
+            let _ = resolver.release(lease, None);
         }
-        let _ = write_json_line(&mut stream, &answer, MAXIMUM_ANSWER_BYTES);
     }
 }
 

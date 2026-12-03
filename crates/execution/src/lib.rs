@@ -49,15 +49,17 @@ pub use workflow::admission::admit_workflow;
 pub use workflow::admission::{
     AdmissionFailure, AdmissionFailureKind, AdmittedWorkflow, CLAUDE_CODE_API_KEY_VARIABLE,
     CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, CancellationPolicy, CancellationReason,
-    CancellationSource, EnvironmentSnapshot, ExecutionContext, HarnessLoginObserver,
+    CancellationSource, EnvironmentSnapshot, ExecutionContext, FailedStepCredential,
     HarnessLoginOutcome, OrdinaryCancellationRequestResult, ResolvedAttachment, ResolvedFile,
     ResolvedInput, ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance,
-    StepCredentialEnvironment, StepCredentialObservation, StepCredentialOutcome,
-    StepCredentialRequest, StepCredentialRequirement, StepCredentialResolver,
-    USEFUL_RUNNER_CREDENTIAL_MODE, WorkflowCapacityBudget, admit_local_continuation_workflow,
+    StepCredentialAnswer, StepCredentialEnvironment, StepCredentialIdentity, StepCredentialLease,
+    StepCredentialObservation, StepCredentialOutcome, StepCredentialRequest,
+    StepCredentialRequirement, StepCredentialResolver, USEFUL_RUNNER_CREDENTIAL_MODE,
+    USEFUL_RUNNER_MANAGED_WORKFLOW, WorkflowCapacityBudget, admit_local_continuation_workflow,
     admit_local_workflow, admit_runner_workflow, completed_inputs_match,
     default_execution_policy_limits, grant_token_environment_names,
-    is_declared_only_environment_name, local_continuation_input_failures,
+    is_declared_only_environment_name, is_environment_passthrough_name,
+    is_managed_runner_private_environment_name, local_continuation_input_failures,
     untested_harness_advisories,
 };
 pub use workflow::agent::WorkflowRunId;
@@ -80,6 +82,7 @@ pub use workflow::capacity::{
 #[cfg(feature = "test-fixtures")]
 pub use workflow::child_guard::unsupplied_internal_worker_executable;
 pub use workflow::child_guard::{
+    RUNNER_CHILDREN_LOCK_ENVIRONMENT, StoppedChildGuard,
     internal_worker_requested as child_guard_worker_requested,
     run_internal_worker as run_child_guard_worker,
 };
@@ -140,20 +143,21 @@ pub use workflow::local_run::{
     LocalRetryOpen, LocalRetryRejection, LocalRunStatusSnapshot, LocalStatusError,
     LocalStatusResult, MAXIMUM_DURABLE_RECORD_BYTES, OpenedPortableRecord,
     PendingLocalContinuation, PortableRecordCapture, PortableRecordError, PortableRecordFiles,
-    PublicationFailurePhaseV1, ResolvedBy, RetryIneligibilityReason, RunEventDelivery, RunListing,
-    RunView, RunViewChildRun, RunViewError, RunViewObservedOutput, RunViewOutput,
-    RunViewPathElement, RunViewRecord, RunViewRequest, RunViewRetainedOutput, RunViewStage,
-    RunViewStep, RunViewStepOutput, RunViewStream, RunViewWait, RunViewWork, SUPERSEDED_OUTCOME,
-    SuccessorCarry, TreeCopyMismatch, WITHDRAWN_OUTCOME, WaitChild, WaitInspection, WaitProbe,
-    acquire_local_continuation, acquire_local_continuation_bridged, acquire_local_retry,
-    assemble_portable_record, attempt_controls, await_begin_gate, await_child_start_gate,
-    await_release_gate, await_run_lock_gate, await_settled_gate, bind_cloud_continuation_context,
-    child_run_directories, child_runs, create_portable_record, deliver_run_event, hold_test_runs,
-    inspect_wait, is_run_id, latest_attempt_failed, latest_child_run, list_runs, live_run_view,
-    live_running_steps, load_cloud_continuation_seed, locate_run, lock_holder,
-    open_portable_record, portable_record_files, positioned_element, read_durable_record,
-    read_local_run_status, read_run_file_bounded, read_run_file_tail, read_run_view,
-    replayed_nested_wait, restore_portable_record, retain_cloud_continuation_evidence,
+    PublicationFailurePhaseV1, ResolvedBy, RetainedWorkspace, RetryIneligibilityReason,
+    RunEventDelivery, RunListing, RunView, RunViewChildRun, RunViewError, RunViewObservedOutput,
+    RunViewOutput, RunViewPathElement, RunViewRecord, RunViewRequest, RunViewRetainedOutput,
+    RunViewStage, RunViewStep, RunViewStepOutput, RunViewStream, RunViewWait, RunViewWork,
+    SUPERSEDED_OUTCOME, SuccessorCarry, TreeCopyMismatch, WITHDRAWN_OUTCOME, WaitChild,
+    WaitInspection, WaitProbe, acquire_local_continuation, acquire_local_continuation_bridged,
+    acquire_local_retry, assemble_portable_record, attempt_controls, await_begin_gate,
+    await_child_start_gate, await_release_gate, await_run_lock_gate, await_settled_gate,
+    bind_cloud_continuation_context, child_run_directories, child_runs, create_portable_record,
+    deliver_run_event, dispatched_child_run, hold_test_runs, inspect_wait, is_run_id,
+    latest_attempt_failed, latest_child_run, list_runs, live_run_view, live_running_steps,
+    load_cloud_continuation_seed, locate_run, lock_holder, open_portable_record,
+    portable_record_files, positioned_element, read_durable_record, read_local_run_status,
+    read_run_file_bounded, read_run_file_tail, read_run_view, replayed_nested_wait,
+    restore_portable_record, retain_cloud_continuation_evidence, retained_tree_workspace,
     validate_local_run_records, wait_child,
 };
 pub use workflow::login_check::{
@@ -224,7 +228,7 @@ pub use workflow::step_runtime::spawn_isolated_command_launch;
 pub use workflow::step_runtime::{
     AgentExecution, RecoveryFailureKind, StepFailureCause, StepFailureKind, WorkflowExecutionStart,
 };
-pub use workflow::step_workspace::StepWorkspaces;
+pub use workflow::step_workspace::{ChildWorkspace, StepWorkspaces};
 pub use workflow::subject_index::{
     SlotHolder, SubjectClaim, SubjectError, check as check_subject, claim as claim_subject,
     is_subject, slot as subject_slot,
@@ -234,9 +238,9 @@ pub use workflow::terminal_host::archived::{
 };
 pub use workflow::terminal_host::runner_watch::{
     RunnerWatchAssignment, RunnerWatchAssignmentAnswer, RunnerWatchAssignmentDetail,
-    RunnerWatchAssignmentQuery, RunnerWatchChildRun, RunnerWatchConnection, RunnerWatchCounts,
-    RunnerWatchDisk, RunnerWatchEvent, RunnerWatchHeldAssignment, RunnerWatchHost,
-    RunnerWatchLease, RunnerWatchLog, RunnerWatchLogRecord, RunnerWatchLogSource,
+    RunnerWatchAssignmentQuery, RunnerWatchChildRun, RunnerWatchCloudWait, RunnerWatchConnection,
+    RunnerWatchCounts, RunnerWatchDisk, RunnerWatchEvent, RunnerWatchHeldAssignment,
+    RunnerWatchHost, RunnerWatchLog, RunnerWatchLogRecord, RunnerWatchLogSource,
     RunnerWatchLogStream, RunnerWatchLogin, RunnerWatchMark, RunnerWatchOutcome,
     RunnerWatchOverview, RunnerWatchRecent, RunnerWatchRun, RunnerWatchRunElement,
     RunnerWatchRunOutput, RunnerWatchRunStep, RunnerWatchRunWork, RunnerWatchSource,
@@ -254,20 +258,22 @@ pub use workflow::value::CapturedValue;
 pub use workflow::wait::{
     CLOUD_SOURCE, CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_CANCEL, CONTROL_HAND_BACK,
     CONTROL_INTERRUPT, CONTROL_LIFT, CONTROL_RELEASE, CONTROL_RETRY, CONTROL_STOP,
-    CONTROL_WITHDRAW, ConditionError, ConditionSource, ControlEvent, ControlTrigger, Event,
-    ExecutionRootStep, ExternalEvent, NoConditions, RECORDED_CONDITIONS, RUN_ENDED, RuleError,
-    RunEndedPayload, RunEvent, WaitKind, WaitQuestion, WaitQuestions, WaitRecord, WaitRelease,
-    WaitRule, append_control, append_run_event, evaluate, event_literal, position_path,
-    read_controls, read_numbered_controls, read_run_events, stop_in_force, wait_failed_child,
-    wait_identity, wait_payload, wait_questions,
+    CONTROL_WITHDRAW, ConditionError, ConditionSource, ControlEvent, ControlTrigger,
+    CredentialFacts, CredentialRepairer, CredentialWaitContext, CredentialWaitReason, Event,
+    ExternalEvent, NoConditions, RECORDED_CONDITIONS, RUN_ENDED, RuleError, RunEndedPayload,
+    RunEvent, WaitKind, WaitQuestion, WaitQuestions, WaitRecord, WaitRelease, WaitRule,
+    append_control, append_run_event, credential_wait_summary, evaluate, event_literal,
+    observe_credential_condition, position_path, read_controls, read_numbered_controls,
+    read_run_events, stop_in_force, wait_credential, wait_failed_child, wait_identity,
+    wait_payload, wait_questions,
 };
 pub use workflow::workspace_snapshot::{
     CloudContinuationSnapshot, capture_cloud_continuation_snapshot,
     capture_cloud_settlement_snapshot,
 };
 pub use workflow::{
-    MAXIMUM_PARALLEL_STEPS, STRUCTURAL_SCHEMA, is_input_name, is_lowercase_hex,
-    is_valid_input_display_name, is_valid_media_type, lowercase_hex,
+    MAXIMUM_PARALLEL_STEPS, MAXIMUM_WORKFLOW_NODES, STRUCTURAL_SCHEMA, is_input_name,
+    is_lowercase_hex, is_valid_input_display_name, is_valid_media_type, lowercase_hex,
 };
 pub use workflow::{
     Mirror, MirrorAction, MirrorBlock, MirrorFailure, MirrorGuard, MirrorGuardError,
@@ -275,7 +281,7 @@ pub use workflow::{
     MirrorWrite, MirrorWriteOutcome, Template, TemplateError, TemplateSegment, hook_variables,
     read_mirror_writes, read_numbered_mirror_writes,
 };
-pub use workflow::{SlackBlock, SlackTransition};
+pub use workflow::{RunnerLoss, RunnerLossAfter, RunnerLossHandling, SlackBlock, SlackTransition};
 pub use workflow::{
     TreeDiagnostic, TreeFile, TreeLocation, TreeTriggerKind, ValidatedTree, is_workflow_tree,
     validate_workflow_tree,

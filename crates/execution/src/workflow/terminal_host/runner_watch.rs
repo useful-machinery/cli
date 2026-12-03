@@ -27,12 +27,12 @@ use self::assignment::AssignmentScreen;
 use self::interaction::{RunnerWatchInteraction, RunnerWatchSurface};
 pub use self::view::{
     RunnerWatchAssignment, RunnerWatchAssignmentAnswer, RunnerWatchAssignmentDetail,
-    RunnerWatchAssignmentQuery, RunnerWatchChildRun, RunnerWatchConnection, RunnerWatchCounts,
-    RunnerWatchDisk, RunnerWatchEvent, RunnerWatchHeldAssignment, RunnerWatchLease, RunnerWatchLog,
-    RunnerWatchLogRecord, RunnerWatchLogSource, RunnerWatchLogStream, RunnerWatchLogin,
-    RunnerWatchMark, RunnerWatchOutcome, RunnerWatchOverview, RunnerWatchRecent, RunnerWatchRun,
-    RunnerWatchRunElement, RunnerWatchRunOutput, RunnerWatchRunStep, RunnerWatchRunWork,
-    RunnerWatchStep, RunnerWatchTitle, RunnerWatchWait,
+    RunnerWatchAssignmentQuery, RunnerWatchChildRun, RunnerWatchCloudWait, RunnerWatchConnection,
+    RunnerWatchCounts, RunnerWatchDisk, RunnerWatchEvent, RunnerWatchHeldAssignment,
+    RunnerWatchLog, RunnerWatchLogRecord, RunnerWatchLogSource, RunnerWatchLogStream,
+    RunnerWatchLogin, RunnerWatchMark, RunnerWatchOutcome, RunnerWatchOverview, RunnerWatchRecent,
+    RunnerWatchRun, RunnerWatchRunElement, RunnerWatchRunOutput, RunnerWatchRunStep,
+    RunnerWatchRunWork, RunnerWatchStep, RunnerWatchTitle, RunnerWatchWait,
 };
 use self::widgets::render_runner_watch;
 

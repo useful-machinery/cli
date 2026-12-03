@@ -23,6 +23,8 @@ mod lifecycle;
 mod linear;
 mod member_grants;
 mod nullable;
+mod organization_provider_credentials;
+mod organization_provider_rows;
 mod organizations;
 mod principal_profile;
 mod problem;
@@ -82,10 +84,11 @@ pub use artifacts::{
 };
 pub use artifacts::{ArtifactCapabilities, DownloadedMember};
 pub use connection_authorizations::{
-    ConnectionAuthorization, ConnectionAuthorizationFilter, ConnectionAuthorizationList,
-    ConnectionAuthorizationRefusal, ConnectionAuthorizationRequest, ConnectionAuthorizationRuns,
-    ConnectionAuthorizationScope, ConnectionAuthorizationState, GitHubInstallationPermission,
-    GitHubInstallationScope, GitHubRepositorySelection,
+    AuthorizedPoolRunner, ConnectionAuthorization, ConnectionAuthorizationFilter,
+    ConnectionAuthorizationList, ConnectionAuthorizationRefusal, ConnectionAuthorizationRequest,
+    ConnectionAuthorizationRuns, ConnectionAuthorizationScope, ConnectionAuthorizationState,
+    CredentialAuthorizationTarget, GitHubInstallationPermission, GitHubInstallationScope,
+    GitHubRepositorySelection,
 };
 pub use current_principal::{
     AuthenticatedPrincipal, CurrentPrincipalError, CurrentPrincipalOutcome, UnreachableCategory,
@@ -113,6 +116,14 @@ pub use generated::models::{
     linear_authorization_session, linear_integration as linear_connection,
 };
 pub use generated::models::{slack_authorization_session, slack_integration as slack_connection};
+pub use organization_provider_credentials::OrganizationProviderCredentialAudience;
+pub use organization_provider_rows::{
+    OrganizationProviderDiscovery, OrganizationProviderRow, OrganizationProviderRowClientInput,
+    OrganizationProviderRowCreateRequest, OrganizationProviderRowLastTest,
+    OrganizationProviderRowList, OrganizationProviderRowTestCustody,
+    OrganizationProviderRowTestStart, OrganizationProviderRowTestStatus,
+    OrganizationProviderRowUpdateRequest, ProviderRowRefusal, ProviderRowUntestable,
+};
 
 // Every member of the generated credential report is a closed enum.
 impl Eq for IntegrationCredential {}
@@ -148,8 +159,9 @@ pub use identities::{
     remove_identity,
 };
 pub use integration_tokens::{
-    IntegrationToken, IntegrationTokenAuthorization, IntegrationTokenList, IntegrationTokenOwner,
-    ServedIntegrations, ServedTokenService,
+    IntegrationToken, IntegrationTokenAuthorization, IntegrationTokenKind, IntegrationTokenList,
+    IntegrationTokenName, IntegrationTokenOwner, ServedIntegrations, ServedTokenService,
+    valid_secret_key,
 };
 pub use lifecycle::{
     CancelDeletionOutcome, CommonLifecycleFailure, DeletionSchedule, LifecycleApiError,
@@ -162,10 +174,10 @@ pub use linear::{
     LinearSessionStatus, LinearTeamList, LinearTeamStateList,
 };
 pub use member_grants::{
-    ActiveMembership, GrantAuthorizationTarget, GrantEndedAuthorization, GrantReport,
-    MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantApiError, MemberGrantAuthorization,
-    MemberGrantFailure, MemberGrantKind, MemberGrantList, MemberGrantProvider, MemberGrantState,
-    ServedGrantProvider, valid_provider_id,
+    ActiveMembership, GrantEndedAuthorization, GrantReport, MEMBER_GRANT_PAGE, MemberGrant,
+    MemberGrantApi, MemberGrantApiError, MemberGrantAuthorization, MemberGrantFailure,
+    MemberGrantKind, MemberGrantList, MemberGrantProvider, MemberGrantState, ServedGrantProvider,
+    valid_provider_id,
 };
 pub use organizations::{
     AcceptInvitationOutcome, AcceptedInvitationMembership, AuditActor, AuditProjectionWarning,
@@ -219,13 +231,12 @@ pub use runs::{
     RunCancellationReceipt, RunCancellationReceiptMode, RunCancellationReceiptState,
     RunCancellationResolutionKind, RunClaimRelease, RunContinuationDefinition,
     RunContinuationEnvelope, RunContinuationPreparation, RunContinuationReceipt,
-    RunContinuationRequest, RunContinuationRequestRunner, RunContinuationRunner,
-    RunContinuationWorkspaceModified, RunControl, RunControlAnswer, RunControlKind,
-    RunControlRequest, RunControlSubmission, RunControlWait, RunCreationAcceptance,
-    RunCreationPending, RunDefinitionSelection, RunFailure, RunHeldRunState, RunInterruption,
-    RunInterruptionPhase, RunLinearLifecycle, RunLinearLifecycleUpdate, RunList, RunListFilter,
-    RunObservation, RunPublicationHandoffState, RunRead, RunRetryFailureCode, RunRetryReceipt,
-    RunRetryRejection, RunRetryState, RunSlackMessage, RunState, RunSubjectClaim,
+    RunContinuationRequest, RunContinuationRunner, RunContinuationWorkspaceModified, RunControl,
+    RunControlAnswer, RunControlKind, RunControlRequest, RunControlSubmission, RunControlWait,
+    RunCreationAcceptance, RunCreationPending, RunDefinitionSelection, RunFailure, RunHeldRunState,
+    RunInterruption, RunInterruptionPhase, RunLinearLifecycle, RunLinearLifecycleUpdate, RunList,
+    RunListFilter, RunObservation, RunPublicationHandoffState, RunRead, RunRetryFailureCode,
+    RunRetryReceipt, RunRetryRejection, RunRetryState, RunSlackMessage, RunState, RunSubjectClaim,
     RunSubjectClaimState, RunTriggerDelivery, valid_integration_context,
 };
 pub use service_principals::{
@@ -237,8 +248,9 @@ pub use service_principals::{
 };
 pub use signup::{SignupError, SignupOutcome, signup_human};
 pub use slack::{
-    SlackApi, SlackChannelCheck, SlackChannelCheckReason, SlackChannelCheckState, SlackConnection,
-    SlackConnectionList, SlackFailure, SlackSession, SlackSessionStatus,
+    NotificationSettings, NotificationSettingsList, SlackApi, SlackChannelCheck,
+    SlackChannelCheckReason, SlackChannelCheckState, SlackConnection, SlackConnectionList,
+    SlackFailure, SlackSession, SlackSessionStatus,
 };
 pub use webhooks::{
     Mutation as WebhookMutation, WebhookApi, WebhookDelivery, WebhookDeliveryList, WebhookFailure,
@@ -571,19 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn continuation_submission_preserves_explicit_runner_selection() {
-        for runner in [None, Some("replacement")] {
-            let mut body = serde_json::json!({"fromSteps": ["rerun"], "definition": "inherited"});
-            if let Some(runner) = runner {
-                body["runner"] = runner.into();
-            }
-            let request: super::RunContinuationRequest =
-                serde_json::from_value(body.clone()).unwrap();
-            assert_eq!(serde_json::to_value(request).unwrap(), body);
-        }
-    }
-
-    #[test]
     fn handover_envelope_carries_the_record_without_a_workspace() {
         use super::RunContinuationRunner;
         use super::runs::valid_staged_continuation;
@@ -592,10 +591,6 @@ mod tests {
             include_str!("../tests/fixtures/run-continuation-handover.json"),
         )
         .unwrap();
-        assert_eq!(
-            envelope.request.runner,
-            Some(generated::models::run_continuation_receipt::Runner::Replacement)
-        );
         let record = envelope.request.record.unwrap();
         assert_eq!(record.attempt_number, 1);
         assert_eq!(record.sequence, 7);

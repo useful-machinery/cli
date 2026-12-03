@@ -560,7 +560,7 @@ pub(super) fn live_inspector_fact(fact: Option<&ObservedStepTransition>) -> Opti
         ObservedStepTransition::Cancelling { detail }
         | ObservedStepTransition::Cancelled { detail } => Some(InspectorField::new(
             "cancellation",
-            cancellation_reason(detail.code),
+            crate::workflow::archived_presentation::archived_cancellation_reason(detail.code),
             Tone::Blocked,
         )),
         ObservedStepTransition::Inherited { detail, .. } => Some(inheritance_field(detail)),

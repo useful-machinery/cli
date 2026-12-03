@@ -85,8 +85,7 @@
       "phase": "accepted",
       "cause": "retained_workspace_unavailable",
       "stopConfirmed": false,
-      "executorFault": null,
-      "leaseLoss": null
+      "executorFault": null
     },
     "failure": null,
     "rejection": null,
@@ -103,6 +102,7 @@
       "fromSteps": [
         "rerun"
       ],
+      "resumedFrom": null,
       "reexecutedSteps": [
         "rerun"
       ],

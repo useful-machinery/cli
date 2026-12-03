@@ -16,7 +16,9 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 )]
 mod generated;
 
+pub use generated::CloudAuthorityWithdrawnPayloadReason as AuthorityWithdrawnReason;
 pub use generated::RunnerRegistrationMode as RegistrationMode;
+pub use generated::{AssignmentAnswerAnswer, HeldAssignmentState};
 
 const PROTOCOL_SCHEMA: &str = include_str!("schema/runner-protocol-v1.schema.json");
 pub const MAXIMUM_ORDINARY_FRAME_BYTES: usize = 262_144;
@@ -24,13 +26,13 @@ pub const MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAXIMUM_TERMINAL_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PROTOCOL_VERSION: i64 = 1;
 const PAYLOAD_VERSION: i64 = 1;
-const CREDENTIAL_ROUTES_VERSION: i64 = 2;
+const CREDENTIAL_ROUTES_VERSION: i64 = 4;
 const RUNNER_TO_CLOUD: &str = "runner_to_cloud";
 const CLOUD_TO_RUNNER: &str = "cloud_to_runner";
 
 static PROTOCOL_VALIDATOR: OnceLock<Result<Validator, ()>> = OnceLock::new();
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerEnvelope {
     pub message_id: String,
     pub runner_id: String,
@@ -39,11 +41,25 @@ pub struct RunnerEnvelope {
     pub sent_at: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldAssignmentEntry {
+    pub assignment_id: String,
+    pub state: HeldAssignmentState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssignmentAnswer {
+    pub assignment_id: String,
+    pub answer: AssignmentAnswerAnswer,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunnerFrame {
     Hello {
         envelope: RunnerEnvelope,
         runner_version: String,
+        held_assignments: Vec<HeldAssignmentEntry>,
         /// Advertises `treeExecution: 1`: this runner executes published
         /// trees.
         tree_execution: bool,
@@ -71,7 +87,8 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
-        /// Advertises `credentialRoutes: 2`: this runner names and reads token sides.
+        /// Advertises `credentialRoutes: 4`: this runner waits at steps for credentials and asks
+        /// for stored secrets and coding-agent API keys over the secret route.
         credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
         registration_mode: bool,
@@ -84,6 +101,11 @@ pub enum RunnerFrame {
         execution_root: String,
         state: String,
         settlement_snapshot: Option<serde_json::Value>,
+    },
+    /// A connection-scoped notice using the opening hello's sequence and a fresh message ID.
+    RunnerStopping {
+        envelope: RunnerEnvelope,
+        stop_within_seconds: u16,
     },
     EffectAcknowledged {
         envelope: RunnerEnvelope,
@@ -136,24 +158,20 @@ pub enum RunnerFrame {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
         reason: String,
-        lease_loss: Option<String>,
-    },
-    ExecutionLeaseRenewalRequested {
-        envelope: RunnerEnvelope,
-        assignment_id: String,
-        attempt_id: String,
-        current_lease_sequence: u64,
     },
     ExecutionStarted {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
     },
     ExecutionTransition {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
         execution_event_sequence: u64,
         workflow_event: Value,
         diagnostic: Option<Value>,
@@ -194,6 +212,7 @@ pub enum RunnerFrame {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
         final_execution_event_sequence: u64,
         outcome: Value,
         artifact_delivery: Value,
@@ -205,9 +224,9 @@ pub enum RunnerFrame {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
         final_execution_event_sequence: u64,
         reason: String,
-        lease_loss: Option<String>,
         terminal_outcome: Value,
         artifact_delivery: Value,
     },
@@ -215,12 +234,14 @@ pub enum RunnerFrame {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
         final_execution_event_sequence: u64,
     },
     ExecutionAborted {
         envelope: RunnerEnvelope,
         assignment_id: String,
         attempt_id: String,
+        occurred_at: String,
         last_execution_event_sequence: u64,
         reason: String,
     },
@@ -259,7 +280,7 @@ pub enum RunnerFrame {
 /// The exit of a tree run's root beside its transport outcome. The encoder always
 /// writes `mirror` and `claimRelease`, so Cloud records an exit even for a finish
 /// that names no outcome.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeExit {
     pub chosen_outcome: Option<String>,
     /// The run's mirror writes in order, each a closed `MirrorResult`: its
@@ -293,7 +314,7 @@ const MAXIMUM_TREE_EXPORT_SIZE: u64 = 9_007_199_254_740_991;
 /// when the runner carries it, its text. Only [`TreeExport::with_text`] and
 /// [`TreeExport::by_size`] make one, so every export is within the frame's
 /// `FinishedExport` form, and a carried text gives the size.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeExport {
     name: String,
     size: u64,
@@ -373,13 +394,16 @@ impl TreeExport {
 /// `steps` are the report's step observations; the encoder writes the optional
 /// `steps` member only when the list is non-empty, and Cloud refuses a frame
 /// that names one `(run, run_attempt, step)` twice.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// `resumed_from` names the root steps the assignment's first engine attempt
+/// started from. The encoder omits `resumedFrom` when those steps are unknown.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeRootProgress {
     pub attempt: u64,
     pub position: Vec<Value>,
     pub wait: Option<Box<TreeProgressWait>>,
     pub reported_at: String,
     pub steps: Vec<TreeStepObservation>,
+    pub resumed_from: Option<Vec<String>>,
 }
 
 /// The wait a waiting tree run reports: the `{kind, since, step}` of its `wait.json`, for
@@ -388,9 +412,10 @@ pub struct TreeRootProgress {
 /// `Some` of an empty list is written as `[]`. The schema admits `questions` only on kind
 /// `answer`, which the encoder does not check. `failed_child` is `None` when the wait
 /// reports none, and the encoder then writes no `failedChild` member; the schema admits
-/// it on a wait of any kind. The optional Cloud wait rule and execution-root
-/// release decision are also admitted on any wait.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// it on a wait of any kind. A wait of any kind may also report the Cloud run exit
+/// it accepts and the steps another runner would resume from after release. The schema
+/// requires `credential` exactly when the wait's kind is `credential`.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeProgressWait {
     pub kind: String,
     pub since: String,
@@ -399,14 +424,61 @@ pub struct TreeProgressWait {
     pub failed_child: Option<TreeProgressFailedChild>,
     pub accepts: Option<TreeProgressWaitAccepts>,
     pub release: Option<TreeProgressWaitRelease>,
+    pub credential: Option<TreeProgressWaitCredential>,
+}
+
+/// The reported provider, reason, repairers and optional limit reset of a credential wait.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeProgressWaitCredential {
+    provider: generated::DiagnosticProviderId,
+    reason: generated::TreeProgressWaitCredentialReason,
+    repairers: Vec<generated::TreeProgressWaitCredentialRepairersItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at: Option<generated::UtcTimestamp>,
+}
+
+impl TreeProgressWaitCredential {
+    /// Builds the facts Cloud admits. Repairers are distinct and kept in their supplied
+    /// order. An optional reset time is allowed with the `exhausted` reason.
+    pub fn new(
+        provider: &str,
+        reason: &str,
+        repairers: &[&str],
+        resets_at: Option<&str>,
+    ) -> Option<Self> {
+        let provider = provider.parse().ok()?;
+        let reason = reason.parse().ok()?;
+        if !(1..=3).contains(&repairers.len())
+            || (resets_at.is_some()
+                && reason != generated::TreeProgressWaitCredentialReason::Exhausted)
+        {
+            return None;
+        }
+        let mut parsed_repairers = Vec::with_capacity(repairers.len());
+        for repairer in repairers {
+            let repairer = repairer.parse().ok()?;
+            if parsed_repairers.contains(&repairer) {
+                return None;
+            }
+            parsed_repairers.push(repairer);
+        }
+        let resets_at = resets_at.map(str::parse).transpose().ok()?;
+        Some(Self {
+            provider,
+            reason,
+            repairers: parsed_repairers,
+            resets_at,
+        })
+    }
 }
 
 /// The Cloud run exit a wait accepts.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeProgressWaitAccepts {
-    source: &'static str,
-    event: &'static str,
+    source: String,
+    event: String,
     run_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<String>,
@@ -416,8 +488,8 @@ impl TreeProgressWaitAccepts {
     pub fn new(run_id: String, outcome: Option<String>) -> Option<Self> {
         (valid_run_id(&run_id) && outcome.as_deref().is_none_or(is_diagnostic_slug)).then_some(
             Self {
-                source: "cloud",
-                event: "run.ended",
+                source: "cloud".to_owned(),
+                event: "run.ended".to_owned(),
                 run_id,
                 outcome,
             },
@@ -425,55 +497,30 @@ impl TreeProgressWaitAccepts {
     }
 }
 
-/// A step whose retained execution root prevents releasing a wait.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
-pub struct TreeProgressExecutionRootStep {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub child: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+/// The root steps another runner would resume from after release.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeProgressWaitRelease {
-    permitted: bool,
+    resumes_from: generated::TreeProgressWaitReleaseResumesFrom,
     #[serde(skip_serializing_if = "Option::is_none")]
-    execution_root_steps: Option<Vec<TreeProgressExecutionRootStep>>,
+    hand_back_resumes_from: Option<generated::TreeProgressWaitReleaseHandBackResumesFrom>,
 }
 
 impl TreeProgressWaitRelease {
-    pub fn permitted(&self) -> bool {
-        self.permitted
-    }
-
-    pub fn new(
-        permitted: bool,
-        execution_root_steps: Option<Vec<TreeProgressExecutionRootStep>>,
-    ) -> Option<Self> {
-        match (permitted, &execution_root_steps) {
-            (true, None) => {}
-            (false, Some(steps))
-                if (1..=64).contains(&steps.len())
-                    && steps.iter().all(|step| {
-                        step.id
-                            .parse::<generated::TreeProgressWaitReleaseExecutionRootStepsItemId>()
-                            .is_ok()
-                            && step.child.as_deref().is_none_or(|child| {
-                                !child.contains('\0') && (1..=255).contains(&child.chars().count())
-                            })
-                    }) => {}
-            _ => return None,
-        }
+    pub fn new(resumes_from: String, hand_back_resumes_from: Option<String>) -> Option<Self> {
         Some(Self {
-            permitted,
-            execution_root_steps,
+            resumes_from: resumes_from.try_into().ok()?,
+            hand_back_resumes_from: hand_back_resumes_from
+                .map(TryInto::try_into)
+                .transpose()
+                .ok()?,
         })
     }
 }
 
 /// The role of the failing node of a wait's failed child in that child's
 /// workflow: a step or a finalizer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TreeProgressFailedChildRole {
     Step,
     Finalizer,
@@ -490,7 +537,7 @@ impl TreeProgressFailedChildRole {
 
 /// The state of the failing node of a wait's failed child: failed, or blocked
 /// behind a failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TreeProgressFailedChildState {
     Failed,
     Blocked,
@@ -510,7 +557,7 @@ impl TreeProgressFailedChildState {
 /// its phase and code. Only [`TreeProgressFailedChild::new`] makes one, so the
 /// encoder is never handed a value Cloud refuses: a refused value would fail
 /// `encode_runner_frame`, and a root report that cannot be sent ends the run.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeProgressFailedChild {
     outcome: String,
     node_id: String,
@@ -581,7 +628,7 @@ pub const MAXIMUM_TREE_PROGRESS_WAIT_QUESTIONS_BYTES: usize = 98_304;
 
 /// One question an answer wait asks: the `id` an answer names and the
 /// question's optional text.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeProgressWaitQuestion {
     pub id: String,
     pub text: Option<String>,
@@ -592,7 +639,7 @@ pub struct TreeProgressWaitQuestion {
 /// handed a list Cloud refuses: a refused list would fail
 /// `encode_runner_frame` or exceed the ordinary frame size, and a root report
 /// that cannot be sent ends the run.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeProgressWaitQuestions(Vec<TreeProgressWaitQuestion>);
 
 impl TreeProgressWaitQuestions {
@@ -639,7 +686,7 @@ fn tree_progress_wait_questions_value(questions: &TreeProgressWaitQuestions) -> 
 /// One step observation of a tree run: the run inside the tree it belongs to
 /// (`run`, empty for the root), that run's engine attempt (from 1), the step
 /// identifier and its latest state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeStepObservation {
     pub run: Vec<TreeStepRunElement>,
     pub run_attempt: u64,
@@ -650,7 +697,7 @@ pub struct TreeStepObservation {
 /// One level of child workflow on the path to an observation's run: the parent
 /// step, the one-based fan-out element when that step fans out, and the child
 /// run's one-based ordinal.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TreeStepRunElement {
     pub step: String,
     pub item: Option<u64>,
@@ -658,7 +705,7 @@ pub struct TreeStepRunElement {
 }
 
 /// A step's state in the shared runtime's attempt record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TreeStepState {
     Pending,
     Starting,
@@ -727,7 +774,7 @@ pub struct TriggerDelivery {
 }
 
 /// The action an applied delivery took on the run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TriggerDeliveryAction {
     Cancel,
     Withdraw,
@@ -744,7 +791,7 @@ impl TriggerDeliveryAction {
 
 /// How `useful workflow run event` answered a delivery: applied with its action, or refused with
 /// its code (`^[a-z][a-z0-9_]{0,63}$`).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TriggerDeliveryOutcome {
     Applied(TriggerDeliveryAction),
     Refused { code: String },
@@ -752,7 +799,7 @@ pub enum TriggerDeliveryOutcome {
 
 /// The fresh issue read an application acted on, in the claim observation's shape; the
 /// provider may report no team or update time.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TriggerIssueObservation {
     pub team: Option<String>,
     pub state: String,
@@ -761,7 +808,7 @@ pub struct TriggerIssueObservation {
 
 /// One delivery's application, reported as `trigger_delivery_applied`; `observation` is
 /// absent when the command refused before reading the issue.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TriggerDeliveryApplication {
     pub delivery_id: String,
     pub outcome: TriggerDeliveryOutcome,
@@ -791,14 +838,14 @@ pub struct RunEndedPayload {
     pub outcome: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RunWaitEventOutcome {
     Applied,
     Skipped,
     Refused { code: String },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunWaitEventApplication {
     pub delivery: String,
     pub outcome: RunWaitEventOutcome,
@@ -860,7 +907,7 @@ pub struct RunControlAnswer {
 }
 
 /// Why the runner skipped a control without running its command.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RunControlSkip {
     /// The run no longer waits on the wait the control names.
     WaitNotCurrent,
@@ -880,7 +927,7 @@ impl RunControlSkip {
 /// How the runner answered a control: applied with the command's own outcome (1 to 64
 /// characters), refused with the runtime's refusal code (`^[a-z][a-z0-9_]{0,63}$`), or
 /// skipped.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RunControlOutcome {
     Applied { action_outcome: String },
     Refused { code: String },
@@ -888,13 +935,13 @@ pub enum RunControlOutcome {
 }
 
 /// One control's application, reported as `run_control_applied`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunControlApplication {
     pub control_id: String,
     pub outcome: RunControlOutcome,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RunnerUnableReason {
     ExecutionEnvironmentUnavailable,
     SourceServiceUnavailable,
@@ -933,7 +980,7 @@ impl From<generated::RunnerCredentialMode> for CredentialMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionSpecInvalidReason {
     UnsupportedSchemaVersion,
     InvalidExecutionLimits,
@@ -945,7 +992,6 @@ pub enum ExecutionSpecInvalidReason {
     WorkflowSourceDigestMismatch,
     WorkflowSourceInvalid,
     WorkflowAdmissionInvalid,
-    GrantRequired,
     InvalidInputProjection,
     InputManifestMismatch,
     InputContentUnavailable,
@@ -967,7 +1013,6 @@ impl ExecutionSpecInvalidReason {
             Self::WorkflowSourceDigestMismatch => "workflow_source_digest_mismatch",
             Self::WorkflowSourceInvalid => "workflow_source_invalid",
             Self::WorkflowAdmissionInvalid => "workflow_admission_invalid",
-            Self::GrantRequired => "grant_required",
             Self::InvalidInputProjection => "invalid_input_projection",
             Self::InputManifestMismatch => "input_manifest_mismatch",
             Self::InputContentUnavailable => "input_content_unavailable",
@@ -983,7 +1028,7 @@ impl ExecutionSpecInvalidReason {
 /// path and the step. Each value kept is one Cloud's run read returns, which omits the
 /// whole diagnostic when one member is outside its grammar, so a value outside it is left
 /// out rather than trimmed.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ValidationFacts {
     code: String,
     location: Option<String>,
@@ -1056,56 +1101,17 @@ fn is_validation_path(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-/// The most provider ids a decline's diagnostic carries.
-const MAXIMUM_DECLINE_PROVIDERS: usize = 32;
-
-/// The providers a `grant_required` decline names in its diagnostic's `providers`: 1 to 32 provider ids, each once, in the order given. Every id is one
-/// Cloud's run read returns, which omits the whole diagnostic when the member is outside
-/// its shape, so a list holding an id outside the grammar is left out rather
-/// than coerced.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeclineProviders {
-    ids: Vec<String>,
-}
-
-impl DeclineProviders {
-    /// The providers `ids` names, a repeated id kept once at its first place and only the
-    /// first 32 kept: none when no id is given or one is outside the provider id grammar.
-    pub fn new<I>(ids: I) -> Option<Self>
-    where
-        I: IntoIterator,
-        I::Item: AsRef<str>,
-    {
-        let mut kept: Vec<String> = Vec::new();
-        for id in ids {
-            let id = id.as_ref();
-            id.parse::<generated::DiagnosticProviderId>().ok()?;
-            if kept.len() < MAXIMUM_DECLINE_PROVIDERS && !kept.iter().any(|held| held == id) {
-                kept.push(id.to_owned());
-            }
-        }
-        (!kept.is_empty()).then_some(Self { ids: kept })
-    }
-
-    /// The provider ids, in the order the diagnostic carries them.
-    pub fn ids(&self) -> impl Iterator<Item = &str> {
-        self.ids.iter().map(String::as_str)
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AssignmentDecline {
     CapacityUnavailable,
     RunnerUnable(RunnerUnableReason),
     ExecutionSpecInvalid(ExecutionSpecInvalidReason),
     Diagnosed {
         decline: Box<Self>,
-        stage: &'static str,
-        cause: &'static str,
+        stage: std::borrow::Cow<'static, str>,
+        cause: std::borrow::Cow<'static, str>,
         /// Boxed so the decline, the error of many runner results, stays small.
         facts: Option<Box<ValidationFacts>>,
-        /// Boxed as `facts` is.
-        providers: Option<Box<DeclineProviders>>,
     },
 }
 
@@ -1113,10 +1119,9 @@ impl AssignmentDecline {
     pub fn diagnosed(self, stage: &'static str, cause: &'static str) -> Self {
         Self::Diagnosed {
             decline: Box::new(self),
-            stage,
-            cause,
+            stage: stage.into(),
+            cause: cause.into(),
             facts: None,
-            providers: None,
         }
     }
 
@@ -1126,19 +1131,6 @@ impl AssignmentDecline {
     pub fn with_validation_facts(mut self, facts: Option<ValidationFacts>) -> Self {
         if let Self::Diagnosed { facts: held, .. } = &mut self {
             *held = facts.map(Box::new);
-        }
-        self
-    }
-
-    /// This diagnosed decline carrying `providers` in its diagnostic; a
-    /// decline that is not diagnosed is returned as it is.
-    #[must_use]
-    pub fn with_providers(mut self, providers: Option<DeclineProviders>) -> Self {
-        if let Self::Diagnosed {
-            providers: held, ..
-        } = &mut self
-        {
-            *held = providers.map(Box::new);
         }
         self
     }
@@ -1154,7 +1146,7 @@ impl AssignmentDecline {
 
     /// The stage and cause of a diagnosed decline; none for a decline sent without a
     /// diagnostic.
-    pub fn diagnostic_stage_and_cause(&self) -> Option<(&'static str, &'static str)> {
+    pub fn diagnostic_stage_and_cause(&self) -> Option<(&str, &str)> {
         match self {
             Self::Diagnosed { stage, cause, .. } => Some((stage, cause)),
             _ => None,
@@ -1169,21 +1161,12 @@ impl AssignmentDecline {
         }
     }
 
-    /// The providers a diagnosed decline names, when it names them.
-    pub fn providers(&self) -> Option<&DeclineProviders> {
-        match self {
-            Self::Diagnosed { providers, .. } => providers.as_deref(),
-            _ => None,
-        }
-    }
-
     fn diagnostic(&self) -> Option<Value> {
         match self {
             Self::Diagnosed {
                 stage,
                 cause,
                 facts,
-                providers,
                 ..
             } => {
                 let mut diagnostic = serde_json::Map::new();
@@ -1191,9 +1174,6 @@ impl AssignmentDecline {
                 diagnostic.insert("declineCause".to_owned(), json!(cause));
                 if let Some(facts) = facts {
                     facts.insert_into(&mut diagnostic);
-                }
-                if let Some(providers) = providers {
-                    diagnostic.insert("providers".to_owned(), json!(providers.ids));
                 }
                 Some(Value::Object(diagnostic))
             }
@@ -1393,22 +1373,7 @@ pub struct HandoverOffer {
     pub reexecuted_steps: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExecutionLeasePolicy {
-    pub schema_version: u64,
-    pub force_stop_and_reap_budget_milliseconds: i64,
-    pub terminal_report_delivery_budget_milliseconds: i64,
-    pub renewal_delivery_budget_milliseconds: i64,
-    pub lease_duration_milliseconds: u64,
-    pub fencing_margin_milliseconds: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExecutionLeaseGrant {
-    pub sequence: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CancellationMode {
     Graceful,
     Force,
@@ -1423,7 +1388,7 @@ impl CancellationMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CancellationApplicationDisposition {
     PreExecutionStopped,
     OrdinaryCancelling,
@@ -1571,13 +1536,17 @@ pub enum CloudFrame {
         session_id: String,
         ping_interval_seconds: u64,
         pong_timeout_seconds: u64,
-        lease_policy: ExecutionLeasePolicy,
+        assignment_answers: Vec<AssignmentAnswer>,
         credential_mode: Option<CredentialMode>,
         registration_mode: Option<RegistrationMode>,
     },
     RegistrationMode {
         envelope: CloudEnvelope,
         mode: RegistrationMode,
+    },
+    AuthorityWithdrawn {
+        envelope: CloudEnvelope,
+        reason: AuthorityWithdrawnReason,
     },
     ObservationAck {
         envelope: CloudEnvelope,
@@ -1629,7 +1598,6 @@ pub enum CloudFrame {
         run_id: String,
         attempt_id: String,
         execution_spec_id: String,
-        lease: ExecutionLeaseGrant,
     },
     AssignmentCancel {
         envelope: CloudEnvelope,
@@ -1646,14 +1614,6 @@ pub enum CloudFrame {
         assignment_id: String,
         run_id: String,
         attempt_id: String,
-    },
-    AssignmentLeaseRenewed {
-        envelope: CloudEnvelope,
-        effect_id: String,
-        assignment_id: String,
-        run_id: String,
-        attempt_id: String,
-        lease: ExecutionLeaseGrant,
     },
     AssignmentRelease {
         envelope: CloudEnvelope,
@@ -1773,6 +1733,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
         RunnerFrame::Hello {
             envelope,
             runner_version,
+            held_assignments,
             tree_execution,
             tree_continuation,
             tree_withdraw,
@@ -1785,7 +1746,10 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             credential_routes,
             registration_mode,
         } => {
-            let mut payload = json!({ "runnerVersion": runner_version });
+            let mut payload = json!({
+                "runnerVersion": runner_version,
+                "heldAssignments": held_assignments,
+            });
             if *tree_execution {
                 payload["treeExecution"] = json!(1);
             }
@@ -1842,6 +1806,14 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             }
             runner_frame_value(envelope, "workspace_retention_report", payload)
         }
+        RunnerFrame::RunnerStopping {
+            envelope,
+            stop_within_seconds,
+        } => runner_frame_value(
+            envelope,
+            "runner_stopping",
+            json!({ "stopWithinSeconds": stop_within_seconds }),
+        ),
         RunnerFrame::EffectAcknowledged {
             envelope,
             effect_id,
@@ -1963,47 +1935,37 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
             reason,
-            lease_loss,
         } => runner_frame_value(
             envelope,
             "assignment_interrupted",
-            with_lease_loss(
-                json!({
-                    "assignmentId": assignment_id,
-                    "attemptId": attempt_id,
-                    "reason": reason,
-                }),
-                lease_loss.as_deref(),
-            ),
-        ),
-        RunnerFrame::ExecutionLeaseRenewalRequested {
-            envelope,
-            assignment_id,
-            attempt_id,
-            current_lease_sequence,
-        } => runner_frame_value(
-            envelope,
-            "execution_lease_renewal_requested",
             json!({
                 "assignmentId": assignment_id,
                 "attemptId": attempt_id,
-                "currentLeaseSequence": current_lease_sequence,
+                "occurredAt": occurred_at,
+                "reason": reason,
             }),
         ),
         RunnerFrame::ExecutionStarted {
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
         } => runner_frame_value(
             envelope,
             "execution_started",
-            json!({ "assignmentId": assignment_id, "attemptId": attempt_id }),
+            json!({
+                "assignmentId": assignment_id,
+                "attemptId": attempt_id,
+                "occurredAt": occurred_at,
+            }),
         ),
         RunnerFrame::ExecutionTransition {
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
             execution_event_sequence,
             workflow_event,
             diagnostic,
@@ -2014,6 +1976,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
                 json!({
                     "assignmentId": assignment_id,
                     "attemptId": attempt_id,
+                    "occurredAt": occurred_at,
                     "executionEventSequence": execution_event_sequence,
                     "workflowEvent": workflow_event,
                 }),
@@ -2048,6 +2011,9 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
                     if let Some(child) = &wait.failed_child {
                         value["failedChild"] = tree_progress_wait_failed_child_value(child);
                     }
+                    if let Some(credential) = &wait.credential {
+                        value["credential"] = json!(credential);
+                    }
                     value
                 }),
                 "reportedAt": progress.reported_at,
@@ -2058,6 +2024,9 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
                     .iter()
                     .map(tree_step_observation_value)
                     .collect();
+            }
+            if let Some(resumed_from) = &progress.resumed_from {
+                payload["resumedFrom"] = json!(resumed_from);
             }
             runner_frame_value(envelope, "tree_progress", payload)
         }
@@ -2140,6 +2109,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
             final_execution_event_sequence,
             outcome,
             artifact_delivery,
@@ -2149,6 +2119,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             let mut payload = json!({
                 "assignmentId": assignment_id,
                 "attemptId": attempt_id,
+                "occurredAt": occurred_at,
                 "finalExecutionEventSequence": final_execution_event_sequence,
                 "outcome": outcome,
                 "artifactDelivery": artifact_delivery,
@@ -2183,30 +2154,29 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
             final_execution_event_sequence,
             reason,
-            lease_loss,
             terminal_outcome,
             artifact_delivery,
         } => runner_frame_value(
             envelope,
             "execution_interrupted",
-            with_lease_loss(
-                json!({
-                    "assignmentId": assignment_id,
-                    "attemptId": attempt_id,
-                    "finalExecutionEventSequence": final_execution_event_sequence,
-                    "reason": reason,
-                    "terminalOutcome": terminal_outcome,
-                    "artifactDelivery": artifact_delivery,
-                }),
-                lease_loss.as_deref(),
-            ),
+            json!({
+                "assignmentId": assignment_id,
+                "attemptId": attempt_id,
+                "occurredAt": occurred_at,
+                "finalExecutionEventSequence": final_execution_event_sequence,
+                "reason": reason,
+                "terminalOutcome": terminal_outcome,
+                "artifactDelivery": artifact_delivery,
+            }),
         ),
         RunnerFrame::ExecutionReleased {
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
             final_execution_event_sequence,
         } => runner_frame_value(
             envelope,
@@ -2214,6 +2184,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             json!({
                 "assignmentId": assignment_id,
                 "attemptId": attempt_id,
+                "occurredAt": occurred_at,
                 "finalExecutionEventSequence": final_execution_event_sequence,
             }),
         ),
@@ -2221,6 +2192,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             envelope,
             assignment_id,
             attempt_id,
+            occurred_at,
             last_execution_event_sequence,
             reason,
         } => runner_frame_value(
@@ -2229,6 +2201,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             json!({
                 "assignmentId": assignment_id,
                 "attemptId": attempt_id,
+                "occurredAt": occurred_at,
                 "lastExecutionEventSequence": last_execution_event_sequence,
                 "reason": reason,
             }),
@@ -2323,13 +2296,6 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
     }
 }
 
-fn with_lease_loss(mut payload: Value, lease_loss: Option<&str>) -> Value {
-    if let Some(reason) = lease_loss {
-        payload["leaseLoss"] = json!(reason);
-    }
-    payload
-}
-
 fn with_runner_diagnostic(mut payload: Value, diagnostic: &Option<Value>) -> Value {
     if let Some(diagnostic) = diagnostic {
         payload["diagnostic"] = diagnostic.clone();
@@ -2420,6 +2386,9 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
         generated::RunnerProtocolVersion1::RunnerWorkspaceRetentionReport(frame) => {
             validated_runner_frame!(frame)
         }
+        generated::RunnerProtocolVersion1::RunnerStopping(frame) => {
+            validated_runner_frame!(frame)
+        }
         generated::RunnerProtocolVersion1::RunnerEffectAcknowledged(frame) => {
             validate_runner_frame(
                 &frame.protocol_version,
@@ -2462,15 +2431,15 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerAssignmentInterrupted(frame) => {
-            validated_runner_frame!(frame)
-        }
-        generated::RunnerProtocolVersion1::RunnerExecutionLeaseRenewalRequested(frame) => {
+            validate_occurrence_timestamp(&frame.payload.occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerExecutionStarted(frame) => {
+            validate_occurrence_timestamp(&frame.payload.occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerExecutionTransition(frame) => {
+            validate_occurrence_timestamp(&frame.payload.occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerTreeProgress(frame) => {
@@ -2482,6 +2451,7 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerExecutionFinished(frame) => {
+            validate_occurrence_timestamp(&frame.payload.occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerTriggerDeliveryApplied(frame) => {
@@ -2494,12 +2464,21 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerExecutionInterrupted(frame) => {
+            validate_occurrence_timestamp(&frame.payload.occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerExecutionReleased(frame) => {
+            validate_occurrence_timestamp(&frame.payload.occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerExecutionAborted(frame) => {
+            let occurred_at = match &frame.payload {
+                generated::RunnerExecutionAbortedPayload::Variant0 { occurred_at, .. }
+                | generated::RunnerExecutionAbortedPayload::Variant1 { occurred_at, .. } => {
+                    occurred_at
+                }
+            };
+            validate_occurrence_timestamp(occurred_at)?;
             validated_runner_frame!(frame)
         }
         generated::RunnerProtocolVersion1::RunnerArtifactCarrierRegister(frame) => {
@@ -2523,30 +2502,20 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
                 return Err(DecodeError::InvalidFrame("pongTimeoutSeconds"));
             }
             let session_id = frame.payload.session_id.to_string();
-            let policy = frame.payload.lease_policy;
-            let schema_version = policy
-                .schema_version
-                .as_u64()
-                .ok_or(DecodeError::InvalidFrame("schemaVersion"))?;
             Ok(cloud(CloudFrame::Welcome {
                 envelope,
                 session_id,
                 ping_interval_seconds,
                 pong_timeout_seconds,
-                lease_policy: ExecutionLeasePolicy {
-                    schema_version,
-                    force_stop_and_reap_budget_milliseconds: policy
-                        .force_stop_and_reap_budget_milliseconds
-                        .0,
-                    terminal_report_delivery_budget_milliseconds: policy
-                        .terminal_report_delivery_budget_milliseconds
-                        .0,
-                    renewal_delivery_budget_milliseconds: policy
-                        .renewal_delivery_budget_milliseconds
-                        .0,
-                    lease_duration_milliseconds: policy.lease_duration_milliseconds.0.get(),
-                    fencing_margin_milliseconds: policy.fencing_margin_milliseconds.0.get(),
-                },
+                assignment_answers: frame
+                    .payload
+                    .assignment_answers
+                    .into_iter()
+                    .map(|answer| AssignmentAnswer {
+                        assignment_id: String::from(answer.assignment_id),
+                        answer: answer.answer,
+                    })
+                    .collect(),
                 credential_mode: frame.payload.credential_mode.map(CredentialMode::from),
                 registration_mode: frame.payload.registration_mode,
             }))
@@ -2556,6 +2525,13 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
             Ok(cloud(CloudFrame::RegistrationMode {
                 envelope,
                 mode: frame.payload.mode,
+            }))
+        }
+        generated::RunnerProtocolVersion1::CloudAuthorityWithdrawn(frame) => {
+            let envelope = validated_cloud_envelope!(frame)?;
+            Ok(cloud(CloudFrame::AuthorityWithdrawn {
+                envelope,
+                reason: frame.payload.reason,
             }))
         }
         generated::RunnerProtocolVersion1::CloudObservationAck(frame) => {
@@ -2781,7 +2757,6 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
         }
         generated::RunnerProtocolVersion1::CloudAssignmentStart(frame) => {
             let envelope = validated_cloud_envelope!(frame)?;
-            let lease = frame.payload.lease;
             Ok(cloud(CloudFrame::AssignmentStart {
                 envelope,
                 effect_id: frame.payload.effect_id.to_string(),
@@ -2789,9 +2764,6 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
                 run_id: frame.payload.run_id.to_string(),
                 attempt_id: frame.payload.attempt_id.to_string(),
                 execution_spec_id: frame.payload.execution_spec_id.to_string(),
-                lease: ExecutionLeaseGrant {
-                    sequence: lease.lease_sequence.get(),
-                },
             }))
         }
         generated::RunnerProtocolVersion1::CloudAssignmentCancel(frame) => {
@@ -2814,20 +2786,6 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
                 assignment_id: frame.payload.assignment_id.to_string(),
                 run_id: frame.payload.run_id.to_string(),
                 attempt_id: frame.payload.attempt_id.to_string(),
-            }))
-        }
-        generated::RunnerProtocolVersion1::CloudAssignmentLeaseRenewed(frame) => {
-            let envelope = validated_cloud_envelope!(frame)?;
-            let lease = frame.payload.lease;
-            let sequence = u64::try_from(lease.lease_sequence)
-                .map_err(|_| DecodeError::InvalidFrame("leaseSequence"))?;
-            Ok(cloud(CloudFrame::AssignmentLeaseRenewed {
-                envelope,
-                effect_id: frame.payload.effect_id.to_string(),
-                assignment_id: frame.payload.assignment_id.to_string(),
-                run_id: frame.payload.run_id.to_string(),
-                attempt_id: frame.payload.attempt_id.to_string(),
-                lease: ExecutionLeaseGrant { sequence },
             }))
         }
         generated::RunnerProtocolVersion1::CloudAssignmentRelease(frame) => {
@@ -3002,6 +2960,7 @@ fn generated_frame(value: Value) -> Result<generated::RunnerProtocolVersion1, De
     match frame_type {
         "hello" => variant(value, Frame::RunnerHello),
         "workspace_retention_report" => variant(value, Frame::RunnerWorkspaceRetentionReport),
+        "runner_stopping" => variant(value, Frame::RunnerStopping),
         "effect_acknowledged" => variant(value, Frame::RunnerEffectAcknowledged),
         "assignment_preparing" => variant(value, Frame::RunnerAssignmentPreparing),
         "assignment_preparation_progress" => {
@@ -3018,9 +2977,6 @@ fn generated_frame(value: Value) -> Result<generated::RunnerProtocolVersion1, De
             variant(value, Frame::RunnerAssignmentCancellationApplied)
         }
         "assignment_interrupted" => variant(value, Frame::RunnerAssignmentInterrupted),
-        "execution_lease_renewal_requested" => {
-            variant(value, Frame::RunnerExecutionLeaseRenewalRequested)
-        }
         "execution_started" => variant(value, Frame::RunnerExecutionStarted),
         "execution_transition" => variant(value, Frame::RunnerExecutionTransition),
         "execution_finished" => variant(value, Frame::RunnerExecutionFinished),
@@ -3033,6 +2989,7 @@ fn generated_frame(value: Value) -> Result<generated::RunnerProtocolVersion1, De
         "artifact_result_confirm" => variant(value, Frame::RunnerArtifactResultConfirm),
         "welcome" => variant(value, Frame::CloudWelcome),
         "registration_mode" => variant(value, Frame::CloudRegistrationMode),
+        "authority_withdrawn" => variant(value, Frame::CloudAuthorityWithdrawn),
         "observation_ack" => variant(value, Frame::CloudObservationAck),
         "artifact_carrier_registration" => variant(value, Frame::CloudArtifactCarrierRegistration),
         "artifact_carrier_confirmation" => variant(value, Frame::CloudArtifactCarrierConfirmation),
@@ -3043,7 +3000,6 @@ fn generated_frame(value: Value) -> Result<generated::RunnerProtocolVersion1, De
         "assignment_start" => variant(value, Frame::CloudAssignmentStart),
         "assignment_cancel" => variant(value, Frame::CloudAssignmentCancel),
         "execution_start_authorized" => variant(value, Frame::CloudExecutionStartAuthorized),
-        "assignment_lease_renewed" => variant(value, Frame::CloudAssignmentLeaseRenewed),
         "assignment_release" => variant(value, Frame::CloudAssignmentRelease),
         "trigger_delivery" => variant(value, Frame::CloudTriggerDelivery),
         "run_wait_event" => variant(value, Frame::CloudRunWaitEvent),
@@ -3542,6 +3498,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "executionRoot",
             "state",
         ],
+        "runner_stopping" => &["stopWithinSeconds"],
         "effect_acknowledged" => &["effectId"],
         "assignment_preparing" => &["effectId", "assignmentId", "offeredExecutionSpecId"],
         "assignment_preparation_progress" => {
@@ -3565,14 +3522,12 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "effectiveMode",
             "disposition",
         ],
-        "assignment_interrupted" => &["assignmentId", "attemptId", "reason"],
-        "execution_lease_renewal_requested" => {
-            &["assignmentId", "attemptId", "currentLeaseSequence"]
-        }
-        "execution_started" => &["assignmentId", "attemptId"],
+        "assignment_interrupted" => &["assignmentId", "attemptId", "occurredAt", "reason"],
+        "execution_started" => &["assignmentId", "attemptId", "occurredAt"],
         "execution_transition" => &[
             "assignmentId",
             "attemptId",
+            "occurredAt",
             "executionEventSequence",
             "workflowEvent",
         ],
@@ -3598,6 +3553,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
         "execution_finished" => &[
             "assignmentId",
             "attemptId",
+            "occurredAt",
             "finalExecutionEventSequence",
             "outcome",
             "artifactDelivery",
@@ -3605,24 +3561,32 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
         "execution_interrupted" => &[
             "assignmentId",
             "attemptId",
+            "occurredAt",
             "finalExecutionEventSequence",
             "reason",
             "terminalOutcome",
             "artifactDelivery",
         ],
-        "execution_released" => &["assignmentId", "attemptId", "finalExecutionEventSequence"],
+        "execution_released" => &[
+            "assignmentId",
+            "attemptId",
+            "occurredAt",
+            "finalExecutionEventSequence",
+        ],
         "execution_aborted" => &[
             "assignmentId",
             "attemptId",
+            "occurredAt",
             "lastExecutionEventSequence",
             "reason",
         ],
         "registration_mode" => &["mode"],
+        "authority_withdrawn" => &["reason"],
         "welcome" => &[
             "sessionId",
             "pingIntervalSeconds",
             "pongTimeoutSeconds",
-            "leasePolicy",
+            "assignmentAnswers",
         ],
         "observation_ack" => &["acknowledgedMessageId", "acknowledgedSequence"],
         "artifact_carrier_register" => &[
@@ -3664,7 +3628,6 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "runId",
             "attemptId",
             "executionSpecId",
-            "lease",
         ],
         "assignment_cancel" => &[
             "effectId",
@@ -3675,7 +3638,6 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "mode",
         ],
         "execution_start_authorized" => &["effectId", "assignmentId", "runId", "attemptId"],
-        "assignment_lease_renewed" => &["effectId", "assignmentId", "runId", "attemptId", "lease"],
         "assignment_release" => &["effectId", "assignmentId", "runId", "attemptId", "reason"],
         "trigger_delivery" => &[
             "effectId",
@@ -3700,6 +3662,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
     };
     let optional_keys: &[&str] = match frame_type {
         "hello" => &[
+            "heldAssignments",
             "treeExecution",
             "treeContinuation",
             "treeWithdraw",
@@ -3713,7 +3676,6 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "registrationMode",
         ],
         "execution_transition" => &["diagnostic"],
-        "execution_interrupted" | "assignment_interrupted" => &["leaseLoss"],
         "execution_finished" => &[
             "diagnostic",
             "chosenOutcome",
@@ -3721,7 +3683,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "claimRelease",
             "exports",
         ],
-        "tree_progress" => &["steps"],
+        "tree_progress" => &["steps", "resumedFrom"],
         "welcome" => &["credentialMode", "registrationMode"],
         "assignment_offer" => &["continuation", "handover", "credentialMode"],
         "workspace_retention_report" => &["settlementSnapshot"],
@@ -3793,6 +3755,12 @@ fn validate_constants(
     Ok(())
 }
 
+fn validate_occurrence_timestamp(timestamp: &generated::UtcTimestamp) -> Result<(), DecodeError> {
+    validate_timestamp(timestamp)
+        .map(|_| ())
+        .map_err(|_| DecodeError::InvalidFrame("occurredAt"))
+}
+
 fn validate_timestamp(timestamp: &generated::UtcTimestamp) -> Result<String, DecodeError> {
     let value = timestamp.to_string();
     let parsed =
@@ -3822,6 +3790,10 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/runner-effect-acknowledged.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/runner-stopping.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3857,14 +3829,6 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/runner-assignment-rejected-grant-required.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/runner-assignment-rejected-grant-required-providers.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/runner-continuation-ready.json"
         )),
         include_bytes!(concat!(
@@ -3886,10 +3850,6 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/cloud-execution-start-authorized.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/runner-execution-lease-renewal-requested.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3954,10 +3914,6 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/runner-execution-aborted.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/cloud-assignment-lease-renewed.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4034,6 +3990,10 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/tree-progress-running.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/tree-progress-resumed-from.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4121,14 +4081,6 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/runner-execution-interrupted-lease-loss.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/runner-assignment-interrupted-lease-loss.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/cloud-assignment-offer-no-source.json"
         )),
         include_bytes!(concat!(
@@ -4186,6 +4138,22 @@ mod tests {
     ];
 
     const INVALID_FIXTURES: &[&[u8]] = &[
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-stopping-zero.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-stopping-over-limit.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-stopping-missing-duration.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/execution-started-missing-occurred-at.json"
+        )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/runner-recovery-hello.json"
@@ -4296,6 +4264,14 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-resumed-from-empty.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-resumed-from-invalid-step.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-questions-other-wait.json"
         )),
         include_bytes!(concat!(
@@ -4392,22 +4368,6 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-assignment-rejected-providers-empty.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-assignment-rejected-providers-too-many.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-assignment-rejected-providers-repeated.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/runner-assignment-rejected-providers-uppercase.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/runner-assignment-rejected-recovery-decline.json"
         )),
         include_bytes!(concat!(
@@ -4425,18 +4385,6 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-assignment-offer-continuation-recovery.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/execution-interrupted-shutdown-lease-loss.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/execution-interrupted-lease-loss-missing.json"
-        )),
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/assignment-interrupted-lease-loss-missing.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4496,11 +4444,11 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-release-denied-without-steps.json"
+            "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-release-missing-resumes-from.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-release-permitted-with-steps.json"
+            "/../../tests/fixtures/runner-protocol/v1/invalid/tree-progress-release-invalid-step-id.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4581,6 +4529,7 @@ mod tests {
             envelope: maximal_envelope(),
             assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
             attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+            occurred_at: "2026-07-23T00:00:00Z".to_owned(),
             final_execution_event_sequence: 0,
         };
         let encoded = encode_runner_frame(&frame).unwrap();
@@ -4592,40 +4541,10 @@ mod tests {
             json!({
                 "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "attemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "occurredAt": "2026-07-23T00:00:00Z",
                 "finalExecutionEventSequence": 0,
             })
         );
-    }
-
-    #[test]
-    fn earlier_lease_loss_reports_cannot_be_encoded() {
-        let assignment_id = "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned();
-        let attempt_id = "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned();
-        let reason = "execution_lease_expired".to_owned();
-        for frame in [
-            RunnerFrame::ExecutionInterrupted {
-                lease_loss: None,
-                envelope: maximal_envelope(),
-                assignment_id: assignment_id.clone(),
-                attempt_id: attempt_id.clone(),
-                final_execution_event_sequence: 2,
-                reason: reason.clone(),
-                terminal_outcome: json!({"outcome":"cancelled","reason":reason,"forceAbort":null}),
-                artifact_delivery: json!({"outcome":"prepared","artifactSetId":"ats_01k0z6r1w8f4jy2m7q9v3x5abc"}),
-            },
-            RunnerFrame::AssignmentInterrupted {
-                lease_loss: None,
-                envelope: maximal_envelope(),
-                assignment_id,
-                attempt_id,
-                reason,
-            },
-        ] {
-            assert!(matches!(
-                encode_runner_frame(&frame),
-                Err(EncodeError::InvalidFrame(_))
-            ));
-        }
     }
 
     #[test]
@@ -4704,6 +4623,10 @@ mod tests {
         let frame = RunnerFrame::Hello {
             envelope: envelope.clone(),
             runner_version: "0.2.0".to_owned(),
+            held_assignments: vec![HeldAssignmentEntry {
+                assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                state: HeldAssignmentState::Running,
+            }],
             tree_execution: true,
             tree_continuation: false,
             tree_withdraw: false,
@@ -4722,10 +4645,15 @@ mod tests {
         let value: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(value["payload"]["treeExecution"], 1);
         assert!(value["payload"].get("treeContinuation").is_none());
+        assert_eq!(
+            value["payload"]["heldAssignments"],
+            json!([{ "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abc", "state": "running" }])
+        );
 
         let continuing = RunnerFrame::Hello {
             envelope: envelope.clone(),
             runner_version: "0.2.0".to_owned(),
+            held_assignments: Vec::new(),
             tree_execution: true,
             tree_continuation: true,
             tree_withdraw: false,
@@ -4747,6 +4675,7 @@ mod tests {
         let withdrawing = RunnerFrame::Hello {
             envelope: envelope.clone(),
             runner_version: "0.2.0".to_owned(),
+            held_assignments: Vec::new(),
             tree_execution: true,
             tree_continuation: true,
             tree_withdraw: true,
@@ -4771,6 +4700,7 @@ mod tests {
         let integrating = RunnerFrame::Hello {
             envelope: envelope.clone(),
             runner_version: "0.2.0".to_owned(),
+            held_assignments: Vec::new(),
             tree_execution: true,
             tree_continuation: true,
             tree_withdraw: true,
@@ -4794,6 +4724,7 @@ mod tests {
         let holding = RunnerFrame::Hello {
             envelope: envelope.clone(),
             runner_version: "0.2.0".to_owned(),
+            held_assignments: Vec::new(),
             tree_execution: true,
             tree_continuation: true,
             tree_withdraw: true,
@@ -4815,6 +4746,7 @@ mod tests {
         let crediting = RunnerFrame::Hello {
             envelope,
             runner_version: "0.2.0".to_owned(),
+            held_assignments: Vec::new(),
             tree_execution: true,
             tree_continuation: true,
             tree_withdraw: true,
@@ -5116,9 +5048,11 @@ mod tests {
                     accepts: None,
                     release: None,
                     failed_child,
+                    credential: None,
                 })),
                 reported_at: "2026-07-23T00:00:06Z".to_owned(),
                 steps: Vec::new(),
+                resumed_from: None,
             },
         )
     }
@@ -5141,11 +5075,14 @@ mod tests {
                 wait: None,
                 reported_at: "2026-07-23T00:00:05Z".to_owned(),
                 steps: Vec::new(),
+                resumed_from: None,
             },
         );
         let encoded = encode_runner_frame(&running).unwrap();
+        let running_document = serde_json::from_slice::<Value>(&encoded).unwrap();
+        assert!(running_document["payload"].get("resumedFrom").is_none());
         assert_eq!(
-            serde_json::from_slice::<Value>(&encoded).unwrap(),
+            running_document,
             valid_runner_fixture("tree-progress-running.json")
         );
 
@@ -5246,7 +5183,7 @@ mod tests {
         );
 
         // A report with questions at the bound beside 64
-        // worst-case step observations and the longest position and wait step.
+        // worst-case step observations, position, wait step and resume steps.
         let step = |ordinal: usize| format!("s{ordinal:063}");
         let path = (0..64)
             .map(|ordinal| json!(step(ordinal)))
@@ -5260,6 +5197,7 @@ mod tests {
                 attempt: 2_147_483_647,
                 position: path.clone(),
                 wait: Some(Box::new(TreeProgressWait {
+                    credential: None,
                     kind: "answer".to_owned(),
                     since: "9999-12-31T23:59:59.999999999Z".to_owned(),
                     step: path,
@@ -5270,16 +5208,7 @@ mod tests {
                         "run_01k0z6r1w8f4jy2m7q9v3x5abt".to_owned(),
                         None,
                     ),
-                    release: TreeProgressWaitRelease::new(
-                        false,
-                        Some(vec![
-                            TreeProgressExecutionRootStep {
-                                id: "build".to_owned(),
-                                child: Some("\u{1}".repeat(255))
-                            };
-                            64
-                        ]),
-                    ),
+                    release: TreeProgressWaitRelease::new(step(0), Some(step(1))),
                     failed_child: Some(failed_child(
                         &"o".repeat(64),
                         &"n".repeat(64),
@@ -5304,6 +5233,7 @@ mod tests {
                         state: TreeStepState::CapturingOutputs,
                     })
                     .collect(),
+                resumed_from: Some((0..64).map(step).collect()),
             },
         };
         let encoded = encode_runner_frame(&maximal).expect("the maximal report encodes");
@@ -5311,7 +5241,72 @@ mod tests {
         let document: Value = serde_json::from_slice(&encoded).unwrap();
         let wait = &document["payload"]["wait"];
         assert!(wait.get("accepts").is_some());
-        assert!(wait.get("release").is_none());
+        assert_eq!(
+            wait["release"],
+            json!({"resumesFrom": step(0), "handBackResumesFrom": step(1)})
+        );
+        assert_eq!(
+            document["payload"]["resumedFrom"],
+            json!((0..64).map(step).collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn tree_progress_wait_writes_credential_facts_when_present() {
+        let encoded_wait = |frame: &RunnerFrame| {
+            let encoded = encode_runner_frame(frame).expect("the frame encodes");
+            let document: Value = serde_json::from_slice(&encoded).unwrap();
+            document["payload"]["wait"].clone()
+        };
+
+        let no_facts = fixture_waiting_report("host", None);
+        assert!(encoded_wait(&no_facts).get("credential").is_none());
+
+        let mut waiting = fixture_waiting_report("credential", None);
+        let RunnerFrame::TreeProgress { progress, .. } = &mut waiting else {
+            panic!("expected a tree progress frame");
+        };
+        progress.wait.as_mut().unwrap().credential = Some(
+            TreeProgressWaitCredential::new(
+                "claude_code",
+                "exhausted",
+                &["member", "org"],
+                Some("2026-07-23T05:00:00Z"),
+            )
+            .expect("the credential facts are admitted"),
+        );
+        assert_eq!(
+            encoded_wait(&waiting),
+            valid_runner_fixture("tree-progress-waiting-credential.json")["payload"]["wait"]
+        );
+    }
+
+    #[test]
+    fn tree_progress_wait_credential_constructor_refuses_invalid_facts() {
+        for (provider, reason, repairers, resets_at) in [
+            ("INVALID", "missing", &["member"][..], None),
+            ("linear", "unknown", &["member"][..], None),
+            ("linear", "missing", &[][..], None),
+            ("linear", "missing", &["host", "host"][..], None),
+            ("linear", "missing", &["other"][..], None),
+            (
+                "linear",
+                "missing",
+                &["member"][..],
+                Some("2026-07-23T05:00:00Z"),
+            ),
+            (
+                "linear",
+                "exhausted",
+                &["member"][..],
+                Some("2026-07-23T05:00:00+00:00"),
+            ),
+        ] {
+            assert_eq!(
+                TreeProgressWaitCredential::new(provider, reason, repairers, resets_at),
+                None
+            );
+        }
     }
 
     /// The failed child of the given values, which the test expects admitted.
@@ -5525,6 +5520,7 @@ mod tests {
                 position: vec![json!("implement"), json!({"item": 2})],
                 wait: None,
                 reported_at: "2026-07-23T00:00:07Z".to_owned(),
+                resumed_from: None,
                 steps: vec![
                     TreeStepObservation {
                         run: Vec::new(),
@@ -5713,21 +5709,17 @@ mod tests {
     #[test]
     fn cloud_wait_descriptions_encode_as_reported() {
         let run_id = "run_01k0z6r1w8f4jy2m7q9v3x5abt";
-        let step = TreeProgressExecutionRootStep {
-            id: "build".to_owned(),
-            child: Some("unit".to_owned()),
-        };
-        for (name, outcome, permitted, steps) in [
+        for (name, outcome, resumes_from, hand_back_resumes_from) in [
             (
                 "tree-progress-waiting-cloud.json",
                 Some("succeeded".to_owned()),
-                false,
-                Some(vec![step.clone()]),
+                "build",
+                Some("review".to_owned()),
             ),
             (
                 "tree-progress-waiting-cloud-any-outcome.json",
                 None,
-                true,
+                "finish",
                 None,
             ),
         ] {
@@ -5737,7 +5729,8 @@ mod tests {
             };
             let wait = progress.wait.as_mut().unwrap();
             wait.accepts = TreeProgressWaitAccepts::new(run_id.to_owned(), outcome);
-            wait.release = TreeProgressWaitRelease::new(permitted, steps);
+            wait.release =
+                TreeProgressWaitRelease::new(resumes_from.to_owned(), hand_back_resumes_from);
             let encoded = encode_runner_frame(&report).unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&encoded).unwrap(),
@@ -5747,8 +5740,10 @@ mod tests {
         assert!(
             TreeProgressWaitAccepts::new(run_id.to_owned(), Some("bad slug".to_owned())).is_none()
         );
-        assert!(TreeProgressWaitRelease::new(false, None).is_none());
-        assert!(TreeProgressWaitRelease::new(true, Some(vec![step])).is_none());
+        assert!(TreeProgressWaitRelease::new("bad-step".to_owned(), None).is_none());
+        assert!(
+            TreeProgressWaitRelease::new("build".to_owned(), Some("bad-step".to_owned())).is_none()
+        );
     }
 
     #[test]
@@ -6012,90 +6007,6 @@ mod tests {
         assert!(matches!(decode_frame(&encoded), Ok(ValidatedFrame::Runner)));
     }
 
-    // a `grant_required` decline's diagnostic carries the missing providers
-    // beside its stage and closed cause, in the order given, each once, at most 32, and
-    // nothing else.
-    #[test]
-    fn grant_required_decline_carries_its_providers() {
-        let providers = DeclineProviders::new(["gitlab.com", "claude_code"]);
-        let frame = RunnerFrame::AssignmentRejected {
-            envelope: maximal_envelope(),
-            effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5abg".to_owned(),
-            assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abn".to_owned(),
-            decline: AssignmentDecline::ExecutionSpecInvalid(
-                ExecutionSpecInvalidReason::GrantRequired,
-            )
-            .diagnosed("credential_check", "grant_missing")
-            .with_providers(providers.clone()),
-        };
-        assert_eq!(frame_decline(&frame).providers(), providers.as_ref());
-        let encoded = encode_runner_frame(&frame).unwrap();
-        assert!(matches!(decode_frame(&encoded), Ok(ValidatedFrame::Runner)));
-        let value: Value = serde_json::from_slice(&encoded).unwrap();
-        let fixture: Value = serde_json::from_slice(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/runner-protocol/v1/valid/runner-assignment-rejected-grant-required-providers.json"
-        )))
-        .unwrap();
-        // The fixture's diagnostic holds `providers` alone, so compare members, not bytes.
-        let expected = &fixture["payload"]["decline"];
-        let decline = &value["payload"]["decline"];
-        assert_eq!(decline["type"], expected["type"]);
-        assert_eq!(decline["reason"], expected["reason"]);
-        assert_eq!(
-            decline["diagnostic"],
-            json!({
-                "stage": "credential_check",
-                "declineCause": "grant_missing",
-                "providers": expected["diagnostic"]["providers"],
-            })
-        );
-        assert_eq!(
-            decline["diagnostic"]["providers"],
-            json!(["gitlab.com", "claude_code"])
-        );
-    }
-
-    fn frame_decline(frame: &RunnerFrame) -> &AssignmentDecline {
-        match frame {
-            RunnerFrame::AssignmentRejected { decline, .. } => decline,
-            _ => panic!("an assignment_rejected frame"),
-        }
-    }
-
-    // the providers are none rather than a coerced list when one id
-    // is outside the grammar or none is given; a repeated id is kept once and only the
-    // first 32 are kept.
-    #[test]
-    fn decline_providers_keep_unique_ids_of_their_grammar() {
-        let ids = |providers: Option<DeclineProviders>| {
-            providers.map(|providers| providers.ids().map(str::to_owned).collect::<Vec<_>>())
-        };
-        assert_eq!(ids(DeclineProviders::new(Vec::<&str>::new())), None);
-        for outside in [
-            "",
-            "GitHub",
-            "9github",
-            "git hub",
-            "github/com",
-            &"a".repeat(64),
-        ] {
-            assert_eq!(
-                ids(DeclineProviders::new(["github", outside])),
-                None,
-                "{outside:?}"
-            );
-        }
-        assert_eq!(
-            ids(DeclineProviders::new([
-                "linear", "github", "linear", "github"
-            ])),
-            Some(vec!["linear".to_owned(), "github".to_owned()])
-        );
-        let many = (0..40).map(|n| format!("p{n:02}")).collect::<Vec<_>>();
-        assert_eq!(ids(DeclineProviders::new(&many)), Some(many[..32].to_vec()));
-    }
-
     /// A refused workflow tree's decline carrying `facts`, encoded and checked to decode as
     /// a valid runner frame, answered as its `payload.decline`.
     fn refused_tree_decline(facts: Option<ValidationFacts>) -> Value {
@@ -6287,8 +6198,6 @@ mod tests {
         }
     }
 
-    // the decline reason grant_required is part of the
-    // closed wire vocabulary.
     #[test]
     fn assignment_decisions_encode_only_the_closed_wire_vocabulary() {
         const EFFECT_ID: &str = "eff_01k0z6r1w8f4jy2m7q9v3x5abg";
@@ -6411,15 +6320,6 @@ mod tests {
                 rejected_payload(json!({
                     "type": "execution_spec_invalid",
                     "reason": "source_commit_unavailable",
-                })),
-            ),
-            (
-                rejected(AssignmentDecline::ExecutionSpecInvalid(
-                    ExecutionSpecInvalidReason::GrantRequired,
-                )),
-                rejected_payload(json!({
-                    "type": "execution_spec_invalid",
-                    "reason": "grant_required",
                 })),
             ),
         ];
@@ -6655,6 +6555,7 @@ mod tests {
             envelope: maximal_envelope(),
             assignment_id: "asn_07zzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
             attempt_id: "atm_07zzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
+            occurred_at: "9999-12-31T23:59:59.999999999Z".to_owned(),
             final_execution_event_sequence: i64::MAX as u64,
             outcome: json!({
                 "outcome": "failed",
@@ -6753,6 +6654,7 @@ mod tests {
                 envelope: maximal_envelope(),
                 assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
                 attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                occurred_at: "2026-07-23T00:00:00Z".to_owned(),
                 execution_event_sequence: 4,
                 workflow_event: event.clone(),
             };
@@ -6813,6 +6715,7 @@ mod tests {
             envelope: maximal_envelope(),
             assignment_id: "asn_07zzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
             attempt_id: "atm_07zzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
+            occurred_at: "9999-12-31T23:59:59.999999999Z".to_owned(),
             execution_event_sequence: i64::MAX as u64,
             workflow_event: json!({
                 "eventVersion": 1,
@@ -6861,11 +6764,37 @@ mod tests {
     }
 
     #[test]
+    fn welcome_decodes_assignment_answers_through_generated_validation() {
+        let mut value: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/cloud-welcome.json"
+        )))
+        .unwrap();
+        let assignment_id = "asn_01k0z6r1w8f4jy2m7q9v3x5abc";
+        value["payload"]["assignmentAnswers"] =
+            json!([{ "assignmentId": assignment_id, "answer": "stop" }]);
+        let CloudFrame::Welcome {
+            assignment_answers, ..
+        } = decode_cloud_frame(&serde_json::to_vec(&value).unwrap()).unwrap()
+        else {
+            panic!("expected welcome");
+        };
+        assert_eq!(
+            assignment_answers,
+            [AssignmentAnswer {
+                assignment_id: assignment_id.to_owned(),
+                answer: AssignmentAnswerAnswer::Stop,
+            }]
+        );
+    }
+
+    #[test]
     fn registration_mode_is_advertised_and_named_by_cloud() {
         for registration_mode in [false, true] {
             let hello = RunnerFrame::Hello {
                 envelope: maximal_envelope(),
                 runner_version: "0.2.0".to_owned(),
+                held_assignments: Vec::new(),
                 tree_execution: false,
                 tree_continuation: false,
                 tree_withdraw: false,
@@ -6911,6 +6840,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn authority_withdrawn_requires_a_known_reason() {
+        let valid = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/cloud-authority-withdrawn.json"
+        ));
+        assert!(matches!(
+            decode_cloud_frame(valid.as_bytes()).unwrap(),
+            CloudFrame::AuthorityWithdrawn {
+                reason: AuthorityWithdrawnReason::RegistrationDisabled,
+                ..
+            }
+        ));
+
+        for invalid in [
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-authority-withdrawn-unknown-reason.json"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-authority-withdrawn-missing-reason.json"
+            )),
+        ] {
+            assert!(matches!(
+                decode_cloud_frame(invalid.as_bytes()),
+                Err(DecodeError::InvalidFrame("schema"))
+            ));
+        }
     }
 
     #[test]
@@ -6978,14 +6938,7 @@ mod tests {
             "sessionId": "rsn_01k0z6r1w8f4jy2m7q9v3x5abj",
             "pingIntervalSeconds": 10,
             "pongTimeoutSeconds": 19,
-            "leasePolicy": {
-              "schemaVersion": 2,
-              "forceStopAndReapBudgetMilliseconds": 5000,
-              "terminalReportDeliveryBudgetMilliseconds": 5000,
-              "renewalDeliveryBudgetMilliseconds": 5000,
-              "leaseDurationMilliseconds": 371000,
-              "fencingMarginMilliseconds": 11000
-            }
+            "assignmentAnswers": []
           }
         }"#;
 

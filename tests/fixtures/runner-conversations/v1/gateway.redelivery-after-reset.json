@@ -14,7 +14,8 @@
         "payload": {
           "cloudWaits": 1,
           "credentialMode": 1,
-          "credentialRoutes": 2,
+          "credentialRoutes": 4,
+          "heldAssignments": [],
           "holdsWaitingRuns": 1,
           "registrationMode": 1,
           "runnerVersion": "«ver»",
@@ -41,14 +42,7 @@
         "direction": "cloud_to_runner",
         "messageId": "cmsg_01ky7dhjg00000000000000002",
         "payload": {
-          "leasePolicy": {
-            "fencingMarginMilliseconds": 11000,
-            "forceStopAndReapBudgetMilliseconds": 5000,
-            "leaseDurationMilliseconds": 371000,
-            "renewalDeliveryBudgetMilliseconds": 5000,
-            "schemaVersion": 2,
-            "terminalReportDeliveryBudgetMilliseconds": 5000
-          },
+          "assignmentAnswers": [],
           "pingIntervalSeconds": 60,
           "pongTimeoutSeconds": 120,
           "registrationMode": "enabled",

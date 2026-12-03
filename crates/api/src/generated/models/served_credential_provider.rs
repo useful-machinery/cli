@@ -15,13 +15,16 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ServedCredentialProvider : A provider this deployment serves credentials for, the kind of credential it makes, and its display name.
+/// ServedCredentialProvider : A credential provider available to the member, the kind of credential it makes, and its display name.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServedCredentialProvider {
     /// The provider, named as a credential names it.
     #[serde(rename = "provider")]
     pub provider: String,
-    /// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
+    /// The organization that owns this provider, present for an organization's OAuth provider.
+    #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    /// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
     #[serde(rename = "kind")]
     pub kind: Kind,
     /// The provider's name for people, at most 64 bytes, such as `GitHub` or `Claude Code`.
@@ -30,16 +33,17 @@ pub struct ServedCredentialProvider {
 }
 
 impl ServedCredentialProvider {
-    /// A provider this deployment serves credentials for, the kind of credential it makes, and its display name.
+    /// A credential provider available to the member, the kind of credential it makes, and its display name.
     pub fn new(provider: String, kind: Kind, display_name: String) -> ServedCredentialProvider {
         ServedCredentialProvider {
             provider,
+            organization_id: None,
             kind,
             display_name,
         }
     }
 }
-/// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
+/// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Kind {
     #[serde(rename = "oauth")]

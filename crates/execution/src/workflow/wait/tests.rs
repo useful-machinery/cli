@@ -9,10 +9,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::*;
-use crate::workflow::admission::CancellationReason;
+use crate::workflow::admission::{CancellationReason, StepCredentialIdentity};
 use crate::workflow::admission::{ResolvedInput, ResolvedInputs};
+use crate::workflow::agent::CredentialFailure;
 use crate::workflow::local_run::LocalRunDirectoryError;
-use crate::workflow::runtime::{ChildInterruption, EnteredWait};
+use crate::workflow::runtime::{ChildInterruption, EnteredCredentialWait, EnteredWait};
 use crate::{AttemptControls, ContinuationReasonV1, replayed_nested_wait};
 
 const RUN: &str = "run_01jcf9a4r7t2m8k3v6x1z5n0pq";
@@ -49,6 +50,7 @@ fn entered(kind: WaitKind, step: &str, then: &str, on_hand_back: Option<&str>) -
         on_hand_back: on_hand_back.map(str::to_owned),
         rule: None,
         interrupted: None,
+        credential: None,
         kept: None,
         counted: false,
     }
@@ -80,6 +82,94 @@ fn record(kind: WaitKind, step: &str, then: &str, on_hand_back: Option<&str>) ->
         &BTreeMap::new(),
     )
     .unwrap()
+}
+
+#[test]
+fn credential_repairers_follow_the_resolver_and_admitted_side() {
+    use CredentialRepairer::{Host, Member, Org};
+
+    assert_eq!(
+        credential_repairers(IntegrationAs::Member, false, false),
+        &[Host]
+    );
+    assert_eq!(
+        credential_repairers(IntegrationAs::Any, false, true),
+        &[Host]
+    );
+    assert_eq!(
+        credential_repairers(IntegrationAs::Member, true, false),
+        &[Member]
+    );
+    assert_eq!(
+        credential_repairers(IntegrationAs::Org, true, false),
+        &[Org]
+    );
+    assert_eq!(
+        credential_repairers(IntegrationAs::Any, true, false),
+        &[Member, Org, Host]
+    );
+    assert_eq!(
+        credential_repairers(IntegrationAs::Any, true, true),
+        &[Member, Org]
+    );
+}
+
+#[test]
+fn an_exhausted_credential_wait_summary_names_the_reset_and_next_action() {
+    let reset = "2026-11-07T23:00:00Z";
+    let instant = OffsetDateTime::parse(reset, &Rfc3339).unwrap();
+    let mut wait = entered(WaitKind::Credential, "build", "build", None);
+    wait.credential = Some(Box::new(EnteredCredentialWait {
+        provider: IntegrationProvider::ClaudeCode,
+        failure: CredentialFailure {
+            reason: CredentialWaitReason::Exhausted,
+            resets_at: Some(u64::try_from(instant.unix_timestamp()).unwrap()),
+        },
+        origin: CredentialWaitOrigin::Failed(None),
+    }));
+
+    let payload = wait_payload(
+        &wait,
+        &BTreeMap::new(),
+        None,
+        None,
+        None,
+        CredentialWaitContext {
+            requirement: Some(declared_credential(IntegrationProvider::ClaudeCode)),
+            has_step_credential_resolver: true,
+            cloud_credential_mode: true,
+        },
+    );
+
+    let summary = payload["summary"].as_str().unwrap();
+    for expected in [reset, "run's member", "useful workflow run retry"] {
+        assert!(summary.contains(expected), "{summary}");
+    }
+}
+
+#[test]
+fn credential_wait_release_eligibility_requires_repairers_and_excludes_the_host() {
+    let kind = WaitKind::Credential;
+    let mut wait = WaitRecord {
+        kind,
+        rule: derive_rule(kind, false).unwrap(),
+        ..record(WaitKind::Repair, "build", "build", None)
+    };
+    assert!(!wait.credential_releases_runner());
+    for (repairers, eligible) in [
+        (json!(["member"]), true),
+        (json!(["org"]), true),
+        (json!(["member", "org"]), true),
+        (json!(["host"]), false),
+        (json!(["host", "member"]), false),
+        (json!(["org", "host"]), false),
+        (json!(["member", "org", "host"]), false),
+    ] {
+        wait.payload = object(json!({
+            "credential": {"provider": "linear", "reason": "missing", "repairers": repairers}
+        }));
+        assert_eq!(wait.credential_releases_runner(), eligible, "{repairers}");
+    }
 }
 
 #[test]
@@ -117,22 +207,40 @@ fn a_nested_continuation_target_must_be_a_distinct_step_of_a_carried_wait() {
 }
 
 #[test]
-fn release_matches_the_steps_that_require_the_execution_root() {
-    let previous = r#"{"kind":"repair","since":"2026-11-07T21:41:58Z","step":["build"],"then":"build","rule":{"source":"um","event":["control.retry","control.withdraw"],"where":"event.run == run.id and event.wait == wait.id"},"payload":{}}"#;
-    let record: WaitRecord = serde_json::from_str(previous).unwrap();
-    assert!(record.is_valid());
-    assert_eq!(serde_json::to_string(&record).unwrap(), previous);
-    for release in [
-        json!({"permitted": true, "executionRootSteps": [{"id": "build"}]}),
-        json!({"permitted": false}),
+fn a_release_judgment_requires_a_step_for_each_way_out_of_the_wait() {
+    let repair = record(WaitKind::Repair, "build", "build", None);
+    let approval = record(WaitKind::Approval, "review", "merge", Some("fix"));
+    let validator = validator("workflow-run-wait-v1.schema.json");
+    for (wait, release) in [
+        (&repair, json!({"resumesFrom": "build"})),
+        (
+            &approval,
+            json!({"resumesFrom": "build", "handBackResumesFrom": "fix"}),
+        ),
     ] {
-        let mut value: Value = serde_json::from_str(previous).unwrap();
-        value["release"] = release;
-        assert!(
-            !serde_json::from_value::<WaitRecord>(value)
-                .unwrap()
-                .is_valid()
-        );
+        let mut document = serde_json::to_value(wait).unwrap();
+        document["release"] = release;
+        assert_valid(&validator, &document);
+        let record: WaitRecord = serde_json::from_value(document.clone()).unwrap();
+        assert!(record.is_valid());
+        assert_eq!(serde_json::to_value(record).unwrap(), document);
+    }
+    for (wait, release) in [
+        (&repair, json!({"resumesFrom": "exit.failed"})),
+        (
+            &repair,
+            json!({"resumesFrom": "build", "handBackResumesFrom": "fix"}),
+        ),
+        (&approval, json!({"resumesFrom": "build"})),
+        (
+            &approval,
+            json!({"resumesFrom": "build", "handBackResumesFrom": "exit.failed"}),
+        ),
+    ] {
+        let mut document = serde_json::to_value(wait).unwrap();
+        document["release"] = release;
+        let record: WaitRecord = serde_json::from_value(document).unwrap();
+        assert!(!record.is_valid(), "{record:?}");
     }
 }
 
@@ -206,6 +314,401 @@ fn an_entered_wait_derives_its_rule_from_the_kind_and_writes_the_published_recor
         assert!(record.is_valid());
         let parsed = serde_json::from_value::<WaitRecord>(document).unwrap();
         assert_eq!(parsed, record);
+    }
+}
+
+#[test]
+fn a_credential_wait_records_closed_facts_and_accepts_controls() {
+    let wait_schema = validator("workflow-run-wait-v1.schema.json");
+    let control_schema = validator("workflow-run-control-v1.schema.json");
+    let document = json!({
+        "kind": "credential",
+        "since": SINCE,
+        "step": ["build"],
+        "then": "build",
+        "rule": {
+            "source": "credential",
+            "event": ["credential.reset", "credential.usable"],
+            "where": "event.run == run.id and event.wait == wait.id",
+        },
+        "payload": {
+            "credential": {
+                "provider": "claude_code",
+                "reason": "exhausted",
+                "repairers": ["member", "org"],
+                "resetsAt": "2026-11-07T23:00:00Z",
+            },
+        },
+    });
+    assert_valid(&wait_schema, &document);
+    let wait: WaitRecord = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&wait).unwrap(), document);
+    assert_eq!(derive_rule(wait.kind, false), Some(wait.rule.clone()));
+    assert!(wait.is_valid());
+    assert_eq!(
+        wait.credential(),
+        Some(CredentialFacts {
+            provider: IntegrationProvider::ClaudeCode,
+            reason: CredentialWaitReason::Exhausted,
+            repairers: vec![CredentialRepairer::Member, CredentialRepairer::Org],
+            resets_at: Some("2026-11-07T23:00:00Z".to_owned()),
+        })
+    );
+
+    let mut missing = document.clone();
+    missing["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("credential");
+    assert!(!wait_schema.is_valid(&missing));
+    assert!(
+        !serde_json::from_value::<WaitRecord>(missing)
+            .unwrap()
+            .is_valid()
+    );
+    for (field, value) in [
+        ("provider", json!("other")),
+        ("reason", json!("unknown")),
+        ("reason", json!("refused")),
+        ("repairers", json!([])),
+        ("repairers", json!(["member", "member"])),
+        ("resetsAt", json!("2026-11-07T23:00:00+00:00")),
+        ("resetsAt", json!(null)),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = document.clone();
+        invalid["payload"]["credential"][field] = value;
+        assert!(!wait_schema.is_valid(&invalid), "{invalid}");
+        let invalid_wait: WaitRecord = serde_json::from_value(invalid).unwrap();
+        assert!(invalid_wait.credential().is_none(), "{field}");
+    }
+
+    assert_eq!(wait.id(), format!("credential@{SINCE}"));
+    let control_rule = controls_rule(&wait).unwrap();
+    for event in [CONTROL_RETRY, CONTROL_WITHDRAW] {
+        let control = control(event, RUN, Some(&wait.id()), None);
+        assert_valid(&control_schema, &serde_json::to_value(&control).unwrap());
+        assert_eq!(
+            evaluate(&control_rule, RUN, &wait, std::slice::from_ref(&control)),
+            Ok(Some(&control))
+        );
+    }
+}
+
+struct CredentialProbe {
+    usable: bool,
+    identity: Option<StepCredentialIdentity>,
+    requests: std::sync::Mutex<Vec<StepCredentialRequirement>>,
+}
+
+#[test]
+fn a_missing_credential_wait_probes_the_original_step_requirement() {
+    let schema = validator("workflow-run-wait-v1.schema.json");
+    for requirement in [
+        declared_credential(IntegrationProvider::Github),
+        StepCredentialRequirement {
+            side: IntegrationAs::Org,
+            ..declared_credential(IntegrationProvider::Linear)
+        },
+        StepCredentialRequirement {
+            provider: IntegrationProvider::ClaudeCode,
+            side: IntegrationAs::Any,
+            declared: false,
+            names: vec![crate::CLAUDE_CODE_LOGIN_VARIABLE.to_owned()],
+        },
+    ] {
+        let wait = credential_wait_for_requirement(
+            requirement.clone(),
+            CredentialWaitReason::Missing,
+            None,
+            CredentialWaitOrigin::Unstarted,
+        );
+        let document = serde_json::to_value(wait).unwrap();
+        assert_valid(&schema, &document);
+        let wait: WaitRecord = serde_json::from_value(document).unwrap();
+        for usable in [false, true] {
+            let probe = CredentialProbe {
+                usable,
+                identity: None,
+                requests: Default::default(),
+            };
+            let events = observe_credential_condition(RUN, &wait, since(), Some(&probe));
+            assert_eq!(
+                probe.requests.lock().unwrap().as_slice(),
+                std::slice::from_ref(&requirement)
+            );
+            assert_eq!(events.len(), usize::from(usable));
+            if let Some(event) = events.first() {
+                assert_eq!(event.event, "credential.usable");
+                assert_eq!(evaluate(&wait.rule, RUN, &wait, &events), Ok(Some(event)));
+            }
+        }
+        assert!(observe_credential_condition(RUN, &wait, since(), None).is_empty());
+    }
+}
+
+#[test]
+fn a_failed_invocation_with_the_same_or_no_verifiable_credential_holds_before_reset() {
+    let identity = StepCredentialIdentity::Key {
+        id: "key".into(),
+        version: 1,
+    };
+    let probe = CredentialProbe {
+        usable: true,
+        identity: Some(identity.clone()),
+        requests: Default::default(),
+    };
+    let reset = since() + time::Duration::minutes(1);
+    let requirement = declared_credential(IntegrationProvider::ClaudeCode);
+    let schema = validator("workflow-run-wait-v1.schema.json");
+    for pick in [
+        None,
+        Some(FailedStepCredential {
+            identity,
+            failed_at: SINCE.into(),
+        }),
+    ] {
+        let wait = credential_wait_for_requirement(
+            requirement.clone(),
+            CredentialWaitReason::Exhausted,
+            Some(reset),
+            CredentialWaitOrigin::Failed(pick.clone()),
+        );
+        let document = serde_json::to_value(wait).unwrap();
+        assert_valid(&schema, &document);
+        let wait: WaitRecord = serde_json::from_value(document).unwrap();
+
+        assert!(observe_credential_condition(RUN, &wait, since(), Some(&probe)).is_empty());
+        assert_eq!(
+            probe.requests.lock().unwrap().len(),
+            usize::from(pick.is_some())
+        );
+        let replacement = CredentialProbe {
+            usable: true,
+            identity: Some(StepCredentialIdentity::Key {
+                id: "key".into(),
+                version: 2,
+            }),
+            requests: Default::default(),
+        };
+        let events = observe_credential_condition(RUN, &wait, since(), Some(&replacement));
+        assert_eq!(events.len(), usize::from(pick.is_some()));
+        if let Some(event) = events.first() {
+            assert_eq!(event.event, CREDENTIAL_USABLE);
+            assert_eq!(evaluate(&wait.rule, RUN, &wait, &events), Ok(Some(event)));
+        }
+        let events = observe_credential_condition(RUN, &wait, reset, Some(&probe));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, CREDENTIAL_RESET);
+
+        let run = resolved_run(&wait, CONTROL_RETRY, json!({}));
+        assert_eq!(
+            crate::workflow::local_run::attempt_controls(run.path(), 2, None)
+                .unwrap()
+                .retried_credential_step
+                .as_deref(),
+            Some("build")
+        );
+    }
+}
+
+#[test]
+fn never_started_exhausted_and_refused_waits_observe_a_usable_credential_before_reset() {
+    let probe = CredentialProbe {
+        usable: true,
+        identity: None,
+        requests: Default::default(),
+    };
+    for provider in [IntegrationProvider::Codex, IntegrationProvider::ClaudeCode] {
+        let wait = credential_wait_for_requirement(
+            declared_credential(provider),
+            CredentialWaitReason::Refused,
+            None,
+            CredentialWaitOrigin::Unstarted,
+        );
+        let events = observe_credential_condition(RUN, &wait, since(), Some(&probe));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "credential.usable");
+        assert_eq!(
+            evaluate(&wait.rule, RUN, &wait, &events),
+            Ok(events.first())
+        );
+    }
+    let reset = since() + time::Duration::minutes(1);
+    for provider in [IntegrationProvider::Github, IntegrationProvider::ClaudeCode] {
+        let wait = credential_wait_for_requirement(
+            declared_credential(provider),
+            CredentialWaitReason::Exhausted,
+            Some(reset),
+            CredentialWaitOrigin::Unstarted,
+        );
+        let events = observe_credential_condition(RUN, &wait, since(), Some(&probe));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "credential.usable");
+        assert_eq!(
+            evaluate(&wait.rule, RUN, &wait, &events),
+            Ok(events.first())
+        );
+        let events = observe_credential_condition(RUN, &wait, reset, Some(&probe));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "credential.reset");
+        assert_eq!(
+            evaluate(&wait.rule, RUN, &wait, &events),
+            Ok(events.first())
+        );
+    }
+    assert_eq!(
+        *probe.requests.lock().unwrap(),
+        [
+            declared_credential(IntegrationProvider::Codex),
+            declared_credential(IntegrationProvider::ClaudeCode),
+            declared_credential(IntegrationProvider::Github),
+            declared_credential(IntegrationProvider::ClaudeCode),
+        ]
+    );
+}
+
+#[test]
+fn a_credential_wait_without_a_step_requirement_still_observes_its_reset() {
+    let probe = CredentialProbe {
+        usable: true,
+        identity: None,
+        requests: Default::default(),
+    };
+    let reset = since() + time::Duration::minutes(1);
+    let wait = credential_wait(
+        IntegrationProvider::ClaudeCode,
+        CredentialWaitReason::Exhausted,
+        vec![CredentialRepairer::Member],
+        Some(reset.format(&Rfc3339).unwrap()),
+    );
+    assert!(observe_credential_condition(RUN, &wait, since(), Some(&probe)).is_empty());
+    let events = observe_credential_condition(RUN, &wait, reset, Some(&probe));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, CREDENTIAL_RESET);
+    assert!(probe.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_declared_host_credential_keeps_the_runner_in_cloud_mode() {
+    let wait = credential_wait_for_requirement(
+        StepCredentialRequirement {
+            side: IntegrationAs::Org,
+            ..declared_credential(IntegrationProvider::ClaudeCode)
+        },
+        CredentialWaitReason::Refused,
+        None,
+        CredentialWaitOrigin::Failed(Some(FailedStepCredential {
+            identity: StepCredentialIdentity::HostDeclaration {
+                id: "bedrock".into(),
+            },
+            failed_at: SINCE.into(),
+        })),
+    );
+    assert_eq!(
+        wait.credential().unwrap().repairers,
+        [CredentialRepairer::Org, CredentialRepairer::Host]
+    );
+    assert!(!wait.credential_releases_runner());
+}
+
+fn declared_credential(provider: IntegrationProvider) -> StepCredentialRequirement {
+    StepCredentialRequirement {
+        provider,
+        side: IntegrationAs::Member,
+        declared: true,
+        names: provider
+            .step_credential_names()
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+    }
+}
+
+fn credential_wait_for_requirement(
+    requirement: StepCredentialRequirement,
+    reason: CredentialWaitReason,
+    resets_at: Option<OffsetDateTime>,
+    origin: CredentialWaitOrigin,
+) -> WaitRecord {
+    let mut wait = entered(WaitKind::Credential, "build", "build", None);
+    wait.credential = Some(Box::new(EnteredCredentialWait {
+        provider: requirement.provider,
+        failure: CredentialFailure {
+            reason,
+            resets_at: resets_at.map(|reset| u64::try_from(reset.unix_timestamp()).unwrap()),
+        },
+        origin,
+    }));
+    let payload = wait_payload(
+        &wait,
+        &BTreeMap::new(),
+        None,
+        None,
+        None,
+        CredentialWaitContext {
+            requirement: Some(requirement),
+            has_step_credential_resolver: true,
+            cloud_credential_mode: true,
+        },
+    );
+    WaitRecord::entered(
+        &wait,
+        None,
+        payload,
+        since(),
+        &ResolvedInputs::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+}
+
+fn credential_wait(
+    provider: IntegrationProvider,
+    reason: CredentialWaitReason,
+    repairers: Vec<CredentialRepairer>,
+    resets_at: Option<String>,
+) -> WaitRecord {
+    let facts = CredentialFacts {
+        provider,
+        reason,
+        repairers,
+        resets_at,
+    };
+    WaitRecord::entered(
+        &entered(WaitKind::Credential, "build", "build", None),
+        None,
+        object(json!({"credential": facts})),
+        since(),
+        &ResolvedInputs::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap()
+}
+
+impl StepCredentialResolver for CredentialProbe {
+    fn resolve(
+        &self,
+        _: crate::StepCredentialRequest,
+    ) -> std::io::Result<crate::StepCredentialAnswer> {
+        panic!("wait conditions must probe credentials")
+    }
+
+    fn probe(&self, requirement: &StepCredentialRequirement) -> std::io::Result<bool> {
+        self.requests.lock().unwrap().push(requirement.clone());
+        Ok(self.usable)
+    }
+
+    fn probe_repair(
+        &self,
+        requirement: &StepCredentialRequirement,
+        failed: &FailedStepCredential,
+    ) -> std::io::Result<bool> {
+        Ok(self.probe(requirement)?
+            && self
+                .identity
+                .as_ref()
+                .is_some_and(|identity| *identity != failed.identity))
     }
 }
 
@@ -343,6 +846,38 @@ fn attempt_controls_supply_wait_fields_only_to_the_attempt_continuing_the_wait()
     let resolved = crate::workflow::local_run::attempt_controls(run.path(), 3, None).unwrap();
     assert_eq!(resolved.controls.wait, None);
     assert_eq!(resolved.replacement, Some(("build".to_owned(), profiles)));
+}
+
+#[test]
+fn only_a_credential_retry_control_flags_the_attempt_continuing_the_wait() {
+    use crate::workflow::local_run::attempt_controls;
+    use crate::workflow::publication::ContinuationReasonV1;
+
+    let wait = credential_wait(
+        IntegrationProvider::ClaudeCode,
+        CredentialWaitReason::Exhausted,
+        vec![CredentialRepairer::Member],
+        None,
+    );
+    let run = resolved_run(&wait, CONTROL_RETRY, json!({}));
+    assert_eq!(
+        attempt_controls(run.path(), 2, None)
+            .unwrap()
+            .retried_credential_step
+            .as_deref(),
+        Some("build")
+    );
+    fs::create_dir_all(run.path().join("attempts/000002")).unwrap();
+    assert_eq!(
+        attempt_controls(run.path(), 3, None)
+            .unwrap()
+            .retried_credential_step,
+        None
+    );
+    let run = waiting_run(&wait);
+    let condition = attempt_controls(run.path(), 2, Some(ContinuationReasonV1::Resume)).unwrap();
+    assert!(condition.controls.wait.is_some());
+    assert_eq!(condition.retried_credential_step, None);
 }
 
 #[test]
@@ -948,7 +1483,14 @@ fn an_interrupted_repair_wait_payload_names_the_interruption_over_a_committed_su
             ]),
         },
     )]);
-    let payload = wait_payload(&wait, &steps, Some("children/build/000001"), None, None);
+    let payload = wait_payload(
+        &wait,
+        &steps,
+        Some("children/build/000001"),
+        None,
+        None,
+        CredentialWaitContext::default(),
+    );
 
     assert_eq!(payload["outcome"], "failed");
     assert_eq!(payload["child"], "children/build/000001");
@@ -968,7 +1510,14 @@ fn an_interrupted_repair_wait_payload_names_the_interruption_over_a_committed_su
         None,
         Some(json!({"reason": "pausing for a fix"})),
     );
-    let payload = wait_payload(&wait, &steps, None, None, Some(&interrupt));
+    let payload = wait_payload(
+        &wait,
+        &steps,
+        None,
+        None,
+        Some(&interrupt),
+        CredentialWaitContext::default(),
+    );
     assert_eq!(
         payload["interrupted"],
         json!({
@@ -991,6 +1540,7 @@ fn an_interrupted_repair_wait_payload_names_the_interruption_over_a_committed_su
         None,
         None,
         None,
+        CredentialWaitContext::default(),
     );
     assert_eq!(plain["summary"], "the child's own summary");
     assert!(!plain.contains_key("interrupted"));
@@ -1032,6 +1582,7 @@ fn a_wait_payload_carries_the_steps_failed_child_over_an_export_of_its_name() {
         Some("children/build/000001"),
         Some(&record),
         None,
+        CredentialWaitContext::default(),
     );
     assert_eq!(payload["outcome"], "failed");
     assert_eq!(
@@ -1050,6 +1601,7 @@ fn a_wait_payload_carries_the_steps_failed_child_over_an_export_of_its_name() {
         None,
         Some(&record),
         None,
+        CredentialWaitContext::default(),
     );
     assert!(!stop.contains_key("failedChild"));
 

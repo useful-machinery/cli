@@ -21,9 +21,9 @@ use crate::exit_code::OutcomeClass;
 use useful_execution::{
     ColorChoice, PresentationConfig, PresentationMode, RequestedPresentationMode,
     RunnerWatchAssignment, RunnerWatchAssignmentAnswer, RunnerWatchAssignmentDetail,
-    RunnerWatchAssignmentQuery, RunnerWatchChildRun, RunnerWatchConnection, RunnerWatchCounts,
-    RunnerWatchDisk, RunnerWatchEvent, RunnerWatchHeldAssignment, RunnerWatchHost,
-    RunnerWatchLease, RunnerWatchLog, RunnerWatchLogRecord, RunnerWatchLogSource,
+    RunnerWatchAssignmentQuery, RunnerWatchChildRun, RunnerWatchCloudWait, RunnerWatchConnection,
+    RunnerWatchCounts, RunnerWatchDisk, RunnerWatchEvent, RunnerWatchHeldAssignment,
+    RunnerWatchHost, RunnerWatchLog, RunnerWatchLogRecord, RunnerWatchLogSource,
     RunnerWatchLogStream, RunnerWatchLogin, RunnerWatchMark, RunnerWatchOutcome,
     RunnerWatchOverview, RunnerWatchRecent, RunnerWatchRun, RunnerWatchRunElement,
     RunnerWatchRunOutput, RunnerWatchRunStep, RunnerWatchRunWork, RunnerWatchSource,
@@ -640,11 +640,15 @@ fn assignment(entry: OverviewAssignment) -> RunnerWatchAssignment {
         phase: word(&entry.phase),
         mark,
         held: Duration::from_millis(entry.held_milliseconds),
-        lease: entry.lease.map(|lease| RunnerWatchLease {
-            health: word(&lease.health),
-            time_left: Duration::from_millis(lease.time_left_milliseconds),
-        }),
         detail,
+        cloud_wait: entry.cloud_wait.map(|wait| RunnerWatchCloudWait {
+            since: utc(&wait.since),
+            steps: wait
+                .steps
+                .into_iter()
+                .map(|step| (step.workflow_path, step.step))
+                .collect(),
+        }),
     }
 }
 
@@ -781,7 +785,6 @@ fn event_text(entry: &OverviewEvent) -> (String, RunnerWatchMark) {
             }
             (text, mark)
         }
-        RunnerEventKind::LeaseLost => (run("granted time lost"), RunnerWatchMark::Failure),
         RunnerEventKind::RunContinued => (run("run continued"), RunnerWatchMark::Neutral),
         RunnerEventKind::WorkspacesFound => (
             match entry.workspaces {
@@ -1138,6 +1141,26 @@ mod tests {
         view(overview_of(document)).unwrap()
     }
 
+    #[test]
+    fn maps_a_cloud_wait_without_hiding_running_steps() {
+        let view = mapped(&fixture_named("overview-cloud-wait-response.json"));
+        let assignment = &view.assignments[0];
+        assert!(matches!(
+            assignment.detail,
+            RunnerWatchAssignmentDetail::Steps { .. }
+        ));
+        let wait = assignment.cloud_wait.as_ref().unwrap();
+        assert_eq!(wait.since, utc("2026-11-19T14:12:34Z"));
+        assert_eq!(
+            wait.steps,
+            [(
+                "workflows/child.yaml".to_owned(),
+                "fetch-dependencies".to_owned()
+            )]
+        );
+        assert!(view.assignments[1].cloud_wait.is_none());
+    }
+
     fn facts(outcome: &RunnerWatchOutcome) -> &[String] {
         match outcome {
             RunnerWatchOutcome::Done(facts) | RunnerWatchOutcome::Refused(facts) => facts,
@@ -1168,13 +1191,6 @@ mod tests {
             RunnerWatchTitle::RunId("run_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned())
         );
         assert_eq!(working.mark, RunnerWatchMark::Active);
-        assert_eq!(
-            working.lease,
-            Some(RunnerWatchLease {
-                health: "ok".to_owned(),
-                time_left: Duration::from_secs(42),
-            })
-        );
         assert_eq!(
             working.detail,
             RunnerWatchAssignmentDetail::Steps {
@@ -1216,7 +1232,7 @@ mod tests {
             [
                 ("succeeded", true, Some("merged")),
                 ("failed", false, Some("step_failed")),
-                ("interrupted", false, Some("execution_lease_expired")),
+                ("interrupted", false, Some("executor_shutdown")),
             ]
         );
 
@@ -1245,8 +1261,8 @@ mod tests {
             .iter()
             .map(|event| event["kind"].as_str().unwrap().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(kinds.len(), 11, "the fixture holds an event of each kind");
-        assert_eq!(view.events.len(), 11);
+        assert_eq!(kinds.len(), 10, "the fixture holds an event of each kind");
+        assert_eq!(view.events.len(), 10);
         assert!(view.events.iter().all(|event| !event.text.is_empty()));
         let text_of = |count: u64, fact: &str| {
             view.events
@@ -1257,7 +1273,6 @@ mod tests {
         assert!(text_of(1, "rrc_01k0z6r1w8f4jy2m7q9v3x5abd"));
         assert!(text_of(1, "no_pending_credential"));
         assert!(text_of(12, "schedule"));
-        assert!(text_of(1, "run_01k0z6r1w8f4jy2m7q9v3x5abg"));
         assert!(text_of(1, "run_01k0z6r1w8f4jy2m7q9v3x5abd"));
         assert!(text_of(1, "2 workspaces"));
         assert_eq!(view.events_omitted, 2);

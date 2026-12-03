@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Check the public workflow candidate and named-test contracts."""
+
+from __future__ import annotations
+
+import re
+import shlex
+import tomllib
+from pathlib import Path
+from typing import Mapping
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/check.yml"
+RUN_NAMED_TEST = "./scripts/run-named-test"
+PACKAGE_ARCHIVE = "./scripts/package-release-archive"
+
+
+def fail(message: str) -> None:
+    raise SystemExit(f"test-public-workflow: {message}")
+
+
+def workspace_packages() -> dict[str, Path]:
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    packages = {}
+    for member in workspace["workspace"]["members"]:
+        directory = ROOT / member
+        manifest = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))
+        packages[manifest["package"]["name"]] = directory
+    return packages
+
+
+def workflow_commands(workflow: str) -> list[str]:
+    return re.sub(r"\\\n[ \t]*", " ", workflow).splitlines()
+
+
+def named_test_calls(workflow: str) -> list[list[str]]:
+    return [
+        shlex.split(line[line.index(RUN_NAMED_TEST) :])
+        for line in workflow_commands(workflow)
+        if RUN_NAMED_TEST in line
+    ]
+
+
+def named_test_violation(workflow: str, packages: Mapping[str, Path]) -> str | None:
+    if any(re.search(r"\bcargo\s+test\b", line) for line in workflow_commands(workflow)):
+        return "public workflow runs a cargo test of its own, not through run-named-test"
+    calls = named_test_calls(workflow)
+    if not calls:
+        return f"public workflow runs no test through {RUN_NAMED_TEST}"
+    for call in calls:
+        if len(call) < 3 or not all(call[2].split("::")):
+            return f"named test call lacks a package and a test path: {' '.join(call)}"
+        package, test_path = call[1], call[2]
+        directory = packages.get(package)
+        if directory is None:
+            return f"named test package is not a workspace member: {package}"
+        *modules, name = test_path.split("::")
+        source = directory / "src"
+        if modules:
+            files = (
+                source.joinpath(*modules[:-1], f"{modules[-1]}.rs"),
+                source.joinpath(*modules, "mod.rs"),
+            )
+        else:
+            files = (source / "lib.rs", source / "main.rs")
+        definition = re.compile(rf"\bfn\s+{re.escape(name)}\s*\(")
+        if not any(
+            path.is_file() and definition.search(path.read_text(encoding="utf-8"))
+            for path in files
+        ):
+            return f"named test {package} {test_path} resolves to no function in its module"
+    return None
+
+
+def prove_named_tests(workflow: str) -> None:
+    packages = workspace_packages()
+    violation = named_test_violation(workflow, packages)
+    if violation is not None:
+        fail(violation)
+    package, test_path = named_test_calls(workflow)[0][1:3]
+    for description, mutated in (
+        ("a bare cargo test", f"{workflow}\n          cargo test --locked some_test\n"),
+        ("no named test", workflow.replace(RUN_NAMED_TEST, "./scripts/other")),
+        ("an unknown package", f"{workflow}\n  {RUN_NAMED_TEST} useful-absent {test_path}\n"),
+        ("a renamed test", f"{workflow}\n  {RUN_NAMED_TEST} {package} {test_path}_renamed\n"),
+        (
+            "a moved test",
+            f"{workflow}\n  {RUN_NAMED_TEST} {package} absent::{test_path}\n",
+        ),
+    ):
+        if named_test_violation(mutated, packages) is None:
+            fail(f"named-test contract accepted {description}")
+
+
+def prove_workflow_contract() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    forbidden = (
+        (r'''(?:^\s*|[{,]\s*)["']?environment["']?\s*:''', "an environment"),
+        (
+            r'''(?:^\s*|[{,]\s*)["']?(?:contents|id-token|attestations)["']?\s*:\s*["']?write\b'''
+            r'''|^\s*["']?permissions["']?\s*:\s*["']?write-all\b''',
+            "write authority",
+        ),
+        (r"\b\w+-[\w-]*linux(?:-[\w-]+)?\b", "a Linux build target"),
+        (r"\b(?:gh\s+release|git\s+(?:tag|push))\b", "a publication command"),
+        (r"\buses:\s*[^\s@]*/[^\s@]*attest[^\s@]*@", "an attestation action"),
+    )
+    commands = "\n".join(workflow_commands(workflow))
+    violations = [
+        description
+        for pattern, description in forbidden
+        if re.search(pattern, commands, re.MULTILINE)
+    ]
+    if violations:
+        fail(f"public workflow declares {', '.join(violations)}")
+
+    _, found, jobs_text = workflow.partition("\njobs:\n")
+    if not found:
+        fail("public workflow has no jobs")
+    parts = re.split(r"^  ([\w-]+):\s*$", jobs_text, flags=re.MULTILINE)
+    jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+    packagers = [name for name, job in jobs.items() if PACKAGE_ARCHIVE in job]
+    if packagers != ["candidate_macos"]:
+        fail(f"expected candidate_macos to package the archive, found {packagers}")
+
+    candidate = jobs["candidate_macos"]
+    required = (
+        "if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
+        "runs-on: macos-15",
+        "ref: ${{ github.sha }}",
+        "fetch-depth: 1",
+        "source_revision=$(git log -1 --format='%(trailers:key=Source-Revision,valueonly)')",
+        "version=$(git log -1 --format='%(trailers:key=Useful-Version,valueonly)')",
+        "cargo build --locked --release --target aarch64-apple-darwin",
+        "name: useful-cli-aarch64-apple-darwin",
+    )
+    candidate_lines = [line.strip() for line in candidate.splitlines()]
+    for expected in required:
+        if expected not in candidate_lines:
+            fail(f"candidate_macos is missing {expected}")
+    identity_environment = (
+        "{",
+        r'''printf 'USEFUL_BUILD_IDENTITY=%s\n' "$source_revision"''',
+        r'''printf 'USEFUL_VERSION=%s\n' "$version"''',
+        '} >>"$GITHUB_ENV"',
+    )
+    if "\n".join(identity_environment) not in "\n".join(candidate_lines):
+        fail("candidate_macos does not export the trailer identity and version")
+    if "./scripts/verify-release-package-isolated" not in candidate:
+        fail("candidate_macos does not verify the archive in isolation")
+    if not re.search(r"uses: actions/upload-artifact@[0-9a-f]{40}\b", candidate):
+        fail("candidate_macos does not use a pinned upload-artifact action")
+    if "check_macos" not in jobs:
+        fail("public workflow has no check_macos job")
+    prove_named_tests(jobs["check_macos"])
+
+
+if __name__ == "__main__":
+    prove_workflow_contract()
+    print("Public workflow candidate and named-test checks passed.")

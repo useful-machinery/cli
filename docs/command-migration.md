@@ -282,8 +282,8 @@ Retired, with no option in their place:
 - `--org` as the option that turned a `useful integration` command to the organization's
   side: what acts as you is `useful account credential`, and what acts as the organization
   is `useful org credential`, in the organization in effect.
-- `--replace` of `integration connect`: `reconnect` signs in again or stores a token's next
-  version.
+- `--replace` of `integration connect`: `reconnect` signs in again or, with `--secret KEY`,
+  stores a secret's next version.
 - `--connection-id` of `integration authorize` and `deauthorize`: the connection is the
   `CREDENTIAL` argument of `useful org credential authorize` and `deauthorize`.
 
@@ -354,13 +354,14 @@ Retired, with no option in their place:
   command once for each runner. Without `--yes`, on a terminal, they state what acting does
   and ask whether to go on.
 - `useful integration` is split by owner. `useful account credential` acts as you: on your
-  credentials, your own token of a token service among them. `useful org credential` acts as the
-  organization in effect: on its integrations, its tokens and its integration authorizations.
+  credentials, your own secrets among them. `useful org credential` acts as the
+  organization in effect: on its integrations, its secrets and its integration authorizations.
   No option moves a command from one side to the other.
-- `useful account credential list` shows your credentials, tokens included, and nothing of an
+- `useful account credential list` shows your credentials, secrets included, and nothing of an
   organization's, which `useful org credential list` shows.
-- `connect` of a token service whose token you already hold refuses and names `reconnect`,
-  on a terminal too, where `integration connect` asked or took `--replace`.
+- `connect --secret KEY` for a key you already hold a secret under refuses and names
+  `reconnect`, on a terminal too, where `integration connect` asked or took `--replace`. A
+  stored token is a secret named by `--secret KEY` or its ID, never by a service.
 - `disconnect` replaces `revoke`, for every kind of credential.
 
 ### Organizations
@@ -413,14 +414,14 @@ Retired, with no option in their place:
 - `useful org credential disconnect CREDENTIAL --yes --release-workspace` replaces
   `connection linear delete`.
 - `useful org credential connect`, `reconnect`, `show`, `authorize`, `deauthorize` and
-  `disconnect` of a token service act on the organization's token, as the `useful integration`
-  commands did with `--org`. `useful org credential list` prints the organization's tokens
-  after its integrations.
-- `useful org credential authorize CREDENTIAL --runner RUNNER --project PROJECT` replaces
-  `integration authorize PROVIDER RUNNER --org ORG --project-id PROJECT`, and `deauthorize`
-  likewise. The integration is named by its ID, or by its provider when one is active there.
-  `--project` must be given on the command line, and without `--runner` the command refuses
-  and lists the runners it could name instead of prompting.
+  `disconnect` with `--secret KEY` act on the organization's secret, as the `useful integration`
+  commands did on a stored token with `--org`. `useful org credential list` prints the
+  organization's secrets after its integrations.
+- `useful org credential authorize CREDENTIAL --runner RUNNER` and `deauthorize` now act
+  across projects. Remove `--project` from either command. Choose the integration by ID
+  or by provider when exactly one is active. Without `--runner` the command lists the
+  runners it could name. Use these commands with a Cloud deployment that serves
+  integration authorizations by runner and installation.
 - `useful org integration repository add REPOSITORY... --integration INTEGRATION` and
   `repository remove REPOSITORY... --integration INTEGRATION --yes` take the GitLab project IDs
   as arguments, where `connection gitlab repository link` and `repository remove` took a

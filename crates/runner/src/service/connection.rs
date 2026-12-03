@@ -21,7 +21,7 @@ use crate::agent_login::mode::CredentialModeCell;
 use crate::service::artifact_delivery::ArtifactCloudResponse;
 use crate::service::assignment::{
     ArtifactRequestKind, AssignmentCancel, AssignmentManager, AssignmentManagerFailure,
-    AssignmentOffer, AssignmentPrepare, AssignmentRelease, AssignmentRenewal, AssignmentRunControl,
+    AssignmentOffer, AssignmentPrepare, AssignmentRelease, AssignmentRunControl,
     AssignmentRunWaitEvent, AssignmentStart, AssignmentStartAuthorization,
     AssignmentTriggerDelivery, PendingAssignmentObservation, RetainedObservationFrame,
     WelcomePolicyFailure,
@@ -31,8 +31,8 @@ use crate::service::control::{LiveStatus, RegistrationModeCell};
 use crate::service::{Sequence, Sleeper};
 use crate::telemetry::{self, Event, Outcome, Recorder};
 use useful_runner_protocol::{
-    CloudFrame, MAXIMUM_ORDINARY_FRAME_BYTES, MAXIMUM_TERMINAL_FRAME_BYTES, RegistrationMode,
-    RunnerEnvelope, RunnerFrame, decode_cloud_frame, encode_runner_frame,
+    CloudFrame, HeldAssignmentEntry, MAXIMUM_ORDINARY_FRAME_BYTES, MAXIMUM_TERMINAL_FRAME_BYTES,
+    RegistrationMode, RunnerEnvelope, RunnerFrame, decode_cloud_frame, encode_runner_frame,
 };
 
 const SUBPROTOCOL: &str = "um.runner.v1";
@@ -98,9 +98,15 @@ impl FrameSource for SystemFrameSource {
 #[derive(Clone, Copy)]
 pub(crate) struct OpeningHello<'a> {
     pub(crate) boot_id: &'a str,
-    pub(crate) encoded: &'a [u8],
+    pub(crate) encoded: &'a EncodedOpeningHello,
     pub(crate) message_id: &'a str,
     pub(crate) sequence: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct EncodedOpeningHello {
+    bytes: Vec<u8>,
+    held_assignments: Vec<HeldAssignmentEntry>,
 }
 
 struct ProtocolLog<'a> {
@@ -132,7 +138,7 @@ impl<'a> ProtocolLog<'a> {
     fn opening_hello(&mut self, opening: OpeningHello<'_>) {
         // The opening was encoded and schema-validated by this process. Keep
         // only its reviewed timestamp, never the raw frame or decode prose.
-        let sent_at = serde_json::from_slice::<serde_json::Value>(opening.encoded)
+        let sent_at = serde_json::from_slice::<serde_json::Value>(&opening.encoded.bytes)
             .ok()
             .and_then(|frame| frame.get("sentAt")?.as_str().map(str::to_owned));
         let mut attributes = protocol_text_attributes(
@@ -156,6 +162,9 @@ impl<'a> ProtocolLog<'a> {
 
     fn runner_text(&mut self, frame: &RunnerFrame) {
         let (envelope, frame_type, effect_id, assignment_id) = match frame {
+            RunnerFrame::RunnerStopping { envelope, .. } => {
+                (envelope, "runner_stopping", None, None)
+            }
             RunnerFrame::EffectAcknowledged {
                 envelope,
                 effect_id,
@@ -226,16 +235,6 @@ impl<'a> ProtocolLog<'a> {
             } => (
                 envelope,
                 "assignment_interrupted",
-                None,
-                Some(assignment_id),
-            ),
-            RunnerFrame::ExecutionLeaseRenewalRequested {
-                envelope,
-                assignment_id,
-                ..
-            } => (
-                envelope,
-                "execution_lease_renewal_requested",
                 None,
                 Some(assignment_id),
             ),
@@ -396,9 +395,7 @@ impl<'a> ProtocolLog<'a> {
                 session_id,
                 ping_interval_seconds,
                 pong_timeout_seconds,
-                lease_policy: _,
-                credential_mode: _,
-                registration_mode: _,
+                ..
             } => {
                 self.session_id = Some(session_id.clone());
                 (
@@ -419,6 +416,14 @@ impl<'a> ProtocolLog<'a> {
             CloudFrame::RegistrationMode { envelope, .. } => {
                 (envelope, "registration_mode", Vec::new())
             }
+            CloudFrame::AuthorityWithdrawn { envelope, reason } => (
+                envelope,
+                "authority_withdrawn",
+                vec![KeyValue::new(
+                    "um.protocol.authority_withdrawn_reason",
+                    reason.to_string(),
+                )],
+            ),
             CloudFrame::ObservationAck {
                 envelope,
                 acknowledged_message_id,
@@ -484,17 +489,15 @@ impl<'a> ProtocolLog<'a> {
                 effect_id,
                 assignment_id,
                 run_id,
-                lease,
                 ..
             } => (
                 envelope,
                 "assignment_start",
-                leased_assignment_effect_attributes(
-                    effect_id,
-                    assignment_id,
-                    run_id,
-                    lease.sequence,
-                ),
+                vec![
+                    KeyValue::new(telemetry::attribute::EFFECT_ID, effect_id.clone()),
+                    KeyValue::new(telemetry::attribute::ASSIGNMENT_ID, assignment_id.clone()),
+                    KeyValue::new(telemetry::attribute::RUN_ID, run_id.clone()),
+                ],
             ),
             CloudFrame::AssignmentCancel {
                 envelope,
@@ -525,23 +528,6 @@ impl<'a> ProtocolLog<'a> {
                     KeyValue::new(telemetry::attribute::ASSIGNMENT_ID, assignment_id.clone()),
                     KeyValue::new(telemetry::attribute::RUN_ID, run_id.clone()),
                 ],
-            ),
-            CloudFrame::AssignmentLeaseRenewed {
-                envelope,
-                effect_id,
-                assignment_id,
-                run_id,
-                lease,
-                ..
-            } => (
-                envelope,
-                "assignment_lease_renewed",
-                leased_assignment_effect_attributes(
-                    effect_id,
-                    assignment_id,
-                    run_id,
-                    lease.sequence,
-                ),
             ),
             CloudFrame::AssignmentRelease {
                 envelope,
@@ -701,26 +687,6 @@ impl<'a> ProtocolLog<'a> {
     }
 }
 
-fn leased_assignment_effect_attributes(
-    effect_id: &str,
-    assignment_id: &str,
-    run_id: &str,
-    lease_sequence: u64,
-) -> Vec<KeyValue> {
-    vec![
-        KeyValue::new(telemetry::attribute::EFFECT_ID, effect_id.to_owned()),
-        KeyValue::new(
-            telemetry::attribute::ASSIGNMENT_ID,
-            assignment_id.to_owned(),
-        ),
-        KeyValue::new(telemetry::attribute::RUN_ID, run_id.to_owned()),
-        KeyValue::new(
-            telemetry::attribute::PROTOCOL_LEASE_SEQUENCE,
-            telemetry::integer(lease_sequence),
-        ),
-    ]
-}
-
 fn protocol_text_attributes(
     direction: &'static str,
     frame_type: &'static str,
@@ -834,6 +800,8 @@ pub(crate) enum ConnectionCause {
     EncodeEffectAcknowledgement,
     EncodeEffectAcknowledgementUtf8,
     SendEffectAcknowledgement,
+    EncodeRunnerStopping,
+    SendRunnerStopping,
     UnexpectedGatewayFrame,
     FlushRunnerPong,
     BinaryGatewayFrame,
@@ -844,12 +812,20 @@ pub(crate) enum ConnectionCause {
     GatewayClosedConnection,
     ConnectionCounterOverflow,
     EffectAcknowledgementUnconfirmed,
-    InvalidExecutionLeasePolicy,
-    ChangedExecutionLeasePolicy,
+    InvalidAssignmentAnswers,
+    StaleOpeningHello,
     ConflictingAssignmentOffer,
     AssignmentDecisionCapacity,
     EffectReceiptCapacity,
-    RunnerLeaseClockFailure,
+    ObservationOutboxCapacity,
+}
+
+impl From<WelcomePolicyFailure> for ConnectionCause {
+    fn from(failure: WelcomePolicyFailure) -> Self {
+        match failure {
+            WelcomePolicyFailure::InvalidAssignmentAnswers => Self::InvalidAssignmentAnswers,
+        }
+    }
 }
 
 impl ConnectionCause {
@@ -887,6 +863,8 @@ impl ConnectionCause {
             Self::EncodeEffectAcknowledgement => "encode effect acknowledgement",
             Self::EncodeEffectAcknowledgementUtf8 => "encode effect acknowledgement as UTF-8",
             Self::SendEffectAcknowledgement => "send effect acknowledgement",
+            Self::EncodeRunnerStopping => "encode runner stopping notice",
+            Self::SendRunnerStopping => "send runner stopping notice",
             Self::UnexpectedGatewayFrame => "unexpected gateway frame",
             Self::FlushRunnerPong => "flush runner pong",
             Self::BinaryGatewayFrame => "binary gateway frame",
@@ -899,14 +877,12 @@ impl ConnectionCause {
             Self::EffectAcknowledgementUnconfirmed => {
                 "effect acknowledgement confirmation not received"
             }
-            Self::InvalidExecutionLeasePolicy => "invalid execution lease policy",
-            Self::ChangedExecutionLeasePolicy => {
-                "execution lease policy changed within runner boot"
-            }
+            Self::InvalidAssignmentAnswers => "welcome does not answer each held assignment",
+            Self::StaleOpeningHello => "welcome continued an assignment the runner no longer holds",
             Self::ConflictingAssignmentOffer => "conflicting assignment offer",
             Self::AssignmentDecisionCapacity => "assignment decision capacity exhausted",
             Self::EffectReceiptCapacity => "effect receipt capacity exhausted",
-            Self::RunnerLeaseClockFailure => "runner lease clock failed",
+            Self::ObservationOutboxCapacity => "access the runner observation queue",
         }
     }
 
@@ -940,6 +916,8 @@ impl ConnectionCause {
             Self::EncodeEffectAcknowledgement => "encode_effect_acknowledgement",
             Self::EncodeEffectAcknowledgementUtf8 => "encode_effect_acknowledgement_utf8",
             Self::SendEffectAcknowledgement => "send_effect_acknowledgement",
+            Self::EncodeRunnerStopping => "encode_runner_stopping",
+            Self::SendRunnerStopping => "send_runner_stopping",
             Self::UnexpectedGatewayFrame => "unexpected_gateway_frame",
             Self::FlushRunnerPong => "flush_runner_pong",
             Self::BinaryGatewayFrame => "binary_gateway_frame",
@@ -950,12 +928,12 @@ impl ConnectionCause {
             Self::GatewayClosedConnection => "gateway_closed_connection",
             Self::ConnectionCounterOverflow => "connection_counter_overflow",
             Self::EffectAcknowledgementUnconfirmed => "effect_acknowledgement_unconfirmed",
-            Self::InvalidExecutionLeasePolicy => "invalid_execution_lease_policy",
-            Self::ChangedExecutionLeasePolicy => "changed_execution_lease_policy",
+            Self::InvalidAssignmentAnswers => "invalid_assignment_answers",
+            Self::StaleOpeningHello => "stale_opening_hello",
             Self::ConflictingAssignmentOffer => "conflicting_assignment_offer",
             Self::AssignmentDecisionCapacity => "assignment_decision_capacity",
             Self::EffectReceiptCapacity => "effect_receipt_capacity",
-            Self::RunnerLeaseClockFailure => "runner_lease_clock_failure",
+            Self::ObservationOutboxCapacity => "observation_outbox_capacity",
         }
     }
 
@@ -1137,11 +1115,7 @@ pub(super) struct CandidateTransport(RunnerSocket);
 
 pub(super) struct CandidateConnection {
     socket: RunnerSocket,
-    progress: ConnectionProgress,
-    inbound_silence_timeout: Duration,
-    outbound_send_timeout: Duration,
-    protocol_session_id: String,
-    protocol_order: u64,
+    handshake: CandidateHandshake,
 }
 
 #[derive(Debug)]
@@ -1151,6 +1125,7 @@ struct CandidateHandshake {
     outbound_send_timeout: Duration,
     protocol_session_id: String,
     protocol_order: u64,
+    stale_opening: bool,
 }
 
 pub(crate) async fn run(
@@ -1266,21 +1241,8 @@ pub(super) async fn authenticate_candidate(
     opening: OpeningHello<'_>,
 ) -> Result<CandidateConnection, ConnectionError> {
     let CandidateTransport(mut socket) = transport;
-    let CandidateHandshake {
-        progress,
-        inbound_silence_timeout,
-        outbound_send_timeout,
-        protocol_session_id,
-        protocol_order,
-    } = authenticate_candidate_inner(dependencies, &mut socket, opening).await?;
-    Ok(CandidateConnection {
-        socket,
-        progress,
-        inbound_silence_timeout,
-        outbound_send_timeout,
-        protocol_session_id,
-        protocol_order,
-    })
+    let handshake = authenticate_candidate_inner(dependencies, &mut socket, opening).await?;
+    Ok(CandidateConnection { socket, handshake })
 }
 
 async fn authenticate_candidate_inner<S>(
@@ -1300,7 +1262,7 @@ where
         dependencies.connection_attempt,
     );
     let unacknowledged = ConnectionProgress::unacknowledged();
-    let hello = std::str::from_utf8(opening.encoded).map_err(|_| {
+    let hello = std::str::from_utf8(&opening.encoded.bytes).map_err(|_| {
         ConnectionError::terminal(unacknowledged, ConnectionCause::EncodeOpeningHelloUtf8)
     })?;
     write_with_deadline(
@@ -1404,28 +1366,29 @@ where
                 session_id,
                 ping_interval_seconds,
                 pong_timeout_seconds,
-                lease_policy,
                 credential_mode,
                 registration_mode,
+                assignment_answers,
                 ..
             } => {
                 let policy = dependencies
                     .assignment_manager
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .accept_welcome(&lease_policy);
-                let cause = match policy {
-                    Ok(()) => None,
-                    Err(WelcomePolicyFailure::Invalid) => {
-                        Some(ConnectionCause::InvalidExecutionLeasePolicy)
-                    }
-                    Err(WelcomePolicyFailure::Changed) => {
-                        Some(ConnectionCause::ChangedExecutionLeasePolicy)
+                    .accept_welcome(&opening.encoded.held_assignments, &assignment_answers);
+                let stale_opening = match policy {
+                    Ok(stale_opening) => stale_opening,
+                    Err(failure) => {
+                        return Err(protocol_violation(
+                            socket,
+                            dependencies.sleeper,
+                            &mut protocol,
+                            progress,
+                            failure.into(),
+                        )
+                        .await);
                     }
                 };
-                if let Some(cause) = cause {
-                    return Err(ConnectionError::terminal(progress, cause));
-                }
                 if let Some(cell) = dependencies.credential_mode {
                     cell.learn(credential_mode.map(Into::into));
                 }
@@ -1436,6 +1399,7 @@ where
                     outbound_send_timeout: Duration::from_secs(ping_interval_seconds),
                     protocol_session_id: session_id,
                     protocol_order: protocol.order,
+                    stale_opening,
                 });
             }
             CloudFrame::ObservationAck {
@@ -1461,6 +1425,7 @@ where
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingObservationKind {
     EffectReceipt,
+    RunnerStopping,
     AssignmentObservation {
         id: u64,
     },
@@ -1493,7 +1458,7 @@ impl BufferedEffect {
         progress: &mut ConnectionProgress,
         connection_event: &Event,
     ) -> Result<Self, ConnectionError> {
-        let (effect_id, assignment_id, run_id, lease_sequence, manager_effect) = match frame {
+        let (effect_id, assignment_id, run_id, manager_effect) = match frame {
             CloudFrame::AssignmentOffer {
                 effect_id,
                 assignment_id,
@@ -1523,7 +1488,6 @@ impl BufferedEffect {
                     effect_id,
                     assignment_id,
                     run_id,
-                    None,
                     AssignmentManagerEffect::Offer(Box::new(offer)),
                 )
             }
@@ -1548,7 +1512,6 @@ impl BufferedEffect {
                     effect_id,
                     assignment_id,
                     run_id,
-                    None,
                     AssignmentManagerEffect::Prepare(prepare),
                 )
             }
@@ -1558,7 +1521,6 @@ impl BufferedEffect {
                 run_id,
                 attempt_id,
                 execution_spec_id,
-                lease,
                 ..
             } => {
                 let start = AssignmentStart {
@@ -1567,13 +1529,11 @@ impl BufferedEffect {
                     run_id: run_id.clone(),
                     attempt_id,
                     execution_spec_id,
-                    lease,
                 };
                 (
                     effect_id,
                     assignment_id,
                     run_id,
-                    None,
                     AssignmentManagerEffect::Start(start),
                 )
             }
@@ -1598,7 +1558,6 @@ impl BufferedEffect {
                     effect_id,
                     assignment_id,
                     run_id,
-                    None,
                     AssignmentManagerEffect::Cancel(cancel),
                 )
             }
@@ -1619,32 +1578,7 @@ impl BufferedEffect {
                     effect_id,
                     assignment_id,
                     run_id,
-                    None,
                     AssignmentManagerEffect::StartAuthorized(authorization),
-                )
-            }
-            CloudFrame::AssignmentLeaseRenewed {
-                effect_id,
-                assignment_id,
-                run_id,
-                attempt_id,
-                lease,
-                ..
-            } => {
-                let lease_sequence = lease.sequence;
-                let renewal = AssignmentRenewal {
-                    effect_id: effect_id.clone(),
-                    assignment_id: assignment_id.clone(),
-                    run_id: run_id.clone(),
-                    attempt_id,
-                    lease,
-                };
-                (
-                    effect_id,
-                    assignment_id,
-                    run_id,
-                    Some(lease_sequence),
-                    AssignmentManagerEffect::Renewal(renewal),
                 )
             }
             CloudFrame::AssignmentRelease {
@@ -1658,7 +1592,6 @@ impl BufferedEffect {
                 effect_id.clone(),
                 assignment_id.clone(),
                 run_id.clone(),
-                None,
                 AssignmentManagerEffect::Release(AssignmentRelease {
                     effect_id,
                     assignment_id,
@@ -1678,7 +1611,6 @@ impl BufferedEffect {
                 effect_id.clone(),
                 assignment_id.clone(),
                 run_id.clone(),
-                None,
                 AssignmentManagerEffect::TriggerDelivery(Box::new(AssignmentTriggerDelivery {
                     effect_id,
                     assignment_id,
@@ -1698,7 +1630,6 @@ impl BufferedEffect {
                 effect_id.clone(),
                 assignment_id.clone(),
                 run_id.clone(),
-                None,
                 AssignmentManagerEffect::RunWaitEvent(Box::new(AssignmentRunWaitEvent {
                     effect_id,
                     assignment_id,
@@ -1718,7 +1649,6 @@ impl BufferedEffect {
                 effect_id.clone(),
                 assignment_id.clone(),
                 run_id.clone(),
-                None,
                 AssignmentManagerEffect::RunControl(Box::new(AssignmentRunControl {
                     effect_id,
                     assignment_id,
@@ -1747,16 +1677,6 @@ impl BufferedEffect {
                 KeyValue::new(telemetry::attribute::RUNNER_BOOT_ID, boot_id.to_owned()),
             ],
         );
-        if let Some(lease_sequence) = lease_sequence {
-            event.set(KeyValue::new(
-                telemetry::attribute::PROTOCOL_LEASE_SEQUENCE,
-                telemetry::integer(lease_sequence),
-            ));
-            event.set(KeyValue::new(
-                telemetry::attribute::LEASE_DISPOSITION,
-                "not_processed",
-            ));
-        }
         progress.effects_received = match progress.incremented(progress.effects_received) {
             Ok(count) => count,
             Err(error) => {
@@ -1770,22 +1690,6 @@ impl BufferedEffect {
             manager_effect: Some(manager_effect),
             event,
         })
-    }
-
-    fn apply_renewal(
-        &mut self,
-        assignment_manager: &Mutex<AssignmentManager>,
-        progress: ConnectionProgress,
-    ) -> Result<(), ConnectionError> {
-        if matches!(
-            self.manager_effect.as_ref(),
-            Some(AssignmentManagerEffect::Renewal(_))
-        ) && let Some(renewal) = self.manager_effect.take()
-        {
-            apply_assignment_manager_effect(assignment_manager, renewal, &self.event)
-                .map_err(|failure| manager_failure_error(progress, failure))?;
-        }
-        Ok(())
     }
 
     fn into_parts(self) -> (String, Option<AssignmentManagerEffect>, Event) {
@@ -1816,7 +1720,6 @@ enum AssignmentManagerEffect {
     Start(AssignmentStart),
     Cancel(AssignmentCancel),
     StartAuthorized(AssignmentStartAuthorization),
-    Renewal(AssignmentRenewal),
     Release(AssignmentRelease),
     TriggerDelivery(Box<AssignmentTriggerDelivery>),
     RunControl(Box<AssignmentRunControl>),
@@ -1826,7 +1729,6 @@ enum AssignmentManagerEffect {
 fn apply_assignment_manager_effect(
     assignment_manager: &Mutex<AssignmentManager>,
     manager_effect: AssignmentManagerEffect,
-    event: &Event,
 ) -> Result<(), AssignmentManagerFailure> {
     let manager_result = {
         let mut manager = assignment_manager
@@ -1842,26 +1744,6 @@ fn apply_assignment_manager_effect(
             AssignmentManagerEffect::StartAuthorized(authorization) => manager
                 .handle_start_authorized(authorization)
                 .map(|()| None),
-            AssignmentManagerEffect::Renewal(renewal) => {
-                let result = manager.handle_renewal(renewal);
-                event.set(KeyValue::new(
-                    telemetry::attribute::LEASE_DECISION_DELAY_MS,
-                    event.elapsed_milliseconds(),
-                ));
-                match result {
-                    Ok(decision) => {
-                        decision.record(event);
-                        Ok(None)
-                    }
-                    Err(failure) => {
-                        event.set(KeyValue::new(
-                            telemetry::attribute::LEASE_DISPOSITION,
-                            "error",
-                        ));
-                        Err(failure)
-                    }
-                }
-            }
             AssignmentManagerEffect::Release(release) => {
                 manager.handle_release(release).map(|_| None)
             }
@@ -1897,7 +1779,6 @@ fn manager_failure_error(
         AssignmentManagerFailure::DecisionCapacity => {
             (ConnectionCause::AssignmentDecisionCapacity, false)
         }
-        AssignmentManagerFailure::LeaseClock => (ConnectionCause::RunnerLeaseClockFailure, true),
     };
     if terminal {
         ConnectionError::terminal(progress, cause)
@@ -2125,14 +2006,7 @@ pub(super) async fn run_promoted(
     candidate: CandidateConnection,
 ) -> Result<ConnectionProgress, ConnectionError> {
     let active_effect_event = dependencies.active_effect_event;
-    let CandidateConnection {
-        socket,
-        progress,
-        inbound_silence_timeout,
-        outbound_send_timeout,
-        protocol_session_id,
-        protocol_order,
-    } = candidate;
+    let CandidateConnection { socket, handshake } = candidate;
     let (writer, reader) = socket.split();
     let result = run_established_inner(
         dependencies,
@@ -2140,13 +2014,7 @@ pub(super) async fn run_promoted(
         next_sequence,
         reader,
         writer,
-        Some((
-            progress,
-            inbound_silence_timeout,
-            outbound_send_timeout,
-            protocol_session_id,
-            protocol_order,
-        )),
+        Some(handshake),
     )
     .await;
     active_effect_event.finish_connection_end(&result);
@@ -2159,7 +2027,7 @@ async fn run_established_inner<R, W>(
     next_sequence: &Sequence,
     mut reader: R,
     mut writer: W,
-    resumed: Option<(ConnectionProgress, Duration, Duration, String, u64)>,
+    resumed: Option<CandidateHandshake>,
 ) -> Result<ConnectionProgress, ConnectionError>
 where
     R: Stream<Item = Result<Message, WebSocketError>> + Unpin,
@@ -2185,27 +2053,20 @@ where
         opening.boot_id,
         connection_attempt,
     );
-    let resumed_transport = resumed.map(
-        |(progress, inbound_timeout, outbound_timeout, session_id, order)| {
-            protocol.session_id = Some(session_id);
-            protocol.order = order;
-            (progress, inbound_timeout, outbound_timeout)
-        },
-    );
     let unacknowledged = ConnectionProgress::unacknowledged();
     let mut welcome_timer = sleeper.sleep(WELCOME_TIMEOUT);
-    let (mut progress, mut inbound_silence_timeout, mut outbound_send_timeout) =
-        if let Some((mut progress, inbound_timeout, outbound_timeout)) = resumed_transport {
-            if progress.opening_acknowledged {
-                progress.complete_handshake(sleeper.now());
-                record_progress(connection_event, progress);
-                if let Some(status) = live_status {
-                    status.connected(frame_source.utc_timestamp().ok());
-                }
-            }
-            (progress, Some(inbound_timeout), Some(outbound_timeout))
+    let (mut progress, mut inbound_silence_timeout, mut outbound_send_timeout, mut stale_opening) =
+        if let Some(handshake) = resumed {
+            protocol.session_id = Some(handshake.protocol_session_id);
+            protocol.order = handshake.protocol_order;
+            (
+                handshake.progress,
+                Some(handshake.inbound_silence_timeout),
+                Some(handshake.outbound_send_timeout),
+                handshake.stale_opening,
+            )
         } else {
-            let opening_hello = std::str::from_utf8(opening.encoded).map_err(|_| {
+            let opening_hello = std::str::from_utf8(&opening.encoded.bytes).map_err(|_| {
                 ConnectionError::terminal(unacknowledged, ConnectionCause::EncodeOpeningHelloUtf8)
             })?;
             write_with_deadline(
@@ -2223,7 +2084,7 @@ where
             progress.runner_text_frames_sent =
                 progress.incremented(progress.runner_text_frames_sent)?;
             record_progress(connection_event, progress);
-            (progress, None, None)
+            (progress, None, None, false)
         };
     let mut inbound_silence_timer = inbound_silence_timeout.map(|timeout| sleeper.sleep(timeout));
     let mut in_flight = VecDeque::<PendingObservation>::new();
@@ -2232,46 +2093,81 @@ where
     let mut awaiting_response = VecDeque::<PendingObservation>::new();
     let mut answered_before_ack = BTreeSet::<String>::new();
     let mut buffered_effect: Option<BufferedEffect> = None;
+    let mut stopping_sent = false;
     let assignment_notification = assignment_manager
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .notification();
 
-    loop {
+    'established: loop {
+        if inbound_silence_timeout.is_some()
+            && progress.opening_acknowledged
+            && !progress.handshake_completed
+        {
+            if stale_opening {
+                // A welcome can arrive before the hello's acknowledgement. Only
+                // after the acknowledgement may the next opening replace its bytes.
+                let cause = ConnectionCause::StaleOpeningHello;
+                close_locally(
+                    &mut writer,
+                    sleeper,
+                    &mut protocol,
+                    CloseCode::Away,
+                    cause.message(),
+                )
+                .await;
+                return Err(ConnectionError::retryable(progress, cause));
+            }
+            progress.complete_handshake(sleeper.now());
+            record_progress(connection_event, progress);
+            if let Some(status) = live_status {
+                status.connected(frame_source.utc_timestamp().ok());
+            }
+        }
         // Register before inspecting manager state so a deferred failure cannot
         // notify between the check and our wait without waking this iteration.
         let notified = assignment_notification.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let (lease_clock_failed, failure_report, deferred_offer_failure) = {
-            let mut assignments = assignment_manager
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let failure = assignments.take_deferred_offer_failure();
-            let failed = assignments.lease_clock_has_failed();
-            let report = assignments.pending_lease_clock_failure_report();
-            (failed, report, failure)
-        };
+        let deferred_offer_failure = assignment_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_deferred_offer_failure();
         if let Some(failure) = deferred_offer_failure {
             return Err(manager_failure_error(progress, failure));
         }
-        if lease_clock_failed {
-            if let Some(effect) = buffered_effect.take() {
-                active_effect_event.finish(
-                    Outcome::Failure,
-                    Some(ConnectionCause::RunnerLeaseClockFailure),
-                );
-                effect.discard(ConnectionCause::RunnerLeaseClockFailure, Outcome::Failure);
-            }
-            if failure_report.is_some() {
-                in_flight.clear();
+        if progress.handshake_completed && !stopping_sent {
+            let stop_at = assignment_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stop_at();
+            if let Some(stop_at) = stop_at {
+                let remaining = stop_at.saturating_duration_since(sleeper.now());
+                if !remaining.is_zero() {
+                    let pending = send_runner_stopping(
+                        &mut writer,
+                        sleeper,
+                        outbound_send_timeout.unwrap_or(WELCOME_TIMEOUT),
+                        config,
+                        frame_source,
+                        &opening,
+                        remaining,
+                        &mut protocol,
+                        &mut progress,
+                        connection_event,
+                    )
+                    .await?;
+                    in_flight.push_back(pending);
+                    assignment_manager
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .stopping_notice_sent();
+                }
+                stopping_sent = true;
             }
         }
         if progress.handshake_completed && in_flight.len() < OBSERVATION_WINDOW {
-            if let Some(effect) = (!lease_clock_failed)
-                .then(|| buffered_effect.take())
-                .flatten()
-            {
+            if let Some(effect) = buffered_effect.take() {
                 let pending = send_effect_receipt(
                     &mut writer,
                     sleeper,
@@ -2296,25 +2192,30 @@ where
                 .filter_map(|pending| match &pending.kind {
                     PendingObservationKind::AssignmentObservation { id }
                     | PendingObservationKind::ArtifactObservation { id, .. } => Some(*id),
-                    PendingObservationKind::EffectReceipt => None,
+                    PendingObservationKind::EffectReceipt
+                    | PendingObservationKind::RunnerStopping => None,
                 })
                 .collect();
-            let available = if failure_report.is_some() {
-                1
-            } else {
-                OBSERVATION_WINDOW - in_flight.len()
-            };
+            let available = OBSERVATION_WINDOW - in_flight.len();
             let pending = assignment_manager
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_observations(&in_flight_ids, available);
+                .read_pending_observations(&in_flight_ids, available)
+                .map_err(|_| {
+                    ConnectionError::terminal(progress, ConnectionCause::ObservationOutboxCapacity)
+                })?;
             if !pending.is_empty() {
                 for observation in pending {
-                    if !assignment_manager
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .claim_observation_for_send(observation.id)
-                    {
+                    let claimed = {
+                        let assignments = assignment_manager
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !stopping_sent && assignments.stop_at().is_some() {
+                            continue 'established;
+                        }
+                        assignments.claim_observation_for_send(observation.id)
+                    };
+                    if !claimed {
                         // A manager event fenced this entry after batch selection.
                         continue;
                     }
@@ -2337,17 +2238,6 @@ where
                 }
                 continue;
             }
-        }
-
-        if assignment_manager
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lease_clock_failure_ready_to_exit()
-        {
-            return Err(ConnectionError::terminal(
-                progress,
-                ConnectionCause::RunnerLeaseClockFailure,
-            ));
         }
 
         let message = if let Some(timer) = inbound_silence_timer.as_mut() {
@@ -2483,34 +2373,28 @@ where
             CloudFrame::Welcome {
                 ping_interval_seconds,
                 pong_timeout_seconds,
-                lease_policy,
                 credential_mode,
                 registration_mode,
+                assignment_answers,
                 ..
             } if inbound_silence_timeout.is_none() => {
                 let policy_result = assignment_manager
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .accept_welcome(&lease_policy);
-                let cause = match policy_result {
-                    Ok(()) => None,
-                    Err(WelcomePolicyFailure::Invalid) => {
-                        Some(ConnectionCause::InvalidExecutionLeasePolicy)
-                    }
-                    Err(WelcomePolicyFailure::Changed) => {
-                        Some(ConnectionCause::ChangedExecutionLeasePolicy)
+                    .accept_welcome(&opening.encoded.held_assignments, &assignment_answers);
+                stale_opening = match policy_result {
+                    Ok(stale_opening) => stale_opening,
+                    Err(failure) => {
+                        return Err(protocol_violation(
+                            &mut writer,
+                            sleeper,
+                            &mut protocol,
+                            progress,
+                            failure.into(),
+                        )
+                        .await);
                     }
                 };
-                if let Some(cause) = cause {
-                    return Err(protocol_violation(
-                        &mut writer,
-                        sleeper,
-                        &mut protocol,
-                        progress,
-                        cause,
-                    )
-                    .await);
-                }
                 if let Some(cell) = credential_mode_cell {
                     cell.learn(credential_mode.map(Into::into));
                 }
@@ -2520,6 +2404,13 @@ where
             }
             CloudFrame::RegistrationMode { mode, .. } if inbound_silence_timeout.is_some() => {
                 dependencies.learn_registration_mode(Some(mode));
+            }
+            CloudFrame::AuthorityWithdrawn { .. } if inbound_silence_timeout.is_some() => {
+                assignment_manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .begin_authority_shutdown()
+                    .map_err(|failure| manager_failure_error(progress, failure))?;
             }
             CloudFrame::ObservationAck {
                 acknowledged_message_id,
@@ -2549,12 +2440,19 @@ where
                 if acknowledged_message_id != pending.message_id
                     || acknowledged_sequence != pending.sequence
                 {
+                    let cause = if pending.kind == PendingObservationKind::RunnerStopping
+                        || (stopping_sent && acknowledged_sequence == opening.sequence)
+                    {
+                        ConnectionCause::UnexpectedObservationAcknowledgement
+                    } else {
+                        ConnectionCause::MismatchedEffectAcknowledgement
+                    };
                     return Err(protocol_violation(
                         &mut writer,
                         sleeper,
                         &mut protocol,
                         progress,
-                        ConnectionCause::MismatchedEffectAcknowledgement,
+                        cause,
                     )
                     .await);
                 }
@@ -2577,6 +2475,7 @@ where
                     awaiting_response.push_back(pending);
                 }
                 match kind {
+                    PendingObservationKind::RunnerStopping => {}
                     PendingObservationKind::EffectReceipt => {
                         progress.effect_acknowledgements_confirmed = match progress
                             .incremented(progress.effect_acknowledgements_confirmed)
@@ -2660,7 +2559,6 @@ where
             | effect @ CloudFrame::AssignmentStart { .. }
             | effect @ CloudFrame::AssignmentCancel { .. }
             | effect @ CloudFrame::ExecutionStartAuthorized { .. }
-            | effect @ CloudFrame::AssignmentLeaseRenewed { .. }
             | effect @ CloudFrame::AssignmentRelease { .. }
             | effect @ CloudFrame::TriggerDelivery { .. }
             | effect @ CloudFrame::RunWaitEvent { .. }
@@ -2676,7 +2574,7 @@ where
                 {
                     cell.learn(credential_mode.map(Into::into));
                 }
-                let mut received = BufferedEffect::received(
+                let received = BufferedEffect::received(
                     recorder,
                     config,
                     opening.boot_id,
@@ -2711,10 +2609,6 @@ where
                     ));
                 }
                 active_effect_event.start(received.event.clone());
-                // Renewal authority is a local deadline decision, so it must not wait for an
-                // effect-receipt window slot or an outbound write. Exact redelivery remains
-                // idempotent when the subsequent transport receipt is lost.
-                received.apply_renewal(assignment_manager, progress)?;
                 buffered_effect = Some(received);
             }
             _ => {
@@ -2726,16 +2620,6 @@ where
                     ConnectionCause::UnexpectedGatewayFrame,
                 )
                 .await);
-            }
-        }
-        if inbound_silence_timeout.is_some()
-            && progress.opening_acknowledged
-            && !progress.handshake_completed
-        {
-            progress.complete_handshake(sleeper.now());
-            record_progress(connection_event, progress);
-            if let Some(status) = live_status {
-                status.connected(frame_source.utc_timestamp().ok());
             }
         }
         inbound_silence_timer = inbound_silence_timeout.map(|timeout| sleeper.sleep(timeout));
@@ -2858,7 +2742,7 @@ where
     drop(emission);
 
     if let Some(manager_effect) = pending_manager_effect {
-        apply_assignment_manager_effect(assignment_manager, manager_effect, &event)
+        apply_assignment_manager_effect(assignment_manager, manager_effect)
             .map_err(|failure| manager_failure_error(*progress, failure))?;
     }
     Ok(pending)
@@ -2886,6 +2770,65 @@ fn next_envelope(
         boot_id: boot_id.to_owned(),
         sequence,
         sent_at,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the notice uses the opening hello's envelope and the established transport's deadline and telemetry"
+)]
+async fn send_runner_stopping<W>(
+    writer: &mut W,
+    sleeper: &dyn Sleeper,
+    outbound_send_timeout: Duration,
+    config: &Config,
+    frame_source: &dyn FrameSource,
+    opening: &OpeningHello<'_>,
+    remaining: Duration,
+    protocol: &mut ProtocolLog<'_>,
+    progress: &mut ConnectionProgress,
+    connection_event: &Event,
+) -> Result<PendingObservation, ConnectionError>
+where
+    W: Sink<Message, Error = WebSocketError> + Unpin,
+{
+    let sent_at = frame_source.utc_timestamp().map_err(|_| {
+        ConnectionError::terminal(*progress, ConnectionCause::FormatCurrentTimestamp)
+    })?;
+    let message_id = frame_source.public_id("rmsg_");
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    let encode_failed =
+        || ConnectionError::terminal(*progress, ConnectionCause::EncodeRunnerStopping);
+    // The notice is scoped to this connection and uses no durable sequence.
+    let frame = RunnerFrame::RunnerStopping {
+        envelope: RunnerEnvelope {
+            message_id: message_id.clone(),
+            runner_id: config.credential().runner_id().to_owned(),
+            boot_id: opening.boot_id.to_owned(),
+            sequence: opening.sequence,
+            sent_at,
+        },
+        stop_within_seconds: u16::try_from(seconds).map_err(|_| encode_failed())?,
+    };
+    let encoded = encode_runner_frame(&frame).map_err(|_| encode_failed())?;
+    let encoded = String::from_utf8(encoded).map_err(|_| encode_failed())?;
+    write_with_deadline(
+        writer.send(Message::Text(encoded.into())),
+        sleeper,
+        outbound_send_timeout,
+        protocol,
+        *progress,
+        ConnectionCause::SendRunnerStopping,
+        "outbound_send",
+    )
+    .await?;
+    protocol.runner_text(&frame);
+    progress.runner_text_frames_sent = progress.incremented(progress.runner_text_frames_sent)?;
+    record_progress(connection_event, *progress);
+    Ok(PendingObservation {
+        message_id,
+        sequence: opening.sequence,
+        kind: PendingObservationKind::RunnerStopping,
     })
 }
 
@@ -2957,11 +2900,17 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain_observation_frame(
             pending.id,
-            RetainedObservationFrame {
+            &pending.observation,
+            &RetainedObservationFrame {
                 envelope: envelope.clone(),
                 encoded: std::sync::Arc::clone(&encoded),
             },
-        );
+        )
+        .map_err(|_| {
+            // This sequence has already been allocated. End the boot if the frame
+            // cannot be retained so a later session cannot send past that gap.
+            ConnectionError::terminal(*progress, ConnectionCause::ObservationOutboxCapacity)
+        })?;
     write_with_deadline(
         writer.send(Message::Text(encoded.as_ref().into())),
         sleeper,
@@ -3060,6 +3009,10 @@ where
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the opening envelope and its payload are encoded together"
+)]
 pub(crate) fn opening_hello(
     frame_source: &dyn FrameSource,
     runner_id: &str,
@@ -3068,14 +3021,15 @@ pub(crate) fn opening_hello(
     sequence: u64,
     runner_version: &str,
     credential_mode: bool,
-) -> Result<Vec<u8>, ConnectionError> {
+    held_assignments: Vec<HeldAssignmentEntry>,
+) -> Result<EncodedOpeningHello, ConnectionError> {
     let sent_at = frame_source.utc_timestamp().map_err(|_| {
         ConnectionError::terminal(
             ConnectionProgress::unacknowledged(),
             ConnectionCause::FormatOpeningHelloTimestamp,
         )
     })?;
-    encode_runner_frame(&RunnerFrame::Hello {
+    let bytes = encode_runner_frame(&RunnerFrame::Hello {
         envelope: RunnerEnvelope {
             message_id,
             runner_id: runner_id.to_owned(),
@@ -3084,6 +3038,7 @@ pub(crate) fn opening_hello(
             sent_at,
         },
         runner_version: runner_version.to_owned(),
+        held_assignments: held_assignments.clone(),
         tree_execution: true,
         // It adopts a retained tree run on a continuation offer.
         tree_continuation: true,
@@ -3109,6 +3064,10 @@ pub(crate) fn opening_hello(
             ConnectionProgress::unacknowledged(),
             ConnectionCause::EncodeOpeningHello,
         )
+    })?;
+    Ok(EncodedOpeningHello {
+        bytes,
+        held_assignments,
     })
 }
 
@@ -3118,9 +3077,8 @@ mod tests {
     use std::fs::{self, File};
     use std::path::PathBuf;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use base64::Engine as _;
@@ -3139,10 +3097,10 @@ mod tests {
 
     use super::{
         ActiveEffectEvent, ConnectionCause, ConnectionDependencies, ConnectionError,
-        ConnectionProgress, FailureKind, FrameSource, OBSERVATION_WINDOW, OpeningHello,
-        PendingObservation, PendingObservationKind, ProtocolLog, RUNNER_PROTOCOL_EVENT_NAME,
-        close_locally, close_outcome, handle_artifact_cloud_response, opening_hello, run,
-        run_established,
+        ConnectionProgress, EncodedOpeningHello, FailureKind, FrameSource, OBSERVATION_WINDOW,
+        OpeningHello, PendingObservation, PendingObservationKind, ProtocolLog,
+        RUNNER_PROTOCOL_EVENT_NAME, close_locally, close_outcome, handle_artifact_cloud_response,
+        opening_hello, run, run_established,
     };
     use crate::agent_login::mode::CredentialModeCell;
     use crate::control_protocol::CredentialMode;
@@ -3153,10 +3111,9 @@ mod tests {
     use crate::service::assignment::{
         ArtifactRequestKind, AssignmentManager, AssignmentOffer, AssignmentRootPreparer,
         test_support::{
-            artifact_delivery, enqueue_finalization_terminal, enqueue_lease_clock_failure_report,
-            enqueue_transitions, hold_lease_time, install_root_preparer,
-            install_running_renewal_fixture, manager as manager_fixture, manager_with_dependencies,
-            observation_retained, preparation_expires_at, request_lease_renewal,
+            artifact_delivery, enqueue_finalization_terminal, enqueue_transitions,
+            install_root_preparer, manager as manager_fixture, manager_with_dependencies,
+            observation_retained, preparation_expires_at, report_fixture_terminal,
         },
     };
     use crate::service::config::Config;
@@ -3168,18 +3125,18 @@ mod tests {
         ConfigFixture, DeterminismTranscript, ScriptedInbound, ScriptedReader, SleepRelease,
         accept_fixture_socket, accept_opened_fixture_socket, assignment_offer,
         assignment_offer_with_credential_mode, controlled_sleeper, deterministic_frame_source,
-        effect_acknowledgement, expect_close_frame, expect_opening_hello, fixture_lease_clock,
-        fixture_listener, fixture_sleeper, observation_acknowledgement,
-        offer_assignment_after_handshake, scripted_duplex, sleep_request,
-        tree_fixture::offer_frame, welcome, welcome_with_credential_mode,
+        effect_acknowledgement, expect_close_frame, expect_opening_hello, fixture_listener,
+        fixture_sleeper, observation_acknowledgement, offer_assignment_after_handshake,
+        scripted_duplex, sleep_request, tree_fixture::offer_frame, welcome,
+        welcome_with_assignment_answers, welcome_with_credential_mode,
         welcome_with_registration_mode, with_watchdog,
     };
     use crate::service::workspace::{AssignmentRoot, AssignmentRootCreationError};
     use crate::service::{Sequence, Sleeper};
     use crate::telemetry::{Event, Outcome, Recorder, TestCapture, test_recorder};
     use useful_runner_protocol::{
-        AssignmentDecline, CloudFrame, ExecutionSpecInvalidReason, RegistrationMode,
-        RunnerEnvelope, RunnerFrame, RunnerUnableReason, decode_cloud_frame,
+        AssignmentDecline, ExecutionSpecInvalidReason, RegistrationMode, RunnerEnvelope,
+        RunnerFrame, RunnerUnableReason,
     };
 
     const BOOT_ID: &str = "rbt_01k0z6r1w8f4jy2m7q9v3x5abe";
@@ -3217,7 +3174,7 @@ mod tests {
         active_effect_event: ActiveEffectEvent,
         assignment_manager: Mutex<AssignmentManager>,
         sleep_requests: Option<mpsc::UnboundedReceiver<(Duration, SleepRelease)>>,
-        opening: Vec<u8>,
+        opening: EncodedOpeningHello,
     }
 
     struct DeferredFailureOnIdle<'a> {
@@ -3254,7 +3211,7 @@ mod tests {
 
         fn with_endpoint(endpoint: &str) -> Self {
             let config = test_config(endpoint);
-            let manager = manager_fixture(&config, BOOT_ID.to_owned(), fixture_lease_clock());
+            let manager = manager_fixture(&config, BOOT_ID.to_owned());
             Self::serving(config, manager)
         }
 
@@ -3559,78 +3516,6 @@ mod tests {
                 self.flushes += 1;
                 Poll::Ready(Ok(()))
             }
-        }
-
-        fn poll_close(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct EffectSendGate {
-        blocked: Notify,
-        released: AtomicBool,
-        waker: Mutex<Option<Waker>>,
-    }
-
-    impl EffectSendGate {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                blocked: Notify::new(),
-                released: AtomicBool::new(false),
-                waker: Mutex::new(None),
-            })
-        }
-
-        async fn wait_until_blocked(&self) {
-            self.blocked.notified().await;
-        }
-
-        fn release(&self) {
-            self.released.store(true, Ordering::Release);
-            if let Some(waker) = self.waker.lock().expect("effect send gate poisoned").take() {
-                waker.wake();
-            }
-        }
-    }
-
-    struct GatedEffectWriter {
-        gate: Arc<EffectSendGate>,
-    }
-
-    impl Sink<Message> for GatedEffectWriter {
-        type Error = WebSocketError;
-
-        fn poll_ready(
-            self: Pin<&mut Self>,
-            context: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            if self.gate.released.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            *self.gate.waker.lock().expect("effect send gate poisoned") =
-                Some(context.waker().clone());
-            if self.gate.released.load(Ordering::Acquire) {
-                Poll::Ready(Ok(()))
-            } else {
-                self.gate.blocked.notify_one();
-                Poll::Pending
-            }
-        }
-
-        fn start_send(self: Pin<&mut Self>, _message: Message) -> Result<(), Self::Error> {
-            Ok(())
-        }
-
-        // This gate models ready-state pressure only; keeping its inert flush and close beside
-        // that model is clearer than coupling it to the separate multi-point writer fixture.
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
         }
 
         fn poll_close(
@@ -4030,185 +3915,6 @@ mod tests {
         assert_eq!(next_sequence, 35);
     }
 
-    fn offered_assignment() -> AssignmentOffer {
-        let Message::Text(raw) = assignment_offer() else {
-            panic!("assignment offer fixture must be text");
-        };
-        let CloudFrame::AssignmentOffer {
-            effect_id,
-            assignment_id,
-            run_id,
-            project_id,
-            attempt_id,
-            attempt_number,
-            execution_spec,
-            ..
-        } = decode_cloud_frame(raw.as_bytes()).expect("decode assignment offer fixture")
-        else {
-            panic!("assignment offer fixture decoded as another frame");
-        };
-        AssignmentOffer {
-            effect_id,
-            assignment_id,
-            run_id,
-            project_id,
-            attempt_id,
-            attempt_number,
-            execution_spec: *execution_spec,
-            continuation: None,
-            handover: None,
-            credential_mode: None,
-        }
-    }
-
-    fn renewal_effect_document(offered: &AssignmentOffer) -> String {
-        json!({
-            "protocolVersion": 1,
-            "direction": "cloud_to_runner",
-            "messageId": "cmsg_01k0z6r1w8f4jy2m7q9v3x5abz",
-            "sentAt": "2026-07-23T00:04:37Z",
-            "type": "assignment_lease_renewed",
-            "payloadVersion": 1,
-            "payload": {
-                "effectId": "eff_01k0z6r1w8f4jy2m7q9v3x5abz",
-                "assignmentId": offered.assignment_id,
-                "runId": offered.run_id,
-                "attemptId": offered.attempt_id,
-                "lease": { "leaseSequence": 2 }
-            }
-        })
-        .to_string()
-    }
-
-    fn renewal_effect(offered: &AssignmentOffer) -> CloudFrame {
-        decode_cloud_frame(renewal_effect_document(offered).as_bytes())
-            .expect("decode renewal effect fixture")
-    }
-
-    #[tokio::test]
-    async fn renewal_is_applied_before_a_full_observation_window_drains() {
-        let context = EstablishedTestContext::new();
-        let offered = offered_assignment();
-        let mut timing = install_running_renewal_fixture(
-            &mut context.assignment_manager.lock().unwrap(),
-            offered.clone(),
-        );
-        let execution = timing.start_execution_supervisor().await;
-        enqueue_transitions(&context.assignment_manager.lock().unwrap(), 40);
-        let mut next_sequence = 2;
-        let (inbound, mut outbound, established) =
-            established_fixture(&context, &mut next_sequence);
-        let peer = async {
-            let _window = open_and_fill_observation_window(&inbound, &mut outbound).await;
-            inbound.send(Message::Text(renewal_effect_document(&offered).into()));
-            inbound.send(Message::Ping(b"renewal-received".to_vec().into()));
-            assert!(matches!(
-                with_watchdog(outbound.recv())
-                    .await
-                    .expect("renewal synchronization pong timed out")
-                    .expect("renewal synchronization pong missing"),
-                Message::Pong(payload) if payload.as_ref() == b"renewal-received"
-            ));
-            assert_eq!(timing.authority_sequence(), 2);
-            timing.wait_until_execution_observes_renewal().await;
-            timing.advance(Duration::from_secs(2));
-            assert!(!timing.cancellation_started());
-            assert!(timing.cancellation_headroom() > Some(Duration::from_secs(100)));
-            execution.complete().await;
-            inbound.send(Message::Close(None));
-        };
-
-        let (result, ()) = with_watchdog(async { tokio::join!(established, peer) })
-            .await
-            .expect("full-window renewal fixture timed out");
-        result.expect("full-window renewal connection failed");
-        context
-            .active_effect_event
-            .finish(Outcome::Disconnected, None);
-        let event = context.capture.event("runner.effect_acknowledgement");
-        assert_eq!(event["um.lease.disposition"], "applied");
-        assert_eq!(event["um.lease.request_age_ms"], 238_333);
-        assert_eq!(event["um.lease.cancellation_headroom_ms"], 1_000);
-    }
-
-    #[tokio::test]
-    async fn renewal_is_applied_before_effect_receipt_backpressure() {
-        let context = EstablishedTestContext::new();
-        let offered = offered_assignment();
-        let timing = install_running_renewal_fixture(
-            &mut context.assignment_manager.lock().unwrap(),
-            offered.clone(),
-        );
-        let sleeper = fixture_sleeper();
-        let mut progress = ConnectionProgress::unacknowledged();
-        progress.complete_handshake(sleeper.now());
-        let mut effect = super::BufferedEffect::received(
-            context.recorder.as_ref(),
-            &context.config,
-            BOOT_ID,
-            renewal_effect(&offered),
-            &mut progress,
-            &context.connection_event,
-        )
-        .expect("receive renewal effect");
-        let effect_event = effect.event.clone();
-        effect
-            .apply_renewal(&context.assignment_manager, progress)
-            .expect("apply received renewal");
-        let gate = EffectSendGate::new();
-        let mut writer = GatedEffectWriter {
-            gate: Arc::clone(&gate),
-        };
-        let sequence = Sequence::new(2);
-        let mut protocol = super::ProtocolLog::new(
-            context.recorder.as_ref(),
-            context.config.credential().runner_id(),
-            BOOT_ID,
-            1,
-        );
-        let send = super::send_effect_receipt(
-            &mut writer,
-            sleeper.as_ref(),
-            Duration::from_secs(10),
-            &context.config,
-            context.frame_source.as_ref(),
-            BOOT_ID,
-            &sequence,
-            &mut protocol,
-            &mut progress,
-            &context.connection_event,
-            &context.assignment_manager,
-            effect,
-        );
-        let observe_delay = async {
-            gate.wait_until_blocked().await;
-            assert_eq!(
-                timing.authority_sequence(),
-                2,
-                "outbound receipt pressure delayed the local renewal decision"
-            );
-            timing.advance(Duration::from_secs(2));
-            assert!(!timing.cancellation_started());
-            assert!(
-                timing.cancellation_headroom() > Some(Duration::from_secs(100)),
-                "renewed authority did not remain positive past the old cancellation boundary"
-            );
-            gate.release();
-        };
-
-        let (pending, ()) = with_watchdog(async { tokio::join!(send, observe_delay) })
-            .await
-            .expect("controlled renewal delivery timed out");
-        let pending = pending.expect("send renewal effect receipt");
-        assert_eq!(pending.kind, PendingObservationKind::EffectReceipt);
-        effect_event.finish(Outcome::Disconnected);
-        let event = context.capture.event("runner.effect_acknowledgement");
-        assert_eq!(event["um.lease.disposition"], "applied");
-        assert_eq!(event["um.lease.request_age_ms"], 238_333);
-        assert_eq!(event["um.lease.cancellation_headroom_ms"], 1_000);
-        assert!(event["um.lease.decision_delay_ms"].as_u64().is_some());
-    }
-
     #[tokio::test]
     async fn unknown_cancellation_emits_only_a_transport_receipt() {
         let context = EstablishedTestContext::new();
@@ -4332,82 +4038,6 @@ mod tests {
             "eff_01k0z6r1w8f4jy2m7q9v3x5acr",
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn renewal_receipt_success_does_not_claim_authority_was_applied() {
-        let context =
-            EstablishedTestContext::with_endpoint("ws://127.0.0.1:9444/v1/runner/connect");
-        let mut next_sequence = 2;
-        let (inbound, mut outbound, established) =
-            established_fixture(&context, &mut next_sequence);
-        let peer = async {
-            outbound.recv().await.unwrap();
-            inbound.send(welcome());
-            inbound.send(observation_acknowledgement(OPENING_MESSAGE_ID, 1));
-            inbound.send(Message::Text(
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../tests/fixtures/runner-protocol/v1/valid/cloud-assignment-lease-renewed.json"
-                ))
-                .into(),
-            ));
-            let receipt = outbound.recv().await.unwrap();
-            let receipt: serde_json::Value =
-                serde_json::from_str(receipt.to_text().unwrap()).unwrap();
-            assert_eq!(receipt["type"], "effect_acknowledged");
-            inbound.send(observation_acknowledgement(
-                receipt["messageId"].as_str().unwrap(),
-                receipt["sequence"].as_u64().unwrap(),
-            ));
-            inbound.send(Message::Close(None));
-        };
-        let (result, ()) = with_watchdog(async { tokio::join!(established, peer) })
-            .await
-            .unwrap();
-        result.unwrap();
-        let event = context.capture.event("runner.effect_acknowledgement");
-        assert_eq!(event["um.outcome"], "success");
-        assert_eq!(event["um.lease.disposition"], "unknown_assignment");
-        assert!(event["um.lease.decision_delay_ms"].as_u64().is_some());
-        assert!(event.get("um.lease.cancellation_headroom_ms").is_none());
-    }
-
-    #[tokio::test]
-    async fn lease_clock_failure_records_the_buffered_effect_before_terminal_reporting() {
-        let context = full_observation_window_context();
-        let mut next_sequence = 2;
-        let (inbound, mut outbound, established) =
-            established_fixture(&context, &mut next_sequence);
-        let peer = async {
-            buffer_assignment_offer(&inbound, &mut outbound).await;
-            enqueue_lease_clock_failure_report(&mut context.assignment_manager.lock().unwrap());
-
-            let terminal = with_watchdog(outbound.recv())
-                .await
-                .expect("lease clock failure report timed out")
-                .expect("lease clock failure report missing");
-            let Message::Text(terminal) = terminal else {
-                panic!("lease clock failure report was not text");
-            };
-            let terminal: serde_json::Value =
-                serde_json::from_str(&terminal).expect("decode lease clock failure report");
-            assert_eq!(terminal["type"], "execution_aborted");
-        };
-
-        let (result, ()) = with_watchdog(async { tokio::join!(established, peer) })
-            .await
-            .expect("lease clock failure reporting fixture timed out");
-        let error = result.expect_err("lease clock failure must end the connection");
-        assert_eq!(
-            error.connection_cause(),
-            ConnectionCause::RunnerLeaseClockFailure
-        );
-        assert!(error.is_terminal());
-        assert_eq!(error.progress.effects_received, 1);
-        let effect = context.capture.event("runner.effect_acknowledgement");
-        assert_eq!(effect["um.outcome"], "failure");
-        assert_eq!(effect["error.type"], "runner_lease_clock_failure");
     }
 
     #[tokio::test]
@@ -4699,6 +4329,355 @@ mod tests {
             "unacknowledged replay must preserve its durable boot sequence"
         );
         assert_eq!(next_sequence, 4, "exact replay must not consume a sequence");
+    }
+
+    #[tokio::test]
+    async fn reconnect_replaces_stale_hello_without_backoff_after_acknowledgement() {
+        use crate::service::assignment::test_support::install_running_fixture;
+        use crate::service::test_support::{
+            ScriptedConnector, controlled_shutdown, scripted_connector, welcome_continuing_hello,
+        };
+        use crate::service::{
+            Backoff, ConnectionAttempt, ConnectionFuture, Connector, JoinKeyMode,
+            fixture_loop_dependencies, run_connection_loop_with_filesystem,
+        };
+
+        struct OfflineCompletion {
+            connector: ScriptedConnector,
+            offer: AssignmentOffer,
+        }
+
+        impl Connector for OfflineCompletion {
+            fn connect<'a>(&'a self, attempt: ConnectionAttempt<'a>) -> ConnectionFuture<'a> {
+                Box::pin(async move {
+                    let assignments = attempt.dependencies.assignment_manager;
+                    let holds_run = !attempt.opening.encoded.held_assignments.is_empty();
+                    if attempt.opening.sequence == 1 {
+                        install_running_fixture(
+                            &mut assignments.lock().unwrap(),
+                            self.offer.clone(),
+                        );
+                    }
+                    let result = self.connector.connect(attempt).await;
+                    if holds_run
+                        && result
+                            .as_ref()
+                            .is_ok_and(|progress| !progress.opening_acknowledged)
+                    {
+                        let mut assignments = assignments.lock().unwrap();
+                        assignments
+                            .finish_running_fixture_without_report(&self.offer.assignment_id);
+                        assert!(assignments.held_assignments().is_empty());
+                        assert!(
+                            assignments
+                                .pending_observations(&BTreeSet::new(), 10)
+                                .is_empty()
+                        );
+                    }
+                    result
+                })
+            }
+        }
+
+        let frame = assignment_offer();
+        let super::CloudFrame::AssignmentOffer {
+            effect_id,
+            assignment_id,
+            run_id,
+            project_id,
+            attempt_id,
+            attempt_number,
+            execution_spec,
+            continuation,
+            handover,
+            credential_mode,
+            ..
+        } = super::decode_cloud_frame(frame.to_text().unwrap().as_bytes()).unwrap()
+        else {
+            panic!("expected fixture assignment offer");
+        };
+        let offer = AssignmentOffer {
+            effect_id,
+            assignment_id,
+            run_id,
+            project_id,
+            attempt_id,
+            attempt_number,
+            execution_spec: *execution_spec,
+            continuation,
+            handover,
+            credential_mode: credential_mode.map(Into::into),
+        };
+        let config = test_config("wss://gateway.example.test/v1/runner/connect");
+        let (sleeper, mut sleeps) = controlled_sleeper();
+        let (recorder, _capture) = test_recorder(BOOT_ID);
+        let dependencies = fixture_loop_dependencies(
+            config.cloned_config(),
+            deterministic_frame_source(),
+            sleeper,
+            recorder,
+            None,
+        )
+        .unwrap();
+        let (mut shutdown, stop) = controlled_shutdown();
+        let (connector, mut attempts) = scripted_connector(DeterminismTranscript::default());
+        let connector = OfflineCompletion { connector, offer };
+        let service = run_connection_loop_with_filesystem(
+            dependencies,
+            &connector,
+            Backoff::with_fixed_unit(0.125),
+            shutdown.as_mut(),
+            crate::service::workspace::WorkspaceFilesystem::testing(),
+            JoinKeyMode::None,
+        );
+
+        let peer = async {
+            let mut first = attempts.recv().await.unwrap();
+            let hello = first.outbound.recv().await.unwrap();
+            let hello: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+            first.inbound.send(welcome());
+            first.inbound.send(observation_acknowledgement(
+                hello["messageId"].as_str().unwrap(),
+                hello["sequence"].as_u64().unwrap(),
+            ));
+            first.inbound.send(Message::Close(None));
+            sleep_request(&mut sleeps, Duration::from_millis(125))
+                .await
+                .release();
+
+            let mut second = attempts.recv().await.unwrap();
+            let retained = second.outbound.recv().await.unwrap();
+            let hello: serde_json::Value =
+                serde_json::from_str(retained.to_text().unwrap()).unwrap();
+            assert_eq!(
+                hello["payload"]["heldAssignments"],
+                json!([{
+                    "assignmentId": connector.offer.assignment_id,
+                    "state": "running",
+                }])
+            );
+            second.inbound.send(Message::Close(None));
+            sleep_request(&mut sleeps, Duration::from_millis(250))
+                .await
+                .release();
+
+            let mut replay = attempts.recv().await.unwrap();
+            assert_eq!(replay.outbound.recv().await.unwrap(), retained);
+            replay.inbound.send(welcome_continuing_hello(&hello, 2));
+            replay
+                .inbound
+                .send(Message::Ping(b"before-ack".to_vec().into()));
+            assert_eq!(
+                replay.outbound.recv().await,
+                Some(Message::Pong(b"before-ack".to_vec().into())),
+                "the runner closed before the hello was acknowledged",
+            );
+            replay.inbound.send(observation_acknowledgement(
+                hello["messageId"].as_str().unwrap(),
+                hello["sequence"].as_u64().unwrap(),
+            ));
+            replay
+                .inbound
+                .send(Message::Ping(b"after-ack".to_vec().into()));
+            let last_frame = replay.outbound.recv().await;
+            assert!(
+                matches!(last_frame, Some(Message::Close(_)) | None),
+                "the runner kept the stale session open after the acknowledgement: {last_frame:?}",
+            );
+
+            let mut fresh = tokio::select! {
+                fresh = attempts.recv() => fresh.unwrap(),
+                _ = sleep_request(&mut sleeps, Duration::from_millis(500)) => {
+                    panic!("stale hello reconnect used backoff");
+                }
+            };
+            let updated = fresh.outbound.recv().await.unwrap();
+            let updated: serde_json::Value =
+                serde_json::from_str(updated.to_text().unwrap()).unwrap();
+            assert_ne!(updated["messageId"], hello["messageId"]);
+            assert_eq!(updated["sequence"], hello["sequence"].as_u64().unwrap() + 1);
+            assert_eq!(updated["payload"]["heldAssignments"], json!([]));
+            stop.notify_one();
+        };
+        let (result, ()) = with_watchdog(async { tokio::join!(service, peer) })
+            .await
+            .expect("runner did not immediately reconnect with a fresh hello");
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_reconciles_running_and_finished_assignments_before_reporting() {
+        use crate::service::source::test_support::fixture_source_broker;
+        use crate::service::test_support::tree_fixture::{
+            Fixture, TREE_DIGEST, TREE_FILES, fixture_sourced, other_offer,
+        };
+
+        let Fixture {
+            _temporary,
+            manager,
+            offer: running,
+            ..
+        } = fixture_sourced(
+            TREE_DIGEST,
+            "cancellable",
+            "null",
+            &[],
+            None,
+            |dependencies| dependencies,
+            fixture_source_broker,
+            TREE_FILES,
+        );
+        let finished = other_offer(&running, '6');
+        let context = EstablishedTestContext::with_manager(manager);
+        let expires_at = preparation_expires_at(&context.assignment_manager.lock().unwrap());
+        let mut next_sequence = 2;
+        let (inbound, outbound, session) = established_fixture(&context, &mut next_sequence);
+        let mut gateway = ScriptedGateway {
+            inbound,
+            outbound,
+            frames: Vec::new(),
+        };
+        let peer = async {
+            gateway.open().await;
+            gateway
+                .admit(
+                    &running,
+                    [
+                        "eff_01k0z6r1w8f4jy2m7q9v3x5acz",
+                        "eff_01k0z6r1w8f4jy2m7q9v3x5abh",
+                        "eff_01k0z6r1w8f4jy2m7q9v3x5abk",
+                    ],
+                    &expires_at,
+                )
+                .await;
+            gateway
+                .until(|frame| frame_of(frame, "execution_started", &running))
+                .await;
+            gateway.inbound.send(Message::Close(None));
+        };
+        let (result, ()) = with_watchdog(async { tokio::join!(session, peer) })
+            .await
+            .expect("initial session timed out");
+        result.expect("initial session failed");
+        report_fixture_terminal(&mut context.assignment_manager.lock().unwrap(), &finished);
+
+        for running_answer in [None, Some("continue"), Some("stop")] {
+            let sequence = next_sequence;
+            next_sequence += 1;
+            let message_id = context.frame_source.public_id("rmsg_");
+            let opening = opening_hello(
+                context.frame_source.as_ref(),
+                context.config.credential().runner_id(),
+                BOOT_ID,
+                message_id.clone(),
+                sequence,
+                crate::telemetry::TEST_SERVICE_VERSION,
+                true,
+                context
+                    .assignment_manager
+                    .lock()
+                    .unwrap()
+                    .held_assignments(),
+            )
+            .unwrap();
+            let (inbound, reader, writer, outbound) =
+                scripted_duplex(DeterminismTranscript::default());
+            let session = run_established(
+                context.dependencies(),
+                OpeningHello {
+                    boot_id: BOOT_ID,
+                    encoded: &opening,
+                    message_id: &message_id,
+                    sequence,
+                },
+                &mut next_sequence,
+                reader,
+                writer,
+            );
+            let mut gateway = ScriptedGateway {
+                inbound,
+                outbound,
+                frames: Vec::new(),
+            };
+            let peer = async {
+                let hello = gateway
+                    .outbound
+                    .recv()
+                    .await
+                    .expect("reconnect hello missing");
+                let hello: serde_json::Value =
+                    serde_json::from_str(hello.to_text().unwrap()).unwrap();
+                let mut listed = vec![json!({
+                    "assignmentId": running.assignment_id, "state": "running"
+                })];
+                if running_answer != Some("stop") {
+                    listed.push(json!({
+                        "assignmentId": finished.assignment_id, "state": "finished"
+                    }));
+                }
+                assert_eq!(hello["payload"]["heldAssignments"], json!(listed));
+                let answer = |offer: &AssignmentOffer, answer| json!({ "assignmentId": offer.assignment_id, "answer": answer });
+                let mut answers = vec![answer(&running, running_answer.unwrap_or("stop"))];
+                if running_answer == Some("continue") {
+                    answers.push(answer(&finished, "continue"));
+                }
+                gateway
+                    .inbound
+                    .send(welcome_with_assignment_answers(json!(answers)));
+                if running_answer.is_none() {
+                    let close = gateway
+                        .outbound
+                        .recv()
+                        .await
+                        .expect("protocol close missing");
+                    assert!(matches!(
+                        close,
+                        Message::Close(Some(close)) if close.code == CloseCode::Protocol
+                    ));
+                    return;
+                }
+                gateway
+                    .inbound
+                    .send(observation_acknowledgement(&message_id, sequence));
+                if running_answer == Some("continue") {
+                    gateway
+                        .until(|frame| frame_of(frame, "execution_finished", &finished))
+                        .await;
+                    gateway.inbound.send(Message::Ping(Vec::new().into()));
+                    assert_eq!(
+                        gateway.outbound.recv().await,
+                        Some(Message::Pong(Vec::new().into()))
+                    );
+                } else {
+                    let retained = gateway
+                        .until(|frame| frame_of(frame, "workspace_retention_report", &running))
+                        .await;
+                    assert_eq!(retained["payload"]["state"], "retained");
+                    assert!(
+                        std::path::Path::new(
+                            retained["payload"]["executionRoot"].as_str().unwrap()
+                        )
+                        .is_dir()
+                    );
+                    assert!(!gateway.frames.iter().any(|frame| {
+                        frame["payload"]["assignmentId"] == running.assignment_id
+                            && frame["type"].as_str().unwrap().starts_with("execution_")
+                    }));
+                }
+                gateway.inbound.send(Message::Close(None));
+            };
+            let (result, ()) = with_watchdog(async { tokio::join!(session, peer) })
+                .await
+                .expect("reconnect timed out");
+            if running_answer.is_some() {
+                result.expect("reconnect failed");
+            } else {
+                assert_eq!(
+                    result.expect_err("incomplete answers were accepted").kind(),
+                    FailureKind::TerminalProtocol
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -5287,12 +5266,11 @@ mod tests {
             ConnectionCause::GatewayClosedConnection,
             ConnectionCause::ConnectionCounterOverflow,
             ConnectionCause::EffectAcknowledgementUnconfirmed,
-            ConnectionCause::InvalidExecutionLeasePolicy,
-            ConnectionCause::ChangedExecutionLeasePolicy,
+            ConnectionCause::InvalidAssignmentAnswers,
             ConnectionCause::ConflictingAssignmentOffer,
             ConnectionCause::AssignmentDecisionCapacity,
             ConnectionCause::EffectReceiptCapacity,
-            ConnectionCause::RunnerLeaseClockFailure,
+            ConnectionCause::ObservationOutboxCapacity,
         ];
         let mut error_types = std::collections::HashSet::new();
         for cause in causes {
@@ -5366,6 +5344,7 @@ mod tests {
             assert_eq!(hello["payload"]["holdsWaitingRuns"], 1);
             assert_eq!(hello["payload"]["cloudWaits"], 1);
             assert_eq!(hello["payload"]["credentialMode"], 1);
+            assert_eq!(hello["payload"]["heldAssignments"], json!([]));
             socket.send(welcome()).await.expect("send welcome");
             socket
                 .send(observation_acknowledgement(OPENING_MESSAGE_ID, 1))
@@ -6235,7 +6214,7 @@ mod tests {
         config: &Config,
         frame_source: &dyn FrameSource,
         sleeper: &dyn Sleeper,
-        opening: &[u8],
+        opening: &EncodedOpeningHello,
         next_sequence: &mut u64,
     ) -> Result<ConnectionProgress, ConnectionError> {
         run_test_connection_with_capture(config, frame_source, sleeper, opening, next_sequence)
@@ -6247,7 +6226,7 @@ mod tests {
         config: &Config,
         frame_source: &dyn FrameSource,
         sleeper: &dyn Sleeper,
-        opening: &[u8],
+        opening: &EncodedOpeningHello,
         next_sequence: &mut u64,
     ) -> (Result<ConnectionProgress, ConnectionError>, TestCapture) {
         run_test_connection_with_capture_and_source(
@@ -6265,7 +6244,7 @@ mod tests {
         config: &Config,
         frame_source: &dyn FrameSource,
         sleeper: &dyn Sleeper,
-        opening: &[u8],
+        opening: &EncodedOpeningHello,
         next_sequence: &mut u64,
         source_broker: Arc<dyn SourceCredentialBroker>,
     ) -> (Result<ConnectionProgress, ConnectionError>, TestCapture) {
@@ -6275,7 +6254,6 @@ mod tests {
         let manager = manager_with_dependencies(
             config,
             BOOT_ID.to_owned(),
-            fixture_lease_clock(),
             fixture_sleeper(),
             Some(Arc::clone(&recorder)),
             Some(source_broker),
@@ -6437,9 +6415,8 @@ mod tests {
                 .await;
             self.until(|frame| frame_of(frame, "assignment_accepted", offer))
                 .await;
-            let mut payload = spec(start);
-            payload["lease"] = json!({ "leaseSequence": 1 });
-            self.effect(cloud_frame("assignment-start", payload)).await;
+            self.effect(cloud_frame("assignment-start", spec(start)))
+                .await;
             self.effect(cloud_frame(
                 "execution-start-authorized",
                 ids(authorization),
@@ -6449,7 +6426,7 @@ mod tests {
     }
 
     // SC-RUNNERHOST-2: one runner takes two runs through a scripted Gateway. Run A waits on
-    // an external wait, run B is offered beside it and starts, A's lease is renewed while B
+    // an external wait, run B is offered beside it and starts, while B
     // works, A's wait resolves and A ends before B, and each run's frames and grant token file
     // are its own.
     #[tokio::test]
@@ -6476,7 +6453,6 @@ mod tests {
             TREE_FILES,
         );
         let issued = issue_github_token(&mut fixture, &[]);
-        let lease_time = hold_lease_time(&mut fixture.manager);
         let first = fixture.offer.clone();
         let second = other_offer(&first, '6');
         let first_log = per_run_log(&fixture, &first);
@@ -6502,7 +6478,6 @@ mod tests {
             "eff_01k0z6r1w8f4jy2m7q9v3x5abk",
         ];
         let second_effects = first_effects.map(|effect| other_id(effect, '6'));
-        let renewal = "eff_01k0z6r1w8f4jy2m7q9v3x5arn";
         let first_token = fake_grant_token(AgentLoginProvider::Github, 3);
         let second_token = fake_grant_token(AgentLoginProvider::Github, 4);
 
@@ -6542,28 +6517,6 @@ mod tests {
                 fs::read_to_string(issued.file_for(&second.assignment_id)).unwrap(),
                 second_token
             );
-
-            lease_time.advance(Duration::from_secs(1));
-            let sequence =
-                request_lease_renewal(&mut context.assignment_manager.lock().unwrap(), &first);
-            gateway
-                .until(|frame| {
-                    frame_of(frame, "execution_lease_renewal_requested", &first)
-                        && frame["payload"]["currentLeaseSequence"] == sequence
-                })
-                .await;
-            gateway
-                .effect(cloud_frame(
-                    "assignment-lease-renewed",
-                    json!({
-                        "effectId": renewal,
-                        "assignmentId": first.assignment_id,
-                        "runId": first.run_id,
-                        "attemptId": first.attempt_id,
-                        "lease": { "leaseSequence": sequence + 1 },
-                    }),
-                ))
-                .await;
 
             fs::write(first_log.join("answer"), "continue").unwrap();
             fs::remove_file(first_log.join("gate")).unwrap();
@@ -6609,16 +6562,6 @@ mod tests {
                 );
             }
         }
-        let renewed = context
-            .capture
-            .events()
-            .into_iter()
-            .find(|event| {
-                event["event.name"] == "runner.effect_acknowledgement"
-                    && event["um.effect.id"] == renewal
-            })
-            .expect("the renewal's acknowledgement was recorded");
-        assert_eq!(renewed["um.lease.disposition"], "applied");
         for (log, offer, file) in [
             (&first_log, &first, issued.file.clone()),
             (&second_log, &second, issued.file_for(&second.assignment_id)),
@@ -6652,7 +6595,7 @@ mod tests {
         ConfigFixture::new(endpoint, test_credential(), true).expect("configure gateway")
     }
 
-    fn test_opening(config: &Config, frame_source: &dyn FrameSource) -> Vec<u8> {
+    fn test_opening(config: &Config, frame_source: &dyn FrameSource) -> EncodedOpeningHello {
         opening_hello(
             frame_source,
             config.credential().runner_id(),
@@ -6661,6 +6604,7 @@ mod tests {
             1,
             crate::telemetry::TEST_SERVICE_VERSION,
             true,
+            Vec::new(),
         )
         .expect("encode opening hello")
     }

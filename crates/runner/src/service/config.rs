@@ -123,6 +123,7 @@ pub struct Config {
     minimum_free_disk_bytes: u64,
     repository_url_policy: RepositoryUrlPolicy,
     idle_timeout: Option<Duration>,
+    stop_within: Duration,
     drain_exit: Option<DrainExit>,
     pi_installation: Option<ValidatedPiInstallation>,
     claude_code_installation: Option<ValidatedClaudeCodeInstallation>,
@@ -135,6 +136,7 @@ impl fmt::Debug for Config {
             .debug_struct("Config")
             .field("endpoint", &self.endpoint)
             .field("idle_timeout", &self.idle_timeout())
+            .field("stop_within", &self.stop_within())
             .field("drain_exit", &self.drain_exit())
             .field("credential", &self.credential)
             .field("kept_runs", &self.assignment.kept_runs())
@@ -279,6 +281,7 @@ impl Config {
             minimum_free_disk_bytes: useful_execution::DEFAULT_MINIMUM_FREE_DISK_BYTES,
             repository_url_policy,
             idle_timeout: None,
+            stop_within: super::DEFAULT_STOP_WITHIN,
             drain_exit: None,
             pi_installation: None,
             claude_code_installation: None,
@@ -354,6 +357,16 @@ impl Config {
 
     pub(crate) fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
+    }
+
+    /// The time allowed for a graceful stop of the serving process.
+    pub fn with_stop_within(mut self, timeout: Duration) -> Self {
+        self.stop_within = timeout.clamp(super::MINIMUM_STOP_WITHIN, super::DEFAULT_STOP_WITHIN);
+        self
+    }
+
+    pub(crate) fn stop_within(&self) -> Duration {
+        self.stop_within
     }
 
     /// The drain behavior requested for this invocation of the serving process.

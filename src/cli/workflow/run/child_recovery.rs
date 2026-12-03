@@ -10,26 +10,25 @@
 //! its next attempt from the nested wait's `then` and prepares stage recovery when the
 //! continuation returns to the waiting step, with the nested run as the parent.
 //!
-//! An abandoned root's nested run is settled by its record: `prepare_abandoned` carries the
-//! wait of one that reads `waiting` and admits the in-place continuation of one that reads
-//! `running`, as `useful workflow run resume` continues an abandoned root.
+//! `prepare_abandoned` uses the abandoned parent's child's record to carry a nested wait or
+//! admit continuation from the recorded work under the child's lock.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use useful_execution::{
-    AdmittedWorkflow, AttemptControls, CancellationSource, ChildRunRequest,
+    AdmittedWorkflow, AttemptControls, CancellationSource, ChildRunDirectory, ChildRunRequest,
     ContinuationDefinitionMode, ContinuationEdgeV1, ContinuationReasonV1, ControlContext,
     FailedAttemptRestart, LocalAttemptOwner, LocalContinuationOpen, LocalRetryRejection,
     LocalRunDirectoryError, PendingLocalContinuation, ResolutionFailure, ResolvedWorkflow,
     RunState, TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild, WaitKind, WaitRecord,
     WorkflowRunPresentationResult, acquire_local_continuation, attempt_controls,
-    completed_inputs_match, latest_attempt_failed, latest_child_run, resolve_workflow_file,
+    completed_inputs_match, dispatched_child_run, latest_attempt_failed, resolve_workflow_file,
     resolve_workflow_file_with_agent_profiles, wait_child,
 };
 
 use super::create::{
-    BlockingOperationError, ChildLaunchEnvironment, ChildRecovery, ExecutionLeaf,
-    blocking_operation,
+    BlockingOperationError, ChildLaunchEnvironment, ChildRecoveries, ChildRecovery,
+    ChildReplayVisits, ExecutionLeaf, blocking_operation,
 };
 use super::resume::{
     ContinuationCandidate, Unadmitted, admit_continuation_in, continuation_output,
@@ -37,7 +36,7 @@ use super::resume::{
 
 /// The code every ownership or selection refusal of a repair continuation reports: automatic
 /// selection found no child it may continue, so the operator names the steps.
-const REFUSAL_CODE: &str = "continuation_definition_invalid";
+pub(super) const REFUSAL_CODE: &str = "continuation_definition_invalid";
 /// The code of a child whose mapped inputs are not its retained ones.
 const INPUTS_UNSATISFIED: &str = "continuation_inputs_unsatisfied";
 const UNOWNED: &str = "The repair wait names no failed child this run holds for the waiting step and element; continue the run with --from STEP.";
@@ -49,11 +48,13 @@ const ROOT_CHANGED: &str = "The execution root no longer resolves to the directo
 const NESTED_UNOWNED: &str = "The wait names no waiting nested run this run holds for the waiting step and element; continue the run with --from STEP.";
 const NESTED_ROOT_CHANGED: &str = "The execution root no longer resolves to the directory the nested run ran in; name the root to use with --execution-root to run it afresh there.";
 const NESTED_ABANDONED: &str = "The abandoned nested run left no single running step to continue from; continue the run with --from STEP.";
-const NESTED_CHANGED: &str =
-    "The abandoned nested run changed while the command inspected it; run the command again.";
+const REPLAY_UNOWNED: &str =
+    "The recorded completed child does not belong to the stage being replayed.";
+const ABANDONED_CHANGED: &str =
+    "The abandoned child run changed while the command inspected it; run the command again.";
 
-/// A failed child's continuation, verified and admitted before its parent's wait was
-/// consumed. It holds the child's run lock until `begin` starts the attempt or it is dropped.
+/// A child's continuation, verified and admitted before its parent starts another attempt.
+/// It holds the child's run lock until `begin` starts the attempt or it is dropped.
 pub(super) struct ChildContinuation {
     pending: PendingLocalContinuation,
     workflow: ResolvedWorkflow,
@@ -70,18 +71,25 @@ pub(super) struct ChildContinuation {
 }
 
 impl ChildContinuation {
+    pub(super) fn workflow(&self) -> &ResolvedWorkflow {
+        &self.workflow
+    }
+
     pub(super) fn reason(&self) -> ContinuationReasonV1 {
         self.reason
     }
 }
 
 /// A parent's continuation of a repair or host wait at `target`, admitted in `admitted`'s
-/// execution root. Naming a different root starts a fresh child if a step runs there.
+/// execution root. Workspace replay can continue a verified leaf in rebuilt files.
 pub(super) struct Repair<'a> {
     pub(super) parent: &'a PendingLocalContinuation,
     pub(super) admitted: &'a AdmittedWorkflow,
     pub(super) target: &'a str,
     pub(super) explicit_root: bool,
+    pub(super) replaying_workspace: bool,
+    /// Earlier stages can reproduce different inputs, which dispatch checks as it runs.
+    pub(super) deferred_inputs: bool,
 }
 
 /// The root a nested parent belongs to and the nested run's path from it, whose controls are
@@ -95,8 +103,181 @@ struct NestedRoot {
 /// or a retained-record failure the caller diagnoses after settling the parent.
 pub(super) enum Unprepared {
     Rejected(WorkflowRunPresentationResult),
+    InvalidDispatchedChild,
     Failed(&'static str),
     Diagnosed(LocalRunDirectoryError),
+    Operational(anyhow::Error),
+    UnavailableRoot,
+    RebuildRoot,
+}
+
+/// A standalone stage's held checkout, before admitting the parent in it.
+pub(super) struct AdoptedWorkspace {
+    pub(super) child: Box<PendingLocalContinuation>,
+    step: String,
+    reason: ContinuationReasonV1,
+}
+
+impl AdoptedWorkspace {
+    pub(super) fn prepare(
+        self,
+        parent: &PendingLocalContinuation,
+        admitted: &AdmittedWorkflow,
+        output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+    ) -> Result<ChildRecovery, Unprepared> {
+        let Some(ValidatedStep::Workflow(stage)) =
+            admitted.workflow().definition.steps.get(&self.step)
+        else {
+            return Err(Unprepared::UnavailableRoot);
+        };
+        let mut controls = attempt_controls(
+            parent.run_directory(),
+            parent.prior_attempt_number().saturating_add(1),
+            Some(self.reason),
+        )
+        .map_err(Unprepared::Diagnosed)?
+        .controls;
+        check_mapped_inputs(
+            Mapped {
+                parent,
+                admitted,
+                target: &self.step,
+                item: None,
+                workflow: &stage.workflow,
+            },
+            &self.child,
+            &mut controls,
+            output,
+            REPLAY_UNOWNED,
+        )?;
+        Ok(ChildRecovery::Adopt {
+            step: self.step,
+            item: None,
+            directory: self.child.run_directory().to_owned(),
+            verified: Some(self.child),
+            replay: false,
+        })
+    }
+}
+
+pub(super) async fn adopts_separate_shared_root(
+    parent: &PendingLocalContinuation,
+    recovery: &ChildRecovery,
+    execution_root: &Path,
+) -> Result<bool, Unprepared> {
+    let ChildRecovery::Adopt {
+        step, directory, ..
+    } = recovery
+    else {
+        return Ok(false);
+    };
+    let directory = directory.clone();
+    let parent = parent.run_directory().to_owned();
+    let step = step.clone();
+    let execution_root = execution_root.to_owned();
+    match blocking_operation(move || {
+        PendingLocalContinuation::child_has_separate_shared_root(
+            &parent,
+            &step,
+            &directory,
+            &execution_root,
+        )
+    })
+    .await
+    {
+        Ok(separate) => Ok(separate),
+        Err(BlockingOperationError::Operation(error)) => Err(Unprepared::Diagnosed(error)),
+        Err(BlockingOperationError::WorkerUnavailable) => {
+            Err(Unprepared::Failed("inspect the adopted child's checkout"))
+        }
+    }
+}
+
+pub(super) async fn prepare_adopted_workspace(
+    parent: &PendingLocalContinuation,
+    workflow: &ResolvedWorkflow,
+    recovery: ChildRecovery,
+    reason: ContinuationReasonV1,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<Option<AdoptedWorkspace>, Unprepared> {
+    if !adopts_separate_shared_root(parent, &recovery, parent.prior_execution_root()).await? {
+        return Ok(None);
+    }
+    let ChildRecovery::Adopt {
+        directory,
+        step,
+        item,
+        ..
+    } = recovery
+    else {
+        return Ok(None);
+    };
+    let Some(ValidatedStep::Workflow(stage)) = workflow.definition.steps.get(&step) else {
+        return Err(Unprepared::UnavailableRoot);
+    };
+    if item.is_some() {
+        return Err(Unprepared::UnavailableRoot);
+    }
+    let record = parent
+        .record()
+        .map_err(Unprepared::Diagnosed)?
+        .ok_or(Unprepared::UnavailableRoot)?;
+    let expected = Expected {
+        directory,
+        parent_directory: parent.run_directory().to_owned(),
+        root: None,
+        next_attempt: parent.prior_attempt_number().saturating_add(1),
+        reason,
+        parent_run: record.id,
+        step: step.clone(),
+        item,
+        workflow: stage.workflow.clone(),
+        tree: record.tree,
+        tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
+        definition: record.definition,
+        revision: record.revision,
+        execution_root: parent.prior_execution_root().to_owned(),
+    };
+    let opened = blocking_operation(move || {
+        let (child, _) = open_replayed_child(&expected)?;
+        Ok::<_, Box<Refusal>>(
+            (!super::create::has_workflow_steps(child.previous_definition())
+                && child.retained_execution_root_available())
+            .then_some(child),
+        )
+    })
+    .await;
+    match opened {
+        Ok(Some(child)) => Ok(Some(AdoptedWorkspace {
+            child,
+            step,
+            reason,
+        })),
+        Ok(None) => Err(Unprepared::UnavailableRoot),
+        Err(BlockingOperationError::Operation(refusal)) => match *refusal {
+            Refusal::Directory(LocalRunDirectoryError::StateConflict) => {
+                Err(Unprepared::UnavailableRoot)
+            }
+            refusal => Err(rendered_refusal(
+                refusal,
+                &|message| {
+                    Unprepared::Rejected(
+                        continuation_output(output.0.clone(), output.1, parent.run_directory())
+                            .render_continuation_refusal(
+                                parent.run_directory(),
+                                parent.prior_attempt_number(),
+                                REFUSAL_CODE,
+                                message,
+                            ),
+                    )
+                },
+                output,
+            )),
+        },
+        Err(BlockingOperationError::WorkerUnavailable) => {
+            Err(Unprepared::Failed("verify the adopted child's checkout"))
+        }
+    }
 }
 
 /// What the parent's own records require of the child the wait names.
@@ -157,7 +338,7 @@ enum Refusal {
 /// `None` for a fresh stage: a successor's imported wait, another wait kind or step, a wait
 /// without a child, an explicitly different execution root that the child uses, or a child
 /// whose latest attempt did not fail during execution, such as one that exited with a
-/// declared outcome. The child must verify before it can continue in either root.
+/// declared outcome. Workspace replay can continue a verified leaf from a rebuilt entry.
 async fn prepare(
     repair: Repair<'_>,
     reason: ContinuationReasonV1,
@@ -195,6 +376,8 @@ async fn prepare_stage(
         admitted,
         target,
         explicit_root,
+        replaying_workspace,
+        deferred_inputs,
     } = repair;
     let refuse = |message: &'static str| {
         Unprepared::Rejected(
@@ -230,14 +413,12 @@ async fn prepare_stage(
     // Check the parent's tree before opening the failed child. Its established workspaces
     // belong to the child run itself and can be rebuilt there after a restore.
     let execution_root = admitted.execution().root().to_owned();
-    if execution_root != parent.prior_execution_root()
+    if explicit_root
+        && !replaying_workspace
+        && execution_root != parent.prior_execution_root()
         && child_uses_execution_root(parent, step).await?
     {
-        return if explicit_root {
-            Ok(None)
-        } else {
-            Err(refuse(ROOT_CHANGED))
-        };
+        return Ok(None);
     }
     let Some(ValidatedStep::Workflow(step)) = step else {
         return Ok(None);
@@ -247,6 +428,7 @@ async fn prepare_stage(
         Ok(None) => return Err(refuse(UNOWNED)),
         Err(error) => return Err(Unprepared::Diagnosed(error)),
     };
+    let direct_stage = root.is_none();
     let expected = Expected {
         directory: parent.run_directory().join(locator),
         parent_directory: parent.run_directory().to_owned(),
@@ -274,13 +456,33 @@ async fn prepare_stage(
         }
     };
     let Verified {
-        pending,
+        mut pending,
         mut controls,
         tree,
         from,
         workflow,
         mode,
     } = verified;
+    let execution_root = parent
+        .stage_execution_root(
+            target,
+            &execution_root,
+            &workflow,
+            !explicit_root && !replaying_workspace,
+        )
+        .map_err(Unprepared::Diagnosed)?
+        .ok_or(Unprepared::RebuildRoot)?;
+    if replaying_workspace {
+        if mode != ContinuationDefinitionMode::Inherited
+            || super::create::has_workflow_steps(&workflow)
+        {
+            return Ok(None);
+        }
+        pending
+            .select_handover(&workflow, &from)
+            .await
+            .map_err(Unprepared::Diagnosed)?;
+    }
     // The inputs the step will map for the child, from the run's admitted inputs, the
     // outputs it inherits and the attempt's `wait.<field>` values, must be the child's
     // retained ones before the wait is consumed.
@@ -291,7 +493,27 @@ async fn prepare_stage(
         item,
         workflow: &step.workflow,
     };
-    check_mapped_inputs(mapped, &pending, &mut controls, output, UNOWNED)?;
+    if !deferred_inputs {
+        check_mapped_inputs(mapped, &pending, &mut controls, output, UNOWNED)?;
+    }
+    if !replaying_workspace
+        && pending.prior_execution_root() != execution_root
+        && pending
+            .previous_definition()
+            .definition
+            .runs_steps_in_execution_root()
+    {
+        // A failed standalone attempt may belong to a different checkout. The parent
+        // retries in its selected workspace by starting a fresh visit there.
+        if explicit_root
+            || (direct_stage
+                && reason == ContinuationReasonV1::Retry
+                && !super::create::is_runner_managed())
+        {
+            return Ok(None);
+        }
+        return Err(refuse(ROOT_CHANGED));
+    }
     // The partition, retained inputs and inherited outputs are admitted as for any
     // continuation, launched from the parent's admitted environment.
     let candidate = ContinuationCandidate {
@@ -299,7 +521,6 @@ async fn prepare_stage(
         workflow: &workflow,
         from: &from,
         execution_root,
-        handover: false,
         tree: Some(tree),
     };
     let environment = ChildLaunchEnvironment::from_parent(admitted);
@@ -314,16 +535,173 @@ async fn prepare_stage(
     if let Err(error) = pending.validate_execution_root(&child_admitted) {
         return Err(Unprepared::Diagnosed(error));
     }
-    Ok(Some(ChildRecovery::Continue {
-        step: target.to_owned(),
-        item,
+    let continuation = Box::new(ChildContinuation {
+        pending,
+        workflow,
+        admitted: child_admitted,
+        from,
+        mode,
+        reason,
+        edge: None,
+    });
+    let step = target.to_owned();
+    Ok(Some(if deferred_inputs {
+        ChildRecovery::Replay {
+            step,
+            item,
+            continuation,
+            stages: ChildReplayVisits::new(),
+        }
+    } else {
+        ChildRecovery::Continue {
+            step,
+            item,
+            continuation,
+        }
+    }))
+}
+
+pub(super) async fn prepare_replay_visits(
+    parent: &PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    from: &[String],
+    repair_target: Option<&str>,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<ChildReplayVisits, Unprepared> {
+    let recorded = parent
+        .completed_handover_children(admitted.workflow(), from, repair_target)
+        .await
+        .map_err(Unprepared::Diagnosed)?;
+    let mut replayed = ChildReplayVisits::new();
+    for (step, visit) in recorded {
+        let mut children = Vec::new();
+        for child in visit {
+            children.extend(
+                Box::pin(prepare_replay(
+                    parent,
+                    admitted,
+                    child,
+                    cancellation,
+                    output,
+                ))
+                .await?,
+            );
+        }
+        replayed.push_back((step, children));
+    }
+    Ok(replayed)
+}
+
+/// Prepare a recorded completed child for a replay. Dispatch checks its actual mapped
+/// inputs because a preceding stage in the rebuilt walk can change them.
+pub(super) async fn prepare_replay(
+    parent: &PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    child: ChildRunDirectory,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<Option<ChildRecovery>, Unprepared> {
+    let refuse = |message| {
+        Unprepared::Rejected(
+            continuation_output(output.0.clone(), output.1, parent.run_directory())
+                .render_continuation_refusal(
+                    parent.run_directory(),
+                    parent.prior_attempt_number(),
+                    REFUSAL_CODE,
+                    message,
+                ),
+        )
+    };
+    let Some(ValidatedStep::Workflow(step)) = admitted.workflow().definition.steps.get(&child.step)
+    else {
+        return Ok(None);
+    };
+    let record = parent
+        .record()
+        .map_err(Unprepared::Diagnosed)?
+        .ok_or_else(|| refuse(REPLAY_UNOWNED))?;
+    let expected = Expected {
+        directory: child.directory,
+        parent_directory: parent.run_directory().to_owned(),
+        root: None,
+        next_attempt: parent.prior_attempt_number().saturating_add(1),
+        reason: ContinuationReasonV1::Resume,
+        parent_run: record.id,
+        step: child.step.clone(),
+        item: child.item,
+        workflow: step.workflow.clone(),
+        tree: record.tree,
+        tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
+        definition: record.definition,
+        revision: record.revision,
+        execution_root: admitted.execution().root().to_owned(),
+    };
+    let execution_root = expected.execution_root.clone();
+    let verified = blocking_operation(move || open_replayed_child(&expected)).await;
+    let (mut pending, tree) = match verified {
+        Ok(verified) => verified,
+        Err(BlockingOperationError::Operation(refusal)) => {
+            return Err(rendered_refusal(*refusal, &refuse, output));
+        }
+        Err(BlockingOperationError::WorkerUnavailable) => {
+            return Err(Unprepared::Failed("verify the completed child run"));
+        }
+    };
+    let workflow = pending.previous_definition().clone();
+    let Some(from) = pending
+        .select_completed_child_replay()
+        .await
+        .map_err(Unprepared::Diagnosed)?
+    else {
+        return Ok(Some(ChildRecovery::Adopt {
+            step: child.step,
+            item: child.item,
+            directory: pending.run_directory().to_owned(),
+            verified: Some(pending),
+            replay: true,
+        }));
+    };
+    let candidate = ContinuationCandidate {
+        inputs: pending.candidate_inputs(&workflow),
+        workflow: &workflow,
+        from: &from,
+        execution_root,
+        tree: Some(tree),
+    };
+    let environment = ChildLaunchEnvironment::from_parent(admitted);
+    let (admitted, _) =
+        match admit_continuation_in(&pending, candidate, Some(environment), cancellation, output)
+            .await
+        {
+            Ok(admitted) => admitted,
+            Err(Unadmitted::Rejected(result)) => return Err(Unprepared::Rejected(result)),
+            Err(Unadmitted::Failed(message)) => return Err(Unprepared::Failed(message)),
+        };
+    pending
+        .validate_execution_root(&admitted)
+        .map_err(Unprepared::Diagnosed)?;
+    let stages = if super::create::has_workflow_steps(&workflow) {
+        prepare_replay_visits(&pending, &admitted, &from, None, cancellation, output).await?
+    } else {
+        ChildReplayVisits::new()
+    };
+    if stages.iter().all(|(_, visit)| visit.is_empty())
+        && pending.completed_replay_runs_every_step(&from)
+    {
+        return Ok(None);
+    }
+    Ok(Some(ChildRecovery::Replay {
+        step: child.step,
+        item: child.item,
+        stages,
         continuation: Box::new(ChildContinuation {
-            pending,
+            pending: *pending,
             workflow,
-            admitted: child_admitted,
+            admitted,
             from,
-            mode,
-            reason,
+            mode: ContinuationDefinitionMode::Inherited,
+            reason: ContinuationReasonV1::Resume,
             edge: None,
         }),
     }))
@@ -344,6 +722,14 @@ pub(super) async fn prepare_wait(
         Err(error) => return Err(Unprepared::Diagnosed(error)),
     };
     match wait {
+        Some(wait)
+            if wait.is_carried()
+                && repair.replaying_workspace
+                && !(matches!(wait.kind, WaitKind::Repair | WaitKind::Host)
+                    && reason == ContinuationReasonV1::Retry) =>
+        {
+            Ok(None)
+        }
         Some(wait) if wait.is_carried() => {
             prepare_nested(repair, wait, reason, cancellation, output).await
         }
@@ -391,12 +777,13 @@ async fn child_uses_execution_root(
 
 /// The continuation of the nested run that entered the root's carried `wait`, or `None` for a
 /// fresh nested run: a successor's imported wait, a target that is not the waiting step's
-/// `workflow` step, or an explicitly different execution root. Before the root's wait is
+/// `workflow` step, or an explicitly different execution root without replay. Before the root's wait is
 /// consumed, under the root's lock and then the nested run's, the wait's `payload.child` must
 /// lie under the waiting element's nested run, which must name the root, the step and the
 /// element, keep its tree copy and wait on the root wait's kind and `since` at the nested step;
 /// anything else is refused, as for a failed child whose relationship to its wait does not
 /// verify. The nested run's next attempt is admitted from the nested wait's `then` with `reason`.
+/// Workspace replay selects the earlier nested stages needed to rebuild the execution root.
 /// When a repair or host wait continues at the step that waited, its stage is adopted, continued
 /// or started afresh as the run's own would be, with the nested run as its parent and the root's
 /// resolving control, if any.
@@ -412,6 +799,8 @@ async fn prepare_nested(
         admitted,
         target,
         explicit_root,
+        replaying_workspace,
+        deferred_inputs,
     } = repair;
     let refuse = |message: &'static str| {
         Unprepared::Rejected(
@@ -434,12 +823,8 @@ async fn prepare_nested(
         return Ok(None);
     };
     let execution_root = admitted.execution().root().to_owned();
-    if execution_root != parent.prior_execution_root() {
-        return if explicit_root {
-            Ok(None)
-        } else {
-            Err(refuse(NESTED_ROOT_CHANGED))
-        };
+    if explicit_root && !replaying_workspace && execution_root != parent.prior_execution_root() {
+        return Ok(None);
     }
     let (directory, item, nested_step, child) = match wait_child(&wait) {
         WaitChild::Carried {
@@ -492,7 +877,7 @@ async fn prepare_nested(
         tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
         definition: record.definition,
         revision: record.revision,
-        execution_root: execution_root.clone(),
+        execution_root: parent.prior_execution_root().to_owned(),
     };
     let carried = (wait.clone(), nested_step, child);
     let opened = blocking_operation(move || {
@@ -511,7 +896,7 @@ async fn prepare_nested(
         }
     };
     let VerifiedNested {
-        pending,
+        mut pending,
         wait: nested_wait,
         tree,
     } = *verified;
@@ -523,17 +908,44 @@ async fn prepare_nested(
         item,
         workflow: &step.workflow,
     };
-    check_mapped_inputs(mapped, &pending, &mut controls, output, NESTED_UNOWNED)?;
-    // The nested run's next attempt starts at the nested wait's `then`, under its own
-    // definition and retained inputs, launched from the root's admitted environment.
+    if !deferred_inputs {
+        check_mapped_inputs(mapped, &pending, &mut controls, output, NESTED_UNOWNED)?;
+    }
+    // The nested run's next attempt starts at the nested wait's `then`, with the steps a
+    // dataflow run's wait left unfinished, under its own definition and retained inputs,
+    // launched from the root's admitted environment.
     let workflow = pending.previous_definition().clone();
-    let from = vec![nested_wait.then.clone()];
+    pending.follow_stage_wait(&nested_wait, &nested_wait.then);
+    let from = pending.wait_restart(&nested_wait.then);
+    let execution_root = parent
+        .stage_execution_root(
+            target,
+            &execution_root,
+            &workflow,
+            !explicit_root && !replaying_workspace,
+        )
+        .map_err(Unprepared::Diagnosed)?
+        .ok_or(Unprepared::RebuildRoot)?;
+    if !replaying_workspace
+        && pending.prior_execution_root() != execution_root
+        && workflow.needs_incoming_workspace(parent.tree_copy().as_ref().map(|(p, _)| p.as_path()))
+    {
+        if explicit_root {
+            return Ok(None);
+        }
+        return Err(refuse(NESTED_ROOT_CHANGED));
+    }
+    if replaying_workspace {
+        pending
+            .select_handover(&workflow, &from)
+            .await
+            .map_err(Unprepared::Diagnosed)?;
+    }
     let candidate = ContinuationCandidate {
         inputs: pending.candidate_inputs(&workflow),
         workflow: &workflow,
         from: &from,
         execution_root,
-        handover: false,
         tree: Some(tree),
     };
     let environment = ChildLaunchEnvironment::from_parent(admitted);
@@ -552,20 +964,33 @@ async fn prepare_nested(
     // run's own would, with the nested run as the parent and the control, if any, recorded
     // on the root.
     let stage = if continues_in_place(nested_wait.kind, reason) {
-        let adopted =
-            match super::resume::adopted_repair(&pending, &nested_wait.then, &nested_wait, control)
-            {
-                Ok(adopted) => adopted,
-                Err(_) => return Err(Unprepared::Failed("inspect the repaired stage")),
-            };
+        let adopted = if replaying_workspace {
+            None
+        } else {
+            super::resume::adopted_repair(&pending, &nested_wait.then, &nested_wait, control)?
+        };
         match adopted {
-            Some(adopted) => Some(adopted),
+            Some(adopted) => {
+                if !super::create::is_runner_managed()
+                    && adopts_separate_shared_root(
+                        &pending,
+                        &adopted,
+                        nested_admitted.execution().root(),
+                    )
+                    .await?
+                {
+                    return Err(Unprepared::UnavailableRoot);
+                }
+                Some(adopted)
+            }
             None => {
                 let stage = Repair {
                     parent: &pending,
                     admitted: &nested_admitted,
                     target: &nested_wait.then,
                     explicit_root,
+                    replaying_workspace,
+                    deferred_inputs: pending.effective_from_steps(&from) != from,
                 };
                 let root = NestedRoot {
                     directory: expected.parent_directory.clone(),
@@ -577,6 +1002,26 @@ async fn prepare_nested(
     } else {
         None
     };
+    let repair_target = (replaying_workspace && continues_in_place(nested_wait.kind, reason))
+        .then_some(nested_wait.then.as_str());
+    let replayed = if replaying_workspace {
+        prepare_replay_visits(
+            &pending,
+            &nested_admitted,
+            &from,
+            repair_target,
+            cancellation,
+            output,
+        )
+        .await?
+    } else {
+        ChildReplayVisits::new()
+    };
+    let recoveries = ChildRecoveries {
+        primary: stage,
+        replayed,
+    }
+    .queue_waiting_child(repair_target);
     Ok(Some(ChildRecovery::Nested {
         step: target.to_owned(),
         item,
@@ -589,18 +1034,14 @@ async fn prepare_nested(
             reason,
             edge: None,
         }),
-        stage: stage.map(Box::new),
+        recoveries: Box::new(recoveries),
+        replay: replaying_workspace,
     }))
 }
 
-/// The child run an abandoned root's step left `running` or `waiting`, which the abandonment path
-/// chose to retry in place, settled by its record when it is a nested run: one that reads
-/// `waiting` is carried as the wait it recorded, starting nothing, and one that reads `running` is
-/// continued in place as `useful workflow run resume` continues an abandoned root, from the edge
-/// its latest attempt ended `continued` on, uncounted, or from its single running `workflow` step,
-/// whose latest stage is adopted, retried in place or run afresh. Its own definition and retained
-/// inputs are admitted with the root's admitted environment and execution root. A stage keeps its
-/// retry, and any other recovery is returned as it is.
+/// Prepare an abandoned child under its lock. A nested run carries a recorded wait or resumes
+/// its running step or edge. A stage continues from its unfinished ordinary steps and inherits
+/// the remaining results. Admission uses the parent's execution root and environment.
 pub(super) async fn prepare_abandoned(
     recovery: ChildRecovery,
     parent: &PendingLocalContinuation,
@@ -627,46 +1068,32 @@ pub(super) async fn prepare_abandoned(
                 ),
         )
     };
-    // The step's child file in the run's tree copy says whether the child is a nested run,
-    // read before any lock so a stage's retry is the one it always was.
-    let child_file = match (
-        parent.tree_copy(),
-        admitted.workflow().definition.steps.get(&step),
-    ) {
-        (Some((copy_root, _)), Some(ValidatedStep::Workflow(child))) => {
-            Some((copy_root.clone(), copy_root.join(&child.workflow)))
-        }
-        _ => None,
-    };
     let opened = directory.clone();
-    let abandoned = match blocking_operation(move || {
-        let nested = child_file.is_some_and(|(copy_root, file)| {
-            resolve_workflow_file(&copy_root, &file)
-                .is_ok_and(|child| super::create::has_workflow_steps(&child))
-        });
-        if nested {
-            open_abandoned_nested(&opened)
-        } else {
-            Ok(AbandonedChild::Stage)
-        }
-    })
-    .await
-    {
+    let abandoned = match blocking_operation(move || open_abandoned_child(&opened)).await {
         Ok(abandoned) => abandoned,
         Err(BlockingOperationError::Operation(refusal)) => {
             return Err(rendered_refusal(*refusal, &refuse, output));
         }
         Err(BlockingOperationError::WorkerUnavailable) => {
-            return Err(Unprepared::Failed("read the abandoned step's nested run"));
+            return Err(Unprepared::Failed("read the abandoned step's child run"));
         }
     };
     let continued = match abandoned {
-        AbandonedChild::Stage => {
-            return Ok(Some(ChildRecovery::Retry {
+        AbandonedChild::Exited => {
+            let adopted = ChildRecovery::Adopt {
                 step,
                 item,
                 directory,
-            }));
+                verified: None,
+                replay: false,
+            };
+            if !super::create::is_runner_managed()
+                && adopts_separate_shared_root(parent, &adopted, admitted.execution().root())
+                    .await?
+            {
+                return Err(Unprepared::UnavailableRoot);
+            }
+            return Ok(Some(adopted));
         }
         AbandonedChild::Waiting(wait) => {
             return Ok(Some(ChildRecovery::Waiting {
@@ -678,25 +1105,29 @@ pub(super) async fn prepare_abandoned(
         }
         AbandonedChild::Running(continued) => *continued,
     };
-    let AbandonedNested {
-        pending,
+    let AbandonedContinuation {
+        mut pending,
         tree,
         from,
         reason,
         edge,
         stage,
     } = continued;
+    if edge.is_some() {
+        pending.follow_stage_edge();
+    } else {
+        pending.continue_interrupted_visit();
+    }
     let workflow = pending.previous_definition().clone();
     let candidate = ContinuationCandidate {
         inputs: pending.candidate_inputs(&workflow),
         workflow: &workflow,
         from: &from,
         execution_root: admitted.execution().root().to_owned(),
-        handover: false,
         tree: Some(tree),
     };
     let environment = ChildLaunchEnvironment::from_parent(admitted);
-    let (nested_admitted, _) =
+    let (child_admitted, _) =
         match admit_continuation_in(&pending, candidate, Some(environment), cancellation, output)
             .await
         {
@@ -704,38 +1135,77 @@ pub(super) async fn prepare_abandoned(
             Err(Unadmitted::Rejected(result)) => return Err(Unprepared::Rejected(result)),
             Err(Unadmitted::Failed(message)) => return Err(Unprepared::Failed(message)),
         };
-    if let Err(error) = pending.validate_execution_root(&nested_admitted) {
+    if let Err(error) = pending.validate_execution_root(&child_admitted) {
         return Err(Unprepared::Diagnosed(error));
     }
-    Ok(Some(ChildRecovery::Nested {
-        step,
-        item,
-        continuation: Box::new(ChildContinuation {
-            pending,
-            workflow,
-            admitted: nested_admitted,
-            from,
-            mode: ContinuationDefinitionMode::Inherited,
-            reason,
-            edge,
-        }),
-        stage: stage.map(Box::new),
+    let stage = match stage {
+        Some(stage @ ChildRecovery::Retry { .. }) => {
+            Box::pin(prepare_abandoned(
+                stage,
+                &pending,
+                &child_admitted,
+                cancellation,
+                output,
+            ))
+            .await?
+        }
+        Some(adopted) => {
+            if !super::create::is_runner_managed()
+                && adopts_separate_shared_root(
+                    &pending,
+                    &adopted,
+                    child_admitted.execution().root(),
+                )
+                .await?
+            {
+                return Err(Unprepared::UnavailableRoot);
+            }
+            Some(adopted)
+        }
+        None => None,
+    };
+    let nested = super::create::has_workflow_steps(&workflow);
+    let continuation = Box::new(ChildContinuation {
+        pending,
+        workflow,
+        admitted: child_admitted,
+        from,
+        mode: ContinuationDefinitionMode::Inherited,
+        reason,
+        edge,
+    });
+    Ok(Some(if nested {
+        ChildRecovery::Nested {
+            step,
+            item,
+            continuation,
+            recoveries: Box::new(ChildRecoveries {
+                primary: stage,
+                ..ChildRecoveries::default()
+            }),
+            replay: false,
+        }
+    } else {
+        ChildRecovery::Continue {
+            step,
+            item,
+            continuation,
+        }
     }))
 }
 
-/// What an abandoned root's child run is: a stage, or a nested run read under its lock.
+/// The child's disposition read under its lock.
 enum AbandonedChild {
-    /// A stage, which keeps its retry.
-    Stage,
+    /// A child that settled since its parent inspected it.
+    Exited,
     /// A nested run that reads `waiting` on this record.
     Waiting(Box<WaitRecord>),
-    /// A nested run that reads `running`, held for its continuation.
-    Running(Box<AbandonedNested>),
+    /// A child held for continuation.
+    Running(Box<AbandonedContinuation>),
 }
 
-/// An abandoned nested run's continuation before admission: the run, locked, its verified tree
-/// and where its next attempt starts, with the recovery of the stage that step left.
-struct AbandonedNested {
+/// The locked child's tree and next entry, with the stage of a nested run when present.
+struct AbandonedContinuation {
     pending: PendingLocalContinuation,
     tree: ValidatedTree,
     from: Vec<String>,
@@ -744,10 +1214,8 @@ struct AbandonedNested {
     stage: Option<ChildRecovery>,
 }
 
-/// Acquires the nested run at `directory` and reads, under its lock, how it stands. One that
-/// reads `waiting` without a wait record, or `exited` since the lock-free read, is refused, as
-/// is a `running` one whose abandoned attempt left no single running step.
-fn open_abandoned_nested(directory: &std::path::Path) -> Result<AbandonedChild, Box<Refusal>> {
+/// Acquire the child and quiesce its prior processes before its entry evidence is read.
+fn open_abandoned_child(directory: &std::path::Path) -> Result<AbandonedChild, Box<Refusal>> {
     let pending = match acquire_local_continuation(directory) {
         Ok(LocalContinuationOpen::Acquired(pending)) => *pending,
         Ok(LocalContinuationOpen::Rejected(rejection)) => {
@@ -758,17 +1226,18 @@ fn open_abandoned_nested(directory: &std::path::Path) -> Result<AbandonedChild, 
     let record = pending
         .record()
         .map_err(Refusal::Directory)?
-        .ok_or(Refusal::Unowned(NESTED_CHANGED))?;
+        .ok_or(Refusal::Unowned(ABANDONED_CHANGED))?;
+    let nested = super::create::has_workflow_steps(pending.previous_definition());
     match record.state {
-        RunState::Waiting => {
+        RunState::Waiting if nested => {
             let wait = pending
                 .wait()
                 .map_err(Refusal::Directory)?
-                .ok_or(Refusal::Unowned(NESTED_CHANGED))?;
+                .ok_or(Refusal::Unowned(ABANDONED_CHANGED))?;
             return Ok(AbandonedChild::Waiting(Box::new(wait)));
         }
-        RunState::Running => {}
-        RunState::Exited => return Err(Box::new(Refusal::Unowned(NESTED_CHANGED))),
+        RunState::Running | RunState::Waiting => {}
+        RunState::Exited => return Ok(AbandonedChild::Exited),
     }
     let (from, reason, edge) = match pending.continued_edge() {
         Some(edge) => (
@@ -779,6 +1248,11 @@ fn open_abandoned_nested(directory: &std::path::Path) -> Result<AbandonedChild, 
                 ..edge.clone()
             }),
         ),
+        None if !nested => (
+            pending.abandoned_stage_restart(),
+            ContinuationReasonV1::Resume,
+            None,
+        ),
         None => match pending.abandoned_steps().as_slice() {
             [step] => (vec![step.clone()], ContinuationReasonV1::Resume, None),
             _ => return Err(Box::new(Refusal::Unowned(NESTED_ABANDONED))),
@@ -787,22 +1261,26 @@ fn open_abandoned_nested(directory: &std::path::Path) -> Result<AbandonedChild, 
     // As for the root's abandoned attempt, one level down: the running step's latest stage, from
     // the nested run's own `position`, is adopted when it exited and retried in place when it did
     // not; none runs afresh.
-    let stage = match (&edge, from.as_slice()) {
-        (None, [step]) => match latest_child_run(directory, step).map_err(Refusal::Directory)? {
-            Some((directory, RunState::Exited, item)) => Some(ChildRecovery::Adopt {
-                step: step.clone(),
-                item,
-                directory,
-            }),
-            Some((directory, RunState::Running | RunState::Waiting, item)) => {
-                Some(ChildRecovery::Retry {
+    let stage = match (nested, &edge, from.as_slice()) {
+        (true, None, [step]) => {
+            match dispatched_child_run(directory, step).map_err(Refusal::Directory)? {
+                Some((directory, RunState::Exited, item)) => Some(ChildRecovery::Adopt {
                     step: step.clone(),
                     item,
                     directory,
-                })
+                    verified: None,
+                    replay: false,
+                }),
+                Some((directory, RunState::Running | RunState::Waiting, item)) => {
+                    Some(ChildRecovery::Retry {
+                        step: step.clone(),
+                        item,
+                        directory,
+                    })
+                }
+                None => None,
             }
-            None => None,
-        },
+        }
         _ => None,
     };
     let tree = match pending.verify_tree_copy() {
@@ -814,9 +1292,9 @@ fn open_abandoned_nested(directory: &std::path::Path) -> Result<AbandonedChild, 
                 mismatch,
             }));
         }
-        None => return Err(Box::new(Refusal::Unowned(NESTED_CHANGED))),
+        None => return Err(Box::new(Refusal::Unowned(ABANDONED_CHANGED))),
     };
-    Ok(AbandonedChild::Running(Box::new(AbandonedNested {
+    Ok(AbandonedChild::Running(Box::new(AbandonedContinuation {
         pending,
         tree,
         from,
@@ -858,9 +1336,6 @@ fn open_waiting_nested(
                 })
         })
         .ok_or(Refusal::Unowned(NESTED_UNOWNED))?;
-    if pending.prior_execution_root() != expected.execution_root {
-        return Err(Box::new(Refusal::Unowned(NESTED_ROOT_CHANGED)));
-    }
     let tree = match pending.verify_tree_copy() {
         Some(Ok(tree)) => tree,
         Some(Err(mismatch)) => {
@@ -987,8 +1462,7 @@ fn check_mapped_inputs(
 
 /// Reads the child `expected` names without its lock to choose between a fresh stage and a
 /// continuation, then acquires it and verifies, under the lock, that it is the parent's own
-/// failed child of that step and element, in its pinned tree and, when one of its steps runs
-/// in the execution root, the same root.
+/// failed child of that step and element, in its pinned tree.
 fn open_failed_child(expected: &Expected) -> Result<Opened, Box<Refusal>> {
     match latest_attempt_failed(&expected.directory) {
         Ok(true) => {}
@@ -1010,25 +1484,7 @@ fn open_failed_child(expected: &Expected) -> Result<Opened, Box<Refusal>> {
             return Err(Box::new(Refusal::Unowned(FINALIZER_ONLY)));
         }
     };
-    if pending.prior_execution_root() != expected.execution_root
-        && pending
-            .previous_definition()
-            .definition
-            .runs_steps_in_execution_root()
-    {
-        return Err(Box::new(Refusal::Unowned(ROOT_CHANGED)));
-    }
-    let tree = match pending.verify_tree_copy() {
-        Some(Ok(tree)) => tree,
-        Some(Err(mismatch)) => {
-            return Err(Box::new(Refusal::TreeChanged {
-                directory: expected.directory.clone(),
-                workflow_path: pending.previous_definition().source.workflow_path.clone(),
-                mismatch,
-            }));
-        }
-        None => return Err(Box::new(Refusal::Unowned(UNOWNED))),
-    };
+    let tree = verified_tree(&pending, expected, UNOWNED)?;
     let controls = parent_controls(expected).map_err(Refusal::Directory)?;
     let (workflow, mode) = child_definition(&pending, expected, controls.replacement)?;
     Ok(Opened::Child(Box::new(Verified {
@@ -1039,6 +1495,38 @@ fn open_failed_child(expected: &Expected) -> Result<Opened, Box<Refusal>> {
         workflow,
         mode,
     })))
+}
+
+fn open_replayed_child(
+    expected: &Expected,
+) -> Result<(Box<PendingLocalContinuation>, ValidatedTree), Box<Refusal>> {
+    let pending =
+        match PendingLocalContinuation::acquire_completed_child_replay(&expected.directory) {
+            Ok(LocalContinuationOpen::Acquired(pending)) => pending,
+            Ok(LocalContinuationOpen::Rejected(rejection)) => {
+                return Err(Box::new(Refusal::Locked(rejection)));
+            }
+            Err(error) => return Err(Box::new(Refusal::Directory(error))),
+        };
+    owned_child(&pending, expected, REPLAY_UNOWNED)?;
+    let tree = verified_tree(&pending, expected, REPLAY_UNOWNED)?;
+    Ok((pending, tree))
+}
+
+fn verified_tree(
+    pending: &PendingLocalContinuation,
+    expected: &Expected,
+    unowned: &'static str,
+) -> Result<ValidatedTree, Box<Refusal>> {
+    match pending.verify_tree_copy() {
+        Some(Ok(tree)) => Ok(tree),
+        Some(Err(mismatch)) => Err(Box::new(Refusal::TreeChanged {
+            directory: expected.directory.clone(),
+            workflow_path: pending.previous_definition().source.workflow_path.clone(),
+            mismatch,
+        })),
+        None => Err(Box::new(Refusal::Unowned(unowned))),
+    }
 }
 
 /// Refuses with `unowned` unless the run `pending` holds is the child `expected` names: in
@@ -1133,7 +1621,7 @@ fn child_definition(
 /// Whether `request` is for the child `pending` holds: its own workflow, and mapped inputs
 /// that, completed as admission completes omitted optional inputs, are its retained
 /// inputs. A mismatch is the child's rejection code.
-fn retained_request(
+pub(super) fn retained_request(
     pending: &PendingLocalContinuation,
     request: &ChildRunRequest,
 ) -> Result<(), String> {
@@ -1154,6 +1642,13 @@ fn retained_request(
     }
 }
 
+pub(super) fn replay_matches_request(
+    continuation: &ChildContinuation,
+    request: &ChildRunRequest,
+) -> bool {
+    retained_request(&continuation.pending, request).is_ok()
+}
+
 /// Begins the next attempt of the child `continuation` holds for the step's dispatched
 /// `request`, with its reason, `retry` or `host` for a failed stage and `retry`, `host` or
 /// `resume` for a nested run, and its continuation context bound. The request must be for
@@ -1162,6 +1657,7 @@ fn retained_request(
 /// `cancellation`.
 pub(super) fn begin(
     continuation: ChildContinuation,
+    workspace: useful_execution::ChildWorkspace,
     request: &ChildRunRequest,
     cancellation: CancellationSource,
 ) -> Result<(ResolvedWorkflow, AdmittedWorkflow, LocalAttemptOwner), String> {
@@ -1176,7 +1672,12 @@ pub(super) fn begin(
     } = continuation;
     // The preflight checked the same request; under the lock held since, it is checked again.
     retained_request(&pending, request)?;
-    let admitted = admitted.with_cancellation_source(cancellation);
+    let admitted = admitted
+        .with_child_workspace(workspace)
+        .with_cancellation_source(cancellation);
+    pending
+        .validate_execution_root(&admitted)
+        .map_err(|_| "working_directory_unavailable".to_owned())?;
     let owned = pending
         .begin(&admitted, from, mode, reason, edge)
         .map_err(|_| "child_continuation_unavailable".to_owned())?;

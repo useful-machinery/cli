@@ -11,13 +11,13 @@ use super::super::publication::{
     RecoveryHandlerOutcomeV1, RecoveryInvocationRoleV1, RecoveryTerminationV1, WorkflowResultV1,
     WorkspaceModifiedV1,
 };
-use super::{AttemptFinalizationV1, AttemptStepV1, DurableStepRecoveryV1, LocalRunStateV1};
+use super::{AttemptFinalizationV1, AttemptStepV1, DurableStepRecoveryV1, LocalRunStateV2};
 
 // Keep the durable state typed at the status boundary. The separately serialized
 // state document in LocalRunStatusSnapshot is only used for the JSON response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalStatusStateView {
-    pub(super) state: LocalRunStateV1,
+    pub(super) state: LocalRunStateV2,
 }
 
 /// A recorded start time and the time elapsed since it at a caller's `now`, zero for a start

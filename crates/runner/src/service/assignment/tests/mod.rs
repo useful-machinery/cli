@@ -16,30 +16,24 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::control_protocol::{
-    AssignmentPhase, HeldRun, HeldRunState, LeaseHealth, LiveStepState, OpenWord,
-    OverviewAssignment, OverviewCounts, OverviewLease, OverviewRunningStep, OverviewWait,
-    RunResult, RunnerEventKind, StepPathPart,
+    AssignmentPhase, HeldRun, HeldRunState, LiveStepState, OpenWord, OverviewAssignment,
+    OverviewCounts, OverviewRunningStep, OverviewWait, RunResult, RunnerEventKind, StepPathPart,
 };
 use crate::credential::test_credential;
 use crate::service::assignment::test_support::{
     active_step_count, align_fixture_capacity, held_assignment, hold_assignment,
-    install_run_activity, install_running_renewal_fixture,
-    install_running_renewal_fixture_at_request, install_running_renewal_fixture_beside,
-    observation_retained, reporting_assignment, take_held_assignment,
+    install_run_activity, install_running_fixture, observation_retained, reporting_assignment,
+    take_held_assignment,
 };
 use crate::service::config::{AssignmentConfig, Config, RepositoryUrlPolicy};
 use crate::service::disk::{DiskReading, DiskReadingHandle};
-use crate::service::lease_clock::{
-    ControlledLeaseClock, LeaseTimerRelease, controlled_lease_clock,
-};
 use crate::service::source::{
     CommitAvailability, CredentialBrokerFailure, ProviderCredential, WorkflowGitRevocation,
     test_support::{fixture_source_broker, unavailable_source_broker},
 };
 use crate::service::test_support::{
-    controlled_sleeper, fixture_lease_clock, fixture_sleeper, guarded_processes,
-    holding_step_workflow, process_exists, require_internal_worker_executable, run_fixture_git,
-    with_watchdog,
+    controlled_sleeper, fixture_sleeper, guarded_processes, holding_step_workflow, process_exists,
+    require_internal_worker_executable, run_fixture_git, with_watchdog,
 };
 use crate::service::tree_run::{RunPaths, RunRead};
 use crate::service::workspace::{
@@ -59,6 +53,10 @@ use useful_runner_protocol::{
 use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, host_scaled_recv};
 
 const NOW: &str = "2026-07-23T00:00:00Z";
+fn fixture_now() -> TokioInstant {
+    TokioInstant::from_std(useful_support::monotonic_now())
+}
+
 mod agent_login_overlay_tests;
 mod artifact_delivery_tests;
 mod git_continuation_tests;
@@ -70,26 +68,6 @@ const FAILING_COMMAND_FIXTURE_TEST_NAME: &str =
     "service::assignment::tests::failing_command_fixture_process";
 // USEFUL_* variables are intentionally removed from admitted command environments.
 const COMMAND_FIXTURE_SOCKET: &str = "WORKFLOW_ASSIGNMENT_COMMAND_FIXTURE_SOCKET";
-
-#[test]
-fn final_acknowledgement_grace_matches_runner_timing_contract() {
-    let fixture: Value = serde_json::from_slice(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/runner-protocol/v1/timing.json"
-    )))
-    .unwrap();
-    let duration = |field| Duration::from_secs(fixture[field].as_u64().unwrap());
-    let ping = duration("pingIntervalSeconds");
-    let pong = duration("pongTimeoutSeconds");
-    let presence = duration("presenceLeaseSeconds");
-
-    assert_eq!(
-        FINAL_ACKNOWLEDGEMENT_GRACE,
-        duration("finalAcknowledgementGraceSeconds")
-    );
-    assert_eq!(FINAL_ACKNOWLEDGEMENT_GRACE, ping);
-    assert_eq!(presence, pong + 2 * ping);
-}
 
 const SUCCESSFUL_PI: &str = r#"#!/bin/sh
 set -eu
@@ -725,17 +703,6 @@ fn failing_command_fixture_process() {
     panic!("intentional assignment command fixture failure");
 }
 
-fn policy() -> ExecutionLeasePolicy {
-    ExecutionLeasePolicy {
-        schema_version: 2,
-        force_stop_and_reap_budget_milliseconds: 5000,
-        terminal_report_delivery_budget_milliseconds: 5000,
-        renewal_delivery_budget_milliseconds: 5000,
-        lease_duration_milliseconds: 371_000,
-        fencing_margin_milliseconds: 11_000,
-    }
-}
-
 fn offer(suffix: &str) -> AssignmentOffer {
     AssignmentOffer {
         effect_id: format!("eff_01k0z6r1w8f4jy2m7q9v3x5a{suffix}"),
@@ -1166,7 +1133,7 @@ fn manager_with_fixture_source(
         // failing test leaves no process behind on a shared host.
         true,
     );
-    AssignmentManager::new(config, fixture_lease_clock(), dependencies)
+    AssignmentManager::new(config, dependencies)
 }
 
 fn manager_fixture_with_cleanup(
@@ -1182,8 +1149,7 @@ fn manager_fixture_with_cleanup(
         WorkspaceFilesystem::injected(remover, cleanup_sleeper, Arc::new(CleanupHook)),
     )
     .unwrap();
-    let mut manager = manager_with_fixture_source(&config, &source, work_root);
-    manager.retain_lease_policy(&policy()).unwrap();
+    let manager = manager_with_fixture_source(&config, &source, work_root);
     (temporary, manager)
 }
 
@@ -1267,47 +1233,6 @@ fn start_for(offered: &AssignmentOffer) -> AssignmentStart {
         run_id: offered.run_id.clone(),
         attempt_id: offered.attempt_id.clone(),
         execution_spec_id: offered.execution_spec.execution_spec_id.clone(),
-        lease: ExecutionLeaseGrant { sequence: 1 },
-    }
-}
-
-fn start_from_civil_time(offered: &AssignmentOffer, sent_at: &str) -> AssignmentStart {
-    let encoded = serde_json::to_vec(&json!({
-        "protocolVersion": 1,
-        "direction": "cloud_to_runner",
-        "messageId": "cmsg_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "sentAt": sent_at,
-        "type": "assignment_start",
-        "payloadVersion": 1,
-        "payload": {
-            "effectId": "eff_01k0z6r1w8f4jy2m7q9v3x5abh",
-            "assignmentId": offered.assignment_id,
-            "runId": offered.run_id,
-            "attemptId": offered.attempt_id,
-            "executionSpecId": offered.execution_spec.execution_spec_id,
-            "lease": { "leaseSequence": 1 }
-        }
-    }))
-    .unwrap();
-    let CloudFrame::AssignmentStart {
-        effect_id,
-        assignment_id,
-        run_id,
-        attempt_id,
-        execution_spec_id,
-        lease,
-        ..
-    } = decode_cloud_frame(&encoded).expect("civil-time assignment start must decode")
-    else {
-        panic!("fixture decoded as another Cloud frame");
-    };
-    AssignmentStart {
-        effect_id,
-        assignment_id,
-        run_id,
-        attempt_id,
-        execution_spec_id,
-        lease,
     }
 }
 
@@ -1465,22 +1390,13 @@ fn start_authorization_for(offered: &AssignmentOffer) -> AssignmentStartAuthoriz
     }
 }
 
-fn renewal_for(offered: &AssignmentOffer) -> AssignmentRenewal {
-    AssignmentRenewal {
-        effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5abj".to_owned(),
-        assignment_id: offered.assignment_id.clone(),
-        run_id: offered.run_id.clone(),
-        attempt_id: offered.attempt_id.clone(),
-        lease: ExecutionLeaseGrant { sequence: 2 },
-    }
-}
-
 fn enqueue_finished(manager: &AssignmentManager, identity: &AssignmentIdentity) -> u64 {
     manager
         .outbox
         .enqueue(AssignmentObservation::Execution {
             assignment_id: identity.assignment_id.clone(),
             attempt_id: identity.attempt_id.clone(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Finished {
                 diagnostic: None,
                 final_execution_event_sequence: 1,
@@ -1494,7 +1410,7 @@ fn enqueue_finished(manager: &AssignmentManager, identity: &AssignmentIdentity) 
         .unwrap()
 }
 
-fn enqueue_completion(manager: &AssignmentManager, final_delivery_deadline: LeaseInstant) -> u64 {
+fn enqueue_completion(manager: &AssignmentManager) -> u64 {
     let identity = match held_assignment(manager) {
         Some(HeldAssignment::Running(running)) => running.identity.clone(),
         _ => panic!("fixture assignment must be running"),
@@ -1505,8 +1421,6 @@ fn enqueue_completion(manager: &AssignmentManager, final_delivery_deadline: Leas
         .send(ManagerEvent::Finished {
             assignment_id: identity.assignment_id,
             final_observation_id: Some(final_observation_id),
-            final_delivery_deadline: Some(final_delivery_deadline),
-            lease_clock_failed: false,
             fenced: false,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
@@ -1550,124 +1464,24 @@ pub(super) async fn cancellable_running_fixture() -> (
     (temporary, manager, offered, cancellation)
 }
 
-fn request_next_renewal(manager: &mut AssignmentManager, offered: &AssignmentOffer) {
-    let causal_lease = match held_assignment(manager) {
-        Some(HeldAssignment::Running(running)) => running.causal_lease.clone(),
-        _ => panic!("assignment must remain running"),
-    };
-    causal_lease
-        .request_renewal(
-            1,
-            MINIMUM_RENEWAL_HEADROOM,
-            &offered.assignment_id,
-            &offered.attempt_id,
-            &manager.lease_clock,
-            &manager.outbox,
-        )
-        .unwrap();
-}
-
-async fn controlled_execution_job(
-    manager: &mut AssignmentManager,
-    offered: &AssignmentOffer,
-) -> (
-    ControlledLeaseClock,
-    tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
-    ExecutionJob,
-) {
-    let (lease_clock, control, waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    offer_then_prepare(manager, offered).await;
-    let job = execution_job(manager, offered);
-    (control, waits, job)
-}
-
-async fn controlled_running_fixture(
-    recorder: Option<Arc<crate::telemetry::Recorder>>,
-) -> (
-    tempfile::TempDir,
-    AssignmentManager,
-    tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
-    AssignmentOffer,
-    PathBuf,
-) {
-    controlled_running_fixture_of(
-        "schemaVersion: 1\nsteps:\n  wait:\n    kind: cmd\n    command:\n      argv: [\"sh\", \"-c\", \"sleep 60\"]\n",
-        recorder,
-    )
-    .await
-}
-
-/// `workflow` started, its lease timers controlled, beside a sentinel in its workspace, with
-/// `recorder` as the manager's telemetry recorder.
-async fn controlled_running_fixture_of(
+/// Starts `workflow` with its workspace retained for inspection.
+async fn running_fixture_of(
     workflow: &str,
-    recorder: Option<Arc<crate::telemetry::Recorder>>,
 ) -> (
     tempfile::TempDir,
     AssignmentManager,
-    tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
     AssignmentOffer,
     PathBuf,
 ) {
     let (temporary, mut manager) = manager_fixture(workflow);
-    manager.recorder = recorder;
-    let (lease_clock, _control, lease_waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
     let offered = offer("bg");
     offer_then_prepare(&mut manager, &offered).await;
     let workspace = match held_assignment(&manager) {
         Some(HeldAssignment::Accepted(accepted)) => accepted.root.workspace.path(),
         _ => panic!("fixture assignment must be accepted"),
     };
-    fs::write(
-        workspace.join("lease-loss-sentinel"),
-        b"retained lease bytes",
-    )
-    .unwrap();
     spawn_execution(&mut manager, &offered);
-    (temporary, manager, lease_waits, offered, workspace)
-}
-
-async fn lease_wait_request(
-    requests: &mut tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
-    expected: Duration,
-) -> LeaseTimerRelease {
-    loop {
-        let (duration, release) = requests
-            .recv()
-            .await
-            .expect("controlled lease clock closed before the expected timer");
-        if duration == expected {
-            return release;
-        }
-    }
-}
-
-async fn wait_for_renewal_request(manager: &mut AssignmentManager) -> PendingAssignmentObservation {
-    let notification = manager.notification();
-    with_watchdog(async {
-        loop {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(requested) = manager
-                .pending_observations(&BTreeSet::new(), 10)
-                .into_iter()
-                .find(|pending| {
-                    matches!(
-                        pending.observation,
-                        AssignmentObservation::LeaseRenewalRequested { .. }
-                    )
-                })
-            {
-                break requested;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("runner did not request renewal")
+    (temporary, manager, offered, workspace)
 }
 
 async fn wait_for_manager_state(
@@ -1691,9 +1505,10 @@ async fn assert_workflow_environment_unsupported(manager: &mut AssignmentManager
     assert!(matches!(
         &pending[0].observation,
         AssignmentObservation::Decision(AssignmentDecision::Rejected {
-            decline: AssignmentDecline::Diagnosed { decline, stage: "admission", cause: "admission_invalid", .. },
+            decline: AssignmentDecline::Diagnosed { decline, stage, cause, .. },
             ..
-        }) if **decline == AssignmentDecline::RunnerUnable(RunnerUnableReason::WorkflowEnvironmentUnsupported)
+        }) if stage == "admission" && cause == "admission_invalid"
+            && **decline == AssignmentDecline::RunnerUnable(RunnerUnableReason::WorkflowEnvironmentUnsupported)
     ));
     settle_cleanup(manager).await;
     assert!(held_assignment(manager).is_none());
@@ -1790,7 +1605,9 @@ async fn wait_for_carrier_registration(
     }
 }
 
-async fn wait_for_terminal(manager: &mut AssignmentManager) -> Vec<ExecutionReport> {
+pub(in crate::service) async fn wait_for_terminal(
+    manager: &mut AssignmentManager,
+) -> Vec<ExecutionReport> {
     let notification = manager.notification();
     loop {
         let notified = notification.notified();
@@ -1814,7 +1631,6 @@ async fn wait_for_terminal(manager: &mut AssignmentManager) -> Vec<ExecutionRepo
                     | AssignmentObservation::ContinuationReady { .. }
                     | AssignmentObservation::Decision(_)
                     | AssignmentObservation::CancellationApplied(_)
-                    | AssignmentObservation::LeaseRenewalRequested { .. }
                     | AssignmentObservation::WorkspaceRetention { .. }
                     | AssignmentObservation::Artifact { .. } => None,
                 })
@@ -2344,13 +2160,6 @@ fn replacement_capacity_is_checked_and_reserved_from_the_effective_definition() 
         validate_carried_capacity(&offered.execution_spec, &replacement),
         Ok(())
     );
-    let outbox = ObservationOutbox::new();
-    let capacity = &offered.execution_spec.capacity;
-    let transitions = usize::try_from(capacity.selected_maximum_transitions).unwrap();
-    assert_eq!(
-        outbox.reserve(transitions, capacity.encoded_outbox_bytes),
-        Ok(transitions)
-    );
     offered.execution_spec.capacity.encoded_outbox_bytes -= 1;
     assert_eq!(
         validate_carried_capacity(&offered.execution_spec, &replacement),
@@ -2759,13 +2568,7 @@ async fn credential_teardown_failure_after_prepared_delivery_retains_and_admits_
     let job = execution_job(&mut manager, &offered);
     drop(job);
     fs::write(workspace.join(".git/config.lock"), b"synthetic lock").unwrap();
-    let deadline = manager
-        .lease_clock
-        .now()
-        .unwrap()
-        .checked_add(Duration::from_secs(5))
-        .unwrap();
-    let final_observation_id = enqueue_completion(&manager, deadline);
+    let final_observation_id = enqueue_completion(&manager);
 
     wait_for_execution_finalization(&mut manager).await;
     let pending = manager.pending_observations(&BTreeSet::new(), 100);
@@ -3252,20 +3055,13 @@ fn cancellation_effect_identity_fences_every_later_effect_kind() {
         Err(AssignmentManagerFailure::ConflictingOffer)
     );
 
-    let mut conflicting_renewal = renewal_for(&offered);
-    conflicting_renewal.effect_id = cancel.effect_id.clone();
-    assert!(matches!(
-        manager.handle_renewal(conflicting_renewal),
-        Err(AssignmentManagerFailure::ConflictingOffer)
-    ));
-
     assert_eq!(
         manager.handle_release(AssignmentRelease {
             effect_id: cancel.effect_id.clone(),
             assignment_id: offered.assignment_id.clone(),
             run_id: offered.run_id.clone(),
             attempt_id: offered.attempt_id.clone(),
-            reason: "execution_lease_expired".to_owned(),
+            reason: "target_presence_lost".to_owned(),
         }),
         Err(AssignmentManagerFailure::ConflictingOffer)
     );
@@ -3277,7 +3073,7 @@ fn retained_release_fences_replay_payload_and_later_cancellation() {
         "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
     let (_temporary, mut manager) = manager_fixture(workflow);
     let offered = offer("bg");
-    let release = release_for(&offered, "br", "execution_lease_expired");
+    let release = release_for(&offered, "br", "target_presence_lost");
     manager.handle_release(release.clone()).unwrap();
     manager.handle_release(release.clone()).unwrap();
 
@@ -3659,6 +3455,7 @@ async fn run_event_ends_once_at_terminal_ack_or_fence() {
         .enqueue(AssignmentObservation::Execution {
             assignment_id: offered.assignment_id.clone(),
             attempt_id: offered.attempt_id.clone(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Aborted {
                 last_execution_event_sequence: 0,
                 reason: "runner_internal_failure".to_owned(),
@@ -3725,6 +3522,7 @@ async fn run_phases_are_recorded_as_children_of_the_run() {
         .enqueue(AssignmentObservation::Execution {
             assignment_id: offered.assignment_id.clone(),
             attempt_id: offered.attempt_id.clone(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Aborted {
                 last_execution_event_sequence: 0,
                 reason: "runner_internal_failure".to_owned(),
@@ -3942,6 +3740,7 @@ async fn a_rejected_resent_offer_leaves_the_live_run_open() {
         .enqueue(AssignmentObservation::Execution {
             assignment_id: offered.assignment_id.clone(),
             attempt_id: offered.attempt_id.clone(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Aborted {
                 last_execution_event_sequence: 0,
                 reason: "runner_internal_failure".to_owned(),
@@ -3986,7 +3785,7 @@ async fn shutdown_ends_a_run_it_gives_up_before_execution() {
         held_assignment(&manager),
         Some(HeldAssignment::Accepted(_))
     ));
-    manager.outbox.maximum_encoded_bytes = 0;
+    manager.outbox.block_writes();
     assert_eq!(
         manager.begin_shutdown(),
         Err(AssignmentManagerFailure::DecisionCapacity)
@@ -4006,8 +3805,6 @@ async fn fenced_completion_keeps_its_disposition_without_a_report() {
         .send(ManagerEvent::Finished {
             assignment_id: offered.assignment_id.clone(),
             final_observation_id: None,
-            final_delivery_deadline: None,
-            lease_clock_failed: false,
             fenced: true,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
@@ -4052,59 +3849,6 @@ async fn failed_execution_activation_is_classified_without_error_text() {
             .unwrap()
             .contains(_temporary.path().to_str().unwrap())
     );
-}
-
-#[tokio::test]
-async fn terminal_grace_clock_error_classifies_the_retained_run() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager, offered, _job, capture) = run_event_fixture(workflow).await;
-    let (clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = clock;
-    control.make_timer_unavailable();
-    let deadline = manager.lease_clock.now().unwrap();
-    assert_eq!(
-        manager.start_final_grace(offered.assignment_id.clone(), 1, deadline, false),
-        Err(LeaseClockError::TimerUnavailable)
-    );
-    assert!(
-        capture
-            .events()
-            .iter()
-            .all(|event| event["event.name"] != "runner.run")
-    );
-    drop(manager);
-    let event = capture.event("runner.run");
-    assert_eq!(event["um.run.result"], "aborted");
-    assert_eq!(event["um.failure.cause_type"], "lease_timer_unavailable");
-    assert_eq!(event["um.diagnostic.stage"], "terminal_acknowledgement");
-}
-
-#[tokio::test]
-async fn terminal_grace_wait_failure_classifies_the_retained_run() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager, offered, _job, capture) = run_event_fixture(workflow).await;
-    let (clock, control, mut waits) = controlled_lease_clock();
-    manager.lease_clock = clock;
-    let deadline = manager.lease_clock.now().unwrap();
-    manager
-        .start_final_grace(offered.assignment_id.clone(), 1, deadline, false)
-        .unwrap();
-    let (_, release) = waits.recv().await.unwrap();
-    control.make_wait_unavailable();
-    release.release();
-    let failure = manager.events.recv().await.unwrap();
-    assert!(
-        matches!(&failure, ManagerEvent::LeaseClockFailed { assignment_id, error: LeaseClockError::TimerWaitFailed } if assignment_id == &offered.assignment_id)
-    );
-    manager.event_sender.send(failure).unwrap();
-    manager.drain_events();
-    assert!(manager.lease_clock_failed);
-    drop(manager);
-    let event = capture.event("runner.run");
-    assert_eq!(event["um.failure.cause_type"], "lease_timer_wait_failed");
-    assert_eq!(event["um.diagnostic.stage"], "terminal_acknowledgement");
 }
 
 #[tokio::test]
@@ -4161,6 +3905,44 @@ async fn authorized_execution_reports_one_run_after_acknowledgement() {
             assert!(run["um.failure.phase"].is_string());
             assert!(run["um.failure.code"].is_string());
         }
+    }
+}
+
+#[tokio::test]
+async fn finalizer_workspace_declarations() {
+    let workflow = r#"schemaVersion: 1
+steps:
+  ordinary:
+    kind: cmd
+    command: {argv: [sh, -c, 'touch root.txt']}
+finalizers:
+  prepare:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -c, 'test -z "$(ls -A)" && touch prepared.txt']}
+  report:
+    kind: cmd
+    workspace: read
+    after: [prepare]
+    command: {argv: [sh, -c, 'test -f prepared.txt && test ! -e root.txt']}
+  finish:
+    kind: cmd
+    after: [report]
+    command: {argv: [sh, -c, 'test -f root.txt && test ! -e prepared.txt']}
+"#;
+    let (_temporary, mut manager) = manager_fixture(workflow);
+    let reports = offer_and_execute(&mut manager).await;
+    let Some(ExecutionReport::Finished { outcome, .. }) = reports.last() else {
+        panic!("unexpected reports: {reports:#?}");
+    };
+    assert_eq!(outcome["outcome"], "succeeded");
+    let finalizers = outcome["finalization"]["finalizers"].as_array().unwrap();
+    for name in ["prepare", "report", "finish"] {
+        assert!(
+            finalizers
+                .iter()
+                .any(|node| node["id"] == name && node["state"] == "succeeded")
+        );
     }
 }
 
@@ -4246,35 +4028,6 @@ async fn cloud_graceful_cancellation_preserves_open_finalizers() {
 }
 
 #[tokio::test]
-async fn causally_requested_renewal_survives_user_cancellation() {
-    for (mode, suffix) in [
-        (CancellationMode::Graceful, "bm"),
-        (CancellationMode::Force, "bn"),
-    ] {
-        let workflow = "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-        let (_temporary, mut manager) = manager_fixture(workflow);
-        let (lease_clock, control, _waits) = controlled_lease_clock();
-        manager.lease_clock = lease_clock;
-        let offered = offer("bg");
-        offer_then_prepare(&mut manager, &offered).await;
-        let job = execution_job(&mut manager, &offered);
-        control.advance(Duration::from_secs(1));
-        request_next_renewal(&mut manager, &offered);
-
-        manager
-            .handle_cancel(cancel_for(&offered, mode, suffix))
-            .unwrap();
-        let decision = manager
-            .handle_renewal(renewal_for(&offered))
-            .unwrap_or_else(|failure| panic!("{mode:?} renewal failed: {failure:?}"));
-
-        assert_eq!(decision.disposition, RenewalDisposition::Applied);
-        assert_eq!(job.authority_updates.borrow().sequence, 2);
-        assert!(!job.authority_updates.borrow().revoked);
-    }
-}
-
-#[tokio::test]
 async fn user_cancellation_completion_waits_for_process_quiescence() {
     let workflow =
         "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
@@ -4347,35 +4100,12 @@ async fn failed_containment_suppresses_cancellation_completion_and_slot_reuse() 
     let (_temporary, mut manager) = manager_fixture(workflow);
     let offered = offer("bg");
     offer_then_prepare(&mut manager, &offered).await;
-    let mut job = execution_job(&mut manager, &offered);
+    let job = execution_job(&mut manager, &offered);
     job.use_quiescence_fixture(Arc::new(AtomicBool::new(false)));
-    let (clock, _control, mut waits) = controlled_lease_clock();
-    job.use_containment_clock(clock);
     manager
         .handle_cancel(cancel_for(&offered, CancellationMode::Graceful, "bm"))
         .unwrap();
     job.spawn();
-    with_watchdog(async {
-        let notification = manager.notification();
-        let mut released = 0;
-        while released < 80 {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let pending = manager.pending_observations(&BTreeSet::new(), 100);
-            fail_pending_artifact_registrations(&mut manager, &pending);
-            tokio::select! {
-                Some((_, timer)) = waits.recv() => {
-                    timer.release();
-                    released += 1;
-                }
-                () = &mut notified => {}
-            }
-        }
-    })
-    .await
-    .expect("failed containment did not complete bounded rechecks");
-
     with_watchdog(async {
         let notification = manager.notification();
         loop {
@@ -4437,8 +4167,6 @@ async fn stale_completion_events_preserve_an_accepted_successor() {
             ManagerEvent::Finished {
                 assignment_id: identity.assignment_id,
                 final_observation_id: Some(final_observation_id),
-                final_delivery_deadline: None,
-                lease_clock_failed: false,
                 fenced: false,
                 retained_root: None,
                 quiescence: ProcessQuiescence::Proven,
@@ -4530,7 +4258,7 @@ async fn cleanup_failure_interrupts_the_other_held_runs_before_the_exit() {
         _ => panic!("the quarantined assignment must be accepted"),
     };
     let running = offer("bh");
-    let _running_fixture = install_running_renewal_fixture(&mut manager, running.clone());
+    let _running_fixture = install_running_fixture(&mut manager, running.clone());
     let identity = accepted.identity.clone();
     let final_observation_id = enqueue_finished(&manager, &identity);
     hold_assignment(
@@ -4593,19 +4321,11 @@ async fn cleanup_failure_interrupts_the_other_held_runs_before_the_exit() {
     // The interrupted run settles: its terminal report is queued and acknowledged.
     let running_identity = AssignmentIdentity::from_offer(&running);
     let report = enqueue_finished(&manager, &running_identity);
-    let deadline = manager
-        .lease_clock
-        .now()
-        .unwrap()
-        .checked_add(Duration::from_secs(5))
-        .unwrap();
     manager
         .event_sender
         .send(ManagerEvent::Finished {
             assignment_id: running.assignment_id.clone(),
             final_observation_id: Some(report),
-            final_delivery_deadline: Some(deadline),
-            lease_clock_failed: false,
             fenced: false,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
@@ -4863,19 +4583,9 @@ async fn shutdown_starts_finishing_cleanup_before_the_five_second_reserve() {
             reported_wait: false,
         })),
     );
-    let (lease_clock, _control, mut waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-
+    manager.shutdown_cleanup_deadline = Some(fixture_now());
     manager.begin_shutdown().unwrap();
-    let notification = manager.notification();
-    let elapsed = notification.notified();
-    tokio::pin!(elapsed);
-    lease_wait_request(&mut waits, crate::service::SHUTDOWN_CLEANUP_START_TIMEOUT)
-        .await
-        .release();
-    elapsed.await;
-    manager.pending_observations(&BTreeSet::new(), 10);
-    settle_cleanup(&mut manager).await;
+    test_support::wait_for_assignment_settled(&mut manager, &offered.assignment_id).await;
 
     assert!(!root_path.exists());
     assert!(manager.shutdown_complete());
@@ -5096,7 +4806,6 @@ async fn shutdown_while_waiting_for_start_authority_reports_interruption_without
                 ExecutionReport::Interrupted {
                     final_execution_event_sequence: 2,
                     reason,
-                    lease_loss: None,
                     terminal_outcome,
                     ..
                 },
@@ -5151,436 +4860,25 @@ async fn cancellation_during_start_authorization_reports_pre_execution_stop() {
     assert_no_executed_workflow_reports(&mut manager);
 }
 
-fn authority_offsets(authority: &LeaseAuthority) -> Vec<Duration> {
-    [
-        authority.renewal_request,
-        authority.cancellation_start,
-        authority.force_stop_start,
-        authority.force_stop_end,
-        authority.local_expiry,
-    ]
-    .into_iter()
-    .map(|boundary| boundary.checked_duration_since(authority.basis).unwrap())
-    .collect()
-}
-
-#[test]
-fn lease_schedule_matches_runner_timing_fixture() {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../../tests/fixtures/runner-timing/v1/cases.json"
-    ))
-    .unwrap();
-    assert_eq!(fixture["schemaVersion"], 1);
-    let (clock, _control, _waits) = controlled_lease_clock();
-    let basis = clock.now().unwrap();
-
-    for case in fixture["lease"].as_array().unwrap() {
-        let welcome = serde_json::to_vec(&json!({
-            "protocolVersion": 1,
-            "direction": "cloud_to_runner",
-            "messageId": "cmsg_01ky7dhjg00000000000000002",
-            "sentAt": NOW,
-            "type": "welcome",
-            "payloadVersion": 1,
-            "payload": {
-                "sessionId": "rsn_01ky7dhjg00000000000000001",
-                "pingIntervalSeconds": 60,
-                "pongTimeoutSeconds": 120,
-                "leasePolicy": case["policy"]
-            }
-        }))
-        .unwrap();
-        let CloudFrame::Welcome { lease_policy, .. } = decode_cloud_frame(&welcome).unwrap() else {
-            panic!("fixture decoded as another Cloud frame");
-        };
-        let grace = Duration::from_millis(case["cancellationGraceMilliseconds"].as_u64().unwrap());
-        let authority = LeaseAuthority::derive(1, basis, &lease_policy, grace).unwrap();
-        let duration =
-            |field: &str| Duration::from_nanos(case["expected"][field].as_u64().unwrap());
-        let expected = [
-            "renewalRequestNanoseconds",
-            "cancellationStartNanoseconds",
-            "forceStopStartNanoseconds",
-            "forceStopEndNanoseconds",
-            "localExpiryNanoseconds",
-        ]
-        .map(duration);
-        assert_eq!(authority_offsets(&authority), expected, "{}", case["name"]);
-        assert_eq!(
-            authority.renewal_retry_interval,
-            duration("renewalRetryIntervalNanoseconds"),
-            "{}: renewal retry interval",
-            case["name"]
-        );
-    }
-}
-
-#[test]
-fn welcomed_policy_requires_two_complete_renewal_leads() {
-    for (renewal_budget_ms, lease_duration_ms, valid) in [
-        (5_000, 371_000, true),
-        (5_000, 370_999, false),
-        (40_000, 391_000, true),
-        (40_000, 390_999, false),
-    ] {
-        let mut candidate = policy();
-        candidate.renewal_delivery_budget_milliseconds = renewal_budget_ms;
-        candidate.lease_duration_milliseconds = lease_duration_ms;
-        assert_eq!(validate_lease_policy(&candidate).is_ok(), valid);
-    }
-}
-
-#[test]
-fn active_policy_asks_a_third_into_the_window_for_every_grace() {
-    let policy = policy();
-    let renewal_lead =
-        Duration::from_millis(policy.renewal_delivery_budget_milliseconds.unsigned_abs())
-            .max(MINIMUM_RENEWAL_HEADROOM);
-    for grace_seconds in 1..=300 {
-        let (clock, _control, _waits) = controlled_lease_clock();
-        let basis = clock.now().unwrap();
-        let authority =
-            LeaseAuthority::derive(1, basis, &policy, Duration::from_secs(grace_seconds)).unwrap();
-        let cancellation_window = authority
-            .cancellation_start
-            .checked_duration_since(basis)
-            .unwrap();
-        assert_eq!(
-            authority
-                .renewal_request
-                .checked_duration_since(basis)
-                .unwrap(),
-            cancellation_window / 3,
-        );
-        assert!(
-            authority
-                .cancellation_start
-                .checked_duration_since(authority.renewal_request)
-                .unwrap()
-                >= renewal_lead
-        );
-    }
-}
-
-#[test]
-fn active_policy_boundaries_advance_during_suspend() {
-    for (grace_seconds, expected_offsets) in [
-        (
-            1,
-            [
-                Duration::from_secs(359) / 3,
-                Duration::from_secs(359),
-                Duration::from_secs(360),
-                Duration::from_secs(365),
-                Duration::from_secs(371),
-            ],
-        ),
-        (
-            300,
-            [
-                Duration::from_secs(60) / 3,
-                Duration::from_secs(60),
-                Duration::from_secs(360),
-                Duration::from_secs(365),
-                Duration::from_secs(371),
-            ],
-        ),
-    ] {
-        let (clock, control, _waits) = controlled_lease_clock();
-        let basis = clock.now().unwrap();
-        let authority =
-            LeaseAuthority::derive(1, basis, &policy(), Duration::from_secs(grace_seconds))
-                .unwrap();
-        assert_eq!(authority_offsets(&authority), expected_offsets);
-        control.simulate_suspend(expected_offsets[0]);
-        assert_eq!(clock.now().unwrap(), authority.renewal_request);
-        assert_eq!(
-            authority
-                .cancellation_start
-                .checked_duration_since(clock.now().unwrap())
-                .unwrap(),
-            expected_offsets[1] - expected_offsets[0],
-        );
-    }
-
-    let (clock, _control, _waits) = controlled_lease_clock();
-    let basis = clock.now().unwrap();
-    let initial = LeaseAuthority::derive(1, basis, &policy(), Duration::from_secs(300)).unwrap();
-    let renewed = LeaseAuthority::derive(
-        2,
-        initial.renewal_request,
-        &policy(),
-        Duration::from_secs(300),
-    )
-    .unwrap();
-    assert_eq!(
-        renewed
-            .renewal_request
-            .checked_duration_since(initial.renewal_request)
-            .unwrap(),
-        Duration::from_secs(60) / 3,
-    );
-}
-
 #[tokio::test]
-async fn maximum_grace_renewal_delivery_boundary_is_fail_closed() {
-    fn fixture(
-        label: &str,
-    ) -> (
-        tempfile::TempDir,
-        AssignmentManager,
-        PathBuf,
-        PathBuf,
-        PathBuf,
-        AssignmentOffer,
-    ) {
-        let placeholder = "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-        let (temporary, manager) = manager_fixture(placeholder);
-        let marker = temporary.path().join(format!("{label}-invocations"));
-        let started = temporary.path().join(format!("{label}-started"));
-        let release = temporary.path().join(format!("{label}-release"));
-        // Opening the invocation marker can expose an empty file before `printf` runs.
-        // Publish a distinct readiness boundary only after the append has completed.
-        let script = format!(
-            "printf 'invoked\\n' >> {} && mkdir {}; while [ ! -e {} ]; do sleep 0.01; done",
-            marker.display(),
-            started.display(),
-            release.display()
-        );
-        let argv = serde_json::to_string(&["sh", "-c", script.as_str()]).unwrap();
-        fs::write(
-                temporary.path().join("source/workflow.yaml"),
-                format!(
-                    "schemaVersion: 1\nsteps:\n  wait:\n    kind: cmd\n    command:\n      argv: {argv}\n"
-                ),
-            )
-            .unwrap();
-        let source = temporary.path().join("source");
-        run_fixture_git(&source, &["add", "workflow.yaml"]);
-        run_fixture_git(&source, &["commit", "--quiet", "-m", "update workflow"]);
-        let mut offered = offer(label);
-        offered
-            .execution_spec
-            .execution_limits
-            .cancellation_grace_seconds = 300;
-        (temporary, manager, marker, started, release, offered)
-    }
-
-    fn assert_one_invocation(marker: &Path) {
-        assert_eq!(fs::read_to_string(marker).unwrap(), "invoked\n");
-    }
-
-    // The maximum grace leaves a 60-second cancellation window, asked a third into.
-    let renewal_request = Duration::from_secs(60) / 3;
-    let renewal_remainder = Duration::from_secs(60) - renewal_request;
-    let (_temporary, mut manager, marker, started, release, offered) = fixture("bg");
-    let (control, mut waits, job) = controlled_execution_job(&mut manager, &offered).await;
-    job.spawn();
-    wait_for_fixture_path(&started).await;
-    assert_one_invocation(&marker);
-    lease_wait_request(&mut waits, renewal_request)
-        .await
-        .release();
-    let _request = wait_for_renewal_request(&mut manager).await;
-    let obsolete_cancellation_wait = lease_wait_request(&mut waits, renewal_remainder).await;
-    control.advance(renewal_remainder - Duration::from_millis(1));
-    let renewal = renewal_for(&offered);
-    let decision = manager.handle_renewal(renewal.clone()).unwrap();
-    assert_eq!(decision.disposition, RenewalDisposition::Applied);
-    assert_eq!(decision.request_age_ms, Some(39_999));
-    assert_eq!(decision.cancellation_headroom_ms, Some(1));
-    assert_eq!(
-        manager.handle_renewal(renewal).unwrap().disposition,
-        RenewalDisposition::ReplayApplied,
-    );
-    control.advance(Duration::from_millis(2));
-    obsolete_cancellation_wait.release();
-    let renewed_request_wait = with_watchdog(lease_wait_request(&mut waits, Duration::ZERO))
-        .await
-        .expect("supervisor did not replace the obsolete cancellation timer");
-    assert!(matches!(
-        held_assignment(&manager),
-        Some(HeldAssignment::Running(running))
-            if running.current_grant.sequence == 2
-                && running.cancellation.cancellation_reason().is_none()
-    ));
-    renewed_request_wait.release();
-    assert_one_invocation(&marker);
-    fs::write(release, b"complete").unwrap();
-    let reports = with_watchdog(wait_for_terminal(&mut manager))
-        .await
-        .expect("renewed workflow did not finish");
-    assert_succeeded(&reports);
-    assert_one_invocation(&marker);
-
-    let (
-        _temporary,
-        mut boundary_manager,
-        boundary_marker,
-        boundary_started,
-        boundary_release,
-        boundary_offer,
-    ) = fixture("bh");
-    let (boundary_control, mut boundary_waits, boundary_job) =
-        controlled_execution_job(&mut boundary_manager, &boundary_offer).await;
-    boundary_job.spawn();
-    wait_for_fixture_path(&boundary_started).await;
-    assert_one_invocation(&boundary_marker);
-    lease_wait_request(&mut boundary_waits, renewal_request)
-        .await
-        .release();
-    let _request = wait_for_renewal_request(&mut boundary_manager).await;
-    boundary_control.advance(renewal_remainder);
-    let late = boundary_manager
-        .handle_renewal(renewal_for(&boundary_offer))
-        .unwrap();
-    assert_eq!(late.disposition, RenewalDisposition::CancellationStarted);
-    assert_eq!(late.request_age_ms, Some(40_000));
-    assert_eq!(late.cancellation_headroom_ms, Some(0));
-    assert!(matches!(
-        held_assignment(&boundary_manager),
-        Some(HeldAssignment::Running(running))
-            if running.current_grant.sequence == 1
-                && running.cancellation.cancellation_reason()
-                    == Some(CancellationReason::ExecutionLeaseExpired)
-                && running.authority_updates.borrow().revoked
-    ));
-    fs::write(boundary_release, b"complete").unwrap();
-    boundary_control.advance(Duration::from_secs(300));
-    lease_wait_request(&mut boundary_waits, renewal_remainder)
-        .await
-        .release();
-    with_watchdog(wait_for_terminal(&mut boundary_manager))
-        .await
-        .expect("cancelled workflow did not finish");
-    assert_one_invocation(&boundary_marker);
-}
-
-#[tokio::test]
-async fn slow_renewal_is_applied_before_cancellation_and_reports_real_headroom() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = execution_job(&mut manager, &offered);
-    let original = job.authority_updates.borrow().clone();
-    control.advance(
-        original
-            .renewal_request
-            .checked_duration_since(manager.lease_clock.now().unwrap())
-            .unwrap(),
-    );
-    let Some(HeldAssignment::Running(running)) = held_assignment(&manager) else {
-        panic!("expected running assignment")
-    };
-    running
-        .causal_lease
-        .request_renewal(
-            1,
-            MINIMUM_RENEWAL_HEADROOM,
-            &offered.assignment_id,
-            &offered.attempt_id,
-            &manager.lease_clock,
-            &manager.outbox,
-        )
-        .unwrap();
-    control.advance(Duration::from_secs(20));
-    let renewal = renewal_for(&offered);
-    let decision = manager.handle_renewal(renewal.clone()).unwrap();
-    assert_eq!(decision.disposition, RenewalDisposition::Applied);
-    assert_eq!(decision.cancellation_headroom_ms, Some(219_333));
-    assert_eq!(decision.request_age_ms, Some(20_000));
-    assert_eq!(job.authority_updates.borrow().sequence, 2);
-    assert_eq!(
-        manager.handle_renewal(renewal).unwrap().disposition,
-        RenewalDisposition::ReplayApplied
-    );
-    let (recorder, capture) = crate::telemetry::test_recorder("renewal-test");
-    let event = recorder.start("runner.effect_acknowledgement", []);
-    decision.record(&event);
-    event.finish(TelemetryOutcome::Success);
-    let event = capture.event("runner.effect_acknowledgement");
-    assert_eq!(event["um.lease.disposition"], "applied");
-    assert_eq!(event["um.lease.cancellation_headroom_ms"], 219_333);
-    assert_eq!(event["um.lease.request_age_ms"], 20_000);
-}
-
-#[tokio::test]
-async fn renewal_asked_a_third_into_the_window_outlasts_the_incident_outage() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = execution_job(&mut manager, &offered);
-    let original = job.authority_updates.borrow().clone();
-    control.advance(
-        original
-            .renewal_request
-            .checked_duration_since(manager.lease_clock.now().unwrap())
-            .unwrap(),
-    );
-    let Some(HeldAssignment::Running(running)) = held_assignment(&manager) else {
-        panic!("expected running assignment")
-    };
-    running
-        .causal_lease
-        .request_renewal(
-            1,
-            MINIMUM_RENEWAL_HEADROOM,
-            &offered.assignment_id,
-            &offered.attempt_id,
-            &manager.lease_clock,
-            &manager.outbox,
-        )
-        .unwrap();
-    // The Gateway was unreachable for 58 seconds in the incident that lost a run.
-    control.advance(Duration::from_secs(58));
-    let decision = manager.handle_renewal(renewal_for(&offered)).unwrap();
-    assert_eq!(decision.disposition, RenewalDisposition::Applied);
-    assert_eq!(job.authority_updates.borrow().sequence, 2);
-}
-
-#[tokio::test]
-async fn each_held_assignment_is_renewed_cancelled_released_and_finished_by_its_own_id() {
-    fn renewal(offered: &AssignmentOffer, suffix: &str) -> AssignmentRenewal {
-        AssignmentRenewal {
-            effect_id: format!("eff_01k0z6r1w8f4jy2m7q9v3x5a{suffix}"),
-            ..renewal_for(offered)
-        }
-    }
+async fn each_held_assignment_is_cancelled_released_and_finished_by_its_own_id() {
     let first = offer("ra");
     let second = offer("rb");
 
     // A cancellation and an end reach only their own assignment.
     let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
-    let first_timing = install_running_renewal_fixture(&mut manager, first.clone());
-    let second_timing =
-        install_running_renewal_fixture_beside(&mut manager, second.clone(), &first_timing);
-    assert_eq!(
-        manager
-            .handle_renewal(renewal(&second, "rc"))
-            .unwrap()
-            .disposition,
-        RenewalDisposition::Applied
-    );
+    let first_cancellation = install_running_fixture(&mut manager, first.clone());
+    let second_cancellation = install_running_fixture(&mut manager, second.clone());
     manager
         .handle_cancel(cancel_for(&second, CancellationMode::Graceful, "rd"))
         .unwrap();
-    assert!(second_timing.cancellation_started());
-    assert!(!first_timing.cancellation_started());
+    assert!(second_cancellation.cancellation_reason().is_some());
+    assert!(first_cancellation.cancellation_reason().is_none());
     manager
         .event_sender
         .send(ManagerEvent::Finished {
             assignment_id: second.assignment_id.clone(),
             final_observation_id: None,
-            final_delivery_deadline: None,
-            lease_clock_failed: false,
             fenced: false,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
@@ -5588,52 +4886,69 @@ async fn each_held_assignment_is_renewed_cancelled_released_and_finished_by_its_
             workspace_disposition: WorkspaceDisposition::Remove,
         })
         .unwrap();
+    manager.drain_events();
+    assert!(manager.running(&second.assignment_id).is_none());
+    assert!(manager.running(&first.assignment_id).is_some());
+    manager.stop_welcome_assignment(&first.assignment_id);
     assert_eq!(
-        manager
-            .handle_renewal(renewal(&first, "re"))
-            .unwrap()
-            .disposition,
-        RenewalDisposition::Applied
+        first_cancellation.cancellation_reason(),
+        Some(CancellationReason::RunnerShutdown)
     );
-    assert_eq!(first_timing.authority_sequence(), 2);
-    assert!(!first_timing.cancellation_started());
-    // The ended assignment no longer renews.
-    assert_eq!(
-        manager
-            .handle_renewal(AssignmentRenewal {
-                lease: ExecutionLeaseGrant { sequence: 3 },
-                ..renewal(&second, "ri")
-            })
-            .unwrap()
-            .disposition,
-        RenewalDisposition::NotRunning
-    );
+}
 
-    // A release that revokes one assignment's lease leaves the other's.
+// A refused connection can bring no prepare, release or expiry for an offer whose root is
+// ready, so the refusal gives the offer up and removes its root.
+#[tokio::test]
+async fn a_refused_runner_gives_up_an_offer_whose_root_is_ready() {
     let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
-    let first_timing = install_running_renewal_fixture(&mut manager, first.clone());
-    let second_timing =
-        install_running_renewal_fixture_beside(&mut manager, second.clone(), &first_timing);
-    manager
-        .handle_release(release_for(&first, "rf", "execution_lease_expired"))
-        .unwrap();
-    assert!(first_timing.cancellation_started());
-    assert_eq!(
-        manager
-            .handle_renewal(renewal(&first, "rg"))
-            .unwrap()
-            .disposition,
-        RenewalDisposition::CancellationStarted
-    );
-    assert_eq!(
-        manager
-            .handle_renewal(renewal(&second, "rh"))
-            .unwrap()
-            .disposition,
-        RenewalDisposition::Applied
-    );
-    assert_eq!(second_timing.authority_sequence(), 2);
-    assert!(!second_timing.cancellation_started());
+    let mut offered = offer("ra");
+    align_offer_with_source_fixture(&manager, &mut offered);
+    manager.handle_offer(offered.clone()).unwrap();
+    wait_for_offer_preparation(&mut manager).await;
+    assert!(matches!(
+        held_assignment(&manager),
+        Some(HeldAssignment::Preparing(preparing)) if preparing.root.is_some()
+    ));
+
+    let refused = manager.begin_refusal_shutdown().unwrap();
+    assert!(refused.contains(&offered.assignment_id));
+    with_watchdog(wait_for_manager_state(&mut manager, |manager| {
+        manager.refusal_shutdown_complete(&refused, false)
+    }))
+    .await
+    .expect("the refusal left the prepared offer held");
+    assert!(held_assignment(&manager).is_none());
+}
+
+#[tokio::test]
+async fn withdrawn_authority_gives_up_a_prepared_offer_and_allows_a_later_offer() {
+    let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
+    let mut offered = offer("ra");
+    align_offer_with_source_fixture(&manager, &mut offered);
+    manager.handle_offer(offered.clone()).unwrap();
+    let preparation = wait_for_offer_preparation(&mut manager).await;
+    assert!(matches!(
+        held_assignment(&manager),
+        Some(HeldAssignment::Preparing(preparing)) if preparing.root.is_some()
+    ));
+
+    manager.begin_authority_shutdown().unwrap();
+    with_watchdog(wait_for_manager_state(&mut manager, |manager| {
+        manager.drain_events();
+        held_assignment(manager).is_none()
+    }))
+    .await
+    .expect("authority withdrawal left the prepared offer held");
+    assert!(!manager.outbox.contains(preparation.id));
+    assert!(manager.stop_at().is_none());
+    assert!(!manager.stopping_notice_pending());
+    assert!(manager.shutdown_cleanup_deadline.is_none());
+
+    let mut successor = offer("rb");
+    align_offer_with_source_fixture(&manager, &mut successor);
+    manager.handle_offer(successor.clone()).unwrap();
+    wait_for_offer_preparation(&mut manager).await;
+    assert!(manager.held.contains_key(&successor.assignment_id));
 }
 
 // An ended assignment that reported a wait may have been settled by Cloud only after it
@@ -5693,9 +5008,9 @@ async fn successor_keeps_the_terminal_report_of_an_assignment_that_waited() {
 }
 
 // With `MAXIMUM_HELD_ASSIGNMENTS` waiting assignments held, one more offer is declined
-// `capacity_unavailable`, and each held assignment still renews.
+// `capacity_unavailable`.
 #[tokio::test]
-async fn an_offer_past_the_held_assignment_bound_is_declined_and_each_held_one_renews() {
+async fn an_offer_past_the_held_assignment_bound_is_declined() {
     const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let suffix = |index: usize| {
         format!(
@@ -5708,11 +5023,8 @@ async fn an_offer_past_the_held_assignment_bound_is_declined_and_each_held_one_r
     let held: Vec<_> = (0..MAXIMUM_HELD_ASSIGNMENTS)
         .map(|index| offer(&suffix(index)))
         .collect();
-    let first_timing = install_running_renewal_fixture(&mut manager, held[0].clone());
-    for offered in &held[1..] {
-        install_running_renewal_fixture_beside(&mut manager, offered.clone(), &first_timing);
-    }
     for offered in &held {
+        install_running_fixture(&mut manager, offered.clone());
         let activity = RunActivity::new();
         activity.reported(true);
         manager
@@ -5725,7 +5037,7 @@ async fn an_offer_past_the_held_assignment_bound_is_declined_and_each_held_one_r
     manager.handle_offer(past.clone()).unwrap();
     assert!(
         manager
-            .pending_observations(&BTreeSet::new(), MAXIMUM_SERVICE_OBSERVATIONS)
+            .pending_observations(&BTreeSet::new(), usize::MAX)
             .iter()
             .any(|pending| matches!(
                 &pending.observation,
@@ -5738,18 +5050,10 @@ async fn an_offer_past_the_held_assignment_bound_is_declined_and_each_held_one_r
     );
     assert!(!manager.held.contains_key(&past.assignment_id));
 
-    for (index, offered) in held.iter().enumerate() {
-        let renewal = AssignmentRenewal {
-            effect_id: format!("eff_01k0z6r1w8f4jy2m7q9v3x6r{}", suffix(index)),
-            ..renewal_for(offered)
-        };
-        assert_eq!(
-            manager.handle_renewal(renewal).unwrap().disposition,
-            RenewalDisposition::Applied,
-            "{}",
-            offered.assignment_id
-        );
-    }
+    assert_eq!(
+        manager.status_assignments().0.waiting,
+        MAXIMUM_HELD_ASSIGNMENTS as u64
+    );
 }
 
 const DISK_GIB: u64 = 1 << 30;
@@ -5780,7 +5084,7 @@ fn pending_declines(
     assignment_id: &str,
 ) -> Vec<AssignmentDecline> {
     manager
-        .pending_observations(&BTreeSet::new(), MAXIMUM_SERVICE_OBSERVATIONS)
+        .pending_observations(&BTreeSet::new(), usize::MAX)
         .into_iter()
         .filter_map(|pending| match pending.observation {
             AssignmentObservation::Decision(AssignmentDecision::Rejected {
@@ -5815,7 +5119,7 @@ fn install_held_disk_fixture(
     offered: &AssignmentOffer,
     waiting: bool,
 ) {
-    install_running_renewal_fixture(manager, offered.clone());
+    install_running_fixture(manager, offered.clone());
     let activity = RunActivity::new();
     activity.reported(waiting);
     manager
@@ -5922,10 +5226,10 @@ async fn a_continuation_offer_on_a_low_disk_is_held() {
 }
 
 // Beside a held assignment that waits, an offer on a low disk is declined with the disk's
-// diagnostic and the held assignment still renews; beside one that works, the offer is
+// diagnostic; beside one that works, the offer is
 // declined plain `capacity_unavailable`, the earlier rule, and no disk decline is listed.
 #[tokio::test]
-async fn a_low_disk_declines_an_offer_beside_a_waiting_run_which_still_renews() {
+async fn a_low_disk_declines_an_offer_beside_a_waiting_run() {
     let (_temporary, mut manager) = manager_fixture_on_low_disk();
     let waiting = offer("dg");
     install_held_disk_fixture(&mut manager, &waiting, true);
@@ -5938,13 +5242,7 @@ async fn a_low_disk_declines_an_offer_beside_a_waiting_run_which_still_renews() 
         [disk_space_low_decline()]
     );
     assert!(!manager.held.contains_key(&declined.assignment_id));
-    assert_eq!(
-        manager
-            .handle_renewal(renewal_for(&waiting))
-            .unwrap()
-            .disposition,
-        RenewalDisposition::Applied
-    );
+    assert!(manager.running(&waiting.assignment_id).is_some());
 
     let (_temporary, mut manager) = manager_fixture_on_low_disk();
     let working = offer("dj");
@@ -5966,7 +5264,7 @@ async fn a_low_disk_declines_an_offer_beside_a_waiting_run_which_still_renews() 
 async fn status_counts_a_waiting_run_beside_a_preparing_one_and_lists_both() {
     let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
     let waiting = offer("bj");
-    install_running_renewal_fixture(&mut manager, waiting.clone());
+    install_running_fixture(&mut manager, waiting.clone());
     let activity = RunActivity::new();
     activity.reported(true);
     manager
@@ -5994,13 +5292,62 @@ async fn status_counts_a_waiting_run_beside_a_preparing_one_and_lists_both() {
             HeldRun {
                 run_id: preparing.run_id.clone(),
                 state: HeldRunState::Working,
+                waiting_for_cloud_since: None,
             },
             HeldRun {
                 run_id: waiting.run_id.clone(),
                 state: HeldRunState::Waiting,
+                waiting_for_cloud_since: None,
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn status_and_overview_show_only_the_cloud_waits_still_in_progress() {
+    let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
+    let offered = offer("bj");
+    install_running_fixture(&mut manager, offered.clone());
+    let waits = manager
+        .running(&offered.assignment_id)
+        .unwrap()
+        .cloud_waits
+        .clone();
+    let earlier = crate::enrollment::parse_rfc3339("2026-11-19T14:12:34Z").unwrap();
+    let later = crate::enrollment::parse_rfc3339("2026-11-19T14:13:45Z").unwrap();
+    let check = |manager: &mut AssignmentManager, since: Option<&str>, steps: Value| {
+        let (_, status) = manager.status_assignments();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].run_id, offered.run_id);
+        let held = serde_json::to_value(&status[0]).unwrap();
+        assert_eq!(
+            held.get("waitingForCloudSince"),
+            since.map(Value::from).as_ref()
+        );
+        let overview = manager.overview_assignments();
+        let entry = serde_json::to_value(overview_entry(&overview, &offered)).unwrap();
+        match since {
+            Some(since) => assert_eq!(entry["cloudWait"], json!({"since": since, "steps": steps})),
+            None => assert!(entry.get("cloudWait").is_none(), "{entry}"),
+        }
+    };
+
+    let path = ".useful/child.yaml";
+    let step = waits.begin(earlier, Some((path, "fetch-dependencies")));
+    let git = waits.begin(later, None);
+    check(
+        &mut manager,
+        Some("2026-11-19T14:12:34Z"),
+        json!([
+            {"workflowPath": path, "step": "fetch-dependencies"}
+        ]),
+    );
+
+    drop(step);
+    check(&mut manager, Some("2026-11-19T14:13:45Z"), json!([]));
+
+    drop(git);
+    check(&mut manager, None, Value::Null);
 }
 
 /// Lets `duration` pass on the manager's controlled sleeper.
@@ -6076,23 +5423,6 @@ fn give_loop_read(manager: &mut AssignmentManager, offered: &AssignmentOffer, re
     install_run_activity(manager, &offered.assignment_id, activity);
 }
 
-/// The time the fixture's clock has left before `offered`'s run would begin cancelling.
-fn fixture_time_left(manager: &AssignmentManager, offered: &AssignmentOffer) -> Duration {
-    let cancellation_start = manager
-        .running(&offered.assignment_id)
-        .expect("installed assignment runs")
-        .authority_updates
-        .borrow()
-        .cancellation_start;
-    cancellation_start
-        .checked_duration_since(manager.lease_clock.now().unwrap())
-        .unwrap_or_default()
-}
-
-fn milliseconds(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap()
-}
-
 /// The overview entry of `offered`'s assignment.
 fn overview_entry(
     overview: &super::overview::AssignmentOverview,
@@ -6112,18 +5442,10 @@ fn overview_entry(
 fn end_and_keep_reporting(manager: &mut AssignmentManager, offered: &AssignmentOffer) -> u64 {
     let identity = AssignmentIdentity::from_offer(offered);
     let report = enqueue_finished(manager, &identity);
-    let deadline = manager
-        .lease_clock
-        .now()
-        .unwrap()
-        .checked_add(Duration::from_secs(5))
-        .unwrap();
     for event in [
         ManagerEvent::Finished {
             assignment_id: offered.assignment_id.clone(),
             final_observation_id: Some(report),
-            final_delivery_deadline: Some(deadline),
-            lease_clock_failed: false,
             fenced: false,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
@@ -6145,8 +5467,7 @@ fn end_and_keep_reporting(manager: &mut AssignmentManager, offered: &AssignmentO
 
 // The overview gives one entry per assignment the manager holds, in one read that changes
 // nothing: the working ones and then the waiting ones as `status` lists them, then the ended
-// ones, each with what its offer said, the time since the runner took it and, for a run, the
-// time Cloud granted it and what its loop last read; the entries' phases tally to the read's
+// ones, each with what its offer said, the time since the runner took it and what its loop last read; the entries' phases tally to the read's
 // counts.
 #[tokio::test]
 async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_them() {
@@ -6167,11 +5488,10 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
     let run_url = tree.run_url.clone().unwrap();
     working.execution_spec.workflow_tree = tree_spec.workflow_tree;
 
-    // The clock stands at the renewal request, so the grant applied below is not yet due.
-    let timing = install_running_renewal_fixture_at_request(&mut manager, waiting.clone());
+    install_running_fixture(&mut manager, waiting.clone());
     give_loop_read(&mut manager, &waiting, loop_read("AUTO-751", "merge", true));
     // A run that waited ends and reports beside the others.
-    install_running_renewal_fixture_beside(&mut manager, ended.clone(), &timing);
+    install_running_fixture(&mut manager, ended.clone());
     give_loop_read(&mut manager, &ended, loop_read("AUTO-700", "review", true));
     let report = end_and_keep_reporting(&mut manager, &ended);
 
@@ -6181,32 +5501,18 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
     // report so every read below sees the same outbox and the same preparing assignment.
     wait_for_offer_preparation(&mut manager).await;
     assert!(manager.preparing(&preparing.assignment_id).is_some());
-    install_running_renewal_fixture_beside(&mut manager, working.clone(), &timing);
+    install_running_fixture(&mut manager, working.clone());
     give_loop_read(
         &mut manager,
         &working,
         loop_read("AUTO-752", "build", false),
     );
-    for (offered, suffix) in [(&waiting, "ra"), (&working, "rb")] {
-        let renewal = AssignmentRenewal {
-            effect_id: format!("eff_01k0z6r1w8f4jy2m7q9v3x5a{suffix}"),
-            ..renewal_for(offered)
-        };
-        assert_eq!(
-            manager.handle_renewal(renewal).unwrap().disposition,
-            RenewalDisposition::Applied
-        );
-    }
     pass_held_time(sleeper.as_ref(), &mut sleeps, Duration::from_secs(3)).await;
 
     let status = manager.status_assignments();
     let overview = manager.overview_assignments();
     assert_eq!(manager.status_assignments(), status);
 
-    let granted = Some(OverviewLease {
-        health: LeaseHealth::Ok.into(),
-        time_left_milliseconds: milliseconds(timing.cancellation_headroom().unwrap()),
-    });
     let entry =
         |offered: &AssignmentOffer, phase: AssignmentPhase, held_seconds: u64| OverviewAssignment {
             assignment_id: offered.assignment_id.clone(),
@@ -6217,11 +5523,11 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
             activity: None,
             held_milliseconds: held_seconds * 1000,
             continues_earlier_attempt: false,
-            lease: None,
             subject: None,
             run_url: None,
             position: None,
             wait: None,
+            cloud_wait: None,
             running_steps: Vec::new(),
             running_steps_omitted: 0,
         };
@@ -6237,7 +5543,6 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
             OverviewAssignment {
                 workflow_path: ".useful/engineering/workflow.yaml".to_owned(),
                 activity: Some(HeldRunState::Working.into()),
-                lease: granted.clone(),
                 subject: working_read.subject,
                 run_url: Some(run_url),
                 position: Some(working_read.position),
@@ -6248,7 +5553,6 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
             OverviewAssignment {
                 activity: Some(HeldRunState::Waiting.into()),
                 continues_earlier_attempt: true,
-                lease: granted,
                 subject: waiting_read.subject,
                 position: Some(waiting_read.position),
                 wait: waiting_read.wait,
@@ -6287,6 +5591,7 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
             Some(HeldRun {
                 run_id: entry.run_id.clone(),
                 state,
+                waiting_for_cloud_since: None,
             })
         })
         .collect();
@@ -6304,54 +5609,7 @@ async fn the_overview_gives_one_entry_per_assignment_in_the_order_status_lists_t
         [4000, 4000, 6000, 6000]
     );
 
-    // The renewal falls due, the cancellation begins, and a renewal then revokes the grant.
-    let renewal_request = manager
-        .running(&waiting.assignment_id)
-        .unwrap()
-        .authority_updates
-        .borrow()
-        .renewal_request;
-    timing.advance(
-        renewal_request
-            .checked_duration_since(manager.lease_clock.now().unwrap())
-            .unwrap(),
-    );
-    let renewing = Some(OverviewLease {
-        health: LeaseHealth::Renewing.into(),
-        time_left_milliseconds: milliseconds(fixture_time_left(&manager, &waiting)),
-    });
     let overview = manager.overview_assignments();
-    assert_eq!(overview_entry(&overview, &waiting).lease, renewing);
-    assert_eq!(overview_entry(&overview, &working).lease, renewing);
-    timing.advance(fixture_time_left(&manager, &waiting));
-    let overview = manager.overview_assignments();
-    let expiring = Some(OverviewLease {
-        health: LeaseHealth::Expiring.into(),
-        time_left_milliseconds: 0,
-    });
-    assert_eq!(overview_entry(&overview, &waiting).lease, expiring);
-    timing.advance(Duration::from_secs(1));
-    let late = AssignmentRenewal {
-        effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5arc".to_owned(),
-        lease: ExecutionLeaseGrant { sequence: 3 },
-        ..renewal_for(&waiting)
-    };
-    assert_eq!(
-        manager.handle_renewal(late).unwrap().disposition,
-        RenewalDisposition::CancellationStarted
-    );
-    let overview = manager.overview_assignments();
-    assert_eq!(
-        overview_entry(&overview, &waiting).lease,
-        Some(OverviewLease {
-            health: LeaseHealth::Revoked.into(),
-            time_left_milliseconds: 0,
-        })
-    );
-    assert_eq!(overview_entry(&overview, &working).lease, expiring);
-    // An ended entry has no lease and no activity.
-    assert_eq!(overview_entry(&overview, &ended).lease, None);
-
     // Once Cloud acknowledges the ended run's last report, its entry and its report are gone.
     manager.acknowledge_observation(report);
     let acknowledged = manager.overview_assignments();
@@ -6383,7 +5641,7 @@ async fn the_read_of_one_assignment_gives_its_overview_entry_and_a_running_runs_
     let ended = offer("bb");
     let preparing = offer("bc");
 
-    let timing = install_running_renewal_fixture(&mut manager, running.clone());
+    install_running_fixture(&mut manager, running.clone());
     let private = temporary.path().join("ba/private");
     let paths = RunPaths {
         directory: Some(private.join(
@@ -6399,7 +5657,7 @@ async fn the_read_of_one_assignment_gives_its_overview_entry_and_a_running_runs_
     // prepared.
     activity.reported(true);
     install_run_activity(&mut manager, &running.assignment_id, Arc::clone(&activity));
-    install_running_renewal_fixture_beside(&mut manager, ended.clone(), &timing);
+    install_running_fixture(&mut manager, ended.clone());
     give_loop_read(&mut manager, &ended, loop_read("AUTO-700", "review", true));
     end_and_keep_reporting(&mut manager, &ended);
     pass_held_time(sleeper.as_ref(), &mut sleeps, Duration::from_secs(2)).await;
@@ -6606,7 +5864,7 @@ async fn an_ended_assignment_is_listed_as_recent_once_it_is_held_no_longer() {
 async fn a_run_acknowledged_before_it_settles_is_listed_as_recent_with_its_subject() {
     let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
     let offered = offer("bg");
-    install_running_renewal_fixture(&mut manager, offered.clone());
+    install_running_fixture(&mut manager, offered.clone());
     let run_event = manager
         .running(&offered.assignment_id)
         .unwrap()
@@ -6623,33 +5881,19 @@ async fn a_run_acknowledged_before_it_settles_is_listed_as_recent_with_its_subje
 
     let report = enqueue_finished(&manager, &AssignmentIdentity::from_offer(&offered));
     manager.acknowledge_observation(report);
-    let deadline = manager
-        .lease_clock
-        .now()
-        .unwrap()
-        .checked_add(Duration::from_secs(5))
-        .unwrap();
-    for event in [
-        ManagerEvent::Finished {
+    manager
+        .event_sender
+        .send(ManagerEvent::Finished {
             assignment_id: offered.assignment_id.clone(),
             final_observation_id: Some(report),
-            final_delivery_deadline: Some(deadline),
-            lease_clock_failed: false,
             fenced: false,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
             quiescence_failure: None,
             workspace_disposition: WorkspaceDisposition::Remove,
-        },
-        ManagerEvent::FinalGraceElapsed {
-            assignment_id: offered.assignment_id.clone(),
-            final_observation_id: report,
-            continue_reporting: false,
-        },
-    ] {
-        manager.event_sender.send(event).unwrap();
-        manager.drain_events();
-    }
+        })
+        .unwrap();
+    manager.drain_events();
 
     let overview = manager.overview_assignments();
     assert!(overview.assignments.is_empty());
@@ -6658,589 +5902,6 @@ async fn a_run_acknowledged_before_it_settles_is_listed_as_recent_with_its_subje
     };
     assert_eq!(entry.assignment_id, offered.assignment_id);
     assert_eq!(entry.subject.as_deref(), Some("AUTO-700"));
-}
-
-#[tokio::test]
-async fn causal_acceptance_basis() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, awake, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let acceptance_basis = manager.decisions[0]
-        .causal_lease
-        .as_ref()
-        .unwrap()
-        .basis(1)
-        .unwrap();
-
-    awake.advance(Duration::from_secs(100));
-    let start = start_for(&offered);
-    let job = manager
-        .handle_start(start.clone())
-        .unwrap()
-        .expect("delayed causal start retains authority");
-    let authority = job.authority_updates.borrow().clone();
-    assert_eq!(authority.basis, acceptance_basis);
-    assert_eq!(
-        authority_offsets(&authority),
-        vec![
-            Duration::from_secs(359) / 3,
-            Duration::from_secs(359),
-            Duration::from_secs(360),
-            Duration::from_secs(365),
-            Duration::from_secs(371),
-        ]
-    );
-    assert!(manager.handle_start(start).unwrap().is_none());
-
-    async fn remaining_after_advance(simulated_suspend: bool) -> Duration {
-        let workflow = "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-        let (_temporary, mut manager) = manager_fixture(workflow);
-        let (lease_clock, control, _waits) = controlled_lease_clock();
-        manager.lease_clock = lease_clock;
-        let offered = offer("bh");
-        offer_then_prepare(&mut manager, &offered).await;
-        let job = manager
-            .handle_start(start_for(&offered))
-            .unwrap()
-            .expect("causal start has authority");
-        if simulated_suspend {
-            control.simulate_suspend(Duration::from_secs(120));
-        } else {
-            control.advance(Duration::from_secs(120));
-        }
-        job.authority_updates
-            .borrow()
-            .cancellation_start
-            .checked_duration_since(manager.lease_clock.now().unwrap())
-            .unwrap()
-    }
-    assert_eq!(
-        remaining_after_advance(false).await,
-        remaining_after_advance(true).await,
-        "awake delay and simulated suspend must consume equal authority"
-    );
-
-    let (_temporary, mut boundary_manager) = manager_fixture(workflow);
-    let (lease_clock, boundary, _waits) = controlled_lease_clock();
-    boundary_manager.lease_clock = lease_clock;
-    let boundary_offer = offer("bj");
-    boundary_manager
-        .handle_offer(boundary_offer.clone())
-        .unwrap();
-    wait_for_offer_preparation(&mut boundary_manager).await;
-    boundary.advance(Duration::from_secs(359));
-    assert!(
-        boundary_manager
-            .handle_start(start_for(&boundary_offer))
-            .unwrap()
-            .is_none(),
-        "a start at cancellation must not produce an execution job"
-    );
-}
-
-#[tokio::test]
-async fn wrong_wall_time_after_transport_does_not_change_lease_authority() {
-    async fn outcome(sent_at: &str) -> (Vec<Duration>, usize) {
-        let workflow = "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-        let (_temporary, mut manager) = manager_fixture(workflow);
-        let (lease_clock, _control, _waits) = controlled_lease_clock();
-        manager.lease_clock = lease_clock;
-        let offered = offer("bg");
-        offer_then_prepare(&mut manager, &offered).await;
-        let start = start_from_civil_time(&offered, sent_at);
-        let mut invocations = 0;
-        let job = manager.handle_start(start.clone()).unwrap();
-        if job.is_some() {
-            invocations += 1;
-        }
-        assert!(manager.handle_start(start).unwrap().is_none());
-        (
-            authority_offsets(&job.unwrap().authority_updates.borrow()),
-            invocations,
-        )
-    }
-
-    let past = outcome("1900-01-01T00:00:00Z").await;
-    let future = outcome("9999-12-31T23:59:59Z").await;
-    assert_eq!(past, future);
-    assert_eq!(past.1, 1);
-}
-
-#[tokio::test]
-async fn delayed_replayed_and_conflicting_grants() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let original_basis = manager.decisions[0]
-        .causal_lease
-        .as_ref()
-        .unwrap()
-        .basis(1)
-        .unwrap();
-    control.advance(Duration::from_secs(100));
-    let start = start_for(&offered);
-    let job = manager
-        .handle_start(start.clone())
-        .unwrap()
-        .expect("delayed start invokes once");
-    let original_authority = job.authority_updates.borrow().clone();
-    assert_eq!(original_authority.basis, original_basis);
-    assert!(manager.handle_start(start).unwrap().is_none());
-    assert_eq!(*job.authority_updates.borrow(), original_authority);
-
-    let mut stale = renewal_for(&offered);
-    stale.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abm".to_owned();
-    stale.lease.sequence = 1;
-    manager.handle_renewal(stale).unwrap();
-    let mut gap = renewal_for(&offered);
-    gap.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abn".to_owned();
-    gap.lease.sequence = 3;
-    assert_eq!(
-        manager.handle_renewal(gap),
-        Err(AssignmentManagerFailure::ConflictingOffer)
-    );
-    request_next_renewal(&mut manager, &offered);
-    let renewal = renewal_for(&offered);
-    manager.handle_renewal(renewal.clone()).unwrap();
-    let renewed_authority = job.authority_updates.borrow().clone();
-    assert_eq!(renewed_authority.sequence, 2);
-    manager.handle_renewal(renewal.clone()).unwrap();
-    assert_eq!(*job.authority_updates.borrow(), renewed_authority);
-    let mut conflict = renewal;
-    conflict.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abp".to_owned();
-    assert_eq!(
-        manager.handle_renewal(conflict),
-        Err(AssignmentManagerFailure::ConflictingOffer)
-    );
-
-    let remaining = renewed_authority
-        .cancellation_start
-        .checked_duration_since(manager.lease_clock.now().unwrap())
-        .unwrap();
-    control.advance(remaining);
-    let mut post_stop = renewal_for(&offered);
-    post_stop.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abq".to_owned();
-    post_stop.lease.sequence = 3;
-    manager.handle_renewal(post_stop).unwrap();
-    assert_eq!(job.authority_updates.borrow().sequence, 2);
-    assert!(job.authority_updates.borrow().revoked);
-
-    let (_temporary, mut pre_basis) = manager_fixture(workflow);
-    let (lease_clock, _control, _waits) = controlled_lease_clock();
-    pre_basis.lease_clock = lease_clock;
-    offer_then_prepare(&mut pre_basis, &offered).await;
-    let pre_basis_job = pre_basis
-        .handle_start(start_for(&offered))
-        .unwrap()
-        .expect("valid start dispatches execution");
-    let rejected = renewal_for(&offered);
-    pre_basis.handle_renewal(rejected.clone()).unwrap();
-    pre_basis.finish_transport();
-    request_next_renewal(&mut pre_basis, &offered);
-    pre_basis.handle_renewal(rejected.clone()).unwrap();
-    assert_eq!(pre_basis_job.authority_updates.borrow().sequence, 1);
-    let mut conflicting_reuse = rejected;
-    conflicting_reuse.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abv".to_owned();
-    assert_eq!(
-        pre_basis.handle_renewal(conflicting_reuse),
-        Err(AssignmentManagerFailure::ConflictingOffer)
-    );
-
-    let (_temporary, mut unsolicited) = manager_fixture(workflow);
-    unsolicited.handle_renewal(renewal_for(&offered)).unwrap();
-    assert!(held_assignment(&unsolicited).is_none());
-}
-
-#[tokio::test]
-async fn pre_start_renewal_replay_never_gains_authority() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-
-    let unsolicited = renewal_for(&offered);
-    manager.handle_renewal(unsolicited.clone()).unwrap();
-
-    let job = manager
-        .handle_start(start_for(&offered))
-        .unwrap()
-        .expect("valid start dispatches execution");
-    control.advance(Duration::from_secs(1));
-    request_next_renewal(&mut manager, &offered);
-    manager.handle_renewal(unsolicited).unwrap();
-
-    assert_eq!(
-        job.authority_updates.borrow().sequence,
-        1,
-        "a grant received before execution and its causal renewal basis must remain inert"
-    );
-}
-
-#[tokio::test]
-async fn same_boot_reconnect_retains_lease_basis() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let mut offered = offer("bg");
-    align_offer_with_source_fixture(&manager, &mut offered);
-    manager.handle_offer(offered.clone()).unwrap();
-    prepare_current(&mut manager, &offered).await;
-    let causal_lease = manager.decisions[0].causal_lease.clone().unwrap();
-    let acceptance_basis = causal_lease.basis(1).unwrap();
-    manager.finish_transport();
-    control.advance(Duration::from_secs(10));
-    manager.handle_offer(offered.clone()).unwrap();
-    assert_eq!(causal_lease.basis(1), Some(acceptance_basis));
-
-    causal_lease
-        .request_renewal(
-            1,
-            MINIMUM_RENEWAL_HEADROOM,
-            &offered.assignment_id,
-            &offered.attempt_id,
-            &manager.lease_clock,
-            &manager.outbox,
-        )
-        .unwrap();
-    let renewal_basis = causal_lease.basis(2).unwrap();
-    manager.finish_transport();
-    control.advance(Duration::from_secs(10));
-    causal_lease
-        .request_renewal(
-            1,
-            MINIMUM_RENEWAL_HEADROOM,
-            &offered.assignment_id,
-            &offered.attempt_id,
-            &manager.lease_clock,
-            &manager.outbox,
-        )
-        .unwrap();
-    assert_eq!(causal_lease.basis(2), Some(renewal_basis));
-
-    let (_new_process_root, mut new_process) = manager_fixture(workflow);
-    assert!(
-        new_process
-            .handle_start(start_for(&offered))
-            .unwrap()
-            .is_none()
-    );
-    assert!(new_process.decisions.is_empty());
-}
-
-fn pending_renewal_requests(manager: &AssignmentManager) -> Vec<u64> {
-    manager
-        .outbox
-        .pending(&BTreeSet::new(), MAXIMUM_SERVICE_OBSERVATIONS)
-        .into_iter()
-        .filter(|pending| {
-            matches!(
-                pending.observation,
-                AssignmentObservation::LeaseRenewalRequested {
-                    current_lease_sequence: 1,
-                    ..
-                }
-            )
-        })
-        .map(|pending| pending.id)
-        .collect()
-}
-
-#[tokio::test]
-async fn renewal_is_asked_again_only_after_its_interval_and_its_acknowledgement() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let causal_lease = manager.decisions[0].causal_lease.clone().unwrap();
-    let retry_interval = MINIMUM_RENEWAL_HEADROOM;
-    let ask = |manager: &AssignmentManager| {
-        causal_lease
-            .request_renewal(
-                1,
-                retry_interval,
-                &offered.assignment_id,
-                &offered.attempt_id,
-                &manager.lease_clock,
-                &manager.outbox,
-            )
-            .unwrap();
-    };
-
-    ask(&manager);
-    let first = pending_renewal_requests(&manager);
-    assert_eq!(first.len(), 1);
-    let basis = causal_lease.basis(2).unwrap();
-
-    // A request still in the outbox is the transport's to deliver.
-    control.advance(retry_interval);
-    ask(&manager);
-    assert_eq!(pending_renewal_requests(&manager), first);
-
-    // Acknowledged a retry interval after it was enqueued, it is asked again.
-    manager.acknowledge_observation(first[0]);
-    ask(&manager);
-    let second = pending_renewal_requests(&manager);
-    assert_eq!(second.len(), 1);
-    assert_ne!(second, first);
-    assert_eq!(causal_lease.basis(2), Some(basis));
-
-    // Acknowledged before a retry interval has passed since that repeat, it waits.
-    manager.acknowledge_observation(second[0]);
-    control.advance(retry_interval - Duration::from_millis(1));
-    ask(&manager);
-    assert!(pending_renewal_requests(&manager).is_empty());
-    control.advance(Duration::from_millis(1));
-    ask(&manager);
-    assert_eq!(pending_renewal_requests(&manager).len(), 1);
-    assert_eq!(causal_lease.basis(2), Some(basis));
-}
-
-#[tokio::test]
-async fn welcome_asks_again_for_an_accepted_renewal_that_has_no_grant() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = execution_job(&mut manager, &offered);
-    let Some(HeldAssignment::Running(running)) = held_assignment(&manager) else {
-        panic!("expected running assignment")
-    };
-    let causal_lease = running.causal_lease.clone();
-
-    // With nothing requested, the first request stays the supervision's.
-    manager.accept_welcome(&policy()).unwrap();
-    assert!(pending_renewal_requests(&manager).is_empty());
-    assert_eq!(causal_lease.basis(2), None);
-
-    // A request the Gateway has not acknowledged is the outbox's to send again. The clock
-    // moves only so that lease 2 outlasts lease 1; the welcome's repeat waits for no time.
-    control.advance(Duration::from_secs(1));
-    request_next_renewal(&mut manager, &offered);
-    let unacknowledged = pending_renewal_requests(&manager);
-    assert_eq!(unacknowledged.len(), 1);
-    let basis = causal_lease.basis(2).unwrap();
-    manager.finish_transport();
-    manager.accept_welcome(&policy()).unwrap();
-    assert_eq!(pending_renewal_requests(&manager), unacknowledged);
-
-    // Acknowledged and unanswered when the connection ends, it is asked again at once.
-    manager.acknowledge_observation(unacknowledged[0]);
-    manager.finish_transport();
-    manager.accept_welcome(&policy()).unwrap();
-    let repeated = pending_renewal_requests(&manager);
-    assert_eq!(repeated.len(), 1);
-    assert_ne!(repeated, unacknowledged);
-    assert_eq!(causal_lease.basis(2), Some(basis));
-
-    // A second welcome adds none beside the repeat still in the outbox.
-    manager.accept_welcome(&policy()).unwrap();
-    assert_eq!(pending_renewal_requests(&manager), repeated);
-
-    let decision = manager.handle_renewal(renewal_for(&offered)).unwrap();
-    assert_eq!(decision.disposition, RenewalDisposition::Applied);
-    assert_eq!(job.authority_updates.borrow().sequence, 2);
-}
-
-#[tokio::test]
-async fn lease_authority_arithmetic_failure_grants_no_execution() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, _control, _waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    manager
-        .lease_policy
-        .as_mut()
-        .unwrap()
-        .lease_duration_milliseconds = u64::MAX;
-
-    assert!(matches!(
-        manager.handle_start(start_for(&offered)),
-        Err(AssignmentManagerFailure::LeaseClock)
-    ));
-    assert!(matches!(
-        held_assignment(&manager),
-        Some(HeldAssignment::Accepted(_))
-    ));
-}
-
-fn encoded_lease_loss(report: &ExecutionReport, offer: &AssignmentOffer) -> Value {
-    let frame = report.runner_frame(
-        RunnerEnvelope {
-            message_id: "rmsg_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-            runner_id: "rnr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-            boot_id: "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-            sequence: 1,
-            sent_at: NOW.to_owned(),
-        },
-        offer.assignment_id.clone(),
-        offer.attempt_id.clone(),
-    );
-    let encoded: Value = serde_json::from_slice(&encode_runner_frame(&frame).unwrap()).unwrap();
-    encoded["payload"]["leaseLoss"].clone()
-}
-
-async fn assert_refused_start_loss(
-    before_start: impl FnOnce(&mut AssignmentManager, &ControlledLeaseClock),
-    expected_loss: &str,
-) {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (clock, control, _waits) = controlled_lease_clock();
-    manager.lease_clock = clock;
-    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
-    manager.recorder = Some(recorder);
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    before_start(&mut manager, &control);
-
-    assert!(manager.handle_start(start_for(&offered)).unwrap().is_none());
-    let terminal = manager
-        .pending_observations(&BTreeSet::new(), 100)
-        .into_iter()
-        .find(|entry| entry.observation.is_terminal())
-        .expect("interrupted start");
-    let AssignmentObservation::Execution { report, .. } = &terminal.observation else {
-        panic!("unexpected terminal observation");
-    };
-    assert!(
-        matches!(report, ExecutionReport::AssignmentInterrupted { reason, lease_loss: Some(loss) } if reason == "execution_lease_expired" && loss.as_str() == expected_loss)
-    );
-    assert_eq!(encoded_lease_loss(report, &offered), expected_loss);
-    manager.acknowledge_observation(terminal.id);
-
-    let runs = captured_events(&capture, "runner.run");
-    assert_eq!(runs.len(), 1);
-    assert_eq!(
-        runs[0].get("um.lease.loss_reason"),
-        Some(&json!(expected_loss))
-    );
-}
-
-#[tokio::test]
-async fn refused_start_at_deadline_names_lease_loss() {
-    assert_refused_start_loss(
-        |_, clock| clock.advance(Duration::from_secs(359)),
-        "lease_start_late",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn refused_start_without_policy_names_lease_loss() {
-    assert_refused_start_loss(
-        |manager, _| manager.lease_policy = None,
-        "lease_authority_missing",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn refused_start_without_causal_lease_names_lease_loss() {
-    assert_refused_start_loss(
-        |manager, _| manager.decisions.back_mut().unwrap().causal_lease = None,
-        "lease_authority_missing",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn start_authorization_deadline_fences_assignment_and_names_start_late() {
-    let (_temporary, mut manager) = manager_fixture(
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n",
-    );
-    let (clock, _control, mut waits) = controlled_lease_clock();
-    manager.lease_clock = clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = manager.handle_start(start_for(&offered)).unwrap().unwrap();
-    let loss = manager
-        .running(&offered.assignment_id)
-        .unwrap()
-        .lease_loss
-        .clone();
-    job.spawn();
-    lease_wait_request(&mut waits, Duration::from_secs(359))
-        .await
-        .release();
-    with_watchdog(wait_for_manager_state(&mut manager, |manager| {
-        manager.drain_events();
-        held_assignment(manager).is_none()
-    }))
-    .await
-    .unwrap();
-    assert!(
-        manager
-            .pending_observations(&BTreeSet::new(), 100)
-            .iter()
-            .all(|pending| !pending.observation.is_terminal())
-    );
-    assert_eq!(loss.reason(), Some(LeaseLossReason::StartLate));
-}
-
-#[tokio::test]
-async fn lease_timer_failure_marks_runner_boot_unsuccessful_after_terminal_report() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let offered = offer("bg");
-    let (control, _waits, job) = controlled_execution_job(&mut manager, &offered).await;
-    let loss = manager
-        .running(&offered.assignment_id)
-        .unwrap()
-        .lease_loss
-        .clone();
-    control.make_timer_unavailable();
-    job.spawn();
-
-    with_watchdog(wait_for_manager_state(&mut manager, |manager| {
-        manager.lease_clock_has_failed()
-    }))
-    .await
-    .expect("lease timer failure did not fail the runner boot");
-    let pending = manager.pending_observations(&BTreeSet::new(), 100);
-    assert!(
-        pending.iter().any(|entry| matches!(
-            &entry.observation,
-            AssignmentObservation::Execution {
-                report: ExecutionReport::Aborted { reason, .. },
-                ..
-            } if reason == "runner_internal_failure"
-        )),
-        "timer failure pending observations: {pending:#?}"
-    );
-    assert!(pending.iter().all(|entry| !matches!(
-        &entry.observation,
-        AssignmentObservation::Execution {
-            report: ExecutionReport::Started
-                | ExecutionReport::Transition { .. }
-                | ExecutionReport::Finished { .. },
-            ..
-        }
-    )));
-    assert_eq!(loss.reason(), Some(LeaseLossReason::ClockFailed));
 }
 
 #[tokio::test]
@@ -7258,232 +5919,6 @@ async fn accepted_runner_assignment_enables_stopped_spawn_registration() {
 }
 
 #[tokio::test]
-async fn lease_terminal_delivery_uses_the_welcomed_budget_without_reporting() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, _control, mut lease_waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = execution_job(&mut manager, &offered);
-    drop(job);
-    let deadline = manager
-        .lease_clock
-        .now()
-        .unwrap()
-        .checked_add(Duration::from_secs(5))
-        .unwrap();
-    enqueue_completion(&manager, deadline);
-    manager.pending_observations(&BTreeSet::new(), 100);
-
-    lease_wait_request(&mut lease_waits, Duration::from_secs(5))
-        .await
-        .release();
-    let notification = manager.notification();
-    with_watchdog(async {
-        loop {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            manager.pending_observations(&BTreeSet::new(), 100);
-            if held_assignment(&manager).is_none() {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("terminal delivery budget did not fence replay");
-    assert!(reporting_assignment(&manager).is_none());
-    assert_eq!(manager.pending_observations(&BTreeSet::new(), 100), vec![]);
-}
-
-#[tokio::test]
-async fn zero_terminal_delivery_budget_fences_the_report_at_selection() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let mut zero_delivery_policy = policy();
-    zero_delivery_policy.terminal_report_delivery_budget_milliseconds = 0;
-    manager.lease_policy = Some(zero_delivery_policy);
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = execution_job(&mut manager, &offered);
-    assert_eq!(
-        job.authority_updates
-            .borrow()
-            .terminal_report_delivery_budget,
-        Duration::ZERO
-    );
-    drop(job);
-    let final_observation_id = enqueue_completion(&manager, manager.lease_clock.now().unwrap());
-
-    let pending = manager.pending_observations(&BTreeSet::new(), 100);
-    assert!(
-        pending.iter().all(|entry| entry.id != final_observation_id),
-        "an exclusive zero delivery budget must not leave the terminal report replayable"
-    );
-    assert!(held_assignment(&manager).is_none());
-}
-
-#[tokio::test]
-async fn ordinary_terminal_delivery_uses_the_welcomed_budget() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, _control, mut lease_waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let acceptance = manager.pending_observations(&BTreeSet::new(), 1)[0].id;
-    manager.acknowledge_observation(acceptance);
-    spawn_execution(&mut manager, &offered);
-
-    let (renewal_duration, _renewal_release) =
-        with_watchdog(lease_waits.recv()).await.unwrap().unwrap();
-    assert_eq!(renewal_duration, Duration::from_secs(359) / 3);
-    let notification = manager.notification();
-    with_watchdog(async {
-        loop {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let pending = manager.pending_observations(&BTreeSet::new(), 100);
-            if fail_pending_artifact_registrations(&mut manager, &pending) {
-                continue;
-            }
-            if pending.iter().any(|entry| entry.observation.is_terminal()) {
-                manager.pending_observations(&BTreeSet::new(), 100);
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("workflow did not select a terminal report");
-    wait_for_execution_finalization(&mut manager).await;
-
-    let (artifact_duration, _artifact_release) =
-        with_watchdog(lease_waits.recv()).await.unwrap().unwrap();
-    assert_eq!(artifact_duration, Duration::from_secs(359) / 3);
-
-    let (delivery_duration, _delivery_release) =
-        with_watchdog(lease_waits.recv()).await.unwrap().unwrap();
-    assert_eq!(delivery_duration, Duration::from_secs(5));
-}
-
-struct PendingResultDelivery {
-    _temporary: tempfile::TempDir,
-    manager: AssignmentManager,
-    capture: crate::telemetry::TestCapture,
-    clock: ControlledLeaseClock,
-    waits: tokio::sync::mpsc::UnboundedReceiver<(Duration, LeaseTimerRelease)>,
-    renewal: LeaseTimerRelease,
-}
-
-async fn pending_result_delivery() -> PendingResultDelivery {
-    let (temporary, mut manager) = manager_fixture(
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n",
-    );
-    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
-    manager.recorder = Some(recorder);
-    let (clock, mut waits, job) = controlled_execution_job(&mut manager, &offer("bg")).await;
-    let acceptance = manager.pending_observations(&BTreeSet::new(), 1)[0].id;
-    manager.acknowledge_observation(acceptance);
-    job.spawn();
-    // Execution and delivery schedule separate renewal waits on the same grant, each a
-    // third of the way to its cancellation 359 seconds after the basis.
-    let lead = Duration::from_secs(359) / 3;
-    with_watchdog(lease_wait_request(&mut waits, lead))
-        .await
-        .unwrap();
-    with_watchdog(wait_for_manager_state(&mut manager, |manager| {
-        manager
-            .pending_observations(&BTreeSet::new(), 100)
-            .iter()
-            .any(|entry| {
-                matches!(
-                    entry.observation,
-                    AssignmentObservation::Artifact {
-                        request: ArtifactRequest::RegisterResult { .. },
-                        ..
-                    }
-                )
-            })
-    }))
-    .await
-    .expect("workflow did not request result registration");
-    let renewal = with_watchdog(lease_wait_request(&mut waits, lead))
-        .await
-        .unwrap();
-    PendingResultDelivery {
-        _temporary: temporary,
-        manager,
-        capture,
-        clock,
-        waits,
-        renewal,
-    }
-}
-
-#[tokio::test]
-async fn pending_result_delivery_names_unacknowledged_renewal_at_expiry() {
-    let mut delivery = pending_result_delivery().await;
-    delivery.renewal.release();
-    wait_for_renewal_request(&mut delivery.manager).await;
-    // The delivery waits for its grant's local expiry, 371 seconds after the basis.
-    with_watchdog(lease_wait_request(
-        &mut delivery.waits,
-        Duration::from_secs(371) - Duration::from_secs(359) / 3,
-    ))
-    .await
-    .unwrap()
-    .release();
-    wait_for_execution_finalization(&mut delivery.manager).await;
-    assert!(
-        delivery
-            .manager
-            .pending_observations(&BTreeSet::new(), 100)
-            .iter()
-            .all(|entry| !entry.observation.is_terminal())
-    );
-    let run = delivery.capture.event("runner.run");
-    assert_eq!(run["um.run.result"], "fenced");
-    assert_eq!(
-        run.get("um.lease.loss_reason"),
-        Some(&json!("lease_renewal_unreachable"))
-    );
-}
-
-#[tokio::test]
-async fn pending_result_delivery_names_lease_timer_failure_on_abort() {
-    let mut delivery = pending_result_delivery().await;
-    delivery.clock.make_timer_unavailable();
-    delivery.renewal.release();
-    wait_for_execution_finalization(&mut delivery.manager).await;
-    assert!(
-        delivery
-            .manager
-            .pending_observations(&BTreeSet::new(), 100)
-            .iter()
-            .any(
-                |entry| matches!(&entry.observation, AssignmentObservation::Execution {
-            report: ExecutionReport::Aborted { reason, .. }, ..
-        } if reason == "runner_internal_failure")
-            )
-    );
-    assert_acknowledged_run(&mut delivery.manager, &delivery.capture, "aborted");
-    assert_eq!(
-        delivery
-            .capture
-            .event("runner.run")
-            .get("um.lease.loss_reason"),
-        Some(&json!("lease_clock_failed"))
-    );
-}
-
-#[tokio::test]
 async fn completion_without_a_terminal_report_fences_assignment_writes() {
     let workflow =
         "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
@@ -7497,6 +5932,7 @@ async fn completion_without_a_terminal_report_fences_assignment_writes() {
         .enqueue(AssignmentObservation::Execution {
             assignment_id: offered.assignment_id.clone(),
             attempt_id: offered.attempt_id.clone(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Started,
         })
         .unwrap();
@@ -7505,8 +5941,6 @@ async fn completion_without_a_terminal_report_fences_assignment_writes() {
         .send(ManagerEvent::Finished {
             assignment_id: offered.assignment_id,
             final_observation_id: None,
-            final_delivery_deadline: None,
-            lease_clock_failed: false,
             fenced: false,
             retained_root: None,
             quiescence: ProcessQuiescence::Proven,
@@ -7519,90 +5953,6 @@ async fn completion_without_a_terminal_report_fences_assignment_writes() {
     assert!(held_assignment(&manager).is_none());
 }
 
-#[tokio::test]
-async fn expiry_release_revokes_running_authority_immediately() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let job = execution_job(&mut manager, &offered);
-
-    manager
-        .handle_release(release_for(&offered, "br", "execution_lease_expired"))
-        .unwrap();
-
-    assert!(job.authority_updates.borrow().revoked);
-    assert_eq!(
-        manager
-            .running(&offered.assignment_id)
-            .unwrap()
-            .lease_loss
-            .reason(),
-        Some(LeaseLossReason::RevokedByCloud)
-    );
-    assert!(matches!(
-        held_assignment(&manager),
-        Some(HeldAssignment::Running(running))
-            if running.cancellation.cancellation_reason()
-                == Some(CancellationReason::ExecutionLeaseExpired)
-    ));
-}
-
-#[tokio::test]
-async fn delayed_execution_job_does_not_start_at_cancellation_boundary() {
-    let placeholder =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (temporary, mut manager) = manager_fixture(placeholder);
-    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
-    manager.recorder = Some(recorder);
-    let marker = temporary.path().join("launched");
-    fs::write(
-            temporary.path().join("source/workflow.yaml"),
-            format!(
-                "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"sh\", \"-c\", \"touch {}\"]\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-    let source = temporary.path().join("source");
-    run_fixture_git(&source, &["add", "workflow.yaml"]);
-    run_fixture_git(&source, &["commit", "--quiet", "-m", "update workflow"]);
-    let offered = offer("bg");
-    let (control, _lease_waits, job) = controlled_execution_job(&mut manager, &offered).await;
-    let acceptance = manager.pending_observations(&BTreeSet::new(), 1)[0].id;
-    manager.acknowledge_observation(acceptance);
-
-    control.advance(Duration::from_secs(359));
-    job.spawn();
-
-    with_watchdog(wait_for_manager_state(&mut manager, |manager| {
-        let pending = manager.pending_observations(&BTreeSet::new(), 100);
-        assert!(
-            pending
-                .iter()
-                .all(|entry| !matches!(entry.observation, AssignmentObservation::Execution { .. })),
-            "a delayed execution job must not publish assignment observations"
-        );
-        held_assignment(manager).is_none()
-    }))
-    .await
-    .expect("delayed execution job did not relinquish its assignment");
-    assert!(
-        !marker.exists(),
-        "a delayed execution job launched its command"
-    );
-    let run = capture.event("runner.run");
-    assert_eq!(run["um.run.result"], "fenced");
-    assert_eq!(
-        run.get("um.lease.loss_reason"),
-        Some(&json!("lease_start_late"))
-    );
-}
-
-// A single-workflow run's execution enters the runner's command fence before its engine
-// starts, so while the fence is held it marks the hold wanted and runs no step until the
-// hold is dropped.
 #[tokio::test]
 async fn a_single_workflow_run_starts_its_engine_only_once_the_fence_is_released() {
     let placeholder =
@@ -7648,323 +5998,6 @@ async fn a_single_workflow_run_starts_its_engine_only_once_the_fence_is_released
     assert!(marker.exists());
 }
 
-#[tokio::test]
-async fn schedules_renewal_before_initial_lease_loss_cancellation() {
-    let (_temporary, _manager, mut sleep_requests, _offered, _workspace) =
-        controlled_running_fixture(None).await;
-
-    let (duration, _release) = with_watchdog(sleep_requests.recv())
-        .await
-        .expect("runner did not schedule a lease timer")
-        .expect("lease timer channel closed");
-
-    // Cancellation starts after 359 seconds; the renewal is asked a third of the way there.
-    assert_eq!(duration, Duration::from_secs(359) / 3);
-}
-
-#[tokio::test]
-async fn lease_loss_quiescence_attempts_artifact_delivery_before_terminal_report() {
-    let (_temporary, mut manager, mut sleep_requests, offered, workspace) =
-        controlled_running_fixture(None).await;
-    let loss = manager
-        .running(&offered.assignment_id)
-        .unwrap()
-        .lease_loss
-        .clone();
-
-    lease_wait_request(&mut sleep_requests, Duration::from_secs(359) / 3)
-        .await
-        .release();
-    lease_wait_request(
-        &mut sleep_requests,
-        Duration::from_secs(359) - Duration::from_secs(359) / 3,
-    )
-    .await
-    .release();
-
-    let notification = manager.notification();
-    let report = with_watchdog(async {
-        loop {
-            let notified = notification.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let pending = manager.pending_observations(&BTreeSet::new(), 100);
-            if let Some(artifact) = pending
-                .iter()
-                .find(|entry| entry.artifact_request().is_some())
-            {
-                manager
-                    .handle_artifact_response(
-                        artifact.id,
-                        artifact.artifact_request().unwrap().0,
-                        ArtifactCloudResponse::ResultRegistration(
-                            ArtifactResultRegistrationResponse {
-                                request_message_id: "rmsg_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                                outcome: ArtifactResultRegistrationOutcome::Failed {
-                                    code: "storage_quota_exceeded".to_owned(),
-                                },
-                            },
-                        ),
-                    )
-                    .expect("lease-loss delivery registration must remain authoritative");
-            }
-            if let Some(report) = pending
-                .into_iter()
-                .find_map(|entry| match entry.observation {
-                    AssignmentObservation::Execution { report, .. } if report.is_terminal() => {
-                        Some(report)
-                    }
-                    _ => None,
-                })
-            {
-                break report;
-            }
-            assert!(
-                held_assignment(&manager).is_some(),
-                "orderly lease-loss quiescence dropped the terminal artifact delivery"
-            );
-            notified.await;
-        }
-    })
-    .await
-    .expect("lease-loss delivery did not close");
-    assert_eq!(
-        encoded_lease_loss(&report, &offered),
-        "lease_renewal_unreachable"
-    );
-    assert_eq!(loss.reason(), Some(LeaseLossReason::RenewalUnreachable));
-
-    assert!(
-        matches!(
-            &report,
-            ExecutionReport::Interrupted {
-                reason,
-                artifact_delivery,
-                lease_loss: Some(LeaseLossReason::RenewalUnreachable),
-                ..
-            } if reason == "execution_lease_expired"
-                && artifact_delivery == &json!({
-                    "outcome": "failed",
-                    "phase": "registration",
-                    "code": "storage_quota_exceeded",
-                })
-        ),
-        "unexpected lease-loss report: {report:?}"
-    );
-    assert_eq!(
-        fs::read(workspace.join("lease-loss-sentinel")).unwrap(),
-        b"retained lease bytes"
-    );
-}
-
-#[tokio::test]
-async fn grant_after_supervisor_deadline_preserves_unacknowledged_reason() {
-    let (_temporary, mut manager, mut waits, offered, _workspace) =
-        controlled_running_fixture(None).await;
-    let running = manager.running(&offered.assignment_id).unwrap();
-    let loss = running.lease_loss.clone();
-    let cancellation = running.cancellation.clone();
-    lease_wait_request(&mut waits, Duration::from_secs(359) / 3)
-        .await
-        .release();
-    lease_wait_request(
-        &mut waits,
-        Duration::from_secs(359) - Duration::from_secs(359) / 3,
-    )
-    .await
-    .release();
-    with_watchdog(cancellation.wait_for_cancellation())
-        .await
-        .unwrap();
-    let decision = manager.handle_renewal(renewal_for(&offered)).unwrap();
-    assert_eq!(
-        decision.disposition,
-        RenewalDisposition::CancellationStarted
-    );
-    assert_eq!(loss.reason(), Some(LeaseLossReason::RenewalUnreachable));
-}
-
-#[tokio::test]
-async fn acknowledged_request_without_a_new_grant_records_late_renewal() {
-    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
-    let (_temporary, mut manager, mut waits, offered, _workspace) =
-        controlled_running_fixture(Some(recorder)).await;
-    let loss = manager
-        .running(&offered.assignment_id)
-        .unwrap()
-        .lease_loss
-        .clone();
-    lease_wait_request(&mut waits, Duration::from_secs(359) / 3)
-        .await
-        .release();
-    let requested = wait_for_renewal_request(&mut manager).await;
-    manager.acknowledge_observation(requested.id);
-    lease_wait_request(
-        &mut waits,
-        Duration::from_secs(359) - Duration::from_secs(359) / 3,
-    )
-    .await
-    .release();
-    let reports = with_watchdog(wait_for_terminal(&mut manager))
-        .await
-        .unwrap();
-    wait_for_execution_finalization(&mut manager).await;
-    assert_acknowledged_run(&mut manager, &capture, "interrupted");
-    assert_eq!(
-        capture.event("runner.run")["um.lease.loss_reason"],
-        "lease_renewal_late"
-    );
-    let report = reports.last().unwrap();
-    assert!(matches!(
-        report,
-        ExecutionReport::Interrupted {
-            lease_loss: Some(LeaseLossReason::RenewalLate),
-            ..
-        }
-    ));
-    assert_eq!(
-        encoded_lease_loss(report, &offered),
-        capture.event("runner.run")["um.lease.loss_reason"]
-    );
-    assert_run_phase(
-        &capture,
-        &offered,
-        "runner.run.execution",
-        "timeout",
-        Some("lease_renewal_late"),
-    );
-    assert_eq!(loss.reason(), Some(LeaseLossReason::RenewalLate));
-}
-
-#[tokio::test]
-async fn renewal_at_cancellation_boundary_cannot_restore_authority() {
-    let workflow =
-        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
-    let (_temporary, mut manager) = manager_fixture(workflow);
-    let (lease_clock, control, _lease_waits) = controlled_lease_clock();
-    manager.lease_clock = lease_clock;
-    let offered = offer("bg");
-    offer_then_prepare(&mut manager, &offered).await;
-    let _job = execution_job(&mut manager, &offered);
-
-    control.advance(Duration::from_secs(359));
-    let decision = manager.handle_renewal(renewal_for(&offered)).unwrap();
-    assert_eq!(
-        decision.disposition,
-        RenewalDisposition::CancellationStarted
-    );
-    assert_eq!(decision.cancellation_headroom_ms, Some(0));
-    assert_eq!(
-        manager
-            .running(&offered.assignment_id)
-            .unwrap()
-            .lease_loss
-            .reason(),
-        Some(LeaseLossReason::RenewalLate)
-    );
-    manager
-        .handle_release(release_for(&offered, "br", "execution_lease_expired"))
-        .unwrap();
-    control.advance(Duration::from_secs(2));
-    let late = manager.handle_renewal(renewal_for(&offered)).unwrap();
-    assert_eq!(late.disposition, RenewalDisposition::CancellationStarted);
-    assert_eq!(late.cancellation_headroom_ms, Some(-2000));
-
-    let running = match held_assignment(&manager) {
-        Some(HeldAssignment::Running(running)) => running,
-        _ => panic!("fixture assignment must remain represented while fencing"),
-    };
-    assert_eq!(
-        running.current_grant.sequence, 1,
-        "a renewal must not revive authority at the retained monotonic stop boundary"
-    );
-    assert_eq!(
-        running.cancellation.cancellation_reason(),
-        Some(CancellationReason::ExecutionLeaseExpired)
-    );
-    assert!(running.authority_updates.borrow().revoked);
-    assert_eq!(
-        running.lease_loss.reason(),
-        Some(LeaseLossReason::RenewalLate)
-    );
-}
-
-#[tokio::test]
-async fn renewal_clock_failure_names_the_loss_for_each_running_assignment() {
-    let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
-    let first = offer("ra");
-    let second = offer("rb");
-    let timing = install_running_renewal_fixture(&mut manager, first.clone());
-    let _other = install_running_renewal_fixture_beside(&mut manager, second.clone(), &timing);
-    manager
-        .lease_policy
-        .as_mut()
-        .unwrap()
-        .lease_duration_milliseconds = u64::MAX;
-
-    assert_eq!(
-        manager.handle_renewal(renewal_for(&first)),
-        Err(AssignmentManagerFailure::LeaseClock)
-    );
-    for offered in [first, second] {
-        assert_eq!(
-            manager
-                .running(&offered.assignment_id)
-                .unwrap()
-                .lease_loss
-                .reason(),
-            Some(LeaseLossReason::ClockFailed)
-        );
-    }
-}
-
-#[tokio::test]
-async fn exact_next_renewal_replaces_the_running_authority() {
-    let (_temporary, mut manager, mut sleep_requests, offered, _workspace) =
-        controlled_running_fixture(None).await;
-
-    let (duration, release) = with_watchdog(sleep_requests.recv()).await.unwrap().unwrap();
-    assert_eq!(duration, Duration::from_secs(359) / 3);
-    release.release();
-    let requested = wait_for_renewal_request(&mut manager).await;
-    encode_runner_frame(&requested.observation.runner_frame(RunnerEnvelope {
-        message_id: "rmsg_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        runner_id: "rnr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        boot_id: "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        sequence: 1,
-        sent_at: NOW.to_owned(),
-    }))
-    .expect("renewal request satisfies the runner protocol");
-
-    let renewal = renewal_for(&offered);
-    manager.handle_renewal(renewal.clone()).unwrap();
-    manager.handle_renewal(renewal).unwrap();
-    // The renewed authority's request timer follows the old authority's cancellation
-    // and repeat timers.
-    with_watchdog(async {
-        loop {
-            let request = sleep_requests.recv().await?;
-            if request.0 == Duration::from_secs(359) / 3 {
-                break Some(request);
-            }
-        }
-    })
-    .await
-    .unwrap()
-    .expect("the renewed authority schedules its own renewal request");
-
-    let mut gap = renewal_for(&offered);
-    gap.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abk".to_owned();
-    gap.lease.sequence = 4;
-    assert_eq!(
-        manager.handle_renewal(gap),
-        Err(AssignmentManagerFailure::ConflictingOffer)
-    );
-}
-
-/// Returns once the read of `assignment_id` gives a view holding the step `step` running with
-/// two records, since its output can be observed before its start. The view publishes no event a test
-/// can await: the fixture sleeper spaces the reads.
 async fn wait_until_step_printed(manager: &mut AssignmentManager, assignment_id: &str, step: &str) {
     let sleeper = fixture_sleeper();
     with_watchdog(async {
@@ -8019,8 +6052,7 @@ async fn a_single_workflow_assignments_read_gives_its_step_in_flight_and_output(
         "schemaVersion: 1\nsteps:\n  speak:\n    kind: cmd\n    command:\n      argv: {}\n",
         serde_json::to_string(&argv).unwrap()
     );
-    let (_temporary, mut manager, mut lease_waits, offered, _workspace) =
-        controlled_running_fixture_of(&workflow, None).await;
+    let (_temporary, mut manager, offered, _workspace) = running_fixture_of(&workflow).await;
 
     wait_until_step_printed(&mut manager, &offered.assignment_id, "speak").await;
     let before = manager.status_assignments();
@@ -8066,15 +6098,9 @@ async fn a_single_workflow_assignments_read_gives_its_step_in_flight_and_output(
     );
     drop(view);
 
-    lease_wait_request(&mut lease_waits, Duration::from_secs(359) / 3)
-        .await
-        .release();
-    lease_wait_request(
-        &mut lease_waits,
-        Duration::from_secs(359) - Duration::from_secs(359) / 3,
-    )
-    .await
-    .release();
+    manager
+        .handle_cancel(cancel_for(&offered, CancellationMode::Graceful, "bm"))
+        .unwrap();
     let reports = with_watchdog(wait_for_terminal(&mut manager))
         .await
         .expect("the cancelled run did not settle");
@@ -8180,19 +6206,19 @@ async fn finish_with_stubborn_guard(
     offer_then_prepare(&mut manager, &offered).await;
     let job = execution_job(&mut manager, &offered);
     let control = job.register_stubborn_fixture(kill_succeeds);
-    let (clock, _clock_control, mut waits) = crate::service::lease_clock::controlled_lease_clock();
-    job.finish_success_fixture(clock);
-    with_watchdog(async {
-        for index in 0..if kill_succeeds { 0 } else { 80 } {
-            let (_, timer) = waits.recv().await.expect("containment wait was armed");
-            if exits_on_last_wait && index == 79 {
+    let (sleeper, mut waits) = controlled_sleeper();
+    job.finish_success_fixture(sleeper);
+    if !kill_succeeds {
+        for poll in 1..=80 {
+            let timer =
+                crate::service::test_support::sleep_request(&mut waits, Duration::from_millis(25))
+                    .await;
+            if exits_on_last_wait && poll == 80 {
                 control.mark_absent();
             }
             timer.release();
         }
-    })
-    .await
-    .expect("containment did not perform bounded rechecks");
+    }
     let reports = with_watchdog(wait_for_terminal(&mut manager))
         .await
         .expect("guard did not produce a terminal report");
@@ -8255,8 +6281,6 @@ async fn quiescence_failure_waits_for_terminal_ack_or_delivery_deadline() {
     for acknowledge in [true, false] {
         let workflow = "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
         let (_temporary, mut manager) = manager_fixture(workflow);
-        let (clock, _control, mut waits) = controlled_lease_clock();
-        manager.lease_clock = clock;
         let offered = offer("bg");
         offer_then_prepare(&mut manager, &offered).await;
         let acceptance = manager.pending_observations(&BTreeSet::new(), 1)[0].id;
@@ -8268,19 +6292,11 @@ async fn quiescence_failure_waits_for_terminal_ack_or_delivery_deadline() {
             _ => panic!("fixture assignment must be running"),
         };
         let id = enqueue_finished(&manager, &identity);
-        let deadline = manager
-            .lease_clock
-            .now()
-            .unwrap()
-            .checked_add(Duration::from_secs(5))
-            .unwrap();
         manager
             .event_sender
             .send(ManagerEvent::Finished {
                 assignment_id: identity.assignment_id.clone(),
                 final_observation_id: Some(id),
-                final_delivery_deadline: Some(deadline),
-                lease_clock_failed: false,
                 fenced: false,
                 retained_root: None,
                 quiescence: ProcessQuiescence::Failed,
@@ -8301,17 +6317,12 @@ async fn quiescence_failure_waits_for_terminal_ack_or_delivery_deadline() {
                 .any(|entry| entry.id == id)
         );
         assert!(!manager.cleanup_failure_ready_to_exit());
-        let timer = with_watchdog(waits.recv())
-            .await
-            .expect("terminal delivery timer was not armed")
-            .expect("controlled lease clock closed")
-            .1;
         if acknowledge {
             manager.mark_observation_encoded(id);
             manager.acknowledge_observation(id);
             assert!(manager.cleanup_failure_ready_to_exit());
         } else {
-            timer.release();
+            manager.start_final_grace(identity.assignment_id, id, fixture_now(), false);
             with_watchdog(wait_for_manager_state(&mut manager, |manager| {
                 manager.cleanup_failure_ready_to_exit()
             }))
@@ -8320,6 +6331,38 @@ async fn quiescence_failure_waits_for_terminal_ack_or_delivery_deadline() {
             assert!(!manager.outbox.contains(id));
         }
     }
+}
+
+#[tokio::test]
+async fn quiescence_failures_each_wait_for_their_terminal_acknowledgement() {
+    let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
+    let reports = [offer("bg"), offer("bh")].map(|offered| {
+        install_running_fixture(&mut manager, offered.clone());
+        let identity = AssignmentIdentity::from_offer(&offered);
+        let report = enqueue_finished(&manager, &identity);
+        manager
+            .event_sender
+            .send(ManagerEvent::Finished {
+                assignment_id: identity.assignment_id,
+                final_observation_id: Some(report),
+                fenced: false,
+                retained_root: None,
+                quiescence: ProcessQuiescence::Failed,
+                quiescence_failure: None,
+                workspace_disposition: WorkspaceDisposition::Retain(RetentionReason::Failed),
+            })
+            .unwrap();
+        report
+    });
+
+    assert!(!manager.cleanup_failure_ready_to_exit());
+    for report in reports {
+        manager.mark_observation_encoded(report);
+    }
+    manager.acknowledge_observation(reports[1]);
+    assert!(!manager.cleanup_failure_ready_to_exit());
+    manager.acknowledge_observation(reports[0]);
+    assert!(manager.cleanup_failure_ready_to_exit());
 }
 
 #[tokio::test]
@@ -8472,8 +6515,8 @@ async fn oversized_workflow_is_rejected_before_semantic_acceptance() {
     .await;
 }
 
-#[tokio::test]
-async fn runner_reservation_consumes_carried_capacity_without_node_arithmetic() {
+#[test]
+fn runner_terminal_capacity_matches_the_protocol_fixture() {
     let frame_fixture: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/runner-protocol/v1/maximal-recovery-frame-size.json"
@@ -8483,65 +6526,6 @@ async fn runner_reservation_consumes_carried_capacity_without_node_arithmetic() 
         frame_fixture["runnerTerminalCapacityBytes"].as_u64(),
         Some(RUNNER_TERMINAL_FRAME_BYTES)
     );
-
-    let outbox = ObservationOutbox::new();
-    for _ in 0..32 {
-        outbox
-            .enqueue(AssignmentObservation::Execution {
-                assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                report: ExecutionReport::Started,
-            })
-            .unwrap();
-    }
-    let ordinary_maximum = 1_027;
-    let finalizer_maximum = 1_030;
-    assert_eq!(
-        outbox.reserve(ordinary_maximum, 352_845_824),
-        Ok(ordinary_maximum)
-    );
-    assert_eq!(
-        outbox.reserve(finalizer_maximum, MAXIMUM_ENCODED_OUTBOX_BYTES),
-        Ok(finalizer_maximum)
-    );
-    assert!(outbox.lock().entries.capacity() >= finalizer_maximum + OBSERVATION_RESERVE_BASE);
-    let mut below_required = ObservationOutbox::new();
-    below_required.maximum_encoded_bytes = MAXIMUM_ENCODED_OUTBOX_BYTES - 1;
-    assert_eq!(
-        below_required.reserve(finalizer_maximum, MAXIMUM_ENCODED_OUTBOX_BYTES),
-        Err(environment_unavailable())
-    );
-    assert_eq!(outbox.lock().entries.len(), 32);
-}
-
-// A progress report for steps alone cannot use the slots a run's own reports are owed;
-// one that carries the root can.
-#[test]
-fn steps_only_progress_leaves_outbox_capacity_for_the_run() {
-    let outbox = ObservationOutbox::new();
-    let progress = |steps_only| AssignmentObservation::Execution {
-        assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
-        attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
-        report: ExecutionReport::TreeProgress {
-            progress_sequence: 1,
-            progress: useful_runner_protocol::TreeRootProgress {
-                attempt: 1,
-                position: vec![json!("build")],
-                wait: None,
-                reported_at: "2026-07-23T00:00:05Z".into(),
-                steps: Vec::new(),
-            },
-            steps_only,
-        },
-    };
-    for _ in 0..(MAXIMUM_SERVICE_OBSERVATIONS - OBSERVATION_RESERVE_BASE) {
-        outbox.enqueue(progress(true)).unwrap();
-    }
-    assert!(matches!(
-        outbox.enqueue(progress(true)),
-        Err(OutboxFailure::Capacity)
-    ));
-    outbox.enqueue(progress(false)).unwrap();
 }
 
 /// The kinds and counts of the events `log` lists, the newest first.
@@ -8552,24 +6536,16 @@ fn logged_kinds(log: &EventLog) -> Vec<(OpenWord<RunnerEventKind>, u64)> {
         .collect()
 }
 
-// Each enqueue the full outbox refuses is logged as an `observation_refused`, repeats folded
-// into its count, and refuses as before; an enqueue it takes logs nothing.
+// The queue reports each denied write, folding repeated failures into its event count.
 #[test]
-fn a_full_outbox_logs_each_refusal_as_observation_refused() {
+fn an_unwritable_outbox_logs_each_refusal_as_observation_refused() {
     let outbox = ObservationOutbox::new();
-    for _ in 0..(MAXIMUM_SERVICE_OBSERVATIONS - OBSERVATION_RESERVE_BASE) {
-        outbox
-            .enqueue(AssignmentObservation::Execution {
-                assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
-                attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
-                report: ExecutionReport::Started,
-            })
-            .unwrap();
-    }
     assert_eq!(logged_kinds(&outbox.events), []);
+    outbox.block_writes();
     let steps_only = || AssignmentObservation::Execution {
         assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
         attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
+        occurred_at: NOW.to_owned(),
         report: ExecutionReport::TreeProgress {
             progress_sequence: 1,
             progress: useful_runner_protocol::TreeRootProgress {
@@ -8578,6 +6554,7 @@ fn a_full_outbox_logs_each_refusal_as_observation_refused() {
                 wait: None,
                 reported_at: "2026-07-23T00:00:05Z".into(),
                 steps: Vec::new(),
+                resumed_from: None,
             },
             steps_only: true,
         },
@@ -8589,10 +6566,12 @@ fn a_full_outbox_logs_each_refusal_as_observation_refused() {
             [(OpenWord::Known(RunnerEventKind::ObservationRefused), count)]
         );
     }
+    outbox.unblock_writes();
     outbox
         .enqueue(AssignmentObservation::Execution {
             assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
             attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Started,
         })
         .unwrap();
@@ -8610,9 +6589,9 @@ fn a_second_terminal_report_is_refused_without_logging_a_full_outbox() {
     let interrupted = AssignmentObservation::Execution {
         assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
         attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
+        occurred_at: NOW.to_owned(),
         report: ExecutionReport::AssignmentInterrupted {
-            reason: "execution_lease_expired".into(),
-            lease_loss: Some(LeaseLossReason::StartLate),
+            reason: "graceful_shutdown".into(),
         },
     };
     outbox.enqueue(interrupted.clone()).unwrap();
@@ -8629,6 +6608,7 @@ fn oversized_observation_is_rejected_before_queueing() {
         outbox.enqueue(AssignmentObservation::Execution {
             assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
             attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Transition {
                 diagnostic: None,
                 execution_event_sequence: 1,
@@ -8655,6 +6635,7 @@ fn outbox_accepts_large_condition_evidence_transition() {
     let observation = AssignmentObservation::Execution {
         assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+        occurred_at: NOW.to_owned(),
         report: ExecutionReport::Transition {
             diagnostic: None,
             execution_event_sequence: 1,
@@ -8683,12 +6664,7 @@ fn outbox_accepts_large_condition_evidence_transition() {
 
 #[test]
 fn outbox_retains_large_condition_failure_through_finalization() {
-    let mut outbox = ObservationOutbox::new();
-    // One conditional step and one finalizer: 14 transitions, 64 reserved
-    // observations, a 4 MiB aggregate condition bound, and an 8 MiB terminal bound.
-    // Use the carried byte reservation rather than the larger service-wide cap.
-    outbox.maximum_encoded_bytes = (14 + 64 - 1 - 1) * 262_144 + 4_194_304 + 8_388_608;
-    outbox.reserve(14, outbox.maximum_encoded_bytes).unwrap();
+    let outbox = ObservationOutbox::new();
     // YAML's two-byte escape can expand to six JSON bytes. This pointer alone
     // consumes the entire 1 MiB workflow-document allowance; real definitions
     // necessarily leave room for their structure.
@@ -8705,6 +6681,7 @@ fn outbox_retains_large_condition_failure_through_finalization() {
         .enqueue(AssignmentObservation::Execution {
             assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
             attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+            occurred_at: NOW.to_owned(),
             report: ExecutionReport::Transition {
                 diagnostic: None,
                 execution_event_sequence: 1,
@@ -8736,6 +6713,7 @@ fn outbox_retains_large_condition_failure_through_finalization() {
             .enqueue(AssignmentObservation::Execution {
                 assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
                 attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                occurred_at: NOW.to_owned(),
                 report: ExecutionReport::Transition {
                     diagnostic: None,
                     execution_event_sequence: 4,
@@ -8747,6 +6725,7 @@ fn outbox_retains_large_condition_failure_through_finalization() {
     outbox.enqueue(AssignmentObservation::Execution {
         assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+        occurred_at: NOW.to_owned(),
         report: ExecutionReport::Finished {
             diagnostic: None,
             final_execution_event_sequence: 5,
@@ -8838,6 +6817,7 @@ fn outbox_accepts_only_one_terminal_per_assignment() {
         assert_only_one_pending_terminal(AssignmentObservation::Execution {
             assignment_id: "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
             attempt_id: "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+            occurred_at: NOW.to_owned(),
             report,
         });
     }
@@ -8897,20 +6877,6 @@ async fn successor_fences_leave_room_for_more_than_256_completed_assignments() {
 }
 
 #[tokio::test]
-async fn transport_finish_drains_worker_events() {
-    let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
-    manager
-        .event_sender
-        .send(ManagerEvent::LeaseClockFailed {
-            assignment_id: "unused".to_owned(),
-            error: LeaseClockError::TimerWaitFailed,
-        })
-        .unwrap();
-    manager.finish_transport();
-    assert!(manager.lease_clock_failed);
-}
-
-#[tokio::test]
 async fn deferred_offer_outbox_exhaustion_is_reported_in_both_cleanup_outcomes() {
     for result in [CleanupResult::Released, CleanupResult::Preempted] {
         let (_temporary, mut manager) = manager_fixture("schemaVersion: 1\nsteps: {}\n");
@@ -8927,7 +6893,7 @@ async fn deferred_offer_outbox_exhaustion_is_reported_in_both_cleanup_outcomes()
         manager.deferred_successor = Some(successor);
         // Both replay paths must enqueue a rejection even during shutdown.
         manager.shutting_down = true;
-        manager.outbox.maximum_encoded_bytes = 0;
+        manager.outbox.block_writes();
         manager
             .event_sender
             .send(ManagerEvent::CleanupFinished {

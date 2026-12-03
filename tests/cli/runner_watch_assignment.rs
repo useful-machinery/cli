@@ -115,13 +115,7 @@ fn watch_quit(mut terminal: TerminalSession) {
 
 fn assert_facts(screen: &Screen, assignment_id: &str) {
     let row = screen.row(0);
-    for fact in [
-        SUBJECT,
-        assignment_id,
-        "attempt 2",
-        "● running",
-        "lease ok 42s",
-    ] {
+    for fact in [SUBJECT, assignment_id, "attempt 2", "● running"] {
         assert!(row.contains(fact), "missing {fact}: {screen:?}");
     }
 }
@@ -380,7 +374,7 @@ fn watch_assignment_keeps_the_last_run_and_shows_a_released_assignments_result()
     let root = root_assignment();
     let mut no_run = root.clone();
     no_run["assignment"].as_object_mut().unwrap().remove("run");
-    no_run["assignment"]["entry"]["lease"]["timeLeftMilliseconds"] = 39_000.into();
+    no_run["assignment"]["entry"]["attemptNumber"] = 3.into();
     let mut ended = document("overview-response");
     let overview = &mut ended["overview"];
     overview["assignments"].as_array_mut().unwrap().remove(0);
@@ -404,7 +398,7 @@ fn watch_assignment_keeps_the_last_run_and_shows_a_released_assignments_result()
     let mut terminal = watch.spawn_at(30, 120);
     open_assignment(&mut terminal, &server);
     stage.store(1, Ordering::SeqCst);
-    let retained = wait_for_text(&mut terminal, "lease ok 39s");
+    let retained = wait_for_text(&mut terminal, "attempt 3");
     for step in ["plan", "implement", "review", "odd", "cleanup"] {
         assert!(retained.contains(step), "{retained:?}");
     }
@@ -437,7 +431,7 @@ fn watch_assignment_keeps_the_last_run_and_shows_a_released_assignments_result()
 fn watch_assignment_keeps_the_run_after_a_read_receives_no_answer() {
     let watch = Watch::new();
     let mut recovered = root_assignment();
-    recovered["assignment"]["entry"]["lease"]["timeLeftMilliseconds"] = 39_000.into();
+    recovered["assignment"]["entry"]["attemptNumber"] = 3.into();
     let root = answer_bytes(&root_assignment());
     let recovered = answer_bytes(&recovered);
     let stage = Arc::new(AtomicUsize::new(0));
@@ -461,7 +455,7 @@ fn watch_assignment_keeps_the_run_after_a_read_receives_no_answer() {
     assert!(field_row(&away, &["odd", "script"]), "{away:?}");
     stage.store(2, Ordering::SeqCst);
     terminal.wait_for("assignment read resumes", |screen| {
-        screen.row(0).contains("lease ok 39s") && !screen.contains("last known")
+        screen.row(0).contains("attempt 3") && !screen.contains("last known")
     });
     watch_quit(terminal);
 }
@@ -789,7 +783,7 @@ fn watch_assignment_opens_a_run_log_and_distinguishes_empty_or_unrelated_step_re
                 ),
                 (Some("plan"), 2) => {
                     let mut later = root.clone();
-                    later["assignment"]["entry"]["lease"]["timeLeftMilliseconds"] = 39_000.into();
+                    later["assignment"]["entry"]["attemptNumber"] = 3.into();
                     return with_log(
                         &later,
                         record(
@@ -887,7 +881,7 @@ fn watch_assignment_opens_a_run_log_and_distinguishes_empty_or_unrelated_step_re
     terminal.press(ESCAPE);
     wait_for_text(&mut terminal, SUBJECT);
     stage.store(2, Ordering::SeqCst);
-    let different_step = wait_for_text(&mut terminal, "lease ok 39s");
+    let different_step = wait_for_text(&mut terminal, "attempt 3");
     assert!(
         different_step.contains("a future record"),
         "{different_step:?}"

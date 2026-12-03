@@ -399,7 +399,7 @@ fn retain_steps(
     Ok((root, stored))
 }
 
-fn open_retained_directory(path: &Path) -> Result<OwnedFd, LocalRunDirectoryError> {
+pub(super) fn open_retained_directory(path: &Path) -> Result<OwnedFd, LocalRunDirectoryError> {
     // Do not let a rebound ancestor redirect inherited private evidence into
     // another attempt (NOFOLLOW on the final component alone is insufficient).
     let mut components = path.components();

@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// IntegrationAuthorizationScope : What the provider grants the authorization's integration at the moment of this answer, read from the provider for it and never stored. It is the integration's whole reach at the provider, the same for every authorization that names the integration, and an authorization narrows it to neither its project nor its runner. `unavailable` where the provider could not be read, with no other member.
+/// IntegrationAuthorizationScope : What the provider grants the authorization's integration at the moment of this answer, read from the provider for it and never stored. It is the integration's whole reach at the provider, the same for every authorization that names the integration. `unavailable` where the provider could not be read, with no other member.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegrationAuthorizationScope {
     /// `current` where the provider was read whole for this answer; `unavailable` where it could not be, and the scope carries nothing more.
@@ -26,7 +26,7 @@ pub struct IntegrationAuthorizationScope {
 }
 
 impl IntegrationAuthorizationScope {
-    /// What the provider grants the authorization's integration at the moment of this answer, read from the provider for it and never stored. It is the integration's whole reach at the provider, the same for every authorization that names the integration, and an authorization narrows it to neither its project nor its runner. `unavailable` where the provider could not be read, with no other member.
+    /// What the provider grants the authorization's integration at the moment of this answer, read from the provider for it and never stored. It is the integration's whole reach at the provider, the same for every authorization that names the integration. `unavailable` where the provider could not be read, with no other member.
     pub fn new(state: State) -> IntegrationAuthorizationScope {
         IntegrationAuthorizationScope {
             state,

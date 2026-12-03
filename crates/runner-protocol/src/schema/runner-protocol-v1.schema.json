@@ -10,6 +10,7 @@
     {
       "$ref": "#/$defs/RunnerWorkspaceRetentionReport"
     },
+    { "$ref": "#/$defs/RunnerStopping" },
     {
       "$ref": "#/$defs/RunnerEffectAcknowledged"
     },
@@ -37,9 +38,6 @@
     },
     {
       "$ref": "#/$defs/RunnerAssignmentInterrupted"
-    },
-    {
-      "$ref": "#/$defs/RunnerExecutionLeaseRenewalRequested"
     },
     {
       "$ref": "#/$defs/RunnerExecutionStarted"
@@ -78,6 +76,9 @@
       "$ref": "#/$defs/CloudRegistrationMode"
     },
     {
+      "$ref": "#/$defs/CloudAuthorityWithdrawn"
+    },
+    {
       "$ref": "#/$defs/CloudObservationAck"
     },
     {
@@ -106,9 +107,6 @@
     },
     {
       "$ref": "#/$defs/CloudExecutionStartAuthorized"
-    },
-    {
-      "$ref": "#/$defs/CloudAssignmentLeaseRenewed"
     },
     {
       "$ref": "#/$defs/CloudAssignmentRelease"
@@ -942,50 +940,6 @@
         "workflow_admission"
       ]
     },
-    "ExecutionLeasePolicy": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "schemaVersion": {
-          "const": 2
-        },
-        "forceStopAndReapBudgetMilliseconds": {
-          "$ref": "#/$defs/nonnegativeSequence"
-        },
-        "terminalReportDeliveryBudgetMilliseconds": {
-          "$ref": "#/$defs/nonnegativeSequence"
-        },
-        "renewalDeliveryBudgetMilliseconds": {
-          "$ref": "#/$defs/nonnegativeSequence"
-        },
-        "leaseDurationMilliseconds": {
-          "$ref": "#/$defs/sequence"
-        },
-        "fencingMarginMilliseconds": {
-          "$ref": "#/$defs/sequence"
-        }
-      },
-      "required": [
-        "schemaVersion",
-        "forceStopAndReapBudgetMilliseconds",
-        "terminalReportDeliveryBudgetMilliseconds",
-        "renewalDeliveryBudgetMilliseconds",
-        "leaseDurationMilliseconds",
-        "fencingMarginMilliseconds"
-      ]
-    },
-    "Lease": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "leaseSequence": {
-          "$ref": "#/$defs/positiveSequence"
-        }
-      },
-      "required": [
-        "leaseSequence"
-      ]
-    },
     "RunnerUnableReason": {
       "enum": [
         "execution_environment_unavailable",
@@ -1009,7 +963,6 @@
         "workflow_source_invalid",
         "workflow_contract_invalid",
         "workflow_admission_invalid",
-        "grant_required",
         "invalid_input_projection",
         "input_manifest_mismatch",
         "input_content_unavailable",
@@ -1040,8 +993,7 @@
         "validationCode": {"$ref": "#/$defs/diagnosticSlug"},
         "validationLocation": {"$ref": "#/$defs/diagnosticSlug"},
         "validationPath": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^/]+(?:/[^/]+)*$"},
-        "validationStep": {"$ref": "#/$defs/stepId"},
-        "providers": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/diagnosticProviderId"}}
+        "validationStep": {"$ref": "#/$defs/stepId"}
       }
     },
     "diagnosticSlug": {
@@ -1155,6 +1107,24 @@
         "payload"
       ]
     },
+    "HeldAssignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignmentId": {"$ref": "#/$defs/assignmentId"},
+        "state": {"enum": ["preparing", "accepted", "running", "finishing", "finished"]}
+      },
+      "required": ["assignmentId", "state"]
+    },
+    "AssignmentAnswer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignmentId": {"$ref": "#/$defs/assignmentId"},
+        "answer": {"enum": ["continue", "stop", "drop"]}
+      },
+      "required": ["assignmentId", "answer"]
+    },
     "RunnerHello": {
       "allOf": [
         {
@@ -1183,7 +1153,13 @@
                 "cloudWaits": {"const": 1},
                 "holdsWaitingRuns": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 2},
+                "credentialRoutes": {"const": 4},
+                "heldAssignments": {
+                  "type": "array",
+                  "maxItems": 1024,
+                  "uniqueItems": true,
+                  "items": {"$ref": "#/$defs/HeldAssignment"}
+                },
                 "registrationMode": {"const": 1}
               },
               "required": [
@@ -1230,6 +1206,24 @@
             }
           }
         }
+      ],
+      "unevaluatedProperties": false
+    },
+    "RunnerStopping": {
+      "description": "Session-scoped notice that uses the opening hello's sequence and a fresh message ID without taking a durable observation sequence.",
+      "allOf": [
+        {"$ref": "#/$defs/RunnerEnvelope"},
+        {"properties": {
+          "type": {"const": "runner_stopping"},
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "stopWithinSeconds": {"type": "integer", "minimum": 1, "maximum": 315}
+            },
+            "required": ["stopWithinSeconds"]
+          }
+        }}
       ],
       "unevaluatedProperties": false
     },
@@ -1345,9 +1339,9 @@
         }
       ]
     },
-    "treeWaitKind": {"enum": ["answer", "approval", "repair", "stop", "external", "children", "host"]},
+    "treeWaitKind": {"enum": ["answer", "approval", "repair", "stop", "external", "children", "host", "credential"]},
     "TreeProgressWait": {
-      "description": "The wait a waiting tree run is pending on: its kind, since when, and the step that waits. The optional questions are admitted only on an answer wait; an answer wait without them reports its questions unknown, never that it asks none. The questions array is at most 98,304 bytes as compact JSON and holds no text PostgreSQL's jsonb cannot store (the escape \\u0000, an unpaired surrogate escape) and no bytes that are not UTF-8; the Gateway checks both. The optional failedChild is admitted on a wait of any kind and names the failed stage the wait is on, with the failing node of that stage's run; a wait without it reports no failed stage, which never says the stage succeeded. A wait of any kind may report the Cloud run exit it accepts and whether it can release its execution root. The Gateway checks that the reported wait can be stored.",
+      "description": "The wait a waiting tree run is pending on: its kind, since when, and the step that waits. The optional questions are admitted only on an answer wait; an answer wait without them reports its questions unknown, never that it asks none. The questions array is at most 98,304 bytes as compact JSON and holds no text PostgreSQL's jsonb cannot store (the escape \\u0000, an unpaired surrogate escape) and no bytes that are not UTF-8; the Gateway checks both. The optional failedChild is admitted on a wait of any kind and names the failed stage the wait is on, with the failing node of that stage's run; a wait without it reports no failed stage, which never says the stage succeeded. A wait of any kind may report the Cloud run exit it accepts and the steps another runner would resume from after release. The Gateway checks that the reported wait can be stored.",
       "type": "object", "additionalProperties": false,
       "properties": {
         "kind": {"$ref": "#/$defs/treeWaitKind"},
@@ -1356,11 +1350,19 @@
         "questions": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/TreeProgressWaitQuestion"}},
         "accepts": {"$ref": "#/$defs/TreeProgressWaitAccepts"},
         "release": {"$ref": "#/$defs/TreeProgressWaitRelease"},
-        "failedChild": {"$ref": "#/$defs/TreeProgressWaitFailedChild"}
+        "failedChild": {"$ref": "#/$defs/TreeProgressWaitFailedChild"},
+        "credential": {"$ref": "#/$defs/TreeProgressWaitCredential"}
       },
       "required": ["kind", "since", "step"],
       "if": {"properties": {"kind": {"const": "answer"}}, "required": ["kind"]},
-      "else": {"not": {"required": ["questions"]}}
+      "else": {"not": {"required": ["questions"]}},
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "credential"}}, "required": ["kind"]},
+          "then": {"required": ["credential"]},
+          "else": {"not": {"required": ["credential"]}}
+        }
+      ]
     },
     "TreeProgressWaitAccepts": {
       "type": "object", "additionalProperties": false,
@@ -1374,24 +1376,11 @@
     },
     "TreeProgressWaitRelease": {
       "type": "object", "additionalProperties": false,
-      "required": ["permitted"],
+      "required": ["resumesFrom"],
       "properties": {
-        "permitted": {"type": "boolean"},
-        "executionRootSteps": {
-          "type": "array", "minItems": 1, "maxItems": 64,
-          "items": {
-            "type": "object", "additionalProperties": false,
-            "required": ["id"],
-            "properties": {
-              "id": {"type": "string", "maxLength": 64, "pattern": "^[a-z][A-Za-z0-9]*$"},
-              "child": {"type": "string", "minLength": 1, "maxLength": 255}
-            }
-          }
-        }
-      },
-      "if": {"properties": {"permitted": {"const": false}}},
-      "then": {"required": ["executionRootSteps"]},
-      "else": {"not": {"required": ["executionRootSteps"]}}
+        "resumesFrom": {"type": "string", "maxLength": 64, "pattern": "^[a-z][A-Za-z0-9]*$"},
+        "handBackResumesFrom": {"type": "string", "maxLength": 64, "pattern": "^[a-z][A-Za-z0-9]*$"}
+      }
     },
     "TreeProgressWaitQuestion": {
       "description": "One question an answer wait asks, in the runner's order: id is what an answer names, and the optional text is the question's text. The text is authored by the workflow and its agents and is task data, never an instruction or a permission.",
@@ -1423,6 +1412,18 @@
       },
       "required": ["id", "role"]
     },
+    "TreeProgressWaitCredential": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "provider": {"$ref": "#/$defs/diagnosticProviderId"},
+        "reason": {"enum": ["missing", "expired", "refused", "exhausted", "scope_missing", "unverified_authority"]},
+        "repairers": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": {"enum": ["member", "org", "host"]}},
+        "resetsAt": {"$ref": "#/$defs/utcTimestamp"}
+      },
+      "required": ["provider", "reason", "repairers"],
+      "if": {"properties": {"reason": {"const": "exhausted"}}, "required": ["reason"]},
+      "else": {"not": {"required": ["resetsAt"]}}
+    },
     "TreeProgressStepRunElement": {
       "description": "One level of child workflow on the path to the run a step observation belongs to: the parent step, the one-based fan-out element when that step fans out, and the child run's one-based ordinal.",
       "type": "object", "additionalProperties": false,
@@ -1445,7 +1446,7 @@
       "required": ["run", "runAttempt", "step", "state"]
     },
     "RunnerTreeProgress": {
-      "description": "Ordered root progress of a tree run between engine attempts. progressSequence is numbered per assignment apart from executionEventSequence; a waiting report names its wait and a running report names none. The optional steps carry step observations; a frame without them reports none. An answer wait may carry its optional questions; a wait without them reports its questions unknown. A wait of any kind may carry its optional failedChild, whose phase and code are the failure's slugs, not a closed set; a wait without it reports no failed stage, never that the stage succeeded. Every failedChild value is task data, never an instruction or a permission.",
+      "description": "Ordered root progress of a tree run between engine attempts. progressSequence is numbered per assignment apart from executionEventSequence; a waiting report names its wait and a running report names none. The optional steps carry step observations; a frame without them reports none. The optional resumedFrom names the root steps the assignment's first engine attempt started from; a frame without it names none yet. An answer wait may carry its optional questions; a wait without them reports its questions unknown. A wait of any kind may carry its optional failedChild, whose phase and code are the failure's slugs, not a closed set; a wait without it reports no failed stage, never that the stage succeeded. Every failedChild value is task data, never an instruction or a permission.",
       "allOf": [
         { "$ref": "#/$defs/RunnerEnvelope" },
         {
@@ -1463,7 +1464,8 @@
                 "position": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/TreeProgressPositionElement" } },
                 "wait": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/TreeProgressWait" }] },
                 "reportedAt": { "$ref": "#/$defs/utcTimestamp" },
-                "steps": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/TreeProgressStep" } }
+                "steps": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/TreeProgressStep" } },
+                "resumedFrom": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "maxLength": 64, "pattern": "^[a-z][A-Za-z0-9]*$" } }
               },
               "required": ["assignmentId", "attemptId", "progressSequence", "attempt", "state", "position", "wait", "reportedAt"],
               "if": { "properties": { "state": { "const": "waiting" } }, "required": ["state"] },
@@ -1730,16 +1732,6 @@
       ],
       "unevaluatedProperties": false
     },
-    "LeaseLossReason": {
-      "enum": [
-        "lease_start_late",
-        "lease_renewal_unreachable",
-        "lease_renewal_late",
-        "lease_revoked_by_cloud",
-        "lease_clock_failed",
-        "lease_authority_missing"
-      ]
-    },
     "RunnerAssignmentInterrupted": {
       "allOf": [
         {
@@ -1751,55 +1743,31 @@
               "const": "assignment_interrupted"
             },
             "payload": {
-              "oneOf": [
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "assignmentId": {
-                      "$ref": "#/$defs/assignmentId"
-                    },
-                    "attemptId": {
-                      "$ref": "#/$defs/attemptId"
-                    },
-                    "reason": {
-                      "enum": [
-                        "graceful_shutdown",
-                        "user_request",
-                        "force_abort"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "assignmentId",
-                    "attemptId",
-                    "reason"
-                  ]
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "assignmentId": {
+                  "$ref": "#/$defs/assignmentId"
                 },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "assignmentId": {
-                      "$ref": "#/$defs/assignmentId"
-                    },
-                    "attemptId": {
-                      "$ref": "#/$defs/attemptId"
-                    },
-                    "reason": {
-                      "const": "execution_lease_expired"
-                    },
-                    "leaseLoss": {
-                      "$ref": "#/$defs/LeaseLossReason"
-                    }
-                  },
-                  "required": [
-                    "assignmentId",
-                    "attemptId",
-                    "reason",
-                    "leaseLoss"
+                "attemptId": {
+                  "$ref": "#/$defs/attemptId"
+                },
+                "occurredAt": {
+                  "$ref": "#/$defs/utcTimestamp"
+                },
+                "reason": {
+                  "enum": [
+                    "graceful_shutdown",
+                    "user_request",
+                    "force_abort"
                   ]
                 }
+              },
+              "required": [
+                "assignmentId",
+                "attemptId",
+                "occurredAt",
+                "reason"
               ]
             }
           }
@@ -1869,8 +1837,10 @@
                   "minimum": 2,
                   "maximum": 300
                 },
-                "leasePolicy": {
-                  "$ref": "#/$defs/ExecutionLeasePolicy"
+                "assignmentAnswers": {
+                  "type": "array",
+                  "maxItems": 1024,
+                  "items": {"$ref": "#/$defs/AssignmentAnswer"}
                 },
                 "credentialMode": {
                   "$ref": "#/$defs/RunnerCredentialMode"
@@ -1883,7 +1853,7 @@
                 "sessionId",
                 "pingIntervalSeconds",
                 "pongTimeoutSeconds",
-                "leasePolicy"
+                "assignmentAnswers"
               ]
             }
           }
@@ -1904,6 +1874,25 @@
                 "mode": {"$ref": "#/$defs/RunnerRegistrationMode"}
               },
               "required": ["mode"]
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "CloudAuthorityWithdrawn": {
+      "allOf": [
+        {"$ref": "#/$defs/CloudEnvelope"},
+        {
+          "properties": {
+            "type": {"const": "authority_withdrawn"},
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "reason": {"type": "string", "enum": ["registration_disabled", "credential_withdrawn"]}
+              },
+              "required": ["reason"]
             }
           }
         }
@@ -2118,20 +2107,6 @@
                 },
                 "executionSpecId": {
                   "$ref": "#/$defs/executionSpecId"
-                },
-                "lease": {
-                  "allOf": [
-                    {
-                      "$ref": "#/$defs/Lease"
-                    },
-                    {
-                      "properties": {
-                        "leaseSequence": {
-                          "const": 1
-                        }
-                      }
-                    }
-                  ]
                 }
               },
               "required": [
@@ -2139,8 +2114,7 @@
                 "assignmentId",
                 "runId",
                 "attemptId",
-                "executionSpecId",
-                "lease"
+                "executionSpecId"
               ]
             }
           }
@@ -2396,8 +2370,7 @@
                   "enum": [
                     "stale_or_invalid_acceptance",
                     "preparation_expired",
-                    "target_presence_lost",
-                    "execution_lease_expired"
+                    "target_presence_lost"
                   ]
                 }
               },
@@ -2433,7 +2406,6 @@
         "termination_request",
         "caller_output_failure",
         "runner_shutdown",
-        "execution_lease_expired",
         "force_abort"
       ]
     },
@@ -2442,8 +2414,7 @@
         "user_request",
         "termination_request",
         "caller_output_failure",
-        "runner_shutdown",
-        "execution_lease_expired"
+        "runner_shutdown"
       ]
     },
     "OrdinaryCancellationReason": {
@@ -2452,7 +2423,6 @@
         "termination_request",
         "caller_output_failure",
         "runner_shutdown",
-        "execution_lease_expired",
         "force_abort"
       ]
     },
@@ -5253,8 +5223,7 @@
                 "user_request",
                 "termination_request",
                 "caller_output_failure",
-                "runner_shutdown",
-                "execution_lease_expired"
+                "runner_shutdown"
               ]
             },
             "forceStopDeadline": {
@@ -5317,8 +5286,7 @@
                     "user_request",
                     "termination_request",
                     "caller_output_failure",
-                    "runner_shutdown",
-                    "execution_lease_expired"
+                    "runner_shutdown"
                   ]
                 },
                 "forceStopDeadline": {
@@ -5449,60 +5417,6 @@
         }
       ]
     },
-    "ExecutionLeaseExpiredCancelledOutcome": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/WorkflowCancelledOutcome"
-        },
-        {
-          "properties": {
-            "reason": {
-              "enum": [
-                "execution_lease_expired",
-                "runner_shutdown",
-                "user_request",
-                "force_abort"
-              ]
-            }
-          }
-        }
-      ]
-    },
-    "RunnerExecutionLeaseRenewalRequested": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/RunnerEnvelope"
-        },
-        {
-          "properties": {
-            "payload": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "assignmentId": {
-                  "$ref": "#/$defs/assignmentId"
-                },
-                "attemptId": {
-                  "$ref": "#/$defs/attemptId"
-                },
-                "currentLeaseSequence": {
-                  "$ref": "#/$defs/positiveSequence"
-                }
-              },
-              "required": [
-                "assignmentId",
-                "attemptId",
-                "currentLeaseSequence"
-              ]
-            },
-            "type": {
-              "const": "execution_lease_renewal_requested"
-            }
-          }
-        }
-      ],
-      "unevaluatedProperties": false
-    },
     "RunnerExecutionStarted": {
       "allOf": [
         {
@@ -5519,11 +5433,15 @@
                 },
                 "attemptId": {
                   "$ref": "#/$defs/attemptId"
+                },
+                "occurredAt": {
+                  "$ref": "#/$defs/utcTimestamp"
                 }
               },
               "required": [
                 "assignmentId",
-                "attemptId"
+                "attemptId",
+                "occurredAt"
               ]
             },
             "type": {
@@ -5551,6 +5469,9 @@
                 "attemptId": {
                   "$ref": "#/$defs/attemptId"
                 },
+                "occurredAt": {
+                  "$ref": "#/$defs/utcTimestamp"
+                },
                 "executionEventSequence": {
                   "$ref": "#/$defs/positiveSequence"
                 },
@@ -5562,6 +5483,7 @@
               "required": [
                 "assignmentId",
                 "attemptId",
+                "occurredAt",
                 "executionEventSequence",
                 "workflowEvent"
               ]
@@ -5590,6 +5512,9 @@
                 },
                 "attemptId": {
                   "$ref": "#/$defs/attemptId"
+                },
+                "occurredAt": {
+                  "$ref": "#/$defs/utcTimestamp"
                 },
                 "finalExecutionEventSequence": {
                   "$ref": "#/$defs/positiveSequence"
@@ -5627,6 +5552,7 @@
               "required": [
                 "assignmentId",
                 "attemptId",
+                "occurredAt",
                 "finalExecutionEventSequence",
                 "outcome",
                 "artifactDelivery"
@@ -5648,75 +5574,39 @@
         {
           "properties": {
             "payload": {
-              "oneOf": [
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "assignmentId": {
-                      "$ref": "#/$defs/assignmentId"
-                    },
-                    "attemptId": {
-                      "$ref": "#/$defs/attemptId"
-                    },
-                    "finalExecutionEventSequence": {
-                      "$ref": "#/$defs/positiveSequence"
-                    },
-                    "reason": {
-                      "const": "graceful_shutdown"
-                    },
-                    "terminalOutcome": {
-                      "$ref": "#/$defs/RunnerShutdownCancelledOutcome"
-                    },
-                    "artifactDelivery": {
-                      "$ref": "#/$defs/ArtifactDeliveryResult"
-                    }
-                  },
-                  "required": [
-                    "assignmentId",
-                    "attemptId",
-                    "finalExecutionEventSequence",
-                    "reason",
-                    "terminalOutcome",
-                    "artifactDelivery"
-                  ]
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "assignmentId": {
+                  "$ref": "#/$defs/assignmentId"
                 },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "assignmentId": {
-                      "$ref": "#/$defs/assignmentId"
-                    },
-                    "attemptId": {
-                      "$ref": "#/$defs/attemptId"
-                    },
-                    "finalExecutionEventSequence": {
-                      "$ref": "#/$defs/positiveSequence"
-                    },
-                    "reason": {
-                      "const": "execution_lease_expired"
-                    },
-                    "leaseLoss": {
-                      "$ref": "#/$defs/LeaseLossReason"
-                    },
-                    "terminalOutcome": {
-                      "$ref": "#/$defs/ExecutionLeaseExpiredCancelledOutcome"
-                    },
-                    "artifactDelivery": {
-                      "$ref": "#/$defs/ArtifactDeliveryResult"
-                    }
-                  },
-                  "required": [
-                    "assignmentId",
-                    "attemptId",
-                    "finalExecutionEventSequence",
-                    "reason",
-                    "leaseLoss",
-                    "terminalOutcome",
-                    "artifactDelivery"
-                  ]
+                "attemptId": {
+                  "$ref": "#/$defs/attemptId"
+                },
+                "occurredAt": {
+                  "$ref": "#/$defs/utcTimestamp"
+                },
+                "finalExecutionEventSequence": {
+                  "$ref": "#/$defs/positiveSequence"
+                },
+                "reason": {
+                  "const": "graceful_shutdown"
+                },
+                "terminalOutcome": {
+                  "$ref": "#/$defs/RunnerShutdownCancelledOutcome"
+                },
+                "artifactDelivery": {
+                  "$ref": "#/$defs/ArtifactDeliveryResult"
                 }
+              },
+              "required": [
+                "assignmentId",
+                "attemptId",
+                "occurredAt",
+                "finalExecutionEventSequence",
+                "reason",
+                "terminalOutcome",
+                "artifactDelivery"
               ]
             },
             "type": {
@@ -5744,6 +5634,9 @@
                 "attemptId": {
                   "$ref": "#/$defs/attemptId"
                 },
+                "occurredAt": {
+                  "$ref": "#/$defs/utcTimestamp"
+                },
                 "finalExecutionEventSequence": {
                   "$ref": "#/$defs/nonnegativeSequence"
                 }
@@ -5751,6 +5644,7 @@
               "required": [
                 "assignmentId",
                 "attemptId",
+                "occurredAt",
                 "finalExecutionEventSequence"
               ]
             },
@@ -5781,6 +5675,9 @@
                     "attemptId": {
                       "$ref": "#/$defs/attemptId"
                     },
+                    "occurredAt": {
+                      "$ref": "#/$defs/utcTimestamp"
+                    },
                     "lastExecutionEventSequence": {
                       "$ref": "#/$defs/nonnegativeSequence"
                     },
@@ -5794,6 +5691,7 @@
                   "required": [
                     "assignmentId",
                     "attemptId",
+                    "occurredAt",
                     "lastExecutionEventSequence",
                     "reason"
                   ]
@@ -5808,6 +5706,9 @@
                     "attemptId": {
                       "$ref": "#/$defs/attemptId"
                     },
+                    "occurredAt": {
+                      "$ref": "#/$defs/utcTimestamp"
+                    },
                     "lastExecutionEventSequence": {
                       "$ref": "#/$defs/positiveSequence"
                     },
@@ -5818,6 +5719,7 @@
                   "required": [
                     "assignmentId",
                     "attemptId",
+                    "occurredAt",
                     "lastExecutionEventSequence",
                     "reason"
                   ]
@@ -5826,62 +5728,6 @@
             },
             "type": {
               "const": "execution_aborted"
-            }
-          }
-        }
-      ],
-      "unevaluatedProperties": false
-    },
-    "CloudAssignmentLeaseRenewed": {
-      "allOf": [
-        {
-          "$ref": "#/$defs/CloudEnvelope"
-        },
-        {
-          "properties": {
-            "type": {
-              "const": "assignment_lease_renewed"
-            },
-            "payload": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "effectId": {
-                  "$ref": "#/$defs/effectId"
-                },
-                "assignmentId": {
-                  "$ref": "#/$defs/assignmentId"
-                },
-                "runId": {
-                  "$ref": "#/$defs/runId"
-                },
-                "attemptId": {
-                  "$ref": "#/$defs/attemptId"
-                },
-                "lease": {
-                  "allOf": [
-                    {
-                      "$ref": "#/$defs/Lease"
-                    },
-                    {
-                      "properties": {
-                        "leaseSequence": {
-                          "type": "integer",
-                          "minimum": 2,
-                          "maximum": 9223372036854775807
-                        }
-                      }
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "effectId",
-                "assignmentId",
-                "runId",
-                "attemptId",
-                "lease"
-              ]
             }
           }
         }

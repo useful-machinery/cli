@@ -666,7 +666,7 @@ async fn a_saturated_export_queue_does_not_block_work_or_sigterm() {
             &first,
             "assignment_release",
             number,
-            json!({"reason": "execution_lease_expired"}),
+            json!({"reason": "stale_or_invalid_acceptance"}),
         );
         let id = &release["payload"]["effectId"];
         session.socket.send_frame(&release).await;

@@ -16,8 +16,8 @@ use crate::agent_login::setup::{AgentLoginSetup, SetupDependencies, SetupOutcome
 use crate::agent_login::{FailureCause, FailureStage, StepFailure, offer};
 use crate::control_protocol::{AgentLoginProvider, AgentLoginState, CredentialMode};
 use crate::service::{
-    CountedGate, FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FakeAgentLoginCloud,
-    FakeLoginCheck, fake_agent_login_material,
+    FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FakeAgentLoginCloud, FakeLoginCheck,
+    fake_agent_login_material,
 };
 use crate::telemetry::{TestCapture, test_recorder};
 
@@ -93,11 +93,7 @@ impl Fixture {
             recorder,
         )
         .with_credential_mode(Arc::clone(&mode));
-        let setup = Arc::new(AgentLoginSetup::new(
-            dependencies,
-            Arc::new(CountedGate::idle()),
-            now,
-        ));
+        let setup = Arc::new(AgentLoginSetup::new(dependencies, now));
         Self {
             state,
             cloud,

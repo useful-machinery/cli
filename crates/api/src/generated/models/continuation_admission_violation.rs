@@ -32,8 +32,6 @@ pub enum Code {
     ExpectedRunVersionConflict,
     #[serde(rename = "continuation_attempt_unavailable")]
     ContinuationAttemptUnavailable,
-    #[serde(rename = "retained_workspace_unavailable")]
-    RetainedWorkspaceUnavailable,
 }
 
 impl Default for Code {

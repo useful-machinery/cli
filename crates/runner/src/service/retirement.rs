@@ -1,5 +1,5 @@
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -29,6 +29,7 @@ pub enum RetirementCause {
     WorkHeld,
     Unreachable,
     Abandoned,
+    StopDeadlineExceeded,
     CouldNotStart,
 }
 
@@ -43,6 +44,7 @@ impl fmt::Display for RetirementCause {
             Self::WorkHeld => "Cloud still holds reserved or unfinished work for the runner",
             Self::Unreachable => "Cloud was unreachable",
             Self::Abandoned => "a further stop signal abandoned retirement",
+            Self::StopDeadlineExceeded => "the runner's stop deadline expired",
             Self::CouldNotStart => "the runner could not start retirement",
         })
     }
@@ -112,12 +114,27 @@ pub(super) async fn retire(
     sleeper: &dyn Sleeper,
     shutdown: &mut dyn Shutdown,
     mut backoff: Backoff,
+    stop_at: Option<Instant>,
 ) -> Retirement {
     let deadline = sleeper.now() + BUDGET;
     let remaining = || deadline.saturating_duration_since(sleeper.now());
+    let stop_deadline = async {
+        match stop_at {
+            Some(stop_at) => {
+                sleeper
+                    .sleep(stop_at.saturating_duration_since(sleeper.now()))
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(stop_deadline);
     let cancellation = CaptureCancellation::default();
     let mut last_cause = RetirementCause::Unreachable;
     loop {
+        if stop_at.is_some_and(|stop_at| stop_at <= sleeper.now()) {
+            return Retirement::Kept(RetirementCause::StopDeadlineExceeded);
+        }
         let timeout = remaining().min(runner_http::REQUEST_TIMEOUT);
         if timeout.is_zero() {
             return Retirement::Kept(last_cause);
@@ -146,6 +163,10 @@ pub(super) async fn retire(
                 cancellation.cancel();
                 return Retirement::Kept(RetirementCause::Abandoned);
             }
+            () = &mut stop_deadline => {
+                cancellation.cancel();
+                return Retirement::Kept(RetirementCause::StopDeadlineExceeded);
+            }
             result = attempt => result,
         };
         let Ok(result) = result else {
@@ -159,6 +180,7 @@ pub(super) async fn retire(
                 tokio::select! {
                     biased;
                     () = shutdown.wait() => return Retirement::Kept(RetirementCause::Abandoned),
+                    () = &mut stop_deadline => return Retirement::Kept(RetirementCause::StopDeadlineExceeded),
                     () = sleeper.sleep(delay) => {}
                 }
             }
@@ -234,6 +256,7 @@ mod tests {
                 sleeper.as_ref(),
                 shutdown.as_mut(),
                 Backoff::with_fixed_unit(1.0),
+                None,
             )
             .await
         });

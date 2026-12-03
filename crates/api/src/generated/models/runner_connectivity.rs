@@ -19,10 +19,12 @@ use serde::{Deserialize, Serialize};
 pub struct RunnerConnectivity {
     #[serde(rename = "state")]
     pub state: State,
+    /// When the current connection opened. Present while online.
     #[serde(rename = "connectedAt", skip_serializing_if = "Option::is_none")]
     pub connected_at: Option<String>,
-    #[serde(rename = "lastSeenAt", skip_serializing_if = "Option::is_none")]
-    pub last_seen_at: Option<String>,
+    /// When the runner became unreachable, if Cloud has a connection record for it.
+    #[serde(rename = "unreachableSince", skip_serializing_if = "Option::is_none")]
+    pub unreachable_since: Option<String>,
 }
 
 impl RunnerConnectivity {
@@ -30,7 +32,7 @@ impl RunnerConnectivity {
         RunnerConnectivity {
             state,
             connected_at: None,
-            last_seen_at: None,
+            unreachable_since: None,
         }
     }
 }
@@ -38,8 +40,8 @@ impl RunnerConnectivity {
 pub enum State {
     #[serde(rename = "online")]
     Online,
-    #[serde(rename = "offline")]
-    Offline,
+    #[serde(rename = "unreachable")]
+    Unreachable,
 }
 
 impl Default for State {

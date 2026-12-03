@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
-use std::path::{Component, Path};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use ring::digest::{Context, SHA256};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, readlinkat, statat};
+use ring::digest::{Algorithm, Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RawMode, Stat, fchmod, fstat, openat, readlinkat, statat,
+};
 use rustix::io::dup;
 use serde::{Deserialize, Serialize};
 
+use super::execution_root::AdmittedExecutionRoot;
 use super::git_capture::{EXECUTION_ROOT_GIT_ARGUMENTS, EXECUTION_ROOT_GIT_ENVIRONMENT};
 use super::private_staging::open_directory_path;
 use super::schema_common::{is_lowercase_hex, lowercase_hex, utc_timestamp};
@@ -22,7 +26,588 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAXIMUM_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAXIMUM_ENTRIES: usize = 1_000_000;
 const MAXIMUM_CONTENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const FILE_BUFFER_BYTES: usize = 64 * 1024;
+
+const MAXIMUM_SOURCE_ENTRIES: usize = 32_768;
+const MAXIMUM_SOURCE_DEPTH: usize = 64;
+const MAXIMUM_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn workspace_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "workspace changed during observation",
+    )
+}
+
+fn workspace_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "workspace exceeds observation limits",
+    )
+}
+
+const ENTRY_DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Verify the starting files against Git and collect their reproducible permissions.
+struct GitCheckoutVerifier<'a> {
+    tree: &'a ReplayTree,
+    entries: usize,
+    content_bytes: u64,
+    permissions: GitCheckoutPermissions,
+}
+
+impl GitCheckoutVerifier<'_> {
+    fn directory(
+        &mut self,
+        directory: &OwnedFd,
+        before: &Stat,
+        relative: &Path,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth == MAXIMUM_SOURCE_DEPTH {
+            return Err(workspace_limit());
+        }
+        let mut names = BTreeSet::new();
+        for entry in Dir::read_from(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if depth == 0 && name.to_bytes() == b".git" {
+                continue;
+            }
+            self.entries += 1;
+            if self.entries > MAXIMUM_SOURCE_ENTRIES {
+                return Err(workspace_limit());
+            }
+            names.insert(name.to_owned());
+        }
+        for name in names {
+            let entry = statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if entry.st_dev != before.st_dev {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "workspace crosses a filesystem boundary",
+                ));
+            }
+            let kind = FileType::from_raw_mode(entry.st_mode);
+            let path = relative.join(OsStr::from_bytes(name.to_bytes()));
+            let blob = self
+                .tree
+                .match_entry(&path, &entry, &mut self.permissions)?;
+            match kind {
+                FileType::Directory => {
+                    let child = openat(directory, &name, ENTRY_DIRECTORY_FLAGS, Mode::empty())?;
+                    if !stable_metadata(&entry, &fstat(&child)?) {
+                        return Err(workspace_changed());
+                    }
+                    self.directory(&child, &entry, &path, depth + 1)?;
+                }
+                FileType::RegularFile => self.file(
+                    directory,
+                    &name,
+                    &entry,
+                    blob.ok_or_else(workspace_changed)?,
+                )?,
+                FileType::Symlink => {
+                    let target = readlinkat(directory, &name, Vec::new())?;
+                    let target = target.as_bytes();
+                    let size = u64::try_from(target.len()).map_err(|_| workspace_limit())?;
+                    self.count_bytes(size)?;
+                    if !replayable_symlink(target, depth) {
+                        return Err(workspace_changed());
+                    }
+                    let blob = blob.ok_or_else(workspace_changed)?;
+                    let mut digest = blob.digest(size);
+                    digest.update(target);
+                    blob.verify(digest)?;
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "workspace entry is not a file, directory or symlink",
+                    ));
+                }
+            }
+            let after = statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if !stable_metadata(&entry, &after) {
+                return Err(workspace_changed());
+            }
+        }
+        if !stable_metadata(before, &fstat(directory)?) {
+            return Err(workspace_changed());
+        }
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        directory: &OwnedFd,
+        name: &rustix::ffi::CStr,
+        before: &Stat,
+        blob: ReplayBlob<'_>,
+    ) -> io::Result<()> {
+        let size = u64::try_from(before.st_size).map_err(|_| workspace_limit())?;
+        self.count_bytes(size)?;
+        let descriptor = openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if !stable_metadata(before, &fstat(&descriptor)?) {
+            return Err(workspace_changed());
+        }
+        let mut file = File::from(descriptor);
+        let mut digest = blob.digest(size);
+        stream_file_contents(&mut file, size, &mut digest)?;
+        blob.verify(digest)?;
+        if !stable_metadata(before, &fstat(&file)?) {
+            return Err(workspace_changed());
+        }
+        Ok(())
+    }
+
+    fn count_bytes(&mut self, bytes: u64) -> io::Result<()> {
+        self.content_bytes = self
+            .content_bytes
+            .checked_add(bytes)
+            .ok_or_else(workspace_limit)?;
+        if self.content_bytes > MAXIMUM_SOURCE_BYTES {
+            return Err(workspace_limit());
+        }
+        Ok(())
+    }
+}
+
+fn replayable_symlink(target: &[u8], depth: usize) -> bool {
+    let mut parts = Path::new(OsStr::from_bytes(target)).components().peekable();
+    let mut parents = 0;
+    while parts.next_if_eq(&Component::ParentDir).is_some() {
+        parents += 1;
+    }
+    // A later parent component could step outside the tree after following another link.
+    parents <= depth
+        && parts.all(|part| match part {
+            Component::Normal(name) => !name.as_bytes().eq_ignore_ascii_case(b".git"),
+            Component::CurDir => true,
+            _ => false,
+        })
+}
+
+/// Private metadata for a reproducible local starting tree.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum WorkspaceReplaySource {
+    Empty {
+        root_mode: rustix::fs::RawMode,
+    },
+    // The pinned commit can come from any recorded root in this walk.
+    Git {
+        commit: String,
+        root_mode: rustix::fs::RawMode,
+        permissions: GitCheckoutPermissions,
+    },
+}
+
+impl WorkspaceReplaySource {
+    pub(super) fn capture(source: &AdmittedExecutionRoot) -> Option<Self> {
+        Self::capture_start(source, true)
+    }
+
+    pub(super) fn capture_empty(source: &AdmittedExecutionRoot) -> Option<Self> {
+        Self::capture_start(source, false)
+    }
+
+    fn capture_start(source: &AdmittedExecutionRoot, allow_git: bool) -> Option<Self> {
+        let directory = openat(
+            source.directory(),
+            ".",
+            ENTRY_DIRECTORY_FLAGS,
+            Mode::empty(),
+        )
+        .ok()?;
+        let metadata = fstat(&directory).ok()?;
+        let root_mode = metadata.st_mode & 0o7777;
+        if root_mode & 0o700 != 0o700 || !source.pathname_is_bound() {
+            return None;
+        }
+        if directory_is_empty(&directory, &metadata).ok()? {
+            return source
+                .pathname_is_bound()
+                .then_some(Self::Empty { root_mode });
+        }
+        if !allow_git {
+            return None;
+        }
+        let path = source.provenance_path();
+        replay_objects(path)?;
+        if replay_git(path, &["rev-parse", "--show-toplevel"])?.strip_suffix(b"\n")?
+            != path.as_os_str().as_bytes()
+            || replay_git(path, &["rev-parse", "--is-shallow-repository"])? != b"false\n"
+        {
+            return None;
+        }
+        let commit = replay_head(path)?;
+        let tree = ReplayTree::read(path, &commit)?;
+        let permissions = tree.verify_checkout(&directory).ok()?;
+        if !tree.matches_index(path)
+            || replay_head(path)? != commit
+            || fstat(&directory).ok()?.st_mode & 0o7777 != root_mode
+            || !source.pathname_is_bound()
+        {
+            return None;
+        }
+        Some(Self::Git {
+            commit,
+            root_mode,
+            permissions,
+        })
+    }
+
+    pub(super) fn materialize<'a>(
+        &self,
+        sources: impl IntoIterator<Item = &'a Path>,
+        path: &Path,
+        directory: &OwnedFd,
+    ) -> Option<()> {
+        match self {
+            Self::Empty { root_mode } => {
+                if root_mode & !0o7777 != 0 || root_mode & 0o700 != 0o700 {
+                    return None;
+                }
+                rustix::fs::fchmod(directory, Mode::from_raw_mode(*root_mode)).ok()?;
+                let metadata = fstat(directory).ok()?;
+                (metadata.st_mode & 0o7777 == *root_mode
+                    && directory_is_empty(directory, &metadata).ok()?)
+                .then_some(())
+            }
+            Self::Git {
+                commit,
+                root_mode,
+                permissions,
+            } => checkout_replay_commit(sources, path, directory, commit, *root_mode, permissions),
+        }
+    }
+}
+
+fn directory_is_empty(directory: &OwnedFd, before: &Stat) -> io::Result<bool> {
+    for entry in Dir::read_from(directory)? {
+        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+            return Ok(false);
+        }
+    }
+    if !stable_metadata(before, &fstat(directory)?) {
+        return Err(workspace_changed());
+    }
+    Ok(true)
+}
+
+fn checkout_replay_commit<'a>(
+    sources: impl IntoIterator<Item = &'a Path>,
+    path: &Path,
+    directory: &OwnedFd,
+    commit: &str,
+    root_mode: rustix::fs::RawMode,
+    permissions: &GitCheckoutPermissions,
+) -> Option<()> {
+    let format = match commit.len() {
+        40 => "--object-format=sha1",
+        64 => "--object-format=sha256",
+        _ => return None,
+    };
+    if !valid_commit(commit) || root_mode & !0o7777 != 0 || root_mode & 0o700 != 0o700 {
+        return None;
+    }
+    // Git runs against the new metadata only. The source object store is a
+    // read-only alternate until the checkout owns the objects it needs.
+    replay_git(path, &["init", "--quiet", "--template=", format])?;
+    let alternate = path.join(".git/objects/info/alternates");
+    let tree = sources
+        .into_iter()
+        .filter_map(replay_objects)
+        .find_map(|objects| {
+            let objects = objects.as_os_str().as_bytes();
+            if objects.contains(&b'\n') || objects.contains(&b'\r') {
+                return None;
+            }
+            let mut alternate_path = objects.to_vec();
+            alternate_path.push(b'\n');
+            std::fs::write(&alternate, alternate_path).ok()?;
+            ReplayTree::read(path, commit)
+        })?;
+    replay_git(
+        path,
+        &[
+            "checkout",
+            "--quiet",
+            "--detach",
+            "--no-recurse-submodules",
+            commit,
+        ],
+    )?;
+    tree.restore_permissions(directory, permissions)?;
+    fchmod(directory, Mode::from_raw_mode(root_mode)).ok()?;
+    if fstat(directory).ok()?.st_mode & 0o7777 != root_mode
+        || &tree.verify_checkout(directory).ok()? != permissions
+        || !tree.matches_index(path)
+    {
+        return None;
+    }
+    replay_git(path, &["repack", "-a", "-q"])?;
+    std::fs::remove_file(alternate).ok()?;
+    (replay_head(path)? == commit).then_some(())
+}
+
+fn replay_objects(root: &Path) -> Option<PathBuf> {
+    if std::fs::canonicalize(root).ok()? != root {
+        return None;
+    }
+    let root_dir = open_directory_path(root).ok()?;
+    let git = openat(root_dir, ".git", ENTRY_DIRECTORY_FLAGS, Mode::empty()).ok()?;
+    for name in ["commondir", "gitdir"] {
+        if !statat(&git, name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_err_and(|error| error == rustix::io::Errno::NOENT)
+        {
+            return None;
+        }
+    }
+    let objects = openat(&git, "objects", ENTRY_DIRECTORY_FLAGS, Mode::empty()).ok()?;
+    let info = openat(&objects, "info", ENTRY_DIRECTORY_FLAGS, Mode::empty()).ok()?;
+    for name in ["alternates", "http-alternates"] {
+        if !statat(&info, name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_err_and(|error| error == rustix::io::Errno::NOENT)
+        {
+            return None;
+        }
+    }
+    Some(root.join(".git/objects"))
+}
+
+fn replay_git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut arguments = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "core.autocrlf=false",
+    ];
+    arguments.extend_from_slice(args);
+    let output = run_git(&SystemCommandRunner, root, &arguments).ok()?;
+    output.success.then_some(output.stdout)
+}
+
+fn replay_head(root: &Path) -> Option<String> {
+    let commit = replay_git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let commit = std::str::from_utf8(commit.strip_suffix(b"\n")?).ok()?;
+    valid_commit(commit).then(|| commit.to_owned())
+}
+
+fn valid_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && is_lowercase_hex(commit, commit.len())
+}
+
+/// Git records the executable bit. Keep the other ordinary POSIX bits locally when
+/// entries of the same kind agree, independently of the umask used for a later checkout.
+pub(super) type GitCheckoutPermissions = BTreeMap<GitPermissionKind, RawMode>;
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GitPermissionKind {
+    Directory,
+    Regular,
+    Executable,
+    Symlink,
+}
+
+impl GitPermissionKind {
+    fn from_tree_mode(mode: &[u8]) -> Option<Self> {
+        match mode {
+            b"040000" => Some(Self::Directory),
+            b"100644" => Some(Self::Regular),
+            b"100755" => Some(Self::Executable),
+            b"120000" => Some(Self::Symlink),
+            _ => None,
+        }
+    }
+
+    fn matches_entry(self, stat: &Stat) -> bool {
+        match (self, FileType::from_raw_mode(stat.st_mode)) {
+            (Self::Directory, FileType::Directory) => true,
+            (Self::Symlink, FileType::Symlink) => stat.st_nlink == 1,
+            (Self::Regular | Self::Executable, FileType::RegularFile) => stat.st_nlink == 1,
+            _ => false,
+        }
+    }
+
+    fn supports(self, mode: RawMode) -> bool {
+        mode & !0o777 == 0
+            && match self {
+                Self::Directory | Self::Symlink => true,
+                Self::Regular => mode & 0o111 == 0,
+                Self::Executable => mode & 0o100 != 0,
+            }
+    }
+}
+
+struct ReplayTree {
+    entries: BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
+    algorithm: &'static Algorithm,
+}
+
+impl ReplayTree {
+    fn read(root: &Path, commit: &str) -> Option<Self> {
+        let bytes = replay_git(root, &["ls-tree", "-rtz", "--full-tree", commit])?;
+        let mut entries = BTreeMap::new();
+        for line in nul_entries(&bytes).ok()? {
+            let tab = line.iter().position(|&byte| byte == b'\t')?;
+            let [mode, _, oid] = line[..tab].split(|&byte| byte == b' ').collect::<Vec<_>>()[..]
+            else {
+                return None;
+            };
+            let path = &line[tab + 1..];
+            validate_relative_path(path).ok()?;
+            if path
+                .split(|&byte| byte == b'/')
+                .any(|part| part.eq_ignore_ascii_case(b".git"))
+                || !matches!(mode, b"040000" | b"100644" | b"100755" | b"120000")
+                || !is_lowercase_hex(std::str::from_utf8(oid).ok()?, commit.len())
+                || entries.len() == MAXIMUM_SOURCE_ENTRIES
+                || entries
+                    .insert(path.to_vec(), (mode.to_vec(), oid.to_vec()))
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let algorithm = if commit.len() == 40 {
+            &SHA1_FOR_LEGACY_USE_ONLY
+        } else {
+            &SHA256
+        };
+        Some(Self { entries, algorithm })
+    }
+
+    fn match_entry(
+        &self,
+        path: &Path,
+        stat: &Stat,
+        permissions: &mut GitCheckoutPermissions,
+    ) -> io::Result<Option<ReplayBlob<'_>>> {
+        let (mode, oid) = self
+            .entries
+            .get(path.as_os_str().as_bytes())
+            .ok_or_else(workspace_changed)?;
+        let class = GitPermissionKind::from_tree_mode(mode).ok_or_else(workspace_changed)?;
+        let permission = stat.st_mode & 0o7777;
+        if !class.matches_entry(stat)
+            || !class.supports(permission)
+            || permissions
+                .insert(class, permission)
+                .is_some_and(|previous| previous != permission)
+        {
+            return Err(workspace_changed());
+        }
+        if class == GitPermissionKind::Directory {
+            return Ok(None);
+        }
+        Ok(Some(ReplayBlob {
+            oid,
+            algorithm: self.algorithm,
+        }))
+    }
+
+    fn matches_index(&self, root: &Path) -> bool {
+        let Some(index) = replay_git(root, &["ls-files", "--cached", "--stage", "-z"])
+            .and_then(|output| parse_staged_entries(&output).ok())
+        else {
+            return false;
+        };
+        let files = self
+            .entries
+            .iter()
+            .filter(|(_, (mode, _))| mode != b"040000");
+        files.clone().count() == index.len()
+            && files
+                .zip(index)
+                .all(|((path, (mode, oid)), (staged_path, facts))| {
+                    path == &staged_path
+                        && facts == [mode.as_slice(), b" ", oid.as_slice(), b" 0"].concat()
+                })
+    }
+
+    fn restore_permissions(
+        &self,
+        directory: &OwnedFd,
+        permissions: &GitCheckoutPermissions,
+    ) -> Option<()> {
+        let device = fstat(directory).ok()?.st_dev;
+        for (path, (mode, _)) in &self.entries {
+            let class = GitPermissionKind::from_tree_mode(mode)?;
+            let permission = *permissions.get(&class)?;
+            let (parent, name) = open_parent(directory, path).ok()??;
+            let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            if stat.st_dev != device || !class.matches_entry(&stat) || !class.supports(permission) {
+                return None;
+            }
+            if stat.st_mode & 0o7777 == permission {
+                continue;
+            }
+            let mode = Mode::from_raw_mode(permission);
+            if class == GitPermissionKind::Symlink {
+                rustix::fs::chmodat(&parent, name, mode, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            } else {
+                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+                let entry = openat(&parent, name, flags, Mode::empty()).ok()?;
+                if !stable_metadata(&stat, &fstat(&entry).ok()?) {
+                    return None;
+                }
+                fchmod(&entry, mode).ok()?;
+            }
+        }
+        Some(())
+    }
+
+    fn verify_checkout(&self, directory: &OwnedFd) -> io::Result<GitCheckoutPermissions> {
+        let mut verifier = GitCheckoutVerifier {
+            tree: self,
+            entries: 0,
+            content_bytes: 0,
+            permissions: BTreeMap::new(),
+        };
+        verifier.directory(directory, &fstat(directory)?, Path::new(""), 0)?;
+        if verifier.entries != self.entries.len() {
+            return Err(workspace_changed());
+        }
+        Ok(verifier.permissions)
+    }
+}
+
+struct ReplayBlob<'a> {
+    oid: &'a [u8],
+    algorithm: &'static Algorithm,
+}
+
+impl ReplayBlob<'_> {
+    fn digest(&self, size: u64) -> Context {
+        let mut digest = Context::new(self.algorithm);
+        digest.update(format!("blob {size}\0").as_bytes());
+        digest
+    }
+
+    fn verify(&self, digest: Context) -> io::Result<()> {
+        if lowercase_hex(digest.finish().as_ref()).as_bytes() == self.oid {
+            Ok(())
+        } else {
+            Err(workspace_changed())
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -358,6 +943,7 @@ fn sanitized_git_environment(
         EXECUTION_ROOT_GIT_ENVIRONMENT
             .iter()
             .chain(SNAPSHOT_FETCH_REFUSAL_GIT_ENVIRONMENT)
+            .chain(&[("GIT_ATTR_NOSYSTEM", "1")])
             .map(|(name, value)| (OsString::from(name), OsString::from(value))),
     );
     environment
@@ -505,31 +1091,8 @@ fn hash_entry(
             .checked_add(size)
             .filter(|total| *total <= MAXIMUM_CONTENT_BYTES)
             .ok_or(WorkspaceSnapshotUnavailableReasonV1::ContentLimitExceeded)?;
-        digest.update(&size.to_be_bytes());
         let mut file = File::from(descriptor);
-        let mut remaining = size;
-        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-        while remaining != 0 {
-            let maximum = usize::try_from(remaining.min(COPY_BUFFER_BYTES as u64))
-                .map_err(|_| WorkspaceSnapshotUnavailableReasonV1::IoUnavailable)?;
-            let read = file
-                .read(&mut buffer[..maximum])
-                .map_err(|_| WorkspaceSnapshotUnavailableReasonV1::IoUnavailable)?;
-            if read == 0 {
-                return Err(WorkspaceSnapshotUnavailableReasonV1::MutationAroundRead);
-            }
-            digest.update(&buffer[..read]);
-            remaining -= u64::try_from(read)
-                .map_err(|_| WorkspaceSnapshotUnavailableReasonV1::IoUnavailable)?;
-        }
-        let mut extra = [0_u8; 1];
-        if file
-            .read(&mut extra)
-            .map_err(|_| WorkspaceSnapshotUnavailableReasonV1::IoUnavailable)?
-            != 0
-        {
-            return Err(WorkspaceSnapshotUnavailableReasonV1::MutationAroundRead);
-        }
+        hash_file_contents(&mut file, size, digest)?;
         observer.content_read(path);
         let after =
             fstat(&file).map_err(|_| WorkspaceSnapshotUnavailableReasonV1::IoUnavailable)?;
@@ -559,6 +1122,37 @@ fn hash_entry(
     Ok(())
 }
 
+fn hash_file_contents(
+    file: &mut File,
+    size: u64,
+    digest: &mut Context,
+) -> Result<(), WorkspaceSnapshotUnavailableReasonV1> {
+    digest.update(&size.to_be_bytes());
+    stream_file_contents(file, size, digest).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => WorkspaceSnapshotUnavailableReasonV1::MutationAroundRead,
+        _ => WorkspaceSnapshotUnavailableReasonV1::IoUnavailable,
+    })
+}
+
+fn stream_file_contents(file: &mut File, size: u64, digest: &mut Context) -> io::Result<()> {
+    let mut remaining = size;
+    let mut buffer = vec![0; FILE_BUFFER_BYTES];
+    while remaining != 0 {
+        let maximum = usize::try_from(remaining.min(FILE_BUFFER_BYTES as u64))
+            .map_err(|_| workspace_limit())?;
+        let read = file.read(&mut buffer[..maximum])?;
+        if read == 0 {
+            return Err(workspace_changed());
+        }
+        digest.update(&buffer[..read]);
+        remaining -= u64::try_from(read).map_err(|_| workspace_limit())?;
+    }
+    if file.read(&mut buffer[..1])? != 0 {
+        return Err(workspace_changed());
+    }
+    Ok(())
+}
+
 fn hash_missing_entry(
     digest: &mut Context,
     path: &[u8],
@@ -576,8 +1170,6 @@ fn open_parent<'a>(
     root: &OwnedFd,
     path: &'a [u8],
 ) -> Result<Option<(OwnedFd, &'a OsStr)>, WorkspaceSnapshotUnavailableReasonV1> {
-    use std::os::unix::ffi::OsStrExt as _;
-
     let path = Path::new(OsStr::from_bytes(path));
     let mut components = path.components().peekable();
     let mut parent = dup(root).map_err(|_| WorkspaceSnapshotUnavailableReasonV1::IoUnavailable)?;
@@ -618,6 +1210,7 @@ fn same_identity(left: &rustix::fs::Stat, right: &rustix::fs::Stat) -> bool {
         && left.st_ino == right.st_ino
         && left.st_mode == right.st_mode
         && left.st_size == right.st_size
+        && left.st_nlink == right.st_nlink
 }
 
 fn stable_metadata(left: &rustix::fs::Stat, right: &rustix::fs::Stat) -> bool {
@@ -664,6 +1257,134 @@ mod tests {
         git(temporary.path(), &["add", "tracked", ".gitignore"]);
         git(temporary.path(), &["commit", "--quiet", "-m", "initial"]);
         temporary
+    }
+
+    #[test]
+    fn workspace_snapshot_replay_requires_tracked_unchanged_files() {
+        let repository = repository();
+        let root = repository.path();
+        let admitted = AdmittedExecutionRoot::admit(root).unwrap();
+        assert!(WorkspaceReplaySource::capture(&admitted).is_some());
+
+        for entry in ["untracked", "untracked.ignored"] {
+            fs::write(root.join(entry), b"extra").unwrap();
+            assert!(
+                WorkspaceReplaySource::capture(&admitted).is_none(),
+                "{entry}"
+            );
+            fs::remove_file(root.join(entry)).unwrap();
+        }
+
+        let file = root.join("tracked");
+        let alias = root.with_extension("linked");
+        fs::hard_link(&file, &alias).unwrap();
+        assert!(WorkspaceReplaySource::capture(&admitted).is_none());
+        fs::remove_file(alias).unwrap();
+
+        fs::write(&file, b"initial\r\n").unwrap();
+        git(root, &["config", "core.autocrlf", "true"]);
+        assert!(WorkspaceReplaySource::capture(&admitted).is_none());
+        fs::write(&file, b"initial\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        git(root, &["config", "core.filemode", "false"]);
+        assert!(WorkspaceReplaySource::capture(&admitted).is_none());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        fs::write(&file, b"staged\n").unwrap();
+        git(root, &["add", "tracked"]);
+        fs::write(file, b"initial\n").unwrap();
+        assert!(WorkspaceReplaySource::capture(&admitted).is_none());
+    }
+
+    #[test]
+    fn workspace_snapshot_replay_checkout_ignores_source_hooks_and_filters() {
+        let repository = repository();
+        let source_root = &repository.path().canonicalize().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let (_outside, hook, marker) = marking_program("post-checkout");
+        let hooks = hook.parent().unwrap().to_str().unwrap();
+        git(source_root, &["config", "core.hooksPath", hooks]);
+        git(
+            source_root,
+            &["config", "core.fsmonitor", hook.to_str().unwrap()],
+        );
+        git(
+            source_root,
+            &["config", "filter.fixture.smudge", hook.to_str().unwrap()],
+        );
+        fs::write(
+            source_root.join(".gitattributes"),
+            b"tracked filter=fixture\n",
+        )
+        .unwrap();
+        git(
+            source_root,
+            &["-c", "core.fsmonitor=false", "add", ".gitattributes"],
+        );
+        git(
+            source_root,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "attribute",
+            ],
+        );
+
+        let source =
+            WorkspaceReplaySource::capture(&AdmittedExecutionRoot::admit(source_root).unwrap())
+                .expect("the starting bytes equal the pinned blobs");
+        let directory = open_directory_path(checkout.path()).unwrap();
+        assert_eq!(
+            source.materialize([source_root.as_path()], checkout.path(), &directory),
+            Some(())
+        );
+        assert_eq!(
+            fs::read(checkout.path().join("tracked")).unwrap(),
+            b"initial\n"
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn workspace_snapshot_replay_rejects_transformed_checkout_bytes() {
+        let repository = repository();
+        let source_root = &repository.path().canonicalize().unwrap();
+        fs::write(
+            source_root.join(".gitattributes"),
+            b"tracked text eol=crlf\n",
+        )
+        .unwrap();
+        git(source_root, &["add", ".gitattributes"]);
+        git(source_root, &["commit", "--quiet", "-m", "convert endings"]);
+        let source =
+            WorkspaceReplaySource::capture(&AdmittedExecutionRoot::admit(source_root).unwrap())
+                .expect("the working file still matches the pinned blob");
+        let checkout = tempfile::tempdir().unwrap();
+        let directory = open_directory_path(checkout.path()).unwrap();
+        assert_eq!(
+            source.materialize([source_root.as_path()], checkout.path(), &directory),
+            None
+        );
+        assert_eq!(
+            fs::read(checkout.path().join("tracked")).unwrap(),
+            b"initial\r\n"
+        );
+    }
+
+    #[test]
+    fn workspace_snapshot_replay_refuses_external_git_metadata() {
+        let repository = repository();
+        let root = repository.path();
+        let admitted = AdmittedExecutionRoot::admit(root).unwrap();
+        fs::write(root.join(".git/objects/info/alternates"), b"/missing\n").unwrap();
+        assert!(WorkspaceReplaySource::capture(&admitted).is_none());
+
+        fs::rename(root.join(".git"), root.join("gitdir")).unwrap();
+        fs::write(root.join(".git"), b"gitdir: gitdir\n").unwrap();
+        assert!(WorkspaceReplaySource::capture(&admitted).is_none());
     }
 
     fn rev_parse(root: &Path, revision: &str) -> String {
@@ -747,6 +1468,7 @@ mod tests {
                 ("GIT_TERMINAL_PROMPT", "0"),
                 ("GIT_NO_LAZY_FETCH", "1"),
                 ("GIT_ALLOW_PROTOCOL", ""),
+                ("GIT_ATTR_NOSYSTEM", "1"),
             ])
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect::<BTreeMap<_, _>>();

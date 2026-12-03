@@ -88,7 +88,7 @@ pub(super) struct PoolStatus<'a, S> {
     pub(super) online: i32,
     pub(super) busy: i32,
     pub(super) idle: i32,
-    pub(super) offline: i32,
+    pub(super) unreachable: i32,
     /// The runs the pool's runners hold as (working, waiting), absent from a Cloud that does
     /// not report them.
     pub(super) held_runs: Option<(i32, i32)>,
@@ -167,8 +167,8 @@ fn write_pool<S: Serialize>(
                     writeln!(stdout, "  Waiting runs: {}", status.queued_runs)?;
                     writeln!(
                         stdout,
-                        "  Runners:      {} online · {} busy · {} idle · {} offline",
-                        status.online, status.busy, status.idle, status.offline
+                        "  Runners:      {} online · {} busy · {} idle · {} unreachable",
+                        status.online, status.busy, status.idle, status.unreachable
                     )?;
                     if let Some((working, waiting)) = status.held_runs {
                         writeln!(
@@ -258,16 +258,20 @@ fn write_runner_list_human_to(
 ) -> anyhow::Result<()> {
     writeln!(output, "✓ Runners listed.\n")?;
     for runner in &page.items {
+        let connectivity = enum_text(&runner.connectivity.state)?;
+        let connectivity = match &runner.connectivity.unreachable_since {
+            Some(since) => format!("{connectivity} since {since}"),
+            None => connectivity,
+        };
         writeln!(
             output,
-            "  Runner: {}  Name: {}  Pool: {}  Mode: {}  Credential mode: {}  Enrollment: {}  Connectivity: {}  Activity: {}",
+            "  Runner: {}  Name: {}  Pool: {}  Mode: {}  Credential mode: {}  Enrollment: {}  Connectivity: {connectivity}  Activity: {}",
             runner.id,
             runner.name,
             runner.runner_pool.name,
             enum_text(&runner.administration.mode)?,
             credential_mode_text(runner)?,
             enum_text(&runner.enrollment.state)?,
-            enum_text(&runner.connectivity.state)?,
             enum_text(&runner.activity.state)?,
         )?;
         match &runner.activity.assignments {
@@ -442,8 +446,8 @@ fn write_runner_human_to(
     if let Some(connected_at) = &runner.connectivity.connected_at {
         writeln!(output, "    Connected:  {connected_at}")?;
     }
-    if let Some(last_seen_at) = &runner.connectivity.last_seen_at {
-        writeln!(output, "    Last seen:  {last_seen_at}")?;
+    if let Some(unreachable_since) = &runner.connectivity.unreachable_since {
+        writeln!(output, "    Unreachable since: {unreachable_since}")?;
     }
     writeln!(output, "\n  Activity")?;
     writeln!(
@@ -572,6 +576,26 @@ pub(super) fn enum_text(value: &impl Serialize) -> anyhow::Result<String> {
 pub(super) enum DeletionTarget<'a> {
     Runner(&'a str),
     Pool(&'a str),
+}
+
+pub(super) fn warn_before_removing_runner(runner: &RunnerRegistration) {
+    if runner.activity.current_assignment_count > 0
+        && useful_support::wire_name(runner.connectivity.state).as_deref() == Some("unreachable")
+    {
+        let since = runner
+            .connectivity
+            .unreachable_since
+            .as_deref()
+            .map_or_else(String::new, |since| {
+                format!(" since {}", useful_execution::visible_text(since))
+            });
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Runner {} ({}) reads unreachable{since} and may still be working. Cloud can end its runs without its confirmation.",
+            useful_execution::visible_text(&runner.name),
+            useful_execution::visible_text(&runner.id),
+        );
+    }
 }
 
 pub(super) fn write_deletion_success(
@@ -1163,8 +1187,7 @@ mod tests {
             },
             "connectivity": {
                 "state": "online",
-                "connectedAt": "2026-08-09T12:03:00Z",
-                "lastSeenAt": "2026-08-09T12:04:00Z"
+                "connectedAt": "2026-08-09T12:03:00Z"
             },
             "activity": {"state": "assigned", "currentAssignmentCount": 1,
                 "currentAssignment": {

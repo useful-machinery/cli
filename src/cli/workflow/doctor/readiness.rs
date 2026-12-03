@@ -45,11 +45,7 @@ pub(super) const fn read_for(kind: CredentialKind) -> Option<Read> {
         CredentialKind::Github => Some(read_github),
         CredentialKind::Gitlab => Some(read_gitlab),
         CredentialKind::Linear => Some(read_linear),
-        CredentialKind::ClaudeCode
-        | CredentialKind::Codex
-        | CredentialKind::Mergify
-        | CredentialKind::Buildkite
-        | CredentialKind::Cloudflare => None,
+        CredentialKind::ClaudeCode | CredentialKind::Codex => None,
     }
 }
 
@@ -511,6 +507,7 @@ impl FamilyFailure for MemberGrantFailure {
             | Self::IntegrationTokenAlreadyAuthorized
             | Self::IntegrationTokenAuthorizationNotFound
             | Self::ConnectionAuthorizationRefused(_)
+            | Self::ProviderRowRefused(_)
             | Self::InvalidResponse { .. } => Ending::InvalidResponse,
         })
     }

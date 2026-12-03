@@ -15,17 +15,23 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CreateProviderCredentialSessionRequest : A link-creating consent names only its provider.
+/// CreateProviderCredentialSessionRequest : A link-creating consent names its provider and, for an organization's provider, the organization.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateProviderCredentialSessionRequest {
     /// The provider to ask for a credential.
     #[serde(rename = "provider")]
     pub provider: String,
+    /// The organization whose provider the member is connecting, by opaque ID or slug.
+    #[serde(rename = "organization", skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
 }
 
 impl CreateProviderCredentialSessionRequest {
-    /// A link-creating consent names only its provider.
+    /// A link-creating consent names its provider and, for an organization's provider, the organization.
     pub fn new(provider: String) -> CreateProviderCredentialSessionRequest {
-        CreateProviderCredentialSessionRequest { provider }
+        CreateProviderCredentialSessionRequest {
+            provider,
+            organization: None,
+        }
     }
 }

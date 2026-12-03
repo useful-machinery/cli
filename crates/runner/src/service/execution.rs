@@ -22,14 +22,10 @@ use super::artifact_delivery::{
     ArtifactDeliveryBroker, ArtifactDeliveryOutcome, ArtifactDeliverySpec,
 };
 use super::assignment::{
-    AcceptedAssignment, AcceptedExecution, AssignmentObservation, CausalLease, ExecutionReport,
-    LeaseAuthority, LeaseLoss, LeaseLossReason, ManagerEvent, ObservationOutbox, OutboxFailure,
-    PhaseEnd, RenewalRequestFailure, RunEvent, RunPhase, lease_clock_cause,
+    AcceptedAssignment, AcceptedExecution, ExecutionReport, ManagerEvent, ObservationOutbox,
+    OutboxFailure, PhaseEnd, RunEvent, RunPhase,
 };
 use super::command_fence::CommandFence;
-use super::lease_clock::{
-    LeaseClock, LeaseClockError, LeaseInstant, LeaseWait, LeaseWaitCancellation,
-};
 use super::tree_run::{TransportResult, TreeConclusion, TreeRun};
 use super::workspace::{RetentionReason, WorkspaceDisposition};
 use crate::telemetry;
@@ -37,7 +33,7 @@ use useful_execution::{
     ActionId, ActiveStepInvocation, AdmittedWorkflow, AgentDiagnosticSessionStore, AgentExecution,
     AgentInputStaging, AgentInputStagingFailure, ArtifactStaging, ArtifactStagingFailure,
     AuthenticatedProcessGroup, AuthenticatedSignalResult, CancellationReason, CancellationSource,
-    CloudCarrierBody, CloudContinuationEvidence, CloudExecutionCapacityV1,
+    CaptureCancellation, CloudCarrierBody, CloudContinuationEvidence, CloudExecutionCapacityV1,
     CloudSourceDisplayRepositoryV1, CloudSourceDisplaySnapshotV1, CloudStepCommitPort,
     CoordinationError, CoordinatorClock, DigestV1, DurableProcessGuardStore, ExecutionObservation,
     ExecutionObserver, ExecutionSettlement, FailurePolicy, FinalizationGate, FinalizationSummary,
@@ -60,20 +56,15 @@ use useful_execution::{
     terminate_authenticated_process_group,
 };
 #[cfg(test)]
-use useful_execution::{
-    BlockedDetail, FinalizationTrigger, Prerequisite, RecoveryRoundNumber, TransitionSequence,
-    spawn_isolated_command_launch,
-};
+use useful_execution::{BlockedDetail, Prerequisite, RecoveryRoundNumber, TransitionSequence};
 
 mod job;
-mod lease_supervision;
 mod live_view;
 mod observer;
 mod process_guards;
 mod projection;
 mod run;
 
-use lease_supervision::*;
 pub(super) use live_view::AssignmentRunView;
 use live_view::ObserverThenView;
 use observer::*;
@@ -82,49 +73,16 @@ use process_guards::GuardProcessControl;
 pub(super) use process_guards::{AssignmentProcessGuards, RetainedQuiescence};
 use projection::*;
 
-#[derive(Clone)]
-struct PostStopFence {
-    fenced: Arc<Mutex<bool>>,
-    workflow_git: Option<super::workflow_git::WorkflowGitAuthority>,
-}
-
-impl PostStopFence {
-    fn with_workflow_git(authority: Option<super::workflow_git::WorkflowGitAuthority>) -> Self {
-        Self {
-            fenced: Arc::new(Mutex::new(false)),
-            workflow_git: authority,
-        }
-    }
-
-    fn fence(&self) {
-        if let Some(authority) = &self.workflow_git {
-            authority.disable();
-        }
-        *self.lock() = true;
-    }
-
-    fn is_fenced(&self) -> bool {
-        *self.lock()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
-        self.fenced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InfrastructureInterruption {
     RunnerShutdown,
-    ExecutionLeaseExpired,
+    AuthorityWithdrawn,
 }
 
 impl InfrastructureInterruption {
     const fn report_reason(self) -> &'static str {
         match self {
-            Self::RunnerShutdown => "graceful_shutdown",
-            Self::ExecutionLeaseExpired => "execution_lease_expired",
+            Self::RunnerShutdown | Self::AuthorityWithdrawn => "graceful_shutdown",
         }
     }
 }
@@ -132,8 +90,6 @@ impl InfrastructureInterruption {
 struct ExecutionCompletion {
     final_observation_id: Option<u64>,
     deferred_containment_report: Option<ExecutionReport>,
-    final_delivery_deadline: Option<LeaseInstant>,
-    lease_clock_failed: bool,
     fenced: bool,
     workspace_disposition: WorkspaceDisposition,
 }
@@ -143,8 +99,6 @@ impl ExecutionCompletion {
         Self {
             final_observation_id,
             deferred_containment_report: None,
-            final_delivery_deadline: None,
-            lease_clock_failed: false,
             fenced: false,
             workspace_disposition: WorkspaceDisposition::Retain(reason),
         }
@@ -163,30 +117,14 @@ impl ExecutionCompletion {
         Self {
             final_observation_id: None,
             deferred_containment_report: Some(report),
-            final_delivery_deadline: None,
-            lease_clock_failed: false,
             fenced: false,
             workspace_disposition,
-        }
-    }
-
-    fn lease_clock_failed(final_observation_id: Option<u64>) -> Self {
-        Self {
-            final_observation_id,
-            deferred_containment_report: None,
-            final_delivery_deadline: None,
-            lease_clock_failed: true,
-            fenced: false,
-            workspace_disposition: WorkspaceDisposition::Retain(RetentionReason::OutcomeUnknown),
         }
     }
 }
 
 pub(super) struct ExecutionAuthority {
-    pub(super) lease_loss: LeaseLoss,
-    pub(super) lease_clock: LeaseClock,
-    pub(super) causal_lease: CausalLease,
-    pub(super) updates: tokio::sync::watch::Receiver<LeaseAuthority>,
+    pub(super) assignment_stop: CaptureCancellation,
     pub(super) start_authority: tokio::sync::watch::Receiver<bool>,
     pub(super) infrastructure_interruption:
         tokio::sync::watch::Receiver<Option<InfrastructureInterruption>>,
@@ -268,16 +206,12 @@ async fn mark_engine_terminal<Output>(
 }
 
 pub(super) struct ExecutionJob {
-    lease_loss: LeaseLoss,
+    assignment_stop: CaptureCancellation,
     accepted: AcceptedAssignment,
     outbox: ObservationOutbox,
     artifact_delivery: ArtifactDeliveryBroker,
     manager_events: tokio::sync::mpsc::UnboundedSender<ManagerEvent>,
     engine_terminal: Arc<AtomicBool>,
-    lease_clock: LeaseClock,
-    containment_clock: LeaseClock,
-    causal_lease: CausalLease,
-    pub(super) authority_updates: tokio::sync::watch::Receiver<LeaseAuthority>,
     start_authority: tokio::sync::watch::Receiver<bool>,
     infrastructure_interruption: tokio::sync::watch::Receiver<Option<InfrastructureInterruption>>,
     workspace_release_reported: AtomicBool,
@@ -615,105 +549,6 @@ impl useful_execution::ObservationClock for RunnerExecutionClock {
 impl useful_execution::DisplayDeadline for RunnerExecutionInstant {
     fn deadline_utc(&self) -> OffsetDateTime {
         self.utc
-    }
-}
-
-#[cfg(test)]
-pub(super) mod test_support {
-    use std::sync::atomic::AtomicUsize;
-
-    use super::*;
-
-    pub(in crate::service) struct LiveLeaseExecution {
-        completion: tokio::sync::oneshot::Sender<&'static str>,
-        task: tokio::task::JoinHandle<LeaseExecution<&'static str>>,
-        cancellation: CancellationSource,
-        fence: PostStopFence,
-        guards: AssignmentProcessGuards,
-        invocations: Arc<AtomicUsize>,
-        infrastructure_interruption: tokio::sync::watch::Sender<Option<InfrastructureInterruption>>,
-    }
-
-    impl LiveLeaseExecution {
-        pub(in crate::service) async fn complete(self) {
-            let Self {
-                completion,
-                task,
-                cancellation,
-                fence,
-                guards,
-                invocations,
-                infrastructure_interruption,
-            } = self;
-            completion
-                .send("completed-after-renewal")
-                .expect("live lease execution ended before completion");
-            assert!(matches!(
-                crate::service::test_support::with_watchdog(task)
-                    .await
-                    .expect("live lease execution supervision timed out")
-                    .expect("live lease execution supervision task failed"),
-                LeaseExecution::Completed {
-                    output: "completed-after-renewal",
-                    ..
-                }
-            ));
-            assert_eq!(invocations.load(Ordering::Acquire), 1);
-            assert_eq!(cancellation.cancellation_reason(), None);
-            assert!(!fence.is_fenced());
-            assert!(!guards.forced_containment_started());
-            drop(infrastructure_interruption);
-        }
-    }
-
-    pub(in crate::service) fn supervise_assignment_lease(
-        lease_clock: LeaseClock,
-        authority_updates: tokio::sync::watch::Receiver<LeaseAuthority>,
-        causal_lease: CausalLease,
-        cancellation: CancellationSource,
-        lease_loss: LeaseLoss,
-        assignment_id: String,
-        attempt_id: String,
-    ) -> LiveLeaseExecution {
-        let outbox = ObservationOutbox::new();
-        let fence = PostStopFence::with_workflow_git(None);
-        let observed_fence = fence.clone();
-        let guards = AssignmentProcessGuards::new();
-        let observed_guards = guards.clone();
-        let (infrastructure_interruption, infrastructure_updates) =
-            tokio::sync::watch::channel(None);
-        let (completion, completed) = tokio::sync::oneshot::channel();
-        let invocations = Arc::new(AtomicUsize::new(0));
-        let observed_invocations = Arc::clone(&invocations);
-        let task = tokio::spawn(async move {
-            run_under_lease(
-                async {
-                    observed_invocations.fetch_add(1, Ordering::Release);
-                    completed.await.expect("live lease execution completion")
-                },
-                &lease_loss,
-                &lease_clock,
-                authority_updates,
-                infrastructure_updates,
-                None,
-                &causal_lease,
-                &outbox,
-                &assignment_id,
-                &attempt_id,
-                &fence,
-                &guards,
-            )
-            .await
-        });
-        LiveLeaseExecution {
-            completion,
-            task,
-            cancellation,
-            fence: observed_fence,
-            guards: observed_guards,
-            invocations,
-            infrastructure_interruption,
-        }
     }
 }
 

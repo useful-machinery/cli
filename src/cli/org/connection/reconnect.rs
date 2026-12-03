@@ -3,30 +3,40 @@
 //! organization's token of a token service, keeping its ID and authorizations.
 use std::path::PathBuf;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use clap::Args;
 use useful_human_auth::Deployment;
 
 use super::create::{FROM_FILE_HELP, from_file_refused};
 use super::list::Provider;
 use super::target::{self, Integration, Target};
-use super::token::{OrgTokens, member_session};
-use super::{github, gitlab, linear, slack};
+use super::token::{OrgTokens, Stored, TokenLookup, member_session};
+use super::{Runs, github, gitlab, linear, oauth, slack};
 use crate::cli::context::OrgArgs;
+use crate::cli::integration_token;
 use crate::cli::{CommandFailure, CommandResult, WaitTimeoutArgs};
 use crate::exit_code::ExitCode;
 
-pub(super) const ABOUT: &str = "Renew the access of one of the organization's integrations, or store the next version of its token credential";
-const AFTER_HELP: &str = "Providers:\n  A GitHub binding is renewed for its own installation once you prove at GitHub that you\n  administer it: the command prints the URL to open, opens it where this machine has a\n  browser and waits for the proof unless --no-wait is given. A disconnected binding becomes\n  active again and an active one has its repositories refreshed. A binding GitHub revoked cannot be reconnected; make a new integration instead:\n    useful org credential connect github\n  A GitLab integration is given the token --token-file names: the command stages it, waits\n  for GitLab to verify it, asks for the verified identity to be confirmed and activates it.\n  Without a terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  A Linear or Slack integration is reauthorized: the command prints the URL to open and waits for the\n  approval unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n  For a disconnected Slack workspace, run useful org credential connect slack.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+pub(super) const ABOUT: &str = "Renew an integration, or replace the organization's OAuth credential, token credential or secret";
+const AFTER_HELP: &str = "Providers:\n  A GitHub binding is renewed for its own installation once you prove at GitHub that you\n  administer it: the command prints the URL to open, opens it where this machine has a\n  browser and waits for the proof unless --no-wait is given. A disconnected binding becomes\n  active again and an active one has its repositories refreshed. A binding GitHub revoked cannot be reconnected; make a new integration instead:\n    useful org credential connect github\n  A GitLab integration is given the token --token-file names: the command stages it, waits\n  for GitLab to verify it, asks for the verified identity to be confirmed and activates it.\n  Without a terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  A Linear or Slack integration is reauthorized: the command prints the URL to open and waits for the\n  approval unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n  For a disconnected Slack workspace, run useful org credential connect slack.\n  Reconnecting an OAuth credential starts another consent and keeps its audience unless\n  --runs is given.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
 pub(super) struct Command {
-    #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP)]
-    connection: Integration,
+    #[arg(value_name = Integration::VALUE_NAME, value_parser = Integration::parse, help = Integration::HELP, required_unless_present = "secret")]
+    connection: Option<Integration>,
+
+    #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, conflicts_with = "connection", help = integration_token::SECRET_HELP)]
+    secret: Option<String>,
+
+    #[arg(long, value_name = "TIME", value_parser = integration_token::parse_expiry, help = integration_token::EXPIRES_HELP)]
+    expires_at: Option<String>,
 
     #[arg(long, value_name = "PATH", help = FROM_FILE_HELP)]
     from_file: Option<PathBuf>,
+
+    #[arg(long, value_enum, value_name = "RUNS", help = oauth::RECONNECT_RUNS_HELP)]
+    runs: Option<Runs>,
 
     #[command(flatten)]
     version: gitlab::ExpectedVersion,
@@ -51,7 +61,10 @@ impl Command {
     pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
         let Self {
             connection,
+            secret,
             from_file,
+            runs,
+            expires_at,
             version,
             gitlab,
             linear,
@@ -59,19 +72,20 @@ impl Command {
             org,
             options,
         } = self;
-        let connection: Target = match connection {
+        let selected = Integration::selected(connection, secret)
+            .context("choose a credential or --secret KEY")?;
+        if expires_at.is_some() && !matches!(selected, Integration::Secret(_)) {
+            return Err(CommandFailure::with_exit_code(
+                anyhow!("--expires-at applies only when storing a secret"),
+                ExitCode::UsageError,
+            ));
+        }
+        let connection: Target = match selected {
             Integration::Connection(connection) => connection,
-            Integration::HostCredential(provider) => {
-                return Err(CommandFailure::with_exit_code(
-                    anyhow!(
-                        "to replace a host credential declaration, end it with:\n  useful org credential disconnect {provider} --runner RUNNER --yes\n\nThen declare it with:\n  {}",
-                        super::host_credential::declare_remedy(provider)
-                    ),
-                    ExitCode::UsageError,
-                ));
-            }
-            Integration::Token(service) => {
+            Integration::Secret(secret) => {
+                let argument = secret.argument();
                 let unsuited = [
+                    runs.is_some().then_some("--runs"),
                     version.given(),
                     gitlab.given(),
                     linear.given(),
@@ -83,20 +97,15 @@ impl Command {
                 if let Some(option) = unsuited {
                     return Err(CommandFailure::with_exit_code(
                         anyhow!(
-                            "{option} does not apply to a token credential\n\nThe next version of the \
-                             organization's {service} token is read from --from-file PATH, from \
+                            "{option} does not apply to a secret\n\nThe next version of the \
+                             organization's secret is read from --from-file PATH, from \
                              standard input or at a prompt:\n  useful org credential reconnect \
-                             {service}"
+                             {argument}"
                         ),
                         ExitCode::UsageError,
                     ));
                 }
-                member_session(
-                    &options.authentication,
-                    &format!(
-                        "{service}, which is not github, gitlab, linear or slack and so can only name a token service"
-                    ),
-                )?;
+                member_session(&options.authentication, "the organization's secrets")?;
                 return target::execute_in(org, options, deployment, |options, organization| {
                     OrgTokens {
                         deployment,
@@ -104,11 +113,80 @@ impl Command {
                         json: options.json,
                         organization,
                     }
-                    .reconnect(&service, from_file.as_deref())
+                    .reconnect_secret(
+                        &secret,
+                        from_file.as_deref(),
+                        expires_at.as_deref(),
+                    )
+                });
+            }
+            Integration::HostCredential(provider) => {
+                if runs.is_some() {
+                    return Err(oauth::refuse_option("--runs", &provider.to_string()));
+                }
+                return Err(CommandFailure::with_exit_code(
+                    anyhow!(
+                        "to replace a host credential declaration, end it with:\n  useful org credential disconnect {provider} --runner RUNNER --yes\n\nThen declare it with:\n  {}",
+                        super::host_credential::declare_remedy(provider)
+                    ),
+                    ExitCode::UsageError,
+                ));
+            }
+            Integration::Token(service) => {
+                if let Some(option) = [
+                    version.given(),
+                    gitlab.given(),
+                    linear.state_updates_given(),
+                ]
+                .into_iter()
+                .flatten()
+                .next()
+                {
+                    return Err(oauth::refuse_option(option, &service));
+                }
+                member_session(&options.authentication, &service)?;
+                return target::execute_in(org, options, deployment, |options, organization| {
+                    let options =
+                        oauth::ConsentOptions::new(options, linear.no_wait(), wait.timeout);
+                    let tokens = OrgTokens {
+                        deployment,
+                        policy: options.http.transport_policy(),
+                        json: options.json,
+                        organization,
+                    };
+                    match tokens.lookup(&service)? {
+                        Ok(TokenLookup::Held(_)) => {
+                            if let Some(option) = runs
+                                .is_some()
+                                .then_some("--runs")
+                                .or_else(|| linear.given())
+                                .or_else(|| wait.timeout.is_some().then_some("--timeout"))
+                            {
+                                return Err(oauth::refuse_option(option, &service));
+                            }
+                            tokens.reconnect(&service, from_file.as_deref())
+                        }
+                        Ok(TokenLookup::Missing | TokenLookup::NotServed) => oauth::reconnect(
+                            deployment,
+                            organization,
+                            &service,
+                            runs,
+                            from_file.is_some(),
+                            options,
+                        ),
+                        Err(failure) => Ok(crate::cli::integration_token::write_refusal(
+                            deployment.fingerprint().api_url(),
+                            &tokens.report(&failure, &Stored::Service(service.clone())),
+                            options.json,
+                        )?),
+                    }
                 });
             }
         };
         let given = connection.provider();
+        if runs.is_some() {
+            return Err(oauth::refuse_option("--runs", given.as_str()));
+        }
         if from_file.is_some() {
             return Err(from_file_refused(given));
         }

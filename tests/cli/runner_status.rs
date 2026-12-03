@@ -639,6 +639,27 @@ fn runner_status_counts_waiting_runs_and_lists_each_held_run() {
     assert!(output.stderr.is_empty());
 }
 
+#[test]
+fn runner_show_reports_the_start_of_a_held_runs_cloud_wait() {
+    let output = run_status_with_response(include_bytes!(
+        "../fixtures/runner-control/v1/valid/status-cloud-wait-response.json"
+    ));
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let [waiting, other] = stdout
+        .lines()
+        .filter(|line| line.starts_with("run:"))
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected two held runs: {stdout}");
+    };
+    assert!(
+        waiting.contains("Cloud") && waiting.contains("2026-11-19T14:12:34Z"),
+        "{stdout}"
+    );
+    assert!(!other.contains("Cloud"), "{stdout}");
+}
+
 // the mode the runner goes by is one line of its own, and a
 // runner that goes by none prints no such line.
 #[test]
@@ -1084,7 +1105,12 @@ async fn runner_drain_asks_the_serving_runner_to_post_its_own_registration() {
 
 #[tokio::test]
 async fn runner_serve_exits_successfully_after_its_idle_timeout() {
-    let served_for = time_until_serve_exits(&["--idle-timeout", "1s"], cloud_welcome(), None).await;
+    let served_for = time_until_serve_exits(
+        &["--idle-timeout", "1s", "--stop-within", "60s"],
+        cloud_welcome(),
+        None,
+    )
+    .await;
     assert!(served_for >= Duration::from_secs(1));
 }
 

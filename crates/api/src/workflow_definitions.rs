@@ -114,12 +114,22 @@ enum Change<'a> {
 }
 
 /// A problem response the Gateway answered: its HTTP status, the slug its `type` ends in,
-/// and the `workflow` safe facts it carried.
+/// the `reason` slug that narrows it, when it carried one, and the `workflow` safe facts it
+/// carried.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowRefusal {
     pub status: u16,
     pub problem: String,
+    pub reason: Option<String>,
     pub workflow: Option<WorkflowProblemDetail>,
+}
+
+/// Whether `text` is a problem slug: lowercase letters, digits and hyphens, and not empty.
+fn is_slug(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 #[derive(Debug, PartialEq)]
@@ -1107,16 +1117,11 @@ fn classify(response: &RawResponse, stage: Stage) -> WorkflowDefinitionFailure {
         };
     }
     match decoded.r#type.strip_prefix(PROBLEM_TYPE_PREFIX) {
-        Some(slug)
-            if (status.is_client_error() || status.is_server_error())
-                && !slug.is_empty()
-                && slug.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                }) =>
-        {
+        Some(slug) if (status.is_client_error() || status.is_server_error()) && is_slug(slug) => {
             WorkflowDefinitionFailure::Refused(Box::new(WorkflowRefusal {
                 status: status.as_u16(),
                 problem: slug.to_owned(),
+                reason: decoded.reason.filter(|reason| is_slug(reason)),
                 workflow: decoded.workflow.map(|detail| *detail),
             }))
         }
@@ -1325,6 +1330,7 @@ mod tests {
             WorkflowDefinitionFailure::Refused(Box::new(WorkflowRefusal {
                 status: 409,
                 problem: "definition-revision-conflict".to_owned(),
+                reason: None,
                 workflow: None,
             }))
         );
@@ -1333,6 +1339,7 @@ mod tests {
             WorkflowDefinitionFailure::Refused(Box::new(WorkflowRefusal {
                 status: 503,
                 problem: "workflow-validator-unavailable".to_owned(),
+                reason: None,
                 workflow: None,
             }))
         );
@@ -1396,6 +1403,7 @@ mod tests {
                 WorkflowDefinitionFailure::Refused(Box::new(WorkflowRefusal {
                     status,
                     problem: kind.to_owned(),
+                    reason: None,
                     workflow: None,
                 })),
                 "{status} {kind}"
@@ -2111,6 +2119,7 @@ mod tests {
                 WorkflowRefusal {
                     status: 409,
                     problem: "definition-not-archived".to_owned(),
+                    reason: None,
                     workflow: None,
                 }
             )))

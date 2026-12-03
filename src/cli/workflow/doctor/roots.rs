@@ -94,6 +94,9 @@ impl Roots {
                     merge(&mut into.inferred, derived.inferred);
                     merge(&mut into.reported, derived.reported);
                     concatenate(&mut into.differences, derived.differences);
+                    for (key, origins) in derived.required_secrets {
+                        add(into.required_secrets.entry(key).or_default(), origins);
+                    }
                     into.slack.extend(derived.slack);
                 }
                 None => merged = Some(derived),
@@ -103,6 +106,7 @@ impl Roots {
             inferred: nothing(),
             reported: nothing(),
             differences: None,
+            required_secrets: Default::default(),
             slack: Vec::new(),
         })))
     }

@@ -90,7 +90,7 @@ impl RunnerSupply {
             .member_keys
             .iter()
             .chain(&self.organization_keys)
-            .filter(|token| token.provider == service)
+            .filter(|token| token.name.as_str() == service)
             .filter_map(|token| key_provision(token, service, runner));
         let declarations = self
             .declarations
@@ -117,10 +117,13 @@ fn key_provision(
         owner: token.owner,
         service,
     };
-    let authorized = token
-        .authorizations
-        .iter()
-        .any(|authorization| authorization.runner_id == runner);
+    let authorized = token.authorizations.iter().any(|authorization| {
+        authorization.runner_id.as_deref() == Some(runner)
+            || authorization
+                .runners
+                .as_deref()
+                .is_some_and(|runners| runners.iter().any(|member| member.runner_id == runner))
+    });
     match (token.state, authorized) {
         (CredentialState::CredentialStateRevoked, _) => None,
         (_, false) => Some(Provision::Unauthorized(key)),

@@ -18,7 +18,7 @@
     }
   },
   "state": {
-    "schemaVersion": 1,
+    "schemaVersion": 2,
     "localRunId": "52a51f00-96f1-4d6a-aa28-43f0cce8d16f",
     "revision": 10,
     "currentAttemptNumber": 1,

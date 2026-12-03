@@ -17,24 +17,25 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunWorkflowWaitRelease {
-    #[serde(rename = "permitted")]
-    pub permitted: bool,
-    /// Steps that require the execution root and prevent release. Null when release is permitted.
+    /// The root step another runner would resume from when the wait continues.
+    #[serde(rename = "resumesFrom")]
+    pub resumes_from: String,
+    /// The root step another runner would resume from on a hand-back, or null when there is no hand-back.
     #[serde(
-        rename = "executionRootSteps",
+        rename = "handBackResumesFrom",
         deserialize_with = "Option::deserialize"
     )]
-    pub execution_root_steps: Option<Vec<models::RunWorkflowWaitExecutionRootStep>>,
+    pub hand_back_resumes_from: Option<String>,
 }
 
 impl RunWorkflowWaitRelease {
     pub fn new(
-        permitted: bool,
-        execution_root_steps: Option<Vec<models::RunWorkflowWaitExecutionRootStep>>,
+        resumes_from: String,
+        hand_back_resumes_from: Option<String>,
     ) -> RunWorkflowWaitRelease {
         RunWorkflowWaitRelease {
-            permitted,
-            execution_root_steps,
+            resumes_from,
+            hand_back_resumes_from,
         }
     }
 }

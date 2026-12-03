@@ -1479,9 +1479,8 @@ fn workflow_doctor_reports_github_installations() {
             assert_eq!(github["cloud"], "ready");
             // A runner uses the connection only through a connection authorization.
             assert!(
-                next_action(github).contains(
-                    "useful org credential authorize github --runner RUNNER --project PROJECT"
-                ),
+                next_action(github)
+                    .contains("useful org credential authorize github --runner RUNNER --org acme"),
                 "{github}"
             );
         } else {
@@ -1906,24 +1905,29 @@ fn grants_tree_connections() -> Vec<Vec<u8>> {
     ]
 }
 
-/// The reads of one doctor of `grants_tree()` in `acme`: its connections, then the grants read
-/// answered with `grants`.
-fn grants_tree_reads(grants: Vec<u8>) -> Vec<Vec<u8>> {
-    [grants_tree_connections(), grants_read(grants).to_vec()].concat()
+/// The scripted connection and grant reads for `grants_tree()` in `acme`.
+fn grants_tree_reads(grants: Vec<u8>, named_runner: bool) -> Vec<Vec<u8>> {
+    let mut responses = grants_tree_connections();
+    if named_runner {
+        responses.push(connection_page(&[], None));
+    }
+    responses.extend(grants_read(grants));
+    responses
 }
 
-/// The requests of `runs` doctors of `grants_tree()` in `acme`, each the GitHub installations,
-/// the Linear connections and the member's grants read, in that order.
-fn assert_grants_tree_requests(deployment: Deployment, runs: usize) {
+fn assert_grants_tree_requests(deployment: Deployment, runners: &[Option<&str>]) {
     let requests = deployment.requests();
-    assert_eq!(requests.len(), 4 * runs, "{requests:?}");
-    for run in requests.chunks(4) {
-        for (request, expected) in
-            run.iter()
-                .zip([GITHUB_LIST, LINEAR_LIST, READ_ACME, LIST_FIRST_PAGE])
-        {
-            assert!(request.starts_with(expected), "{request}");
+    let mut expected = Vec::new();
+    for runner in runners {
+        expected.extend([GITHUB_LIST.to_owned(), LINEAR_LIST.to_owned()]);
+        if runner.is_some() {
+            expected.push(AUTHORIZATIONS_READ.to_owned());
         }
+        expected.extend([READ_ACME.to_owned(), LIST_FIRST_PAGE.to_owned()]);
+    }
+    assert_eq!(requests.len(), expected.len(), "{requests:?}");
+    for (request, expected) in requests.iter().zip(expected) {
+        assert!(request.starts_with(&expected), "{request}");
     }
 }
 
@@ -1953,8 +1957,8 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
     let tree = grants_tree();
     let deployment = Deployment::signed_in(
         [
-            grants_tree_reads(held_grants()),
-            grants_tree_reads(held_grants()),
+            grants_tree_reads(held_grants(), false),
+            grants_tree_reads(held_grants(), false),
         ]
         .concat(),
     );
@@ -2024,7 +2028,7 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
             "{fragment} missing from:\n{stdout}"
         );
     }
-    assert_grants_tree_requests(deployment, 2);
+    assert_grants_tree_requests(deployment, &[None, None]);
 }
 
 #[test]
@@ -2068,8 +2072,13 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
             "createdAt": "2026-11-01T08:06:00Z"
         }));
     let grants = || page(&[github.clone(), native_grant_in_use()], None);
-    let deployment =
-        Deployment::signed_in([grants_tree_reads(grants()), grants_tree_reads(grants())].concat());
+    let deployment = Deployment::signed_in(
+        [
+            grants_tree_reads(grants(), true),
+            grants_tree_reads(grants(), true),
+        ]
+        .concat(),
+    );
 
     let named = deployment.doctor_on(&tree, true, RUNNER_ID);
     // The runner whose authorization of the Codex grant ended holds neither grant.
@@ -2102,7 +2111,7 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
         "credential_not_authorized",
         None,
     );
-    assert_grants_tree_requests(deployment, 2);
+    assert_grants_tree_requests(deployment, &[Some(RUNNER_ID), Some(ENDED_RUNNER_ID)]);
 
     let report = |state: &str, last_use: Option<&str>| {
         let mut report =
@@ -2143,7 +2152,7 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
             None => authorization.remove("report"),
             Some(runner_report) => authorization.insert("report".to_owned(), runner_report.clone()),
         };
-        let deployment = Deployment::signed_in(grants_tree_reads(page(&[codex], None)));
+        let deployment = Deployment::signed_in(grants_tree_reads(page(&[codex], None), true));
 
         let output = deployment.doctor_on(&tree, true, RUNNER_ID);
         // GitHub is still missing even when the Codex credential meets its requirement.
@@ -2162,7 +2171,7 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
             code,
             (state == "met").then_some("credential"),
         );
-        assert_grants_tree_requests(deployment, 1);
+        assert_grants_tree_requests(deployment, &[Some(RUNNER_ID)]);
     }
 }
 
@@ -2285,6 +2294,21 @@ fn anthropic_key(owner: &str, runner_id: &str) -> Value {
     key
 }
 
+fn pool_authorization(mut authorization: Value, runners: &[&str]) -> Value {
+    let target = authorization.as_object_mut().unwrap();
+    target.remove("runnerId");
+    target.remove("runnerName");
+    authorization["runnerPoolId"] = super::runner_administration::POOL_ID.into();
+    authorization["runnerPoolName"] = "builders".into();
+    authorization["runners"] = json!(
+        runners
+            .iter()
+            .map(|id| json!({"runnerId": id, "runnerName": "builder"}))
+            .collect::<Vec<_>>()
+    );
+    authorization
+}
+
 fn declared_bedrock(state: Option<&str>) -> Value {
     let mut declaration = json!({
         "id": "hcd_01k0z6r1w8f4jy2m7q9v3x5abc",
@@ -2326,6 +2350,25 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
             [
                 empty(),
                 page(&[anthropic_key("organization", RUNNER_ID)], None),
+                empty(),
+            ],
+            (
+                "met",
+                "organization_key_usable",
+                Some("organization"),
+                0,
+                None,
+            ),
+        ),
+        (
+            [
+                empty(),
+                {
+                    let mut key = anthropic_key("organization", RUNNER_ID);
+                    key["authorizations"][0] =
+                        pool_authorization(key["authorizations"][0].clone(), &[RUNNER_ID]);
+                    page(&[key], None)
+                },
                 empty(),
             ],
             (
@@ -2394,6 +2437,25 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
             [
                 empty(),
                 page(&[anthropic_key("organization", ENDED_RUNNER_ID)], None),
+                empty(),
+            ],
+            (
+                "missing",
+                "credential_not_authorized",
+                None,
+                1,
+                Some("useful org credential authorize anthropic --runner"),
+            ),
+        ),
+        (
+            [
+                empty(),
+                {
+                    let mut key = anthropic_key("organization", ENDED_RUNNER_ID);
+                    key["authorizations"][0] =
+                        pool_authorization(key["authorizations"][0].clone(), &[ENDED_RUNNER_ID]);
+                    page(&[key], None)
+                },
                 empty(),
             ],
             (
@@ -3267,211 +3329,153 @@ fn workflow_doctor_names_the_provider_id_to_declare_for_an_undeclared_kind() {
     assert!(marked[0].contains("gitlab.com"), "{stdout}");
 }
 
-/// `COMMAND_WORKFLOW` declaring `integrations` alone.
-fn command_tree_declaring(integrations: &[&str]) -> WorkflowTree {
-    single_file_tree(&declaring(COMMAND_WORKFLOW, integrations))
-}
-
 #[test]
-fn workflow_doctor_reports_a_declared_token_service_as_unverified() {
-    let tree = command_tree_declaring(&["mergify"]);
+fn workflow_doctor_reports_required_secrets_after_provider_kinds() {
+    let providers = ["github", "gitlab.com", "linear", "claude_code", "codex"];
+    let tree = single_file_tree(&format!(
+        "{}  secrets: {{SIGNING_KEY: {{}}, DEPLOY_KEY: {{}}}}\n",
+        declaring(COMMAND_WORKFLOW, &providers),
+    ));
 
     let output = doctor(&tree, true);
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = json_report(&output);
-    assert_eq!(report["requirements"].as_array().map(Vec::len), Some(1));
-    let mergify = requirement(&report, "mergify");
-    assert_eq!(mergify["state"], "unverified", "{mergify}");
-    assert_eq!(mergify["code"], "runner_unverified", "{mergify}");
-    assert!(mergify.get("cloud").is_none(), "{mergify}");
-    assert!(
-        next_action(mergify).contains("useful account credential connect mergify"),
-        "{mergify}"
-    );
+    let requirements = report["requirements"]
+        .as_array()
+        .expect("requirements should be an array");
+    let kinds = requirements
+        .iter()
+        .map(|requirement| requirement["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(
-        mergify["origins"],
-        json!([{"declaration": "integration", "workflow": "main.yaml", "name": "mergify"}])
+        kinds,
+        [
+            "github",
+            "gitlab",
+            "linear",
+            "claude_code",
+            "codex",
+            "secret",
+            "secret",
+        ],
     );
-    assert_eq!(report["summary"]["unverified"], 1);
-    assert_eq!(report["differences"], json!([]));
-
-    let human = doctor(&tree, false);
-
-    assert_eq!(human.status.code(), Some(0), "{human:?}");
-    let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
-    assert!(
-        stdout
-            .lines()
-            .map(str::trim)
-            .any(|line| line == "kind: mergify"),
-        "{stdout}"
-    );
+    let keys = requirements
+        .iter()
+        .filter_map(|requirement| requirement["key"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["DEPLOY_KEY", "SIGNING_KEY"]);
+    assert_eq!(report["summary"]["unverified"], requirements.len());
 }
 
 #[test]
-fn workflow_doctor_asks_nothing_when_only_a_token_service_is_declared() {
-    let tree = command_tree_declaring(&["mergify"]);
-    // Signed in or not, and with a runner named by its ID or not, nothing is asked of Cloud.
-    for signed_in in [true, false] {
-        let deployment = Deployment::new(Vec::new(), signed_in);
-        let outputs = [
-            deployment.doctor(&tree, true),
-            deployment.doctor_on(&tree, true, RUNNER_ID),
-        ];
-        assert!(
-            deployment.server.finish().is_empty(),
-            "signed in: {signed_in}"
-        );
-        for output in &outputs {
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let report = json_report(output);
-            assert_eq!(report["requirements"].as_array().map(Vec::len), Some(1));
-            let mergify = requirement(&report, "mergify");
-            assert!(mergify.get("credential").is_none(), "{report}");
-            assert_eq!(mergify["code"], "runner_unverified", "{mergify}");
+fn workflow_doctor_asks_cloud_nothing_for_required_secrets() {
+    let tree = single_file_tree(&format!(
+        "{COMMAND_WORKFLOW}requires: {{secrets: {{SIGNING_KEY: {{as: org}}, DEPLOY_KEY: {{}}}}}}\n",
+    ));
+    let deployment = Deployment::signed_in(Vec::new());
+    let outputs = [
+        deployment.doctor(&tree, true),
+        deployment.doctor_on(&tree, true, RUNNER_ID),
+    ];
+    let human = deployment.doctor(&tree, false);
+    assert!(deployment.requests().is_empty());
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
+    for key in ["DEPLOY_KEY", "SIGNING_KEY"] {
+        let heading = format!("! {key}");
+        assert!(stdout.lines().any(|line| line == heading), "{stdout}");
+    }
+
+    for output in &outputs {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report = json_report(output);
+        let requirements = report["requirements"]
+            .as_array()
+            .expect("requirements should be an array");
+        assert_eq!(requirements.len(), 2, "{report}");
+        for (requirement, key) in requirements.iter().zip(["DEPLOY_KEY", "SIGNING_KEY"]) {
+            assert_eq!(requirement["kind"], "secret");
+            assert_eq!(requirement["key"], key);
+            assert_eq!(requirement["state"], "unverified");
+            assert_eq!(requirement["code"], "runner_unverified");
+            assert!(requirement.get("cloud").is_none(), "{requirement}");
+            assert!(requirement.get("credential").is_none(), "{requirement}");
+            for scope in ["account", "org"] {
+                let action = next_action(requirement);
+                assert!(
+                    action.contains(&format!("useful {scope} credential connect --secret {key}")),
+                    "{action}"
+                );
+                assert!(
+                    action.contains(&format!(
+                        "useful {scope} credential authorize --secret {key} --runner RUNNER"
+                    )),
+                    "{action}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn workflow_doctor_reads_the_project_beside_a_token_service_when_the_repository_is_unknown() {
-    // `main.yaml` declares a token service alone; `other.yaml` declares nothing, so its
-    // repository, which no `origin` remote names, is the project's to name.
-    let tree = WorkflowTree::with_files(&[
-        ("main.yaml", &declaring(COMMAND_WORKFLOW, &["mergify"])),
-        ("other.yaml", COMMAND_WORKFLOW),
-    ]);
-    let git = fake_git("exit 1");
-    let deployment = Deployment::signed_in(with_no_grants(vec![
-        project(Some(github_repository("active"))),
-        connection_page(&[github_installation("active")], None),
-    ]));
+fn workflow_doctor_reports_a_required_secret_beside_providers_without_another_cloud_read() {
+    let plain = single_file_tree(LINEAR_WORKFLOW);
+    let tree = single_file_tree(&format!(
+        "{LINEAR_WORKFLOW}requires: {{secrets: {{DEPLOY_KEY: {{}}}}}}\n"
+    ));
 
-    let output = deployment.run_doctor(
-        &deployment.server.api_url,
-        &tree,
-        true,
-        &[&["other.yaml", "--org", ORGANIZATION, "--project", PROJECT_ID]],
-        &[("PATH", git_path(&git))],
-    );
+    for runner in [None, Some(RUNNER_ID)] {
+        let read = |tree: &WorkflowTree| {
+            let deployment = Deployment::signed_in(ready_linear_reads(&[]));
+            let output = match runner {
+                Some(runner) => deployment.doctor_on(tree, true, runner),
+                None => deployment.doctor(tree, true),
+            };
+            let request_lines = deployment
+                .requests()
+                .iter()
+                .map(|request| request.lines().next().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>();
+            (json_report(&output), request_lines)
+        };
+        let (expected, expected_requests) = read(&plain);
+        let (report, requests) = read(&tree);
 
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let report = json_report(&output);
-    let github = requirement(&report, "github");
-    assert_eq!(github["code"], "integration_ready", "{github}");
-    assert_eq!(
-        requirement(&report, "mergify")["code"],
-        "runner_unverified",
-        "{report}"
-    );
-    let requests = deployment.connection_requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(requests[0].starts_with(PROJECT_READ), "{}", requests[0]);
-    assert!(requests[1].starts_with(GITHUB_LIST), "{}", requests[1]);
-}
-
-#[test]
-fn workflow_doctor_shows_no_grant_beside_a_token_service() {
-    let tree = command_tree_declaring(&["github", "mergify"]);
-    let deployment = Deployment::signed_in(
-        [
-            vec![connection_page(&[], None)],
-            grants_read(held_grants()).to_vec(),
-        ]
-        .concat(),
-    );
-
-    let output = deployment.doctor(&tree, true);
-
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let report = json_report(&output);
-    assert_eq!(held(&report, "github")["id"], OAUTH_GRANT_ID);
-    let mergify = requirement(&report, "mergify");
-    assert!(mergify.get("credential").is_none(), "{report}");
-    assert_eq!(mergify["state"], "unverified", "{mergify}");
-    assert!(mergify.get("cloud").is_none(), "{mergify}");
-    let requests = deployment.requests();
-    assert_eq!(requests.len(), 3, "{requests:?}");
-    for (request, expected) in requests
-        .iter()
-        .zip([GITHUB_LIST, READ_ACME, LIST_FIRST_PAGE])
-    {
-        assert!(request.starts_with(expected), "{request}");
+        assert!(!requests.is_empty(), "{report}");
+        assert_eq!(requests, expected_requests);
+        let requirements = report["requirements"]
+            .as_array()
+            .expect("requirements should be an array");
+        let (secret, providers) = requirements
+            .split_last()
+            .expect("the report should list requirements");
+        assert_eq!(
+            providers,
+            expected["requirements"]
+                .as_array()
+                .expect("requirements should be an array")
+                .as_slice(),
+        );
+        assert_eq!(secret["kind"], "secret", "{report}");
+        assert_eq!(secret["key"], "DEPLOY_KEY");
+        assert_eq!(secret["state"], "unverified");
+        assert_eq!(secret["code"], "runner_unverified");
     }
-}
-
-#[test]
-fn workflow_doctor_never_fails_a_token_service_on_a_named_runner() {
-    let tree = command_tree_declaring(&["github", "mergify"]);
-    let deployment = Deployment::signed_in(
-        [
-            vec![connection_page(&[], None)],
-            grants_read(page(
-                &[oauth_grant(OAUTH_GRANT_ID, "github", "active")],
-                None,
-            ))
-            .to_vec(),
-        ]
-        .concat(),
-    );
-
-    let output = deployment.doctor_on(&tree, true, RUNNER_ID);
-
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let report = json_report(&output);
-    assert_judged(
-        &report,
-        "github",
-        "met",
-        "credential_usable",
-        Some("credential"),
-    );
-    let mergify = requirement(&report, "mergify");
-    assert_eq!(mergify["state"], "unverified", "{mergify}");
-    assert_eq!(mergify["code"], "runner_unverified", "{mergify}");
-    assert!(mergify.get("cloud").is_none(), "{mergify}");
-    assert!(mergify.get("credential").is_none(), "{mergify}");
-    assert_eq!(report["summary"]["unverified"], 1, "{report}");
-    assert_eq!(deployment.requests().len(), 3);
-}
-
-#[test]
-fn workflow_doctor_asks_nothing_about_a_token_service() {
-    let tree = command_tree_declaring(&["linear", "buildkite"]);
-    let deployment = Deployment::signed_in(with_no_grants(vec![connection_page(
-        &[linear_connection("active", &["read"])],
-        None,
-    )]));
-
-    let output = deployment.doctor(&tree, true);
-
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let report = json_report(&output);
-    assert_eq!(requirement(&report, "linear")["cloud"], "ready");
-    let buildkite = requirement(&report, "buildkite");
-    assert_eq!(buildkite["state"], "unverified", "{buildkite}");
-    assert_eq!(buildkite["code"], "runner_unverified", "{buildkite}");
-    assert!(buildkite.get("cloud").is_none(), "{buildkite}");
-    assert_eq!(deployment.linear_list_requests().len(), 1);
 }
 
 const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
 
-/// The connection authorization in force for `PROJECT_ID` on `RUNNER_ID` at `github`, covering
-/// `runs`.
+/// A GitHub installation authorization in force on `RUNNER_ID` covering `runs`.
 fn github_authorization(runs: &str) -> Value {
     json!({
         "id": CONNECTION_AUTHORIZATION_ID,
         "organizationId": ORGANIZATION_ID,
         "provider": "github",
-        "projectId": PROJECT_ID,
-        "projectName": "widget",
         "runnerId": RUNNER_ID,
         "runnerName": "builder",
         "integrationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
         "integrationAccount": "acme",
-        "repository": "acme/widget",
         "runs": runs,
         "authorizedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
         "createdAt": "2026-11-19T09:00:00Z",
@@ -3495,13 +3499,8 @@ fn authorization_reads(authorizations: Vec<u8>) -> Vec<Vec<u8>> {
     .concat()
 }
 
-/// The request line of the organization's connection authorizations read for `PROJECT_ID` on
-/// `RUNNER_ID` at `github`, up to the version.
-fn authorizations_read() -> String {
-    format!(
-        "GET /api/v1/organizations/{ORGANIZATION}/integration-authorizations?limit=200&projectId={PROJECT_ID}&runnerId={RUNNER_ID}&provider=github HTTP/1.1\r\n"
-    )
-}
+/// The request line for the organization's GitHub integration authorizations.
+pub(super) const AUTHORIZATIONS_READ: &str = "GET /api/v1/organizations/acme/integration-authorizations?limit=200&provider=github HTTP/1.1\r\n";
 
 impl Deployment {
     /// Runs the doctor of `tree` in the project `PROJECT_ID`, judging each requirement on
@@ -3524,7 +3523,7 @@ fn assert_authorization_requests(requests: &[String]) {
     for (request, expected) in requests.iter().zip([
         PROJECT_READ,
         GITHUB_LIST,
-        authorizations_read().as_str(),
+        AUTHORIZATIONS_READ,
         READ_ACME,
         LIST_FIRST_PAGE,
     ]) {
@@ -3533,12 +3532,19 @@ fn assert_authorization_requests(requests: &[String]) {
 }
 
 #[test]
-fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_force() {
+fn workflow_doctor_on_a_runner_shows_github_integration_authorizations() {
     let tree = claude_code_tree();
-    let deployment = Deployment::signed_in(authorization_reads(connection_page(
+    let other_id = "cna_01k0z6r1w8f4jy2m7q9v3x5abd";
+    let mut other = github_authorization("app");
+    other["id"] = json!(other_id);
+    other["integrationId"] = json!("ghi_01k0z6r1w8f4jy2m7q9v3x5abd");
+    other["integrationAccount"] = json!("globex");
+    let mut responses = authorization_reads(connection_page(
         &[github_authorization("all")],
-        None,
-    )));
+        Some("next-page"),
+    ));
+    responses.insert(3, connection_page(&[other], None));
+    let deployment = Deployment::signed_in(responses);
 
     let output = deployment.doctor_for_runner(&tree, true);
 
@@ -3547,8 +3553,11 @@ fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_forc
     let report = json_report(&output);
     let github = requirement(&report, "github");
     assert_eq!(
-        github["integrationAuthorization"],
-        json!({"id": CONNECTION_AUTHORIZATION_ID, "runs": "all", "repository": "acme/widget"})
+        github["integrationAuthorizations"],
+        json!([
+            {"id": CONNECTION_AUTHORIZATION_ID, "runs": "all", "integrationAccount": "acme"},
+            {"id": other_id, "runs": "app", "integrationAccount": "globex"}
+        ])
     );
     // The authorization changes no requirement's state, code or `metBy`.
     assert_judged(
@@ -3559,18 +3568,22 @@ fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_forc
         Some("integration"),
     );
     assert!(
-        next_action(github).contains(&format!(
-            "useful org credential authorize github --runner RUNNER --project {PROJECT_ID}"
-        )),
+        next_action(github)
+            .contains("useful org credential authorize github --runner RUNNER --org acme"),
         "{github}"
     );
     assert!(
         requirement(&report, "claude_code")
-            .get("integrationAuthorization")
+            .get("integrationAuthorizations")
             .is_none(),
         "{report}"
     );
-    assert_authorization_requests(&deployment.requests());
+    let mut requests = deployment.requests();
+    let next = requests.remove(3);
+    assert!(next.starts_with(&format!(
+        "GET /api/v1/organizations/{ORGANIZATION}/integration-authorizations?limit=200&cursor=next-page&provider=github HTTP/1.1\r\n"
+    )), "{next}");
+    assert_authorization_requests(&requests);
 
     // None in force.
     let deployment = Deployment::signed_in(authorization_reads(connection_page(&[], None)));
@@ -3580,25 +3593,60 @@ fn workflow_doctor_on_a_runner_shows_the_github_connection_authorization_in_forc
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report = json_report(&output);
     assert_eq!(
-        requirement(&report, "github").get("integrationAuthorization"),
-        Some(&Value::Null),
+        requirement(&report, "github").get("integrationAuthorizations"),
+        Some(&json!([])),
         "{report}"
     );
     assert_authorization_requests(&deployment.requests());
 
-    // The human report shows it beside the requirement, its repository as visible text.
+    // Without a project, the human report still shows the runner's installation account.
     let mut authorization = github_authorization("all");
-    authorization["repository"] = json!("acme/widget\nother");
-    let deployment =
-        Deployment::signed_in(authorization_reads(connection_page(&[authorization], None)));
+    authorization["integrationAccount"] = json!("acme\nother");
+    let deployment = Deployment::signed_in(with_no_grants(vec![
+        connection_page(&[github_installation("active")], None),
+        connection_page(&[authorization], None),
+    ]));
 
-    let output = deployment.doctor_for_runner(&tree, false);
+    let output = deployment.doctor_with(
+        &deployment.server.api_url,
+        &single_file_tree(&declaring(COMMAND_WORKFLOW, &["github"])),
+        false,
+        &["--runner", RUNNER_ID],
+        &[],
+    );
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).expect("report should be UTF-8");
     assert!(
-        stdout.contains(CONNECTION_AUTHORIZATION_ID) && stdout.contains(r"acme/widget\x0aother"),
+        stdout.contains(CONNECTION_AUTHORIZATION_ID) && stdout.contains(r"acme\x0aother"),
         "authorization missing from:\n{stdout}"
+    );
+    let requests = deployment.requests();
+    assert!(requests[0].starts_with(GITHUB_LIST), "{requests:?}");
+    assert!(requests[1].starts_with(AUTHORIZATIONS_READ), "{requests:?}");
+}
+
+#[test]
+fn workflow_doctor_shows_only_pool_authorizations_covering_the_runner() {
+    let covered = pool_authorization(github_authorization("all"), &[RUNNER_ID]);
+    let mut elsewhere = pool_authorization(github_authorization("app"), &[]);
+    elsewhere["id"] = "cna_01k0z6r1w8f4jy2m7q9v3x5abd".into();
+    // The read is the organization's, so another runner's own authorization is in it too.
+    let mut another_runner = github_authorization("all");
+    another_runner["id"] = "cna_01k0z6r1w8f4jy2m7q9v3x5abe".into();
+    another_runner["runnerId"] = ENDED_RUNNER_ID.into();
+    let deployment = Deployment::signed_in(authorization_reads(connection_page(
+        &[covered, elsewhere, another_runner],
+        None,
+    )));
+
+    let output = deployment.doctor_for_runner(&claude_code_tree(), true);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_report(&output);
+    assert_eq!(
+        requirement(&report, "github")["integrationAuthorizations"],
+        json!([{"id": CONNECTION_AUTHORIZATION_ID, "runs": "all", "integrationAccount": "acme"}])
     );
 }
 
@@ -3624,7 +3672,10 @@ fn workflow_doctor_passes_over_a_refused_authorization_read() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let report = json_report(&output);
         let github = requirement(&report, "github");
-        assert!(github.get("integrationAuthorization").is_none(), "{github}");
+        assert!(
+            github.get("integrationAuthorizations").is_none(),
+            "{github}"
+        );
         assert_judged(
             &report,
             "github",
@@ -3671,7 +3722,7 @@ fn workflow_doctor_reads_no_authorization_without_a_github_requirement() {
     let report = json_report(&output);
     assert!(
         requirement(&report, "gitlab")
-            .get("integrationAuthorization")
+            .get("integrationAuthorizations")
             .is_none(),
         "{report}"
     );

@@ -35,7 +35,6 @@ pub(super) fn cloud_welcome_with_mode(mode: Option<&str>) -> Message {
 pub(super) struct RunnerWelcome<'a> {
     pub(super) ping_interval_seconds: u64,
     pub(super) pong_timeout_seconds: u64,
-    pub(super) lease_policy: RunnerLeasePolicy,
     pub(super) registration_mode: Option<&'a str>,
     pub(super) credential_mode: Option<&'a str>,
 }
@@ -45,7 +44,6 @@ impl Default for RunnerWelcome<'_> {
         Self {
             ping_interval_seconds: 10,
             pong_timeout_seconds: 30,
-            lease_policy: RunnerLeasePolicy::default(),
             registration_mode: None,
             credential_mode: None,
         }
@@ -53,7 +51,28 @@ impl Default for RunnerWelcome<'_> {
 }
 
 impl RunnerWelcome<'_> {
+    /// The welcome of a runner that holds no assignment.
     pub(super) fn message(self) -> Message {
+        self.answering(Value::Array(Vec::new()))
+    }
+
+    /// The welcome that continues each assignment the runner's hello holds.
+    pub(super) fn continuing(self, hello: &Value) -> Message {
+        self.answering_each(hello, "continue")
+    }
+
+    /// The welcome that gives each assignment the runner's hello holds one answer.
+    pub(super) fn answering_each(self, hello: &Value, answer: &str) -> Message {
+        let answers = hello["payload"]["heldAssignments"]
+            .as_array()
+            .expect("hello held assignments")
+            .iter()
+            .map(|held| serde_json::json!({"assignmentId": held["assignmentId"], "answer": answer}))
+            .collect();
+        self.answering(Value::Array(answers))
+    }
+
+    pub(super) fn answering(self, assignment_answers: Value) -> Message {
         let mut welcome = serde_json::json!({
                 "protocolVersion": 1,
                 "direction": "cloud_to_runner",
@@ -65,7 +84,7 @@ impl RunnerWelcome<'_> {
                     "sessionId": "rsn_01k0z6r1w8f4jy2m7q9v3x5abj",
                     "pingIntervalSeconds": self.ping_interval_seconds,
                     "pongTimeoutSeconds": self.pong_timeout_seconds,
-                    "leasePolicy": self.lease_policy
+                    "assignmentAnswers": assignment_answers
                 }
         });
         if let Some(mode) = self.registration_mode {
@@ -75,30 +94,6 @@ impl RunnerWelcome<'_> {
             welcome["payload"]["credentialMode"] = mode.into();
         }
         Message::Text(welcome.to_string().into())
-    }
-}
-
-#[derive(Clone, Copy, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct RunnerLeasePolicy {
-    pub(super) schema_version: u64,
-    pub(super) force_stop_and_reap_budget_milliseconds: u64,
-    pub(super) terminal_report_delivery_budget_milliseconds: u64,
-    pub(super) renewal_delivery_budget_milliseconds: u64,
-    pub(super) lease_duration_milliseconds: u64,
-    pub(super) fencing_margin_milliseconds: u64,
-}
-
-impl Default for RunnerLeasePolicy {
-    fn default() -> Self {
-        Self {
-            schema_version: 2,
-            force_stop_and_reap_budget_milliseconds: 5000,
-            terminal_report_delivery_budget_milliseconds: 5000,
-            renewal_delivery_budget_milliseconds: 5000,
-            lease_duration_milliseconds: 371000,
-            fencing_margin_milliseconds: 11000,
-        }
     }
 }
 
@@ -448,9 +443,21 @@ pub(super) async fn welcome_runner(
     stream: tokio::net::TcpStream,
     welcome: RunnerWelcome<'_>,
 ) -> (RunnerSession, Value) {
+    welcome_runner_answering(stream, welcome, "continue").await
+}
+
+/// Welcomes the runner, giving each assignment its hello holds `answer`.
+pub(super) async fn welcome_runner_answering(
+    stream: tokio::net::TcpStream,
+    welcome: RunnerWelcome<'_>,
+    answer: &str,
+) -> (RunnerSession, Value) {
     let mut socket = accept_runner_socket(stream).await;
     let hello = socket.receive_hello().await;
-    socket.send(welcome.message()).await.unwrap();
+    socket
+        .send(welcome.answering_each(&hello, answer))
+        .await
+        .unwrap();
     socket.acknowledge(&hello).await.unwrap();
     (socket, hello)
 }

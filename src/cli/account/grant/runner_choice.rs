@@ -37,7 +37,7 @@ pub(in crate::cli) struct Runner {
 pub(super) struct Registration {
     pub(super) name: String,
     pub(super) pool: String,
-    /// `online` or `offline`.
+    /// `online` or `unreachable`.
     pub(super) connectivity: String,
     /// `enabled`, `draining` or `disabled`.
     pub(super) mode: String,
@@ -60,7 +60,7 @@ impl Runner {
     }
 
     /// The runner as a command names it among those it can act on: its name, pool, `online` or
-    /// `offline`, its mode when that is not `enabled`, its ID, and with `organization` its
+    /// `unreachable`, its mode when that is not `enabled`, its ID, and with `organization` its
     /// organization's ID. A runner with no registration is named by its ID alone.
     pub(super) fn line(&self, organization: bool) -> String {
         let registration = self.registration.as_ref();
@@ -157,7 +157,7 @@ pub(in crate::cli) fn to_authorize(
     subject: &Subject,
 ) -> anyhow::Result<Offer> {
     let in_force = subject.in_force();
-    if subject.provider() == MemberGrantProvider::GrantProviderCodex.as_str()
+    if matches!(subject, Subject::Grant(grant) if grant.provider == MemberGrantProvider::GrantProviderCodex.as_str())
         && !in_force.is_empty()
     {
         return Ok(Offer::Nothing(Nothing::AuthorizedElsewhere));

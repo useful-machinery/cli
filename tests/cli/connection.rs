@@ -27,6 +27,9 @@ pub(super) fn serving_nothing() -> Vec<u8> {
             "title":"Not found","status":404}),
     )
 }
+fn no_secrets() -> Vec<u8> {
+    json_http_response("200 OK", serde_json::json!({"items": []}))
+}
 pub(super) fn session(status: &str) -> serde_json::Value {
     let mut value = serde_json::json!({"id": SESSION, "organizationId": ORG_ID, "operation":"connect", "status":status,
         "createdAt":"2026-09-05T12:00:00Z", "expiresAt":"2026-09-05T12:15:00Z", "verifier":SECRET});
@@ -1192,6 +1195,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
         connection_list(&[slack_connection("active")]),
         no_authorizations(),
         serving_nothing(),
+        no_secrets(),
         connection_list(&[]),
     ]);
 
@@ -1244,7 +1248,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
 
     let requests = server.finish();
-    assert_eq!(requests.len(), 8);
+    assert_eq!(requests.len(), 9);
     assert!(requests[0].starts_with(&format!(
         "GET /api/v1/organizations/{ORG}/github/installations HTTP/1.1\r\n"
     )));
@@ -1283,6 +1287,7 @@ fn org_connection_list_of_one_provider_reads_that_provider_alone() {
     assert_eq!(document["unlisted"], serde_json::json!([]));
     // `--provider` keeps one provider's connections, and no token.
     assert_eq!(document["tokenCredentials"], serde_json::json!([]));
+    assert_eq!(document["secrets"], serde_json::json!([]));
     let requests = server.finish();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with(&format!(
@@ -1313,6 +1318,7 @@ fn org_connection_list_names_the_providers_it_could_not_list() {
         refused("503 Service Unavailable", 503, "service-unavailable"),
         no_authorizations(),
         serving_nothing(),
+        no_secrets(),
         connection_list(&[]),
     ]);
 
@@ -1333,7 +1339,7 @@ fn org_connection_list_names_the_providers_it_could_not_list() {
         ])
     );
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
-    assert_eq!(server.finish().len(), 7);
+    assert_eq!(server.finish().len(), 8);
 }
 
 #[test]
@@ -1556,23 +1562,47 @@ fn org_connection_show_refuses_a_malformed_connection_without_contacting_the_dep
     }
     assert!(server.finish().is_empty());
 
-    // A lowercase word may name a token service, so what the deployment serves is read first;
-    // one it serves as none, a typo of a provider among them, is refused naming the providers,
-    // and no token is read.
-    let (server, _dir, credential) = prepared(vec![serving_nothing()]);
+    // A valid provider name with no served token service is looked up among the organization's
+    // OAuth credentials.
+    let empty_credentials = || json_http_response("200 OK", serde_json::json!({"items": []}));
+    let (server, _dir, credential) = prepared(vec![serving_nothing(), empty_credentials()]);
     let output = show_connection(&server, &credential, "gihub");
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for provider in ["github", "gitlab", "linear"] {
-        assert!(stderr.contains(provider), "{provider}: {stderr}");
-    }
-    let requests = server.finish();
-    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        super::grant::json_output(&output)["outcome"],
+        "credential_not_found"
+    );
+    let list_credentials =
+        format!("GET /api/v1/organizations/{ORG}/provider-credentials?limit=200 HTTP/1.1");
+    let expected_requests = [super::grant::READ_SERVED, list_credentials.as_str()];
+    assert_eq!(
+        super::grant::request_lines(&server.finish()),
+        expected_requests
+    );
+
+    let (server, _dir, credential) = prepared(vec![serving_nothing(), empty_credentials()]);
+    let output = env_run(
+        &server,
+        &credential,
+        &[
+            "org",
+            "credential",
+            "show",
+            "gihub",
+            "--org",
+            ORG,
+            "--allow-insecure-http",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = super::grant::stderr(&output);
     assert!(
-        requests[0].starts_with("GET /api/v1/me/credential-providers HTTP/1.1\r\n"),
-        "{}",
-        requests[0]
+        stderr.contains(&format!("useful org credential connect gihub --org {ORG}")),
+        "{stderr}"
+    );
+    assert_eq!(
+        super::grant::request_lines(&server.finish()),
+        expected_requests
     );
 }
 
@@ -1975,24 +2005,8 @@ fn slack_refuses_release_workspace_and_commands_for_other_providers_before_any_r
     let (server, _dir, credential) = prepared(vec![]);
     for args in [
         &["disconnect", "slack", "--yes", "--release-workspace"][..],
-        &[
-            "authorize",
-            "slack",
-            "--project",
-            "P",
-            "--runner",
-            "R",
-            "--yes",
-        ],
-        &[
-            "deauthorize",
-            SLACK_CONNECTION,
-            "--project",
-            "P",
-            "--runner",
-            "R",
-            "--yes",
-        ],
+        &["authorize", "slack", "--runner", "R", "--yes"],
+        &["deauthorize", SLACK_CONNECTION, "--runner", "R", "--yes"],
         &["team", "list", "slack"],
         &["repository", "list", "slack"],
     ] {

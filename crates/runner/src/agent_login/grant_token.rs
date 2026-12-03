@@ -1,7 +1,7 @@
 //! The grant tokens of each assignment the serving runner holds: at each admission the runner asks Cloud for the
-//! assignment's providers and, at the same time, its token services, then for the token of the run's grant of each
-//! provider listed, and of each token service, whatever the host provides, unless the assignment was admitted in `host`, for which it also asks for the names of Cloud's provider
-//! table, keeps each token it is issued in a private file of its own
+//! assignment's OAuth providers, then for a grant token of each listed provider unless the assignment was
+//! admitted in `host`. For `cloud` admissions it also asks for the names in Cloud's provider table. It keeps each
+//! token it is issued in a private file of its own
 //! in the assignment's own directory of its agent-login directory, records
 //! the outcome of each of GitHub, GitLab.com and Linear for the run in the
 //! readiness document, and writes a `runner.grant_token`
@@ -24,42 +24,90 @@
 //! last that recorded them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use opentelemetry::KeyValue;
-use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
 use useful_execution::{
     CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
     EnvironmentSnapshot, IntegrationAs, IntegrationProvider, is_declared_only_environment_name,
+    is_environment_passthrough_name,
 };
 
 use super::cloud::{
-    AgentLoginCloud, CloudFailure, CredentialPicksRequest, GrantAccessToken, GrantProvider,
-    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
-    GrantTokenRequest, IssuedToken, IssuedTokenSide, Issuer, ListedProvider, ReportedTokenService,
-    TokenFailureOutcome, TokenFailureRequest, TokenServiceSource,
+    AgentLoginCloud, CloudFailure, CredentialPicksRequest, CredentialReason, GrantAccessToken,
+    GrantProvider, GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure,
+    GrantTokenRefusal, GrantTokenRequest, IssuedSecret, IssuedToken, IssuedTokenSide, Issuer,
+    ListedProvider, SecretFailure, SecretRefusal, SecretRequest, TokenFailureOutcome,
+    TokenFailureRequest,
 };
 use super::codex;
 use super::directory::{self, LoginDirectory};
 use super::readiness::{GrantReadiness, IssuedGrant, ReadinessDocument, brokered_providers};
-use super::required::Answers;
-use super::setup::{AgentLoginSetup, SetupOutcome};
+use super::setup::AgentLoginSetup;
 use super::step::CredentialPickRecord;
 use super::{FailureCause, ServiceEnvironment, credential_source};
-use crate::control_protocol::{AgentLoginProvider, AgentLoginState, CredentialMode};
-use crate::service::Sleeper;
+use crate::control_protocol::{
+    AgentLoginProvider, AgentLoginState, CredentialMode, OverviewCloudWait, OverviewCloudWaitStep,
+};
+use crate::service::{Backoff, Sleeper};
 use crate::telemetry::{self, Outcome, Recorder, attribute};
 
 /// The record of a changed grant-token state or a failure.
 pub(crate) const GRANT_TOKEN_EVENT: &str = "runner.grant_token";
+
+/// The current credential waits of one assignment. A caller keeps its returned guard
+/// through retries, so it leaves the record on every success, refusal or cancellation.
+#[derive(Clone, Default)]
+pub(crate) struct CloudWaits(Arc<Mutex<Vec<Weak<CloudWait>>>>);
+
+pub(crate) struct CloudWait {
+    since: OffsetDateTime,
+    step: Option<OverviewCloudWaitStep>,
+}
+
+impl CloudWaits {
+    pub(crate) fn begin(
+        &self,
+        since: OffsetDateTime,
+        step: Option<(&str, &str)>,
+    ) -> Arc<CloudWait> {
+        let wait = Arc::new(CloudWait {
+            since,
+            step: step.map(|(workflow_path, step)| OverviewCloudWaitStep {
+                workflow_path: workflow_path.to_owned(),
+                step: step.to_owned(),
+            }),
+        });
+        let mut waits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.retain(|previous| previous.strong_count() != 0);
+        waits.push(Arc::downgrade(&wait));
+        wait
+    }
+
+    pub(crate) fn read(&self) -> Option<OverviewCloudWait> {
+        let waits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = waits.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+        let since = active.iter().map(|wait| wait.since).min()?;
+        let since = since.to_offset(UtcOffset::UTC).format(&Rfc3339).ok()?;
+        let steps = active
+            .iter()
+            .filter_map(|wait| wait.step.clone())
+            .collect::<BTreeSet<_>>();
+        Some(OverviewCloudWait {
+            since,
+            steps: steps.into_iter().collect(),
+        })
+    }
+}
 
 /// The variables each of the runner's three providers' grant token is offered as,
 /// whatever Cloud's list names them: the token, and the path of its file. The host
@@ -91,11 +139,8 @@ const MAXIMUM_RETRY: Duration = Duration::from_secs(5 * 60);
 /// of that failed request carries.
 const ASSIGNMENT_NOT_CURRENT_STATUS: u16 = 409;
 
-/// What an admission's lists answered: the OAuth providers', the token
-/// services' and, for an assignment admitted in `cloud` alone, the provider
-/// table's names.
+/// An admission's OAuth provider list and, in `cloud` mode, the provider table's names.
 type Lists = (
-    Result<Vec<ListedProvider>, GrantProvidersFailure>,
     Result<Vec<ListedProvider>, GrantProvidersFailure>,
     Option<CredentialProviders>,
 );
@@ -125,7 +170,7 @@ impl Phase {
 /// Where a grant token's setup failed, as its record names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
-    /// Asking Cloud for the assignment's providers or its token services.
+    /// Asking Cloud for the assignment's providers.
     List,
     /// Asking Cloud for the token.
     Issue,
@@ -175,8 +220,8 @@ fn record_name(provider: &GrantProvider) -> &str {
 
 /// A provider whose grant token the runner asks Cloud for, with the two
 /// names `offer` offers the token and the path of its file under: the
-/// runner's own for its three, and for any other provider the names of
-/// its entry in Cloud's list, once checked.
+/// runner's own for its three, the checked names of a provider listed by
+/// Cloud, or the built-in names of a coding agent's key service first asked at a step.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Offering {
     provider: GrantProvider,
@@ -410,8 +455,7 @@ pub(super) struct HeldToken {
     offering: Offering,
     asked_at: IntegrationAs,
     pub(super) side: IssuedTokenSide,
-    /// The grant, `github`'s connection authorization or a token service's
-    /// integration token, as issued, which the run's credential picks name.
+    /// The grant or `github`'s connection authorization, as issued, which the run's credential picks name.
     pub(super) issuer: Issuer,
     file: PathBuf,
     pub(super) generation: u64,
@@ -452,19 +496,9 @@ pub(crate) struct AssignmentGrantTokens {
     /// Each token the admission kept.
     held: Vec<HeldToken>,
     step_tokens: Option<Arc<StepTokens>>,
-    /// Each token service Cloud's list named whose names the runner
-    /// checked, in the list's order, whether or not a token of it was kept:
-    /// those the offer settles a source of. None where Cloud did not
-    /// answer the list.
-    services: Vec<Offering>,
     /// What Cloud answered for the provider table's names, which only an
     /// admission in `cloud` asks; `None` for any other.
     credential_providers: Option<CredentialProviders>,
-    /// What each of the admission's requests answered: the two lists, each
-    /// token request and, once the setup notes it, the pass's entry for
-    /// each coding agent, from which the check of a `cloud` assignment
-    /// tells a missing grant from an unsettled one.
-    answers: Answers,
     /// The task keeping the files current, once started.
     refresh: Option<GrantTokenRefresh>,
     reporter: Option<tokio::task::JoinHandle<()>>,
@@ -511,13 +545,11 @@ impl AssignmentGrantTokens {
         self.held(provider).map(|held| &held.issuer)
     }
 
-    /// Both names of each token the admission kept and of each token
-    /// service it checked, which an assignment admitted in `cloud` blocks.
+    /// Both names of each token the admission kept, which an assignment admitted in `cloud` blocks.
     pub(crate) fn offered_names(&self) -> impl Iterator<Item = &str> {
         self.held
             .iter()
             .map(|held| &held.offering)
-            .chain(&self.services)
             .flat_map(|offering| [offering.variable.as_str(), offering.file_variable.as_str()])
     }
 
@@ -528,27 +560,6 @@ impl AssignmentGrantTokens {
         self.credential_providers.as_ref()
     }
 
-    /// The provider id of each token the admission kept of a provider other
-    /// than the runner's three, a token service's included.
-    pub(crate) fn kept_configured(&self) -> impl Iterator<Item = &str> {
-        self.held
-            .iter()
-            .filter(|held| held.offering.provider.agent_login_provider().is_none())
-            .map(|held| held.offering.provider.cloud_id())
-    }
-
-    /// What each of the admission's requests answered.
-    pub(crate) const fn answers(&self) -> &Answers {
-        &self.answers
-    }
-
-    /// Keeps what the admission's agent-login pass left of each coding
-    /// agent beside the token requests' answers: the pass, where one was
-    /// made, and whether Cloud answered its status request.
-    pub(crate) fn note_agent_logins(&mut self, pass: Option<(&SetupOutcome, bool)>) {
-        self.answers.note_agent_logins(pass);
-    }
-
     /// Publishes with `publish` each readiness document a refresh of this
     /// hold records, and the one its end records.
     pub(crate) fn publish_with(&mut self, publish: PublishReadiness) {
@@ -557,6 +568,18 @@ impl AssignmentGrantTokens {
 
     pub(super) fn step_tokens(&self) -> Option<Weak<StepTokens>> {
         self.step_tokens.as_ref().map(Arc::downgrade)
+    }
+
+    pub(crate) fn stop_waiting(&self) {
+        if let Some(tokens) = &self.step_tokens {
+            tokens.status.send_replace(HoldStatus::Stopping);
+        }
+    }
+
+    pub(crate) fn observe_cloud_waits(&self, waits: CloudWaits) {
+        if let Some(tokens) = &self.step_tokens {
+            let _ = tokens.cloud_waits.set(waits);
+        }
     }
 
     /// Starts the reporter that follows this hold's step credential picks.
@@ -581,11 +604,14 @@ impl AssignmentGrantTokens {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let _ = tokens
+            .retry_delay
+            .set((runtime.clone(), Arc::clone(&sleeper)));
         let started = sleeper.now();
         let due = self
             .held
             .iter()
-            .map(|held| Due::new(held, started, TokenFile::Admission, 0))
+            .map(|held| Due::Grant(GrantDue::new(held, started, TokenFile::Admission, 0)))
             .collect();
         let receiver = tokens
             .receiver
@@ -658,23 +684,79 @@ struct ProviderTokens {
     slots: [Mutex<TokenSlot>; 3],
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct HeldSecret {
+    pub(super) secret_id: String,
+    pub(super) side: IssuedTokenSide,
+    version: u64,
+    file: PathBuf,
+    expires_at: OffsetDateTime,
+}
+
+impl HeldSecret {
+    pub(super) fn environment(
+        &self,
+        key: &str,
+        value: &GrantAccessToken,
+    ) -> [(OsString, OsString); 2] {
+        [
+            (key.into(), OsString::from_vec(value.as_bytes().to_vec())),
+            (
+                format!("{key}_FILE").into(),
+                self.file.as_os_str().to_owned(),
+            ),
+        ]
+    }
+}
+
+#[derive(Default)]
+struct SecretSlot {
+    held: Option<HeldSecret>,
+    revision: u64,
+    failure: Option<SecretFailure>,
+}
+
+type SecretSlots = [Mutex<SecretSlot>; 3];
+
+#[derive(Clone)]
+struct SecretSchedule {
+    key: String,
+    side: IntegrationAs,
+    revision: u64,
+    refresh_after: Duration,
+    expires_at: OffsetDateTime,
+}
+
 pub(super) struct StepTokens {
-    setup: Weak<AgentLoginSetup>,
+    pub(super) setup: Weak<AgentLoginSetup>,
     files: Arc<TokenFiles>,
     boot_id: String,
     run_id: String,
-    assignment_id: String,
-    active: AtomicBool,
+    pub(super) assignment_id: String,
+    status: watch::Sender<HoldStatus>,
+    cloud_waits: OnceLock<CloudWaits>,
+    retry_delay: OnceLock<(Handle, Arc<dyn Sleeper>)>,
     pub(super) picks: CredentialPickRecord,
     providers: BTreeMap<String, ProviderTokens>,
+    secrets: Mutex<BTreeMap<String, Arc<SecretSlots>>>,
     scheduled: mpsc::UnboundedSender<Scheduled>,
     receiver: Mutex<Option<mpsc::UnboundedReceiver<Scheduled>>>,
 }
 
-struct Scheduled {
-    held: HeldToken,
-    kind: TokenFile,
-    revision: u64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldStatus {
+    Active,
+    Stopping,
+    Ended,
+}
+
+enum Scheduled {
+    Grant {
+        held: HeldToken,
+        kind: TokenFile,
+        revision: u64,
+    },
+    Secret(SecretSchedule),
 }
 
 pub(super) fn hold_ended() -> io::Error {
@@ -687,6 +769,11 @@ pub(super) fn hold_ended() -> io::Error {
 pub(super) struct StepTokenAnswer {
     pub(super) token: Option<(HeldToken, StepTokenMaterial)>,
     pub(super) failure: Option<GrantTokenFailure>,
+}
+
+pub(super) struct StepSecretAnswer {
+    pub(super) secret: Option<(HeldSecret, GrantAccessToken)>,
+    pub(super) failure: Option<SecretFailure>,
 }
 
 pub(super) enum StepTokenMaterial {
@@ -702,42 +789,45 @@ impl StepTokens {
         held: &[HeldToken],
     ) -> Self {
         let (scheduled, receiver) = mpsc::unbounded_channel();
-        let providers = offerings
-            .into_iter()
-            .map(|offering| {
-                let mut slots = <[TokenSlot; 3]>::default();
-                slots[side_index(IntegrationAs::Any)].held = held
-                    .iter()
-                    .find(|token| token.offering.provider == offering.provider)
-                    .cloned();
-                (
-                    offering.provider.cloud_id().to_owned(),
+        let defaults = brokered_providers().filter_map(Offering::runner);
+        let mut providers = BTreeMap::new();
+        for offering in offerings.into_iter().chain(defaults) {
+            providers
+                .entry(offering.provider.cloud_id().to_owned())
+                .or_insert_with(|| {
+                    let mut slots = <[TokenSlot; 3]>::default();
+                    slots[side_index(IntegrationAs::Any)].held = held
+                        .iter()
+                        .find(|token| token.offering.provider == offering.provider)
+                        .cloned();
                     ProviderTokens {
                         offering,
                         slots: slots.map(Mutex::new),
-                    },
-                )
-            })
-            .collect();
+                    }
+                });
+        }
         Self {
             setup,
             files: Arc::clone(asking.files),
             boot_id: asking.boot_id.to_owned(),
             run_id: asking.run_id.to_owned(),
             assignment_id: asking.assignment_id.to_owned(),
-            active: AtomicBool::new(true),
+            status: watch::Sender::new(HoldStatus::Active),
+            cloud_waits: OnceLock::new(),
+            retry_delay: OnceLock::new(),
             picks: CredentialPickRecord::default(),
             providers,
+            secrets: Mutex::new(BTreeMap::new()),
             scheduled,
             receiver: Mutex::new(Some(receiver)),
         }
     }
 
     pub(super) fn ensure_active(&self) -> io::Result<()> {
-        if self.active.load(Ordering::Acquire) {
-            Ok(())
-        } else {
+        if *self.status.borrow() == HoldStatus::Ended {
             Err(hold_ended())
+        } else {
+            Ok(())
         }
     }
 
@@ -803,9 +893,11 @@ impl StepTokens {
                 // Keep the file owned by its refresh task, which will remove it
                 // when Cloud refuses its next request.
                 slot.held = None;
-                slot.failure = Some(GrantTokenFailure::Refused(
-                    GrantTokenRefusal::NeedsAttention,
-                ));
+                // A wait for the key names why Cloud set it aside.
+                slot.failure = Some(GrantTokenFailure::NeedsAttention(match outcome {
+                    TokenFailureOutcome::Refused => CredentialReason::Refused,
+                    TokenFailureOutcome::Exhausted { .. } => CredentialReason::Exhausted,
+                }));
             }
         }
     }
@@ -814,6 +906,8 @@ impl StepTokens {
         &self,
         provider: &str,
         side: IntegrationAs,
+        wait_for_cloud: bool,
+        step: (&str, &str),
     ) -> io::Result<StepTokenAnswer> {
         self.ensure_active()?;
         let Some(provider) = self.providers.get(provider) else {
@@ -822,6 +916,47 @@ impl StepTokens {
                 failure: None,
             });
         };
+        let mut backoff = Backoff::new();
+        let mut wait = None;
+        loop {
+            if let Some(answer) = self.resolve_once(provider, side, wait_for_cloud)? {
+                return Ok(answer);
+            }
+            let (runtime, sleeper) = self
+                .retry_delay
+                .get()
+                .ok_or_else(|| io::Error::other("step credential retry timer unavailable"))?;
+            wait.get_or_insert_with(|| {
+                self.cloud_waits
+                    .get_or_init(CloudWaits::default)
+                    .begin(sleeper.utc_now(), Some(step))
+            });
+            self.wait_to_retry(backoff.next_delay(), runtime, sleeper.as_ref())?;
+        }
+    }
+
+    fn wait_to_retry(
+        &self,
+        delay: Duration,
+        runtime: &Handle,
+        sleeper: &dyn Sleeper,
+    ) -> io::Result<()> {
+        let mut status = self.status.subscribe();
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = status.wait_for(|status| *status != HoldStatus::Active) => Err(hold_ended()),
+                () = sleeper.sleep(delay) => Ok(()),
+            }
+        })
+    }
+
+    fn resolve_once(
+        &self,
+        provider: &ProviderTokens,
+        side: IntegrationAs,
+        wait_for_cloud: bool,
+    ) -> io::Result<Option<StepTokenAnswer>> {
         let mut slot = provider.slots[side_index(side)]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -839,10 +974,12 @@ impl StepTokens {
         if let Some((held, _)) = &current
             && (side != IntegrationAs::Any || held.side == IssuedTokenSide::Member)
         {
-            return self.step_answer(current, slot.failure);
+            return self.step_answer(current, slot.failure).map(Some);
         }
         let Some(setup) = self.setup.upgrade() else {
-            return self.step_answer(current, Some(CloudFailure::Transport.into()));
+            return self
+                .step_answer(current, Some(CloudFailure::Transport.into()))
+                .map(Some);
         };
         let asked_at = if current.is_some() {
             IntegrationAs::Member
@@ -864,22 +1001,36 @@ impl StepTokens {
                     let failure = slot.failure.take();
                     let revision = slot.revision(held.side);
                     *revision += 1;
-                    let _ = self.scheduled.send(Scheduled {
+                    let _ = self.scheduled.send(Scheduled::Grant {
                         held: held.clone(),
                         kind,
                         revision: *revision,
                     });
                     slot.held = Some(held.clone());
                     drop(files);
-                    return self.step_answer(Some((held, issued.access_token)), failure);
+                    return self
+                        .step_answer(Some((held, issued.access_token)), failure)
+                        .map(Some);
                 }
                 drop(files);
+                return self.step_answer(current, None).map(Some);
             }
             Err(failure) => {
                 slot.failure = Some(failure);
+                if wait_for_cloud
+                    && current.is_none()
+                    && matches!(
+                        failure,
+                        GrantTokenFailure::Cloud(
+                            CloudFailure::Transport | CloudFailure::Status(429 | 500..=599)
+                        )
+                    )
+                {
+                    return Ok(None);
+                }
             }
         }
-        self.step_answer(current, slot.failure)
+        self.step_answer(current, slot.failure).map(Some)
     }
 
     /// The caller holds the provider's side slot, so a refresh or a second step
@@ -889,32 +1040,161 @@ impl StepTokens {
         token: Option<(HeldToken, GrantAccessToken)>,
         failure: Option<GrantTokenFailure>,
     ) -> io::Result<StepTokenAnswer> {
-        let material = |(held, token): (HeldToken, GrantAccessToken)| {
-            let service = held.offering.provider.cloud_id();
-            let material = if Some(service) == key_service(IntegrationProvider::Codex)
-                && matches!(held.issuer, Issuer::IntegrationToken(_))
-            {
-                // The file lock also serializes this write with assignment cleanup.
-                let _files = self.files.held();
-                self.ensure_active()?;
-                let home = held.file.with_extension("codex");
-                codex::install_key_home(&home, &token).inspect_err(|error| {
-                    self.files.record_failure(
-                        Some(service),
-                        Some(&self.assignment_id),
-                        Failure::io(Stage::Write, error),
-                    );
-                })?;
-                StepTokenMaterial::CodexHome(home)
-            } else {
-                StepTokenMaterial::Token(token)
-            };
-            Ok::<_, io::Error>((held, material))
+        let Some((held, token)) = token else {
+            return Ok(StepTokenAnswer {
+                token: None,
+                failure,
+            });
+        };
+        let service = held.offering.provider.cloud_id();
+        let material = if Some(service) == key_service(IntegrationProvider::Codex)
+            && matches!(held.issuer, Issuer::IntegrationToken(_))
+        {
+            // The file lock also serializes this write with assignment cleanup.
+            let _files = self.files.held();
+            self.ensure_active()?;
+            let home = held.file.with_extension("codex");
+            if let Err(error) = codex::install_key_home(&home, &token) {
+                self.files.record_failure(
+                    Some(service),
+                    Some(&self.assignment_id),
+                    Failure::io(Stage::Write, &error),
+                );
+                return Ok(StepTokenAnswer {
+                    token: None,
+                    failure: None,
+                });
+            }
+            StepTokenMaterial::CodexHome(home)
+        } else {
+            StepTokenMaterial::Token(token)
         };
         Ok(StepTokenAnswer {
-            token: token.map(material).transpose()?,
+            token: Some((held, material)),
             failure,
         })
+    }
+
+    pub(super) fn resolve_secret(
+        &self,
+        key: &str,
+        side: IntegrationAs,
+    ) -> io::Result<StepSecretAnswer> {
+        self.ensure_active()?;
+        // The request also crosses a socket. Accept only a secret key before constructing a path.
+        if key.len() > 64 || !is_environment_passthrough_name(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid step secret key",
+            ));
+        }
+        let Some(setup) = self.setup.upgrade() else {
+            return Ok(StepSecretAnswer {
+                secret: None,
+                failure: Some(CloudFailure::Transport.into()),
+            });
+        };
+        let slots = Arc::clone(
+            self.secrets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key.to_owned())
+                .or_default(),
+        );
+        let mut slot = slots[side_index(side)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.ensure_active()?;
+        let asking = setup.step_token_asking(&self.boot_id, &self.run_id, &self.assignment_id);
+        if let Some(held) = &slot.held
+            && asking.now < held.expires_at
+            && let Some(value) = read_token(&held.file)
+        {
+            return Ok(StepSecretAnswer {
+                secret: Some((held.clone(), value)),
+                failure: slot.failure,
+            });
+        }
+
+        let answer = asking.secret(key, side);
+        let files = self.files.held();
+        self.ensure_active()?;
+        match answer {
+            Ok(issued) if issued.expires_at > asking.now => {
+                if let Some(held) = self.keep_secret(&mut slot, side, &issued) {
+                    let failure = slot.failure.take();
+                    slot.revision += 1;
+                    let _ = self.scheduled.send(Scheduled::Secret(SecretSchedule {
+                        key: key.to_owned(),
+                        side,
+                        revision: slot.revision,
+                        refresh_after: issued.refresh_after,
+                        expires_at: held.expires_at,
+                    }));
+                    return Ok(StepSecretAnswer {
+                        secret: Some((held, issued.value)),
+                        failure,
+                    });
+                }
+            }
+            Ok(_) => slot.failure = Some(CloudFailure::InvalidResponse.into()),
+            Err(failure) => slot.failure = Some(failure),
+        }
+        self.remove_secret(&mut slot);
+        drop(files);
+        Ok(StepSecretAnswer {
+            secret: None,
+            failure: slot.failure,
+        })
+    }
+
+    fn keep_secret(
+        &self,
+        slot: &mut SecretSlot,
+        side: IntegrationAs,
+        issued: &IssuedSecret,
+    ) -> Option<HeldSecret> {
+        let directory = &self.files.directory;
+        let file = directory
+            .assignment(&self.assignment_id)?
+            .join("step-secrets")
+            .join(side_directory(side))
+            .join(format!(
+                "{}-{}.secret",
+                issued.key,
+                side_directory(concrete_side(issued.side))
+            ));
+        if let Err(error) =
+            directory.write_credential_file(&file, issued.value.as_bytes(), ".step-secret.tmp")
+        {
+            self.files.record_failure(
+                None,
+                Some(&self.assignment_id),
+                Failure::io(Stage::Write, &error),
+            );
+            return None;
+        }
+        if slot.held.as_ref().is_some_and(|old| old.file != file) {
+            self.remove_secret(slot);
+        }
+        let held = HeldSecret {
+            secret_id: issued.secret_id.clone(),
+            side: issued.side,
+            version: issued.version,
+            file,
+            expires_at: issued.expires_at,
+        };
+        slot.held = Some(held.clone());
+        Some(held)
+    }
+
+    fn remove_secret(&self, slot: &mut SecretSlot) {
+        if let Some(held) = slot.held.take()
+            && let Err(error) = self.files.remove_at(&held.file)
+        {
+            self.files
+                .record_removal_failure(None, Some(&self.assignment_id), &error);
+        }
     }
 }
 
@@ -935,10 +1215,42 @@ fn after(start: Instant, wait: Duration) -> Instant {
     start + wait.max(MINIMUM_WAIT)
 }
 
+#[derive(Clone)]
+struct RefreshTiming {
+    at: Instant,
+    retry: Duration,
+}
+
+impl RefreshTiming {
+    fn new(start: Instant, wait: Duration) -> Self {
+        Self {
+            at: after(start, wait),
+            retry: MINIMUM_WAIT,
+        }
+    }
+
+    fn advance<I, F>(&mut self, next: &Next<I, F>, answered_at: Instant) -> bool {
+        match next {
+            Next::Kept { wait, .. } | Next::Unchanged { wait, .. } => {
+                self.at = after(answered_at, *wait);
+                self.retry = MINIMUM_WAIT;
+            }
+            Next::Retry { .. } => self.retry(answered_at),
+            Next::End { .. } => return false,
+        }
+        true
+    }
+
+    fn retry(&mut self, answered_at: Instant) {
+        self.at = answered_at + self.retry;
+        self.retry = self.retry.saturating_mul(2).min(MAXIMUM_RETRY);
+    }
+}
+
 /// When the refresh task next asks for one provider's token, and what it
 /// holds of it.
 #[derive(Clone)]
-struct Due {
+struct GrantDue {
     offering: Offering,
     kind: TokenFile,
     revision: u64,
@@ -946,7 +1258,7 @@ struct Due {
     side: IssuedTokenSide,
     /// The file the admission kept the token in.
     file: PathBuf,
-    /// The grant, connection authorization or integration token the token
+    /// The grant or connection authorization the token
     /// the runner last kept was issued under.
     issuer: Issuer,
     /// The generation of the token the runner last kept.
@@ -958,12 +1270,10 @@ struct Due {
     /// provider: `ready` with the kept token when the task starts, then what
     /// each refresh recorded.
     recorded: Recorded,
-    at: Instant,
-    /// The wait after the next failure.
-    retry: Duration,
+    timing: RefreshTiming,
 }
 
-impl Due {
+impl GrantDue {
     fn new(held: &HeldToken, start: Instant, kind: TokenFile, revision: u64) -> Self {
         Self {
             offering: held.offering.clone(),
@@ -980,42 +1290,166 @@ impl Due {
                 issuer: Some(held.issuer.clone()),
                 generation: Some(held.generation),
             },
-            at: after(start, held.refresh_after),
-            retry: MINIMUM_WAIT,
+            timing: RefreshTiming::new(start, held.refresh_after),
         }
     }
 
     fn advance(&mut self, next: Next, answered_at: Instant) -> bool {
+        let again = self.timing.advance(&next, answered_at);
         match next {
             Next::Kept {
                 issuer,
                 side,
                 generation,
                 expires_at,
-                wait,
+                ..
             } => {
                 self.issuer = issuer;
                 self.side = side;
                 self.generation = generation;
                 self.expires_at = Some(expires_at);
-                self.at = after(answered_at, wait);
-                self.retry = MINIMUM_WAIT;
             }
-            Next::Unchanged { expires_at, wait } => {
+            Next::Unchanged { expires_at, .. } => {
                 self.expires_at = Some(expires_at);
-                self.at = after(answered_at, wait);
-                self.retry = MINIMUM_WAIT;
             }
             Next::Retry { removed, .. } => {
                 if removed {
                     self.expires_at = None;
                 }
-                self.at = answered_at + self.retry;
-                self.retry = self.retry.saturating_mul(2).min(MAXIMUM_RETRY);
             }
-            Next::End { .. } => return false,
+            Next::End { .. } => {}
         }
-        true
+        again
+    }
+}
+
+#[derive(Clone)]
+struct SecretDue {
+    key: String,
+    side: IntegrationAs,
+    revision: u64,
+    expires_at: Option<OffsetDateTime>,
+    timing: RefreshTiming,
+}
+
+impl SecretDue {
+    fn new(schedule: SecretSchedule, now: Instant, utc_now: OffsetDateTime) -> Self {
+        let mut due = Self {
+            key: schedule.key,
+            side: schedule.side,
+            revision: schedule.revision,
+            expires_at: Some(schedule.expires_at),
+            timing: RefreshTiming::new(
+                now,
+                secret_refresh_wait(schedule.refresh_after, schedule.expires_at, utc_now),
+            ),
+        };
+        due.cap_at_expiry(now, utc_now);
+        due
+    }
+
+    fn advance(
+        &mut self,
+        next: Next<String, SecretFailure>,
+        now: Instant,
+        utc_now: OffsetDateTime,
+    ) -> bool {
+        match next {
+            Next::Kept { expires_at, .. } | Next::Unchanged { expires_at, .. } => {
+                self.expires_at = Some(expires_at)
+            }
+            Next::Retry { removed: true, .. } => self.expires_at = None,
+            Next::Retry { removed: false, .. } | Next::End { .. } => {}
+        }
+        let again = self.timing.advance(&next, now);
+        self.cap_at_expiry(now, utc_now);
+        again
+    }
+
+    fn cap_at_expiry(&mut self, now: Instant, utc_now: OffsetDateTime) {
+        if let Some(expires_at) = self.expires_at {
+            self.timing.at = self.timing.at.min(now + time_until(expires_at, utc_now));
+        }
+    }
+}
+
+fn time_until(expires_at: OffsetDateTime, now: OffsetDateTime) -> Duration {
+    Duration::try_from(expires_at - now).unwrap_or_default()
+}
+
+fn secret_refresh_wait(
+    wait: Duration,
+    expires_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Duration {
+    wait.min(time_until(expires_at, now))
+}
+
+#[derive(Clone)]
+enum Due {
+    Grant(GrantDue),
+    Secret(SecretDue),
+}
+
+impl Due {
+    fn scheduled(schedule: Scheduled, sleeper: &dyn Sleeper) -> Self {
+        match schedule {
+            Scheduled::Grant {
+                held,
+                kind,
+                revision,
+            } => Self::Grant(GrantDue::new(&held, sleeper.now(), kind, revision)),
+            Scheduled::Secret(schedule) => {
+                Self::Secret(SecretDue::new(schedule, sleeper.now(), sleeper.utc_now()))
+            }
+        }
+    }
+
+    fn timing(&mut self) -> &mut RefreshTiming {
+        match self {
+            Self::Grant(grant) => &mut grant.timing,
+            Self::Secret(secret) => &mut secret.timing,
+        }
+    }
+
+    fn at(&self) -> Instant {
+        match self {
+            Self::Grant(grant) => grant.timing.at,
+            Self::Secret(secret) => secret.timing.at,
+        }
+    }
+
+    fn same_slot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Grant(left), Self::Grant(right)) => left.file == right.file,
+            (Self::Secret(left), Self::Secret(right)) => {
+                left.key == right.key && left.side == right.side
+            }
+            _ => false,
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        tokens: &StepTokens,
+        sleeper: &dyn Sleeper,
+        publish: Option<&PublishReadiness>,
+    ) -> bool {
+        match self {
+            Self::Grant(due) => {
+                let Some((next, recorded)) = tokens.refresh(due, sleeper.utc_now(), publish) else {
+                    return false;
+                };
+                due.recorded = recorded;
+                due.advance(next, sleeper.now())
+            }
+            Self::Secret(due) => {
+                let Some(next) = tokens.refresh_secret(due, sleeper) else {
+                    return false;
+                };
+                due.advance(next, sleeper.now(), sleeper.utc_now())
+            }
+        }
     }
 }
 
@@ -1027,7 +1461,7 @@ pub(crate) struct RefreshStep {
     side: IssuedTokenSide,
     /// The file the admission kept the token in.
     file: PathBuf,
-    /// The grant, connection authorization or integration token the token
+    /// The grant or connection authorization the token
     /// the runner last kept was issued under.
     issuer: Issuer,
     /// The generation of the token the runner last kept.
@@ -1047,7 +1481,7 @@ pub(crate) struct RefreshStep {
 /// and, for one of the runner's three, its readiness entry: the three's
 /// from the readiness document, and any other provider's as the refresh
 /// task carries it for the assignment. A token issued under another
-/// grant, connection authorization or integration token, or one of
+/// grant or connection authorization, or one of
 /// another kind, is a change, whatever its generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Recorded {
@@ -1079,12 +1513,11 @@ impl Recorded {
 
 /// What the refresh task does after a refresh.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Next {
-    /// A token of a newer generation, or issued under another grant,
-    /// connection authorization or integration token, is in the file: ask
-    /// again after `wait`.
+pub(crate) enum Next<I = Issuer, F = GrantTokenFailure> {
+    /// A token of a newer generation or from a different issuer is in the file.
+    /// Ask again after `wait`.
     Kept {
-        issuer: Issuer,
+        issuer: I,
         side: IssuedTokenSide,
         generation: u64,
         expires_at: OffsetDateTime,
@@ -1098,13 +1531,10 @@ pub(crate) enum Next {
     },
     /// Ask again after the next retry; `removed` when the file was removed,
     /// since its token had expired.
-    Retry {
-        removed: bool,
-        failure: Option<GrantTokenFailure>,
-    },
+    Retry { removed: bool, failure: Option<F> },
     /// Ask no more for the provider: Cloud refused it, or the files are no
     /// longer the assignment's.
-    End { failure: Option<GrantTokenFailure> },
+    End { failure: Option<F> },
 }
 
 impl StepTokens {
@@ -1116,15 +1546,16 @@ impl StepTokens {
         publish: Option<PublishReadiness>,
     ) {
         loop {
-            let next = due.iter().enumerate().min_by_key(|(_, due)| due.at);
+            let next = due.iter().enumerate().min_by_key(|(_, due)| due.at());
             let index = if let Some((index, next)) = next {
-                let wait = next.at.saturating_duration_since(sleeper.now());
+                let wait = next.at().saturating_duration_since(sleeper.now());
                 tokio::select! {
                     biased;
                     schedule = scheduled.recv() => {
                         let Some(schedule) = schedule else { return; };
-                        due.retain(|queued| queued.file != schedule.held.file);
-                        due.push(Due::new(&schedule.held, sleeper.now(), schedule.kind, schedule.revision));
+                        let entry = Due::scheduled(schedule, sleeper.as_ref());
+                        due.retain(|queued| !queued.same_slot(&entry));
+                        due.push(entry);
                         continue;
                     }
                     () = async {
@@ -1137,43 +1568,34 @@ impl StepTokens {
                 let Some(schedule) = scheduled.recv().await else {
                     return;
                 };
-                due.push(Due::new(
-                    &schedule.held,
-                    sleeper.now(),
-                    schedule.kind,
-                    schedule.revision,
-                ));
+                due.push(Due::scheduled(schedule, sleeper.as_ref()));
                 continue;
             };
             let mut entry = due.remove(index);
             let tokens = Arc::clone(&self);
-            let utc_now = sleeper.utc_now();
-            let refresh_entry = entry.clone();
+            let clock = Arc::clone(&sleeper);
+            let mut refresh_entry = entry.clone();
             let publish = publish.clone();
             let refreshed = tokio::task::spawn_blocking(move || {
-                tokens.refresh(&refresh_entry, utc_now, publish.as_ref())
+                refresh_entry
+                    .refresh(&tokens, clock.as_ref(), publish.as_ref())
+                    .then_some(refresh_entry)
             })
             .await;
-            let next = match refreshed {
-                Ok(Some((next, recorded))) => {
-                    entry.recorded = recorded;
-                    next
+            match refreshed {
+                Ok(Some(entry)) => due.push(entry),
+                Ok(None) => {}
+                Err(_) => {
+                    entry.timing().retry(sleeper.now());
+                    due.push(entry);
                 }
-                Ok(None) => continue,
-                Err(_) => Next::Retry {
-                    removed: false,
-                    failure: None,
-                },
-            };
-            if entry.advance(next, sleeper.now()) {
-                due.push(entry);
             }
         }
     }
 
     fn refresh(
         &self,
-        due: &Due,
+        due: &GrantDue,
         utc_now: OffsetDateTime,
         publish: Option<&PublishReadiness>,
     ) -> Option<(Next, Recorded)> {
@@ -1246,6 +1668,126 @@ impl StepTokens {
         }
         Some((next, recorded))
     }
+
+    fn refresh_secret(
+        &self,
+        due: &SecretDue,
+        clock: &dyn Sleeper,
+    ) -> Option<Next<String, SecretFailure>> {
+        self.ensure_active().ok()?;
+        let setup = self.setup.upgrade()?;
+        let slots = Arc::clone(
+            self.secrets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&due.key)?,
+        );
+        let mut slot = slots[side_index(due.side)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.revision != due.revision || self.ensure_active().is_err() {
+            return None;
+        }
+        if slot
+            .held
+            .as_ref()
+            .is_some_and(|held| clock.utc_now() >= held.expires_at)
+        {
+            let _files = self.files.held();
+            self.ensure_active().ok()?;
+            self.remove_secret(&mut slot);
+        }
+        let asking = setup.step_token_asking(&self.boot_id, &self.run_id, &self.assignment_id);
+        let answer = asking.secret(&due.key, due.side);
+        let utc_now = clock.utc_now();
+        let answer = answer.and_then(|issued| {
+            if issued.expires_at > utc_now {
+                Ok(issued)
+            } else {
+                Err(CloudFailure::InvalidResponse.into())
+            }
+        });
+        let _files = self.files.held();
+        self.ensure_active().ok()?;
+        let retry = |slot: &mut SecretSlot, failure: Option<SecretFailure>| {
+            let expired = slot
+                .held
+                .as_ref()
+                .is_some_and(|held| utc_now >= held.expires_at);
+            if expired {
+                self.remove_secret(slot);
+            }
+            slot.failure = failure;
+            Next::Retry {
+                removed: slot.held.is_none(),
+                failure,
+            }
+        };
+        match answer {
+            Ok(issued) => {
+                let wait = secret_refresh_wait(issued.refresh_after, issued.expires_at, utc_now);
+                slot.failure = None;
+                if let Some(held) = slot.held.as_mut()
+                    && held.secret_id == issued.secret_id
+                    && held.side == issued.side
+                    && held.version >= issued.version
+                    && directory::holds_file(&held.file)
+                {
+                    held.expires_at = issued.expires_at;
+                    return Some(Next::Unchanged {
+                        expires_at: held.expires_at,
+                        wait,
+                    });
+                }
+                if let Some(held) = self.keep_secret(&mut slot, due.side, &issued) {
+                    return Some(Next::Kept {
+                        issuer: held.secret_id,
+                        side: held.side,
+                        generation: held.version,
+                        expires_at: held.expires_at,
+                        wait,
+                    });
+                }
+                Some(retry(&mut slot, None))
+            }
+            Err(failure) => {
+                self.record_secret_failure(failure);
+                if matches!(
+                    failure,
+                    SecretFailure::Cloud(_)
+                        | SecretFailure::Refused(
+                            SecretRefusal::AssignmentNotCurrent | SecretRefusal::Unavailable
+                        )
+                ) {
+                    Some(retry(&mut slot, Some(failure)))
+                } else {
+                    self.remove_secret(&mut slot);
+                    slot.failure = Some(failure);
+                    Some(Next::End {
+                        failure: Some(failure),
+                    })
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_secret_failure(&self, failure: SecretFailure) {
+        let cause = match failure {
+            SecretFailure::Cloud(failure) => failure.cause(),
+            SecretFailure::Refused(
+                SecretRefusal::AssignmentNotCurrent | SecretRefusal::Unavailable,
+            ) => FailureCause::HttpStatus(ASSIGNMENT_NOT_CURRENT_STATUS),
+            _ => return,
+        };
+        self.files.record_failure(
+            None,
+            Some(&self.assignment_id),
+            Failure {
+                stage: Stage::Issue,
+                cause,
+            },
+        );
+    }
 }
 
 impl std::fmt::Debug for AssignmentGrantTokens {
@@ -1255,7 +1797,6 @@ impl std::fmt::Debug for AssignmentGrantTokens {
             .field("run_id", &self.run_id)
             .field("assignment_id", &self.assignment_id)
             .field("held", &self.held)
-            .field("services", &self.services)
             .field("credential_providers", &self.credential_providers)
             .field("refreshing", &self.refresh.is_some())
             .finish_non_exhaustive()
@@ -1267,7 +1808,7 @@ impl Drop for AssignmentGrantTokens {
         // The task asks no more once the hold is gone; a refresh already
         // on the blocking pool writes nothing once the files are released.
         if let Some(tokens) = &self.step_tokens {
-            tokens.active.store(false, Ordering::Release);
+            tokens.status.send_replace(HoldStatus::Ended);
         }
         drop(self.refresh.take());
         if let Some(reporter) = self.reporter.take() {
@@ -1280,10 +1821,12 @@ impl Drop for AssignmentGrantTokens {
         // The files are released first, so a refresh still waiting for the
         // pass lock writes nothing after the end is marked.
         let release = move || {
+            let setup = setup.upgrade();
+            if let Some(setup) = &setup {
+                setup.holds.clear(&assignment_id, None);
+            }
             files.release(&assignment_id);
-            let ended = setup
-                .upgrade()
-                .and_then(|setup| setup.mark_grants_ended(&assignment_id));
+            let ended = setup.and_then(|setup| setup.mark_grants_ended(&assignment_id));
             if let (Some(document), Some(publish)) = (ended, publish) {
                 publish(&document);
             }
@@ -1316,55 +1859,6 @@ pub(crate) fn offer(
         variables.extend(held.environment(&token));
     }
     EnvironmentSnapshot::new(variables)
-}
-
-/// Whether `environment` carries either name `offering` offers its token
-/// under: the host's providing it, whatever the admission held.
-fn carried(environment: &EnvironmentSnapshot, offering: &Offering) -> bool {
-    [&offering.variable, &offering.file_variable]
-        .into_iter()
-        .any(|name| environment.variable(OsStr::new(name)).is_some())
-}
-
-/// The source of each token service Cloud listed for the assignment of
-/// `tokens` whose names the runner checked, in the list's order, settled
-/// from what `offer` reads of `environment` and `tokens`: `token`, with
-/// the `itk_` ID it was issued from, where the admission kept its token and
-/// the file reads back. Otherwise `host` where `environment` carries either
-/// name, and no entry where neither source is available. None where Cloud
-/// did not answer the list or there is no hold.
-/// For an assignment admitted in `cloud`, `environment` carries neither
-/// name of a checked token service, which the offer removed, so no source is
-/// `host`.
-pub(crate) fn token_service_sources(
-    environment: &EnvironmentSnapshot,
-    tokens: Option<&AssignmentGrantTokens>,
-) -> Vec<ReportedTokenService> {
-    let Some(tokens) = tokens else {
-        return Vec::new();
-    };
-    tokens
-        .services
-        .iter()
-        .filter_map(|offering| {
-            let held = tokens
-                .held
-                .iter()
-                .find(|held| held.offering.provider == offering.provider)
-                .filter(|held| read_token(&held.file).is_some());
-            let source = if let Some(held) = held {
-                TokenServiceSource::Token {
-                    integration_token_id: held.issuer.integration_token_id()?.to_owned(),
-                }
-            } else {
-                carried(environment, offering).then_some(TokenServiceSource::Host)?
-            };
-            Some(ReportedTokenService {
-                provider: offering.provider.cloud_id().to_owned(),
-                source,
-            })
-        })
-        .collect()
 }
 
 /// The token in the file at `path` (`directory::read_token`); `None` when
@@ -1417,29 +1911,24 @@ impl Listed {
     }
 }
 
-/// A provider other than the runner's three that Cloud lists, a token
-/// service included, as the runner checked the two names its entry gives
+/// A provider other than the runner's three that Cloud lists, as the runner checked the two names its entry gives
 /// (`usable_names`).
 enum Configured {
     /// Its token may be offered under both names.
     Checked(Offering),
-    /// A name may not carry its token, or a token service's id is one the
-    /// OAuth list also names: the entry is not used, and its provider is
-    /// asked for nothing.
+    /// A name may not carry its token, so the provider is asked for nothing.
     Refused(GrantProvider),
 }
 
 impl Configured {
     /// The entry of `listed`, as `provider`, checked against the names of
-    /// each configured entry before it, `earlier`, which it then joins; an
-    /// entry `refused` already is refused whatever its names.
+    /// each configured entry before it, `earlier`, which it then joins.
     fn check<'l>(
         listed: &'l ListedProvider,
         provider: GrantProvider,
-        refused: bool,
         earlier: &mut Vec<&'l str>,
     ) -> Self {
-        let usable = !refused && usable_names(&listed.token, &listed.token_file, earlier);
+        let usable = usable_names(&listed.token, &listed.token_file, earlier);
         earlier.extend([listed.token.as_str(), listed.token_file.as_str()]);
         if usable {
             Self::Checked(Offering {
@@ -1449,13 +1938,6 @@ impl Configured {
             })
         } else {
             Self::Refused(provider)
-        }
-    }
-
-    fn provider(&self) -> &GrantProvider {
-        match self {
-            Self::Checked(offering) => &offering.provider,
-            Self::Refused(provider) => provider,
         }
     }
 }
@@ -1490,48 +1972,23 @@ struct Settled {
 }
 
 impl Asking<'_> {
-    /// Registers the assignment as held, with the hold it answers, removes
-    /// what no held assignment owns and clears the assignment's own
-    /// directory; then asks Cloud once for the assignment's
-    /// providers and, at the same time, once for its token
-    /// services, then for the token of the grant of
-    /// each provider the first list names, and of each token service the
-    /// second names, whatever the host, whose environment is `service`,
-    /// provides, the token requests at once so
-    /// that a Cloud that does not answer them costs one bounded request; the
-    /// two lists are independent. A token service is asked for, kept,
-    /// offered and recorded as a configured provider is; a Cloud without its
-    /// list lists none and records nothing, and a list Cloud did not answer
-    /// usefully lists none and is recorded once, with no provider. A Cloud without the OAuth list is asked for each
-    /// of the runner's three as before it, one of the three a list does not
-    /// name is `not_authorized`, and a list Cloud did not answer usefully
-    /// asks for none and leaves each of the three `cloud_unavailable`. A listed provider other than the three is asked for
-    /// only when the names its entry gives may carry its token
-    /// (`usable_names`), and an entry whose names may not is
-    /// recorded as a failure of stage `list`. A failure to
-    /// clear its own directory asks for no token and leaves each provider it
-    /// would have asked for `install_failed` with stage `remove`; a leftover
-    /// it cannot remove is recorded and withholds nothing. Keeps each
-    /// issued token in its file; records the entry of each of the three in
-    /// `document`, as `previous` recorded it before, each with its source as
-    /// `credential_source` settles it from what the hold keeps, and writes one record per changed state or failure,
-    /// a provider that has no entry counting as `not_delivered`. It never
-    /// fails: an answer it cannot use is the provider's state. Its hold
-    /// refreshes through `setup` once started. It goes by the assignment's
-    /// credential mode, `mode`: in `host` it registers the
-    /// hold and clears the directory as above, asks for neither list and no
-    /// token, and records each of the three `not_delivered`, with its source
-    /// as `credential_source` settles it in `host`; a directory it cannot
-    /// clear is recorded as a leftover. In `cloud` and with no mode it asks
-    /// for a token of each provider and token service the lists name. In
-    /// `cloud` alone it also asks, once,
-    /// at the same time as the two lists and whether or not it could clear
-    /// the directory, for the names of every row of Cloud's provider table, and keeps what Cloud answered on the hold
-    /// (`AssignmentGrantTokens::credential_providers`), from which the
-    /// admission blocks the rows' names or, with no rows it can trust,
-    /// declines the assignment. Outside `host` the hold
-    /// keeps whether Cloud answered both lists and the state each request
-    /// settled in (`AssignmentGrantTokens::answers`).
+    fn secret(&self, key: &str, side: IntegrationAs) -> Result<IssuedSecret, SecretFailure> {
+        self.cloud.secret(&SecretRequest {
+            boot_id: self.boot_id.to_owned(),
+            assignment_id: self.assignment_id.to_owned(),
+            key: key.to_owned(),
+            side,
+        })
+    }
+
+    /// Registers the assignment and clears its token directory. Outside `host`, asks for
+    /// the token of each listed OAuth provider and keeps usable answers in private files.
+    /// In `cloud`, also asks for the provider table so admission can block its names or
+    /// decline the assignment when it has no table it can trust. The hold retains whether
+    /// Cloud answered the OAuth list and the state each request settled in.
+    /// Records the runner's three OAuth providers in `document` and logs changed states
+    /// and failures. If the directory cannot be cleared, requests no token and records
+    /// the removal failure. In `host`, asks Cloud for neither a list nor a token.
     pub(crate) fn admit(
         &self,
         setup: Weak<AgentLoginSetup>,
@@ -1549,9 +2006,7 @@ impl Asking<'_> {
             assignment_id: self.assignment_id.to_owned(),
             held: Vec::new(),
             step_tokens: None,
-            services: Vec::new(),
             credential_providers: None,
-            answers: Answers::default(),
             refresh: None,
             reporter: None,
             publish: None,
@@ -1572,31 +2027,14 @@ impl Asking<'_> {
             }
             None | Some(CredentialMode::Cloud) => {}
         }
-        let (providers, services, credential_providers) =
-            self.lists(mode == Some(CredentialMode::Cloud));
+        let (providers, credential_providers) = self.lists(mode == Some(CredentialMode::Cloud));
         tokens.credential_providers = credential_providers;
-        let lists_answered = providers.is_ok() && services.is_ok();
-        // The names of each configured entry so far, used or not, of the
-        // OAuth list and then of the token-service list.
-        let mut earlier: Vec<&str> = Vec::new();
-        let listed = Self::list(&providers, &mut earlier);
-        let oauth = listed.as_ref().map_or(&[][..], Listed::configured);
-        let services = Self::token_services(&services, oauth, &mut earlier);
-        let service_entries = services.as_ref().map_or(&[][..], Vec::as_slice);
-        // The token services the offer settles a source of: each the list
-        // named whose names the runner checked, kept or not.
-        let checked_services: Vec<Offering> = service_entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Configured::Checked(offering) => Some(offering.clone()),
-                Configured::Refused(_) => None,
-            })
-            .collect();
-        let configured: Vec<&Configured> = oauth.iter().chain(service_entries).collect();
+        let listed = Self::list(&providers);
+        let configured = listed.as_ref().map_or(&[][..], Listed::configured);
         let asked: Vec<Offering> = brokered_providers()
             .filter(|&provider| listed.as_ref().is_ok_and(|listed| listed.names(provider)))
             .filter_map(Offering::runner)
-            .chain(configured.iter().copied().filter_map(|entry| match entry {
+            .chain(configured.iter().filter_map(|entry| match entry {
                 Configured::Checked(offering) => Some(offering.clone()),
                 Configured::Refused(_) => None,
             }))
@@ -1636,12 +2074,8 @@ impl Asking<'_> {
                 };
                 settled.push(outcome);
             }
-            for &entry in &configured {
+            for entry in configured {
                 let outcome = match entry {
-                    // Its entry names its token after a name the runner
-                    // offers no token under, or a token service's id is
-                    // one the OAuth list names too: an answer it cannot
-                    // use.
                     Configured::Refused(provider) => {
                         self.unavailable(provider, Stage::List, CloudFailure::InvalidResponse)
                     }
@@ -1650,12 +2084,6 @@ impl Asking<'_> {
                 settled.push(outcome);
             }
         }
-        tokens.answers = Answers::of_requests(
-            settled
-                .iter()
-                .map(|outcome| (outcome.provider.cloud_id(), outcome.state)),
-            lists_answered,
-        );
         tokens.held = settled
             .iter_mut()
             .filter_map(|outcome| outcome.kept.take())
@@ -1679,11 +2107,7 @@ impl Asking<'_> {
             step_offerings,
             &tokens.held,
         )));
-        tokens.services = checked_services;
         self.record_admitted(&settled, mode, service, &tokens, previous, document);
-        if let Err(failure) = services {
-            self.record_list_failure(failure);
-        }
         tokens
     }
 
@@ -1720,7 +2144,7 @@ impl Asking<'_> {
 
     /// Asks Cloud again for the token `step` names, for the assignment whose files
     /// these are: keeps a token of a newer generation, or one issued under another
-    /// grant, connection authorization or integration token whatever its generation,
+    /// grant or connection authorization whatever its generation,
     /// in place of the held one, at the same path in one step; answers the expiry an
     /// answer for the held token names, which the task holds for the file from then
     /// on; leaves the file as it is when Cloud did not answer usefully, unless the
@@ -1865,62 +2289,43 @@ impl Asking<'_> {
         }
     }
 
-    /// Cloud's answers for the assignment's providers and its token
-    /// services and, where `named` asks for them, which only an admission
-    /// in `cloud` does, the provider table's names, each
-    /// asked once with the same request, all but the first on a thread of
-    /// its own so that a Cloud that answers none costs one bounded request,
-    /// or after the first when no thread can be started.
+    /// Reads the assignment's OAuth providers and, in `cloud`, the provider table.
+    /// The lists run in parallel when the table thread can start.
     fn lists(&self, named: bool) -> Lists {
-        let request = GrantProvidersRequest {
+        let request = &GrantProvidersRequest {
             boot_id: self.boot_id.to_owned(),
             assignment_id: self.assignment_id.to_owned(),
         };
-        let request = &request;
         std::thread::scope(|scope| {
-            type Ask = fn(
-                &dyn AgentLoginCloud,
-                &GrantProvidersRequest,
-            ) -> Result<Vec<ListedProvider>, GrantProvidersFailure>;
-            let beside = |name: &str, ask: Ask| {
-                let cloud = self.cloud;
-                let spawned = std::thread::Builder::new()
-                    .name(name.to_owned())
-                    .spawn_scoped(scope, move || ask(cloud, request));
-                move || match spawned {
-                    // A request whose thread panicked got no answer.
-                    Ok(thread) => thread
-                        .join()
-                        .unwrap_or(Err(GrantProvidersFailure::Cloud(CloudFailure::Transport))),
-                    Err(_) => ask(cloud, request),
-                }
-            };
-            let services = beside("useful-token-services", |cloud, request| {
-                cloud.token_services(request)
-            });
             let names = named.then(|| {
-                beside("useful-credential-providers", |cloud, request| {
-                    cloud.credential_providers(request)
-                })
+                std::thread::Builder::new()
+                    .name("useful-credential-providers".to_owned())
+                    .spawn_scoped(scope, || self.cloud.credential_providers(request))
             });
             let providers = self.cloud.grant_providers(request);
-            (providers, services(), names.map(|names| names()))
+            let names = names.map(|spawned| match spawned {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or(Err(GrantProvidersFailure::Cloud(CloudFailure::Transport))),
+                Err(_) => self.cloud.credential_providers(request),
+            });
+            (providers, names)
         })
     }
 
     /// Cloud's list of the assignment's providers as it answered it: the
     /// runner's three it names, and each other provider it names with the
-    /// names its entry gives, checked in the list's order against
-    /// `earlier`; a list Cloud did not answer usefully is its failure.
-    fn list<'l>(
-        answer: &'l Result<Vec<ListedProvider>, GrantProvidersFailure>,
-        earlier: &mut Vec<&'l str>,
+    /// names its entry gives, checked in list order. A list Cloud did not
+    /// answer usefully is its failure.
+    fn list(
+        answer: &Result<Vec<ListedProvider>, GrantProvidersFailure>,
     ) -> Result<Listed, CloudFailure> {
         let Some(providers) = listed_entries(answer)? else {
             return Ok(Listed::NoRoute);
         };
         let mut runner = Vec::new();
         let mut configured = Vec::new();
+        let mut earlier = Vec::new();
         for listed in providers {
             let Some(provider) = GrantProvider::listed(&listed.provider) else {
                 continue;
@@ -1929,35 +2334,9 @@ impl Asking<'_> {
                 runner.push(own);
                 continue;
             }
-            configured.push(Configured::check(listed, provider, false, earlier));
+            configured.push(Configured::check(listed, provider, &mut earlier));
         }
         Ok(Listed::Named { runner, configured })
-    }
-
-    /// Cloud's list of the assignment's token services as it answered it:
-    /// each entry checked in the list's order against `earlier`, which
-    /// holds the names of the OAuth list's configured entries `oauth`
-    /// first, and refused when one of them has its id; none for a Cloud
-    /// without the list, and a list Cloud did not answer usefully is its
-    /// failure.
-    fn token_services<'l>(
-        answer: &'l Result<Vec<ListedProvider>, GrantProvidersFailure>,
-        oauth: &[Configured],
-        earlier: &mut Vec<&'l str>,
-    ) -> Result<Vec<Configured>, CloudFailure> {
-        let Some(services) = listed_entries(answer)? else {
-            return Ok(Vec::new());
-        };
-        Ok(services
-            .iter()
-            .filter_map(|listed| {
-                let provider = GrantProvider::token_service(&listed.provider)?;
-                let shared = oauth
-                    .iter()
-                    .any(|entry| entry.provider().cloud_id() == provider.cloud_id());
-                Some(Configured::check(listed, provider, shared, earlier))
-            })
-            .collect())
     }
 
     /// Cloud's answer for the provider's token.
@@ -2039,9 +2418,10 @@ impl Asking<'_> {
                 | GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized),
             ) => AgentLoginState::NotAuthorized,
             Err(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)) => AgentLoginState::Revoked,
-            Err(GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)) => {
-                AgentLoginState::NeedsAttention
-            }
+            Err(
+                GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)
+                | GrantTokenFailure::NeedsAttention(_),
+            ) => AgentLoginState::NeedsAttention,
             Err(GrantTokenFailure::Refused(GrantTokenRefusal::ProviderUnavailable)) => {
                 AgentLoginState::UnsupportedTarget
             }
@@ -2101,18 +2481,11 @@ impl Asking<'_> {
                 },
             );
         };
-        let mut directories: Vec<&Path> = path
-            .ancestors()
-            .skip(1)
-            .take_while(|ancestor| ancestor.starts_with(directory.path()))
-            .collect();
-        directories.reverse();
-        let written = directories
-            .into_iter()
-            .try_for_each(directory::ensure_private_directory)
-            .and_then(|()| {
-                directory::write_file(&path, issued.access_token.as_bytes(), temporary_prefix)
-            });
+        let written = directory.write_credential_file(
+            &path,
+            issued.access_token.as_bytes(),
+            temporary_prefix,
+        );
         match written {
             Ok(()) => Settled {
                 kept: Some(HeldToken {
@@ -2213,24 +2586,6 @@ impl Asking<'_> {
             } else {
                 Outcome::Success
             });
-    }
-
-    /// Records a token-service list Cloud did not answer usefully: a
-    /// failure of the admission's stage `list` with its cause, which names
-    /// no provider and no state, since the list named none.
-    fn record_list_failure(&self, failure: CloudFailure) {
-        let mut attributes = vec![
-            KeyValue::new(attribute::GRANT_TOKEN_PHASE, Phase::Admission.as_str()),
-            KeyValue::new(attribute::ASSIGNMENT_ID, self.assignment_id.to_owned()),
-        ];
-        attributes.extend(failure_attributes(Failure {
-            stage: Stage::List,
-            cause: failure.cause(),
-        }));
-        self.files
-            .recorder
-            .start(GRANT_TOKEN_EVENT, attributes)
-            .finish(Outcome::Failure);
     }
 }
 

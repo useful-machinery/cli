@@ -719,6 +719,60 @@ steps:
 }
 
 #[tokio::test]
+async fn finalizer_workspace_declarations() {
+    let fixture = workspace_fixture(
+        r#"schemaVersion: 1
+steps:
+  seed:
+    kind: cmd
+    command: {argv: [sh, -c, 'touch root.txt']}
+  ordinary:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -c, 'printf ready > ordinary.txt']}
+    outputs: {notice: {kind: text, from: path, path: ordinary.txt}}
+finalizers:
+  ordinaryReport:
+    kind: cmd
+    workspace: read
+    inputs: {notice: {ref: outputs.ordinary.notice}}
+    command: {argv: [sh, -c, 'test -f ordinary.txt && test ! -e root.txt']}
+  prepare:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -c, 'test -z "$(ls -A)" && printf ready > prepared.txt']}
+    outputs: {notice: {kind: text, from: path, path: prepared.txt}}
+  observe:
+    kind: cmd
+    workspace: read
+    after: [prepare]
+    inputs: {notice: {ref: outputs.prepare.notice}}
+    command: {argv: [sh, -c, 'test -f prepared.txt && test ! -e root.txt']}
+  isolate:
+    kind: cmd
+    workspace: none
+    after: [observe]
+    command: {argv: [sh, -c, 'test -z "$(ls -A)" && touch isolated.txt']}
+  update:
+    kind: cmd
+    workspace: write
+    after: [isolate]
+    command: {argv: [sh, -c, 'test -f prepared.txt && test ! -e isolated.txt && touch updated.txt']}
+  default:
+    kind: cmd
+    after: [update]
+    command: {argv: [sh, -c, 'test -f root.txt && test ! -e updated.txt && touch default.txt']}
+"#,
+    );
+    let result = run_workspace_fixture(&fixture).await;
+    assert_eq!(result.outcome, RunOutcome::Succeeded);
+    let workspaces = fixture.run_directory().join("workspaces");
+    assert!(workspaces.join("prepare/updated.txt").is_file());
+    assert!(workspaces.join("isolate/isolated.txt").is_file());
+    assert!(fixture.execution_root.join("default.txt").is_file());
+}
+
+#[tokio::test]
 async fn a_finalizer_runs_in_the_execution_root_after_a_new_step() {
     let source = r#"schemaVersion: 1
 steps:

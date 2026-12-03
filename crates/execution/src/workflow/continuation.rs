@@ -1,24 +1,77 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use time::OffsetDateTime;
 
 use super::admission::{ResolvedInput, ResolvedInputs};
 use super::document::{DeclaredWorkspace, FailurePolicy, Output};
 use super::local_run::LocalRunDirectoryError;
 use super::resolution::{ResolvedWorkflow, resolve_workflow_file};
-use super::runtime::StepState;
 use super::validated::{
     ResolvedOutputSource, ResolvedValueSource, Scheduling, StepWorkspace, ValidatedEdgeTarget,
     ValidatedMessageSource, ValidatedStep, ValidatedWorkflow, WorkflowNode, WorkflowNodeRole,
     WorkflowValueType,
 };
-use super::wait::{ExecutionRootStep, Operand, WaitRecord, WaitRelease, parse_where};
+use super::wait::{Operand, WaitRecord, WaitRelease, parse_where};
+
+pub(super) enum WorkspaceEntry {
+    Retained(BTreeSet<StepWorkspace>),
+    RebuildDataflow,
+    Stages(Vec<String>),
+}
+
+impl WorkspaceEntry {
+    pub(super) fn supplies(&self, workspace: &StepWorkspace) -> bool {
+        matches!(self, Self::Retained(supplied) if supplied.contains(workspace))
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Partition {
+    pub(super) from_steps: Vec<String>,
     pub(crate) reexecuted: Vec<String>,
     pub(crate) revalidated: Vec<String>,
     pub(crate) inherited: Vec<String>,
     pub(crate) rebuilt: Vec<String>,
+    pub(super) shared_root_displaced: bool,
+}
+
+impl Partition {
+    pub(super) fn finalizers_only(
+        workflow: &ValidatedWorkflow,
+        not_reached: &BTreeSet<&str>,
+    ) -> Self {
+        // Keep the partition exhaustive, including stages the edge walk never reached.
+        let (reexecuted, inherited) = workflow
+            .presentation_order
+            .iter()
+            .cloned()
+            .partition(|id| not_reached.contains(id.as_str()));
+        Self {
+            from_steps: Vec::new(),
+            reexecuted,
+            revalidated: Vec::new(),
+            inherited,
+            rebuilt: Vec::new(),
+            shared_root_displaced: false,
+        }
+    }
+
+    pub(super) fn replay_uninherited(
+        &mut self,
+        workflow: &ValidatedWorkflow,
+        non_inheritable: &BTreeSet<&str>,
+    ) {
+        self.inherited
+            .retain(|id| !non_inheritable.contains(id.as_str()));
+        self.reexecuted = workflow
+            .presentation_order
+            .iter()
+            .filter(|id| non_inheritable.contains(id.as_str()) || self.reexecuted.contains(id))
+            .cloned()
+            .collect();
+    }
 }
 
 /// Resolve selections against the new definition, never against the prior attempt. The
@@ -31,8 +84,10 @@ pub(crate) fn partition(
     workflow: &ValidatedWorkflow,
     from: &[String],
     unfinished: &BTreeSet<String>,
-    lost: &BTreeSet<String>,
+    unavailable_workspaces: &BTreeSet<String>,
     reusable: &BTreeSet<String>,
+    recorded_writers: &BTreeSet<String>,
+    reconsidered: &BTreeSet<String>,
 ) -> Result<Partition, Vec<String>> {
     let mut seen = BTreeSet::new();
     let invalid = from
@@ -40,7 +95,7 @@ pub(crate) fn partition(
         .filter(|id| !seen.insert((*id).clone()) || !workflow.steps.contains_key(*id))
         .cloned()
         .collect::<Vec<_>>();
-    if from.is_empty() || !invalid.is_empty() {
+    if (from.is_empty() && reconsidered.is_empty()) || !invalid.is_empty() {
         return Err(invalid);
     }
     let edges = matches!(workflow.scheduling, Scheduling::Edges { .. });
@@ -77,14 +132,16 @@ pub(crate) fn partition(
             );
         }
     }
-    let mut reexecuted = dependent_closure(from, &dependents);
+    let roots = from.iter().chain(reconsidered).cloned().collect::<Vec<_>>();
+    let mut reexecuted = dependent_closure(&roots, &dependents);
     let mut rebuilt = Vec::new();
     if edges {
         reexecuted.extend(unfinished.iter().map(String::as_str));
     } else {
-        // Each consumer of a lost workspace also selects its establishing step. Following
-        // these links and the ordinary dependents gives the full closure.
-        let lost_new = lost
+        // Each consumer of a workspace unavailable at its entry also selects its
+        // establishing step. Following these links and the ordinary dependents gives
+        // the full closure.
+        let rebuild = unavailable_workspaces
             .iter()
             .filter(|id| {
                 workflow
@@ -94,24 +151,20 @@ pub(crate) fn partition(
             })
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        if !lost_new.is_empty() {
+        if !rebuild.is_empty() {
             for (id, step) in &workflow.steps {
-                let common = step.common();
-                if matches!(
-                    common.workspace_use,
-                    DeclaredWorkspace::Read | DeclaredWorkspace::Write
-                ) && let StepWorkspace::Established { by } = &common.workspace
-                    && lost_new.contains(by.as_str())
+                if let Some(StepWorkspace::Established { by }) = inherited_workspace(step)
+                    && rebuild.contains(by.as_str())
                 {
                     dependents.entry(id).or_default().push(by);
                 }
             }
-            let expanded = dependent_closure(from, &dependents);
+            let expanded = dependent_closure(&roots, &dependents);
             rebuilt = workflow
                 .presentation_order
                 .iter()
                 .filter(|id| {
-                    lost_new.contains(id.as_str())
+                    rebuild.contains(id.as_str())
                         && expanded.contains(id.as_str())
                         && !reexecuted.contains(id.as_str())
                 })
@@ -120,13 +173,26 @@ pub(crate) fn partition(
             reexecuted = expanded;
         }
     }
+    // A new workspace starts empty. Once its step succeeded, the result can
+    // survive a missing directory unless selected work needs the files it left.
+    let needed_workspaces: BTreeSet<_> = reexecuted
+        .iter()
+        .filter_map(|id| workflow.steps.get(*id).and_then(inherited_workspace))
+        .chain(
+            workflow
+                .finalizers
+                .values()
+                .filter_map(|node| inherited_workspace(&node.body)),
+        )
+        .collect();
     let mut partition = Partition {
+        from_steps: from.to_vec(),
         reexecuted: Vec::new(),
         revalidated: Vec::new(),
         inherited: Vec::new(),
         rebuilt,
+        shared_root_displaced: false,
     };
-    let mut outright = BTreeSet::new();
     for id in &workflow.presentation_order {
         if !reexecuted.contains(id.as_str()) {
             partition.inherited.push(id.clone());
@@ -136,12 +202,15 @@ pub(crate) fn partition(
         if edges
             || !reusable.contains(id)
             || seen.contains(id)
-            || (step.workspace_use == DeclaredWorkspace::New && lost.contains(id))
-            || step.prerequisites.iter().any(|p| p.disposition_control)
-            || !revalidation_basis(workflow, id).1.is_disjoint(&outright)
+            || recorded_writers.contains(id)
+            || matches!(
+                step.workspace_use,
+                DeclaredWorkspace::Read | DeclaredWorkspace::Write
+            )
+            || (step.workspace_use == DeclaredWorkspace::New
+                && needed_workspaces.contains(&step.workspace))
         {
             partition.reexecuted.push(id.clone());
-            outright.insert(id.clone());
         } else {
             partition.revalidated.push(id.clone());
         }
@@ -149,50 +218,33 @@ pub(crate) fn partition(
     Ok(partition)
 }
 
-/// Outputs that must be reproduced and workspace steps whose effects must stay unchanged.
-pub(crate) fn revalidation_basis(
-    workflow: &ValidatedWorkflow,
-    id: &str,
-) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
-    let step = &workflow.steps[id];
+fn inherited_workspace(step: &ValidatedStep) -> Option<&StepWorkspace> {
     let common = step.common();
-    let mut references = BTreeSet::new();
-    check_step_references(step, &mut references);
-    let mut reproduced = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut unchanged = BTreeSet::new();
-    if matches!(
+    matches!(
         common.workspace_use,
         DeclaredWorkspace::Read | DeclaredWorkspace::Write
-    ) {
-        if let StepWorkspace::Established { by } = &common.workspace {
-            if common.workspace_use == DeclaredWorkspace::Write {
-                unchanged.insert(by.clone());
-            } else {
-                reproduced.entry(by.clone()).or_default();
-                check_step_references(&workflow.steps[by], &mut references);
-            }
-        }
-        let mut visited = BTreeSet::new();
-        let mut ancestors: Vec<_> = common.prerequisites.iter().collect();
-        while let Some(prerequisite) = ancestors.pop() {
-            if visited.insert(&prerequisite.producer) {
-                let ancestor = workflow.steps[&prerequisite.producer].common();
-                if ancestor.workspace_use == DeclaredWorkspace::Write
-                    && ancestor.workspace == common.workspace
-                {
-                    unchanged.insert(prerequisite.producer.clone());
-                }
-                ancestors.extend(&ancestor.prerequisites);
-            }
-        }
+    )
+    .then_some(&common.workspace)
+}
+
+/// A recovery handler runs in the failed step's directory and can write even for a read step.
+pub(super) fn wrote_workspace(step: &ValidatedStep, ran_handler: bool) -> bool {
+    workspace_use_wrote(step.common().workspace_use, ran_handler)
+}
+
+fn workspace_use_wrote(use_kind: DeclaredWorkspace, ran_handler: bool) -> bool {
+    match use_kind {
+        DeclaredWorkspace::New | DeclaredWorkspace::Write => true,
+        DeclaredWorkspace::Read => ran_handler,
+        DeclaredWorkspace::None => false,
     }
-    for source in references {
-        reproduced
-            .entry(source.node.id)
-            .or_default()
-            .insert(source.output);
-    }
-    (reproduced, unchanged)
+}
+
+fn finalizers_need_starting_workspace(workflow: &ValidatedWorkflow) -> bool {
+    workflow
+        .finalizers
+        .values()
+        .any(|finalizer| inherited_workspace(&finalizer.body) == Some(&StepWorkspace::Starting))
 }
 
 fn dependent_closure<'a>(
@@ -255,151 +307,773 @@ pub enum AdmissionViolation {
     Reference {
         reference: String,
     },
-    HandoverExecutionRootRequired {
-        id: String,
-        child: Option<String>,
-    },
 }
 
-/// Judge both ways out of the wait against the same tree and the just-ended attempt.
-/// Traverse their selected steps together so a shared child is read and reported once.
-pub async fn wait_release<Output>(
+pub(super) type StepStart = (u64, OffsetDateTime);
+
+#[derive(Clone, Copy)]
+pub(super) struct StepTiming {
+    pub(super) verified: bool,
+    pub(super) start: StepStart,
+    pub(super) settled_at: Option<OffsetDateTime>,
+}
+
+impl StepTiming {
+    pub(super) fn order(self) -> (StepStart, bool) {
+        // The engine verifies results before dispatching new commands in the same commit.
+        (self.start, !self.verified)
+    }
+
+    fn precedes(self, later: StepStart, serial: bool) -> bool {
+        // Both times are commit times. Waiting for a slot starts a visit in the
+        // same commit that settles the preceding one.
+        self.order() < (later, true)
+            && (self.verified
+                || self.start.0 != later.0
+                || serial
+                || self
+                    .settled_at
+                    .is_some_and(|settled| self.start.1 < settled && settled <= later.1))
+    }
+}
+
+/// Workspace facts from each step's latest visit, resolved under the definition it ran.
+#[derive(Clone, Default)]
+pub(super) struct StepStartHistory {
+    steps: BTreeMap<String, WorkspaceVisit>,
+    establishments: BTreeMap<String, StepStart>,
+    definitions: BTreeMap<u64, Arc<ResolvedWorkflow>>,
+    starting_generation: u64,
+}
+
+#[derive(Clone)]
+struct WorkspaceVisit {
+    timing: StepTiming,
+    workspace: StepWorkspace,
+    use_kind: DeclaredWorkspace,
+    generation: Option<WorkspaceGeneration>,
+    recovery_wrote: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkspaceGeneration {
+    Starting(u64),
+    Established(StepStart),
+}
+
+impl WorkspaceVisit {
+    fn same_generation(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && (self.timing.start.0 == other.timing.start.0
+                || self.generation.is_some() && self.generation == other.generation)
+    }
+
+    fn precedes(&self, later: &Self, serial: bool) -> bool {
+        self.same_generation(later) && self.timing.precedes(later.timing.start, serial)
+    }
+
+    fn wrote(&self) -> bool {
+        workspace_use_wrote(self.use_kind, self.recovery_wrote)
+    }
+}
+
+/// Where an ordinary step or finalizer accesses files. A new visit has no prior timing.
+#[derive(Clone, Copy)]
+struct WorkspaceAccess<'a> {
+    workspace: &'a StepWorkspace,
+    visit: Option<&'a WorkspaceVisit>,
+}
+
+impl WorkspaceAccess<'_> {
+    fn may_observe(self, writer: &WorkspaceVisit, serial: bool) -> bool {
+        self.workspace == &writer.workspace
+            && self.visit.is_none_or(|reader| {
+                reader.same_generation(writer)
+                    && !reader.timing.precedes(writer.timing.start, serial)
+            })
+    }
+}
+
+pub(super) struct DataflowReplay {
+    pub(super) roots: Vec<String>,
+    pub(super) consumers: Vec<String>,
+    pub(super) displaced: BTreeSet<StepWorkspace>,
+}
+
+impl StepStartHistory {
+    pub(super) fn on_starting_root(generation: u64) -> Self {
+        Self {
+            starting_generation: generation,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        id: &str,
+        timing: StepTiming,
+        step: &ValidatedStep,
+        starting_generation: u64,
+        ran_handler: bool,
+    ) {
+        let common = step.common();
+        let workspace = common.workspace.clone();
+        let use_kind = common.workspace_use;
+        if use_kind == DeclaredWorkspace::New
+            && let StepWorkspace::Established { by } = &workspace
+        {
+            self.establishments.insert(by.clone(), timing.start);
+        }
+        let generation = match &workspace {
+            StepWorkspace::Starting => Some(WorkspaceGeneration::Starting(starting_generation)),
+            StepWorkspace::Established { by } => self
+                .establishments
+                .get(by)
+                .copied()
+                .map(WorkspaceGeneration::Established),
+        };
+        let recovery_wrote = ran_handler
+            || self.steps.get(id).is_some_and(|previous| {
+                previous.workspace == workspace
+                    && previous.generation == generation
+                    && previous.use_kind == use_kind
+                    && previous.recovery_wrote
+            });
+        self.steps.insert(
+            id.to_owned(),
+            WorkspaceVisit {
+                timing,
+                workspace,
+                use_kind,
+                generation,
+                recovery_wrote,
+            },
+        );
+    }
+
+    pub(super) fn record_definition(&mut self, attempt: u64, workflow: &Arc<ResolvedWorkflow>) {
+        self.definitions.insert(attempt, Arc::clone(workflow));
+    }
+
+    pub(super) fn child_work_matches_at(
+        &self,
+        workflow: &ResolvedWorkflow,
+        attempt: u64,
+        id: &str,
+    ) -> bool {
+        self.definitions
+            .get(&attempt)
+            .is_some_and(|previous| workflow.child_work_matches(previous, id))
+    }
+
+    pub(super) fn writer_changed_at(
+        &self,
+        workflow: &ResolvedWorkflow,
+        attempt: u64,
+        id: &str,
+    ) -> bool {
+        self.definitions
+            .get(&attempt)
+            .is_some_and(|previous| writer_changed(workflow, previous, id))
+    }
+
+    fn current_visit(&self, id: &str) -> Option<&WorkspaceVisit> {
+        let visit = self.steps.get(id)?;
+        if let StepWorkspace::Established { by } = &visit.workspace
+            && visit.generation
+                != self
+                    .establishments
+                    .get(by)
+                    .copied()
+                    .map(WorkspaceGeneration::Established)
+        {
+            return None;
+        }
+        Some(visit)
+    }
+
+    fn matching_visit(&self, id: &str, step: &ValidatedStep) -> Option<&WorkspaceVisit> {
+        let visit = self.current_visit(id)?;
+        let common = step.common();
+        (visit.workspace == common.workspace && visit.use_kind == common.workspace_use)
+            .then_some(visit)
+    }
+
+    pub(super) fn wrote_workspace(&self, id: &str, step: &ValidatedStep) -> bool {
+        self.matching_visit(id, step)
+            .is_some_and(WorkspaceVisit::wrote)
+    }
+
+    pub(super) fn starting_workspace_readers<'a>(
+        &'a self,
+        workflow: &'a ValidatedWorkflow,
+    ) -> impl Iterator<Item = &'a String> {
+        workflow.steps.iter().filter_map(|(id, node)| {
+            let common = node.common();
+            (common.workspace == StepWorkspace::Starting
+                && common.workspace_use == DeclaredWorkspace::Read
+                && self.steps.contains_key(id))
+            .then_some(id)
+        })
+    }
+
+    /// Expand one dataflow selection against the files its steps and finalizers can observe.
+    /// The ordinary execution loop verifies results for the consumers reached here.
+    pub(super) fn dataflow_workspace_replay(
+        &self,
+        workflow: &ResolvedWorkflow,
+        plan: &Partition,
+        unavailable: &BTreeSet<String>,
+        entry: &WorkspaceEntry,
+        serial: bool,
+    ) -> DataflowReplay {
+        let definition = &workflow.definition;
+        let mut consumers = Vec::new();
+        let mut writers = Vec::new();
+        for id in plan.reexecuted.iter().chain(&plan.revalidated) {
+            let step = &definition.steps[id];
+            let visit = self.matching_visit(id, step);
+            let access = WorkspaceAccess {
+                workspace: &step.common().workspace,
+                visit,
+            };
+            if inherited_workspace(step).is_some() {
+                consumers.push(access);
+            }
+            // A writer on its first visit follows the previously completed work.
+            if let Some(prior) = self.current_visit(id)
+                && prior.workspace == *access.workspace
+                && wrote_workspace(step, visit.is_some_and(|v| v.recovery_wrote))
+            {
+                writers.push(prior);
+            }
+        }
+        // Finalizers see the directory after the ordinary steps finish.
+        consumers.extend(definition.finalizers.values().filter_map(|finalizer| {
+            inherited_workspace(&finalizer.body).map(|workspace| WorkspaceAccess {
+                workspace,
+                visit: None,
+            })
+        }));
+        let rebuilt: BTreeSet<_> = consumers
+            .iter()
+            .map(|access| access.workspace)
+            .filter(|workspace| match workspace {
+                StepWorkspace::Starting => !entry.supplies(workspace),
+                StepWorkspace::Established { by } => unavailable.contains(by),
+            })
+            .collect();
+
+        let mut roots = plan.from_steps.iter().collect::<BTreeSet<_>>();
+        let mut reconsidered = Vec::new();
+        if rebuilt.contains(&StepWorkspace::Starting) {
+            reconsidered.extend(self.starting_workspace_readers(definition).cloned());
+        }
+        let inherited = plan.inherited.iter().collect::<BTreeSet<_>>();
+        let reexecuted = plan.reexecuted.iter().collect::<BTreeSet<_>>();
+        // Only an explicitly changed earlier contributor invalidates a directory that
+        // is still here. Ordinary retries consume the live files as they stand.
+        let displaced = self
+            .steps
+            .iter()
+            .filter(|(id, prior)| {
+                prior.wrote()
+                    && self.current_visit(id).is_some()
+                    && !plan.from_steps.contains(*id)
+                    && (prior.workspace != StepWorkspace::Starting
+                        || prior.generation
+                            == Some(WorkspaceGeneration::Starting(self.starting_generation)))
+                    && self.writer_changed_at(workflow, prior.timing.start.0, id)
+                    && consumers
+                        .iter()
+                        .any(|consumer| consumer.may_observe(prior, serial))
+            })
+            .map(|(_, prior)| prior.workspace.clone())
+            .collect();
+        for (id, step) in &definition.steps {
+            let common = step.common();
+            let visit = self.matching_visit(id, step);
+            if rebuilt.contains(&common.workspace)
+                && (common.workspace == StepWorkspace::Starting || !reexecuted.contains(id))
+                && (common.workspace_use == DeclaredWorkspace::New
+                    || visit.is_some_and(WorkspaceVisit::wrote))
+            {
+                roots.insert(id);
+            }
+            if inherited.contains(id)
+                && self.current_visit(id).is_some()
+                && let Some(workspace) = inherited_workspace(step)
+            {
+                let consumer = WorkspaceAccess { workspace, visit };
+                if writers
+                    .iter()
+                    .any(|writer| consumer.may_observe(writer, serial))
+                {
+                    reconsidered.push(id.clone());
+                }
+            }
+        }
+        let entry = if roots.len() == plan.from_steps.len() {
+            plan.from_steps.clone()
+        } else {
+            definition
+                .presentation_order
+                .iter()
+                .filter(|id| roots.contains(id))
+                .cloned()
+                .collect()
+        };
+        DataflowReplay {
+            roots: entry,
+            consumers: reconsidered,
+            displaced,
+        }
+    }
+
+    pub(super) fn recovery_writers(&self, workflow: &ValidatedWorkflow) -> BTreeSet<String> {
+        workflow
+            .steps
+            .iter()
+            .filter_map(|(id, step)| {
+                let visit = self.matching_visit(id, step)?;
+                visit.recovery_wrote.then(|| id.clone())
+            })
+            .collect()
+    }
+
+    /// Preserve witnessed order between a writer and another user of its workspace.
+    /// These links govern scheduling only, and cannot contradict the ordinary graph.
+    pub(super) fn workspace_replay_order(
+        &self,
+        workflow: &ValidatedWorkflow,
+        selected: &BTreeSet<&str>,
+        serial: bool,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut executions = workflow
+            .presentation_order
+            .iter()
+            .filter(|id| selected.contains(id.as_str()))
+            .filter_map(|id| {
+                let step = &workflow.steps[id];
+                let workspace = inherited_workspace(step)?;
+                let visit = self.matching_visit(id, step)?;
+                if let StepWorkspace::Established { by } = workspace
+                    && !selected.contains(by.as_str())
+                {
+                    return None;
+                }
+                Some((id, visit, visit.wrote()))
+            })
+            .collect::<Vec<_>>();
+        executions.sort_by_key(|(_, visit, _)| visit.timing.order());
+
+        let mut dependents = BTreeMap::<&str, Vec<&str>>::new();
+        for (id, step) in &workflow.steps {
+            for prerequisite in &step.common().prerequisites {
+                dependents
+                    .entry(&prerequisite.producer)
+                    .or_default()
+                    .push(id);
+            }
+        }
+        let mut replay_after = BTreeMap::<String, Vec<String>>::new();
+        for (index, (id, visit, writer)) in executions.iter().enumerate() {
+            // Extra incoming links cannot change these descendants. Keep only links
+            // that will leave the ordinary and replay orders acyclic together.
+            let descendants = dependent_closure(std::slice::from_ref(*id), &dependents);
+            for (earlier, earlier_visit, earlier_writer) in &executions[..index] {
+                if (*writer || *earlier_writer)
+                    && earlier_visit.precedes(visit, serial)
+                    && !descendants.contains(earlier.as_str())
+                {
+                    dependents.entry(earlier).or_default().push(id);
+                    replay_after
+                        .entry((*id).clone())
+                        .or_default()
+                        .push((*earlier).clone());
+                }
+            }
+        }
+        replay_after
+    }
+}
+
+/// The stages in dispatch order. An imported visit uses its declaration where
+/// the predecessor supplied no local child evidence.
+#[derive(Clone, Default)]
+pub struct StageHistory(pub(super) Vec<ReachedStage>);
+
+#[derive(Clone)]
+pub(super) struct ReachedStage {
+    pub step: String,
+    pub used_workspace: Option<bool>,
+    pub established: bool,
+    pub needs_incoming: bool,
+}
+
+impl StageHistory {
+    /// Rebuild from the most recent creator that can recreate its workspace
+    /// without earlier files. A creator that first reads its incoming checkout
+    /// keeps the earlier writes that produced those inputs.
+    pub(super) fn contributors<'a>(
+        &'a self,
+        boundary: usize,
+        mut uses_workspace: impl FnMut(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = (usize, &'a str)> {
+        let first = self.0[..boundary]
+            .iter()
+            .rposition(|visit| visit.established && !visit.needs_incoming)
+            .unwrap_or(0);
+        self.0
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter_map(move |(index, visit)| {
+                (visit.established
+                    || visit
+                        .used_workspace
+                        .unwrap_or_else(|| uses_workspace(&visit.step)))
+                .then_some((index, visit.step.as_str()))
+            })
+    }
+}
+
+#[derive(Copy, Clone, Default, Eq, PartialEq)]
+pub(super) enum VisitEntry {
+    #[default]
+    Selected,
+    Repair,
+    Advance,
+    Chained,
+}
+
+impl VisitEntry {
+    pub(super) fn for_wait(wait: &WaitRecord, target: &str) -> Self {
+        let repair = matches!(
+            wait.kind,
+            super::document::WaitKind::Repair | super::document::WaitKind::Host
+        );
+        let same_stage = wait.step.first().and_then(serde_json::Value::as_str) == Some(target);
+        if same_stage && (repair || wait.step.len() > 1) {
+            Self::Repair
+        } else if repair {
+            // Repair directed to a different stage starts that stage's work afresh.
+            Self::Selected
+        } else {
+            Self::Advance
+        }
+    }
+
+    pub(super) fn selects_existing(self) -> bool {
+        matches!(self, Self::Selected | Self::Repair)
+    }
+}
+
+/// Find where a handover would resume for each way out of the wait.
+pub async fn wait_release(
     workflow: &ResolvedWorkflow,
     wait: &WaitRecord,
-    steps: &BTreeMap<String, StepState<Output>>,
+    history: &StageHistory,
     copy_root: PathBuf,
 ) -> Result<WaitRelease, LocalRunDirectoryError> {
-    let unfinished = steps
-        .iter()
-        .filter(|(_, state)| {
-            !matches!(
-                state,
-                StepState::Succeeded { .. } | StepState::Inherited { .. }
-            )
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    let empty = BTreeSet::new();
-    let partitions = std::iter::once(&wait.then)
-        .chain(&wait.on_hand_back)
-        .map(|target| {
-            partition(
-                &workflow.definition,
-                std::slice::from_ref(target),
-                &unfinished,
-                &empty,
-                &empty,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| LocalRunDirectoryError::WaitRecordInvalid)?;
-
     let definition = workflow.definition.clone();
-    let violations = tokio::task::spawn_blocking(move || {
-        handover_violations(&definition, &partitions, Some(&copy_root))
+    if std::iter::once(&wait.then)
+        .chain(&wait.on_hand_back)
+        .any(|target| !definition.steps.contains_key(target))
+    {
+        return Err(LocalRunDirectoryError::WaitRecordInvalid);
+    }
+    let history = history.clone();
+    let wait = wait.clone();
+    tokio::task::spawn_blocking(move || {
+        let resume_from = |target: &str| {
+            let boundary = history
+                .0
+                .iter()
+                .rposition(|visit| visit.step == target)
+                .filter(|_| VisitEntry::for_wait(&wait, target).selects_existing())
+                .unwrap_or(history.0.len());
+            edge_handover(&definition, target, &history, boundary, Some(&copy_root)).entry
+        };
+        WaitRelease {
+            resumes_from: resume_from(&wait.then),
+            hand_back_resumes_from: wait.on_hand_back.as_deref().map(resume_from),
+        }
     })
     .await
-    .map_err(|_| LocalRunDirectoryError::StateWriteUnavailable)?;
-    let steps = violations
-        .into_iter()
-        .map(|violation| match violation {
-            AdmissionViolation::HandoverExecutionRootRequired { id, child } => {
-                Ok(ExecutionRootStep { id, child })
-            }
-            _ => Err(LocalRunDirectoryError::WaitRecordInvalid),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(WaitRelease {
-        permitted: steps.is_empty(),
-        execution_root_steps: (!steps.is_empty()).then_some(steps),
-    })
+    .map_err(|_| LocalRunDirectoryError::StateWriteUnavailable)
 }
 
-pub(crate) fn handover_violations(
+pub(crate) struct EdgeHandover {
+    pub(crate) start: usize,
+    pub(crate) entry: String,
+    pub(crate) restarted: BTreeSet<String>,
+    pub(crate) requested_uses_execution_root: bool,
+}
+
+/// If a reachable stage or a finalizer needs the execution root, start at the earliest
+/// of the request's last start and the prior root writers' first starts.
+pub(crate) fn edge_handover(
     workflow: &ValidatedWorkflow,
-    partitions: &[Partition],
+    requested: &str,
+    history: &StageHistory,
+    boundary: usize,
     copy_root: Option<&Path>,
-) -> Vec<AdmissionViolation> {
-    let mut pending = partitions
-        .iter()
-        .flat_map(|partition| partition.reexecuted.iter().chain(&partition.revalidated))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let mut visited = BTreeSet::new();
+) -> EdgeHandover {
     let mut children = BTreeMap::new();
-    let mut violations = Vec::new();
-    while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
-            continue;
+    let mut uses_execution_root = |id: &str| {
+        WorkspaceFlow::call(&workflow.steps[id], copy_root, &mut children).needs_incoming
+    };
+    let requested_uses_execution_root = uses_execution_root(requested);
+    let needs_root = stage_needs_incoming(workflow, requested, copy_root);
+    let mut restarted = BTreeSet::new();
+    let mut start = boundary;
+    if needs_root {
+        for (index, id) in history.contributors(boundary, |id| {
+            workflow.steps.contains_key(id) && uses_execution_root(id)
+        }) {
+            if workflow.steps.contains_key(id) {
+                start = start.min(index);
+                restarted.insert(id.to_owned());
+            }
         }
-        let step = &workflow.steps[id];
-        match step {
-            ValidatedStep::Workflow(stage) => {
-                // Later attempts can take a backward edge in this same execution root.
+    }
+    let entry = if start < boundary {
+        &history.0[start].step
+    } else {
+        requested
+    };
+    EdgeHandover {
+        start,
+        entry: entry.to_owned(),
+        restarted,
+        requested_uses_execution_root,
+    }
+}
+
+pub(super) fn reachable_steps<'a>(
+    workflow: &'a ValidatedWorkflow,
+    mut pending: Vec<&'a str>,
+) -> BTreeSet<&'a str> {
+    let mut reached = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if reached.insert(id)
+            && let ValidatedStep::Workflow(stage) = &workflow.steps[id]
+        {
+            // Later attempts can take a backward edge in this same execution root.
+            for target in stage.edges.values() {
+                edge_step_targets(target, &mut pending);
+            }
+        }
+    }
+    reached
+}
+
+/// Include routed steps that can start a later attempt in the same replay root.
+pub(super) fn replay_steps<'a>(
+    workflow: &'a ValidatedWorkflow,
+    partition: &'a Partition,
+    from: &'a [String],
+) -> Vec<&'a str> {
+    let routed = match (&workflow.scheduling, from) {
+        (Scheduling::Edges { .. }, [entry]) => reachable_steps(workflow, vec![entry.as_str()]),
+        _ => BTreeSet::new(),
+    };
+    partition
+        .reexecuted
+        .iter()
+        .chain(&partition.revalidated)
+        .map(String::as_str)
+        .chain(routed)
+        .collect()
+}
+
+/// What a future call can need from its incoming checkout and whether it
+/// establishes its own checkout on every outgoing path. Recorded visits supply
+/// the actual answer once the call has run.
+#[derive(Clone, Copy)]
+struct WorkspaceFlow {
+    needs_incoming: bool,
+    establishes: bool,
+}
+
+impl WorkspaceFlow {
+    const UNKNOWN: Self = Self {
+        needs_incoming: true,
+        establishes: false,
+    };
+
+    fn call(step: &ValidatedStep, tree: Option<&Path>, files: &mut BTreeMap<String, Self>) -> Self {
+        let ValidatedStep::Workflow(stage) = step else {
+            return Self {
+                needs_incoming: inherited_workspace(step) == Some(&StepWorkspace::Starting),
+                establishes: step.common().workspace_use == DeclaredWorkspace::New,
+            };
+        };
+        let Some(tree) = tree else {
+            return Self::UNKNOWN;
+        };
+        if let Some(flow) = files.get(&stage.workflow) {
+            return *flow;
+        }
+        files.insert(stage.workflow.clone(), Self::UNKNOWN);
+        let flow = resolve_workflow_file(tree, &tree.join(&stage.workflow))
+            .map_or(Self::UNKNOWN, |child| {
+                Self::workflow(&child, Some(tree), files)
+            });
+        files.insert(stage.workflow.clone(), flow);
+        flow
+    }
+
+    fn workflow(
+        workflow: &ResolvedWorkflow,
+        tree: Option<&Path>,
+        files: &mut BTreeMap<String, Self>,
+    ) -> Self {
+        let definition = &workflow.definition;
+        let mut flow = match &definition.scheduling {
+            Scheduling::Dataflow => {
+                let needs_incoming = definition
+                    .steps
+                    .values()
+                    .chain(definition.finalizers.values().map(|node| &node.body))
+                    .any(|node| inherited_workspace(node) == Some(&StepWorkspace::Starting));
+                Self {
+                    needs_incoming,
+                    establishes: Self::always_establishes(definition),
+                }
+            }
+            Scheduling::Edges { entry } => Self::route(definition, entry, tree, files),
+        };
+        flow.needs_incoming |= workflow.requires_git_capture();
+        flow
+    }
+
+    fn always_establishes(workflow: &ValidatedWorkflow) -> bool {
+        // Another entry can fail before the creator ever starts.
+        let mut entries = workflow
+            .steps
+            .iter()
+            .filter(|(_, node)| node.common().prerequisites.is_empty());
+        let Some((id, creator)) = entries.next() else {
+            return false;
+        };
+        if entries.next().is_some()
+            || creator.common().condition.is_some()
+            || creator.common().workspace_use != DeclaredWorkspace::New
+        {
+            return false;
+        }
+        let nodes = workflow.steps.keys().chain(workflow.finalizers.keys());
+        workflow.outgoing_workspace(nodes.clone()) == Some(id.as_str())
+            && nodes.filter_map(|node| workflow.node(node)).all(|node| {
+                node.common().workspace_use == DeclaredWorkspace::None
+                    || matches!(&node.common().workspace, StepWorkspace::Established { by } if by == id)
+            })
+    }
+
+    fn route(
+        workflow: &ValidatedWorkflow,
+        entry: &str,
+        tree: Option<&Path>,
+        files: &mut BTreeMap<String, Self>,
+    ) -> Self {
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![entry];
+        let mut needs_incoming = false;
+        let mut forwards_incoming = false;
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(node @ ValidatedStep::Workflow(stage)) = workflow.steps.get(id) else {
+                return Self::UNKNOWN;
+            };
+            let flow = Self::call(node, tree, files);
+            needs_incoming |= flow.needs_incoming;
+            if !flow.establishes || stage.for_each.is_some() {
                 for target in stage.edges.values() {
+                    forwards_incoming |= edge_can_exit(target);
                     edge_step_targets(target, &mut pending);
                 }
-                let paths = copy_root.and_then(|root| {
-                    child_execution_root_steps(root, &stage.workflow, &mut children)
-                });
-                match paths {
-                    Some(paths) => violations.extend(paths.into_iter().map(|child| {
-                        AdmissionViolation::HandoverExecutionRootRequired {
-                            id: id.to_owned(),
-                            child: Some(child),
-                        }
-                    })),
-                    None => violations.push(AdmissionViolation::HandoverExecutionRootRequired {
-                        id: id.to_owned(),
-                        child: None,
-                    }),
-                }
-            }
-            ValidatedStep::Command(_) | ValidatedStep::Agent(_) => {
-                if step.common().workspace == StepWorkspace::Starting {
-                    violations.push(AdmissionViolation::HandoverExecutionRootRequired {
-                        id: id.to_owned(),
-                        child: None,
-                    });
-                }
             }
         }
+        Self {
+            needs_incoming: needs_incoming
+                || (forwards_incoming && finalizers_need_starting_workspace(workflow)),
+            establishes: !forwards_incoming,
+        }
     }
-    sort_violations(&mut violations, workflow);
-    violations
 }
 
-/// Relative step paths in a child that require the execution root. An unreadable child or
-/// a recursive file reference makes the calling workflow step ineligible.
-fn child_execution_root_steps(
-    root: &Path,
-    file: &str,
-    files: &mut BTreeMap<String, Option<Vec<String>>>,
-) -> Option<Vec<String>> {
-    if let Some(paths) = files.get(file) {
-        return paths.clone();
+fn edge_can_exit(target: &ValidatedEdgeTarget) -> bool {
+    match target {
+        ValidatedEdgeTarget::Exit(_) => true,
+        ValidatedEdgeTarget::Limited { else_, .. }
+        | ValidatedEdgeTarget::HostWait { else_, .. } => edge_can_exit(else_),
+        ValidatedEdgeTarget::Wait { then, .. } => edge_can_exit(then),
+        ValidatedEdgeTarget::Step(_) => false,
     }
-    files.insert(file.to_owned(), None);
-    let workflow = resolve_workflow_file(root, &root.join(file))
-        .ok()?
-        .definition;
-    let mut paths = Vec::new();
-    for id in &workflow.presentation_order {
-        let step = &workflow.steps[id];
-        match step {
-            ValidatedStep::Workflow(stage) => {
-                let nested = child_execution_root_steps(root, &stage.workflow, files)?;
-                paths.extend(nested.into_iter().map(|path| format!("{id}.{path}")));
-            }
-            ValidatedStep::Command(_) | ValidatedStep::Agent(_) => {
-                if step.common().workspace == StepWorkspace::Starting {
-                    paths.push(id.clone());
-                }
-            }
+}
+
+pub(super) fn stage_needs_incoming(
+    workflow: &ValidatedWorkflow,
+    entry: &str,
+    tree: Option<&Path>,
+) -> bool {
+    WorkspaceFlow::route(workflow, entry, tree, &mut BTreeMap::new()).needs_incoming
+}
+
+/// The limited routing edges a walk from this entry can take, including in later
+/// attempts. Host waits keep their own budgets.
+pub(super) fn reachable_limited_edges(
+    workflow: &ValidatedWorkflow,
+    entry: &str,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for id in reachable_steps(workflow, vec![entry]) {
+        if let ValidatedStep::Workflow(stage) = &workflow.steps[id] {
+            keys.extend(
+                stage
+                    .edges
+                    .iter()
+                    .filter(|(_, target)| matches!(target, ValidatedEdgeTarget::Limited { .. }))
+                    .map(|(outcome, _)| super::runtime::edge_key(id, outcome)),
+            );
         }
     }
-    files.insert(file.to_owned(), Some(paths.clone()));
-    Some(paths)
+    keys
+}
+
+/// Whether any selected node or an ordinary workflow finalizer uses the shared root.
+pub(super) fn uses_shared_root(
+    workflow: &ValidatedWorkflow,
+    selected: impl IntoIterator<Item = impl AsRef<str>>,
+    copy_root: Option<&Path>,
+) -> bool {
+    let mut children = BTreeMap::new();
+    finalizers_need_starting_workspace(workflow)
+        || selected.into_iter().any(|id| {
+            workflow.steps.get(id.as_ref()).is_some_and(|step| {
+                WorkspaceFlow::call(step, copy_root, &mut children).needs_incoming
+            })
+        })
+}
+
+pub(super) fn uses_git_capture(
+    workflow: &ValidatedWorkflow,
+    selected: impl IntoIterator<Item = impl AsRef<str>>,
+) -> bool {
+    workflow
+        .finalizers
+        .values()
+        .any(|node| super::admission::has_git_output(&node.body))
+        || selected.into_iter().any(|id| {
+            workflow
+                .steps
+                .get(id.as_ref())
+                .is_some_and(super::admission::has_git_output)
+        })
 }
 
 /// Project immutable run values by the replacement declaration, without borrowing
@@ -576,7 +1250,6 @@ pub(crate) fn sort_violations(violations: &mut [AdmissionViolation], workflow: &
                 reference.split('.').nth(1).unwrap_or(""),
                 reference.as_str(),
             ),
-            AdmissionViolation::HandoverExecutionRootRequired { id, .. } => (3, id.as_str(), ""),
         };
         (
             reason,
@@ -619,7 +1292,10 @@ fn check_step_references(step: &ValidatedStep, references: &mut BTreeSet<Resolve
     check_body_references(step, references);
 }
 
-fn check_body_references(step: &ValidatedStep, references: &mut BTreeSet<ResolvedOutputSource>) {
+pub(super) fn check_body_references(
+    step: &ValidatedStep,
+    references: &mut BTreeSet<ResolvedOutputSource>,
+) {
     visit_body_references(step, &mut |sources| {
         references.extend(sources.iter().cloned())
     });
@@ -711,9 +1387,64 @@ pub(crate) fn definition_changed(
     previous: &ResolvedWorkflow,
     id: &str,
 ) -> bool {
+    compare_step_definition(current, previous, id, true)
+}
+
+impl ResolvedWorkflow {
+    /// Whether the child's entry can consume the checkout handed to this call.
+    pub fn needs_incoming_workspace(&self, tree: Option<&Path>) -> bool {
+        WorkspaceFlow::workflow(self, tree, &mut BTreeMap::new()).needs_incoming
+    }
+
+    /// The work dispatched to a child. Its parent can change its routes or map the
+    /// same inputs differently. Dispatch compares the actual mapped values per element.
+    pub fn child_work_matches(&self, previous: &ResolvedWorkflow, id: &str) -> bool {
+        let (Some(ValidatedStep::Workflow(child)), Some(ValidatedStep::Workflow(prior))) = (
+            self.definition.steps.get(id),
+            previous.definition.steps.get(id),
+        ) else {
+            return false;
+        };
+        child.workflow == prior.workflow
+            && self.definition.node_passthrough(id) == previous.definition.node_passthrough(id)
+            && child.child_paths == prior.child_paths
+            && child
+                .child_paths
+                .iter()
+                .all(|path| self.source_bytes(path) == previous.source_bytes(path))
+    }
+}
+
+/// A command's output declarations and schemas govern capture after it runs.
+/// Changing those alone is not evidence the command would write different files.
+fn writer_changed(current: &ResolvedWorkflow, previous: &ResolvedWorkflow, id: &str) -> bool {
+    compare_step_definition(current, previous, id, false)
+}
+
+fn compare_step_definition(
+    current: &ResolvedWorkflow,
+    previous: &ResolvedWorkflow,
+    id: &str,
+    include_command_outputs: bool,
+) -> bool {
     let current_step = current.definition.steps.get(id);
     let previous_step = previous.definition.steps.get(id);
-    if current_step != previous_step
+    let ignore_outputs =
+        !include_command_outputs && matches!(current_step, Some(ValidatedStep::Command(_)));
+    let step_changed = current_step != previous_step
+        && !(ignore_outputs
+            && previous_step
+                .zip(current_step)
+                .is_some_and(|(previous, current)| {
+                    let mut previous = previous.clone();
+                    previous
+                        .common_mut()
+                        .outputs
+                        .clone_from(&current.common().outputs);
+                    &previous == current
+                }));
+    if step_changed
+        || current.definition.node_passthrough(id) != previous.definition.node_passthrough(id)
         || current.definition.recoveries.get(id) != previous.definition.recoveries.get(id)
     {
         return true;
@@ -722,13 +1453,14 @@ pub(crate) fn definition_changed(
         return true;
     };
     let mut paths = BTreeSet::new();
-    let common = step.common();
-    for output in common.outputs.values() {
-        match &output.definition {
-            Output::JsonPath { schema, .. } | Output::JsonAgentResult { schema } => {
-                paths.insert(schema.as_str());
+    if !ignore_outputs {
+        for output in step.common().outputs.values() {
+            match &output.definition {
+                Output::JsonPath { schema, .. } | Output::JsonAgentResult { schema } => {
+                    paths.insert(schema.as_str());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if let Some(Some(super::validated::ValidatedStepRecovery {
@@ -738,8 +1470,8 @@ pub(crate) fn definition_changed(
     {
         paths.insert(prompt.as_str());
     }
-    if let ValidatedStep::Workflow(workflow) = step {
-        paths.extend(workflow.child_paths.iter().map(String::as_str));
+    if matches!(step, ValidatedStep::Workflow(_)) && !current.child_work_matches(previous, id) {
+        return true;
     }
     if let ValidatedStep::Agent(agent) = step {
         paths.insert(agent.agent.system_prompt.as_str());
@@ -782,6 +1514,40 @@ fn same_output_contract(current: &Output, previous: &Output) -> bool {
 mod tests {
     use super::*;
 
+    fn partition(
+        workflow: &ValidatedWorkflow,
+        from: &[String],
+        unfinished: &BTreeSet<String>,
+        unavailable: &BTreeSet<String>,
+        reusable: &BTreeSet<String>,
+    ) -> Result<Partition, Vec<String>> {
+        super::partition(
+            workflow,
+            from,
+            unfinished,
+            unavailable,
+            reusable,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+    }
+
+    fn stage_history<'a>(starts: impl IntoIterator<Item = (&'a str, StepStart)>) -> StageHistory {
+        let mut starts = starts.into_iter().collect::<Vec<_>>();
+        starts.sort_by_key(|(_, start)| *start);
+        StageHistory(
+            starts
+                .into_iter()
+                .map(|(id, _)| ReachedStage {
+                    step: id.to_owned(),
+                    used_workspace: None,
+                    established: false,
+                    needs_incoming: true,
+                })
+                .collect(),
+        )
+    }
+
     const WORKSPACE_STEPS: &str = r#"schemaVersion: 1
 steps:
   candidate: {kind: cmd, workspace: new, command: {argv: ["true"]}}
@@ -789,6 +1555,19 @@ steps:
   edit: {kind: cmd, dependsOn: [checkBase], command: {argv: ["true"]}}
   checkEdit: {kind: cmd, workspace: read, dependsOn: [edit], command: {argv: ["true"]}}
   publish: {kind: cmd, dependsOn: [checkEdit], command: {argv: ["true"]}}
+"#;
+
+    const STARTING_WORKSPACE: &str = r#"schemaVersion: 1
+steps:
+  prepare: {kind: cmd, command: {argv: ["true"]}}
+  test: {kind: cmd, dependsOn: [prepare], command: {argv: ["true"]}}
+"#;
+
+    const NEW_WORKSPACE: &str = r#"schemaVersion: 1
+steps:
+  checkout: {kind: cmd, workspace: new, command: {argv: ["true"]}}
+  edit: {kind: cmd, dependsOn: [checkout], command: {argv: ["true"]}}
+  test: {kind: cmd, dependsOn: [edit], command: {argv: ["true"]}}
 "#;
 
     #[test]
@@ -816,18 +1595,10 @@ steps:
         let selected = select(WORKSPACE_STEPS, "publish", &["candidate"], None);
         assert_eq!(
             selected.reexecuted,
-            ["candidate", "edit", "checkEdit", "publish"]
+            ["candidate", "checkBase", "edit", "checkEdit", "publish"]
         );
-        assert_eq!(selected.revalidated, ["checkBase"]);
+        assert!(selected.revalidated.is_empty());
         assert_eq!(selected.rebuilt, ["candidate"]);
-        let unfit = select(
-            WORKSPACE_STEPS,
-            "publish",
-            &["candidate"],
-            Some("checkBase"),
-        );
-        assert!(unfit.revalidated.is_empty());
-        assert!(unfit.reexecuted.iter().any(|id| id == "checkBase"));
 
         let steps = r#"schemaVersion: 1
 steps:
@@ -841,8 +1612,11 @@ steps:
   inspect: {kind: cmd, workspace: none, condition: {disposition: {node: plan, is: succeeded}}, command: {argv: ["true"]}}
 "#;
         let selected = select(steps, "plan", &[], None);
-        assert_eq!(selected.reexecuted, ["plan", "inspect"]);
-        assert_eq!(selected.revalidated, ["notify", "candidate", "edit"]);
+        assert_eq!(selected.reexecuted, ["plan", "candidate", "edit"]);
+        assert_eq!(selected.revalidated, ["notify", "inspect"]);
+        let unfit = select(steps, "plan", &[], Some("notify"));
+        assert_eq!(unfit.revalidated, ["inspect"]);
+        assert!(unfit.reexecuted.iter().any(|id| id == "notify"));
 
         let unmarked = WORKSPACE_STEPS
             .replace("workspace: new, ", "")
@@ -855,50 +1629,163 @@ steps:
         }
     }
 
-    // SC-HANDOVER-1, SC-HANDOVER-7
     #[test]
-    fn handover_judges_the_resolved_workspaces_of_steps_the_attempt_can_run() {
-        let judge = |steps: &str, lost: &[&str]| {
-            let workflow =
-                super::super::validation::validate(super::super::decode(steps.as_bytes()).unwrap())
-                    .unwrap();
+    fn handover_widens_the_selection_only_when_it_uses_the_execution_root() {
+        let none = STARTING_WORKSPACE.replace("dependsOn:", "workspace: none, dependsOn:");
+        let from = ["test".to_owned()];
+        for (steps, started, lost, expected) in [
+            (
+                STARTING_WORKSPACE,
+                "prepare",
+                None,
+                &["prepare", "test"][..],
+            ),
+            (&none, "prepare", None, &["test"][..]),
+            (NEW_WORKSPACE, "edit", Some("checkout"), &["test"][..]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("workflow.yaml");
+            std::fs::write(&path, steps).unwrap();
+            let workflow = resolve_workflow_file(root.path(), &path).unwrap();
+            let unavailable = lost.map(str::to_owned).into_iter().collect();
             let selected = partition(
-                &workflow,
-                &["test".to_owned()],
+                &workflow.definition,
+                &from,
                 &BTreeSet::new(),
-                &lost.iter().map(|id| (*id).to_owned()).collect(),
+                &unavailable,
                 &BTreeSet::new(),
             )
             .unwrap();
-            handover_violations(&workflow, &[selected], None)
-        };
-        let rebuilt = r#"schemaVersion: 1
-steps:
-  checkout: {kind: cmd, workspace: new, command: {argv: ["true"]}}
-  edit: {kind: cmd, dependsOn: [checkout], command: {argv: ["true"]}}
-  test: {kind: cmd, dependsOn: [edit], command: {argv: ["true"]}}
-"#;
-        assert!(judge(rebuilt, &["checkout"]).is_empty());
-
-        let starting = r#"schemaVersion: 1
-steps:
-  prepare: {kind: cmd, command: {argv: ["true"]}}
-  test: {kind: cmd, dependsOn: [prepare], command: {argv: ["true"]}}
-"#;
-        assert_eq!(
-            judge(starting, &[]),
-            [AdmissionViolation::HandoverExecutionRootRequired {
-                id: "test".to_owned(),
-                child: None,
-            }]
-        );
-        let none = starting.replace("dependsOn:", "workspace: none, dependsOn:");
-        assert!(judge(&none, &[]).is_empty());
+            let mut history = StepStartHistory::default();
+            history.record(
+                started,
+                StepTiming {
+                    verified: false,
+                    start: (1, OffsetDateTime::UNIX_EPOCH),
+                    settled_at: None,
+                },
+                &workflow.definition.steps[started],
+                1,
+                false,
+            );
+            assert_eq!(
+                history
+                    .dataflow_workspace_replay(
+                        &workflow,
+                        &selected,
+                        &unavailable,
+                        &WorkspaceEntry::RebuildDataflow,
+                        true,
+                    )
+                    .roots,
+                expected
+            );
+        }
     }
 
-    // SC-HANDOVER-1, SC-HANDOVER-7
     #[test]
-    fn handover_judges_children_reached_by_a_backward_edge() {
+    fn continuation_replay_orders_only_comparable_workspace_starts() {
+        let definition = |depends_on: &str| {
+            let source = format!(
+                r#"schemaVersion: 1
+steps:
+  write: {{kind: cmd, command: {{argv: ["true"]}}{depends_on}}}
+  read: {{kind: cmd, workspace: read, command: {{argv: ["true"]}}}}
+"#
+            );
+            super::super::validation::validate(super::super::decode(source.as_bytes()).unwrap())
+                .unwrap()
+        };
+        let original = definition("");
+        let replacement = definition(", dependsOn: [read]");
+        let selected = BTreeSet::from(["read", "write"]);
+        let start = |second| OffsetDateTime::from_unix_timestamp(second).unwrap();
+        let timing = |attempt, started, settled: Option<i64>| StepTiming {
+            verified: false,
+            start: (attempt, start(started)),
+            settled_at: settled.map(start),
+        };
+        let same_root = BTreeMap::from([(1, 1), (2, 1)]);
+        let different_roots = BTreeMap::from([(1, 1), (2, 2)]);
+        let write_first = Some(("write", "read"));
+        let read_first = Some(("read", "write"));
+        let writer = timing(1, 1, None);
+        let reader = timing(1, 3, None);
+        let later_reader = timing(2, 3, None);
+        let settled_writer = timing(1, 1, Some(2));
+        let judge = |write: StepTiming,
+                     read: StepTiming,
+                     workflow: &ValidatedWorkflow,
+                     roots: &BTreeMap<u64, u64>,
+                     serial,
+                     expected: Option<(&str, &str)>| {
+            let mut recorded = StepStartHistory::default();
+            recorded.record(
+                "write",
+                write,
+                &original.steps["write"],
+                roots[&write.start.0],
+                false,
+            );
+            recorded.record(
+                "read",
+                read,
+                &original.steps["read"],
+                roots[&read.start.0],
+                false,
+            );
+            let actual = recorded.workspace_replay_order(workflow, &selected, serial);
+            let expected = expected
+                .map(|(earlier, later)| (later.to_owned(), vec![earlier.to_owned()]))
+                .into_iter()
+                .collect();
+            assert_eq!(actual, expected);
+        };
+        let same_attempt = |write, read, serial, expected| {
+            judge(write, read, &original, &same_root, serial, expected);
+        };
+        let verified_reader = StepTiming {
+            verified: true,
+            ..timing(1, 1, Some(1))
+        };
+        same_attempt(writer, verified_reader, false, read_first);
+        same_attempt(writer, timing(1, 1, None), true, None);
+        same_attempt(writer, reader, true, write_first);
+        same_attempt(writer, reader, false, None);
+        same_attempt(settled_writer, reader, false, write_first);
+        same_attempt(timing(1, 3, None), timing(1, 1, Some(2)), false, read_first);
+        same_attempt(timing(1, 1, Some(4)), reader, false, None);
+        // One commit settles the writer and starts the reader that waited for its slot.
+        same_attempt(timing(1, 1, Some(3)), reader, false, write_first);
+        same_attempt(timing(1, 1, Some(0)), reader, false, None);
+        judge(
+            writer,
+            later_reader,
+            &original,
+            &same_root,
+            false,
+            write_first,
+        );
+        judge(
+            writer,
+            later_reader,
+            &original,
+            &different_roots,
+            true,
+            None,
+        );
+        judge(
+            settled_writer,
+            reader,
+            &replacement,
+            &same_root,
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn edge_handover_starts_at_the_first_stage_that_used_the_execution_root() {
         let copy = tempfile::tempdir().unwrap();
         let root = copy.path();
         std::fs::write(
@@ -906,7 +1793,8 @@ steps:
             r#"schemaVersion: 1
 steps:
   design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
-  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.succeeded, failed: design}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: review, failed: exit.failed}}
+  review: {kind: workflow, workflow: review.yaml, on: {succeeded: exit.succeeded, failed: build}}
 "#,
         )
         .unwrap();
@@ -914,32 +1802,129 @@ steps:
 steps:
   prepare: {kind: cmd, command: {argv: ["true"]}}
 "#;
-        std::fs::write(root.join("design.yaml"), child).unwrap();
-        std::fs::write(
-            root.join("build.yaml"),
-            child.replace("kind: cmd", "kind: cmd, workspace: new"),
-        )
-        .unwrap();
+        let declared = child.replace("kind: cmd", "kind: cmd, workspace: none");
+        for stage in ["design", "build", "review"] {
+            std::fs::write(root.join(format!("{stage}.yaml")), child).unwrap();
+        }
         let workflow =
             super::super::resolution::resolve_workflow_file(root, &root.join("root.yaml"))
                 .unwrap()
                 .definition;
-        let selected = partition(
-            &workflow,
-            &["build".to_owned()],
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        assert_eq!(selected.inherited, ["design"]);
-        assert_eq!(
-            handover_violations(&workflow, &[selected], Some(root)),
-            [AdmissionViolation::HandoverExecutionRootRequired {
-                id: "design".to_owned(),
-                child: Some("prepare".to_owned()),
-            }]
+        let start = |second| OffsetDateTime::from_unix_timestamp(second).unwrap();
+        let design = [("design", (1, start(1)))];
+        let built = [design[0], ("build", (1, start(2)))];
+        let reviewed = [built[0], built[1], ("review", (1, start(3)))];
+        let judge = |requested: &str,
+                     declared_stages: &[&str],
+                     unreadable: Option<&str>,
+                     started: &[(&str, (u64, OffsetDateTime))],
+                     expected: &str,
+                     replayed: &[&str]| {
+            for stage in ["design", "build", "review"] {
+                let file = root.join(format!("{stage}.yaml"));
+                let source = if unreadable == Some(stage) {
+                    "malformed"
+                } else if declared_stages.contains(&stage) {
+                    &declared
+                } else {
+                    child
+                };
+                std::fs::write(file, source).unwrap();
+            }
+            let history = stage_history(started.iter().copied());
+            let boundary = history
+                .0
+                .iter()
+                .rposition(|visit| visit.step == requested)
+                .unwrap_or(history.0.len());
+            let EdgeHandover {
+                entry, restarted, ..
+            } = edge_handover(&workflow, requested, &history, boundary, Some(root));
+            assert_eq!(entry, expected, "{requested} with {declared_stages:?}");
+            assert_eq!(
+                restarted,
+                replayed.iter().map(|id| (*id).to_owned()).collect()
+            );
+            if requested == "review" && expected == "build" {
+                let selected = partition(
+                    &workflow,
+                    &[entry],
+                    &restarted,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )
+                .unwrap();
+                assert_eq!(selected.reexecuted, ["build", "review"]);
+                assert_eq!(selected.inherited, ["design"]);
+            }
+        };
+        judge("build", &[], None, &design, "design", &["design"]);
+        judge("build", &["design"], None, &design, "build", &[]);
+        judge("review", &["design"], None, &built, "build", &["build"]);
+        judge(
+            "review",
+            &["design", "review"],
+            None,
+            &built,
+            "build",
+            &["build"],
         );
+        for requested in ["design", "build", "review"] {
+            judge(
+                requested,
+                &["design", "build", "review"],
+                None,
+                &reviewed,
+                requested,
+                &[],
+            );
+        }
+        judge("build", &["build"], None, &design, "design", &["design"]);
+        judge(
+            "build",
+            &["design", "review"],
+            Some("build"),
+            &built,
+            "build",
+            &["build"],
+        );
+        judge(
+            "build",
+            &["build", "review"],
+            Some("build"),
+            &design,
+            "design",
+            &["design"],
+        );
+        judge(
+            "build",
+            &[],
+            None,
+            &[("design", (2, start(1))), built[1]],
+            "build",
+            &["build", "design"],
+        );
+        judge(
+            "review",
+            &["design"],
+            None,
+            &reviewed,
+            "build",
+            &["build", "review"],
+        );
+        let revisited = [built[0], built[1], ("design", (2, start(1)))];
+        judge("design", &["design"], None, &revisited, "build", &["build"]);
+        judge(
+            "design",
+            &[],
+            None,
+            &revisited,
+            "design",
+            &["build", "design"],
+        );
+        let selection = edge_handover(&workflow, "build", &stage_history(design), 1, None);
+        assert_eq!(selection.entry, "design");
+        assert!(selection.requested_uses_execution_root);
     }
 
     #[tokio::test]
@@ -951,7 +1936,7 @@ steps:
             r#"schemaVersion: 1
 steps:
   fix: {kind: workflow, workflow: fix.yaml, on: {succeeded: review, failed: exit.failed}}
-  review: {kind: workflow, workflow: rebuilt.yaml, on: {succeeded: {wait: approval, runner: release, then: merge, onHandBack: fix}, failed: exit.failed}}
+  review: {kind: workflow, workflow: rebuilt.yaml, on: {succeeded: {wait: approval, runner: release, then: merge, onHandBack: review}, failed: fix}}
   merge: {kind: workflow, workflow: rebuilt.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
 "#,
         )
@@ -963,12 +1948,62 @@ steps:
         std::fs::write(root.join("fix.yaml"), child).unwrap();
         std::fs::write(
             root.join("rebuilt.yaml"),
-            child.replace("kind: cmd", "kind: cmd, workspace: new"),
+            child.replace("kind: cmd", "kind: cmd, workspace: none"),
         )
         .unwrap();
         let workflow = resolve_workflow_file(root, &root.join("root.yaml")).unwrap();
-        // `fix` and `review` succeeded before the wait, so only a hand-back runs `fix` again.
-        let steps = BTreeMap::from([("merge".to_owned(), StepState::<()>::Pending)]);
+        let starts = stage_history([("fix", (1, OffsetDateTime::UNIX_EPOCH))]);
+        let wait = WaitRecord {
+            kind: super::super::document::WaitKind::Approval,
+            since: "2026-11-08T08:00:00Z".to_owned(),
+            step: vec![serde_json::Value::String("review".to_owned())],
+            then: "merge".to_owned(),
+            on_hand_back: Some("review".to_owned()),
+            nested_then: None,
+            rule: super::super::wait::derive_rule(super::super::document::WaitKind::Approval, true)
+                .unwrap(),
+            payload: serde_json::Map::new(),
+            release: None,
+        };
+        assert_eq!(
+            wait_release(&workflow, &wait, &starts, root.to_owned())
+                .await
+                .unwrap(),
+            WaitRelease {
+                resumes_from: "merge".to_owned(),
+                hand_back_resumes_from: Some("fix".to_owned()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_wait_records_where_a_handover_resumes() {
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path();
+        let parent = r#"schemaVersion: 1
+steps:
+  fix: {kind: workflow, workflow: fix.yaml, on: {succeeded: review, failed: exit.failed}}
+  review: {kind: workflow, workflow: rebuilt.yaml, on: {succeeded: {wait: approval, runner: release, then: merge, onHandBack: fix}, failed: exit.failed}}
+  merge: {kind: workflow, workflow: merge.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#;
+        let child = r#"schemaVersion: 1
+steps:
+  prepare: {kind: cmd, command: {argv: ["true"]}}
+"#;
+        let rebuilt = child.replace("kind: cmd", "kind: cmd, workspace: new");
+        std::fs::write(root.join("root.yaml"), parent).unwrap();
+        std::fs::write(root.join("fix.yaml"), child).unwrap();
+        std::fs::write(root.join("rebuilt.yaml"), &rebuilt).unwrap();
+        std::fs::write(root.join("merge.yaml"), child).unwrap();
+        let workflow = resolve_workflow_file(root, &root.join("root.yaml")).unwrap();
+        let starts = stage_history(["fix", "review"].into_iter().zip([1, 2]).map(
+            |(step, second)| {
+                (
+                    step,
+                    (1, OffsetDateTime::from_unix_timestamp(second).unwrap()),
+                )
+            },
+        ));
         let mut wait = WaitRecord {
             kind: super::super::document::WaitKind::Approval,
             since: "2026-11-08T08:00:00Z".to_owned(),
@@ -981,26 +2016,69 @@ steps:
             payload: serde_json::Map::new(),
             release: None,
         };
+        let release = wait_release(&workflow, &wait, &starts, root.to_owned())
+            .await
+            .unwrap();
         assert_eq!(
-            wait_release(&workflow, &wait, &steps, root.to_owned())
-                .await
-                .unwrap(),
-            WaitRelease {
-                permitted: true,
-                execution_root_steps: None,
-            }
+            serde_json::to_value(release).unwrap(),
+            serde_json::json!({"resumesFrom": "fix"})
+        );
+        std::fs::write(root.join("merge.yaml"), rebuilt).unwrap();
+        let release = wait_release(&workflow, &wait, &starts, root.to_owned())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(release).unwrap(),
+            serde_json::json!({"resumesFrom": "merge"})
         );
         wait.on_hand_back = Some("fix".to_owned());
+        let release = wait_release(&workflow, &wait, &starts, root.to_owned())
+            .await
+            .unwrap();
         assert_eq!(
-            wait_release(&workflow, &wait, &steps, root.to_owned())
+            serde_json::to_value(release).unwrap(),
+            serde_json::json!({"resumesFrom": "merge", "handBackResumesFrom": "fix"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dataflow_credential_wait_release_resumes_from_its_waiting_step() {
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path();
+        let file = root.join("root.yaml");
+        std::fs::write(
+            &file,
+            r#"schemaVersion: 1
+steps:
+  build: {kind: cmd, workspace: new, command: {argv: ["true"]}}
+  audit: {kind: cmd, command: {argv: ["true"]}}
+"#,
+        )
+        .unwrap();
+        let workflow = resolve_workflow_file(root, &file).unwrap();
+        let kind = super::super::document::WaitKind::Credential;
+        let wait = WaitRecord {
+            kind,
+            since: "2026-11-08T08:00:00Z".to_owned(),
+            step: vec![serde_json::json!("build")],
+            then: "build".to_owned(),
+            on_hand_back: None,
+            nested_then: None,
+            rule: super::super::wait::derive_rule(kind, false).unwrap(),
+            payload: serde_json::from_value(serde_json::json!({
+                "credential": {"provider": "linear", "reason": "missing", "repairers": ["member"]}
+            }))
+            .unwrap(),
+            release: None,
+        };
+        // A dataflow run records no stage visits, so another runner resumes at the wait's step.
+        assert_eq!(
+            wait_release(&workflow, &wait, &StageHistory::default(), root.to_owned())
                 .await
                 .unwrap(),
             WaitRelease {
-                permitted: false,
-                execution_root_steps: Some(vec![ExecutionRootStep {
-                    id: "fix".to_owned(),
-                    child: Some("prepare".to_owned()),
-                }]),
+                resumes_from: "build".to_owned(),
+                hand_back_resumes_from: None,
             }
         );
     }
@@ -1142,6 +2220,7 @@ steps:
             inputs: BTreeMap::new(),
             nesting: super::super::validation::ChildNesting::Stage,
             has_root_blocks: false,
+            environment_passthrough: BTreeSet::new(),
             paths: BTreeSet::new(),
         };
         let children = BTreeMap::from([
@@ -1203,6 +2282,7 @@ steps:
             inputs: BTreeMap::new(),
             nesting: super::super::validation::ChildNesting::Stage,
             has_root_blocks: false,
+            environment_passthrough: BTreeSet::new(),
             paths: BTreeSet::new(),
         };
         let children = BTreeMap::from([
@@ -1262,6 +2342,7 @@ steps:
                     .collect(),
                 nesting: super::super::validation::ChildNesting::Stage,
                 has_root_blocks: false,
+                environment_passthrough: BTreeSet::new(),
                 paths: BTreeSet::new(),
             }
         };
@@ -1321,6 +2402,7 @@ steps:
             inputs: BTreeMap::new(),
             nesting: super::super::validation::ChildNesting::Stage,
             has_root_blocks: false,
+            environment_passthrough: BTreeSet::new(),
             paths: BTreeSet::new(),
         };
         let children = BTreeMap::from([

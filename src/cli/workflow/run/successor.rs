@@ -569,7 +569,7 @@ async fn precheck(
                 execution_root.unwrap_or_else(|| pending.prior_execution_root().to_owned());
             let restarted_element = RestartedElement::of(&predecessor.wait, &from);
             (
-                vec![from.clone()],
+                vec![vec![from.clone()]],
                 Next::Continue {
                     from,
                     execution_root,
@@ -607,8 +607,8 @@ async fn precheck(
                         .render_successor_refusals(&misses, &predecessor.record.id),
                 ));
             }
-            let starts = std::iter::once(wait.then.clone())
-                .chain(wait.on_hand_back.clone())
+            let starts = std::iter::once(pending.wait_restart(&wait.then))
+                .chain(wait.on_hand_back.clone().map(|step| vec![step]))
                 .collect();
             (starts, Next::Report { wait })
         }
@@ -625,10 +625,9 @@ async fn precheck(
     for from in &starts {
         let candidate = ContinuationCandidate {
             workflow: &workflow,
-            from: std::slice::from_ref(from),
+            from,
             inputs: inputs.clone(),
             execution_root: execution_root.clone(),
-            handover: false,
             tree: Some(tree.clone()),
         };
         match admit_continuation(pending, candidate, cancellation, (config, leaf)).await {

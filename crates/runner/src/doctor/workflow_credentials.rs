@@ -19,8 +19,7 @@ use useful_execution::{
 
 use super::git::origin_remote_host;
 
-/// A provider, harness or declared token service whose credential a workflow needs, in report
-/// order.
+/// A provider or harness whose credential a workflow needs, in report order.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CredentialKind {
     Github,
@@ -28,24 +27,16 @@ pub enum CredentialKind {
     Linear,
     ClaudeCode,
     Codex,
-    /// A token service, which only a declared integration calls for.
-    Mergify,
-    /// A token service, which only a declared integration calls for.
-    Buildkite,
-    /// A token service, which only a declared integration calls for.
-    Cloudflare,
 }
 
 impl CredentialKind {
     /// Every kind, in report order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 5] = [
         Self::Github,
         Self::Gitlab,
         Self::Linear,
         Self::ClaudeCode,
         Self::Codex,
-        Self::Mergify,
-        Self::Buildkite,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -55,9 +46,6 @@ impl CredentialKind {
             Self::Linear => "linear",
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
-            Self::Mergify => "mergify",
-            Self::Buildkite => "buildkite",
-            Self::Cloudflare => "cloudflare",
         }
     }
 
@@ -69,28 +57,16 @@ impl CredentialKind {
             Self::Linear => "Linear",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
-            Self::Mergify => "Mergify",
-            Self::Buildkite => "Buildkite",
-            Self::Cloudflare => "Cloudflare",
         }
     }
 
     /// Whether Cloud holds the organization's connections for this kind; a harness is
-    /// signed in on the runner host, which nothing reads, and nothing about a token service
-    /// is verified.
+    /// signed in on the runner host, which nothing reads.
     const fn held_by_cloud(self) -> bool {
         match self {
             Self::Github | Self::Gitlab | Self::Linear => true,
-            Self::ClaudeCode | Self::Codex | Self::Mergify | Self::Buildkite | Self::Cloudflare => {
-                false
-            }
+            Self::ClaudeCode | Self::Codex => false,
         }
-    }
-
-    /// Whether the kind is a token service, which a declared integration alone calls
-    /// for.
-    pub const fn is_token_service(self) -> bool {
-        matches!(self, Self::Mergify | Self::Buildkite | Self::Cloudflare)
     }
 
     /// The kind a declared integration's provider id names.
@@ -101,9 +77,6 @@ impl CredentialKind {
             IntegrationProvider::Linear => Self::Linear,
             IntegrationProvider::ClaudeCode => Self::ClaudeCode,
             IntegrationProvider::Codex => Self::Codex,
-            IntegrationProvider::Mergify => Self::Mergify,
-            IntegrationProvider::Buildkite => Self::Buildkite,
-            IntegrationProvider::Cloudflare => Self::Cloudflare,
         }
     }
 
@@ -125,9 +98,6 @@ impl CredentialKind {
             Self::Linear => IntegrationProvider::Linear,
             Self::ClaudeCode => IntegrationProvider::ClaudeCode,
             Self::Codex => IntegrationProvider::Codex,
-            Self::Mergify => IntegrationProvider::Mergify,
-            Self::Buildkite => IntegrationProvider::Buildkite,
-            Self::Cloudflare => IntegrationProvider::Cloudflare,
         }
     }
 
@@ -236,6 +206,8 @@ pub enum OriginDeclaration {
     /// A named file's `requires.integrations` entry; `name` is the provider id as written. First,
     /// so a file's declared integration sorts before its other origins.
     Integration,
+    /// A named file's `requires.secrets` entry; `name` is the secret key.
+    RequiredSecret,
     /// An agent node's profile selects a harness; `name` is the profile.
     AgentProfile,
     /// A root `environmentPassthrough` name; `name` is the variable.
@@ -277,6 +249,7 @@ impl DeclarationKind for OriginDeclaration {
     fn as_str(self) -> &'static str {
         match self {
             Self::Integration => "integration",
+            Self::RequiredSecret => "required_secret",
             Self::AgentProfile => "agent_profile",
             Self::ForwardedVariable => "forwarded_variable",
             Self::Binding => "binding",
@@ -358,9 +331,7 @@ impl CredentialRequirement {
     }
 
     /// What the operator can do about the requirement, for `organization` and `project`
-    /// when they were named. It names commands, never a credential; for a token service it
-    /// names the variable a step reads the token from and the commands that connect the
-    /// service and authorize a runner for it.
+    /// when they were named. It names commands, never a credential.
     pub fn next_action(&self, organization: Option<&str>, project: Option<&str>) -> String {
         // The organization option of a `useful org credential` command, which acts in the
         // organization in effect when none was named.
@@ -395,13 +366,6 @@ impl CredentialRequirement {
             CredentialKind::Linear => format!(
                 "Reauthorize the Linear integration with useful org credential reconnect CREDENTIAL{org_option}; {list} shows its ID."
             ),
-            CredentialKind::Mergify | CredentialKind::Buildkite | CredentialKind::Cloudflare => {
-                let id = self.kind.as_str();
-                return format!(
-                    "Nothing verifies the {title} token; a step reads it from {} when the runner offers one. Connect your own with useful account credential connect {id} and authorize a runner for it with useful account credential authorize {id} --runner RUNNER --yes, or the organization's with useful org credential connect {id}{org_option} and useful org credential authorize {id} --runner RUNNER{org_option} --yes.",
-                    self.kind.integration().environment_names()[0]
-                );
-            }
             CredentialKind::ClaudeCode | CredentialKind::Codex => {
                 let key_action = self.kind.key_service().map_or_else(String::new, |service| {
                     format!(" A workflow that declares {} under requires.integrations can also use an API key: connect one with useful account credential connect {service} and authorize it with useful account credential authorize {service} --runner RUNNER --yes.", self.kind.as_str())
@@ -419,8 +383,7 @@ impl CredentialRequirement {
             // A runner uses the GitHub App installation only through an integration
             // authorization.
             ReadinessCode::RunnerUnverified if self.kind == CredentialKind::Github => format!(
-                "Cloud holds a ready {title} integration. A runner uses it only for runs covered by an integration authorization. Authorize the runner with useful org credential authorize github --runner RUNNER --project {}{org_option} --yes.",
-                project.unwrap_or("PROJECT")
+                "Cloud holds a ready {title} integration. A runner uses it only for runs covered by an integration authorization. Authorize the runner with useful org credential authorize github --runner RUNNER{org_option} --yes."
             ),
             ReadinessCode::RunnerUnverified => format!(
                 "Cloud holds a ready {title} integration and issues its credential to a runner only for a run."
@@ -557,6 +520,8 @@ pub struct DerivedCredentials {
     pub inferred: WorkflowCredentials,
     pub reported: WorkflowCredentials,
     pub differences: Option<Vec<IntegrationDifference>>,
+    /// The named workflows' required secret keys and where each was declared.
+    pub required_secrets: BTreeMap<String, Vec<CredentialOrigin>>,
     /// The named files that declare a Slack block, in source-root-relative path order.
     pub slack: Vec<SlackDeclaration>,
 }
@@ -622,8 +587,7 @@ impl Named {
     }
 
     /// Where its integrations and a reading of the files it covers and the repository disagree,
-    /// in kind order. The reading's unknown entries are not differences, and a declared token
-    /// service, which no reading derives, is compared with nothing.
+    /// in kind order. The reading's unknown entries are not differences.
     fn differences(
         &self,
         resolved: &BTreeMap<String, ResolvedWorkflow>,
@@ -640,9 +604,6 @@ impl Named {
         let mut differences = Vec::new();
         for provider in &self.integrations {
             let kind = CredentialKind::of_integration(*provider);
-            if kind.is_token_service() {
-                continue;
-            }
             if inferred.remove(&kind).is_none() {
                 differences.push(self.difference(
                     Difference::DeclaredNotInferred,
@@ -734,10 +695,34 @@ fn derive(
 ) -> Result<(DerivedCredentials, BTreeSet<String>), ResolutionFailure> {
     let mut resolved = BTreeMap::new();
     let mut named = Vec::new();
+    let mut required_secrets = BTreeMap::<String, BTreeSet<_>>::new();
     for workflow_file in workflow_files {
         let workflow = resolve_workflow_file(source_root, workflow_file)?;
         let path = workflow.source.workflow_path.clone();
-        let integrations = declared_integrations(&workflow);
+        let requires = workflow
+            .definition
+            .root
+            .as_ref()
+            .and_then(|root| root.requires.as_ref());
+        let integrations = requires
+            .into_iter()
+            .flat_map(|requires| requires.integrations.keys().copied())
+            .collect();
+        if let Some(requires) = requires {
+            // The effective root requirement keeps every validated key. The choice of side
+            // only matters at delivery.
+            for key in requires.secrets.keys() {
+                required_secrets
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(declaration_at(
+                        &path,
+                        OriginDeclaration::RequiredSecret,
+                        None,
+                        Some(key),
+                    ));
+            }
+        }
         let children = child_workflow_paths(&workflow);
         resolved.insert(path.clone(), workflow);
         let mut covers = BTreeSet::from([path.clone()]);
@@ -840,22 +825,14 @@ fn derive(
             inferred: inference.finish(workflows.clone()),
             reported: report.finish(workflows),
             differences,
+            required_secrets: required_secrets
+                .into_iter()
+                .map(|(key, origins)| (key, in_report_order(origins)))
+                .collect(),
             slack,
         },
         forwarded,
     ))
-}
-
-/// The provider ids a file's `requires.integrations` names; the override of a stage file is
-/// held in its root blocks as a root's declaration is.
-fn declared_integrations(workflow: &ResolvedWorkflow) -> BTreeSet<IntegrationProvider> {
-    workflow
-        .definition
-        .root
-        .as_ref()
-        .and_then(|root| root.requires.as_ref())
-        .map(|requires| requires.integrations.keys().copied().collect())
-        .unwrap_or_default()
 }
 
 fn child_workflow_paths(workflow: &ResolvedWorkflow) -> BTreeSet<String> {
@@ -1895,99 +1872,16 @@ slack:
     }
 
     #[test]
-    fn a_declared_token_service_is_an_unverified_requirement_nothing_infers() {
-        let declaring = PLAIN.replacen(
-            "schemaVersion: 1\n",
-            "schemaVersion: 1\nrequires:\n  integrations:\n    linear: {}\n    buildkite: {}\n    mergify: {}\n",
-            1,
-        );
-
-        let derived = derive_files(&[("main.yaml", &declaring)], &["main.yaml"]);
-
-        assert_eq!(
-            kinds_and_origins(&derived.reported),
-            [
-                (
-                    CredentialKind::Linear,
-                    vec![integration("main.yaml", "linear")]
-                ),
-                (
-                    CredentialKind::Mergify,
-                    vec![integration("main.yaml", "mergify")]
-                ),
-                (
-                    CredentialKind::Buildkite,
-                    vec![integration("main.yaml", "buildkite")]
-                ),
-            ]
-        );
-        for requirement in &derived.reported.requirements[1..] {
-            assert_eq!(requirement.code, ReadinessCode::RunnerUnverified);
-            assert_eq!(requirement.state(), "unverified");
-            assert_eq!(requirement.cloud(), None);
-            assert!(!requirement.fails());
-        }
-        // The forwarded `LINEAR_API_KEY` agrees with `linear`, and nothing calls for either
-        // token service, yet neither is a difference.
-        assert_eq!(derived.differences, Some(Vec::new()));
-        assert!(
-            !derived
-                .inferred
-                .requirements
-                .iter()
-                .any(|requirement| requirement.kind.is_token_service()),
-            "{:?}",
-            derived.inferred.requirements
-        );
-
-        let forwarding = PLAIN.replace("LINEAR_API_KEY", "MERGIFY_TOKEN, BUILDKITE_API_TOKEN");
+    fn a_forwarded_key_that_is_not_required_stays_unknown() {
+        let forwarding = PLAIN.replace("LINEAR_API_KEY", "DEPLOY_KEY");
         let derived = derive_files(&[("main.yaml", &forwarding)], &["main.yaml"]);
-        assert!(
-            !derived
-                .reported
-                .requirements
-                .iter()
-                .any(|requirement| requirement.kind.is_token_service()),
-            "{:?}",
-            derived.reported.requirements
-        );
-        let forwarded = derived
-            .reported
-            .unknown
-            .iter()
-            .filter(|unknown| unknown.declaration == UnknownDeclaration::ForwardedVariable)
-            .map(|unknown| unknown.name.as_deref())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            forwarded,
-            [Some("BUILDKITE_API_TOKEN"), Some("MERGIFY_TOKEN")]
-        );
 
-        for (kind, variable) in [
-            (CredentialKind::Mergify, "MERGIFY_TOKEN"),
-            (CredentialKind::Buildkite, "BUILDKITE_API_TOKEN"),
-        ] {
-            let requirement = CredentialRequirement {
-                kind,
-                code: ReadinessCode::RunnerUnverified,
-                origins: Vec::new(),
-            };
-            let id = kind.as_str();
-            for (organization, org_option) in [(Some("acme"), " --org acme"), (None, "")] {
-                let next_action = requirement.next_action(organization, None);
-                assert!(next_action.contains(variable), "{next_action}");
-                for command in [
-                    format!("useful account credential connect {id} "),
-                    format!("useful account credential authorize {id} --runner RUNNER --yes"),
-                    format!("useful org credential connect {id}{org_option} "),
-                    format!(
-                        "useful org credential authorize {id} --runner RUNNER{org_option} --yes"
-                    ),
-                ] {
-                    assert!(next_action.contains(&command), "{command}: {next_action}");
-                }
-            }
-        }
+        assert!(derived.reported.requirements.is_empty());
+        assert!(derived.required_secrets.is_empty());
+        assert!(derived.reported.unknown.iter().any(|unknown| {
+            unknown.declaration == UnknownDeclaration::ForwardedVariable
+                && unknown.name.as_deref() == Some("DEPLOY_KEY")
+        }));
     }
 
     #[test]
@@ -2090,16 +1984,13 @@ slack:
                 "{next_action}"
             );
         }
-        for (project, named) in [(Some("prj_1"), "prj_1"), (None, "PROJECT")] {
-            let next_action =
-                github(ReadinessCode::RunnerUnverified).next_action(Some("acme"), project);
-            assert!(
-                next_action.contains(&format!(
-                    "useful org credential authorize github --runner RUNNER --project {named} --org acme --yes"
-                )),
-                "{next_action}"
-            );
-        }
+        let next_action = github(ReadinessCode::RunnerUnverified).next_action(Some("acme"), None);
+        assert!(
+            next_action.contains(
+                "useful org credential authorize github --runner RUNNER --org acme --yes"
+            ),
+            "{next_action}"
+        );
         // A ready GitLab or Linear connection names no authorization.
         for kind in [CredentialKind::Gitlab, CredentialKind::Linear] {
             let next_action = CredentialRequirement {

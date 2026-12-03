@@ -85,6 +85,13 @@ pub(super) fn render_runner_watch(
 
     let overview = &screen.overview;
     let entry_height = if wide { 1 } else { 2 };
+    let entry_height = entry_height
+        + usize::from(
+            overview
+                .assignments
+                .iter()
+                .any(|entry| entry.cloud_wait.is_some()),
+        );
     let shown = list_rows(
         usize::from(middle_height),
         entry_height,
@@ -618,19 +625,6 @@ fn assignment_lines(
                 .column(WORKFLOW_COLUMN),
             Fact::new(visible_text(&assignment.phase), ALWAYS).tone(tone),
             Fact::new(short_duration(assignment.held), 30),
-            assignment
-                .lease
-                .as_ref()
-                .map_or_else(Fact::absent, |lease| {
-                    Fact::new(
-                        format!(
-                            "lease {} {}",
-                            visible_text(&lease.health),
-                            short_duration(lease.time_left)
-                        ),
-                        40,
-                    )
-                }),
         ];
         let detail = detail_facts(&assignment.detail);
         if wide {
@@ -646,8 +640,58 @@ fn assignment_lines(
                 fact_line(vec![Span::raw("      ")], detail, "  ", width, color).patch_style(style),
             );
         }
+        if let Some(wait) = &assignment.cloud_wait {
+            lines.push(
+                fact_line(
+                    vec![Span::raw("      ")],
+                    cloud_wait_facts(wait),
+                    "  ",
+                    width,
+                    color,
+                )
+                .patch_style(style),
+            );
+        }
     }
     lines
+}
+
+fn cloud_wait_facts(wait: &RunnerWatchCloudWait) -> Vec<Fact> {
+    let mut facts = vec![
+        Fact::forms(
+            vec!["waits for Cloud".to_owned(), "Cloud wait".to_owned()],
+            ALWAYS,
+        )
+        .tone(Tone::Blocked),
+    ];
+    if let Some(since) = wait.since {
+        let mut forms = since
+            .to_offset(UtcOffset::UTC)
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(|since| format!("since {since}"))
+            .into_iter()
+            .collect::<Vec<_>>();
+        forms.push(format!("since {}", health_time(since)));
+        facts.push(Fact::forms(forms, ALWAYS));
+    }
+    if !wait.steps.is_empty() {
+        let list = |workflow: fn(&str) -> String| {
+            wait.steps
+                .iter()
+                .map(|(path, step)| format!("{} › {}", workflow(path), visible_text(step)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        facts.push(Fact {
+            free: true,
+            ..Fact::forms(
+                vec![list(visible_text), list(workflow_display_name)],
+                ALWAYS,
+            )
+        });
+    }
+    facts
 }
 
 fn detail_facts(detail: &RunnerWatchAssignmentDetail) -> Vec<Fact> {

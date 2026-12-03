@@ -71,6 +71,10 @@ pub(super) struct Command {
     #[arg(long, value_name = "DURATION", value_parser = parse_stop_duration, conflicts_with = "replace_credential")]
     idle_timeout: Option<Duration>,
 
+    /// Finish a graceful stop within this time, from 15s to 315s.
+    #[arg(long, value_name = "DURATION", default_value = "315s", value_parser = parse_stop_within, conflicts_with = "replace_credential")]
+    stop_within: Duration,
+
     /// Exit after Cloud reports this runner draining and all held runs and reports finish.
     #[arg(long, conflicts_with = "replace_credential")]
     exit_when_drained: bool,
@@ -185,6 +189,7 @@ impl Command {
             let outcome = serve_ephemeral(
                 config
                     .with_idle_timeout(self.idle_timeout)
+                    .with_stop_within(self.stop_within)
                     .with_drain_exit(drain_exit),
             );
             if let Err(error) = session.end() {
@@ -309,6 +314,7 @@ impl Command {
             &installations,
             join_key,
             self.idle_timeout,
+            self.stop_within,
             drain_exit,
         )
     }
@@ -318,6 +324,12 @@ fn parse_stop_duration(value: &str) -> Result<Duration, String> {
     crate::cli::parse_duration_within(value, 1, 1..=604_800)
         .map(|seconds| Duration::from_secs(u64::from(seconds)))
         .ok_or_else(|| "must be a whole number of seconds, minutes, hours or days, from 1s to 7d, such as 90s or 5m".to_owned())
+}
+
+fn parse_stop_within(value: &str) -> Result<Duration, String> {
+    crate::cli::parse_duration_within(value, 1, 15..=315)
+        .map(|seconds| Duration::from_secs(u64::from(seconds)))
+        .ok_or_else(|| "must be a whole duration from 15s to 315s, such as 60s or 1m".to_owned())
 }
 
 type HarnessInstallations = (
@@ -382,6 +394,7 @@ fn serve(
     installations: &HarnessInstallations,
     mut join_key: JoinKeyMode,
     idle_timeout: Option<Duration>,
+    stop_within: Duration,
     drain_exit: Option<DrainExit>,
 ) -> super::super::CommandResult {
     loop {
@@ -395,6 +408,7 @@ fn serve(
         let end = useful_runner::run(
             config_with_installations
                 .with_idle_timeout(idle_timeout)
+                .with_stop_within(stop_within)
                 .with_drain_exit(drain_exit),
             crate::build_info::VERSION,
             join_key,
@@ -1420,6 +1434,16 @@ mod tests {
         }
         for value in ["", "0s", "5", "1.5m", "+5m", "8d", "604801s"] {
             assert!(parse_stop_duration(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn serve_stop_within_reads_only_durations_from_15_to_315_seconds() {
+        for (value, seconds) in [("15s", 15), ("1m", 60), ("315s", 315)] {
+            assert_eq!(parse_stop_within(value), Ok(Duration::from_secs(seconds)));
+        }
+        for value in ["", "14s", "60", "1.5m", "316s", "6m"] {
+            assert!(parse_stop_within(value).is_err(), "{value:?}");
         }
     }
 

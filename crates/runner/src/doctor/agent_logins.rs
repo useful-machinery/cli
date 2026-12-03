@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use time::OffsetDateTime;
+use useful_support::utc_now;
+
 use super::{CheckDescriptor, DoctorCheck, Outcome, Status};
 use crate::agent_login::readiness::{ReadinessDocument, readiness_path};
 use crate::control_protocol::{AgentLoginReadiness, AgentLoginState};
@@ -127,7 +130,7 @@ impl DoctorCheck for AgentLoginsCheck {
                 )]),
             );
         };
-        readiness_outcome(&readiness)
+        readiness_outcome(&readiness, utc_now())
     }
 }
 
@@ -135,7 +138,7 @@ impl DoctorCheck for AgentLoginsCheck {
 /// the first agent login Cloud authorized that is not ready to use, never for
 /// one in `foreign_login`, where the service's own login is in use, and never
 /// for an OAuth provider's entry, which records one assignment's outcome.
-fn readiness_outcome(readiness: &AgentLoginReadiness) -> Outcome {
+fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Outcome {
     let mut details = BTreeMap::new();
     for entry in &readiness.providers {
         let provider = entry.provider.as_str();
@@ -143,7 +146,7 @@ fn readiness_outcome(readiness: &AgentLoginReadiness) -> Outcome {
         if entry.state != AgentLoginState::NotDelivered {
             details.insert(provider.to_owned(), entry.state.as_str().to_owned());
         }
-        let status = entry.credential_status();
+        let status = entry.credential_status_at(now);
         details.insert(
             format!("{provider}_runner_state"),
             status.runner_state.as_str().to_owned(),
@@ -164,23 +167,30 @@ fn readiness_outcome(readiness: &AgentLoginReadiness) -> Outcome {
         if let Some(source) = entry.source {
             details.insert(format!("{provider}_source"), source.as_str().to_owned());
         }
+        if let Some(resets_at) = &entry.resets_at {
+            details.insert(format!("{provider}_resets_at"), resets_at.clone());
+        }
     }
     if let Some((entry, code)) = readiness
         .providers
         .iter()
-        .find_map(|entry| Some((entry, entry.failure_code()?)))
+        .find_map(|entry| Some((entry, entry.failure_code_at(now)?)))
     {
         details.insert("provider".to_owned(), entry.provider.as_str().to_owned());
-        let message = if entry.state == AgentLoginState::Ready {
-            format!(
-                "The {} login Cloud authorized for the runner was refused at its last use.",
-                entry.provider.as_str()
-            )
-        } else {
-            format!(
-                "The {} login Cloud authorized for the runner is not ready.",
-                entry.provider.as_str()
-            )
+        let provider = entry.provider.as_str();
+        let message = match code {
+            "refused" => format!(
+                "The {provider} login Cloud authorized for the runner was refused at its last use."
+            ),
+            "exhausted" => match &entry.resets_at {
+                Some(at) => format!(
+                    "The {provider} login Cloud authorized for the runner reached a usage limit that resets at {at}."
+                ),
+                None => format!(
+                    "The {provider} login Cloud authorized for the runner reached a usage limit with no reported reset time."
+                ),
+            },
+            _ => format!("The {provider} login Cloud authorized for the runner is not ready."),
         };
         return Outcome {
             status: Status::Fail,
@@ -212,9 +222,9 @@ fn readiness_outcome(readiness: &AgentLoginReadiness) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::readiness_outcome;
+    use super::{OffsetDateTime, readiness_outcome};
     use crate::control_protocol::{
-        AgentLoginProvider, AgentLoginReadiness, AgentLoginState, EarlierSelection,
+        AgentLoginProvider, AgentLoginReadiness, AgentLoginState, AgentLoginUse, EarlierSelection,
         ProviderReadiness,
     };
     use crate::doctor::Status;
@@ -232,6 +242,7 @@ mod tests {
             earlier_selection: EarlierSelection,
             last_use: None,
             last_use_at: None,
+            resets_at: None,
             run_id: None,
             ended_at: None,
             source: None,
@@ -254,7 +265,7 @@ mod tests {
             ],
         };
 
-        let outcome = readiness_outcome(&readiness);
+        let outcome = readiness_outcome(&readiness, OffsetDateTime::UNIX_EPOCH);
 
         assert_eq!(outcome.status, Status::Pass, "{outcome:?}");
         assert_eq!(outcome.code, "ok");
@@ -284,13 +295,36 @@ mod tests {
         // An installable provider in the same state still fails it.
         let mut failing = readiness;
         failing.providers[0] = entry(AgentLoginProvider::Codex, AgentLoginState::CloudUnavailable);
-        let outcome = readiness_outcome(&failing);
+        let outcome = readiness_outcome(&failing, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(outcome.status, Status::Fail, "{outcome:?}");
         assert_eq!(outcome.code, "cloud_unavailable");
         assert_eq!(
             outcome.details.get("provider").map(String::as_str),
             Some("codex")
         );
+    }
+
+    #[test]
+    fn an_exhausted_login_reports_its_reset_and_passes_when_the_time_arrives() {
+        let at = "2026-11-12T02:00:00Z";
+        let reset = crate::enrollment::parse_rfc3339(at).unwrap();
+        let readiness = AgentLoginReadiness {
+            updated_at: "2026-11-12T01:00:00Z".to_owned(),
+            providers: vec![ProviderReadiness {
+                last_use: Some(AgentLoginUse::Exhausted),
+                resets_at: Some(at.to_owned()),
+                ..entry(AgentLoginProvider::ClaudeCode, AgentLoginState::Ready)
+            }],
+            declarations: Vec::new(),
+        };
+
+        let pending = readiness_outcome(&readiness, reset - time::Duration::seconds(1));
+        assert_eq!(pending.status, Status::Fail);
+        assert_eq!(pending.code, "exhausted");
+        assert_eq!(pending.details["claude_code_runner_state"], "exhausted");
+        assert_eq!(pending.details["claude_code_next_action"], "wait_for_reset");
+        assert_eq!(pending.details["claude_code_resets_at"], at);
+        assert_eq!(readiness_outcome(&readiness, reset).status, Status::Pass);
     }
 
     #[test]
@@ -310,7 +344,7 @@ mod tests {
             ],
         };
 
-        let outcome = readiness_outcome(&readiness);
+        let outcome = readiness_outcome(&readiness, OffsetDateTime::UNIX_EPOCH);
 
         assert_eq!(outcome.status, Status::Pass, "{outcome:?}");
         assert_eq!(outcome.code, "ok");

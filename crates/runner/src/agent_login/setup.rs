@@ -1,9 +1,8 @@
 //! One agent-login setup pass of the serving runner: ask Cloud which agent logins the runner is authorized
 //! for, install what is new, remove what has ended, and record each
-//! provider's readiness. Between admissions a pass asks Cloud for a delivery
-//! only while no run the runner holds is working, and installs or removes a
-//! login only while, in addition, no command of a held run is in flight, and a pass that
-//! changes a provider's readiness, or cannot record it, writes one
+//! provider's readiness. A pass defers delivery, installation and removal
+//! of a login while a step holds it. A pass that changes a provider's
+//! readiness, or cannot record it, writes one
 //! `runner.agent_login_setup` record. Each admission makes
 //! a pass of its own when due, then asks Cloud for the assignment's grant
 //! tokens outside host mode. Each refresh while it runs replaces or removes those files
@@ -19,20 +18,19 @@
 //! admission has recorded its own, and a refresh records an entry only while
 //! its admission is the last that recorded them. A setup the
 //! control socket asks for, or one the schedule makes that installs a login,
-//! then checks logins with their providers outside the pass and the
-//! assignment gate, and a second pass records what they found. A periodic or `sync` pass goes by the credential mode the
-//! runner goes by when it begins; in `host` it asks Cloud nothing but the
-//! report of a removal, removes the agent logins in the runner's directory
-//! and records each coding agent `foreign_login`.
+//! then checks unheld logins with their providers outside the pass. A second pass records
+//! the checks' answers. A periodic or `sync` pass uses the mode the runner holds when it
+//! begins. In `host` it asks Cloud only to
+//! report removals and records each removed coding agent login as `foreign_login`.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use time::OffsetDateTime;
-use useful_execution::{ClaudeCodeCloudProvider, HarnessLoginObserver, HarnessLoginOutcome};
+use useful_execution::{ClaudeCodeCloudProvider, HarnessLoginOutcome};
 
 use super::check::{CHECK_ALLOWANCE, LoginCheck, LoginCheckOutcome};
 use super::claude_code;
@@ -45,14 +43,15 @@ use super::cloud::{
 use super::codex;
 use super::directory::{self, LoginDirectory};
 use super::grant_token::{self, AssignmentGrantTokens, TokenFiles};
+use super::hold::{LoginHoldState, LoginHolds};
 use super::mode::CredentialModeCell;
 use super::readiness::{
     self, HostDeclarationReadiness, Installation, LastUse, LoginReadiness, ReadinessDocument,
     ReadinessError, RecordedLogin, UseOutcome,
 };
 use super::{
-    FailureCause, FailureStage, InstallRefusal, OfferedLogin, OperatingSystem, ServiceEnvironment,
-    StepFailure, credential_source,
+    FailureCause, FailureStage, InstallRefusal, OperatingSystem, ServiceEnvironment, StepFailure,
+    credential_source,
 };
 use crate::control_protocol::{
     AgentLoginProvider, AgentLoginState, CredentialMode, DeclarationState, UnansweredCheck,
@@ -109,21 +108,6 @@ impl PassStage {
             Self::Spawn => "agent_login_setup_spawn_failed",
         }
     }
-}
-
-/// Whether the runs the runner holds let setup act, as the serving process knows it, at
-/// two levels.
-pub(crate) trait AssignmentGate: Send + Sync {
-    /// The read level, which a request for a delivery and a login check
-    /// ask: whether no run the runner holds is working.
-    fn none_working(&self) -> bool;
-
-    /// The write level, which an install and a removal ask: runs `change`
-    /// only while no held run is working and none has a command in flight,
-    /// keeping an assignment from being admitted and a held run from
-    /// starting a command until `change` returns; answers false, without
-    /// running it, otherwise.
-    fn while_still(&self, change: &mut dyn FnMut()) -> bool;
 }
 
 /// Whether the setup has ended and how many of the threads it started still
@@ -189,39 +173,14 @@ impl Drop for SetupThread {
     }
 }
 
-/// The gate of the periodic and `sync` passes: the service's, until the setup
-/// is ended, after which a running pass makes no further request, install,
-/// removal or check.
+/// Stops new work after setup ends.
 struct EndableGate {
-    service: Arc<dyn AssignmentGate>,
     threads: Arc<SetupThreads>,
 }
 
-impl AssignmentGate for EndableGate {
+impl EndableGate {
     fn none_working(&self) -> bool {
-        !self.threads.ended() && self.service.none_working()
-    }
-
-    fn while_still(&self, change: &mut dyn FnMut()) -> bool {
-        !self.threads.ended() && self.service.while_still(change)
-    }
-}
-
-/// The gate of the pass an admission makes for itself while the runner holds
-/// no other run: the assignment it is admitting has been offered nothing yet,
-/// so each request, install and removal runs at once.
-#[cfg(test)]
-struct NothingBeside;
-
-#[cfg(test)]
-impl AssignmentGate for NothingBeside {
-    fn none_working(&self) -> bool {
-        true
-    }
-
-    fn while_still(&self, change: &mut dyn FnMut()) -> bool {
-        change();
-        true
+        !self.threads.ended()
     }
 }
 
@@ -250,11 +209,8 @@ pub(crate) struct SetupAnswer {
 /// What a pass did.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SetupOutcome {
-    /// A run the runner holds is working, or has a command in flight where
-    /// the pass had a login to install or remove: the pass installed and
-    /// removed nothing more. What it installed or removed before is
-    /// recorded: the readiness it wrote then, or `None` when it changed
-    /// nothing.
+    /// A held login needed a change. The document includes what the pass
+    /// settled for other logins. An ended setup answers without a document.
     Busy(Option<ReadinessDocument>),
     /// The pass ran to the end; the readiness it recorded.
     Recorded(ReadinessDocument),
@@ -263,7 +219,7 @@ pub(crate) enum SetupOutcome {
     Failed,
 }
 
-/// Everything a pass needs besides the assignment gate and the clock.
+/// Everything a pass needs besides the clock.
 pub(crate) struct SetupDependencies {
     cloud: Arc<dyn AgentLoginCloud>,
     check: Arc<dyn LoginCheck>,
@@ -327,7 +283,7 @@ impl SetupDependencies {
     }
 }
 
-/// The setup's clock, shared with the observers it builds.
+/// The setup's clock.
 type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 /// Agent-login setup bound to one serving process. Passes never overlap: a
@@ -344,7 +300,8 @@ pub(crate) struct AgentLoginSetup {
     /// assignment's end, so none interleaves with another's writes.
     pass: Mutex<PassHold>,
     /// The uses noted since a pass last folded them in.
-    uses: Arc<NotedUses>,
+    uses: NotedUses,
+    pub(super) holds: LoginHolds,
     /// The latest answered check per cloud provider, tied to the declaration that was checked.
     declaration_checks: Mutex<Vec<(HostDeclaration, LastUse)>>,
     /// The grant token files of each assignment the runner holds.
@@ -376,9 +333,16 @@ pub(crate) struct AdmissionSetup {
 }
 
 impl AgentLoginSetup {
+    pub(super) fn now(&self) -> OffsetDateTime {
+        (self.clock)()
+    }
+
+    pub(super) fn noted_uses(&self) -> Vec<NotedUse> {
+        self.uses.noted()
+    }
+
     pub(crate) fn new(
         dependencies: SetupDependencies,
-        gate: Arc<dyn AssignmentGate>,
         clock: impl Fn() -> OffsetDateTime + Send + Sync + 'static,
     ) -> Self {
         let grant_files = Arc::new(TokenFiles::new(
@@ -388,34 +352,61 @@ impl AgentLoginSetup {
         Self {
             dependencies,
             gate: EndableGate {
-                service: gate,
                 threads: Arc::new(SetupThreads::new()),
             },
             clock: Arc::new(clock),
             pass: Mutex::new(PassHold::default()),
-            uses: Arc::default(),
+            uses: NotedUses::default(),
+            holds: LoginHolds::default(),
             declaration_checks: Mutex::default(),
             grant_files,
         }
     }
 
-    /// The observer an admission gives its execution context for the logins
-    /// `offered` added to its environment: each use the engine tells it of
-    /// is noted for the agent login and generation offered under that
-    /// variable, and one for any other variable is ignored. `None` when the
-    /// admission was offered none. It writes nothing: the next pass folds
-    /// what it noted in.
-    pub(crate) fn observer(
+    /// Ends a lease of this assignment and keeps the harness's answer for the next pass.
+    pub(super) fn release_login(
         &self,
-        offered: Vec<OfferedLogin>,
-    ) -> Option<Arc<dyn HarnessLoginObserver>> {
-        (!offered.is_empty()).then(|| {
-            Arc::new(UseObserver {
-                offered,
-                uses: Arc::clone(&self.uses),
-                clock: Arc::clone(&self.clock),
-            }) as Arc<dyn HarnessLoginObserver>
-        })
+        assignment_id: &str,
+        lease_id: &str,
+        outcome: Option<HarnessLoginOutcome>,
+    ) {
+        let mut holds = self.holds.lock();
+        let std::collections::btree_map::Entry::Occupied(entry) =
+            holds.entries.entry(lease_id.to_owned())
+        else {
+            return;
+        };
+        if entry.get().assignment_id != assignment_id {
+            return;
+        }
+        let hold = entry.remove();
+        if let Some(outcome) = outcome {
+            self.uses.note(NotedUse {
+                provider: hold.provider,
+                agent_login_id: hold.agent_login_id,
+                generation: hold.generation,
+                last_use: noted_last_use(outcome, (self.clock)()),
+            });
+        }
+        self.holds.released(&holds, hold.provider);
+    }
+
+    pub(crate) async fn next_pass_requested(&self) {
+        self.holds.next_pass_requested().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_login_for_test(&self, provider: AgentLoginProvider, generation: u64) {
+        self.holds.lock().entries.insert(
+            "step".into(),
+            super::hold::LoginHold {
+                assignment_id: "assignment".into(),
+                command_epoch: 1,
+                provider,
+                agent_login_id: crate::service::FAKE_AGENT_LOGIN_ID.into(),
+                generation,
+            },
+        );
     }
 
     /// Ends the setup: a later `set_up` answers `Busy` without a thread,
@@ -423,19 +414,18 @@ impl AgentLoginSetup {
     /// removal or login check.
     pub(crate) fn close(&self) {
         self.gate.threads.end();
+        self.holds.close();
     }
 
     /// Resolves once no thread a setup started still runs, each counted as
-    /// gone only after it has dropped its reference to the setup, whose gate
-    /// may hold the runner's work root.
+    /// gone only after it has dropped its reference to the setup.
     pub(crate) async fn threads_exited(&self) {
         self.gate.threads.none_running().await;
     }
 
     /// Runs one setup for `caller` on a thread of its own, since its
     /// requests, file writes and checks block, and answers what it did:
-    /// `Busy` at once while a run the runner holds is working, or once the
-    /// setup has ended.
+    /// `Busy` when a held login needed a change or the setup has ended.
     pub(crate) async fn set_up(self: &Arc<Self>, caller: SetupCaller) -> SetupAnswer {
         self.set_up_on(caller, |setup| {
             std::thread::Builder::new()
@@ -488,8 +478,7 @@ impl AgentLoginSetup {
 
     /// One setup for `caller`: a pass; then, only when it recorded the
     /// readiness and with the `pass` lock released, a check of each login
-    /// the caller's rule names, each started only while the runner holds no
-    /// assignment and run outside the gate, so no admission waits for one;
+    /// the caller's rule names, skipping held logins, so no admission waits for a check;
     /// then, when a check found an answer, a second pass that records it as
     /// the login's last use and reports it.
     /// A check writes nothing itself. Each pass goes by the credential mode
@@ -505,12 +494,13 @@ impl AgentLoginSetup {
             let earlier = ReadinessDocument::load(&self.dependencies.readiness_path)
                 .ok()
                 .flatten();
-            let (outcome, record) =
-                self.pass_recording(&mut pass.removal_unreported, &self.gate, mode);
+            let (outcome, record) = self.pass_recording(&mut pass.removal_unreported, mode);
             (outcome, earlier, record, mode)
         };
         let (first, mut record) = match (&outcome, record) {
-            (SetupOutcome::Recorded(first), Some(record)) => (first, record),
+            (SetupOutcome::Recorded(first) | SetupOutcome::Busy(Some(first)), Some(record)) => {
+                (first, record)
+            }
             (_, record) => {
                 self.record_changes(record.as_ref());
                 return SetupAnswer {
@@ -537,10 +527,8 @@ impl AgentLoginSetup {
         self.record_changes(Some(&record));
         let outcome = if noted {
             match self.run_pass_blocking() {
-                // A held run started working first: what was noted waits
-                // for the next pass, as a run's use does.
+                // Setup ended before the second pass could record the checks.
                 SetupOutcome::Busy(None) => outcome,
-                SetupOutcome::Busy(Some(document)) => SetupOutcome::Recorded(document),
                 second => second,
             }
         } else {
@@ -556,10 +544,9 @@ impl AgentLoginSetup {
     /// Checks each login that `caller`'s rule names in `document`, the
     /// readiness the setup's pass recorded over `earlier`: every `ready`
     /// install for a sync, and a `ready` install `earlier` did not hold for
-    /// the schedule. Before each check it asks the gate's read level, without
-    /// holding it, whether no held run is working, and makes no further
-    /// check once one is. An answer is noted as the login's last use, as an
-    /// admission's observer notes one. Answers whether it
+    /// the schedule. Each check skips a login held by a step. An answer
+    /// is noted as the login's last use, as a
+    /// step's release notes one. Answers whether it
     /// noted one, and each login whose check gave no answer. Each check goes
     /// by `mode`, the credential mode the setup's pass went by.
     fn check_logins(
@@ -591,6 +578,9 @@ impl AgentLoginSetup {
             if !self.gate.none_working() {
                 break;
             }
+            if self.holds.held(login.provider) {
+                continue;
+            }
             match self
                 .dependencies
                 .check
@@ -601,10 +591,7 @@ impl AgentLoginSetup {
                         provider: login.provider,
                         agent_login_id: installation.agent_login_id.clone(),
                         generation: installation.generation,
-                        last_use: LastUse {
-                            outcome,
-                            at: (self.clock)(),
-                        },
+                        last_use: noted_last_use(outcome, (self.clock)()),
                     });
                     noted = true;
                 }
@@ -620,8 +607,7 @@ impl AgentLoginSetup {
     fn run_pass_blocking(&self) -> SetupOutcome {
         let mut pass = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         let mode = self.dependencies.credential_mode.mode();
-        self.pass_under(&mut pass.removal_unreported, &self.gate, mode)
-            .0
+        self.pass_under(&mut pass.removal_unreported, mode)
     }
 
     fn check_declarations(
@@ -647,15 +633,15 @@ impl AgentLoginSetup {
             if !self.gate.none_working() {
                 break;
             }
-            if let LoginCheckOutcome::Answered(outcome) = self
+            // A declaration records only whether the provider accepted or refused it.
+            if let LoginCheckOutcome::Answered(
+                outcome @ (HarnessLoginOutcome::Accepted | HarnessLoginOutcome::Refused),
+            ) = self
                 .dependencies
                 .check
                 .check_declaration(declaration.cloud_provider)
             {
-                let last_use = LastUse {
-                    outcome,
-                    at: (self.clock)(),
-                };
+                let last_use = noted_last_use(outcome, (self.clock)());
                 let mut checks = self
                     .declaration_checks
                     .lock()
@@ -737,8 +723,13 @@ impl AgentLoginSetup {
             .collect()
     }
 
-    /// `set_up_admission_beside` while the runner holds no other run.
-    #[cfg(test)]
+    /// Sets up the native logins an assignment may need, on the admission's
+    /// blocking worker. Each held login defers its change independently.
+    /// With no mode it makes a pass only if readiness names an installed or
+    /// authorized login. In host mode the pass removes runner logins and asks
+    /// Cloud only to report a removal. In Cloud mode it asks for native logins.
+    /// The same pass lock protects the grant token requests that follow,
+    /// which use the mode from the offer and are skipped in host mode.
     pub(crate) fn set_up_admission(
         self: &Arc<Self>,
         mode: Option<CredentialMode>,
@@ -746,45 +737,11 @@ impl AgentLoginSetup {
         run_id: &str,
         assignment_id: &str,
     ) -> AdmissionSetup {
-        self.set_up_admission_beside(&NothingBeside, mode, boot_id, run_id, assignment_id)
-    }
-
-    /// Sets agent logins up for an assignment the runner is admitting, on
-    /// the admission's own blocking task and before the assignment is offered
-    /// them: waits for a pass already running, then makes
-    /// one under `beside`, the gate over the other runs the runner held when
-    /// the preparation began, since the assignment has been offered nothing:
-    /// it asks Cloud only while each of them waits, and installs or removes
-    /// only while none of them also has a command in flight, at once when
-    /// there is none. With no mode it makes none, and asks
-    /// Cloud nothing, unless the readiness document names an installable
-    /// provider's login as installed or as authorized without being ready. A
-    /// document it cannot read names none. Its `agent_logins` is `None` when
-    /// it made no pass, and `Busy` when `beside` stopped the pass, which
-    /// keeps what it recorded before that. Then, whatever the pass did, it asks Cloud
-    /// for the grant tokens of the assignment `assignment_id` of the run
-    /// `run_id` and the boot `boot_id`, under the same hold
-    /// of the pass lock; what it holds of them refreshes through this setup, and marks the entries ended when it is dropped. Both go by `mode`, the credential mode the
-    /// assignment's offer named, which the admission read once and the cell
-    /// does not change: in `host` the pass is always made,
-    /// and asks Cloud nothing but the report of a removal, and no grant token
-    /// is asked for; in `cloud` the pass is always made, and
-    /// asks Cloud for the runner's agent logins. The hold
-    /// keeps what the pass left of each coding agent, and whether Cloud
-    /// answered its status request, beside what each token request answered,
-    /// from which a `cloud` tree run is checked.
-    pub(crate) fn set_up_admission_beside(
-        self: &Arc<Self>,
-        beside: &dyn AssignmentGate,
-        mode: Option<CredentialMode>,
-        boot_id: &str,
-        run_id: &str,
-        assignment_id: &str,
-    ) -> AdmissionSetup {
         let mut pass = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
-        let made = self.admission_pass(&mut pass.removal_unreported, beside, mode);
-        let refresh_declarations = made.is_none() && beside.none_working();
-        let (grants, mut tokens) = self.admit_grant_tokens(
+        let agent_logins = self.admission_pass(&mut pass.removal_unreported, mode);
+        // A pass refreshes the declarations itself; otherwise the grant document does.
+        let refresh_declarations = agent_logins.is_none();
+        let (grants, tokens) = self.admit_grant_tokens(
             &mut pass.recording,
             mode,
             boot_id,
@@ -792,13 +749,6 @@ impl AgentLoginSetup {
             assignment_id,
             refresh_declarations,
         );
-        // The hold keeps what the pass left of each coding agent beside what
-        // each token request answered, both in hand here.
-        tokens.note_agent_logins(
-            made.as_ref()
-                .map(|(outcome, answered)| (outcome, *answered)),
-        );
-        let agent_logins = made.map(|(outcome, _)| outcome);
         AdmissionSetup {
             agent_logins,
             grants,
@@ -1012,7 +962,7 @@ impl AgentLoginSetup {
         (previous, document)
     }
 
-    /// The admission's agent-login pass under `beside`, under the pass lock
+    /// The admission's agent-login pass under the pass lock
     /// its caller holds, whose `removal_unreported` it is given, going by
     /// the assignment's credential mode `mode`. In `host` it is the `host`
     /// pass whatever the record names, local unless it removed a recorded
@@ -1024,9 +974,8 @@ impl AgentLoginSetup {
     fn admission_pass(
         &self,
         removal_unreported: &mut bool,
-        beside: &dyn AssignmentGate,
         mode: Option<CredentialMode>,
-    ) -> Option<(SetupOutcome, bool)> {
+    ) -> Option<SetupOutcome> {
         let named = match mode {
             Some(CredentialMode::Host | CredentialMode::Cloud) => true,
             None => ReadinessDocument::load(&self.dependencies.readiness_path)
@@ -1039,28 +988,24 @@ impl AgentLoginSetup {
                         .any(authorized_or_installed)
                 }),
         };
-        named.then(|| self.pass_under(removal_unreported, beside, mode))
+        named.then(|| self.pass_under(removal_unreported, mode))
     }
 
-    /// One pass going by `mode`, each install and removal under `gate`,
+    /// One pass going by `mode`, each install and removal under the holds lock,
     /// writing its record; the caller holds the `pass` lock, whose
-    /// `removal_unreported` it is given. Beside what the pass did it answers
-    /// whether Cloud answered its status request.
+    /// `removal_unreported` it is given.
     fn pass_under(
         &self,
         removal_unreported: &mut bool,
-        gate: &dyn AssignmentGate,
         mode: Option<CredentialMode>,
-    ) -> (SetupOutcome, bool) {
-        let (outcome, record) = self.pass_recording(removal_unreported, gate, mode);
+    ) -> SetupOutcome {
+        let (outcome, record) = self.pass_recording(removal_unreported, mode);
         self.record_changes(record.as_ref());
-        let answered = record.as_ref().is_some_and(|record| record.status_answered);
-        (outcome, answered)
+        outcome
     }
 
     /// `pass_under`, answering what its record names rather than writing it:
-    /// none for a pass that failed, or that the gate stopped before it
-    /// changed anything. In `host` it is the `host` pass, which asks Cloud
+    /// none for a pass that failed, or for an ended setup. In `host` it is the `host` pass, which asks Cloud
     /// nothing but the report of a removal;
     /// `cloud` and no mode make the same pass and give Cloud's logins
     /// precedence. Any status request Cloud answers
@@ -1068,12 +1013,12 @@ impl AgentLoginSetup {
     fn pass_recording(
         &self,
         removal_unreported: &mut bool,
-        gate: &dyn AssignmentGate,
         mode: Option<CredentialMode>,
     ) -> (SetupOutcome, Option<PassRecord>) {
-        if !gate.none_working() {
+        if !self.gate.none_working() {
             return (SetupOutcome::Busy(None), None);
         }
+        let _deferred = self.holds.deferred_pass();
         // What no assignment the runner holds owns is no assignment's.
         // Every writer of these files holds the `pass` lock, which the
         // caller holds, so no write is in flight and none needs the
@@ -1156,7 +1101,7 @@ impl AgentLoginSetup {
         };
         match mode {
             Some(CredentialMode::Host) => {
-                return self.host_pass(removal_unreported, gate, previous, &document, now);
+                return self.host_pass(removal_unreported, previous, &document, now);
             }
             None | Some(CredentialMode::Cloud) => {}
         }
@@ -1166,8 +1111,7 @@ impl AgentLoginSetup {
         }
         let mut settled = Vec::with_capacity(AgentLoginProvider::INSTALLABLE.len());
         let mut failures = Vec::new();
-        let mut interrupted = false;
-        let mut recorded_change = false;
+        let mut busy = false;
         for provider in AgentLoginProvider::INSTALLABLE {
             let entry = recorded(provider);
             // Unable to ask, the runner keeps what it last knew of a provider
@@ -1195,13 +1139,12 @@ impl AgentLoginSetup {
                 )),
                 Ok(_) => {
                     match installed.filter(|installation| self.superseded(installation, named)) {
-                        None => self.settle(gate, provider, installed, named, now),
+                        None => self.settle(provider, installed, named, now),
                         // Cloud names another agent login, or this build
                         // keeps the provider's login elsewhere: the install
                         // the record names ends, and is recorded as ended,
                         // before anything else is asked for.
                         Some(installation) => match self.end(
-                            gate,
                             provider,
                             Some(installation),
                             AgentLoginState::NotAuthorized,
@@ -1211,6 +1154,7 @@ impl AgentLoginSetup {
                                 state,
                                 login,
                                 failure: None,
+                                change,
                             }) => {
                                 let entry = LoginReadiness {
                                     provider,
@@ -1222,13 +1166,12 @@ impl AgentLoginSetup {
                                 };
                                 let mut recorded = settled.clone();
                                 recorded.push(entry.clone());
-                                if !self.write(&document(&recorded)) {
+                                if !self.write_provider(provider, &document(&recorded), change) {
                                     return (SetupOutcome::Failed, None);
                                 }
-                                recorded_change = true;
                                 installed = None;
                                 ended = Some(entry);
-                                self.settle(gate, provider, None, named, now)
+                                self.settle(provider, None, named, now)
                             }
                             failed => failed,
                         },
@@ -1239,14 +1182,12 @@ impl AgentLoginSetup {
                 state,
                 login,
                 failure,
+                change,
             }) = outcome
             else {
-                // A held run was working, or had a command in flight, at an
-                // install or removal this provider needed: the rest waits
-                // for the next pass.
                 settled.extend(ended);
-                interrupted = true;
-                break;
+                busy = true;
+                continue;
             };
             let login = with_last_use(LoginReadiness {
                 provider,
@@ -1261,18 +1202,11 @@ impl AgentLoginSetup {
             failures.extend(failure.map(|failure| (provider, failure)));
             // An install or removal is recorded before the pass goes on, so
             // the record vouches for the file whatever stops the pass next.
-            if changed {
-                if !self.write(&document(&settled)) {
-                    return (SetupOutcome::Failed, None);
-                }
-                recorded_change = true;
+            if (changed || change.is_some())
+                && !self.write_provider(provider, &document(&settled), change)
+            {
+                return (SetupOutcome::Failed, None);
             }
-        }
-        // A pass an assignment interrupted before it installed or removed
-        // anything leaves the record as it was; one interrupted after records
-        // what it settled and answers busy all the same.
-        if interrupted && !recorded_change {
-            return (SetupOutcome::Busy(None), None);
         }
         let mut document = document(&settled);
         if !self.write(&document) {
@@ -1289,37 +1223,26 @@ impl AgentLoginSetup {
         // state in the pass's record, unless the provider's setup already
         // failed a step, which `record_changes` names first.
         let report = self.status_request(Some(&document));
-        if !interrupted && answer.is_ok() && report != self.status_request(previous) {
+        if self.gate.none_working() && answer.is_ok() && report != self.status_request(previous) {
             match cloud.status(&report) {
                 Err(failure) => failures.extend(status_failures(failure.cause())),
-                // The answer ends what this pass installed and Cloud no
-                // longer authorizes, once, and the removal is recorded and
-                // reported; the answer to that report, and everything else
-                // in this one, is the next pass's to act on.
+                // End logins the closing answer no longer authorizes.
                 Ok(closing) => {
-                    match self.end_unauthorized(
-                        gate,
+                    let Ok((ended, deferred)) = self.end_unauthorized(
                         previous,
                         &mut document,
                         &closing,
                         &mut failures,
-                    ) {
-                        Some(false) => {}
-                        ended => {
-                            self.record_sources(&mut document, mode);
-                            if !self.write(&document) {
-                                return (SetupOutcome::Failed, None);
-                            }
-                            // A pass an assignment interrupted reports
-                            // nothing more.
-                            if ended.is_none() {
-                                interrupted = true;
-                            } else if let Err(failure) =
-                                cloud.status(&self.status_request(Some(&document)))
-                            {
-                                failures.extend(status_failures(failure.cause()));
-                            }
-                        }
+                        mode,
+                    ) else {
+                        return (SetupOutcome::Failed, None);
+                    };
+                    busy |= deferred;
+                    if ended
+                        && self.gate.none_working()
+                        && let Err(failure) = cloud.status(&self.status_request(Some(&document)))
+                    {
+                        failures.extend(status_failures(failure.cause()));
                     }
                 }
             }
@@ -1328,9 +1251,8 @@ impl AgentLoginSetup {
             previous: previous.cloned(),
             document: document.clone(),
             failures,
-            status_answered: answer.is_ok(),
         };
-        let outcome = if interrupted {
+        let outcome = if busy {
             SetupOutcome::Busy(Some(document))
         } else {
             SetupOutcome::Recorded(document)
@@ -1342,20 +1264,19 @@ impl AgentLoginSetup {
     /// `previous` recorded, writing each document through `document`, at
     /// `now`: it asks Cloud for no status and
     /// no delivery, ends each installable provider's login through `end`
-    /// under `gate`, removing what is at its location in the runner's
+    /// while unheld, removing what is at its location in the runner's
     /// directory whether or not the record names it, and records the
     /// provider `foreign_login` with no agent login, or `install_failed`
     /// with the install it could not remove; a removal is recorded before
     /// the pass goes on. Where the document no longer names
-    /// an install `previous` named, the removal is owed to Cloud: a pass the
-    /// gate did not stop then reports it in one status request built from
+    /// an install `previous` named, the removal is owed to Cloud and
+    /// the pass reports it in one status request built from
     /// the document it wrote, whose answer it acts on in no way. A report
     /// Cloud does not answer stays owed in `removal_unreported`, and the
     /// next `host` pass makes it again, whether or not it removed anything.
     fn host_pass(
         &self,
         removal_unreported: &mut bool,
-        gate: &dyn AssignmentGate,
         previous: Option<&ReadinessDocument>,
         document: &dyn Fn(&[LoginReadiness]) -> ReadinessDocument,
         now: OffsetDateTime,
@@ -1364,26 +1285,18 @@ impl AgentLoginSetup {
             |provider| previous.and_then(|previous| previous.login(provider)?.installation());
         let mut settled = Vec::with_capacity(AgentLoginProvider::INSTALLABLE.len());
         let mut failures = Vec::new();
-        let mut interrupted = false;
-        let mut recorded_change = false;
+        let mut busy = false;
         for provider in AgentLoginProvider::INSTALLABLE {
             let installed = installed(provider);
-            // The gate refused a removal the provider needed: the rest
-            // waits for the next pass.
             let Some(Settled {
                 state,
                 login,
                 failure,
-            }) = self.end(
-                gate,
-                provider,
-                installed,
-                AgentLoginState::ForeignLogin,
-                None,
-            )
+                change,
+            }) = self.end(provider, installed, AgentLoginState::ForeignLogin, None)
             else {
-                interrupted = true;
-                break;
+                busy = true;
+                continue;
             };
             let entry = LoginReadiness {
                 provider,
@@ -1396,15 +1309,11 @@ impl AgentLoginSetup {
             let changed = entry.installation() != installed;
             settled.push(entry);
             failures.extend(failure.map(|failure| (provider, failure)));
-            if changed {
-                if !self.write(&document(&settled)) {
-                    return (SetupOutcome::Failed, None);
-                }
-                recorded_change = true;
+            if (changed || change.is_some())
+                && !self.write_provider(provider, &document(&settled), change)
+            {
+                return (SetupOutcome::Failed, None);
             }
-        }
-        if interrupted && !recorded_change {
-            return (SetupOutcome::Busy(None), None);
         }
         let document = document(&settled);
         if !self.write(&document) {
@@ -1421,7 +1330,7 @@ impl AgentLoginSetup {
             })
         });
         *removal_unreported |= removed;
-        if !interrupted && *removal_unreported {
+        if self.gate.none_working() && *removal_unreported {
             match self
                 .dependencies
                 .cloud
@@ -1435,10 +1344,8 @@ impl AgentLoginSetup {
             previous: previous.cloned(),
             document: document.clone(),
             failures,
-            // The `host` pass asks Cloud for no status.
-            status_answered: false,
         };
-        let outcome = if interrupted {
+        let outcome = if busy {
             SetupOutcome::Busy(Some(document))
         } else {
             SetupOutcome::Recorded(document)
@@ -1502,18 +1409,20 @@ impl AgentLoginSetup {
     /// `previous`, that Cloud's closing answer `closing` no longer authorizes:
     /// Cloud answers `revoked` or `unauthorized`, names another agent login or
     /// no longer names the provider. It changes the provider's entry in
-    /// `document` and asks for no delivery. Answers whether it ended one, or
-    /// `None` when the gate refused a removal it needed.
+    /// `document` and asks for no delivery. Answers whether it ended or
+    /// deferred any login. A failed readiness write fails the pass.
     fn end_unauthorized(
         &self,
-        gate: &dyn AssignmentGate,
         previous: Option<&ReadinessDocument>,
         document: &mut ReadinessDocument,
         closing: &[ProviderLogin],
         failures: &mut Vec<(AgentLoginProvider, StepFailure)>,
-    ) -> Option<bool> {
+        mode: Option<CredentialMode>,
+    ) -> Result<(bool, bool), ()> {
         let mut ended = false;
-        for entry in &mut document.logins {
+        let mut deferred = false;
+        for index in 0..document.logins.len() {
+            let entry = &mut document.logins[index];
             let provider = entry.provider;
             let Some(installation) = entry.installation().cloned() else {
                 continue;
@@ -1533,18 +1442,27 @@ impl AgentLoginSetup {
                 Some(_) => continue,
             };
             let login = named.map(|named| RecordedLogin::Named(named.agent_login_id.clone()));
-            let Settled {
+            let Some(Settled {
                 state,
                 login,
                 failure,
-            } = self.end(gate, provider, Some(&installation), state, login)?;
+                change,
+            }) = self.end(provider, Some(&installation), state, login)
+            else {
+                deferred = true;
+                continue;
+            };
             entry.state = state;
             entry.login = login;
             entry.last_use = None;
             failures.extend(failure.map(|failure| (provider, failure)));
+            self.record_sources(document, mode);
+            if !self.write_provider(provider, document, change) {
+                return Err(());
+            }
             ended = true;
         }
-        Some(ended)
+        Ok((ended, deferred))
     }
 
     /// Records on each coding agent's entry in `document` its source, as
@@ -1576,6 +1494,21 @@ impl AgentLoginSetup {
                 false
             }
         }
+    }
+
+    /// Records a mutation before another step can read its file. A failed
+    /// write leaves the provider unavailable to new steps until it is recorded.
+    fn write_provider(
+        &self,
+        provider: AgentLoginProvider,
+        document: &ReadinessDocument,
+        change: Option<MutexGuard<'_, LoginHoldState>>,
+    ) -> bool {
+        let recorded = self.write(document);
+        if let Some(mut held) = change {
+            held.recorded(provider, recorded);
+        }
+        recorded
     }
 
     /// Whether the install the record names has ended now that Cloud names
@@ -1615,27 +1548,20 @@ impl AgentLoginSetup {
     }
 
     /// One provider's readiness from Cloud's answer about it, each install
-    /// and removal under `gate`, in a pass that goes by `cloud` or by no
+    /// and removal under the holds lock, in a pass that goes by `cloud` or by no
     /// mode, where a login of the service's own never stands in the way;
     /// `None` when the gate refused a request, install or removal it
     /// needed.
     fn settle(
         &self,
-        gate: &dyn AssignmentGate,
         provider: AgentLoginProvider,
         installed: Option<&Installation>,
         answer: Option<&ProviderLogin>,
         now: OffsetDateTime,
-    ) -> Option<Settled> {
+    ) -> Option<Settled<'_>> {
         let Some(answer) = answer else {
             // Cloud no longer names the provider: nothing is authorized.
-            return self.end(
-                gate,
-                provider,
-                installed,
-                AgentLoginState::NotAuthorized,
-                None,
-            );
+            return self.end(provider, installed, AgentLoginState::NotAuthorized, None);
         };
         let named = || RecordedLogin::Named(answer.agent_login_id.clone());
         let kept = || {
@@ -1645,17 +1571,10 @@ impl AgentLoginSetup {
         };
         let generation = match answer.status {
             LoginStatus::Revoked => {
-                return self.end(
-                    gate,
-                    provider,
-                    installed,
-                    AgentLoginState::Revoked,
-                    Some(named()),
-                );
+                return self.end(provider, installed, AgentLoginState::Revoked, Some(named()));
             }
             LoginStatus::Unauthorized => {
                 return self.end(
-                    gate,
                     provider,
                     installed,
                     AgentLoginState::NotAuthorized,
@@ -1694,9 +1613,9 @@ impl AgentLoginSetup {
         {
             return Some(Settled::new(AgentLoginState::Ready, Some(kept())));
         }
-        // No request starts while a held run is working: Cloud would record
-        // and audit a delivery the runner then could not install.
-        gate.none_working().then_some(())?;
+        // Cloud records a delivery. Ask only if this login can be installed,
+        // and check again after the request before changing its files.
+        drop(self.holds.change(provider)?);
         let request = DeliveryRequest {
             os: self.dependencies.os,
             provider,
@@ -1704,16 +1623,11 @@ impl AgentLoginSetup {
             generation,
         };
         match self.dependencies.cloud.delivery(&request) {
-            Ok(delivery) => self.install(gate, installed, &delivery, now, kept()),
-            Err(DeliveryFailure::Refused(DeliveryRefusal::Revoked)) => self.end(
-                gate,
-                provider,
-                installed,
-                AgentLoginState::Revoked,
-                Some(named()),
-            ),
+            Ok(delivery) => self.install(installed, &delivery, now, kept()),
+            Err(DeliveryFailure::Refused(DeliveryRefusal::Revoked)) => {
+                self.end(provider, installed, AgentLoginState::Revoked, Some(named()))
+            }
             Err(DeliveryFailure::Refused(DeliveryRefusal::Unauthorized)) => self.end(
-                gate,
                 provider,
                 installed,
                 AgentLoginState::NotAuthorized,
@@ -1738,12 +1652,11 @@ impl AgentLoginSetup {
 
     fn install(
         &self,
-        gate: &dyn AssignmentGate,
         installed: Option<&Installation>,
         delivery: &Delivery,
         now: OffsetDateTime,
         kept: RecordedLogin,
-    ) -> Option<Settled> {
+    ) -> Option<Settled<'_>> {
         if !delivery
             .provider
             .record_schema_versions()
@@ -1761,8 +1674,8 @@ impl AgentLoginSetup {
             }
         };
         let directory = &self.dependencies.directory;
-        let result = while_still(gate, || install(directory, installed, delivery, now))?;
-        Some(match result {
+        let change = self.holds.change(delivery.provider)?;
+        let settled = match install(directory, installed, delivery, now) {
             Ok(installation) => Settled::new(
                 AgentLoginState::Ready,
                 Some(RecordedLogin::Installed(installation)),
@@ -1771,7 +1684,12 @@ impl AgentLoginSetup {
                 state: refusal.state(),
                 login: Some(kept),
                 failure: refusal.failure(),
+                change: None,
             },
+        };
+        Some(Settled {
+            change: Some(change),
+            ..settled
         })
     }
 
@@ -1785,15 +1703,14 @@ impl AgentLoginSetup {
     /// A recorded install outside the directory, an older build's, is
     /// forgotten, never removed. What could not be removed is recorded as
     /// `install_failed`, so a later pass removes what is left. Each removal
-    /// runs under `gate`.
+    /// runs under the holds lock.
     fn end(
         &self,
-        gate: &dyn AssignmentGate,
         provider: AgentLoginProvider,
         installed: Option<&Installation>,
         state: AgentLoginState,
         login: Option<RecordedLogin>,
-    ) -> Option<Settled> {
+    ) -> Option<Settled<'_>> {
         let directory = &self.dependencies.directory;
         let home = (provider == AgentLoginProvider::Codex).then(|| directory.codex_home());
         let recorded = installed
@@ -1816,33 +1733,35 @@ impl AgentLoginSetup {
             })
             .collect();
         present.dedup();
-        if present.is_empty() {
+        if present.is_empty() && installed.is_none() {
             return Some(Settled::new(state, login));
         }
-        Some(
-            match while_still(gate, || {
-                present.iter().try_for_each(|path| {
-                    if home.as_ref() == Some(path) {
-                        // The login itself goes first, so a home whose removal
-                        // cannot finish holds no login to offer the next
-                        // assignment. Its own failure is not the answer: what
-                        // is left fails the home's removal, which reports it.
-                        let _ = directory.remove_tree(&codex::auth_path(directory));
-                    }
-                    directory.remove_tree(path)
-                })
-            })? {
-                Ok(()) => Settled::new(state, login),
-                Err(error) => Settled::failed(
-                    AgentLoginState::InstallFailed,
-                    installed.cloned().map(RecordedLogin::Installed).or(login),
-                    StepFailure {
-                        stage: FailureStage::Remove,
-                        cause: FailureCause::Io(error.kind()),
-                    },
-                ),
-            },
-        )
+        let change = self.holds.change(provider)?;
+        let removed = present.iter().try_for_each(|path| {
+            if home.as_ref() == Some(path) {
+                // The login itself goes first, so a home whose removal
+                // cannot finish holds no login to offer the next
+                // assignment. Its own failure is not the answer: what
+                // is left fails the home's removal, which reports it.
+                let _ = directory.remove_tree(&codex::auth_path(directory));
+            }
+            directory.remove_tree(path)
+        });
+        let settled = match removed {
+            Ok(()) => Settled::new(state, login),
+            Err(error) => Settled::failed(
+                AgentLoginState::InstallFailed,
+                installed.cloned().map(RecordedLogin::Installed).or(login),
+                StepFailure {
+                    stage: FailureStage::Remove,
+                    cause: FailureCause::Io(error.kind()),
+                },
+            ),
+        };
+        Some(Settled {
+            change: Some(change),
+            ..settled
+        })
     }
 
     /// Where this build keeps the provider's login; `None` for a brokered
@@ -1959,6 +1878,23 @@ impl AgentLoginSetup {
     }
 }
 
+/// Records what the harness reported about the login at the given time.
+fn noted_last_use(outcome: HarnessLoginOutcome, at: OffsetDateTime) -> LastUse {
+    let (outcome, resets_at) = match outcome {
+        HarnessLoginOutcome::Accepted => (UseOutcome::Accepted, None),
+        HarnessLoginOutcome::Refused => (UseOutcome::Refused, None),
+        HarnessLoginOutcome::Exhausted { resets_at } => (UseOutcome::Exhausted, resets_at),
+    };
+    let resets_at = resets_at
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    LastUse {
+        outcome,
+        at,
+        resets_at,
+    }
+}
+
 /// The last use `login` records: the one noted for its install, else the one
 /// last recorded beside it, while that install is the one last recorded; an
 /// install, or an ending, records none.
@@ -1969,6 +1905,12 @@ fn last_use(
 ) -> Option<LastUse> {
     let installation = login.installation()?;
     let previous = previous.filter(|previous| previous.installation() == Some(installation))?;
+    latest_login_use(previous, noted)
+}
+
+/// The latest use at the installed generation, including a use not yet folded into readiness.
+pub(super) fn latest_login_use(login: &LoginReadiness, noted: &[NotedUse]) -> Option<LastUse> {
+    let installation = login.installation()?;
     noted
         .iter()
         .find(|noted| {
@@ -1977,12 +1919,12 @@ fn last_use(
                 && noted.generation == installation.generation
         })
         .map(|noted| noted.last_use)
-        .or(previous.last_use)
+        .or(login.last_use)
 }
 
 /// A use of an offered login, noted while its assignment ran.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct NotedUse {
+pub(super) struct NotedUse {
     provider: AgentLoginProvider,
     agent_login_id: String,
     generation: u64,
@@ -1990,9 +1932,8 @@ struct NotedUse {
 }
 
 /// The uses noted since a pass last folded them in, at most one per
-/// provider, the latest. An observer notes into it while the assignment
-/// runs, when no pass may write, and a pass takes the lock only to read
-/// and to forget what it folded in. A process that stops before a pass
+/// provider, the latest. A step release notes into it, and a pass takes
+/// the lock only to read and to forget what it folded in. A process that stops before a pass
 /// loses them.
 #[derive(Debug, Default)]
 struct NotedUses(Mutex<Vec<NotedUse>>);
@@ -2020,39 +1961,6 @@ impl NotedUses {
     }
 }
 
-/// The observer of one admission.
-struct UseObserver {
-    offered: Vec<OfferedLogin>,
-    uses: Arc<NotedUses>,
-    clock: Clock,
-}
-
-impl HarnessLoginObserver for UseObserver {
-    fn observe(&self, variable: &str, outcome: HarnessLoginOutcome) {
-        // A variable the runner did not add, the service's own, says
-        // nothing of a login the runner holds.
-        let Some(offered) = self
-            .offered
-            .iter()
-            .find(|offered| offered.variable == variable)
-        else {
-            return;
-        };
-        self.uses.note(NotedUse {
-            provider: offered.provider,
-            agent_login_id: offered.agent_login_id.clone(),
-            generation: offered.generation,
-            last_use: LastUse {
-                outcome: match outcome {
-                    HarnessLoginOutcome::Accepted => UseOutcome::Accepted,
-                    HarnessLoginOutcome::Refused => UseOutcome::Refused,
-                },
-                at: (self.clock)(),
-            },
-        });
-    }
-}
-
 /// Whether the runner last knew the provider's login as installed, or as
 /// authorized by Cloud without being ready, `foreign_login` included: the
 /// entries a pass that cannot reach Cloud records as `cloud_unavailable`, so
@@ -2060,18 +1968,6 @@ impl HarnessLoginObserver for UseObserver {
 /// admission makes a pass for.
 fn authorized_or_installed(entry: &LoginReadiness) -> bool {
     entry.installation().is_some() || entry.state.authorized_not_ready()
-}
-
-/// Runs `change` at `gate`'s write level; `None` when the gate refuses it.
-fn while_still<T>(gate: &dyn AssignmentGate, change: impl FnOnce() -> T) -> Option<T> {
-    let mut change = Some(change);
-    let mut result = None;
-    gate.while_still(&mut || {
-        if let Some(change) = change.take() {
-            result = Some(change());
-        }
-    });
-    result
 }
 
 /// A status request's failure with `cause`, named beside each installable
@@ -2097,26 +1993,24 @@ struct PassRecord {
     previous: Option<ReadinessDocument>,
     document: ReadinessDocument,
     failures: Vec<(AgentLoginProvider, StepFailure)>,
-    /// Whether Cloud answered the pass's status request, so that what it
-    /// recorded of each coding agent is Cloud's answer and not what the
-    /// runner last knew.
-    status_answered: bool,
 }
 
 /// A provider's state after a pass, the agent login its entry records, and
 /// the step that failed on the way there, if one did.
-struct Settled {
+struct Settled<'a> {
     state: AgentLoginState,
     login: Option<RecordedLogin>,
     failure: Option<StepFailure>,
+    change: Option<MutexGuard<'a, LoginHoldState>>,
 }
 
-impl Settled {
+impl Settled<'_> {
     const fn new(state: AgentLoginState, login: Option<RecordedLogin>) -> Self {
         Self {
             state,
             login,
             failure: None,
+            change: None,
         }
     }
 
@@ -2129,6 +2023,7 @@ impl Settled {
             state,
             login,
             failure: Some(failure),
+            change: None,
         }
     }
 }

@@ -845,7 +845,7 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
         "action": "connection_authorization.credential_issued",
         "subject": {"kind": "connection_authorization", "id": "cna_01k0z6r1w8f4jy2m7q9v3x5abc"},
         "changes": [
-            {"field": "repository_connection_id", "after": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc"},
+            {"field": "repository_connection_ids", "after": r#"["rpc_01k0z6r1w8f4jy2m7q9v3x5abc","rpc_01k0z6r1w8f4jy2m7q9v3x5abd"]"#},
             {"field": "permissions", "after": "contents:read"}
         ]
     }, {
@@ -941,7 +941,7 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
     assert_eq!(
         issue["changes"],
         serde_json::json!([
-            {"field": "repository_connection_id", "after": "rpc_01k0z6r1w8f4jy2m7q9v3x5abc"},
+            {"field": "repository_connection_ids", "after": r#"["rpc_01k0z6r1w8f4jy2m7q9v3x5abc","rpc_01k0z6r1w8f4jy2m7q9v3x5abd"]"#},
             {"field": "permissions", "after": "contents:read"}
         ])
     );
@@ -966,11 +966,11 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
     server.finish_one();
 
     for (limit, cursor, query) in [
-        (None, None, "?vocabulary=11"),
+        (None, None, "?vocabulary=13"),
         (
             Some(100),
             Some("opaque cursor"),
-            "?limit=100&cursor=opaque+cursor&vocabulary=11",
+            "?limit=100&cursor=opaque+cursor&vocabulary=13",
         ),
     ] {
         let page = serde_json::to_vec(&serde_json::json!({"items": []})).unwrap();

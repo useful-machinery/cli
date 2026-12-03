@@ -15,22 +15,30 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// RunCredentialPick : A first credential pick for a workflow file's integration, or a later change.
+/// RunCredentialPick : A first credential pick for a workflow file's integration or required secret, or a later change.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunCredentialPick {
     /// A tree-relative workflow file path, or null for a whole-run pick.
     #[serde(rename = "workflowPath", deserialize_with = "Option::deserialize")]
     pub workflow_path: Option<String>,
-    /// The provider id. A reader must accept ids it does not know.
+    #[serde(rename = "kind")]
+    pub kind: Kind,
+    /// The provider id for an integration, or the required variable key for a secret.
     #[serde(rename = "integration")]
     pub integration: String,
+    /// The provider whose variable the secret replaced, or null when no provider was replaced.
+    #[serde(
+        rename = "replacedIntegration",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub replaced_integration: Option<String>,
     /// The side the workflow requires, or null when none was recorded.
     #[serde(rename = "requirement", deserialize_with = "Option::deserialize")]
     pub requirement: Option<Requirement>,
     /// The step at which a pick changed, or null for the first pick.
     #[serde(rename = "step", deserialize_with = "Option::deserialize")]
     pub step: Option<String>,
-    /// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a stored token, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
+    /// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a coding agent's stored API key, a stored secret, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
     #[serde(rename = "source")]
     pub source: Source,
     /// The member or organization side that answered, or null where neither answered.
@@ -39,10 +47,10 @@ pub struct RunCredentialPick {
     /// The member whose credential was picked, when recorded.
     #[serde(rename = "principalId", deserialize_with = "Option::deserialize")]
     pub principal_id: Option<String>,
-    /// The member who made the installation authorization, stored the issued token version, or declared the host credential, when recorded.
+    /// The member who made the installation authorization, stored the issued token or secret version, or declared the host credential, when recorded.
     #[serde(rename = "connectedBy", deserialize_with = "Option::deserialize")]
     pub connected_by: Option<String>,
-    /// The newest version of the token issued to the assignment when the pick was recorded.
+    /// The newest version of the token or secret issued to the assignment when the pick was recorded.
     #[serde(rename = "tokenVersion", deserialize_with = "Option::deserialize")]
     pub token_version: Option<i64>,
     /// The declared host credential's cloud provider, or null for other picks.
@@ -57,10 +65,12 @@ pub struct RunCredentialPick {
 }
 
 impl RunCredentialPick {
-    /// A first credential pick for a workflow file's integration, or a later change.
+    /// A first credential pick for a workflow file's integration or required secret, or a later change.
     pub fn new(
         workflow_path: Option<String>,
+        kind: Kind,
         integration: String,
+        replaced_integration: Option<String>,
         requirement: Option<Requirement>,
         step: Option<String>,
         source: Source,
@@ -74,7 +84,9 @@ impl RunCredentialPick {
     ) -> RunCredentialPick {
         RunCredentialPick {
             workflow_path,
+            kind,
             integration,
+            replaced_integration,
             requirement,
             step,
             source,
@@ -86,6 +98,19 @@ impl RunCredentialPick {
             reason,
             recorded_at,
         }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Kind {
+    #[serde(rename = "integration")]
+    RunCredentialPickKindIntegration,
+    #[serde(rename = "secret")]
+    RunCredentialPickKindSecret,
+}
+
+impl Default for Kind {
+    fn default() -> Kind {
+        Self::RunCredentialPickKindIntegration
     }
 }
 /// The side the workflow requires, or null when none was recorded.
@@ -104,7 +129,7 @@ impl Default for Requirement {
         Self::RunCredentialPickRequirementMember
     }
 }
-/// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a stored token, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
+/// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a coding agent's stored API key, a stored secret, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Source {
     #[serde(rename = "host")]
@@ -115,6 +140,8 @@ pub enum Source {
     RunCredentialPickOrgIntegration,
     #[serde(rename = "token")]
     RunCredentialPickToken,
+    #[serde(rename = "secret")]
+    RunCredentialPickSecret,
     #[serde(rename = "none")]
     RunCredentialPickNone,
     #[serde(rename = "declared_host")]

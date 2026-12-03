@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(not(target_vendor = "apple"))]
@@ -66,13 +67,24 @@ pub trait DurableProcessGuardStore: Send + Sync {
 #[derive(Clone, Default)]
 pub struct ProcessGuardRegistry {
     durable: Option<Arc<dyn DurableProcessGuardStore>>,
+    children_lock_path: Option<PathBuf>,
 }
 
 impl ProcessGuardRegistry {
     pub fn durable(store: Arc<dyn DurableProcessGuardStore>) -> Self {
         Self {
             durable: Some(store),
+            children_lock_path: None,
         }
+    }
+
+    pub fn with_children_lock(mut self, path: PathBuf) -> Self {
+        self.children_lock_path = Some(path);
+        self
+    }
+
+    pub(super) fn children_lock_path(&self) -> Option<&Path> {
+        self.children_lock_path.as_deref()
     }
 
     pub fn is_durable(&self) -> bool {

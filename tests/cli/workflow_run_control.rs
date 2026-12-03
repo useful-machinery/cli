@@ -8,19 +8,21 @@ use std::process::{Output, Stdio};
 use super::poll_until;
 use rustix::process::{Pid, Signal, kill_process};
 
+use super::claude_code_installation::{COMPLETE_HELP, ClaudeCodeFixture};
 #[cfg(target_os = "linux")]
 use super::terminal::TerminalSession;
 use super::workflow_continue::{
     COMMAND_TREE_ROOT, FAN_OUT_TREE_ROOT, WAIT_TREE_ROOT, append_control, attempt_count, chained,
-    completed, control, decide, decide_each, fan_out_tree, host_check_tree, host_waiting_run,
-    ordinals_of, partition_event, read_json, resume, status_document, wait_tree,
-    wait_tree_with_json_questions, waiting_run,
+    completed, control, decide, decide_at, decide_each, fan_out_tree, host_check_tree, ordinals_of,
+    partition_event, read_json, resume, status_document, wait_tree, wait_tree_for_repair,
+    wait_tree_with_json_questions, waiting_repair_tree_run, waiting_run,
 };
 use super::workflow_definition::{Home, NESTED_ROOT, nested_bindings};
 use super::workflow_mirror::{LinearStub, nested_resolution, resolution, write_resolution};
 use super::workflow_run::{
-    RunBundle, TreeBundle, assert_usage_error, isolated_command, progress_position,
-    progress_records, run_record, tree_rejection, workflow_run_schema,
+    RunBundle, TreeBundle, assert_usage_error, fixture_path_with_host_tools, git,
+    initialize_git_repository, isolated_command, progress_position, progress_records, run_record,
+    tree_rejection, workflow_run_schema,
 };
 use super::workflow_run_list::shown_plain;
 use super::workflow_status::{RunFileDamage, run_files, show_error, status_schema};
@@ -748,8 +750,9 @@ fn an_approval_wait_is_approved_or_handed_back() {
 // `retry` on a repair wait records the retry with the replacement and runs the continuation itself.
 #[test]
 fn a_repair_wait_is_retried_by_the_retry_command() {
-    let bundle = wait_tree();
-    let (run, terminal) = waiting_run(&bundle, "retried", "failed");
+    let bundle = wait_tree_for_repair();
+    let fixture = bundle.fixture_dir();
+    let (run, terminal) = waiting_repair_tree_run(&bundle, "retried", "failed");
     let wait = terminal["wait"].clone();
     assert_eq!(wait["kind"], "repair", "{terminal}");
     let profiles = serde_json::json!({
@@ -768,8 +771,8 @@ fn a_repair_wait_is_retried_by_the_retry_command() {
             .unwrap(),
     )
     .unwrap();
-    decide(&bundle, "design", "planned");
-    decide(&bundle, "review", "approve");
+    decide_at(&fixture, "design", "planned");
+    decide_at(&fixture, "review", "approve");
     let output = run_control(
         None,
         "retry",
@@ -800,7 +803,7 @@ fn a_repair_wait_is_retried_by_the_retry_command() {
         "{child}"
     );
 
-    let (run, _) = waiting_run(&bundle, "not-repair", "blocked");
+    let (run, _) = waiting_repair_tree_run(&bundle, "not-repair", "blocked");
     refused(
         &run_control(None, "retry", &run, &[]),
         "retry",
@@ -819,16 +822,31 @@ fn a_host_wait_is_retried_without_reading_its_check() {
         "bin/host-check",
         "#!/bin/sh\ntouch checked\ntest -e healthy\n",
     );
+    bundle.write_fixture_program(
+        "bin/decide",
+        "#!/bin/sh\nfixture=FIXTURE_DIR\ntest -e \"$fixture/ready\" || exit 71\nprintf planned > verdict.txt\n",
+    );
+    let start_waiting = |name| {
+        let destination = bundle.result(name);
+        let terminal = completed(
+            &isolated_command(&bundle.args(&destination))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(terminal["wait"]["kind"], "host", "{terminal}");
+        destination.canonicalize().unwrap()
+    };
     let root = bundle.execution_root();
     let checked = root.join("checked");
-    let run = host_waiting_run(&bundle, "host-retried");
+    let ready = bundle.fixture_dir().join("ready");
+    let run = start_waiting("host-retried");
     let wait = read_json(&run.join("wait.json"));
     // The marker is what a run of the check leaves: a `resume` that holds the wait writes it.
     let held = super::workflow_continue::completed(&super::workflow_continue::resume(&run));
     assert_eq!(held["outcome"], "waiting", "{held}");
     assert!(checked.exists());
     fs::remove_file(&checked).unwrap();
-    fs::write(root.join("exit-code"), "0").unwrap();
+    fs::write(&ready, "").unwrap();
     let output = run_control(None, "retry", &run, &[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let last = serde_json::Deserializer::from_slice(&output.stdout)
@@ -850,7 +868,8 @@ fn a_host_wait_is_retried_without_reading_its_check() {
     assert_eq!(attempt_count(&run), 2);
     assert!(!checked.exists());
 
-    let run = host_waiting_run(&bundle, "host-withdrawn");
+    fs::remove_file(&ready).unwrap();
+    let run = start_waiting("host-withdrawn");
     let output = run_control(None, "cancel", &run, &[]);
     let document = recorded_as(&output, "cancel", "withdrawn", &run);
     assert_eq!(
@@ -860,6 +879,391 @@ fn a_host_wait_is_retried_without_reading_its_check() {
     let record = run_record(&run);
     assert_eq!(record["outcome"], "withdrawn", "{record}");
     assert!(!checked.exists());
+}
+
+const CREDENTIAL_WAIT_AGENT: &str = "schemaVersion: 1
+environmentPassthrough: [CLAUDE_CONFIG_DIR]
+agentProfiles:
+  local:
+    harness:
+      kind: claude_code
+      config:
+        model: fixture/claude
+        effort: high
+steps:
+  prepare:
+    kind: cmd
+    command: {argv: ['true']}
+  answer:
+    kind: agent
+    dependsOn: [prepare]
+    agent:
+      profile: local
+      systemPrompt: system.md
+      message:
+        text:
+          - file: message.md
+    outputs:
+      response:
+        kind: text
+        from: agent_response
+  followup:
+    kind: cmd
+    inputs:
+      response: {ref: outputs.answer.response}
+    command: {argv: ['true']}
+  audit:
+    kind: cmd
+    dependsOn: [prepare]
+    command: {argv: ['true']}
+";
+const CREDENTIAL_WAIT_ROOT: &str = "schemaVersion: 1
+environmentPassthrough: [CLAUDE_CONFIG_DIR]
+outcomes: [landed]
+steps:
+  stage:
+    kind: workflow
+    workflow: child.yaml
+    on:
+      succeeded: exit.landed
+      failed:
+        wait: repair
+        then: stage
+";
+const CREDENTIAL_WAIT_CLAUDE: &str = r#"set -eu
+model=
+session=
+previous=
+for argument in "$@"; do
+  if [ "$previous" = --model ]; then model=$argument; fi
+  if [ "$previous" = --session-id ]; then session=$argument; fi
+  previous=$argument
+done
+IFS= read -r _ || :
+printf '{"type":"system","subtype":"init","cwd":"%s","session_id":"%s","model":"%s","permissionMode":"auto","claude_code_version":"2.1.300"}\n' "$PWD" "$session" "$model"
+sessions="$CLAUDE_CONFIG_DIR/sessions"
+if [ -s "$sessions" ]; then
+  printf '%s\n' "$session" >> "$sessions"
+  printf '{"type":"assistant","message":{"id":"msg-fixture","type":"message","role":"assistant","content":[{"type":"text","text":"continued"}],"model":"%s"},"parent_tool_use_id":null,"session_id":"%s"}\n' "$model" "$session"
+  printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"continued","session_id":"%s"}\n' "$session"
+else
+  printf '%s\n' "$session" > "$sessions"
+  IFS= read -r reset < "$CLAUDE_CONFIG_DIR/reset"
+  if [ "$reset" = refused ]; then
+    reason=unauthorized
+  else
+    reason=usage_limit_exceeded
+    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%s}}\n' "$reset"
+  fi
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"%s","session_id":"%s"}\n' "$reason" "$session"
+fi
+"#;
+
+const CREDENTIAL_FUTURE_RESET: &str = "1893456000";
+const CREDENTIAL_PAST_RESET: &str = "946735200";
+
+struct CredentialWaitFixture {
+    _bundle: TreeBundle,
+    _claude: ClaudeCodeFixture,
+    run: PathBuf,
+    config: PathBuf,
+    path: std::ffi::OsString,
+    wait: serde_json::Value,
+}
+
+impl CredentialWaitFixture {
+    fn enter(staged: bool, reset: &str) -> Self {
+        let bundle = if staged {
+            let bundle = TreeBundle::new(CREDENTIAL_WAIT_ROOT);
+            bundle.write_source("child.yaml", CREDENTIAL_WAIT_AGENT);
+            bundle
+        } else {
+            TreeBundle::new(CREDENTIAL_WAIT_AGENT)
+        };
+        bundle.write_source("system.md", "system");
+        bundle.write_source("message.md", "prompt");
+        let claude = ClaudeCodeFixture::with_execution(
+            "2.1.300 (Claude Code)",
+            COMPLETE_HELP,
+            true,
+            CREDENTIAL_WAIT_CLAUDE,
+        );
+        let config = bundle.execution_root().join("claude");
+        fs::create_dir(&config).unwrap();
+        fs::write(config.join("reset"), format!("{reset}\n")).unwrap();
+        let path = fixture_path_with_host_tools(&[claude.path_directory()]);
+        let run = bundle.result("credential-wait");
+        let output = isolated_command(&bundle.args(&run))
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .output()
+            .unwrap();
+        let terminal = completed(&output);
+        assert_eq!(terminal["outcome"], "waiting", "{terminal}");
+        let run = fs::canonicalize(run).unwrap();
+        let wait = read_json(&run.join("wait.json"));
+        assert_eq!(terminal["wait"], wait);
+        assert_eq!(wait["kind"], "credential", "{wait}");
+        Self {
+            _bundle: bundle,
+            _claude: claude,
+            run,
+            config,
+            path,
+            wait,
+        }
+    }
+
+    fn control(&self, leaf: &str) -> Output {
+        control_command(None, leaf, &self.run, &[])
+            .env("PATH", &self.path)
+            .env("CLAUDE_CONFIG_DIR", &self.config)
+            .output()
+            .unwrap()
+    }
+
+    fn assert_step_reran(&self, run: &Path, reason: &str) {
+        assert_eq!(attempt_count(run), 2);
+        let result = attempt_result(run, 2);
+        assert_eq!(result["continuation"]["reason"], reason, "{result}");
+        assert_eq!(result["outcome"], "succeeded", "{result}");
+        assert_eq!(
+            step_states(&result),
+            states(&[
+                ("prepare", "inherited"),
+                ("answer", "succeeded"),
+                ("followup", "succeeded"),
+                ("audit", "succeeded"),
+            ]),
+            "{result}"
+        );
+        let answer = step(&result["steps"], "answer");
+        assert_eq!(
+            answer["invocations"].as_array().unwrap().len(),
+            1,
+            "{answer}"
+        );
+        let sessions = fs::read_to_string(self.config.join("sessions")).unwrap();
+        let sessions = sessions.lines().collect::<Vec<_>>();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert!(
+            !sessions[0].is_empty() && !sessions[1].is_empty(),
+            "{sessions:?}"
+        );
+        assert_ne!(sessions[0], sessions[1]);
+    }
+}
+
+#[test]
+fn a_credential_wait_is_recorded_locally_and_carried_through_a_stage() {
+    let facts = serde_json::json!({
+        "provider": "claude_code",
+        "reason": "exhausted",
+        "repairers": ["host"],
+        "resetsAt": "2030-01-01T00:00:00Z",
+    });
+    for (staged, step, then) in [
+        (false, serde_json::json!(["answer"]), "answer"),
+        (true, serde_json::json!(["stage", "answer"]), "stage"),
+    ] {
+        let fixture = CredentialWaitFixture::enter(staged, CREDENTIAL_FUTURE_RESET);
+        let wait = &fixture.wait;
+        assert_eq!(wait["step"], step, "{wait}");
+        assert_eq!(wait["then"], then, "{wait}");
+        assert_eq!(wait["payload"]["credential"], facts, "{wait}");
+        assert!(wait.get("release").is_none(), "{wait}");
+        let summary = wait["payload"]["summary"].as_str().unwrap();
+        for value in ["claude_code", "exhausted", "2030-01-01T00:00:00Z", "host"] {
+            assert!(summary.contains(value), "{summary}");
+        }
+        if !staged {
+            let viewed = fixture.control("view");
+            assert!(viewed.status.success(), "{viewed:?}");
+            let view = json(&viewed);
+            let followup = view["result"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["id"] == "followup")
+                .unwrap();
+            assert_eq!(followup["detail"]["code"], "not_reached", "{followup}");
+
+            let shown = shown_plain(&fixture.run);
+            let wait_report = shown.split_once("wait: credential").unwrap().1;
+            let wait_report = wait_report.split_once("  payload:").unwrap().0;
+            let record = run_record(&fixture.run);
+            let run_id = record["id"].as_str().unwrap();
+            for expected in [
+                "claude_code",
+                "exhausted",
+                "2030-01-01T00:00:00Z",
+                "the runner's host",
+                &format!("useful workflow run resume {run_id}"),
+                &format!("useful workflow run retry {run_id}"),
+            ] {
+                assert!(
+                    wait_report.contains(expected),
+                    "missing {expected:?} in {shown}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_credential_wait_is_retried_without_waiting_for_its_reset() {
+    let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_FUTURE_RESET);
+    let terminal = last_document(&fixture.control("retry"));
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        terminal["result"]["continuation"]["reason"], "retry",
+        "{terminal}"
+    );
+    let control = read_json(&fixture.run.join("controls/0001-retry.json"));
+    assert_eq!(control["event"], "control.retry", "{control}");
+    assert_eq!(control["wait"], wait_id(&fixture.wait), "{control}");
+    fixture.assert_step_reran(&fixture.run, "retry");
+}
+
+// SC-AGENTOUTCOME-5
+#[test]
+fn resume_retries_a_credential_wait_after_its_reported_reset() {
+    for (reset, reason) in [
+        (CREDENTIAL_FUTURE_RESET, "exhausted"),
+        ("refused", "refused"),
+    ] {
+        let fixture = CredentialWaitFixture::enter(false, reset);
+        assert_eq!(fixture.wait["payload"]["credential"]["reason"], reason);
+        let held = completed(&fixture.control("resume"));
+        assert_eq!(held["outcome"], "waiting", "{held}");
+        assert_eq!(held["wait"], fixture.wait, "{held}");
+        assert_eq!(attempt_count(&fixture.run), 1);
+        assert_eq!(control_count(&fixture.run), 0);
+    }
+
+    let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_PAST_RESET);
+    assert_eq!(
+        fixture.wait["payload"]["credential"]["resetsAt"],
+        "2000-01-01T14:00:00Z"
+    );
+    let terminal = last_document(&fixture.control("resume"));
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        terminal["result"]["continuation"]["reason"], "resume",
+        "{terminal}"
+    );
+    assert_eq!(control_count(&fixture.run), 0);
+    fixture.assert_step_reran(&fixture.run, "resume");
+}
+
+#[test]
+fn a_credential_wait_can_be_withdrawn() {
+    let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_FUTURE_RESET);
+    let document = recorded_as(
+        &fixture.control("cancel"),
+        "cancel",
+        "withdrawn",
+        &fixture.run,
+    );
+    assert_eq!(
+        document["control"]["wait"],
+        wait_id(&fixture.wait),
+        "{document}"
+    );
+    let run = run_record(&fixture.run);
+    assert_eq!(run["state"], "exited", "{run}");
+    assert_eq!(run["outcome"], "withdrawn", "{run}");
+    assert_eq!(attempt_count(&fixture.run), 1);
+}
+
+#[test]
+fn retry_continues_the_child_that_entered_a_credential_wait() {
+    let fixture = CredentialWaitFixture::enter(true, CREDENTIAL_FUTURE_RESET);
+    let children = fixture.run.join("children/stage");
+    assert_eq!(ordinals_of(&children), ["000001"]);
+    let child = children.join("000001");
+    let id = run_record(&child)["id"].clone();
+    let terminal = last_document(&fixture.control("retry"));
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        terminal["result"]["continuation"]["reason"], "retry",
+        "{terminal}"
+    );
+    assert_eq!(ordinals_of(&children), ["000001"]);
+    assert_eq!(run_record(&child)["id"], id);
+    fixture.assert_step_reran(&child, "retry");
+}
+
+// An upgraded run keeps its credential wait, and the successor's retry reruns the failed step
+// with the steps the wait left unstarted.
+#[test]
+fn a_credential_wait_is_carried_by_an_upgrade_and_retried() {
+    let bundle = TreeBundle::new(CREDENTIAL_WAIT_AGENT);
+    bundle.write_source("system.md", "system");
+    bundle.write_source("message.md", "prompt");
+    let root = CREDENTIAL_WAIT_AGENT.replacen("schemaVersion: 1\n", WAIT_TREE_HEADER, 1);
+    let published = PublishedWaitTree::publish_root(bundle, &root);
+    let claude = ClaudeCodeFixture::with_execution(
+        "2.1.300 (Claude Code)",
+        COMPLETE_HELP,
+        true,
+        CREDENTIAL_WAIT_CLAUDE,
+    );
+    let config = published.bundle.execution_root().join("claude");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("reset"), format!("{CREDENTIAL_FUTURE_RESET}\n")).unwrap();
+    let path = fixture_path_with_host_tools(&[claude.path_directory()]);
+    let with_claude = |mut command: std::process::Command| {
+        command
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .output()
+            .unwrap()
+    };
+    let terminal = completed(&with_claude(
+        published.create_command(&published.definition, &[]),
+    ));
+    assert_eq!(terminal["wait"]["kind"], "credential", "{terminal}");
+    let predecessor = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
+    let predecessor_id = run_record(&predecessor)["id"].as_str().unwrap().to_owned();
+
+    published
+        .bundle
+        .write_source("message.md", "prompt, revised");
+    assert_eq!(published.republish(&[])["revision"]["n"], 2);
+    let home = Some(&published.home);
+    let upgraded = completed(&with_claude(control_command(
+        home,
+        "upgrade",
+        &predecessor_id,
+        &[],
+    )));
+    assert_eq!(upgraded["outcome"], "upgraded", "{upgraded}");
+    assert_eq!(upgraded["wait"], terminal["wait"], "{upgraded}");
+    let successor = PathBuf::from(upgraded["runDirectory"].as_str().unwrap());
+    assert_ne!(successor, predecessor);
+
+    let retried = last_document(&with_claude(control_command(
+        home,
+        "retry",
+        &successor,
+        &[],
+    )));
+    assert_eq!(retried["outcome"], "succeeded", "{retried}");
+    assert_eq!(
+        retried["result"]["continuation"]["reason"], "retry",
+        "{retried}"
+    );
+    assert_eq!(
+        step_states(&retried["result"]),
+        states(&[
+            ("prepare", "inherited"),
+            ("answer", "succeeded"),
+            ("followup", "succeeded"),
+            ("audit", "succeeded"),
+        ]),
+        "{retried}"
+    );
 }
 
 // `pause` parks the run before its step until `unpause` names it, and `create --pause-before` sets
@@ -1170,7 +1574,7 @@ impl LiveRun {
     }
 
     /// The `useful` process's output once it exits.
-    fn output(&mut self) -> Output {
+    pub(super) fn output(&mut self) -> Output {
         use std::io::Read as _;
         let stderr = self.process.stderr.take().map(|mut pipe| {
             std::thread::spawn(move || {
@@ -1230,9 +1634,12 @@ fn cancel_ends_a_live_run() {
 /// Starts the wait tree with its `design` stage held and planned, and waits until a live
 /// process holds the run at that stage: the live run and its run directory.
 pub(super) fn live_run_held_at_design(bundle: &TreeBundle, name: &str) -> (LiveRun, PathBuf) {
-    let execution = bundle.execution_root();
+    hold_design(bundle, name, bundle.execution_root())
+}
+
+fn hold_design(bundle: &TreeBundle, name: &str, execution: &Path) -> (LiveRun, PathBuf) {
     fs::write(execution.join("hold-design"), "").unwrap();
-    decide(bundle, "design", "planned");
+    decide_at(execution, "design", "planned");
     let destination = bundle.result(name);
     let live = LiveRun {
         process: isolated_command(&bundle.args(&destination))
@@ -2102,12 +2509,13 @@ fn resume_ends_an_abandoned_run_whose_withdrawal_is_pending() {
 
 #[test]
 fn a_refused_continuation_of_an_abandoned_run_writes_nothing() {
-    let bundle = wait_tree();
-    decide(&bundle, "review", "approve");
-    let (mut live, run) = live_run_held_at_design(&bundle, "abandoned-invalid-selection");
+    let bundle = wait_tree_for_repair();
+    let controls = bundle.fixture_dir();
+    decide_at(&controls, "review", "approve");
+    let (mut live, run) = hold_design(&bundle, "abandoned-invalid-selection", &controls);
     live.process.kill().unwrap();
     live.process.wait().unwrap();
-    fs::remove_file(bundle.execution_root().join("hold-design")).unwrap();
+    fs::remove_file(controls.join("hold-design")).unwrap();
     fs::write(&live.release, "").unwrap();
     let before = records(&run);
 
@@ -2252,11 +2660,12 @@ fn a_withdraw_before_a_continuation_begins_ends_the_abandoned_run() {
         live.process.kill().unwrap();
         live.process.wait().unwrap();
         fs::write(&live.release, "").unwrap();
-        let execution_root = bundle.execution_root().to_str().unwrap().to_owned();
+        let clean_root = tempfile::tempdir().unwrap();
+        let execution_root = clean_root.path().to_str().unwrap();
         let args = if all {
-            vec!["--all", "--execution-root", &execution_root]
+            vec!["--all", "--execution-root", execution_root]
         } else {
-            vec!["--from", "design"]
+            vec!["--from", "design", "--execution-root", execution_root]
         };
 
         let gate = bundle.result(&format!("{name}-begin-gate"));
@@ -2728,12 +3137,12 @@ pub(super) struct RestartedSubject {
 impl RestartedSubject {
     pub(super) fn new() -> Self {
         let published = PublishedWaitTree::with_subject();
+        decide(&published.bundle, "review", "approve");
         let (predecessor, predecessor_id) = published.waiting_for(&published.definition, "AUTO-1");
         let review = published.bundle.source_root().join("review.yaml");
         let changed = format!("{}# revision 2\n", fs::read_to_string(&review).unwrap());
         published.bundle.write_source("review.yaml", &changed);
         assert_eq!(published.republish(&[])["revision"]["n"], 2);
-        decide(&published.bundle, "review", "approve");
         let output = run_control(
             Some(&published.home),
             "upgrade",
@@ -3137,19 +3546,36 @@ fn a_restarted_successors_design_receives_the_predecessors_answers() {
     let seen = bundle.execution_root().join("seen-answers");
     let answers = read_json(&seen);
     assert!(answers.is_object(), "{answers}");
-    fs::remove_file(&seen).unwrap();
+    let clean_root = tempfile::tempdir().unwrap();
+    for name in ["questions.txt", "verdict-design", "verdict-review"] {
+        fs::copy(
+            bundle.execution_root().join(name),
+            clean_root.path().join(name),
+        )
+        .unwrap();
+    }
 
     let review = bundle.source_root().join("review.yaml");
     let changed = format!("{}# revision 2\n", fs::read_to_string(&review).unwrap());
     bundle.write_source("review.yaml", &changed);
     assert_eq!(published.republish(&[])["revision"]["n"], 2);
-    let output = run_control(home, "upgrade", &predecessor_id, &["--from", "design"]);
+    let output = run_control(
+        home,
+        "upgrade",
+        &predecessor_id,
+        &[
+            "--from",
+            "design",
+            "--execution-root",
+            clean_root.path().to_str().unwrap(),
+        ],
+    );
     let terminal = completed(&output);
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
     assert_eq!(terminal["wait"]["kind"], "approval", "{terminal}");
     let successor = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
     assert_ne!(successor, predecessor);
-    assert_eq!(read_json(&seen), answers);
+    assert_eq!(read_json(&clean_root.path().join("seen-answers")), answers);
     assert_eq!(control_count(&successor), 1);
 }
 
@@ -3267,6 +3693,7 @@ fn list_and_show_print_a_restarted_runs_lineage() {
 fn a_restart_sets_text_inputs_of_the_current_revision() {
     let published = PublishedWaitTree::with_subject();
     let home = Some(&published.home);
+    decide(&published.bundle, "review", "approve");
     let (predecessor, predecessor_id) = published.waiting_for(&published.definition, "AUTO-1");
     published.bundle.write_source(
         "workflow.yaml",
@@ -3277,7 +3704,6 @@ fn a_restart_sets_text_inputs_of_the_current_revision() {
         ),
     );
     assert_eq!(published.republish(&[])["revision"]["n"], 2);
-    decide(&published.bundle, "review", "approve");
     let runs = predecessor.parent().unwrap();
     let before = records(&predecessor);
     let unchanged = || {
@@ -3791,6 +4217,32 @@ fn a_restart_at_a_fan_out_waiting_past_its_first_element_advises_upgrade() {
         waits_at_element(&successor, item);
         (successor, String::from_utf8(output.stderr.clone()).unwrap())
     };
+    let restart = |id: &str, step: &str, first_verdict: &str| {
+        let original_root = published.bundle.execution_root();
+        let clean_root = original_root.with_file_name(format!("restart-{id}"));
+        fs::create_dir(&clean_root).unwrap();
+        for name in [
+            "verdict-design.txt",
+            "parts.json",
+            "verdict-build-b",
+            "verdict-build-c",
+            "verdict-merge.txt",
+        ] {
+            fs::copy(original_root.join(name), clean_root.join(name)).unwrap();
+        }
+        fs::write(clean_root.join("verdict-build-a"), first_verdict).unwrap();
+        run_control(
+            home,
+            "upgrade",
+            id,
+            &[
+                "--from",
+                step,
+                "--execution-root",
+                clean_root.to_str().unwrap(),
+            ],
+        )
+    };
     let restarted = |output: &Output| restarted_at(output, 2);
     let advises = |stderr: &str| stderr.contains("useful workflow run upgrade");
     let terminal = completed(&published.create(&[]));
@@ -3798,12 +4250,7 @@ fn a_restart_at_a_fan_out_waiting_past_its_first_element_advises_upgrade() {
     waits_at_element(&predecessor, 2);
     let predecessor_id = run_record(&predecessor)["id"].as_str().unwrap().to_owned();
 
-    let (successor, stderr) = restarted(&run_control(
-        home,
-        "upgrade",
-        &predecessor_id,
-        &["--from", "build"],
-    ));
+    let (successor, stderr) = restarted(&restart(&predecessor_id, "build", "built"));
     assert_eq!(
         ordinals_of(&successor.join("children/build")),
         ["000001", "000002"]
@@ -3824,22 +4271,15 @@ fn a_restart_at_a_fan_out_waiting_past_its_first_element_advises_upgrade() {
     assert_eq!(records(&successor), before);
     waits_at_element(&successor, 2);
 
-    let (third, stderr) = restarted(&run_control(
-        home,
-        "upgrade",
-        &successor_id,
-        &["--from", "design"],
-    ));
+    let (third, stderr) = restarted(&restart(&successor_id, "design", "built"));
     assert!(!advises(&stderr), "{stderr}");
 
     // A run waiting at the first element is where the restart starts anyway: once the first
     // part blocks, the restart that leaves element 2 advises and the one that leaves element 1
     // does not.
-    let blocked_first = published.bundle.execution_root().join("verdict-build-a");
-    fs::write(blocked_first, "blocked").unwrap();
     let restart_at_build = |run: &Path| {
         let id = run_record(run)["id"].as_str().unwrap().to_owned();
-        restarted_at(&run_control(home, "upgrade", &id, &["--from", "build"]), 1)
+        restarted_at(&restart(&id, "build", "blocked"), 1)
     };
     let (fourth, stderr) = restart_at_build(&third);
     assert!(advises(&stderr), "{stderr}");
@@ -4062,28 +4502,31 @@ steps:
 /// received as `seen-read[-<part>]` and `seen-plan[-<part>]`, and `route` the `notes` it
 /// received, when it has any, as `seen-notes[-<part>]`; `route` then exits 71 while
 /// `host-down[-<part>]` exists, and requires the omitted `findings` to read `null` and
-/// `plan[-<part>].md` to read `fenced`; `effect` appends one line to `effects`.
+/// `plan[-<part>].md` to read `fenced`; `effect` appends one line to `effects`. Counts,
+/// observations and the `route-blocked[-<part>]` signal live outside the execution root.
 const STAGE_TREE_PROGRAM: &str = "#!/bin/sh
 set -eu
-count=$(($(cat \"count-$1\" 2>/dev/null || printf 0) + 1))
-printf '%s' \"$count\" > \"count-$1\"
+fixture=FIXTURE_DIR
+count=$(($(cat \"$fixture/count-$1\" 2>/dev/null || printf 0) + 1))
+printf '%s' \"$count\" > \"$fixture/count-$1\"
 part=$(cat \"${USEFUL_STEP_INPUTS:-/nonexistent}/values/part\" 2>/dev/null || true)
 suffix=${part:+-$part}
 case \"$1\" in
   read) printf 'read-%s' \"$count\" > read.txt ;;
   plan)
-    cat \"$USEFUL_STEP_INPUTS/values/read\" > \"seen-read$suffix\"
+    cat \"$USEFUL_STEP_INPUTS/values/read\" > \"$fixture/seen-read$suffix\"
     printf 'plan-%s' \"$count\" > plan.txt ;;
   route)
-    cat \"$USEFUL_STEP_INPUTS/values/plan\" > \"seen-plan$suffix\"
+    cat \"$USEFUL_STEP_INPUTS/values/plan\" > \"$fixture/seen-plan$suffix\"
     test ! -e \"$USEFUL_STEP_INPUTS/values/notes\" ||
-      cat \"$USEFUL_STEP_INPUTS/values/notes\" > \"seen-notes$suffix\"
-    test ! -e \"host-down$suffix\" || exit 71
+      cat \"$USEFUL_STEP_INPUTS/values/notes\" > \"$fixture/seen-notes$suffix\"
+    test ! -e \"$fixture/host-down$suffix\" || exit 71
     test \"$(cat \"$USEFUL_STEP_INPUTS/values/findings\")\" = null
+    test ! -e \"$fixture/route-blocked$suffix\"
     grep -qx fenced \"plan$suffix.md\"
     printf planned > verdict.txt ;;
   effect) printf 'effect%s\\n' \"$suffix\" >> effects ;;
-  close) test ! -e close-fails ;;
+  close) test ! -e \"$fixture/close-fails\" ;;
 esac
 ";
 
@@ -4095,13 +4538,13 @@ pub(super) fn stage_tree(root: &str) -> TreeBundle {
         "findings.schema.json",
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"#,
     );
-    bundle.write_program("bin/stage", STAGE_TREE_PROGRAM);
+    bundle.write_fixture_program("bin/stage", STAGE_TREE_PROGRAM);
     bundle
 }
 
 /// The stage tree under `root`, one of the stage roots, whose `design` routes `host_failed`
 /// to `{wait: host, then: design, limit: 2, else: {wait: repair, then: design}}` and whose
-/// `requires.check` is `host-check`, healthy once the execution root holds `healthy`
+/// `requires.check` is `host-check`, healthy once the fixture holds `healthy`
 /// (SC-CONTINUE-15). The child's `route` exits 71, an infrastructure exit code, while
 /// `host-down[-<part>]` exists, after `read` and `plan` succeeded.
 fn host_stage_tree(root: &str) -> TreeBundle {
@@ -4141,9 +4584,9 @@ fn host_stage_tree(root: &str) -> TreeBundle {
                 1,
             ),
     );
-    bundle.write_program(
+    bundle.write_fixture_program(
         "bin/host-check",
-        super::workflow_continue::HOST_CHECK_PROGRAM,
+        "#!/bin/sh\nfixture=FIXTURE_DIR\ntest -e \"$fixture/healthy\"\n",
     );
     bundle
 }
@@ -4205,6 +4648,7 @@ exports:
 fn finalizing_stage_tree(failed_edge: &str, route_command: &str) -> TreeBundle {
     let bundle = TreeBundle::new(&format!(
         "schemaVersion: 1
+programs: [bin]
 outcomes: [landed, failed]
 steps:
   design:
@@ -4217,9 +4661,17 @@ finalizers:
   cleanup:
     kind: cmd
     command:
-      argv: [sh, -c, 'printf cleaned >> cleanup.txt']
+      argv: [cleanup]
 "
     ));
+    bundle.write_fixture_program(
+        "bin/cleanup",
+        "#!/bin/sh\nprintf cleaned >> FIXTURE_DIR/cleanup.txt\n",
+    );
+    bundle.write_fixture_program(
+        "bin/is-repaired",
+        "#!/bin/sh\ntest -f FIXTURE_DIR/repaired\n",
+    );
     bundle.write_source(
         "design.yaml",
         &format!(
@@ -4248,9 +4700,9 @@ steps:
 fn a_repair_wait_of_a_workflow_with_finalizers_publishes_no_finalization_and_runs_no_cleanup() {
     let bundle = finalizing_stage_tree(
         "{wait: repair, then: design}",
-        "test -f repaired && printf planned > verdict.txt",
+        "is-repaired && printf planned > verdict.txt",
     );
-    let marker = bundle.execution_root().join("cleanup.txt");
+    let marker = bundle.fixture_dir().join("cleanup.txt");
     let destination = bundle.result("wait-before-finalization");
     let output = isolated_command(&bundle.args(&destination))
         .candidate_output()
@@ -4276,7 +4728,7 @@ fn a_repair_wait_of_a_workflow_with_finalizers_publishes_no_finalization_and_run
     assert!(!summary.contains("finalization phase"), "{summary}");
     assert!(!marker.exists());
 
-    fs::write(bundle.execution_root().join("repaired"), "").unwrap();
+    fs::write(bundle.fixture_dir().join("repaired"), "").unwrap();
     let finished = last_document(&run_control(None, "retry", &run, &[]));
     assert_eq!(finished["outcome"], "succeeded", "{finished}");
     assert_eq!(finished["result"]["finalization"]["trigger"], "succeeded");
@@ -4300,15 +4752,15 @@ fn a_continued_attempt_of_a_workflow_with_finalizers_publishes_no_finalization()
         "succeeded"
     );
     assert_eq!(
-        fs::read_to_string(bundle.execution_root().join("cleanup.txt")).unwrap(),
+        fs::read_to_string(bundle.fixture_dir().join("cleanup.txt")).unwrap(),
         "cleaned"
     );
 }
 
-/// How often each of `read`, `plan` and `route` ran in `root`.
-fn stage_counts(root: &Path) -> [u32; 3] {
+/// How often each of `read`, `plan` and `route` ran.
+fn stage_counts(fixture: &Path) -> [u32; 3] {
     ["read", "plan", "route"].map(|step| {
-        fs::read_to_string(root.join(format!("count-{step}")))
+        fs::read_to_string(fixture.join(format!("count-{step}")))
             .map_or(0, |count| count.parse().unwrap())
     })
 }
@@ -4402,13 +4854,15 @@ pub(super) fn file_tree(directory: &Path) -> std::collections::BTreeMap<PathBuf,
 fn a_repair_retry_continues_the_failed_child_without_repeating_its_completed_steps() {
     let bundle = stage_tree(STAGE_TREE_ROOT);
     let root = bundle.execution_root();
-    fs::write(root.join("plan.md"), "unfenced").unwrap();
+    let fixture = bundle.fixture_dir();
+    fs::write(root.join("plan.md"), "fenced").unwrap();
+    fs::write(fixture.join("route-blocked"), "").unwrap();
     let (run, wait) = repair_waiting_stage(&bundle, "repaired", &[]);
     assert_eq!(wait["payload"]["child"], "children/design/000001", "{wait}");
     let child = run.join("children/design/000001");
     let child_id = run_record(&child)["id"].clone();
     let first_attempt = file_tree(&child.join("attempts/000001"));
-    assert_eq!(stage_counts(root), [1, 1, 1]);
+    assert_eq!(stage_counts(&fixture), [1, 1, 1]);
 
     // Unrepaired, the retry continues the same child, whose route fails again.
     let waiting = last_document(&run_control(None, "retry", &run, &[]));
@@ -4417,14 +4871,13 @@ fn a_repair_retry_continues_the_failed_child_without_repeating_its_completed_ste
         waiting["wait"]["payload"]["child"],
         "children/design/000001"
     );
-    assert_eq!(stage_counts(root), [1, 1, 2]);
+    assert_eq!(stage_counts(&fixture), [1, 1, 2]);
     assert_eq!(ordinals_of(&run.join("children/design")), ["000001"]);
     assert_eq!(attempt_count(&child), 2);
 
-    // The operator repairs only the workspace; the workspace copy of `plan`'s file changes
-    // too, but its retained output is what `route` reads.
-    fs::write(root.join("plan.md"), "fenced").unwrap();
-    fs::write(root.join("plan.txt"), "replaced").unwrap();
+    // Remove the external failure signal. The checkout still matches the entry and
+    // `route` receives the inherited output.
+    fs::remove_file(fixture.join("route-blocked")).unwrap();
     let replacement = bundle.result("replacement.json");
     fs::create_dir_all(replacement.parent().unwrap()).unwrap();
     fs::write(
@@ -4486,13 +4939,13 @@ fn a_repair_retry_continues_the_failed_child_without_repeating_its_completed_ste
         "claude_code",
         "{last}"
     );
-    assert_eq!(stage_counts(root), [1, 1, 3]);
+    assert_eq!(stage_counts(&fixture), [1, 1, 3]);
     assert_eq!(
-        fs::read_to_string(root.join("seen-read")).unwrap(),
+        fs::read_to_string(fixture.join("seen-read")).unwrap(),
         "read-1"
     );
     assert_eq!(
-        fs::read_to_string(root.join("seen-plan")).unwrap(),
+        fs::read_to_string(fixture.join("seen-plan")).unwrap(),
         "plan-1"
     );
     assert_eq!(
@@ -4512,8 +4965,9 @@ fn a_resolved_host_wait_continues_the_failed_child_without_repeating_its_complet
     for leaf in ["resume", "retry"] {
         let bundle = host_stage_tree(STAGE_TREE_ROOT);
         let root = bundle.execution_root();
+        let fixture = bundle.fixture_dir();
         fs::write(root.join("plan.md"), "fenced").unwrap();
-        fs::write(root.join("host-down"), "").unwrap();
+        fs::write(fixture.join("host-down"), "").unwrap();
         let (run, wait) = stage_waiting_on(&bundle, leaf, &[], "host");
         assert_eq!(wait["payload"]["child"], "children/design/000001", "{wait}");
         assert_eq!(
@@ -4522,8 +4976,8 @@ fn a_resolved_host_wait_continues_the_failed_child_without_repeating_its_complet
         );
         let child = run.join("children/design/000001");
         let child_id = run_record(&child)["id"].clone();
-        assert_eq!(stage_counts(root), [1, 1, 1]);
-        fs::remove_file(root.join("host-down")).unwrap();
+        assert_eq!(stage_counts(&fixture), [1, 1, 1]);
+        fs::remove_file(fixture.join("host-down")).unwrap();
 
         let terminal = if leaf == "resume" {
             // While the check fails the wait holds and the run directory is unchanged.
@@ -4533,7 +4987,7 @@ fn a_resolved_host_wait_continues_the_failed_child_without_repeating_its_complet
             let held = last_document(&output);
             assert_eq!(held["outcome"], "waiting", "{held}");
             assert_eq!(file_tree(&run), before);
-            fs::write(root.join("healthy"), "").unwrap();
+            fs::write(fixture.join("healthy"), "").unwrap();
             completed(&resume(&run))
         } else {
             last_document(&run_control(None, "retry", &run, &[]))
@@ -4564,9 +5018,9 @@ fn a_resolved_host_wait_continues_the_failed_child_without_repeating_its_complet
                 ("effect", "succeeded"),
             ])
         );
-        assert_eq!(stage_counts(root), [1, 1, 2]);
+        assert_eq!(stage_counts(&fixture), [1, 1, 2]);
         assert_eq!(
-            fs::read_to_string(root.join("seen-plan")).unwrap(),
+            fs::read_to_string(fixture.join("seen-plan")).unwrap(),
             "plan-1"
         );
     }
@@ -4578,9 +5032,11 @@ fn a_resolved_host_wait_continues_the_failed_child_without_repeating_its_complet
 fn a_repair_retry_continues_the_failed_fan_out_element_before_the_next() {
     let bundle = stage_tree(STAGE_FAN_OUT_ROOT);
     let root = bundle.execution_root();
-    for (part, plan) in [("a", "fenced"), ("b", "unfenced"), ("c", "fenced")] {
-        fs::write(root.join(format!("plan-{part}.md")), plan).unwrap();
+    let fixture = bundle.fixture_dir();
+    for part in ["a", "b", "c"] {
+        fs::write(root.join(format!("plan-{part}.md")), "fenced").unwrap();
     }
+    fs::write(fixture.join("route-blocked-b"), "").unwrap();
     let (run, wait) = repair_waiting_stage(
         &bundle,
         "fan-out",
@@ -4593,9 +5049,9 @@ fn a_repair_retry_continues_the_failed_fan_out_element_before_the_next() {
     assert_eq!(wait["step"], serde_json::json!(["design", {"item": 2}]));
     assert_eq!(wait["payload"]["child"], "children/design/000002/000001");
     assert!(!run.join("children/design/000003").exists());
-    assert_eq!(stage_counts(root), [2, 2, 2]);
+    assert_eq!(stage_counts(&fixture), [2, 2, 2]);
 
-    fs::write(root.join("plan-b.md"), "fenced").unwrap();
+    fs::remove_file(fixture.join("route-blocked-b")).unwrap();
     let terminal = last_document(&run_control(None, "retry", &run, &[]));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(run_record(&run)["outcome"], "landed");
@@ -4606,9 +5062,9 @@ fn a_repair_retry_continues_the_failed_fan_out_element_before_the_next() {
     assert_eq!(attempt_count(&element("000001").join("000001")), 1);
     assert_eq!(attempt_count(&element("000002").join("000001")), 2);
     assert_eq!(attempt_count(&element("000003").join("000001")), 1);
-    assert_eq!(stage_counts(root), [3, 3, 4]);
+    assert_eq!(stage_counts(&fixture), [3, 3, 4]);
     assert_eq!(
-        fs::read_to_string(root.join("seen-plan-b")).unwrap(),
+        fs::read_to_string(fixture.join("seen-plan-b")).unwrap(),
         "plan-2"
     );
     assert_eq!(
@@ -4624,10 +5080,11 @@ fn a_repair_retry_continues_the_failed_fan_out_element_before_the_next() {
 fn a_resolved_host_wait_continues_the_failed_fan_out_element_before_the_next() {
     let bundle = host_stage_tree(STAGE_FAN_OUT_ROOT);
     let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     for part in ["a", "b", "c"] {
         fs::write(root.join(format!("plan-{part}.md")), "fenced").unwrap();
     }
-    fs::write(root.join("host-down-b"), "").unwrap();
+    fs::write(fixture.join("host-down-b"), "").unwrap();
     let (run, wait) = stage_waiting_on(
         &bundle,
         "host-fan-out",
@@ -4641,10 +5098,10 @@ fn a_resolved_host_wait_continues_the_failed_fan_out_element_before_the_next() {
     assert_eq!(wait["step"], serde_json::json!(["design", {"item": 2}]));
     assert_eq!(wait["payload"]["child"], "children/design/000002/000001");
     assert!(!run.join("children/design/000003").exists());
-    assert_eq!(stage_counts(root), [2, 2, 2]);
+    assert_eq!(stage_counts(&fixture), [2, 2, 2]);
 
-    fs::remove_file(root.join("host-down-b")).unwrap();
-    fs::write(root.join("healthy"), "").unwrap();
+    fs::remove_file(fixture.join("host-down-b")).unwrap();
+    fs::write(fixture.join("healthy"), "").unwrap();
     let terminal = completed(&resume(&run));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(run_record(&run)["outcome"], "landed");
@@ -4657,9 +5114,9 @@ fn a_resolved_host_wait_continues_the_failed_fan_out_element_before_the_next() {
     assert_eq!(attempt_count(&element("000003").join("000001")), 1);
     let result = attempt_result(&element("000002").join("000001"), 2);
     assert_eq!(result["continuation"]["reason"], "host", "{result}");
-    assert_eq!(stage_counts(root), [3, 3, 4]);
+    assert_eq!(stage_counts(&fixture), [3, 3, 4]);
     assert_eq!(
-        fs::read_to_string(root.join("seen-plan-b")).unwrap(),
+        fs::read_to_string(fixture.join("seen-plan-b")).unwrap(),
         "plan-2"
     );
     assert_eq!(
@@ -5106,13 +5563,13 @@ fn terminal_interface_finishes_a_run_whose_stage_left_an_export_uncommitted() {
 fn terminal_interface_finishes_a_repair_wait_of_a_workflow_with_finalizers() {
     let bundle = finalizing_stage_tree(
         "{wait: repair, then: design}",
-        "test -f repaired && printf planned > verdict.txt",
+        "is-repaired && printf planned > verdict.txt",
     );
     let destination = bundle.result("wait-before-finalization-tui");
     let summary = terminal_attempt_summary(&bundle, &destination);
     let row = summary_row(summary.as_bytes(), "design");
     assert_eq!(row.get(2).map(String::as_str), Some("failed"), "{row:?}");
-    assert!(!bundle.execution_root().join("cleanup.txt").exists());
+    assert!(!bundle.fixture_dir().join("cleanup.txt").exists());
     let published = attempt_result(&destination, 1);
     assert!(published.get("finalization").is_none(), "{published}");
 }
@@ -5149,19 +5606,21 @@ struct StageSnapshot {
     children: Vec<String>,
     child: std::collections::BTreeMap<PathBuf, Vec<u8>>,
     workspace: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    fixture: std::collections::BTreeMap<PathBuf, Vec<u8>>,
 }
 
 impl StageSnapshot {
-    fn take(run: &Path, root: &Path) -> Self {
+    fn take(run: &Path, root: &Path, fixture: &Path) -> Self {
         Self {
             attempts: attempt_count(run),
             children: ordinals_of(&run.join("children/design")),
             child: file_tree(&run.join("children/design/000001/attempts")),
             workspace: file_tree(root),
+            fixture: file_tree(fixture),
         }
     }
 
-    fn assert_unchanged(&self, run: &Path, root: &Path, case: &str) {
+    fn assert_unchanged(&self, run: &Path, root: &Path, fixture: &Path, case: &str) {
         assert_eq!(attempt_count(run), self.attempts, "{case}");
         assert_eq!(
             ordinals_of(&run.join("children/design")),
@@ -5174,6 +5633,7 @@ impl StageSnapshot {
             "{case}"
         );
         assert_eq!(file_tree(root), self.workspace, "{case}");
+        assert_eq!(file_tree(fixture), self.fixture, "{case}");
         assert_eq!(run_record(run)["state"], "waiting", "{case}");
         assert!(run.join("wait.json").exists(), "{case}");
     }
@@ -5280,7 +5740,13 @@ fn a_repair_retry_refuses_an_unowned_or_altered_child() {
     for (case, alter, code) in cases {
         let (bundle, run) = repair_retry_refusal_fixture(case);
         alter(&run, &run.join("children/design/000001"));
-        assert_repair_retry_refused(&run, bundle.execution_root(), case, code);
+        assert_repair_retry_refused(
+            &run,
+            bundle.execution_root(),
+            &bundle.fixture_dir(),
+            case,
+            code,
+        );
     }
 }
 
@@ -5293,9 +5759,10 @@ fn a_repair_retry_refuses_a_live_child_until_its_owner_releases_it() {
     let case = "a live child lock";
     let (bundle, run) = repair_retry_refusal_fixture(case);
     let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let child = run.join("children/design/000001");
     let held = crate::HeldRuns::hold(&[&child]);
-    assert_repair_retry_refused(&run, root, case, Some("run_locked"));
+    assert_repair_retry_refused(&run, root, &fixture, case, Some("run_locked"));
 
     // Once the lock is released, the recorded control continues the same child.
     drop(held);
@@ -5303,21 +5770,29 @@ fn a_repair_retry_refuses_a_live_child_until_its_owner_releases_it() {
     assert_eq!(terminal["outcome"], "succeeded", "{case}: {terminal}");
     assert_eq!(ordinals_of(&run.join("children/design")), ["000001"]);
     assert_eq!(attempt_count(&child), 2, "{case}");
-    assert_eq!(stage_counts(root), [1, 1, 2], "{case}");
+    assert_eq!(stage_counts(&fixture), [1, 1, 2], "{case}");
 }
 
 fn repair_retry_refusal_fixture(case: &str) -> (TreeBundle, PathBuf) {
     let bundle = stage_tree(STAGE_TREE_ROOT);
     let root = bundle.execution_root();
-    fs::write(root.join("plan.md"), "unfenced").unwrap();
-    let (run, _) = repair_waiting_stage(&bundle, "refused", &[]);
+    let fixture = bundle.fixture_dir();
     fs::write(root.join("plan.md"), "fenced").unwrap();
+    fs::write(fixture.join("route-blocked"), "").unwrap();
     fs::write(root.join("sentinel"), case).unwrap();
+    let (run, _) = repair_waiting_stage(&bundle, "refused", &[]);
+    fs::remove_file(fixture.join("route-blocked")).unwrap();
     (bundle, run)
 }
 
-fn assert_repair_retry_refused(run: &Path, root: &Path, case: &str, code: Option<&str>) {
-    let before = StageSnapshot::take(run, root);
+fn assert_repair_retry_refused(
+    run: &Path,
+    root: &Path,
+    fixture: &Path,
+    case: &str,
+    code: Option<&str>,
+) {
+    let before = StageSnapshot::take(run, root, fixture);
     let output = run_control(None, "retry", run, &[]);
     assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
     if let Some(code) = code {
@@ -5328,8 +5803,8 @@ fn assert_repair_retry_refused(run: &Path, root: &Path, case: &str, code: Option
             "{case}: {document}"
         );
     }
-    before.assert_unchanged(run, root, case);
-    assert_eq!(stage_counts(root), [1, 1, 1], "{case}");
+    before.assert_unchanged(run, root, fixture, case);
+    assert_eq!(stage_counts(fixture), [1, 1, 1], "{case}");
     assert_eq!(control_count(run), 1, "{case}");
 }
 
@@ -5340,7 +5815,9 @@ fn assert_repair_retry_refused(run: &Path, root: &Path, case: &str, code: Option
 fn a_repair_continuation_refuses_changed_mapped_inputs() {
     let bundle = stage_tree(STAGE_TREE_ROOT);
     let root = bundle.execution_root();
-    fs::write(root.join("plan.md"), "unfenced").unwrap();
+    let fixture = bundle.fixture_dir();
+    fs::write(root.join("plan.md"), "fenced").unwrap();
+    fs::write(fixture.join("route-blocked"), "").unwrap();
     let (run, wait) = repair_waiting_stage(&bundle, "changed-inputs", &[]);
     let child = run.join("children/design/000001");
     let mut control = serde_json::json!({
@@ -5357,8 +5834,8 @@ fn a_repair_continuation_refuses_changed_mapped_inputs() {
     fs::set_permissions(run.join("controls"), fs::Permissions::from_mode(0o700)).unwrap();
     let control_path = run.join("controls/0001-retry.json");
     fs::write(&control_path, serde_json::to_vec(&control).unwrap()).unwrap();
-    fs::write(root.join("plan.md"), "fenced").unwrap();
-    let before = StageSnapshot::take(&run, root);
+    fs::remove_file(fixture.join("route-blocked")).unwrap();
+    let before = StageSnapshot::take(&run, root, &fixture);
 
     let output = resume(&run);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -5368,8 +5845,8 @@ fn a_repair_continuation_refuses_changed_mapped_inputs() {
         refusal["diagnostics"][0]["code"], "continuation_inputs_unsatisfied",
         "{refusal}"
     );
-    before.assert_unchanged(&run, root, "changed inputs");
-    assert_eq!(stage_counts(root), [1, 1, 1]);
+    before.assert_unchanged(&run, root, &fixture, "changed inputs");
+    assert_eq!(stage_counts(&fixture), [1, 1, 1]);
     assert_eq!(control_count(&run), 1);
 
     control["payload"] = serde_json::json!({});
@@ -5378,7 +5855,7 @@ fn a_repair_continuation_refuses_changed_mapped_inputs() {
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(ordinals_of(&run.join("children/design")), ["000001"]);
     assert_eq!(attempt_count(&child), 2);
-    assert_eq!(stage_counts(root), [1, 1, 2]);
+    assert_eq!(stage_counts(&fixture), [1, 1, 2]);
 }
 
 /// The notes `handed_back_repair_waiting` hands back: several lines, the last ended.
@@ -5386,10 +5863,11 @@ const HAND_BACK_NOTES: &str = "Tighten the plan.\n\n- keep the fence\n- name the
 
 /// Creates the hand-back stage tree's run, which waits for approval after `review`, hands it
 /// back with `HAND_BACK_NOTES` and resumes it, so that the `design` child receives the notes,
-/// fails at `route` while the workspace's plan file is unfenced, and the run waits for a
+/// fails at `route` while the external failure signal is set, and the run waits for a
 /// repair naming that child: the run's directory and that wait.
 fn handed_back_repair_waiting(bundle: &TreeBundle, name: &str) -> (PathBuf, serde_json::Value) {
-    fs::write(bundle.execution_root().join("plan.md"), "unfenced").unwrap();
+    fs::write(bundle.execution_root().join("plan.md"), "fenced").unwrap();
+    fs::write(bundle.fixture_dir().join("route-blocked"), "").unwrap();
     handed_back_waiting(bundle, name, "repair")
 }
 
@@ -5400,7 +5878,7 @@ fn handed_back_waiting(
     name: &str,
     kind: &str,
 ) -> (PathBuf, serde_json::Value) {
-    let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let destination = bundle.result(name);
     let approval = completed(
         &isolated_command(&bundle.args(&destination))
@@ -5427,9 +5905,9 @@ fn handed_back_waiting(
         waiting["wait"]["payload"]["child"], "children/design/000001",
         "{waiting}"
     );
-    assert_eq!(stage_counts(root), [1, 1, 1]);
+    assert_eq!(stage_counts(&fixture), [1, 1, 1]);
     assert_eq!(
-        fs::read(root.join("seen-notes")).unwrap(),
+        fs::read(fixture.join("seen-notes")).unwrap(),
         HAND_BACK_NOTES.as_bytes()
     );
     (run, waiting["wait"].clone())
@@ -5439,7 +5917,7 @@ fn handed_back_waiting(
 /// `design` child in place: the child's last attempt, `attempts`, with `read` and `plan`
 /// inherited, re-ran only `route` and `effect` with continuation `reason`, and `route` read
 /// the hand-back's notes again.
-fn continued_with_the_hand_back_notes(run: &Path, root: &Path, reason: &str, attempts: u64) {
+fn continued_with_the_hand_back_notes(run: &Path, fixture: &Path, reason: &str, attempts: u64) {
     assert_eq!(run_record(run)["outcome"], "landed");
     let child = run.join("children/design/000001");
     assert_eq!(ordinals_of(&run.join("children/design")), ["000001"]);
@@ -5455,9 +5933,12 @@ fn continued_with_the_hand_back_notes(run: &Path, root: &Path, reason: &str, att
             ("effect", "succeeded"),
         ])
     );
-    assert_eq!(stage_counts(root), [1, 1, u32::try_from(attempts).unwrap()]);
     assert_eq!(
-        fs::read(root.join("seen-notes")).unwrap(),
+        stage_counts(fixture),
+        [1, 1, u32::try_from(attempts).unwrap()]
+    );
+    assert_eq!(
+        fs::read(fixture.join("seen-notes")).unwrap(),
         HAND_BACK_NOTES.as_bytes()
     );
 }
@@ -5470,20 +5951,21 @@ fn continued_with_the_hand_back_notes(run: &Path, root: &Path, reason: &str, att
 #[test]
 fn a_repair_retry_of_a_handed_back_stage_keeps_the_hand_back_notes() {
     let bundle = stage_tree(STAGE_HAND_BACK_ROOT);
-    let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let (run, _) = handed_back_repair_waiting(&bundle, "retried");
-    fs::remove_file(root.join("seen-notes")).unwrap();
-    fs::write(root.join("plan.md"), "fenced").unwrap();
+    fs::remove_file(fixture.join("seen-notes")).unwrap();
+    fs::remove_file(fixture.join("route-blocked")).unwrap();
     let terminal = last_document(&run_control(None, "retry", &run, &[]));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
-    continued_with_the_hand_back_notes(&run, root, "retry", 2);
+    continued_with_the_hand_back_notes(&run, &fixture, "retry", 2);
 
     // A retry recorded with other notes changes the step's mapped inputs.
     let bundle = stage_tree(STAGE_HAND_BACK_ROOT);
     let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let (run, wait) = handed_back_repair_waiting(&bundle, "changed");
-    fs::remove_file(root.join("seen-notes")).unwrap();
-    fs::write(root.join("plan.md"), "fenced").unwrap();
+    fs::remove_file(fixture.join("seen-notes")).unwrap();
+    fs::remove_file(fixture.join("route-blocked")).unwrap();
     append_control(
         &run,
         &control(
@@ -5497,7 +5979,7 @@ fn a_repair_retry_of_a_handed_back_stage_keeps_the_hand_back_notes() {
     assert_eq!(controls, 2);
     let control_path = run.join("controls/0002-retry.json");
     assert!(control_path.is_file());
-    let before = StageSnapshot::take(&run, root);
+    let before = StageSnapshot::take(&run, root, &fixture);
 
     let output = resume(&run);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -5507,8 +5989,8 @@ fn a_repair_retry_of_a_handed_back_stage_keeps_the_hand_back_notes() {
         refusal["diagnostics"][0]["code"], "continuation_inputs_unsatisfied",
         "{refusal}"
     );
-    before.assert_unchanged(&run, root, "other notes");
-    assert_eq!(stage_counts(root), [1, 1, 1]);
+    before.assert_unchanged(&run, root, &fixture, "other notes");
+    assert_eq!(stage_counts(&fixture), [1, 1, 1]);
     assert_eq!(control_count(&run), controls);
 
     rewrite_json(&control_path, |control| {
@@ -5516,7 +5998,7 @@ fn a_repair_retry_of_a_handed_back_stage_keeps_the_hand_back_notes() {
     });
     let terminal = completed(&resume(&run));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
-    continued_with_the_hand_back_notes(&run, root, "retry", 2);
+    continued_with_the_hand_back_notes(&run, &fixture, "retry", 2);
 }
 
 // A host wait at a stage a hand-back started, resolved by the condition, keeps the hand-back's
@@ -5528,10 +6010,11 @@ fn a_resolved_host_wait_of_a_handed_back_stage_keeps_the_hand_back_notes() {
     for waits in [1, 2] {
         let bundle = host_stage_tree(STAGE_HAND_BACK_ROOT);
         let root = bundle.execution_root();
+        let fixture = bundle.fixture_dir();
         fs::write(root.join("plan.md"), "fenced").unwrap();
-        fs::write(root.join("host-down"), "").unwrap();
+        fs::write(fixture.join("host-down"), "").unwrap();
         let (run, _) = handed_back_waiting(&bundle, &format!("host-{waits}"), "host");
-        fs::write(root.join("healthy"), "").unwrap();
+        fs::write(fixture.join("healthy"), "").unwrap();
         if waits == 2 {
             // The host is healthy but the step fails on it again: the same child waits again.
             let waiting = completed(&resume(&run));
@@ -5545,11 +6028,11 @@ fn a_resolved_host_wait_of_a_handed_back_stage_keeps_the_hand_back_notes() {
                 serde_json::json!({"design.host_failed": 2})
             );
         }
-        fs::remove_file(root.join("seen-notes")).unwrap();
-        fs::remove_file(root.join("host-down")).unwrap();
+        fs::remove_file(fixture.join("seen-notes")).unwrap();
+        fs::remove_file(fixture.join("host-down")).unwrap();
         let terminal = completed(&resume(&run));
         assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
-        continued_with_the_hand_back_notes(&run, root, "host", waits + 1);
+        continued_with_the_hand_back_notes(&run, &fixture, "host", waits + 1);
     }
 }
 
@@ -5574,12 +6057,12 @@ fn a_repair_retry_in_another_execution_root_starts_a_fresh_child() {
     let refusal = json(&output);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
-        refusal["diagnostics"][0]["code"], "continuation_definition_invalid",
+        refusal["diagnostics"][0]["code"], "continuation_execution_root_unavailable",
         "{refusal}"
     );
     assert_eq!(attempt_count(&run), 1);
     assert_eq!(ordinals_of(&run.join("children/design")), ["000001"]);
-    assert!(!replacement.join("count-read").exists());
+    assert_eq!(stage_counts(&bundle.fixture_dir()), [1, 1, 1]);
 
     let mut args = continue_command(&run);
     args.extend([
@@ -5592,7 +6075,7 @@ fn a_repair_retry_in_another_execution_root_starts_a_fresh_child() {
         ordinals_of(&run.join("children/design")),
         ["000001", "000002"]
     );
-    assert_eq!(stage_counts(&replacement), [1, 1, 1]);
+    assert_eq!(stage_counts(&bundle.fixture_dir()), [2, 2, 2]);
     assert_eq!(file_tree(&original), workspace);
     assert_eq!(
         fs::read_to_string(original.join("sentinel")).unwrap(),
@@ -5617,10 +6100,15 @@ fn continue_command(run: &Path) -> Vec<String> {
 fn a_repair_retry_targeting_another_step_runs_fresh_children() {
     let bundle = stage_tree(STAGE_SETUP_ROOT);
     let root = bundle.execution_root();
-    fs::write(root.join("plan.md"), "unfenced").unwrap();
+    let fixture = bundle.fixture_dir();
+    fs::write(root.join("plan.md"), "fenced").unwrap();
+    initialize_git_repository(root);
+    git(root, &["add", "plan.md"]);
+    git(root, &["commit", "--quiet", "-m", "starting plan"]);
+    fs::write(fixture.join("route-blocked"), "").unwrap();
     let (run, wait) = repair_waiting_stage(&bundle, "setup", &[]);
     assert_eq!(wait["then"], "setup");
-    fs::write(root.join("plan.md"), "fenced").unwrap();
+    fs::remove_file(fixture.join("route-blocked")).unwrap();
     let terminal = last_document(&run_control(None, "retry", &run, &[]));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(
@@ -5631,7 +6119,7 @@ fn a_repair_retry_targeting_another_step_runs_fresh_children() {
         ordinals_of(&run.join("children/design")),
         ["000001", "000002"]
     );
-    assert_eq!(stage_counts(root), [2, 2, 2]);
+    assert_eq!(stage_counts(&fixture), [2, 2, 2]);
 }
 
 // A child whose ordinary steps all succeeded and whose required finalizer failed leaves no
@@ -5639,23 +6127,39 @@ fn a_repair_retry_targeting_another_step_runs_fresh_children() {
 // afresh or continuing nothing.
 #[test]
 fn a_repair_retry_refuses_a_child_that_failed_only_in_its_finalizer() {
-    let bundle = stage_tree(STAGE_TREE_ROOT);
-    let root = bundle.execution_root();
-    fs::write(root.join("plan.md"), "fenced").unwrap();
-    fs::write(root.join("close-fails"), "").unwrap();
-    let (run, _) = repair_waiting_stage(&bundle, "finalizer", &[]);
-    let before = StageSnapshot::take(&run, root);
-    let output = run_control(None, "retry", &run, &[]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(
-        json(&output)["diagnostics"][0]["code"],
-        "continuation_definition_invalid"
-    );
-    before.assert_unchanged(&run, root, "finalizer");
-    assert_eq!(
-        fs::read_to_string(root.join("effects")).unwrap(),
-        "effect\n"
-    );
+    for handover in [false, true] {
+        let bundle = stage_tree(STAGE_TREE_ROOT);
+        let root = bundle.execution_root();
+        let fixture = bundle.fixture_dir();
+        fs::write(root.join("plan.md"), "fenced").unwrap();
+        fs::write(fixture.join("close-fails"), "").unwrap();
+        let (run, _) = repair_waiting_stage(&bundle, "finalizer", &[]);
+        let before = StageSnapshot::take(&run, root, &fixture);
+        let replacement = tempfile::tempdir().unwrap();
+        fs::write(replacement.path().join("plan.md"), "fenced").unwrap();
+        let starting_files = file_tree(replacement.path());
+        let args: &[&str] = if handover {
+            &[
+                "--execution-root",
+                replacement.path().to_str().unwrap(),
+                "--handover",
+            ]
+        } else {
+            &[]
+        };
+        let output = run_control(None, "retry", &run, args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            json(&output)["diagnostics"][0]["code"],
+            "continuation_definition_invalid"
+        );
+        before.assert_unchanged(&run, root, &fixture, "finalizer");
+        assert_eq!(file_tree(replacement.path()), starting_files);
+        assert_eq!(
+            fs::read_to_string(root.join("effects")).unwrap(),
+            "effect\n"
+        );
+    }
 }
 
 /// The root workflow fixture of the engineering lifecycle, whose `release` control trigger
@@ -6223,18 +6727,19 @@ steps:
 ";
 
 /// `build-step STEP` counts its runs in `count-<STEP>`; `prepare` writes the workspace file
-/// `prepared`; `work`, while the execution root holds `hold-work`, writes `held-work` and
+/// `prepared`; `work`, while the fixture holds `hold-work`, writes `held-work` and
 /// sleeps until `release-work` appears, then reports `built`.
 const INTERRUPT_TREE_PROGRAM: &str = "#!/bin/sh
 set -eu
-count=$(($(cat \"count-$1\" 2>/dev/null || printf 0) + 1))
-printf '%s' \"$count\" > \"count-$1\"
+fixture=FIXTURE_DIR
+count=$(($(cat \"$fixture/count-$1\" 2>/dev/null || printf 0) + 1))
+printf '%s' \"$count\" > \"$fixture/count-$1\"
 case \"$1\" in
   prepare) printf 'prepared-%s' \"$count\" > prepared ;;
   work)
-    if [ -e hold-work ]; then
-      : > held-work
-      while [ ! -e release-work ]; do sleep 0.1; done
+    if [ -e \"$fixture/hold-work\" ]; then
+      : > \"$fixture/held-work\"
+      while [ ! -e \"$fixture/release-work\" ]; do sleep 0.1; done
     fi
     printf built > verdict.txt ;;
 esac
@@ -6244,22 +6749,22 @@ esac
 fn interrupt_tree() -> TreeBundle {
     let bundle = TreeBundle::new(INTERRUPT_TREE_ROOT);
     bundle.write_source("build.yaml", INTERRUPT_TREE_BUILD);
-    bundle.write_program("bin/build-step", INTERRUPT_TREE_PROGRAM);
-    fs::write(bundle.execution_root().join("hold-work"), "").unwrap();
+    bundle.write_fixture_program("bin/build-step", INTERRUPT_TREE_PROGRAM);
+    fs::write(bundle.fixture_dir().join("hold-work"), "").unwrap();
     bundle
 }
 
-/// How often `prepare` and `work` ran in `root`.
-fn build_counts(root: &Path) -> [u32; 2] {
+/// How often `prepare` and `work` ran.
+fn build_counts(fixture: &Path) -> [u32; 2] {
     ["prepare", "work"].map(|step| {
-        fs::read_to_string(root.join(format!("count-{step}")))
+        fs::read_to_string(fixture.join(format!("count-{step}")))
             .map_or(0, |count| count.parse().unwrap())
     })
 }
 
 /// Starts the interrupt tree's run and returns its directory once its stage's `work` holds.
 fn held_stage(bundle: &TreeBundle, name: &str) -> (PathBuf, LiveRun) {
-    let execution = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let destination = bundle.result(name);
     let live = LiveRun {
         process: isolated_command(&bundle.args(&destination))
@@ -6268,11 +6773,11 @@ fn held_stage(bundle: &TreeBundle, name: &str) -> (PathBuf, LiveRun) {
             .stderr(Stdio::piped())
             .spawn_buffered()
             .unwrap(),
-        release: execution.join("release-work"),
+        release: fixture.join("release-work"),
     };
     poll_until(
         "the stage's held step",
-        || execution.join("held-work").exists() && crate::probe_run_ownership(&destination),
+        || fixture.join("held-work").exists() && crate::probe_run_ownership(&destination),
         |held| *held,
     );
     (fs::canonicalize(&destination).unwrap(), live)
@@ -6280,8 +6785,11 @@ fn held_stage(bundle: &TreeBundle, name: &str) -> (PathBuf, LiveRun) {
 
 /// Starts a later attempt of the interrupt tree's `run` with `leaf`, once the earlier
 /// attempt's process has ended, and returns it once its stage's `work` holds again.
-fn held_again(root: &Path, leaf: &str, run: &Path, args: &[&str]) -> LiveRun {
-    fs::remove_file(root.join("held-work")).unwrap();
+fn held_again(fixture: &Path, leaf: &str, run: &Path, args: &[&str]) -> LiveRun {
+    let held_marker = fixture.join("held-work");
+    if held_marker.exists() {
+        fs::remove_file(&held_marker).unwrap();
+    }
     let mut later = LiveRun {
         process: control_command(None, leaf, run, args)
             .stdin(Stdio::null())
@@ -6289,15 +6797,15 @@ fn held_again(root: &Path, leaf: &str, run: &Path, args: &[&str]) -> LiveRun {
             .stderr(Stdio::piped())
             .spawn_buffered()
             .unwrap(),
-        release: root.join("release-work"),
+        release: fixture.join("release-work"),
     };
     let held = poll_until(
         "the later attempt's held step",
-        || root.join("held-work").exists() || later.process.try_wait().unwrap().is_some(),
+        || fixture.join("held-work").exists() || later.process.try_wait().unwrap().is_some(),
         |held| *held,
     );
     assert!(
-        held && root.join("held-work").exists(),
+        held && fixture.join("held-work").exists(),
         "{:?}",
         later.output()
     );
@@ -6326,7 +6834,7 @@ fn a_signal_interrupts_a_staged_run_and_retry_continues_its_stage() {
         (Signal::TERM, 143, "termination_request"),
     ] {
         let bundle = interrupt_tree();
-        let root = bundle.execution_root();
+        let fixture = bundle.fixture_dir();
         let (run, mut live) = held_stage(&bundle, reason);
         let output = live.signal(signal);
         assert_eq!(output.status.code(), Some(status), "{reason}: {output:?}");
@@ -6358,10 +6866,10 @@ fn a_signal_interrupts_a_staged_run_and_retry_continues_its_stage() {
         assert_eq!(work["state"], "failed", "{first}");
         assert_eq!(work["detail"]["phase"], "execution", "{first}");
         assert_eq!(work["detail"]["code"], "interrupted", "{first}");
-        assert_eq!(build_counts(root), [1, 1]);
+        assert_eq!(build_counts(&fixture), [1, 1]);
 
         // SC-CONTINUE-11: the retry continues the same child at `work`.
-        fs::remove_file(root.join("hold-work")).unwrap();
+        fs::remove_file(fixture.join("hold-work")).unwrap();
         let terminal = last_document(&run_control(None, "retry", &run, &[]));
         assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
         assert_eq!(run_record(&run)["outcome"], "landed");
@@ -6374,9 +6882,9 @@ fn a_signal_interrupts_a_staged_run_and_retry_continues_its_stage() {
             step_states(&second),
             states(&[("prepare", "inherited"), ("work", "succeeded")])
         );
-        assert_eq!(build_counts(root), [1, 2]);
+        assert_eq!(build_counts(&fixture), [1, 2]);
         assert_eq!(
-            fs::read_to_string(root.join("prepared")).unwrap(),
+            fs::read_to_string(bundle.execution_root().join("prepared")).unwrap(),
             "prepared-1"
         );
     }
@@ -6400,6 +6908,7 @@ fn a_signal_before_a_successor_exists_leaves_the_predecessor_waiting() {
     ] {
         let published = PublishedWaitTree::with_subject();
         let home = Some(&published.home);
+        decide(&published.bundle, "review", "approve");
         let (predecessor, id) = published.waiting_for(&published.definition, "AUTO-1");
         let review = published.bundle.source_root().join("review.yaml");
         let changed = format!("{}# revision 2\n", fs::read_to_string(&review).unwrap());
@@ -6417,7 +6926,6 @@ fn a_signal_before_a_successor_exists_leaves_the_predecessor_waiting() {
         assert_eq!(run_record(&predecessor)["state"], "waiting");
         assert_eq!(control_count(&predecessor), 0);
 
-        decide(&published.bundle, "review", "approve");
         let moved = run_control(home, leaf, &id, args);
         assert!(moved.status.success(), "{leaf}: {moved:?}");
         assert_eq!(run_record(&predecessor)["outcome"], "superseded");
@@ -6546,10 +7054,10 @@ fn a_run_killed_at_each_gate_reads_whole_and_continues() {
             None,
         ),
     ] {
-        let work = "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [test, -f, ready]}\n";
+        let work = "schemaVersion: 1\nenvironmentPassthrough: [PHASE]\nsteps:\n  work:\n    kind: cmd\n    command: {argv: [sh, -c, 'test \"$PHASE\" = final']}\n";
         let bundle = if marker == "starting" {
             let tree = TreeBundle::new(
-                "schemaVersion: 1\nsteps:\n  work:\n    kind: workflow\n    workflow: child.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
+                "schemaVersion: 1\nenvironmentPassthrough: [PHASE]\nsteps:\n  work:\n    kind: workflow\n    workflow: child.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
             );
             tree.write_source("child.yaml", work);
             tree
@@ -6568,7 +7076,7 @@ fn a_run_killed_at_each_gate_reads_whole_and_continues() {
             create
         };
 
-        let gate = bundle.execution_root().join("gate");
+        let gate = bundle.execution_root().with_file_name("gate");
         let mut child = command
             .env(variable, &gate)
             .stdin(Stdio::null())
@@ -6616,12 +7124,15 @@ fn a_run_killed_at_each_gate_reads_whole_and_continues() {
             assert!(view_schema.is_valid(&view), "{variable}: {view}");
         }
 
-        fs::write(bundle.execution_root().join("ready"), "").unwrap();
-        let output = if marker == "starting" {
-            resume(&run)
+        let mut continuation = if marker == "starting" {
+            control_command(None, "resume", &run, &[])
         } else {
-            retry().candidate_output().unwrap()
+            retry()
         };
+        let output = continuation
+            .env("PHASE", "final")
+            .candidate_output()
+            .unwrap();
         let continued = completed(&output);
         assert_eq!(continued["outcome"], "succeeded", "{variable}: {continued}");
         assert_eq!(
@@ -6645,13 +7156,13 @@ fn a_run_killed_at_each_gate_reads_whole_and_continues() {
 #[test]
 fn a_signal_before_a_continuation_begins_starts_no_attempt() {
     let bundle = interrupt_tree();
-    let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let (run, mut live) = held_stage(&bundle, "repair");
     assert_eq!(live.signal(Signal::INT).status.code(), Some(130));
     assert_eq!(run_record(&run)["state"], "waiting");
     let child = run.join("children/build/000001");
     let child_id = run_record(&child)["id"].clone();
-    fs::remove_file(root.join("hold-work")).unwrap();
+    fs::remove_file(fixture.join("hold-work")).unwrap();
 
     let mut before = None;
     let output = signalled_at_lock_gate(
@@ -6669,7 +7180,7 @@ fn a_signal_before_a_continuation_begins_starts_no_attempt() {
     assert_eq!(run_record(&run)["state"], "waiting");
     assert_eq!(control_count(&run), 1);
     assert_eq!(attempt_count(&child), 1);
-    assert_eq!(build_counts(root), [1, 1]);
+    assert_eq!(build_counts(&fixture), [1, 1]);
 
     // The recorded retry still resolves the wait: `resume` continues the same child.
     let terminal = last_document(&run_control(None, "resume", &run, &[]));
@@ -6678,7 +7189,7 @@ fn a_signal_before_a_continuation_begins_starts_no_attempt() {
     assert_eq!(ordinals_of(&run.join("children/build")), ["000001"]);
     assert_eq!(run_record(&child)["id"], child_id);
     assert_eq!(attempt_count(&child), 2);
-    assert_eq!(build_counts(root), [1, 2]);
+    assert_eq!(build_counts(&fixture), [1, 2]);
 
     let flat = TreeBundle::new(
         "schemaVersion: 1\nsteps:\n  fail:\n    kind: cmd\n    command:\n      argv: [\"false\"]\n",
@@ -6730,14 +7241,15 @@ fn an_interrupted_retry_keeps_the_wait_it_continued_from() {
         (Signal::TERM, 143, "termination_request"),
     ] {
         let bundle = interrupt_tree();
-        let root = bundle.execution_root();
+        let fixture = bundle.fixture_dir();
         let (run, mut live) = held_stage(&bundle, reason);
         assert_eq!(live.signal(signal).status.code(), Some(status));
         let kept = read_json(&run.join("wait.json"));
         assert_eq!(kept["kind"], "repair", "{kept}");
         let child = run.join("children/build/000001");
         let child_id = run_record(&child)["id"].clone();
-        fs::remove_file(root.join("hold-work")).unwrap();
+        let workspace = file_tree(bundle.execution_root());
+        fs::remove_file(fixture.join("hold-work")).unwrap();
 
         let output = signalled_at_child_start_gate(
             control_command(None, "retry", &run, &[]),
@@ -6760,7 +7272,8 @@ fn an_interrupted_retry_keeps_the_wait_it_continued_from() {
         assert_eq!(build["detail"]["code"], "not_reached", "{second}");
         assert!(second["cancellation"].is_null(), "{second}");
         assert_eq!(attempt_count(&child), 1);
-        assert_eq!(build_counts(root), [1, 1]);
+        assert_eq!(file_tree(bundle.execution_root()), workspace);
+        assert_eq!(build_counts(&fixture), [1, 1]);
         assert_eq!(control_count(&run), 1);
 
         // The recorded retry still resolves the kept wait.
@@ -6781,7 +7294,7 @@ fn an_interrupted_retry_keeps_the_wait_it_continued_from() {
             step_states(&continued),
             states(&[("prepare", "inherited"), ("work", "succeeded")])
         );
-        assert_eq!(build_counts(root), [1, 2]);
+        assert_eq!(build_counts(&fixture), [1, 2]);
     }
 }
 
@@ -6820,7 +7333,7 @@ fn an_interrupted_first_attempt_creates_no_child_and_fails_its_stage() {
         !run.join("children/build").exists(),
         "the interrupted stage's child was created"
     );
-    assert_eq!(build_counts(bundle.execution_root()), [0, 0]);
+    assert_eq!(build_counts(&bundle.fixture_dir()), [0, 0]);
 }
 
 // `cancel` on a live staged run records the cancel its signal carries, so the run and its child end
@@ -6848,9 +7361,10 @@ fn cancel_still_cancels_a_live_staged_run_and_an_interrupted_one() {
 
     // The cancel that ended that attempt is not a later attempt's: a signal to the process
     // of a retry of the run interrupts it, with the `control.cancel` still in its journal.
-    let root = bundle.execution_root();
+    let clean_root = tempfile::tempdir().unwrap();
+    let root = clean_root.path();
     let mut later = held_again(
-        root,
+        &bundle.fixture_dir(),
         "retry",
         &run,
         &["--execution-root", root.to_str().unwrap()],
@@ -6881,7 +7395,7 @@ fn cancel_still_cancels_a_live_staged_run_and_an_interrupted_one() {
 #[test]
 fn interrupt_parks_one_live_run_and_retry_continues_its_stage() {
     let bundle = interrupt_tree();
-    let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let (run, mut live) = held_stage(&bundle, "first");
     let other_bundle = interrupt_tree();
     let (other, mut other_live) = held_stage(&other_bundle, "second");
@@ -6922,7 +7436,7 @@ fn interrupt_parks_one_live_run_and_retry_continues_its_stage() {
     assert_eq!(control_count(&other.join("children/build/000001")), 0);
     drop(other_live);
 
-    fs::remove_file(root.join("hold-work")).unwrap();
+    fs::remove_file(fixture.join("hold-work")).unwrap();
     let terminal = last_document(&run_control(None, "retry", &run, &[]));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(run_record(&run)["outcome"], "landed");
@@ -6933,7 +7447,7 @@ fn interrupt_parks_one_live_run_and_retry_continues_its_stage() {
         step_states(&second),
         states(&[("prepare", "inherited"), ("work", "succeeded")])
     );
-    assert_eq!(build_counts(root), [1, 2]);
+    assert_eq!(build_counts(&fixture), [1, 2]);
 }
 
 /// `interrupt` on `run` refused with `code`, with no control written.
@@ -6949,7 +7463,7 @@ fn interrupt_refused(run: &Path, code: &str) {
 #[test]
 fn interrupt_refuses_a_run_it_cannot_interrupt() {
     let bundle = interrupt_tree();
-    fs::remove_file(bundle.execution_root().join("hold-work")).unwrap();
+    fs::remove_file(bundle.fixture_dir().join("hold-work")).unwrap();
     let destination = bundle.result("exited");
     completed(
         &isolated_command(&bundle.args(&destination))
@@ -7054,7 +7568,7 @@ fn a_control_verb_refused_for_the_runs_state_names_the_verbs_that_apply() {
     assert_eq!(terminal["wait"]["kind"], "stop", "{terminal}");
     let paused = fs::canonicalize(&destination).unwrap();
     let succeeding = interrupt_tree();
-    fs::remove_file(succeeding.execution_root().join("hold-work")).unwrap();
+    fs::remove_file(succeeding.fixture_dir().join("hold-work")).unwrap();
     let destination = succeeding.result("state-succeeded");
     completed(
         &isolated_command(&succeeding.args(&destination))
@@ -7218,7 +7732,7 @@ fn an_interrupt_of_a_run_the_home_lacks_is_not_found_and_asks_no_cloud() {
 #[test]
 fn an_unanswered_interrupt_is_pending_and_no_later_attempt_acts_on_it() {
     let bundle = interrupt_tree();
-    let root = bundle.execution_root();
+    let fixture = bundle.fixture_dir();
     let (run, mut live) = held_stage(&bundle, "pending");
     let child = run.join("children/build/000001");
     live.process.kill().unwrap();
@@ -7242,7 +7756,7 @@ fn an_unanswered_interrupt_is_pending_and_no_later_attempt_acts_on_it() {
 
     // The killed process's guard stopped `work` when the control pipe reached end of file,
     // so a later attempt holds at `work` again.
-    let mut later = held_again(root, "resume", &run, &[]);
+    let mut later = held_again(&fixture, "resume", &run, &[]);
     kill_process(later.pid(), Signal::URG).unwrap();
     crate::sleep(std::time::Duration::from_millis(500));
     fs::write(&later.release, "").unwrap();

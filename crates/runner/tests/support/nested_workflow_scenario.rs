@@ -13,10 +13,9 @@ use url::Url;
 use useful_execution::{CaptureCancellation, resolve};
 use useful_runner_protocol::{
     ArtifactRegistrationOutcome, ArtifactRegistrationResponse, ArtifactResultRegistrationOutcome,
-    ArtifactResultRegistrationResponse, ExecutionCapacityV1RunnerProjection, ExecutionLeaseGrant,
-    ExecutionLeasePolicy, ExecutionLimitsV1RunnerProjection,
-    PrimaryWorkspaceSourceV1RunnerProjection, WorkflowDefinitionSourceV1RunnerProjection,
-    WorkflowSourceClosureDigestV1RunnerProjection,
+    ArtifactResultRegistrationResponse, ExecutionCapacityV1RunnerProjection,
+    ExecutionLimitsV1RunnerProjection, PrimaryWorkspaceSourceV1RunnerProjection,
+    WorkflowDefinitionSourceV1RunnerProjection, WorkflowSourceClosureDigestV1RunnerProjection,
 };
 
 use super::*;
@@ -40,8 +39,11 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
     );
     let nested_arguments = serde_json::to_string(fixture_arguments)
         .context("encode nested workflow fixture command")?;
+    let workflow_start = format!(
+        "schemaVersion: 1\nsteps:\n  seed:\n    kind: cmd\n    command:\n      argv: {nested_arguments}\n"
+    );
     let workflow = format!(
-        "schemaVersion: 1\nsteps:\n  nested:\n    kind: cmd\n    command:\n      argv: {nested_arguments}\n    outputs:\n      result:\n        kind: file\n        from: path\n        path: delivery-rounds/0001/nested-result.txt\n        mediaType: text/plain\nexports:\n  nestedResult:\n    ref: outputs.nested.result\n"
+        "{workflow_start}  nested:\n    kind: cmd\n    dependsOn: [seed]\n    command:\n      argv: [\"/bin/sh\", \"-c\", \"test -f delivery-rounds/0001/nested-result.txt\"]\n    outputs:\n      result:\n        kind: file\n        from: path\n        path: delivery-rounds/0001/nested-result.txt\n        mediaType: text/plain\nexports:\n  nestedResult:\n    ref: outputs.nested.result\n"
     );
     let nested_workflow = "schemaVersion: 1\nsteps:\n  produce:\n    kind: cmd\n    command:\n      argv: [\"/bin/sh\", \"-c\", \"printf 'nested portable result' > nested.txt\"]\n    outputs:\n      result:\n        kind: file\n        from: path\n        path: nested.txt\n        mediaType: text/plain\n  consume:\n    kind: cmd\n    inputs:\n      payload:\n        ref: outputs.produce.result\n    command:\n      argv: [\"/bin/sh\", \"-c\", \"mkdir -p ../run/.private/workflow-retained/.inputs-retained; cp -a \\\"$USEFUL_STEP_INPUTS\\\" ../run/.private/workflow-retained/.inputs-retained/view-retained\"]\nexports:\n  portable:\n    ref: outputs.produce.result\n";
 
@@ -87,10 +89,7 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         None,
         true,
     );
-    let mut manager = AssignmentManager::new(&config, LeaseClock::system()?, dependencies);
-    manager
-        .retain_lease_policy(&lease_policy())
-        .map_err(|error| anyhow!("retain nested workflow lease policy: {error:?}"))?;
+    let mut manager = AssignmentManager::new(&config, dependencies);
 
     let mut offered = offer();
     align_offer_with_source(&source, &mut offered)?;
@@ -174,14 +173,16 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         "delivery failure did not retain private assignment staging"
     );
 
-    // The first attempt has no portable result. Offer a real successor on
-    // the same boot; it must execute the nested binary in the retained tree.
+    // The first attempt has no delivered portable result. Its seed step
+    // completed before the nested step entered, so the retained entry for
+    // nested contains the fixture output the replacement needs.
     let mut successor = offered.clone();
     // A replacement has a larger effective reservation and executes against
     // the original Git baseline, without rerunning the nested CLI fixture.
     fs::write(
         source.join("workflow.yaml"),
-        "schemaVersion: 1\nsteps:\n  nested:\n    kind: cmd\n    command: {argv: [\"/bin/sh\", \"-c\", \"test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; test -f delivery-rounds/0001/nested-result.txt; printf continued > continued.txt\"]}\n    outputs:\n      result: {kind: text, from: path, path: continued.txt}\n  follow:\n    kind: cmd\n    inputs:\n      payload: {ref: outputs.nested.result}\n    command: {argv: [\"/bin/sh\", \"-c\", \"test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; IFS= read -r value < \\\"$USEFUL_STEP_INPUTS/values/payload\\\" || [ -n \\\"$value\\\" ] || exit 1; printf '%s' \\\"$value\\\" > followed.txt\"]}\nfinalizers:\n  clean:\n    kind: cmd\n    command: {argv: [\"/bin/sh\", \"-c\", \"test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; printf finalized > finalized.txt\"]}\nexports:\n  nestedResult: {ref: outputs.nested.result}\n",
+        workflow_start
+            + "  nested:\n    kind: cmd\n    dependsOn: [seed]\n    command: {argv: [\"/bin/sh\", \"-c\", \"test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\" && test -f delivery-rounds/0001/nested-result.txt && printf continued > continued.txt\"]}\n    outputs:\n      result: {kind: text, from: path, path: continued.txt}\n  follow:\n    kind: cmd\n    inputs:\n      payload: {ref: outputs.nested.result}\n    command: {argv: [\"/bin/sh\", \"-c\", \"test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; IFS= read -r value < \\\"$USEFUL_STEP_INPUTS/values/payload\\\" || [ -n \\\"$value\\\" ] || exit 1; printf '%s' \\\"$value\\\" > followed.txt\"]}\nfinalizers:\n  clean:\n    kind: cmd\n    command: {argv: [\"/bin/sh\", \"-c\", \"test -r \\\"$USEFUL_CONTINUATION_CONTEXT\\\"; printf finalized > finalized.txt\"]}\nexports:\n  nestedResult: {ref: outputs.nested.result}\n",
     )?;
     run_git(&source, &["add", "workflow.yaml"])?;
     run_git(&source, &["commit", "--quiet", "-m", "replacement"])?;
@@ -199,7 +200,6 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         new_origin != old_origin,
         "connection change did not change its URL"
     );
-    source_broker.set_repository_url(&alternate_source)?;
     let prior_source = offered
         .execution_spec
         .source
@@ -241,7 +241,8 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
             "replaced":{"commitOid":successor_source.workflow_definition_source.commit_oid,
                 "workflowPath":"workflow.yaml"}}}),
         reexecuted_steps: vec!["nested".into(), "follow".into()],
-        inherited_steps: Vec::new(),
+        inherited_steps: vec![serde_json::json!({"id":"seed","priorState":"succeeded",
+            "definitionChanged":false})],
         prior_settlement_snapshot: None,
     }));
     let mut invalid = successor.clone();
@@ -259,7 +260,7 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
     manager
         .handle_offer(invalid.clone())
         .map_err(|error| anyhow!("offer corrupted digest: {error:?}"))?;
-    let refused = manager.pending_observations(&BTreeSet::new(), 100);
+    let refused = read_pending_observations(&mut manager, 100)?;
     let rejection = refused
         .iter()
         .find(|entry| {
@@ -287,7 +288,7 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
     manager
         .handle_offer(understated.clone())
         .map_err(|error| anyhow!("offer understated capacity: {error:?}"))?;
-    let refused = manager.pending_observations(&BTreeSet::new(), 100);
+    let refused = read_pending_observations(&mut manager, 100)?;
     let rejection = refused
         .iter()
         .find(|entry| {
@@ -306,8 +307,7 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         "rejected capacity removed the prior execution tree"
     );
 
-    // A FIFO is a deterministic unsupported workspace entry: no race or
-    // permissions assumption is needed to make the snapshot unavailable.
+    // A FIFO prevents snapshot comparison. The live checkout can still reach readiness.
     let unsupported = assignment_path.join("workspace/nested.yaml");
     let saved = assignment_path.join("workspace/nested.yaml.saved");
     let original = fs::read(&unsupported)?;
@@ -324,69 +324,53 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
     snapshot_offer
         .continuation
         .as_mut()
-        .ok_or_else(|| anyhow!("snapshot offer omitted continuation"))?
+        .ok_or_else(|| anyhow!("invocation offer omitted continuation"))?
         .effective_capacity = snapshot_offer.execution_spec.capacity.clone();
     manager
         .handle_offer(snapshot_offer.clone())
-        .map_err(|error| anyhow!("offer snapshot-unavailable continuation: {error:?}"))?;
-    let preparing = wait_for_observation(&mut manager, |observation| {
-        matches!(observation,
-        AssignmentObservation::Preparing { assignment_id, .. }
-            if assignment_id == &snapshot_offer.assignment_id)
-    })
+        .map_err(|error| anyhow!("offer continuation with understated invocations: {error:?}"))?;
+    begin_preparation(
+        &mut manager,
+        &snapshot_offer,
+        "eff_01k0z6r1w8f4jy2m7q9v3x5ab5",
+    )
     .await?;
-    manager.acknowledge_observation(preparing.id);
-    let expires = (manager.sleeper.utc_now() + time::Duration::minutes(15))
-        .format(&time::format_description::well_known::Rfc3339)?;
-    manager
-        .handle_prepare(AssignmentPrepare {
-            effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5ab5".into(),
-            assignment_id: snapshot_offer.assignment_id.clone(),
-            run_id: snapshot_offer.run_id.clone(),
-            attempt_id: snapshot_offer.attempt_id.clone(),
-            execution_spec_id: snapshot_offer.execution_spec.execution_spec_id.clone(),
-            preparation_expires_at: expires,
-        })
-        .map_err(|error| anyhow!("prepare snapshot-unavailable continuation: {error:?}"))?;
     let ready = wait_for_observation(&mut manager, |observation| {
         matches!(observation,
         AssignmentObservation::ContinuationReady { assignment_id, .. }
             if assignment_id == &snapshot_offer.assignment_id)
     })
     .await?;
-    let AssignmentObservation::ContinuationReady {
-        start_snapshot,
-        modified,
-        ..
-    } = &ready.observation
-    else {
-        anyhow::bail!("snapshot fixture did not produce readiness proof");
-    };
     ensure!(
-        start_snapshot["unavailable"] == "unsupported_entry" && modified == "unknown",
-        "snapshot failure was not explicit with unknown modification: {start_snapshot:?}, {modified:?}"
+        matches!(&ready.observation,
+            AssignmentObservation::ContinuationReady { start_snapshot, modified, .. }
+                if start_snapshot["unavailable"] == "unsupported_entry" && modified == "unknown"),
+        "expected an unavailable snapshot and unknown modification: {:?}",
+        ready.observation
     );
     manager.acknowledge_observation(ready.id);
-    wait_for_manager_state(&mut manager, |manager| {
-        manager.drain_events();
-        !matches!(held_assignment(manager), Some(HeldAssignment::Preparing(_)))
-    })
-    .await;
-    let pending = manager.pending_observations(&BTreeSet::new(), 100);
-    let rejection = pending
-        .iter()
-        .find(|entry| {
-            matches!(&entry.observation,
+    let rejection = wait_for_observation(&mut manager, |observation| {
+        matches!(observation,
         AssignmentObservation::Decision(AssignmentDecision::Rejected { assignment_id, .. })
+            | AssignmentObservation::Decision(AssignmentDecision::Accepted { assignment_id, .. })
             if assignment_id == &snapshot_offer.assignment_id)
-        })
-        .ok_or_else(|| anyhow!("understated capacity passed after unavailable snapshot"))?;
+    })
+    .await?;
+    ensure!(
+        matches!(&rejection.observation,
+        AssignmentObservation::Decision(AssignmentDecision::Rejected { decline, .. })
+            if decline.protocol_type_and_reason() == ("execution_spec_invalid", Some("workflow_admission_invalid"))),
+        "understated capacity passed after readiness: {:?}",
+        rejection.observation
+    );
     manager.acknowledge_observation(rejection.id);
     wait_for_manager_state(&mut manager, |manager| {
         manager.drain_events();
         held_assignment(manager).is_none()
     })
     .await;
+
+    source_broker.set_repository_url(&alternate_source)?;
     fs::remove_file(&unsupported)?;
     fs::rename(&saved, &unsupported)?;
     ensure!(
@@ -474,6 +458,9 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         fs::read(assignment_path.join("workspace/followed.txt"))? == b"continued",
         "replacement did not consume its fresh output"
     );
+    // Restore the entry for follow while keeping its producer's workspace output.
+    fs::remove_file(retained_workspace.join("followed.txt"))?;
+    fs::remove_file(retained_workspace.join("finalized.txt"))?;
 
     // C inherits B's original producer, but the value becomes invalid only
     // after admission. The consumer must fail normally, not undo the claim.
@@ -481,8 +468,6 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         .join(BOOT_ID)
         .join(&successor.assignment_id)
         .join("private/cloud-retained-v1/values/steps/nested/result");
-    fs::set_permissions(&producer, fs::Permissions::from_mode(0o600))?;
-    fs::write(&producer, b"corrupt")?;
     let mut third = successor.clone();
     third.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abr".into();
     third.assignment_id = "asn_01k0z6r1w8f4jy2m7q9v3x5abr".into();
@@ -517,14 +502,18 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
             .clone(),
         request: serde_json::json!({"fromSteps":["follow"],"definition":"inherited"}),
         reexecuted_steps: vec!["follow".into()],
-        inherited_steps: vec![serde_json::json!({"id":"nested","priorState":"succeeded",
-            "definitionChanged":false})],
+        inherited_steps: vec![
+            serde_json::json!({"id":"seed","priorState":"inherited","definitionChanged":false}),
+            serde_json::json!({"id":"nested","priorState":"succeeded","definitionChanged":false}),
+        ],
         prior_settlement_snapshot: None,
     }));
     manager
         .handle_offer(third.clone())
         .map_err(|error| anyhow!("offer inherited consumer: {error:?}"))?;
     prepare_current(&mut manager, &third).await?;
+    fs::set_permissions(&producer, fs::Permissions::from_mode(0o600))?;
+    fs::write(&producer, b"corrupt")?;
     spawn_execution(&mut manager, &third)?;
     let third_reports = wait_for_terminal(&mut manager).await?;
     ensure!(
@@ -602,10 +591,7 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         None,
         true,
     );
-    let mut next_boot = AssignmentManager::new(&config, LeaseClock::system()?, dependencies);
-    next_boot
-        .retain_lease_policy(&lease_policy())
-        .map_err(|error| anyhow!("retain new-boot lease policy: {error:?}"))?;
+    let mut next_boot = AssignmentManager::new(&config, dependencies);
     let mut stale = third.clone();
     stale.effect_id = "eff_01k0z6r1w8f4jy2m7q9v3x5abw".into();
     stale.assignment_id = "asn_01k0z6r1w8f4jy2m7q9v3x5abw".into();
@@ -645,7 +631,7 @@ pub(crate) async fn run_nested_workflow_delivery_failure_scenario(
         !matches!(held_assignment(manager), Some(HeldAssignment::Preparing(_)))
     })
     .await;
-    let observations = next_boot.pending_observations(&BTreeSet::new(), 100);
+    let observations = read_pending_observations(&mut next_boot, 100)?;
     ensure!(
         observations.iter().any(|entry| matches!(&entry.observation,
         AssignmentObservation::Decision(AssignmentDecision::Rejected { assignment_id, .. })
@@ -778,17 +764,6 @@ fn run_git(repository: &Path, arguments: &[&str]) -> anyhow::Result<String> {
         .map(|output| output.trim().to_owned())
 }
 
-fn lease_policy() -> ExecutionLeasePolicy {
-    ExecutionLeasePolicy {
-        schema_version: 2,
-        force_stop_and_reap_budget_milliseconds: 5000,
-        terminal_report_delivery_budget_milliseconds: 5000,
-        renewal_delivery_budget_milliseconds: 5000,
-        lease_duration_milliseconds: 371_000,
-        fencing_margin_milliseconds: 11_000,
-    }
-}
-
 fn offer() -> AssignmentOffer {
     AssignmentOffer {
         effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5abg".to_owned(),
@@ -904,31 +879,12 @@ async fn prepare_current(
     manager: &mut AssignmentManager,
     offered: &AssignmentOffer,
 ) -> anyhow::Result<()> {
-    let preparation_id = wait_for_observation(manager, |observation| {
-        matches!(observation, AssignmentObservation::Preparing { .. })
-    })
-    .await?
-    .id;
-    manager.acknowledge_observation(preparation_id);
-    let preparation_expires_at = (manager.sleeper.utc_now() + time::Duration::minutes(15))
-        .format(&time::format_description::well_known::Rfc3339)
-        .context("format assignment preparation deadline")?;
-    manager
-        .handle_prepare(AssignmentPrepare {
-            effect_id: if offered.attempt_number == 1 {
-                "eff_01k0z6r1w8f4jy2m7q9v3x5acz".to_owned()
-            } else if offered.attempt_number == 2 {
-                "eff_01k0z6r1w8f4jy2m7q9v3x5abn".to_owned()
-            } else {
-                "eff_01k0z6r1w8f4jy2m7q9v3x5abs".to_owned()
-            },
-            assignment_id: offered.assignment_id.clone(),
-            run_id: offered.run_id.clone(),
-            attempt_id: offered.attempt_id.clone(),
-            execution_spec_id: offered.execution_spec.execution_spec_id.clone(),
-            preparation_expires_at,
-        })
-        .map_err(|error| anyhow!("prepare nested workflow assignment: {error:?}"))?;
+    let effect_id = match offered.attempt_number {
+        1 => "eff_01k0z6r1w8f4jy2m7q9v3x5acz",
+        2 => "eff_01k0z6r1w8f4jy2m7q9v3x5abn",
+        _ => "eff_01k0z6r1w8f4jy2m7q9v3x5abs",
+    };
+    begin_preparation(manager, offered, effect_id).await?;
     if offered.continuation.is_some() {
         let ready = wait_for_observation(manager, |observation| {
             matches!(observation, AssignmentObservation::ContinuationReady { assignment_id, .. }
@@ -942,7 +898,7 @@ async fn prepare_current(
         !matches!(held_assignment(manager), Some(HeldAssignment::Preparing(_)))
     })
     .await;
-    let pending = manager.pending_observations(&BTreeSet::new(), 10);
+    let pending = read_pending_observations(manager, 10)?;
     ensure!(
         matches!(held_assignment(manager), Some(HeldAssignment::Accepted(_))),
         "nested workflow assignment preparation was not accepted: {pending:#?}"
@@ -957,6 +913,32 @@ async fn prepare_current(
         manager.acknowledge_observation(id);
     }
     Ok(())
+}
+
+async fn begin_preparation(
+    manager: &mut AssignmentManager,
+    offered: &AssignmentOffer,
+    effect_id: &str,
+) -> anyhow::Result<()> {
+    let preparation = wait_for_observation(manager, |observation| {
+        matches!(observation, AssignmentObservation::Preparing { assignment_id, .. }
+            if assignment_id == &offered.assignment_id)
+    })
+    .await?;
+    manager.acknowledge_observation(preparation.id);
+    let preparation_expires_at = (manager.sleeper.utc_now() + time::Duration::minutes(15))
+        .format(&time::format_description::well_known::Rfc3339)
+        .context("format assignment preparation deadline")?;
+    manager
+        .handle_prepare(AssignmentPrepare {
+            effect_id: effect_id.to_owned(),
+            assignment_id: offered.assignment_id.clone(),
+            run_id: offered.run_id.clone(),
+            attempt_id: offered.attempt_id.clone(),
+            execution_spec_id: offered.execution_spec.execution_spec_id.clone(),
+            preparation_expires_at,
+        })
+        .map_err(|error| anyhow!("prepare nested workflow assignment: {error:?}"))
 }
 
 fn spawn_execution(
@@ -976,7 +958,6 @@ fn spawn_execution(
             run_id: offered.run_id.clone(),
             attempt_id: offered.attempt_id.clone(),
             execution_spec_id: offered.execution_spec.execution_spec_id.clone(),
-            lease: ExecutionLeaseGrant { sequence: 1 },
         })
         .map_err(|error| anyhow!("start nested workflow assignment: {error:?}"))?
         .ok_or_else(|| anyhow!("nested workflow assignment start did not dispatch execution"))?;
@@ -998,6 +979,15 @@ fn spawn_execution(
     Ok(())
 }
 
+fn read_pending_observations(
+    manager: &mut AssignmentManager,
+    limit: usize,
+) -> anyhow::Result<Vec<PendingAssignmentObservation>> {
+    manager
+        .read_pending_observations(&BTreeSet::new(), limit)
+        .map_err(|error| anyhow!("read pending nested workflow observations: {error:?}"))
+}
+
 async fn wait_for_observation(
     manager: &mut AssignmentManager,
     matches: impl Fn(&AssignmentObservation) -> bool,
@@ -1009,7 +999,7 @@ async fn wait_for_observation(
         // The outbox calls notify_waiters, which can lose a wakeup before registration.
         notified.as_mut().enable();
         manager.drain_events();
-        let pending = manager.pending_observations(&BTreeSet::new(), 100);
+        let pending = read_pending_observations(manager, 100)?;
         if let Some(observation) = pending.iter().find(|entry| matches(&entry.observation)) {
             return Ok(observation.clone());
         }
@@ -1049,7 +1039,7 @@ async fn wait_for_carrier_registration(
         let notified = notification.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let pending = manager.pending_observations(&BTreeSet::new(), 100);
+        let pending = read_pending_observations(manager, 100)?;
         if pending.iter().any(|entry| {
             matches!(
                 entry.observation,
@@ -1120,7 +1110,7 @@ async fn wait_for_terminal(
         let notified = notification.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let pending = manager.pending_observations(&BTreeSet::new(), 100);
+        let pending = read_pending_observations(manager, 100)?;
         if fail_pending_artifact_registrations(manager, &pending)? {
             continue;
         }
@@ -1137,7 +1127,6 @@ async fn wait_for_terminal(
                     | AssignmentObservation::ContinuationReady { .. }
                     | AssignmentObservation::Decision(_)
                     | AssignmentObservation::CancellationApplied(_)
-                    | AssignmentObservation::LeaseRenewalRequested { .. }
                     | AssignmentObservation::WorkspaceRetention { .. }
                     | AssignmentObservation::Artifact { .. } => None,
                 })
@@ -1153,8 +1142,7 @@ async fn acknowledge_terminal_and_settle(manager: &mut AssignmentManager) -> any
         !matches!(held_assignment(manager), Some(HeldAssignment::Running(_)))
     })
     .await;
-    let terminal_id = manager
-        .pending_observations(&BTreeSet::new(), 100)
+    let terminal_id = read_pending_observations(manager, 100)?
         .into_iter()
         .find(|entry| entry.observation.is_terminal())
         .ok_or_else(|| anyhow!("nested workflow terminal observation is missing"))?

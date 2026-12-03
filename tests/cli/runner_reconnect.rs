@@ -14,8 +14,8 @@ use useful_test_support::watchdog::{host_scaled_duration, host_scaled_watchdog};
 
 use super::assignment::{AssignmentFixture, Source, WATCHDOG, cloud_frame, effect, runner_status};
 use super::gateway::{
-    RunnerLeasePolicy, RunnerMessage, RunnerSession, RunnerWelcome, accept_runner_connection,
-    accept_runner_socket, protocol_schema,
+    RunnerMessage, RunnerSession, RunnerWelcome, accept_runner_connection, accept_runner_socket,
+    protocol_schema,
 };
 use super::runner_enrollment::{serve_command, write_private_json};
 use super::runner_status::{ServeStatusFixture, enrolled_state_document};
@@ -127,7 +127,7 @@ async fn hello(socket: &mut RunnerSession) -> Value {
 }
 
 async fn welcome(socket: &mut RunnerSession, hello: &Value, policy: RunnerWelcome<'_>) {
-    socket.send(policy.message()).await.unwrap();
+    socket.send(policy.continuing(hello)).await.unwrap();
     socket.acknowledge(hello).await.unwrap();
 }
 
@@ -594,20 +594,21 @@ async fn bad_request_upgrade_is_terminal_and_other_gateway_errors_retry() {
 
 #[tokio::test]
 async fn an_invalid_welcome_is_terminal() {
-    let too_short = RunnerWelcome {
-        lease_policy: RunnerLeasePolicy {
-            lease_duration_milliseconds: 370_999,
-            ..RunnerLeasePolicy::default()
-        },
-        ..RunnerWelcome::default()
-    };
+    let unheld_answer = RunnerWelcome::default().answering(serde_json::json!([{
+        "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "answer": "continue"
+    }]));
     let invalid_pong_interval = RunnerWelcome {
         ping_interval_seconds: 2,
         pong_timeout_seconds: 3,
         ..RunnerWelcome::default()
-    };
+    }
+    .message();
     for (welcome, cause) in [
-        (too_short, "a lease duration below the policy floor"),
+        (
+            unheld_answer,
+            "an answer for an assignment the runner does not hold",
+        ),
         (
             invalid_pong_interval,
             "a pong timeout below twice the ping interval",
@@ -616,30 +617,7 @@ async fn an_invalid_welcome_is_terminal() {
         let mut runner = ServingRunner::start().await;
         let mut socket = runner.upgrade().await;
         let _ = hello(&mut socket).await;
-        socket.send(welcome.message()).await.unwrap();
+        socket.send(welcome).await.unwrap();
         runner.assert_terminal_exit(cause).await;
     }
-}
-
-#[tokio::test]
-async fn changing_the_boots_lease_policy_on_reconnect_is_terminal() {
-    let mut runner = ServingRunner::start().await;
-    let mut first = runner.upgrade().await;
-    let opening = hello(&mut first).await;
-    welcome(&mut first, &opening, RunnerWelcome::default()).await;
-    synchronize(&mut first).await;
-    close(&mut first, None).await;
-
-    let mut second = runner.upgrade().await;
-    let next = hello(&mut second).await;
-    assert_eq!(next["bootId"], opening["bootId"]);
-    let changed = RunnerWelcome {
-        lease_policy: RunnerLeasePolicy {
-            lease_duration_milliseconds: 372_000,
-            ..RunnerLeasePolicy::default()
-        },
-        ..RunnerWelcome::default()
-    };
-    second.send(changed.message()).await.unwrap();
-    runner.assert_terminal_exit("a changed lease policy").await;
 }

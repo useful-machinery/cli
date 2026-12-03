@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// StoreTokenCredentialRequest : A member's or an organization's token for one token service.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoreTokenCredentialRequest {
-    /// A token service of the deployment's provider table, such as `mergify` or `buildkite`.
+    /// A token service of the deployment's provider table, such as `anthropic` or `openai`.
     #[serde(rename = "provider")]
     pub provider: String,
     /// Write-only token of 1 to 4096 printable ASCII characters without a space, held sealed in custody and never echoed.

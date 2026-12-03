@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// RunContinuationReceiptRecord : The kept record a handover continues from, present only with runner.
+/// RunContinuationReceiptRecord : Present when the continuation was admitted from Cloud's kept record.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunContinuationReceiptRecord {
     #[serde(rename = "attemptNumber")]
@@ -27,7 +27,7 @@ pub struct RunContinuationReceiptRecord {
 }
 
 impl RunContinuationReceiptRecord {
-    /// The kept record a handover continues from, present only with runner.
+    /// Present when the continuation was admitted from Cloud's kept record.
     pub fn new(
         attempt_number: i32,
         sequence: i64,

@@ -35,6 +35,30 @@ pub enum OrganizationAuditAction {
     OrganizationDeleted,
     #[serde(rename = "organization.slug_reassigned")]
     OrganizationSlugReassigned,
+    #[serde(rename = "organization_provider_row.created")]
+    OrganizationProviderRowCreated,
+    #[serde(rename = "organization_provider_row.updated")]
+    OrganizationProviderRowUpdated,
+    #[serde(rename = "organization_provider_row.disabled")]
+    OrganizationProviderRowDisabled,
+    #[serde(rename = "organization_provider_row.deleted")]
+    OrganizationProviderRowDeleted,
+    #[serde(rename = "organization_provider_row.test_started")]
+    OrganizationProviderRowTestStarted,
+    #[serde(rename = "organization_provider_row.enabled")]
+    OrganizationProviderRowEnabled,
+    #[serde(rename = "organization_provider_credential.created")]
+    OrganizationProviderCredentialCreated,
+    #[serde(rename = "organization_provider_credential.replaced")]
+    OrganizationProviderCredentialReplaced,
+    #[serde(rename = "organization_provider_credential.revoked")]
+    OrganizationProviderCredentialRevoked,
+    #[serde(rename = "organization_provider_credential.runner_authorized")]
+    OrganizationProviderCredentialRunnerAuthorized,
+    #[serde(rename = "organization_provider_credential.runner_deauthorized")]
+    OrganizationProviderCredentialRunnerDeauthorized,
+    #[serde(rename = "organization_provider_credential.token_issued")]
+    OrganizationProviderCredentialTokenIssued,
     #[serde(rename = "artifact_set.deletion_started")]
     ArtifactSetDeletionStarted,
     #[serde(rename = "artifact_set.deleted")]
@@ -340,6 +364,34 @@ impl std::fmt::Display for OrganizationAuditAction {
             Self::OrganizationDeletionCancelled => write!(f, "organization.deletion_cancelled"),
             Self::OrganizationDeleted => write!(f, "organization.deleted"),
             Self::OrganizationSlugReassigned => write!(f, "organization.slug_reassigned"),
+            Self::OrganizationProviderRowCreated => write!(f, "organization_provider_row.created"),
+            Self::OrganizationProviderRowUpdated => write!(f, "organization_provider_row.updated"),
+            Self::OrganizationProviderRowDisabled => {
+                write!(f, "organization_provider_row.disabled")
+            }
+            Self::OrganizationProviderRowDeleted => write!(f, "organization_provider_row.deleted"),
+            Self::OrganizationProviderRowTestStarted => {
+                write!(f, "organization_provider_row.test_started")
+            }
+            Self::OrganizationProviderRowEnabled => write!(f, "organization_provider_row.enabled"),
+            Self::OrganizationProviderCredentialCreated => {
+                write!(f, "organization_provider_credential.created")
+            }
+            Self::OrganizationProviderCredentialReplaced => {
+                write!(f, "organization_provider_credential.replaced")
+            }
+            Self::OrganizationProviderCredentialRevoked => {
+                write!(f, "organization_provider_credential.revoked")
+            }
+            Self::OrganizationProviderCredentialRunnerAuthorized => {
+                write!(f, "organization_provider_credential.runner_authorized")
+            }
+            Self::OrganizationProviderCredentialRunnerDeauthorized => {
+                write!(f, "organization_provider_credential.runner_deauthorized")
+            }
+            Self::OrganizationProviderCredentialTokenIssued => {
+                write!(f, "organization_provider_credential.token_issued")
+            }
             Self::ArtifactSetDeletionStarted => write!(f, "artifact_set.deletion_started"),
             Self::ArtifactSetDeleted => write!(f, "artifact_set.deleted"),
             Self::RunRetryRequested => write!(f, "run.retry_requested"),

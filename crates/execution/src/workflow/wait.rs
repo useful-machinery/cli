@@ -24,8 +24,14 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::admission::{ResolvedInput, ResolvedInputs};
-use super::document::{BindingKey, Trigger, TriggerControlAction};
+use super::admission::{
+    FailedStepCredential, ResolvedInput, ResolvedInputs, StepCredentialIdentity,
+    StepCredentialRequirement, StepCredentialResolver,
+};
+use super::agent::reset_timestamp;
+use super::document::{
+    BindingKey, IntegrationAs, IntegrationProvider, Trigger, TriggerControlAction,
+};
 pub use super::document::{WaitKind, WaitRule};
 use super::evidence::FailedChild;
 use super::local_run::{
@@ -33,13 +39,13 @@ use super::local_run::{
     create_or_open_directory, directory_entries, encode_json, file_error, open_directory_at,
     open_run_root, read_regular_file, sync_directory, write_new_immutable_file,
 };
-use super::runtime::{EnteredWait, StepState, step_outputs};
+use super::runtime::{CredentialWaitOrigin, EnteredWait, StepState, step_outputs};
 use super::schema_common::{is_identifier, is_prefixed_ulid, parse_canonical_utc_timestamp};
 use super::tree_copy::file_locator;
 use super::validated::ValidatedWorkflow;
 use super::value::CapturedValue;
 
-/// The source every control event names, and every derived rule but a host wait's.
+/// The source every control event names.
 pub(crate) const SOURCE: &str = "um";
 /// The source of Cloud events delivered to a run.
 pub const CLOUD_SOURCE: &str = "cloud";
@@ -52,6 +58,15 @@ pub const RECORDED_CONDITIONS: &[(&str, &str)] = &[(CLOUD_SOURCE, RUN_ENDED)];
 pub(crate) const HOST_SOURCE: &str = "host";
 /// The event the host condition observes for a run waiting on `host`.
 pub(crate) const HOST_HEALTHY: &str = "host.healthy";
+/// The source of events from a credential condition.
+pub(crate) const CREDENTIAL_SOURCE: &str = "credential";
+/// The reported reset time has passed.
+pub(crate) const CREDENTIAL_RESET: &str = "credential.reset";
+/// The step credential resolver can satisfy the requirement.
+pub(crate) const CREDENTIAL_USABLE: &str = "credential.usable";
+/// Local probe data adjacent to the credential facts reported to Cloud.
+const CREDENTIAL_REQUIREMENT: &str = "_credentialRequirement";
+const FAILED_CREDENTIAL: &str = "_failedCredential";
 const RUN_ID_PREFIX: &str = "run_";
 const CONTROL_PREFIX: &str = "control.";
 /// The control that answers an `answer` wait's questions.
@@ -139,32 +154,18 @@ pub struct WaitRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WaitRelease {
-    pub permitted: bool,
+    pub resumes_from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_root_steps: Option<Vec<ExecutionRootStep>>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionRootStep {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub child: Option<String>,
+    pub hand_back_resumes_from: Option<String>,
 }
 
 impl WaitRelease {
     fn is_valid(&self) -> bool {
-        match &self.execution_root_steps {
-            None => self.permitted,
-            Some(steps) => {
-                !self.permitted
-                    && !steps.is_empty()
-                    && steps.iter().all(|step| {
-                        is_identifier(&step.id)
-                            && step.child.as_ref().is_none_or(|child| !child.is_empty())
-                    })
-            }
-        }
+        is_identifier(&self.resumes_from)
+            && self
+                .hand_back_resumes_from
+                .as_deref()
+                .is_none_or(is_identifier)
     }
 }
 
@@ -230,6 +231,119 @@ pub fn wait_questions(payload: &Map<String, Value>) -> WaitQuestions {
 /// one function.
 pub fn wait_failed_child(payload: &Map<String, Value>) -> Option<FailedChild> {
     FailedChild::deserialize(payload.get("failedChild")?).ok()
+}
+
+/// The safe facts about the credential a run is waiting for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CredentialFacts {
+    pub provider: IntegrationProvider,
+    pub reason: CredentialWaitReason,
+    pub repairers: Vec<CredentialRepairer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialWaitReason {
+    Missing,
+    Expired,
+    Refused,
+    Exhausted,
+    ScopeMissing,
+    UnverifiedAuthority,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialRepairer {
+    Member,
+    Org,
+    Host,
+}
+
+/// The credential wait's reason, repairers and retry action, with the run's member named
+/// when known.
+pub fn credential_wait_summary(facts: &CredentialFacts, member_name: Option<&str>) -> String {
+    let provider = facts.provider.as_str();
+    let reason = match facts.reason {
+        CredentialWaitReason::Missing => "missing",
+        CredentialWaitReason::Expired => "expired",
+        CredentialWaitReason::Refused => "refused",
+        CredentialWaitReason::Exhausted => "exhausted",
+        CredentialWaitReason::ScopeMissing => "missing a required scope",
+        CredentialWaitReason::UnverifiedAuthority => "has unverified authority",
+    };
+    let reset = facts
+        .resets_at
+        .as_deref()
+        .map_or_else(String::new, |time| format!(". Resets at {time}"));
+    let repairers = facts
+        .repairers
+        .iter()
+        .map(|repairer| match repairer {
+            CredentialRepairer::Member => member_name.unwrap_or("the run's member"),
+            CredentialRepairer::Org => "the organization",
+            CredentialRepairer::Host => "the runner's host",
+        })
+        .collect::<Vec<_>>()
+        .join(" or ");
+    format!(
+        "{provider} credential {reason}{reset}. It can be repaired by {repairers}. \
+         Run `useful workflow run retry RUN` to retry now."
+    )
+}
+
+/// The admitted credential sources used to identify who can repair a credential wait.
+#[derive(Clone, Debug, Default)]
+pub struct CredentialWaitContext {
+    /// The requirement that the runner resolved before the step could start.
+    pub requirement: Option<StepCredentialRequirement>,
+    pub has_step_credential_resolver: bool,
+    pub cloud_credential_mode: bool,
+}
+
+fn credential_repairers(
+    side: IntegrationAs,
+    has_step_credential_resolver: bool,
+    cloud_credential_mode: bool,
+) -> &'static [CredentialRepairer] {
+    use CredentialRepairer::{Host, Member, Org};
+
+    if !has_step_credential_resolver {
+        return &[Host];
+    }
+    match side {
+        IntegrationAs::Member => &[Member],
+        IntegrationAs::Org => &[Org],
+        IntegrationAs::Any if cloud_credential_mode => &[Member, Org],
+        IntegrationAs::Any => &[Member, Org, Host],
+    }
+}
+
+/// The valid credential facts in a wait record's payload.
+pub fn wait_credential(payload: &Map<String, Value>) -> Option<CredentialFacts> {
+    let value = payload.get("credential")?;
+    let facts = CredentialFacts::deserialize(value).ok()?;
+    let valid_repairers = (1..=3).contains(&facts.repairers.len())
+        && facts
+            .repairers
+            .iter()
+            .enumerate()
+            .all(|(index, repairer)| !facts.repairers[..index].contains(repairer));
+    let valid_reset = match value.get("resetsAt") {
+        None => true,
+        Some(_) => {
+            facts.reason == CredentialWaitReason::Exhausted
+                && facts
+                    .resets_at
+                    .as_deref()
+                    .and_then(parse_canonical_utc_timestamp)
+                    .is_some()
+        }
+    };
+    (valid_repairers && valid_reset).then_some(facts)
 }
 
 /// One `controls/<NNNN>-<event>.json`.
@@ -393,14 +507,15 @@ impl fmt::Display for ConditionError {
 
 impl std::error::Error for ConditionError {}
 
-/// Where an `external` or `host` wait's events come from: the execution crate declares it
-/// and the CLI implements it. `supports` answers whether a `source` and `event` pair is
+/// Where an `external`, `host` or `credential` wait's events come from: the execution crate
+/// declares it and the CLI implements it. `supports` answers whether a `source` and `event` pair is
 /// evaluated, which admission asks of an `external` wait before a run starts; `observe`
 /// reads the condition an `external` wait's rule names now and answers the events it saw,
 /// which `evaluate` matches against the rule as it matches controls; a `cloud` wait is
 /// read from the deliveries recorded in the run and never reaches `observe`. `observe_host`
 /// evaluates the host condition for the run at `run_directory` waiting on the `host` wait
 /// `wait`; an unreadable run is the run's own error, never an unavailable condition.
+/// `observe_credential` observes a passed reset time or a usable credential for `wait`.
 pub trait ConditionSource {
     fn supports(&self, source: &str, event: &str) -> bool;
     fn observe(&self, wait: &WaitRecord) -> Result<Vec<ExternalEvent>, ConditionError>;
@@ -409,12 +524,64 @@ pub trait ConditionSource {
         run_directory: &Path,
         wait: &WaitRecord,
     ) -> Result<Vec<ExternalEvent>, LocalRunDirectoryError>;
+    fn observe_credential(&self, run_id: &str, wait: &WaitRecord) -> Vec<ExternalEvent>;
+}
+
+/// Observe a credential wait using the reported reset time and the runner's credential resolver.
+pub fn observe_credential_condition(
+    run_id: &str,
+    wait: &WaitRecord,
+    now: OffsetDateTime,
+    resolver: Option<&dyn StepCredentialResolver>,
+) -> Vec<ExternalEvent> {
+    let Some(facts) = wait.credential() else {
+        return Vec::new();
+    };
+    let reset_passed = facts.reason == CredentialWaitReason::Exhausted
+        && facts
+            .resets_at
+            .as_deref()
+            .and_then(parse_canonical_utc_timestamp)
+            .is_some_and(|reset| reset <= now);
+    let event = if reset_passed {
+        CREDENTIAL_RESET
+    } else {
+        let requirement = wait
+            .payload
+            .get(CREDENTIAL_REQUIREMENT)
+            .and_then(|value| StepCredentialRequirement::deserialize(value).ok())
+            .filter(|requirement| requirement.provider == facts.provider);
+        let Some((resolver, requirement)) = resolver.zip(requirement) else {
+            return Vec::new();
+        };
+        let usable = match wait.payload.get(FAILED_CREDENTIAL) {
+            None => resolver.probe(&requirement),
+            Some(value) => {
+                let Ok(failed) = FailedStepCredential::deserialize(value) else {
+                    return Vec::new();
+                };
+                resolver.probe_repair(&requirement, &failed)
+            }
+        };
+        if !matches!(usable, Ok(true)) {
+            return Vec::new();
+        }
+        CREDENTIAL_USABLE
+    };
+    vec![ExternalEvent {
+        source: CREDENTIAL_SOURCE.to_owned(),
+        event: event.to_owned(),
+        at: now.format(&Rfc3339).unwrap_or_default(),
+        payload: Map::from_iter([
+            ("run".to_owned(), run_id.into()),
+            ("wait".to_owned(), wait.id().into()),
+        ]),
+    }]
 }
 
 /// The condition source that evaluates nothing: it supports no pair and observes no event,
-/// so a `host` wait and an `external` wait on an observed condition hold and no host check
-/// runs; a `cloud` wait is still read from its recorded deliveries. The control commands,
-/// which never resolve a wait, use it.
+/// so `host`, `credential` and observed `external` waits hold and no host check runs. A
+/// `cloud` wait is still read from its recorded deliveries. The control commands use it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoConditions;
 
@@ -433,6 +600,10 @@ impl ConditionSource for NoConditions {
         _wait: &WaitRecord,
     ) -> Result<Vec<ExternalEvent>, LocalRunDirectoryError> {
         Ok(Vec::new())
+    }
+
+    fn observe_credential(&self, _run_id: &str, _wait: &WaitRecord) -> Vec<ExternalEvent> {
+        Vec::new()
     }
 }
 
@@ -464,9 +635,10 @@ impl std::error::Error for RuleError {}
 /// The rule a local wait kind derives: the controls that resolve it on source `um`,
 /// correlated by the run and the wait's identity (for an answer only once the answer set is
 /// complete), or for a stop by the step it holds and the stop's `at`; for a host wait
-/// `host.healthy` on source `host`, correlated by the run and the wait's identity. An
-/// approval without a hand-back step has no `control.hand_back`. `external` and `children`
-/// waits carry an authored rule and derive none.
+/// `host.healthy` on source `host`, and for a credential wait `credential.reset` or
+/// `credential.usable` on source `credential`, both correlated by the run and the wait's
+/// identity. An approval without a hand-back step has no `control.hand_back`. `external` and
+/// `children` waits carry an authored rule and derive none.
 pub(crate) fn derive_rule(kind: WaitKind, has_hand_back: bool) -> Option<WaitRule> {
     let (source, events, where_): (_, &[&str], _) = match kind {
         WaitKind::Answer => (SOURCE, &[CONTROL_ANSWER], WHERE_RUN_WAIT_AND_COMPLETE),
@@ -483,6 +655,11 @@ pub(crate) fn derive_rule(kind: WaitKind, has_hand_back: bool) -> Option<WaitRul
         ),
         WaitKind::Stop => (SOURCE, &[CONTROL_LIFT], WHERE_RUN_STEP_AND_STOP),
         WaitKind::Host => (HOST_SOURCE, &[HOST_HEALTHY], WHERE_RUN_AND_WAIT),
+        WaitKind::Credential => (
+            CREDENTIAL_SOURCE,
+            &[CREDENTIAL_RESET, CREDENTIAL_USABLE],
+            WHERE_RUN_AND_WAIT,
+        ),
         WaitKind::External | WaitKind::Children => return None,
     };
     Some(WaitRule {
@@ -493,13 +670,12 @@ pub(crate) fn derive_rule(kind: WaitKind, has_hand_back: bool) -> Option<WaitRul
 }
 
 /// The rule `wait`'s controls are read by: its own for a rule on source `um`; for a `host`
-/// wait, whose own rule names the host condition, the rule a `repair` wait derives, so a
-/// `control.retry` or `control.withdraw` naming it resolves it; and none for a wait on any
-/// other source, which no control resolves.
+/// or `credential` wait, the rule a `repair` wait derives, so a `control.retry` or
+/// `control.withdraw` naming it resolves it; and none for a wait on any other source.
 pub(crate) fn controls_rule(wait: &WaitRecord) -> Option<Cow<'_, WaitRule>> {
     if wait.rule.source == SOURCE {
         Some(Cow::Borrowed(&wait.rule))
-    } else if wait.kind == WaitKind::Host {
+    } else if matches!(wait.kind, WaitKind::Host | WaitKind::Credential) {
         derive_rule(WaitKind::Repair, false).map(Cow::Owned)
     } else {
         None
@@ -627,6 +803,19 @@ impl WaitRecord {
         wait_failed_child(&self.payload)
     }
 
+    /// The credential facts, as `wait_credential` reads them from the payload.
+    pub fn credential(&self) -> Option<CredentialFacts> {
+        wait_credential(&self.payload)
+    }
+
+    /// Whether this credential wait can request release because no host can repair it.
+    pub fn credential_releases_runner(&self) -> bool {
+        self.kind == WaitKind::Credential
+            && self
+                .credential()
+                .is_some_and(|facts| !facts.repairers.contains(&CredentialRepairer::Host))
+    }
+
     /// The fan-out step and one-based element the wait is at, read from `step` as
     /// `fan_out_element` reads a position.
     pub fn fan_out_element(&self) -> Option<(&str, u64)> {
@@ -636,7 +825,9 @@ impl WaitRecord {
     /// The facts this crate writes and relies on: a canonical `since`, a step position that
     /// starts with a step identifier and holds identifiers and fan-out elements of at least
     /// 1, step identifiers for `then` and `onHandBack`, a distinct `nestedThen` identifier
-    /// only on a carried wait, and a rule with a source, distinct event names and a `where`.
+    /// only on a carried wait, a release judgment with a step for each way out, a rule
+    /// with a source, distinct event names and a `where`, and credential facts on a
+    /// credential wait.
     pub fn is_valid(&self) -> bool {
         parse_canonical_utc_timestamp(&self.since).is_some()
             && self
@@ -652,7 +843,10 @@ impl WaitRecord {
                     && is_identifier(step)
                     && self.step.last().and_then(Value::as_str) != Some(step)
             })
-            && self.release.as_ref().is_none_or(WaitRelease::is_valid)
+            && self.release.as_ref().is_none_or(|release| {
+                release.is_valid()
+                    && release.hand_back_resumes_from.is_some() == self.on_hand_back.is_some()
+            })
             && !self.rule.source.is_empty()
             && !self.rule.event.is_empty()
             && self.rule.event.iter().all(|event| is_event_name(event))
@@ -663,6 +857,7 @@ impl WaitRecord {
                 .enumerate()
                 .all(|(index, event)| !self.rule.event[..index].contains(event))
             && !self.rule.where_.is_empty()
+            && (self.kind != WaitKind::Credential || self.credential().is_some())
     }
 }
 
@@ -918,13 +1113,15 @@ fn resolve(operand: &Operand, run_id: &str, wait: &WaitRecord, event: &Value) ->
 /// `summary` beginning `interrupted` in place of any the step committed. `control` is the
 /// stop in force for a `stop` wait and, for an interrupted wait, the `control.interrupt`
 /// that requested the interruption: `interrupted` then also carries it as `control` and the
-/// `summary` names its `payload.reason`.
+/// `summary` names its `payload.reason`. A `credential` wait carries the credential facts and
+/// a `summary` naming the provider, reason, reset time when known, and repairers.
 pub fn wait_payload(
     wait: &EnteredWait,
     steps: &BTreeMap<String, StepState<CapturedValue>>,
     child: Option<&str>,
     failed_child: Option<&FailedChild>,
     control: Option<&ControlEvent>,
+    credential_context: CredentialWaitContext,
 ) -> Map<String, Value> {
     if wait.kind == WaitKind::Stop {
         return control.map(control_fields).unwrap_or_default();
@@ -968,6 +1165,49 @@ pub fn wait_payload(
             record["control"] = Value::Object(control_fields(control));
         }
         payload.insert("interrupted".to_owned(), record);
+        payload.insert("summary".to_owned(), Value::String(summary));
+    }
+    if let Some(credential) = wait.credential.as_deref() {
+        let provider = credential.provider;
+        let failure = credential.failure;
+        let requirement = credential_context
+            .requirement
+            .filter(|requirement| requirement.provider == provider);
+        let mut repairers = credential_repairers(
+            requirement
+                .as_ref()
+                .map_or(IntegrationAs::Any, |requirement| requirement.side),
+            credential_context.has_step_credential_resolver,
+            credential_context.cloud_credential_mode,
+        )
+        .to_vec();
+        if matches!(
+            &credential.origin,
+            CredentialWaitOrigin::Failed(Some(FailedStepCredential {
+                identity: StepCredentialIdentity::HostDeclaration { .. },
+                ..
+            }))
+        ) && !repairers.contains(&CredentialRepairer::Host)
+        {
+            repairers.push(CredentialRepairer::Host);
+        }
+        let facts = CredentialFacts {
+            provider,
+            reason: failure.reason,
+            repairers,
+            resets_at: failure.resets_at.and_then(reset_timestamp),
+        };
+        let summary = credential_wait_summary(&facts, None);
+        if let Some(requirement) = requirement {
+            payload.insert(
+                CREDENTIAL_REQUIREMENT.to_owned(),
+                serde_json::json!(requirement),
+            );
+        }
+        if let CredentialWaitOrigin::Failed(pick) = &credential.origin {
+            payload.insert(FAILED_CREDENTIAL.to_owned(), serde_json::json!(pick));
+        }
+        payload.insert("credential".to_owned(), serde_json::json!(facts));
         payload.insert("summary".to_owned(), Value::String(summary));
     }
     payload

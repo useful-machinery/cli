@@ -21,15 +21,17 @@ use rustix::io::{Errno, fcntl_dupfd_cloexec};
 use super::execution::{AssignmentProcessGuards, RetainedQuiescence};
 use super::workflow_git::{WorkflowGitAuthority, WorkflowGitTeardownReport};
 use useful_execution::{
-    CloudContinuationSnapshot, RemovalError, allocated_tree_bytes, open_directory_at,
-    open_regular_file_at, remove_open_tree_at,
+    CaptureCancellation, CloudContinuationSnapshot, RemovalError, allocated_tree_bytes,
+    open_directory_at, open_regular_file_at, remove_open_tree_at,
 };
 
 use kept_inventory::KeptRuns;
 pub(super) use kept_inventory::{KeptAttempt, KeptGroup};
 
+const OBSERVATION_QUEUE_NAME: &str = ".useful-runner-observation-queue";
 const LOCK_FILE_NAME: &str = ".useful-runner-serve.lock";
 const STEP_FENCE_FILE_NAME: &str = ".useful-runner-step-fence";
+pub(super) const CHILDREN_LOCK_FILE_NAME: &str = ".useful-runner-children";
 const OWNERSHIP_MARKER_NAME: &str = ".useful-runner-serve-owner-v1";
 const ATTEMPT_RECORD_NAME: &str = ".useful-runner-serve-attempt-v1";
 const CLAIM_RECORD_NAME: &str = ".useful-runner-serve-claim-v1";
@@ -885,6 +887,17 @@ impl MarkerProof {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum WorkspaceCaptureError {
+    DuplicateParent(Errno),
+    StatDirectory(Errno),
+    OpenDirectory(Errno),
+    StatOpenedDirectory(Errno),
+    RestatDirectory(Errno),
+    UnprovenDirectory,
+    MissingAssignmentMarker,
+}
+
 #[derive(Clone)]
 struct DirectoryLink {
     parent: Arc<OwnedFd>,
@@ -895,22 +908,25 @@ struct DirectoryLink {
 }
 
 impl DirectoryLink {
-    fn capture(parent: Arc<OwnedFd>, identity: Arc<str>) -> Result<Self, ()> {
+    fn capture(parent: Arc<OwnedFd>, identity: Arc<str>) -> Result<Self, WorkspaceCaptureError> {
         let observed = statat(
             parent.as_ref(),
             identity.as_ref(),
             AtFlags::SYMLINK_NOFOLLOW,
         )
-        .map_err(|_| ())?;
-        let directory =
-            Arc::new(open_directory_at(parent.as_ref(), identity.as_ref()).map_err(|_| ())?);
-        let opened = fstat(directory.as_ref()).map_err(|_| ())?;
+        .map_err(WorkspaceCaptureError::StatDirectory)?;
+        let directory = Arc::new(
+            open_directory_at(parent.as_ref(), identity.as_ref())
+                .map_err(WorkspaceCaptureError::OpenDirectory)?,
+        );
+        let opened =
+            fstat(directory.as_ref()).map_err(WorkspaceCaptureError::StatOpenedDirectory)?;
         let named = statat(
             parent.as_ref(),
             identity.as_ref(),
             AtFlags::SYMLINK_NOFOLLOW,
         )
-        .map_err(|_| ())?;
+        .map_err(WorkspaceCaptureError::RestatDirectory)?;
         if !safe_owned_directory_stat(&observed)
             || !safe_owned_directory_stat(&opened)
             || !safe_owned_directory_stat(&named)
@@ -919,7 +935,7 @@ impl DirectoryLink {
             || opened.st_dev != named.st_dev
             || opened.st_ino != named.st_ino
         {
-            return Err(());
+            return Err(WorkspaceCaptureError::UnprovenDirectory);
         }
         Ok(Self {
             parent,
@@ -989,16 +1005,22 @@ impl OwnedTree {
         &self.path
     }
 
-    fn capture_root(parent: &File, path: PathBuf) -> Result<Self, ()> {
-        let parent = Arc::new(fcntl_dupfd_cloexec(parent, 0).map_err(|_| ())?);
+    fn capture_root(parent: &File, path: PathBuf) -> Result<Self, WorkspaceCaptureError> {
+        let parent = Arc::new(
+            fcntl_dupfd_cloexec(parent, 0).map_err(WorkspaceCaptureError::DuplicateParent)?,
+        );
         Self::capture_with_parent(Vec::new(), parent, path)
     }
 
-    fn capture_child(parent: &Self, path: PathBuf) -> Result<Self, ()> {
+    fn capture_child(parent: &Self, path: PathBuf) -> Result<Self, WorkspaceCaptureError> {
         if path.parent() != Some(parent.path()) {
-            return Err(());
+            return Err(WorkspaceCaptureError::UnprovenDirectory);
         }
-        let directory = Arc::clone(parent.link().ok_or(())?.directory.as_ref().ok_or(())?);
+        let directory = Arc::clone(
+            parent
+                .directory()
+                .map_err(|()| WorkspaceCaptureError::UnprovenDirectory)?,
+        );
         Self::capture_with_parent(parent.lineage.clone(), directory, path)
     }
 
@@ -1006,12 +1028,12 @@ impl OwnedTree {
         mut lineage: Vec<DirectoryLink>,
         parent: Arc<OwnedFd>,
         path: PathBuf,
-    ) -> Result<Self, ()> {
+    ) -> Result<Self, WorkspaceCaptureError> {
         let identity = path
             .file_name()
             .and_then(|name| name.to_str())
             .map(Arc::<str>::from)
-            .ok_or(())?;
+            .ok_or(WorkspaceCaptureError::UnprovenDirectory)?;
         lineage.push(DirectoryLink::capture(parent, identity)?);
         Ok(Self {
             path,
@@ -1188,12 +1210,43 @@ fn safe_private_file(metadata: &Metadata) -> bool {
         && metadata.nlink() == 1
 }
 
+// The work-root lease excludes the process that owned the queue. Remove its
+// files without decoding any entry before inventorying the earlier boot.
+// An empty queue is created on every boot, so report only whether it held entries.
+fn remove_previous_observation_queue(boot: &OwnedTree) -> Result<bool, WorkRootError> {
+    let directory = boot
+        .directory()
+        .map_err(|()| WorkRootError::UnsafeWorkRoot)?;
+    match open_directory_at(directory.as_ref(), OBSERVATION_QUEUE_NAME) {
+        Err(Errno::NOENT) => Ok(false),
+        Ok(queue)
+            if matches!(boot.validate(false), Ok(TreePresence::Present))
+                && fstat(&queue).is_ok_and(|stat| safe_owned_directory_stat(&stat)) =>
+        {
+            let entries = Dir::read_from(&queue).map_err(|_| WorkRootError::UnsafeWorkRoot)?;
+            let mut had_entries = false;
+            for entry in entries {
+                let entry = entry.map_err(|_| WorkRootError::UnsafeWorkRoot)?;
+                if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                    had_entries = true;
+                    break;
+                }
+            }
+            remove_open_tree_at(directory.as_ref(), OBSERVATION_QUEUE_NAME, &queue)
+                .map_err(|_| WorkRootError::UnsafeWorkRoot)?;
+            Ok(had_entries)
+        }
+        Ok(_) | Err(_) => Err(WorkRootError::UnsafeWorkRoot),
+    }
+}
+
 /// Reports the kept directories of an earlier boot and records each one whose markers
 /// verify in the boot's format in the kept-run inventory. Anything else the boot holds
 /// keeps the boot's directory.
 fn discover_retained_workspaces(
     boot: &OwnedTree,
     format: RetainedFormat,
+    report_marker_only_boot: bool,
     retained: &mut Vec<RetainedWorkspace>,
     kept: &mut KeptRuns,
 ) {
@@ -1210,6 +1263,7 @@ fn discover_retained_workspaces(
         return;
     };
     let mut assignment_ids = Vec::new();
+    let mut unknown_children = false;
     for child in children {
         let Ok(child) = child else {
             kept.keep_boot(kept_boot);
@@ -1221,12 +1275,14 @@ fn discover_retained_workspaces(
             continue;
         }
         let Ok(assignment_id) = std::str::from_utf8(name) else {
+            unknown_children = true;
             kept.keep_boot(kept_boot);
             continue;
         };
         if valid_assignment_id(assignment_id) {
             assignment_ids.push(assignment_id.to_owned());
         } else {
+            unknown_children = true;
             kept.keep_boot(kept_boot);
         }
     }
@@ -1280,7 +1336,7 @@ fn discover_retained_workspaces(
             reason: record.disposition,
         });
     }
-    if retained.len() == initial_count {
+    if retained.len() == initial_count && (report_marker_only_boot || unknown_children) {
         retained.push(unknown_retained_root(boot.path()));
     }
 }
@@ -1302,6 +1358,68 @@ pub(super) struct RetainedClaimRequest<'a> {
     pub(super) prior_assignment_id: &'a str,
     pub(super) prior_attempt_id: &'a str,
     pub(super) recorded_root: &'a Path,
+}
+
+/// The retained assignment is claimed, its processes are quiesced, and its outer
+/// workspace name was absent. Publish only the adopting assignment's own workspace.
+pub(super) struct MissingWorkspaceAnchor {
+    assignment: OwnedTree,
+}
+
+impl MissingWorkspaceAnchor {
+    pub(super) fn install(
+        self,
+        root: &mut AssignmentRoot,
+    ) -> Result<(), AssignmentRootCreationError> {
+        let failed = || AssignmentRootCreationError::OwnershipUnproven;
+        let destination = self.assignment.directory().map_err(|_| failed())?;
+        let lease = &root.workspace.state;
+        let held = lease
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source = held.tree.as_ref().ok_or_else(failed)?;
+        if held.started
+            || !matches!(source.validate(false), Ok(TreePresence::Present))
+            || !matches!(self.assignment.validate(false), Ok(TreePresence::Present))
+        {
+            return Err(failed());
+        }
+        let source = source.link().ok_or_else(failed)?;
+        let mut kept = root
+            .kept_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recorded = kept
+            .recreated_workspace(&self.assignment)
+            .ok_or_else(failed)?;
+        renameat_with(
+            source.parent.as_ref(),
+            source.identity.as_ref(),
+            destination.as_ref(),
+            "workspace",
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| failed())?;
+        let mut published = capture_kept_child(&self.assignment, "workspace")?;
+        let named = published.link().ok_or_else(failed)?;
+        if (named.device, named.inode) != (source.device, source.inode) {
+            return Err(failed());
+        }
+        published.install_marker(self.assignment.marker.clone().ok_or_else(failed)?);
+        if !matches!(published.validate(false), Ok(TreePresence::Present)) {
+            return Err(failed());
+        }
+        *recorded = Some(Arc::clone(published.directory().map_err(|_| failed())?));
+        drop(kept);
+        sync_directory(source.parent.as_ref()).map_err(|_| failed())?;
+        sync_directory(destination.as_ref()).map_err(|_| failed())?;
+        let workspace = WorkspaceLease::new(published, lease.engine.clone());
+        drop(held);
+        root.execution = workspace.path();
+        root.workspace = workspace;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1347,6 +1465,8 @@ impl RetainedClaim {
 pub(super) struct WorkRootLease {
     boot_tree: OwnedTree,
     step_fence_path: PathBuf,
+    children_lock_path: PathBuf,
+    children_lock: File,
     engine: CleanupEngine,
     cancellation: Arc<CleanupCancellation>,
     retained: Arc<AtomicBool>,
@@ -1408,6 +1528,9 @@ impl WorkRootLease {
             .map_err(|()| WorkRootError::UnsafeWorkRoot)?;
         let step_fence_path = work_root.join(STEP_FENCE_FILE_NAME);
         verify_lock_identity(&step_fence_path, &open_lock(&step_fence_path)?)?;
+        let children_lock_path = work_root.join(CHILDREN_LOCK_FILE_NAME);
+        let children_lock = open_lock(&children_lock_path)?;
+        verify_lock_identity(&children_lock_path, &children_lock)?;
         let cancellation = Arc::new(CleanupCancellation::default());
         let engine = CleanupEngine {
             remover: filesystem.remover,
@@ -1418,29 +1541,25 @@ impl WorkRootLease {
         };
 
         filesystem.hook.before_child_enumeration();
-        let children = fs::read_dir(work_root)
-            .map_err(|_| WorkRootError::UnsafeWorkRoot)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| WorkRootError::UnsafeWorkRoot)?;
-        let mut startup_retained = Vec::new();
-        let mut kept = KeptRuns::default();
+        let children = fs::read_dir(work_root).map_err(|_| WorkRootError::UnsafeWorkRoot)?;
+        let mut earlier_boots = Vec::new();
         let mut cleanup_records = Vec::new();
         for child in children {
-            let name = child.file_name();
-            if name == LOCK_FILE_NAME {
-                continue;
-            }
-            let Some(name) = name.to_str() else {
+            let child = child.map_err(|_| WorkRootError::UnsafeWorkRoot)?;
+            let Ok(name) = child.file_name().into_string() else {
                 continue;
             };
             if name.starts_with(CLEANUP_AUTHORITY_PREFIX) {
-                cleanup_records.push(name.to_owned());
-                continue;
+                cleanup_records.push(name);
+            } else if valid_boot_id(&name) {
+                earlier_boots.push(name);
             }
-            if !useful_runner_protocol::valid_boot_id(name) {
-                continue;
-            }
-            let path = work_root.join(name);
+        }
+        let cleanup_targets = read_cleanup_targets(&authority, &cleanup_records);
+        let mut startup_retained = Vec::new();
+        let mut kept = KeptRuns::default();
+        for name in earlier_boots {
+            let path = work_root.join(&name);
             let tree = OwnedTree::capture_root(&authority.shared.directory_lock, path.clone());
             let Some(mut tree) = tree.ok() else {
                 startup_retained.push(unknown_retained_root(&path));
@@ -1455,9 +1574,22 @@ impl WorkRootLease {
                 continue;
             };
             tree.install_marker(marker);
-            discover_retained_workspaces(&tree, format, &mut startup_retained, &mut kept);
+            let discarded_queue_entries = format.marker_name == CURRENT_RETAINED_FORMAT.marker_name
+                && remove_previous_observation_queue(&tree)?;
+            // Report a boot left by interrupted cleanup even if it held queued observations.
+            let report_marker_only_boot = !discarded_queue_entries
+                || cleanup_targets
+                    .as_ref()
+                    .is_none_or(|targets| targets.iter().any(|target| target.starts_with(&name)));
+            discover_retained_workspaces(
+                &tree,
+                format,
+                report_marker_only_boot,
+                &mut startup_retained,
+                &mut kept,
+            );
         }
-        kept.exclude_interrupted(read_cleanup_targets(&authority, &cleanup_records).as_deref());
+        kept.exclude_interrupted(cleanup_targets.as_deref());
 
         authority
             .validate()
@@ -1469,10 +1601,14 @@ impl WorkRootLease {
         let marker =
             create_marker(&boot_tree, BOOT_MARKER).map_err(|_| WorkRootError::CreateBootRoot)?;
         boot_tree.install_marker(marker);
+        create_private_directory(&boot_tree.path.join(OBSERVATION_QUEUE_NAME))
+            .map_err(|_| WorkRootError::CreateBootRoot)?;
         kept.add_live_boot(&boot_tree);
         Ok(Arc::new(Self {
             boot_tree,
             step_fence_path,
+            children_lock_path,
+            children_lock,
             engine,
             cancellation,
             retained: Arc::new(AtomicBool::new(false)),
@@ -1497,7 +1633,7 @@ impl WorkRootLease {
             .map_err(|()| AssignmentRootCreationError::CleanupFailed)?;
         let mut assignment_tree =
             OwnedTree::capture_child(&self.boot_tree, assignment_path.clone())
-                .map_err(|()| AssignmentRootCreationError::CleanupFailed)?;
+                .map_err(|_| AssignmentRootCreationError::CleanupFailed)?;
         let assignment_marker = create_marker(&assignment_tree, ASSIGNMENT_MARKER)
             .map_err(|()| AssignmentRootCreationError::CleanupFailed)?;
         assignment_tree.install_marker(assignment_marker.clone());
@@ -1520,7 +1656,7 @@ impl WorkRootLease {
                 tree.install_marker(assignment_marker);
                 tree
             }
-            Err(()) => {
+            Err(_) => {
                 return Err(assignment_creation_failure(
                     self.engine.remove(&assignment_tree),
                 ));
@@ -1556,18 +1692,28 @@ impl WorkRootLease {
         })
     }
 
-    /// Only the current boot can adopt one of its own fenced, retained
-    /// assignments. The recorded path is compared before opening any prior
-    /// evidence; the previous guard journal is never reopened for an ordinary
-    /// new assignment. This runs on the blocking root-preparation worker.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(super) fn claim_retained_for_attempt(
         &self,
         root: &mut AssignmentRoot,
         request: RetainedClaimRequest<'_>,
     ) -> Result<RetainedQuiescence, AssignmentRootCreationError> {
+        self.claim_retained(root, request, false)
+            .map(|(proof, _)| proof)
+    }
+
+    /// Only the current boot can adopt one of its own fenced, retained assignments.
+    /// Tree continuations may defer an absent outer workspace to the execution planner.
+    pub(super) fn claim_retained(
+        &self,
+        root: &mut AssignmentRoot,
+        request: RetainedClaimRequest<'_>,
+        allow_missing_anchor: bool,
+    ) -> Result<(RetainedQuiescence, Option<MissingWorkspaceAnchor>), AssignmentRootCreationError>
+    {
         let prior_assignment_id = request.prior_assignment_id;
         let mut visited = std::collections::BTreeSet::new();
-        let claimed = self.claim_retained_chain(root, request, &mut visited);
+        let claimed = self.claim_retained_chain(root, request, &mut visited, allow_missing_anchor);
         // A walk that met a removal the kept-run pass has begun found a workspace that is
         // no longer kept, not one whose ownership is unproven.
         if matches!(claimed, Err(AssignmentRootCreationError::OwnershipUnproven))
@@ -1589,7 +1735,9 @@ impl WorkRootLease {
         root: &mut AssignmentRoot,
         request: RetainedClaimRequest<'_>,
         visited: &mut std::collections::BTreeSet<String>,
-    ) -> Result<RetainedQuiescence, AssignmentRootCreationError> {
+        allow_missing_anchor: bool,
+    ) -> Result<(RetainedQuiescence, Option<MissingWorkspaceAnchor>), AssignmentRootCreationError>
+    {
         let RetainedClaimRequest {
             assignment_id,
             run_id,
@@ -1680,21 +1828,22 @@ impl WorkRootLease {
         if workspace_path != recorded_root {
             return Err(AssignmentRootCreationError::OwnershipUnproven);
         }
-        let mut workspace = capture_kept_child(&anchor, "workspace")?;
-        workspace.install_marker(
-            MarkerProof::capture(
-                Arc::clone(
+        let prior_workspace = match capture_kept_child(&anchor, "workspace") {
+            Ok(mut workspace) => {
+                workspace.install_marker(
                     anchor
-                        .directory()
-                        .map_err(|_| AssignmentRootCreationError::OwnershipUnproven)?,
-                ),
-                ASSIGNMENT_MARKER,
-            )
-            .map_err(|_| AssignmentRootCreationError::OwnershipUnproven)?,
-        );
-        if !matches!(workspace.validate(false), Ok(TreePresence::Present)) {
-            return Err(AssignmentRootCreationError::OwnershipUnproven);
-        }
+                        .marker
+                        .clone()
+                        .ok_or(AssignmentRootCreationError::OwnershipUnproven)?,
+                );
+                if !matches!(workspace.validate(false), Ok(TreePresence::Present)) {
+                    return Err(AssignmentRootCreationError::OwnershipUnproven);
+                }
+                Some(workspace)
+            }
+            Err(AssignmentRootCreationError::Unavailable) if allow_missing_anchor => None,
+            Err(error) => return Err(error),
+        };
         let guards = history
             .iter()
             .map(|tree| {
@@ -1765,36 +1914,6 @@ impl WorkRootLease {
             .map_err(|_| AssignmentRootCreationError::OwnershipUnproven)?;
         sync_directory(directory.as_ref())
             .map_err(|_| AssignmentRootCreationError::OwnershipUnproven)?;
-        if !matches!(workspace.validate(false), Ok(TreePresence::Present)) {
-            return Err(AssignmentRootCreationError::OwnershipUnproven);
-        }
-        // The new assignment owns private evidence but executes in the prior
-        // workspace. Remove only its newly allocated empty directory.
-        let empty_workspace = root.workspace.clone();
-        match empty_workspace
-            .release_pending(ProcessQuiescence::Proven)
-            .wait()
-        {
-            CleanupResult::Released => {}
-            CleanupResult::Retained => {
-                return Err(AssignmentRootCreationError::RetainedClaimCleanup(
-                    "empty_workspace_retained",
-                ));
-            }
-            CleanupResult::Quarantined(_) => {
-                return Err(AssignmentRootCreationError::RetainedClaimCleanup(
-                    "empty_workspace_quarantined",
-                ));
-            }
-            CleanupResult::Preempted => {
-                return Err(AssignmentRootCreationError::RetainedClaimCleanup(
-                    "empty_workspace_preempted",
-                ));
-            }
-        }
-        root.workspace = WorkspaceLease::new(workspace, self.engine.clone());
-        root.execution = workspace_path;
-        root.retained_quiescence = Some(proof);
         root.retained_private_roots = history
             .iter()
             .map(|tree| {
@@ -1807,6 +1926,43 @@ impl WorkRootLease {
                 Ok((record.attempt_id, tree.path.join("private")))
             })
             .collect::<Result<_, AssignmentRootCreationError>>()?;
+        let missing_anchor = if let Some(workspace) = prior_workspace {
+            if !matches!(workspace.validate(false), Ok(TreePresence::Present)) {
+                return Err(AssignmentRootCreationError::OwnershipUnproven);
+            }
+            // The new assignment owns private evidence but executes in the prior
+            // workspace. Remove only its newly allocated empty directory.
+            let empty_workspace = root.workspace.clone();
+            match empty_workspace
+                .release_pending(ProcessQuiescence::Proven)
+                .wait()
+            {
+                CleanupResult::Released => {}
+                CleanupResult::Retained => {
+                    return Err(AssignmentRootCreationError::RetainedClaimCleanup(
+                        "empty_workspace_retained",
+                    ));
+                }
+                CleanupResult::Quarantined(_) => {
+                    return Err(AssignmentRootCreationError::RetainedClaimCleanup(
+                        "empty_workspace_quarantined",
+                    ));
+                }
+                CleanupResult::Preempted => {
+                    return Err(AssignmentRootCreationError::RetainedClaimCleanup(
+                        "empty_workspace_preempted",
+                    ));
+                }
+            }
+            root.workspace = WorkspaceLease::new(workspace, self.engine.clone());
+            root.execution = workspace_path;
+            None
+        } else {
+            Some(MissingWorkspaceAnchor {
+                assignment: anchor.clone(),
+            })
+        };
+        root.retained_quiescence = Some(proof);
         let (parent_record, _) = create_record_staging(
             root.assignment_tree
                 .directory()
@@ -1833,7 +1989,7 @@ impl WorkRootLease {
         sync_directory(root_directory.as_ref())
             .map_err(|_| AssignmentRootCreationError::RetainedClaimCleanup("parent_record_sync"))?;
         root.kept_parent = Some(prior_assignment_id.to_owned());
-        Ok(proof)
+        Ok((proof, missing_anchor))
     }
 
     #[cfg(test)]
@@ -1884,6 +2040,28 @@ impl WorkRootLease {
 
     pub(super) fn step_fence_path(&self) -> &Path {
         &self.step_fence_path
+    }
+
+    pub(super) fn children_lock_path(&self) -> &Path {
+        &self.children_lock_path
+    }
+
+    /// Takes the previous process's children lock exclusively just long enough to
+    /// prove no guard still holds it. The work-root lease excludes other serving owners.
+    pub(super) fn previous_process_children_exited(&self) -> Result<bool, WorkRootError> {
+        match FileExt::try_lock(&self.children_lock) {
+            Ok(()) => {
+                let identity = verify_lock_identity(&self.children_lock_path, &self.children_lock);
+                FileExt::unlock(&self.children_lock).map_err(|_| WorkRootError::UnsafeWorkRoot)?;
+                identity.map(|()| true)
+            }
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(_)) => Err(WorkRootError::UnsafeWorkRoot),
+        }
+    }
+
+    pub(super) fn observation_queue_path(&self) -> PathBuf {
+        self.boot_tree.path.join(OBSERVATION_QUEUE_NAME)
     }
 
     pub(super) fn boot_id(&self) -> Option<&str> {
@@ -2171,6 +2349,77 @@ struct WorkspaceReleaseState {
     started: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct WorkspaceReplay {
+    workspace: WorkspaceLease,
+    private: OwnedTree,
+}
+
+impl WorkspaceReplay {
+    pub(super) fn path(&self) -> PathBuf {
+        self.workspace.path()
+    }
+
+    /// Prepare off to the side and publish in one exchange. The old checkout stays
+    /// in private staging under the assignment's normal retention and cleanup.
+    pub(super) fn replace(
+        &self,
+        cancellation: &CaptureCancellation,
+        materialize: impl FnOnce(&Path, &Path) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        const UNAVAILABLE: &str = "repair_workspace_unavailable";
+        if !matches!(self.private.validate(false), Ok(TreePresence::Present)) {
+            return Err(UNAVAILABLE);
+        }
+        let staging = tempfile::Builder::new()
+            .prefix("repair-workspace-")
+            .permissions(Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+            .tempdir_in(self.private.path())
+            .map_err(|_| UNAVAILABLE)?;
+        let mut replacement = OwnedTree::capture_child(&self.private, staging.path().to_owned())
+            .map_err(|_| UNAVAILABLE)?;
+        replacement.install_marker(self.private.marker.clone().ok_or(UNAVAILABLE)?);
+        materialize(replacement.path(), self.private.path())?;
+        let mut release = self
+            .workspace
+            .state
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = release.tree.as_mut().ok_or(UNAVAILABLE)?;
+        current.validate_marker(false).map_err(|_| UNAVAILABLE)?;
+        let flags = match current
+            .validate_linked_directory()
+            .map_err(|_| UNAVAILABLE)?
+        {
+            TreePresence::Present => RenameFlags::EXCHANGE,
+            TreePresence::Missing => RenameFlags::NOREPLACE,
+        };
+        if cancellation.is_cancelled()
+            || !matches!(replacement.validate(false), Ok(TreePresence::Present))
+        {
+            return Err(UNAVAILABLE);
+        }
+        let old = current.lineage.last_mut().ok_or(UNAVAILABLE)?;
+        let new = replacement.link().ok_or(UNAVAILABLE)?;
+        renameat_with(
+            new.parent.as_ref(),
+            new.identity.as_ref(),
+            old.parent.as_ref(),
+            old.identity.as_ref(),
+            flags,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        // A cleanup after the exchange must authorize the new inode at the old path.
+        old.directory.clone_from(&new.directory);
+        old.device = new.device;
+        old.inode = new.inode;
+        let _retired = staging.keep();
+        sync_directory(old.parent.as_ref()).map_err(|_| UNAVAILABLE)?;
+        sync_directory(new.parent.as_ref()).map_err(|_| UNAVAILABLE)
+    }
+}
+
 impl WorkspaceLease {
     fn new(tree: OwnedTree, engine: CleanupEngine) -> Self {
         let path = tree.path.clone();
@@ -2336,6 +2585,58 @@ pub(super) struct AssignmentRoot {
 }
 
 impl AssignmentRoot {
+    /// A later assignment can reclaim the outer directory this boot published while
+    /// the run still waits on its named checkout.
+    pub(super) fn uses_recreated_anchor(&self) -> bool {
+        let Some(claim) = &self.claim else {
+            return false;
+        };
+        let held = self
+            .workspace
+            .state
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tree) = &held.tree else { return false };
+        if !matches!(tree.validate(false), Ok(TreePresence::Present)) {
+            return false;
+        }
+        let mut kept = self
+            .kept_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tree.link().is_some_and(|link| {
+            kept.recreated_workspace(&claim.assignment)
+                .and_then(|recorded| recorded.as_ref())
+                .and_then(|directory| fstat(directory.as_ref()).ok())
+                .is_some_and(|stat| {
+                    (normalized_device(stat.st_dev), stat.st_ino) == (link.device, link.inode)
+                })
+        })
+    }
+
+    pub(super) fn workspace_replay(&self) -> Result<WorkspaceReplay, WorkspaceCaptureError> {
+        let mut private =
+            OwnedTree::capture_child(&self.assignment_tree, self.private.to_path_buf())?;
+        private.install_marker(
+            self.assignment_tree
+                .marker
+                .clone()
+                .ok_or(WorkspaceCaptureError::MissingAssignmentMarker)?,
+        );
+        Ok(WorkspaceReplay {
+            workspace: self.workspace.clone(),
+            private,
+        })
+    }
+
+    pub(super) fn children_lock_path(&self) -> PathBuf {
+        self.engine
+            .authority
+            .work_root()
+            .join(CHILDREN_LOCK_FILE_NAME)
+    }
+
     pub(super) fn retention_report_identity(
         &self,
     ) -> Option<(String, String, String, String, Option<serde_json::Value>)> {
@@ -2707,8 +3008,8 @@ fn read_cleanup_targets(authority: &WorkRootAuthority, names: &[String]) -> Opti
 }
 
 /// The kept-run inventory: the kept assignment directories of the work root that the
-/// kept-run pass may remove, recorded by identity and never by an open descriptor, and
-/// the lease's steps of the pass over them.
+/// kept-run pass may remove, and the lease's steps of the pass over them. Only an outer
+/// directory recreated by this boot is pinned for a subsequent continuation.
 mod kept_inventory {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::MutexGuard;
@@ -2755,6 +3056,8 @@ mod kept_inventory {
         /// branch's reason for an attempt of the live boot.
         reason: RetentionReason,
         parent: Option<String>,
+        /// Pins the outer directory this boot installed until the kept group is removed.
+        recreated_workspace: Option<Arc<OwnedFd>>,
         bytes: Option<u64>,
         generation: u64,
         state: KeptState,
@@ -2869,6 +3172,7 @@ mod kept_inventory {
                 attempt,
                 reason,
                 parent,
+                recreated_workspace: None,
                 bytes: None,
                 generation: 0,
                 state: KeptState::Kept,
@@ -2944,10 +3248,28 @@ mod kept_inventory {
                 attempt: Some(KeptAttempt::from(record)),
                 reason,
                 parent,
+                recreated_workspace: None,
                 bytes: None,
                 generation: 0,
                 state: KeptState::Kept,
             });
+        }
+
+        pub(super) fn recreated_workspace(
+            &mut self,
+            assignment: &OwnedTree,
+        ) -> Option<&mut Option<Arc<OwnedFd>>> {
+            let boot = self.live_boot()?;
+            let link = assignment.link()?;
+            self.entries
+                .iter_mut()
+                .find(|entry| {
+                    entry.boot == boot
+                        && entry.state == KeptState::Kept
+                        && entry.assignment_id == link.identity.as_ref()
+                        && (entry.device, entry.inode) == (link.device, link.inode)
+                })
+                .map(|entry| &mut entry.recreated_workspace)
         }
 
         /// Whether a pass has withdrawn any of the named directories of the live boot.
@@ -3086,6 +3408,9 @@ mod kept_inventory {
                     && entry.state == from
                 {
                     entry.state = to;
+                    if matches!(to, KeptState::Removed | KeptState::Failed) {
+                        entry.recreated_workspace = None;
+                    }
                 }
             }
         }
@@ -3609,6 +3934,30 @@ mod tests {
         root
     }
 
+    #[test]
+    fn workspace_replay_preserves_the_capture_failure() {
+        let directory = private_work_root();
+        let owner = WorkRootLease::acquire(directory.path(), BOOT_A).unwrap();
+        let assignment = owner.create_assignment(ASSIGNMENT).unwrap();
+        let private = assignment.private.path();
+        fs::remove_dir(private).unwrap();
+        fs::write(private, b"replacement file").unwrap();
+
+        let Err(error) = assignment.workspace_replay() else {
+            panic!("a regular file cannot serve as private workspace staging");
+        };
+        assert_eq!(error, WorkspaceCaptureError::OpenDirectory(Errno::NOTDIR));
+        let decline = useful_runner_protocol::AssignmentDecline::from(error);
+        assert_eq!(
+            decline.protocol_type_and_reason(),
+            ("runner_unable", Some("execution_environment_unavailable"))
+        );
+        assert_eq!(
+            decline.diagnostic_stage_and_cause(),
+            Some(("workspace_directory_open", "not_a_directory"))
+        );
+    }
+
     fn filesystem(
         remover: Arc<dyn TreeRemover>,
         sleeper: Arc<dyn CleanupSleeper>,
@@ -3856,6 +4205,52 @@ mod tests {
             CleanupResult::Retained
         );
         assert!(previous_path.is_dir());
+    }
+
+    #[test]
+    fn missing_workspace_anchor_refuses_a_rebound_name_and_releases_the_claim() {
+        let directory = private_work_root();
+        let owner = WorkRootLease::acquire_for_test(directory.path(), BOOT_A).unwrap();
+        let previous = keep_attempt(&owner, ASSIGNMENT);
+        let workspace = previous.join("workspace");
+        fs::remove_dir(&workspace).unwrap();
+        let mut claimant = owner
+            .create_assignment_for_attempt(SECOND, KEPT_RUN, &attempt_of(SECOND), None)
+            .unwrap();
+        let (_, anchor) = owner
+            .claim_retained(
+                &mut claimant,
+                RetainedClaimRequest {
+                    assignment_id: SECOND,
+                    run_id: KEPT_RUN,
+                    attempt_id: &attempt_of(SECOND),
+                    prior_assignment_id: ASSIGNMENT,
+                    prior_attempt_id: &attempt_of(ASSIGNMENT),
+                    recorded_root: &workspace,
+                },
+                true,
+            )
+            .unwrap();
+        let unrelated = tempfile::tempdir().unwrap();
+        let sentinel = unrelated.path().join("keep");
+        fs::write(&sentinel, b"untouched").unwrap();
+        std::os::unix::fs::symlink(unrelated.path(), &workspace).unwrap();
+        assert!(matches!(
+            anchor.unwrap().install(&mut claimant),
+            Err(AssignmentRootCreationError::OwnershipUnproven)
+        ));
+        assert!(claimant.workspace.path().is_dir());
+        let claim = previous.join(CLAIM_RECORD_NAME);
+        assert!(claim.is_file());
+        assert_eq!(
+            claimant
+                .release_pending(ProcessQuiescence::Proven, WorkspaceDisposition::Remove)
+                .wait(),
+            CleanupResult::Released
+        );
+        assert!(!claim.exists());
+        assert_eq!(fs::read_link(workspace).unwrap(), unrelated.path());
+        assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
     }
 
     // A kept directory that is gone is no longer kept, not unproven.
@@ -4266,6 +4661,42 @@ mod tests {
             &[unknown_retained_root(&root.path().join(BOOT_A))]
         );
         assert!(second.boot_path().exists());
+    }
+
+    #[test]
+    fn startup_discards_the_previous_observation_queue_before_inventorying_kept_runs() {
+        let root = private_work_root();
+        let first = WorkRootLease::acquire_for_test(root.path(), BOOT_A).unwrap();
+        let old_queue = first.observation_queue_path();
+        fs::write(old_queue.join("1"), b"not an observation").unwrap();
+        drop(first);
+
+        let second = WorkRootLease::acquire_for_test(root.path(), BOOT_B).unwrap();
+        assert!(!old_queue.exists());
+        assert!(second.startup_retained().is_empty());
+        assert!(second.kept_groups().is_empty());
+        assert!(second.observation_queue_path().is_dir());
+    }
+
+    #[test]
+    fn startup_reports_interrupted_boot_cleanup_after_discarding_queued_observations() {
+        let root = private_work_root();
+        let first = owner_with_remover(
+            root.path(),
+            ScriptedRemover::new([RemovalOutcome::Error; REMOVAL_DELAYS.len() + 1]),
+        );
+        let boot = first.boot_path().to_owned();
+        let queue = first.observation_queue_path();
+        fs::write(queue.join("1"), b"not an observation").unwrap();
+        assert_eq!(
+            first.release_boot_root_pending().wait(),
+            CleanupResult::Quarantined(CleanupFailure::OrdinaryRemovalExhausted)
+        );
+        drop(first);
+
+        let second = WorkRootLease::acquire_for_test(root.path(), BOOT_B).unwrap();
+        assert!(!queue.exists());
+        assert_eq!(second.startup_retained(), &[unknown_retained_root(&boot)]);
     }
 
     #[test]

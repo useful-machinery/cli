@@ -14,9 +14,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use useful_execution::{
-    FileTail, HarnessLoginObserver, LiveRunViewRequest, RunView, RunViewPathElement,
-    RunViewRequest, RunViewStep, RunViewStepOutput, RunViewStream, RunViewWork, read_run_file_tail,
-    read_run_view,
+    FileTail, LiveRunViewRequest, RunView, RunViewPathElement, RunViewRequest, RunViewStep,
+    RunViewStepOutput, RunViewStream, RunViewWork, read_run_file_tail, read_run_view,
 };
 
 use super::assignment::{AssignmentManager, AssignmentOverview, AssignmentRead};
@@ -29,13 +28,12 @@ use super::kept_runs::{
 };
 use super::tree_run::published_path;
 use super::workspace::RetentionReason;
-use crate::agent_login::OfferedLogin;
 use crate::agent_login::cloud::{CredentialPick, CredentialPicksRequest};
 use crate::agent_login::grant_token::AssignmentGrantTokens;
 use crate::agent_login::mode::CredentialModeCell;
 use crate::agent_login::readiness::{HostDeclarationReadiness, ReadinessDocument};
 use crate::agent_login::setup::{
-    AgentLoginSetup, AssignmentGate, SYNC_BOUND, SetupAnswer, SetupCaller, SetupOutcome,
+    AgentLoginSetup, SYNC_BOUND, SetupAnswer, SetupCaller, SetupOutcome,
 };
 use crate::control_protocol::{
     AgentLoginReadiness, AgentLoginSetupCause, AgentLoginSetupResult, AssignmentAgent,
@@ -112,14 +110,9 @@ pub(super) struct ControlContext {
 }
 
 /// Runs one agent-login setup for `caller` and publishes the readiness it
-/// recorded in the live status, also when a held run's work interrupted it
-/// after it had recorded an install or removal: answers that readiness with
-/// each login whose check gave no answer and the credential mode the setup
-/// went by, `runner_busy` when a run the
-/// runner holds is working, or has a command in flight where the setup had
-/// a login to install or remove, or once a rejoined service has ended the
-/// setup, and `state_update_failed` when the readiness could not be
-/// recorded. The live status carries no check's answer.
+/// recorded in live status. A sync returns its readiness and unanswered
+/// checks, or `runner_busy` if a step held a login that needed a change or
+/// setup has ended. A readiness write failure returns `state_update_failed`.
 pub(super) async fn set_up_agent_logins(
     setup: &Arc<AgentLoginSetup>,
     status: &LiveStatus,
@@ -202,32 +195,18 @@ impl AdmissionAgentLogins {
         }
     }
 
-    /// Makes the admission's pass, when the readiness names a login, under
-    /// `beside`, the gate over the other runs the runner held when the
-    /// preparation began, then asks Cloud for the grant tokens of the
-    /// assignment `assignment_id` of the run `run_id` and this boot,
-    /// whatever the gate answers, and publishes what each recorded. It
-    /// blocks, on the admission's preparation task, for the bounded requests
-    /// of each; what it fails at or the gate stops is the setup's own record
-    /// and never the admission's. It answers the assignment's grant-token hold,
-    /// which removes its files when it is dropped, and the declarations it learned.
-    /// It answers `None` when the setup is gone. Both go by `mode`, the
-    /// credential mode the assignment's offer named.
+    /// Makes the admission's native setup and grant token requests using the
+    /// credential mode in the offer and publishes the readiness they recorded.
+    /// Runs on the blocking preparation task. Returns the assignment's grant
+    /// tokens, whose files are removed when dropped, and the declarations it learned.
     pub(super) fn set_up(
         &self,
-        beside: &dyn AssignmentGate,
         mode: Option<CredentialMode>,
         run_id: &str,
         assignment_id: &str,
     ) -> Option<(AssignmentGrantTokens, Vec<HostDeclarationReadiness>)> {
         let setup = self.setup.upgrade()?;
-        let admitted = setup.set_up_admission_beside(
-            beside,
-            mode,
-            self.status.boot_id(),
-            run_id,
-            assignment_id,
-        );
+        let admitted = setup.set_up_admission(mode, self.status.boot_id(), run_id, assignment_id);
         if let Some(outcome) = admitted.agent_logins {
             let _ = publish_pass(AgentLoginSetupCause::Admission, outcome, &self.status);
         }
@@ -256,16 +235,6 @@ impl AdmissionAgentLogins {
             });
         }
     }
-
-    /// The observer of the logins `offered` added to the admission's
-    /// environment, which notes each use for the next pass; `None`
-    /// when it was offered none or the setup is gone.
-    pub(super) fn observer(
-        &self,
-        offered: Vec<OfferedLogin>,
-    ) -> Option<Arc<dyn HarnessLoginObserver>> {
-        self.setup.upgrade()?.observer(offered)
-    }
 }
 
 struct LiveStatusState {
@@ -280,8 +249,8 @@ struct LiveStatusState {
     attempts_since_connected: u64,
     /// When the next attempt begins, while the connection backs off.
     next_attempt_at: Option<Instant>,
-    /// When the stop began; none while the process runs.
-    stop_began_at: Option<Instant>,
+    /// When the stop must finish; none while the process runs.
+    stop_at: Option<Instant>,
 }
 
 impl LiveStatusState {
@@ -335,7 +304,7 @@ impl LiveStatus {
                 agent_logins: None,
                 attempts_since_connected: 0,
                 next_attempt_at: None,
-                stop_began_at: None,
+                stop_at: None,
             }),
             connected: tokio::sync::Notify::new(),
             credential_mode: Arc::default(),
@@ -471,14 +440,12 @@ impl LiveStatus {
         });
     }
 
-    pub(super) fn stopping(&self) {
+    pub(super) fn stopping(&self, stop_at: Instant) {
         let mut state = self.lock();
         state.process_state = ProcessState::Stopping;
         state.connection_state = ConnectionState::Stopping;
-        let first = state.stop_began_at.is_none();
-        state
-            .stop_began_at
-            .get_or_insert_with(useful_support::monotonic_now);
+        let first = state.stop_at.is_none();
+        state.stop_at.get_or_insert(stop_at);
         drop(state);
         if first {
             self.events.record(LoggedEvent::Stopping);
@@ -544,11 +511,11 @@ impl LiveStatus {
         runner_id: String,
         version: String,
         assignments: AssignmentOverview,
+        now: Instant,
     ) -> Overview {
         let events = self.events.newest_first();
         let disk = self.disk_reading();
         let state = self.lock();
-        let now = useful_support::monotonic_now();
         let backing_off = state.connection_state == ConnectionState::BackingOff;
         Overview {
             runner: OverviewRunner {
@@ -557,12 +524,9 @@ impl LiveStatus {
                 version,
                 uptime_milliseconds: self.uptime_milliseconds(),
                 process_state: state.process_state.into(),
-                stop_time_left_milliseconds: state.stop_began_at.map(|began| {
-                    milliseconds(
-                        super::SHUTDOWN_TIMEOUT
-                            .saturating_sub(now.saturating_duration_since(began)),
-                    )
-                }),
+                stop_time_left_milliseconds: state
+                    .stop_at
+                    .map(|stop_at| milliseconds(stop_at.saturating_duration_since(now))),
             },
             disk: disk.map(overview_disk),
             connection: OverviewConnection {
@@ -657,7 +621,7 @@ async fn overview_answer(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .overview_assignments();
             fit_overview(
-                status.overview(runner_id, version, held),
+                status.overview(runner_id, version, held, useful_support::monotonic_now()),
                 OVERVIEW_RESPONSE_LIMIT,
             )
         }),
@@ -1732,7 +1696,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    use crate::agent_login::cloud::{LoginStatus, ProviderLogin};
     use crate::agent_login::readiness::READINESS_FILE;
     use crate::control_protocol::{
         AgentLoginCheckCause, AgentLoginProvider, AgentLoginState, AssignmentAnswer,
@@ -1746,7 +1709,7 @@ mod tests {
     use crate::service::KeptRunBounds;
     use crate::service::assignment::AssignmentOffer;
     use crate::service::assignment::test_support::{
-        install_run_activity, install_run_view, install_running_renewal_fixture, manager,
+        install_run_activity, install_run_view, install_running_fixture, manager,
     };
     use crate::service::build_caches::{CacheEviction, CacheMeasure, CacheState};
     use crate::service::kept_runs::{
@@ -1755,9 +1718,8 @@ mod tests {
     };
     use crate::service::test_support::tree_fixture::tree_offer;
     use crate::service::test_support::{
-        ConfigFixture, CountedGate, FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL,
-        FakeAgentLoginCloud, fake_agent_login_setup, fake_codex_authorized, fixture_lease_clock,
-        fixture_run_view, step_execution_transition,
+        ConfigFixture, FAKE_AGENT_LOGIN_SENTINEL, FakeAgentLoginCloud, fake_agent_login_setup,
+        fake_codex_authorized, fixture_run_view, step_execution_transition,
     };
     use crate::service::tree_run::RunActivity;
     use crate::service::workspace::RetentionReason;
@@ -1785,7 +1747,6 @@ mod tests {
         let assignments = Arc::new(Mutex::new(manager(
             &config,
             "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-            fixture_lease_clock(),
         )));
         let status = Arc::new(LiveStatus::new(
             "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
@@ -1835,12 +1796,8 @@ mod tests {
 
     /// Agent-login setup against `cloud` for a service whose home and state
     /// directory are under `root`.
-    fn agent_login_setup(
-        cloud: Arc<FakeAgentLoginCloud>,
-        root: &Path,
-        gate: Arc<CountedGate>,
-    ) -> Arc<AgentLoginSetup> {
-        agent_login_setup_reading(cloud, root, gate, Arc::default())
+    fn agent_login_setup(cloud: Arc<FakeAgentLoginCloud>, root: &Path) -> Arc<AgentLoginSetup> {
+        agent_login_setup_reading(cloud, root, Arc::default())
     }
 
     /// `agent_login_setup`, going by the credential mode `cell` holds, as
@@ -1848,7 +1805,6 @@ mod tests {
     fn agent_login_setup_reading(
         cloud: Arc<FakeAgentLoginCloud>,
         root: &Path,
-        gate: Arc<CountedGate>,
         cell: Arc<CredentialModeCell>,
     ) -> Arc<AgentLoginSetup> {
         let (home, state) = (root.join("home"), root.join("state"));
@@ -1858,7 +1814,6 @@ mod tests {
         let (recorder, _capture) = test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abc");
         Arc::new(AgentLoginSetup::new(
             fake_agent_login_setup(cloud, &home, &state, recorder).with_credential_mode(cell),
-            gate,
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ))
     }
@@ -1918,14 +1873,7 @@ mod tests {
     async fn sync_runs_a_pass_and_answers_its_readiness_without_a_path() {
         let root = tempfile::tempdir().unwrap();
         let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(2));
-        let context = welcomed(
-            agent_login_setup(
-                Arc::clone(&cloud),
-                root.path(),
-                Arc::new(CountedGate::idle()),
-            ),
-            None,
-        );
+        let context = welcomed(agent_login_setup(Arc::clone(&cloud), root.path()), None);
 
         let before = exchange_in(context.clone(), STATUS_REQUEST).await;
         let Response::Status(status) = decode_response(&before).unwrap() else {
@@ -2011,85 +1959,54 @@ mod tests {
         }
     }
 
-    // The pass a sync made while a held run works is logged as one it caused that found the runner
-    // busy.
     #[tokio::test]
-    async fn sync_while_a_held_run_is_working_answers_runner_busy_without_asking() {
+    async fn sync_during_an_assignment_answers_busy_only_for_a_held_login_change() {
         let root = tempfile::tempdir().unwrap();
         let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-        let context = welcomed(
-            agent_login_setup(
-                Arc::clone(&cloud),
-                root.path(),
-                Arc::new(CountedGate::busy()),
-            ),
-            None,
-        );
+        let setup = agent_login_setup(Arc::clone(&cloud), root.path());
+        let context = welcomed(Arc::clone(&setup), None);
+        let offer = tree_assignment_offer();
+        {
+            let mut assignments = context.assignments.lock().unwrap();
+            install_running_fixture(&mut assignments, offer);
+        }
 
+        assert!(matches!(
+            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
+            Response::AgentLoginsSynced(_)
+        ));
+        assert_eq!(cloud.deliveries(), 1);
+
+        setup.hold_login_for_test(AgentLoginProvider::Codex, 1);
+        assert!(matches!(
+            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
+            Response::AgentLoginsSynced(_)
+        ));
+
+        cloud.answer(fake_codex_authorized(2));
+        let requests = cloud.status_requests();
         assert_eq!(
             decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
             Response::Error(ControlError::RunnerBusy)
         );
-        assert_eq!(cloud.status_requests(), 0);
-        assert!(!root.path().join("state").join(READINESS_FILE).exists());
-        assert_eq!(
-            logged_setups(&context).await,
-            [(
-                AgentLoginSetupCause::Sync,
-                AgentLoginSetupResult::RunnerBusy
-            )]
-        );
-        let Response::Status(status) =
-            decode_response(&exchange_in(context, STATUS_REQUEST).await).unwrap()
-        else {
-            panic!("status request did not return a snapshot");
-        };
-        assert_eq!(status.agent_logins, None);
-    }
-
-    #[tokio::test]
-    async fn a_sync_a_working_run_interrupts_answers_runner_busy_and_status_shows_what_it_recorded()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let authorized = |provider| ProviderLogin {
-            provider,
-            agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
-            status: LoginStatus::Authorized {
-                generation: 1,
-                record_schema_version: 1,
-            },
-        };
-        let cloud =
-            FakeAgentLoginCloud::new(Ok(AgentLoginProvider::INSTALLABLE.map(authorized).to_vec()));
-        // The pass finds no held run working, asks for the Codex login and
-        // installs it; a run is working before it asks for the next.
-        let gate = Arc::new(CountedGate::idle());
-        gate.idle_calls
-            .store(3, std::sync::atomic::Ordering::SeqCst);
-        let context = welcomed(
-            agent_login_setup(Arc::clone(&cloud), root.path(), gate),
-            None,
-        );
-
-        assert_eq!(
-            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
-            Response::Error(ControlError::RunnerBusy)
-        );
+        assert_eq!(cloud.status_requests(), requests + 1);
         assert_eq!(cloud.deliveries(), 1);
         let Response::Status(status) =
             decode_response(&exchange_in(context, STATUS_REQUEST).await).unwrap()
         else {
             panic!("status request did not return a snapshot");
         };
-        let readiness = status
+        let codex = status
             .agent_logins
-            .expect("status shows what the interrupted pass recorded");
-        let codex = readiness
+            .expect("status shows what the sync recorded")
             .providers
-            .iter()
+            .into_iter()
             .find(|entry| entry.provider == AgentLoginProvider::Codex)
             .expect("the Codex entry");
-        assert_eq!(codex.state, AgentLoginState::Ready);
+        assert_eq!(
+            (codex.state, codex.generation),
+            (AgentLoginState::Ready, Some(1))
+        );
     }
 
     // a sync waits for nothing and
@@ -2106,7 +2023,6 @@ mod tests {
             context.agent_logins = Some(agent_login_setup_reading(
                 Arc::clone(&clouds[index]),
                 roots[index].path(),
-                Arc::new(CountedGate::idle()),
                 Arc::clone(context.status.credential_mode()),
             ));
             context
@@ -2188,61 +2104,6 @@ mod tests {
                 .path()
                 .join("state/.runner-agent-login/codex/auth.json")
                 .exists()
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_while_an_admitted_assignment_is_held_answers_runner_busy() {
-        let root = tempfile::tempdir().unwrap();
-        let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-        let gate = Arc::new(CountedGate::idle());
-        let setup = agent_login_setup(Arc::clone(&cloud), root.path(), Arc::clone(&gate));
-        let context = welcomed(Arc::clone(&setup), None);
-        assert!(matches!(
-            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
-            Response::AgentLoginsSynced(_)
-        ));
-
-        // An assignment is admitted: its own pass installs generation 2 and
-        // publishes it, and the assignment is then held.
-        gate.idle_calls
-            .store(0, std::sync::atomic::Ordering::SeqCst);
-        cloud.answer(fake_codex_authorized(2));
-        let admission = AdmissionAgentLogins::new(&setup, Arc::clone(&context.status));
-        let tokens = tokio::task::spawn_blocking(move || {
-            admission.set_up(
-                &super::super::tree_run::HeldRuns::Nothing,
-                None,
-                "run_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
-            )
-        })
-        .await
-        .unwrap();
-        assert!(tokens.is_some());
-        let requests = (cloud.status_requests(), cloud.deliveries());
-        assert_eq!(requests.1, 2);
-
-        assert_eq!(
-            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
-            Response::Error(ControlError::RunnerBusy)
-        );
-        assert_eq!((cloud.status_requests(), cloud.deliveries()), requests);
-        let Response::Status(status) =
-            decode_response(&exchange_in(context, STATUS_REQUEST).await).unwrap()
-        else {
-            panic!("status request did not return a snapshot");
-        };
-        let codex = status
-            .agent_logins
-            .expect("status shows what the admission's pass recorded")
-            .providers
-            .into_iter()
-            .find(|entry| entry.provider == AgentLoginProvider::Codex)
-            .expect("the Codex entry");
-        assert_eq!(
-            (codex.state, codex.generation),
-            (AgentLoginState::Ready, Some(2))
         );
     }
 
@@ -2460,16 +2321,35 @@ mod tests {
         assert_eq!(connection.attempts_since_connected, None);
         assert_eq!(connection.next_attempt_in_milliseconds, None);
 
-        context.status.stopping();
-        let runner = overview_in(&context).await.runner;
+        let began = useful_support::monotonic_now();
+        context.status.stopping(began + Duration::from_secs(60));
+        let overview_at = |now| {
+            let assignments = context.assignments.lock().unwrap().overview_assignments();
+            context.status.overview(
+                context.runner_id.clone(),
+                context.version.clone(),
+                assignments,
+                now,
+            )
+        };
+        let runner = overview_at(began).runner;
         assert_eq!(
             runner.process_state,
             OpenWord::Known(ProcessState::Stopping)
         );
-        let left = runner
-            .stop_time_left_milliseconds
-            .expect("a stopping process gives the time left of its stop");
-        assert!(left <= 315_000, "{left}");
+        assert_eq!(runner.stop_time_left_milliseconds, Some(60_000));
+        assert_eq!(
+            overview_at(began + Duration::from_secs(12))
+                .runner
+                .stop_time_left_milliseconds,
+            Some(48_000),
+        );
+        assert_eq!(
+            overview_at(began + Duration::from_secs(61))
+                .runner
+                .stop_time_left_milliseconds,
+            Some(0),
+        );
     }
 
     // `overview` is asked for by name in a closed request, and asking for it leaves the
@@ -2540,8 +2420,9 @@ mod tests {
         context
             .status
             .promoted("rrc_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned());
-        context.status.stopping();
-        context.status.stopping();
+        let stop_at = useful_support::monotonic_now() + Duration::from_secs(60);
+        context.status.stopping(stop_at);
+        context.status.stopping(stop_at);
         let events: Vec<_> = overview_in(&context)
             .await
             .events
@@ -2620,7 +2501,7 @@ mod tests {
         let activity = RunActivity::new();
         {
             let mut manager = context.assignments.lock().unwrap();
-            install_running_renewal_fixture(&mut manager, offer.clone());
+            install_running_fixture(&mut manager, offer.clone());
             install_run_activity(&mut manager, &offer.assignment_id, Arc::clone(&activity));
         }
         let in_flight = tokio::task::spawn_blocking(move || activity.start_command())
@@ -2731,7 +2612,7 @@ mod tests {
         activity.publish_directory(directory);
         {
             let mut manager = context.assignments.lock().unwrap();
-            install_running_renewal_fixture(&mut manager, offer.clone());
+            install_running_fixture(&mut manager, offer.clone());
             install_run_activity(&mut manager, &offer.assignment_id, Arc::clone(&activity));
         }
         (context, offer, activity)
@@ -2866,7 +2747,7 @@ mod tests {
         }
         {
             let mut manager = context.assignments.lock().unwrap();
-            install_running_renewal_fixture(&mut manager, offer.clone());
+            install_running_fixture(&mut manager, offer.clone());
             install_run_view(&mut manager, &offer.assignment_id, view);
         }
         (context, offer)
@@ -3815,6 +3696,7 @@ mod tests {
                 unacknowledged_reports: 0,
                 recent_assignments: recent.clone(),
             },
+            useful_support::monotonic_now(),
         );
         assert_eq!(overview.recent_assignments, recent);
         assert_eq!(overview.recent_assignments_omitted, 0);
@@ -3836,6 +3718,7 @@ mod tests {
                     unacknowledged_reports: 0,
                     recent_assignments: Vec::new(),
                 },
+                useful_support::monotonic_now(),
             );
             (snapshot.disk, overview.disk)
         };

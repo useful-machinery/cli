@@ -8,12 +8,14 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use super::admission::{AdmittedWorkflow, CancellationOperation};
+use super::document::IntegrationProvider;
 use super::evidence::NodeFailureSource;
 use super::runtime::{
     self, ActionId, CancellationRequest, ConditionOutput, Occurrence, OutputSet, RecoveryDecision,
     RecoveryDecisionKind, RecoveryRoundNumber, Reduction, RequestedAction, RuntimeState,
     TransitionEvent, WorkflowState,
 };
+use super::wait::CredentialWaitReason;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct OccurrenceOrdinal(u64);
@@ -204,6 +206,22 @@ where
             digest.write_tag(11);
             write_step_action(&mut digest, step, *action);
         }
+        Occurrence::CredentialWaitEntered {
+            step,
+            action,
+            provider,
+            reason,
+            resets_at,
+        } => {
+            digest.write_tag(12);
+            write_step_action(&mut digest, step, *action);
+            digest.write_bytes(provider.as_str().as_bytes());
+            digest.write_debug(reason);
+            digest.write_tag(u8::from(resets_at.is_some()));
+            if let Some(resets_at) = resets_at {
+                digest.write_u64(*resets_at);
+            }
+        }
         Occurrence::CancellationOperationRequested { deadline, .. }
         | Occurrence::OrdinaryCancellationOperationRequested { deadline, .. }
         | Occurrence::InterruptionOperationRequested { deadline, .. }
@@ -377,6 +395,22 @@ where
     pub(crate) fn stop_entered(step: String, action: ActionId) -> Self {
         Self::new(Occurrence::StopEntered { step, action })
     }
+
+    pub(crate) fn credential_wait_entered(
+        step: String,
+        action: ActionId,
+        provider: IntegrationProvider,
+        reason: CredentialWaitReason,
+        resets_at: Option<u64>,
+    ) -> Self {
+        Self::new(Occurrence::CredentialWaitEntered {
+            step,
+            action,
+            provider,
+            reason,
+            resets_at,
+        })
+    }
 }
 
 impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
@@ -484,6 +518,19 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
                 launched,
             },
             Occurrence::StopEntered { step, action } => Occurrence::StopEntered { step, action },
+            Occurrence::CredentialWaitEntered {
+                step,
+                action,
+                provider,
+                reason,
+                resets_at,
+            } => Occurrence::CredentialWaitEntered {
+                step,
+                action,
+                provider,
+                reason,
+                resets_at,
+            },
             Occurrence::CancellationOperationRequested {
                 operation: _,
                 deadline,
@@ -521,6 +568,7 @@ enum DriverOccurrenceKind {
     RecoveryHandlerExecutionFailed,
     StepQuiesced,
     StopEntered,
+    CredentialWaitEntered,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -576,6 +624,9 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
             }
             Occurrence::StopEntered { action, .. } => {
                 (*action, DriverOccurrenceKind::StopEntered, None)
+            }
+            Occurrence::CredentialWaitEntered { action, .. } => {
+                (*action, DriverOccurrenceKind::CredentialWaitEntered, None)
             }
             Occurrence::CancellationOperationRequested { deadline, .. }
             | Occurrence::OrdinaryCancellationOperationRequested { deadline, .. }

@@ -15,6 +15,7 @@ use super::document::{
     WaitRule, WaitRunner, WorkflowDocument, WorkflowNode,
 };
 use super::mirror::{MirrorBlock, MirrorState};
+use super::runner_loss::{RunnerLoss, RunnerLossAfter, RunnerLossHandling};
 use super::slack::{SlackBlock, SlackTransition};
 use super::validated::ValidatedHarness;
 use super::{claude_code, codex, pi};
@@ -53,6 +54,28 @@ pub(super) struct WorkflowDto {
     triggers: Option<BTreeMap<String, TriggerDto>>,
     mirror: Option<MirrorDto>,
     slack: Option<SlackDto>,
+    #[serde(rename = "runnerLoss")]
+    runner_loss: Option<RunnerLossDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerLossDto {
+    handling: RunnerLossHandling,
+    after: Option<String>,
+}
+
+impl RunnerLossDto {
+    fn into_block(self) -> Option<RunnerLoss> {
+        let after = match self.after {
+            Some(text) => Some(RunnerLossAfter::parse(text)?),
+            None => None,
+        };
+        Some(RunnerLoss {
+            handling: self.handling,
+            after,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,6 +120,15 @@ struct RequiresDto {
     acting_as: Option<IntegrationAs>,
     #[serde(default)]
     integrations: BTreeMap<IntegrationProvider, IntegrationDto>,
+    #[serde(default)]
+    secrets: BTreeMap<String, SecretDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretDto {
+    #[serde(rename = "as")]
+    acting_as: Option<IntegrationAs>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +138,8 @@ struct IntegrationDto {
     acting_as: Option<IntegrationAs>,
     #[serde(default)]
     bindings: BTreeMap<String, IntegrationBindingDto>,
+    #[serde(default)]
+    repositories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +503,17 @@ enum WorkspaceDto {
     None,
 }
 
+impl From<WorkspaceDto> for DeclaredWorkspace {
+    fn from(value: WorkspaceDto) -> Self {
+        match value {
+            WorkspaceDto::New => Self::New,
+            WorkspaceDto::Write => Self::Write,
+            WorkspaceDto::Read => Self::Read,
+            WorkspaceDto::None => Self::None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind")]
 enum StepDto {
@@ -652,6 +697,7 @@ enum FinalizerDto {
         body: CommandNodeDto,
         #[serde(default)]
         after: Vec<String>,
+        workspace: Option<WorkspaceDto>,
         #[serde(default = "all_finalization_triggers")]
         when: BTreeSet<FinalizationTrigger>,
     },
@@ -661,6 +707,7 @@ enum FinalizerDto {
         body: AgentNodeDto,
         #[serde(default)]
         after: Vec<String>,
+        workspace: Option<WorkspaceDto>,
         #[serde(default = "all_finalization_triggers")]
         when: BTreeSet<FinalizationTrigger>,
     },
@@ -1064,13 +1111,18 @@ impl WorkflowDto {
             .into_iter()
             .map(|(name, declaration)| (name, declaration.into_declaration()))
             .collect();
+        let runner_loss = match self.runner_loss {
+            Some(block) => Some(block.into_block()?),
+            None => None,
+        };
         let root = (self.programs.is_some()
             || self.exclude.is_some()
             || self.requires.is_some()
             || self.bindings.is_some()
             || self.triggers.is_some()
             || self.mirror.is_some()
-            || self.slack.is_some())
+            || self.slack.is_some()
+            || runner_loss.is_some())
         .then(|| RootBlocks {
             programs: self.programs.unwrap_or_default(),
             exclude: self.exclude.unwrap_or_default(),
@@ -1078,6 +1130,11 @@ impl WorkflowDto {
                 tools: requires.tools,
                 check: requires.check.map(|check| check.argv),
                 acting_as: requires.acting_as,
+                secrets: requires
+                    .secrets
+                    .into_iter()
+                    .map(|(key, secret)| (key, secret.acting_as))
+                    .collect(),
                 integrations: requires
                     .integrations
                     .into_iter()
@@ -1086,6 +1143,7 @@ impl WorkflowDto {
                             provider,
                             Integration {
                                 acting_as: integration.acting_as,
+                                repositories: integration.repositories,
                                 bindings: integration
                                     .bindings
                                     .into_iter()
@@ -1126,6 +1184,7 @@ impl WorkflowDto {
                 .collect(),
             mirror: self.mirror.map(MirrorDto::into_block),
             slack: self.slack.map(SlackDto::into_block),
+            runner_loss,
         });
         let agent_profiles = AgentProfileDto::into_agent_profiles(self.agent_profiles)?;
         let steps = self
@@ -1275,12 +1334,7 @@ impl StepDto {
         Some(StepDefinition {
             body,
             control_dependencies,
-            workspace: workspace.map(|value| match value {
-                WorkspaceDto::New => DeclaredWorkspace::New,
-                WorkspaceDto::Write => DeclaredWorkspace::Write,
-                WorkspaceDto::Read => DeclaredWorkspace::Read,
-                WorkspaceDto::None => DeclaredWorkspace::None,
-            }),
+            workspace: workspace.map(DeclaredWorkspace::from),
             recovery: recovery.map(RecoveryDto::into_recovery),
             infrastructure_exit_codes,
         })
@@ -1289,11 +1343,26 @@ impl StepDto {
 
 impl FinalizerDto {
     fn into_finalizer(self) -> Option<FinalizerDefinition> {
-        let (body, after, when) = match self {
-            Self::Command { body, after, when } => (body.into_body()?, after, when),
-            Self::Agent { body, after, when } => (body.into_body()?, after, when),
+        let (body, after, workspace, when) = match self {
+            Self::Command {
+                body,
+                after,
+                workspace,
+                when,
+            } => (body.into_body()?, after, workspace, when),
+            Self::Agent {
+                body,
+                after,
+                workspace,
+                when,
+            } => (body.into_body()?, after, workspace, when),
         };
-        Some(FinalizerDefinition { body, after, when })
+        Some(FinalizerDefinition {
+            body,
+            after,
+            workspace: workspace.map(DeclaredWorkspace::from),
+            when,
+        })
     }
 }
 

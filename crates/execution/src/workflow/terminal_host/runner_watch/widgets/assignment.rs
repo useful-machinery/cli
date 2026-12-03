@@ -281,7 +281,7 @@ fn yield_rows(layout: &mut SplitBodyLayout, rows: u16) -> u16 {
 }
 
 /// The facts row: the run's subject or run ID, the assignment's ID, the attempt, the phase
-/// with its mark, Cloud's grant and whether the attempt continues an earlier one, the
+/// with its mark, and whether the attempt continues an earlier one, the
 /// least needed left out first.
 fn facts_line(entry: &RunnerWatchAssignment, width: usize, color: bool) -> Line<'static> {
     fact_line(
@@ -295,16 +295,6 @@ fn facts_line(entry: &RunnerWatchAssignment, width: usize, color: bool) -> Line<
                 ALWAYS,
             )
             .tone(mark_tone(entry.mark)),
-            entry.lease.as_ref().map_or_else(Fact::absent, |lease| {
-                Fact::new(
-                    format!(
-                        "lease {} {}",
-                        visible_text(&lease.health),
-                        short_duration(lease.time_left)
-                    ),
-                    40,
-                )
-            }),
             if entry.continues_earlier_attempt {
                 Fact::new("continues an earlier attempt".to_owned(), 10)
             } else {

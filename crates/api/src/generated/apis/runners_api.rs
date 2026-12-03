@@ -101,6 +101,7 @@ pub enum DeleteRunnerRegistrationError {
     Status404(models::Problem),
     Status409(models::Problem),
     Status500(models::Problem),
+    Status503(models::Problem),
     UnknownValue(serde_json::Value),
 }
 
@@ -684,7 +685,7 @@ pub fn delete_runner_pool(
     }
 }
 
-/// Permanently tombstones one registration only when it has no reserved capacity or nonterminal assignment. The request has no body, accepts no delegation attribution or reason, and erases all live runner authority without deleting retained history. An owner may delete any registration; a member only one in their own personal pool, and is answered 403 for any other. Exact completed replay reauthorizes the original principal, authenticator, organization, and that authority.  Problem types: 409 `runner-registration-delete-unavailable`.
+/// Permanently tombstones one registration only when it has no reserved capacity or nonterminal assignment. When the registration is unreachable, Cloud first takes its accepted and active assignments. Cloud answers 503 with a Retry-After header if a take stays pending for ten seconds. The request has no body, accepts no delegation attribution or reason, and erases all live runner authority without deleting retained history. An owner may delete any registration; a member only one in their own personal pool, and is answered 403 for any other. Exact completed replay reauthorizes the original principal, authenticator, organization, and that authority.  Problem types: 409 `runner-registration-delete-unavailable`; 503 `retryable-conflict`.
 pub fn delete_runner_registration(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -793,7 +794,7 @@ pub fn get_runner_pool(
     }
 }
 
-/// Reports, from one snapshot and without caching, the queued runs whose pools include this pool and how many of its runners are online, offline, busy and idle, so a program outside Cloud can decide when to add or remove machines. A runner is online while its presence is live and busy while it holds an assignment, whatever its connectivity; it is idle while enabled, online, holding a valid credential and free. Missing, cross-organization, inactive, and inaccessible resources share the not-found representation.
+/// Reports, from one snapshot and without caching, the queued runs whose pools include this pool and how many of its runners are online, unreachable, busy and idle, so a program outside Cloud can decide when to add or remove machines. A runner is online while it has an open connection. Busy counts runners working on a run, regardless of connectivity. Idle counts enabled, online runners that are free to take work. Missing, cross-organization, inactive, and inaccessible resources share the not-found representation.
 pub fn get_runner_pool_status(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -1988,7 +1989,7 @@ pub fn update_runner_registration_credential_mode(
     }
 }
 
-/// Sets the registration to enabled, draining, or disabled. Draining immediately prevents new placement and withdraws still-offered work while retaining presence and accepted-work renewal authority. Disablement removes current Cloud session authority. Re-enablement changes only mode and never creates or restores credentials, presence, or withdrawn offers. An equivalent target is an exact no-op. An owner may set the mode of any registration; a member only of one in their own personal pool, and is answered 403 for any other.
+/// Sets the registration to enabled, draining, or disabled. Draining immediately prevents new placement and withdraws still-offered work while retaining presence and accepted work. Disablement removes current Cloud session authority. Re-enablement changes only mode and never creates or restores credentials, presence, or withdrawn offers. An equivalent target is an exact no-op. An owner may set the mode of any registration; a member only of one in their own personal pool, and is answered 403 for any other.
 pub fn update_runner_registration_mode(
     configuration: &configuration::Configuration,
     organization_ref: &str,

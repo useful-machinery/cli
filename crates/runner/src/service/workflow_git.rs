@@ -7,7 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -18,12 +18,13 @@ use url::Url;
 use zeroize::Zeroize as _;
 
 use super::Sleeper;
-use super::assignment::LeaseAuthority;
-use super::lease_clock::LeaseClock;
+use super::backoff::Backoff;
 use super::source::{
-    ProviderCredential, SourceCredentialBroker, WorkflowGitRevocation, WorkflowGitRevocationOutcome,
+    CredentialBrokerFailure, ProviderCredential, SourceCredentialBroker, WorkflowGitRevocation,
+    WorkflowGitRevocationOutcome,
 };
 use super::workspace::ProcessQuiescence;
+use crate::agent_login::grant_token::CloudWaits;
 use useful_execution::{CaptureCancellation, EnvironmentSnapshot};
 
 const INTERNAL_HELPER_ENVIRONMENT: &str = "USEFUL_INTERNAL_WORKFLOW_GIT_HELPER";
@@ -37,6 +38,8 @@ const MAXIMUM_CREDENTIAL_REQUEST_BYTES: usize = 16 * 1024;
 const MAXIMUM_TOKEN_BYTES: usize = 64 * 1024;
 const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(35);
 const TOKEN_REFRESH_MARGIN: time::Duration = time::Duration::seconds(30);
+const RETRY_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WAITING_DISPOSITION: [u8; 1] = [2];
 
 pub(crate) fn internal_helper_requested() -> bool {
     std::env::var(INTERNAL_HELPER_ENVIRONMENT).as_deref() == Ok(INTERNAL_HELPER_VERSION)
@@ -70,12 +73,27 @@ fn run_helper_process() -> anyhow::Result<()> {
         return Err(anyhow!("workflow Git credential request is oversized"));
     }
     let mut stream = UnixStream::connect(socket).context("connect workflow Git authority")?;
-    bound_helper_io(&stream).context("bound workflow Git helper I/O")?;
+    stream
+        .set_write_timeout(Some(HELPER_IO_TIMEOUT))
+        .context("bound workflow Git credential request write")?;
     write_frame(&mut stream, &request).context("send workflow Git credential request")?;
     let mut status = [0_u8; 1];
-    stream
-        .read_exact(&mut status)
-        .context("read workflow Git credential disposition")?;
+    let mut announced_wait = false;
+    loop {
+        stream
+            .read_exact(&mut status)
+            .context("read workflow Git credential disposition")?;
+        if status != WAITING_DISPOSITION {
+            break;
+        }
+        if !announced_wait {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Waiting for a Git credential from Cloud."
+            );
+            announced_wait = true;
+        }
+    }
     if status == [0] {
         return Ok(());
     }
@@ -259,6 +277,7 @@ struct WorkflowGitAuthorityInner {
     alias_link_identity: PathIdentity,
     broker: Arc<dyn SourceCredentialBroker>,
     clock: Arc<dyn Sleeper>,
+    cloud_waits: OnceLock<CloudWaits>,
     recorder: Option<Arc<crate::telemetry::Recorder>>,
     stop: AtomicBool,
     state: Mutex<AuthorityState>,
@@ -267,7 +286,7 @@ struct WorkflowGitAuthorityInner {
 
 struct AuthorityState {
     lifecycle: AuthorityLifecycle,
-    active: Option<ActiveLease>,
+    active: Option<ActiveAssignment>,
     worker: Option<JoinHandle<()>>,
     issuances: Vec<ProviderCredential>,
     current_issuance: Option<usize>,
@@ -300,10 +319,16 @@ enum AuthorityLifecycle {
     Destroyed,
 }
 
-struct ActiveLease {
-    lease_clock: LeaseClock,
-    authority: tokio::sync::watch::Receiver<LeaseAuthority>,
+#[derive(Clone)]
+struct ActiveAssignment {
+    assignment_stop: CaptureCancellation,
     issuance_cancellation: CaptureCancellation,
+}
+
+impl ActiveAssignment {
+    fn is_cancelled(&self) -> bool {
+        self.assignment_stop.is_cancelled() || self.issuance_cancellation.is_cancelled()
+    }
 }
 
 pub(super) struct WorkflowGitInstall<'a> {
@@ -380,31 +405,13 @@ impl WorkflowGitAuthority {
         };
         let helper_value = format!("!f() {{ exec {} \"$@\"; }}; f", shell_quote(&helper_path)?);
         let scoped_helper_key = format!("credential.{}.helper", origin);
-        let configured = set_local_config(
+        let configured = configure_workflow_git(
             workspace,
             environment,
-            "credential.helper",
-            "",
+            &scoped_helper_key,
+            &helper_value,
             cancellation,
-        )
-        .and_then(|()| {
-            set_local_config(
-                workspace,
-                environment,
-                "credential.useHttpPath",
-                "true",
-                cancellation,
-            )
-        })
-        .and_then(|()| {
-            set_local_config(
-                workspace,
-                environment,
-                &scoped_helper_key,
-                &helper_value,
-                cancellation,
-            )
-        });
+        );
         if let Err(error) = configured {
             let _ = unset_workflow_git_config(
                 workspace,
@@ -449,6 +456,7 @@ impl WorkflowGitAuthority {
                 broker,
                 clock,
                 recorder,
+                cloud_waits: OnceLock::new(),
                 stop: AtomicBool::new(false),
                 state: Mutex::new(AuthorityState::installed()),
                 teardown_changed: Condvar::new(),
@@ -456,16 +464,43 @@ impl WorkflowGitAuthority {
         })
     }
 
-    pub(super) fn activate(
+    /// Wire a verified fresh checkout before it replaces this relay's workspace.
+    pub(super) fn configure_replacement(
         &self,
-        lease_clock: LeaseClock,
-        authority: tokio::sync::watch::Receiver<LeaseAuthority>,
+        checkout: &Path,
+        origin: &str,
+        cancellation: &CaptureCancellation,
+    ) -> anyhow::Result<()> {
+        if self.inner.origin_text.as_ref() != origin {
+            return Err(anyhow!(
+                "replacement checkout has a different workflow Git origin"
+            ));
+        }
+        configure_workflow_git(
+            checkout,
+            &self.inner.environment,
+            &self.inner.scoped_helper_key,
+            &self.inner.helper_value,
+            cancellation,
+        )
+    }
+
+    pub(super) fn activate(&self, assignment_stop: CaptureCancellation) -> anyhow::Result<()> {
+        self.activate_with_retry_wait(assignment_stop, wait_for_credential_retry)
+    }
+
+    pub(super) fn observe_cloud_waits(&self, waits: CloudWaits) {
+        let _ = self.inner.cloud_waits.set(waits);
+    }
+
+    fn activate_with_retry_wait(
+        &self,
+        assignment_stop: CaptureCancellation,
+        retry_wait: impl Fn(Duration, &ActiveAssignment) + Send + 'static,
     ) -> anyhow::Result<()> {
         {
             let state = self.lock();
-            if state.lifecycle != AuthorityLifecycle::Installed
-                || !lease_is_current(&lease_clock, &authority)
-            {
+            if state.lifecycle != AuthorityLifecycle::Installed || assignment_stop.is_cancelled() {
                 return Err(anyhow!("workflow Git authority is not activatable"));
             }
         }
@@ -484,18 +519,18 @@ impl WorkflowGitAuthority {
             }
             state.socket_identity = Some(socket_identity);
         }
-        let active = ActiveLease {
-            lease_clock,
-            authority,
+        let active = ActiveAssignment {
+            assignment_stop,
             issuance_cancellation: CaptureCancellation::default(),
         };
         let inner = Arc::clone(&self.inner);
         let worker = std::thread::Builder::new()
             .name("runner-workflow-git-helper".to_owned())
-            .spawn(move || serve_helper(listener, inner))
+            .spawn(move || serve_helper(listener, inner, retry_wait))
             .context("start workflow Git authority worker")?;
         let mut state = self.lock();
-        if state.lifecycle != AuthorityLifecycle::Installed {
+        if state.lifecycle != AuthorityLifecycle::Installed || active.assignment_stop.is_cancelled()
+        {
             self.inner.stop.store(true, Ordering::Release);
             drop(state);
             wake_helper(&self.inner.socket_address);
@@ -517,7 +552,7 @@ impl WorkflowGitAuthority {
             && state
                 .active
                 .as_ref()
-                .is_some_and(|active| lease_is_current(&active.lease_clock, &active.authority))
+                .is_some_and(|active| !active.assignment_stop.is_cancelled())
     }
 
     pub(super) fn disable(&self) {
@@ -676,7 +711,11 @@ impl WorkflowGitAuthority {
     }
 }
 
-fn serve_helper(listener: UnixListener, inner: Arc<WorkflowGitAuthorityInner>) {
+fn serve_helper(
+    listener: UnixListener,
+    inner: Arc<WorkflowGitAuthorityInner>,
+    retry_wait: impl Fn(Duration, &ActiveAssignment),
+) {
     while !inner.stop.load(Ordering::Acquire) {
         let Ok((mut stream, _)) = listener.accept() else {
             break;
@@ -689,7 +728,7 @@ fn serve_helper(listener: UnixListener, inner: Arc<WorkflowGitAuthorityInner>) {
         let matched = request
             .as_deref()
             .is_ok_and(|request| credential_request_matches(&inner.origin, request));
-        if !matched || write_current_credential(&inner, &mut stream).is_err() {
+        if !matched || write_current_credential(&inner, &mut stream, &retry_wait).is_err() {
             let _ = stream.write_all(&[0]);
             let _ = stream.flush();
         }
@@ -699,8 +738,9 @@ fn serve_helper(listener: UnixListener, inner: Arc<WorkflowGitAuthorityInner>) {
 fn write_current_credential(
     inner: &Arc<WorkflowGitAuthorityInner>,
     stream: &mut UnixStream,
+    retry_wait: &impl Fn(Duration, &ActiveAssignment),
 ) -> anyhow::Result<()> {
-    let cancellation = {
+    let active = {
         let mut state = inner
             .state
             .lock()
@@ -711,10 +751,8 @@ fn write_current_credential(
             .active
             .as_ref()
             .ok_or_else(|| anyhow!("workflow Git authority is inactive"))?;
-        if state.lifecycle != AuthorityLifecycle::Active
-            || !lease_is_current(&active.lease_clock, &active.authority)
-        {
-            return Err(anyhow!("workflow Git execution lease is fenced"));
+        if state.lifecycle != AuthorityLifecycle::Active || active.is_cancelled() {
+            return Err(anyhow!("workflow Git assignment is fenced"));
         }
         let refresh_threshold = now
             .checked_add(TOKEN_REFRESH_MARGIN)
@@ -730,17 +768,48 @@ fn write_current_credential(
                 .context("return cached workflow Git credential")?;
             return Ok(());
         }
-        active.issuance_cancellation.clone()
+        active.clone()
     };
-    let issued = inner
-        .broker
-        .issue_workflow_git(&inner.assignment_id, &cancellation);
+    let mut backoff = Backoff::new();
+    let mut wait = None;
+    let credential = loop {
+        if wait.is_some() {
+            stream
+                .write_all(&WAITING_DISPOSITION)
+                .context("check workflow Git helper is still waiting")?;
+        }
+        if inner.stop.load(Ordering::Acquire) || active.is_cancelled() {
+            return Err(anyhow!("workflow Git assignment is fenced"));
+        }
+        match inner
+            .broker
+            .issue_workflow_git(&inner.assignment_id, &active.issuance_cancellation)
+        {
+            Ok(credential) => break credential,
+            Err(CredentialBrokerFailure::Unreachable) => {
+                stream
+                    .write_all(&WAITING_DISPOSITION)
+                    .context("tell workflow Git helper to wait")?;
+                wait.get_or_insert_with(|| {
+                    inner
+                        .cloud_waits
+                        .get_or_init(CloudWaits::default)
+                        .begin(inner.clock.utc_now(), None)
+                });
+                retry_wait(backoff.next_delay(), &active);
+            }
+            Err(failure) => {
+                return Err(anyhow!(
+                    "workflow Git credential broker failed: {failure:?}"
+                ));
+            }
+        }
+    };
+    drop(wait);
     let mut state = inner
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let credential =
-        issued.map_err(|failure| anyhow!("workflow Git credential broker failed: {failure:?}"))?;
     let origin_matches = credential.repository_url.as_ref() == inner.origin_text.as_ref()
         && credential.canonical_repository_url == inner.canonical_origin;
     state.issuances.push(credential);
@@ -753,10 +822,7 @@ fn write_current_credential(
         .active
         .as_ref()
         .ok_or_else(|| anyhow!("workflow Git authority became inactive"))?;
-    if state.lifecycle != AuthorityLifecycle::Active
-        || !origin_matches
-        || !lease_is_current(&active.lease_clock, &active.authority)
-    {
+    if state.lifecycle != AuthorityLifecycle::Active || !origin_matches || active.is_cancelled() {
         return Err(anyhow!("workflow Git authority changed during issuance"));
     }
     state.current_issuance = Some(index);
@@ -765,6 +831,17 @@ fn write_current_credential(
         .get(index)
         .ok_or_else(|| anyhow!("workflow Git issuance disappeared"))?;
     write_token(stream, &credential.token.0).context("return newly issued workflow Git credential")
+}
+
+fn wait_for_credential_retry(delay: Duration, active: &ActiveAssignment) {
+    let started = useful_support::monotonic_now();
+    while !active.is_cancelled() {
+        let remaining = delay.saturating_sub(useful_support::elapsed(started));
+        if remaining.is_zero() {
+            return;
+        }
+        useful_support::sleep(remaining.min(RETRY_CANCELLATION_POLL_INTERVAL));
+    }
 }
 
 fn retire_expired_issuances(state: &mut AuthorityState, now: OffsetDateTime) {
@@ -796,20 +873,6 @@ fn write_token(stream: &mut UnixStream, token: &[u8]) -> io::Result<()> {
     }
     stream.write_all(&[1])?;
     write_frame(stream, token)
-}
-
-fn lease_is_current(
-    lease_clock: &LeaseClock,
-    authority: &tokio::sync::watch::Receiver<LeaseAuthority>,
-) -> bool {
-    let authority = authority.borrow().clone();
-    !authority.revoked
-        && lease_clock.now().is_ok_and(|now| {
-            matches!(
-                now.checked_cmp(authority.force_stop_start),
-                Ok(std::cmp::Ordering::Less)
-            )
-        })
 }
 
 fn credential_request_matches(origin: &Url, request: &[u8]) -> bool {
@@ -1093,6 +1156,23 @@ pub(super) fn restore_runner_origin(
     }
 }
 
+fn configure_workflow_git(
+    workspace: &Path,
+    environment: &EnvironmentSnapshot,
+    scoped_helper_key: &str,
+    helper: &str,
+    cancellation: &CaptureCancellation,
+) -> anyhow::Result<()> {
+    for (key, value) in [
+        ("credential.helper", ""),
+        ("credential.useHttpPath", "true"),
+        (scoped_helper_key, helper),
+    ] {
+        set_local_config(workspace, environment, key, value, cancellation)?;
+    }
+    Ok(())
+}
+
 fn set_local_config(
     workspace: &Path,
     environment: &EnvironmentSnapshot,
@@ -1310,67 +1390,15 @@ fn record_teardown(
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
-    use super::*;
-
-    pub(in crate::service) fn lease_authority_fixture(
-        assignment_id: &str,
-        broker: Arc<dyn SourceCredentialBroker>,
-        clock: Arc<dyn Sleeper>,
-    ) -> WorkflowGitAuthority {
-        let placeholder = PathBuf::from("/nonexistent/scherzo-lease-authority-fixture");
-        WorkflowGitAuthority {
-            inner: Arc::new(WorkflowGitAuthorityInner {
-                assignment_id: Arc::from(assignment_id),
-                origin: Url::parse("https://github.example/scherzo/fixture.git")
-                    .expect("parse fixture workflow Git origin"),
-                origin_text: Arc::from("https://github.example/scherzo/fixture.git"),
-                canonical_origin: None,
-                workspace: placeholder.clone(),
-                environment: EnvironmentSnapshot::new(std::iter::empty::<(
-                    std::ffi::OsString,
-                    std::ffi::OsString,
-                )>()),
-                scoped_helper_key: Arc::from("credential.fixture.helper"),
-                helper_value: Arc::from("fixture"),
-                helper_path: placeholder.clone(),
-                helper_identity: PathIdentity {
-                    device: 0,
-                    inode: 0,
-                },
-                helper_contents: Arc::from([]),
-                socket_path: placeholder.clone(),
-                socket_address: placeholder.clone(),
-                alias_directory: placeholder.clone(),
-                alias_directory_identity: PathIdentity {
-                    device: 0,
-                    inode: 0,
-                },
-                alias_link: placeholder,
-                alias_link_identity: PathIdentity {
-                    device: 0,
-                    inode: 0,
-                },
-                broker,
-                clock,
-                recorder: None,
-                stop: AtomicBool::new(false),
-                state: Mutex::new(AuthorityState::installed()),
-                teardown_changed: Condvar::new(),
-            }),
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, mpsc};
 
     use super::*;
     use crate::service::source::{
-        CommitAvailability, CredentialBrokerFailure, ProviderSecret, WorkflowGitRevocationOutcome,
+        CommitAvailability, ProviderSecret, WorkflowGitRevocationOutcome,
     };
+    use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, host_scaled_recv};
 
     const FIXTURE_ORIGIN: &str = "https://github.example/acme/private.git";
     const FIXTURE_ASSIGNMENT_ID: &str = "asn_01k0z6r1w8f4jy2m7q9v3x5abc";
@@ -1378,6 +1406,7 @@ mod tests {
     struct FixtureBroker {
         origin: Arc<str>,
         credentials: Mutex<VecDeque<(Vec<u8>, OffsetDateTime)>>,
+        failures: Mutex<VecDeque<CredentialBrokerFailure>>,
         revocations: Mutex<VecDeque<WorkflowGitRevocationOutcome>>,
         expiries: BTreeMap<Vec<u8>, OffsetDateTime>,
         issued_assignments: Mutex<Vec<String>>,
@@ -1397,6 +1426,7 @@ mod tests {
             Self {
                 origin: Arc::from(origin),
                 credentials: Mutex::new(credentials.iter().cloned().collect()),
+                failures: Mutex::new(VecDeque::new()),
                 revocations: Mutex::new(revocations.into_iter().collect()),
                 expiries: credentials.into_iter().collect(),
                 issued_assignments: Mutex::new(Vec::new()),
@@ -1442,6 +1472,9 @@ mod tests {
                 .unwrap()
                 .push(assignment_id.to_owned());
             super::super::source::ensure_broker_current(cancellation)?;
+            if let Some(failure) = self.failures.lock().unwrap().pop_front() {
+                return Err(failure);
+            }
             let (token, expires_at) = self
                 .credentials
                 .lock()
@@ -1552,29 +1585,10 @@ mod tests {
         }
     }
 
-    fn lease() -> (LeaseClock, tokio::sync::watch::Sender<LeaseAuthority>) {
-        let clock = LeaseClock::system().unwrap();
-        let now = clock.now().unwrap();
-        let authority = LeaseAuthority {
-            sequence: 1,
-            basis: now,
-            renewal_request: now.checked_add(Duration::from_secs(30)).unwrap(),
-            cancellation_start: now.checked_add(Duration::from_secs(40)).unwrap(),
-            force_stop_start: now.checked_add(Duration::from_secs(50)).unwrap(),
-            force_stop_end: now.checked_add(Duration::from_secs(55)).unwrap(),
-            local_expiry: now.checked_add(Duration::from_secs(60)).unwrap(),
-            terminal_report_delivery_budget: Duration::from_secs(5),
-            renewal_retry_interval: Duration::from_secs(30),
-            revoked: false,
-        };
-        let (sender, _) = tokio::sync::watch::channel(authority);
-        (clock, sender)
-    }
-
-    fn activate(authority: &WorkflowGitAuthority) -> tokio::sync::watch::Sender<LeaseAuthority> {
-        let (clock, lease) = lease();
-        authority.activate(clock, lease.subscribe()).unwrap();
-        lease
+    fn activate(authority: &WorkflowGitAuthority) -> CaptureCancellation {
+        let stop = CaptureCancellation::default();
+        authority.activate(stop.clone()).unwrap();
+        stop
     }
 
     fn teardown_and_assert_revocations(
@@ -1934,6 +1948,150 @@ mod tests {
     }
 
     #[test]
+    fn git_credential_waits_until_cloud_answers() {
+        let fixture = fixture();
+        let expires = useful_support::utc_now() + time::Duration::hours(1);
+        let broker = fixture_broker(
+            [(b"recovered-token".as_slice(), expires)],
+            [WorkflowGitRevocationOutcome::Revoked],
+        );
+        broker
+            .failures
+            .lock()
+            .unwrap()
+            .extend([CredentialBrokerFailure::Unreachable; 3]);
+        let authority = install(&fixture, Arc::clone(&broker));
+        let waits = CloudWaits::default();
+        authority.observe_cloud_waits(waits.clone());
+        let (send_wait, observed_waits) = mpsc::channel();
+        authority
+            .activate_with_retry_wait(CaptureCancellation::default(), move |_, _| {
+                send_wait.send(waits.read()).unwrap();
+            })
+            .unwrap();
+
+        let credential = git_credential(&fixture.workspace, FIXTURE_ORIGIN);
+        authority.teardown(ProcessQuiescence::Proven);
+        let observed = observed_waits
+            .try_iter()
+            .map(Option::unwrap)
+            .collect::<Vec<_>>();
+        assert_eq!(observed.len(), 3);
+        assert!(
+            observed
+                .iter()
+                .all(|wait| wait.steps.is_empty() && wait.since == observed[0].since)
+        );
+        assert!(authority.inner.cloud_waits.get().unwrap().read().is_none());
+        assert!(credential.status.success());
+        assert!(
+            credential
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .any(|field| { field == b"password=recovered-token" })
+        );
+        assert_eq!(broker.issued_assignments.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn git_credential_fails_immediately_when_cloud_refuses() {
+        let fixture = fixture();
+        let broker = fixture_broker([], []);
+        broker
+            .failures
+            .lock()
+            .unwrap()
+            .push_back(CredentialBrokerFailure::Fenced);
+        let authority = install(&fixture, Arc::clone(&broker));
+        authority
+            .activate_with_retry_wait(CaptureCancellation::default(), |_, _| {})
+            .unwrap();
+
+        let credential = git_credential(&fixture.workspace, FIXTURE_ORIGIN);
+        authority.teardown(ProcessQuiescence::Proven);
+        assert!(!credential.status.success());
+        assert!(credential.stdout.is_empty());
+        assert_eq!(broker.issued_assignments.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disable_ends_a_git_credential_wait() {
+        let fixture = fixture();
+        let broker = fixture_broker([], []);
+        broker
+            .failures
+            .lock()
+            .unwrap()
+            .extend([CredentialBrokerFailure::Unreachable; 2]);
+        let authority = install(&fixture, Arc::clone(&broker));
+        let (waiting, release) = activate_with_gated_retry(&authority);
+        let helper = spawn_credential_helper(&authority);
+
+        let observed = host_scaled_recv("credential retry", FIXTURE_WAIT_BASE, &waiting);
+        authority.disable();
+        drop(release);
+        let result = helper.wait_with_output().unwrap();
+        authority.teardown(ProcessQuiescence::Proven);
+        observed.unwrap();
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(broker.issued_assignments.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn killed_credential_helper_stops_cloud_retries() {
+        let fixture = fixture();
+        let broker = fixture_broker([], []);
+        broker.failures.lock().unwrap().extend([
+            CredentialBrokerFailure::Unreachable,
+            CredentialBrokerFailure::Fenced,
+        ]);
+        let authority = install(&fixture, Arc::clone(&broker));
+        let (waiting, release) = activate_with_gated_retry(&authority);
+        let mut helper = spawn_credential_helper(&authority);
+
+        let observed = host_scaled_recv("credential retry", FIXTURE_WAIT_BASE, &waiting);
+        let _ = helper.kill();
+        let killed = helper.wait().unwrap();
+        drop(release);
+        let credential = git_credential(&fixture.workspace, FIXTURE_ORIGIN);
+        authority.teardown(ProcessQuiescence::Proven);
+        observed.unwrap();
+        assert!(!killed.success());
+        assert!(!credential.status.success());
+        assert_eq!(broker.issued_assignments.lock().unwrap().len(), 2);
+    }
+
+    fn activate_with_gated_retry(
+        authority: &WorkflowGitAuthority,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (waiting, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        authority
+            .activate_with_retry_wait(CaptureCancellation::default(), move |_, _| {
+                let _ = waiting.send(());
+                let _ = released.recv();
+            })
+            .unwrap();
+        (observed, release)
+    }
+
+    fn spawn_credential_helper(authority: &WorkflowGitAuthority) -> std::process::Child {
+        let mut child = Command::new(&authority.inner.helper_path)
+            .arg("get")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut request = child.stdin.take().unwrap();
+        request
+            .write_all(b"protocol=https\nhost=github.example\npath=acme/private.git\n\n")
+            .unwrap();
+        child
+    }
+
+    #[test]
     fn exact_origin_helper_is_inactive_before_start_and_refuses_other_repositories_after_start() {
         let fixture = fixture();
         let expires = useful_support::utc_now() + time::Duration::hours(1);
@@ -1973,7 +2131,7 @@ mod tests {
                 .success()
         );
 
-        let lease = activate(&authority);
+        let stop = activate(&authority);
         let credential = git_credential(
             &fixture.workspace,
             "https://github.example/acme/private.git",
@@ -1999,7 +2157,7 @@ mod tests {
         );
         assert_eq!(request(&authority, "acme/second.git"), None);
         assert!(!run_git(&fixture.workspace, ["pull"]).status.success());
-        lease.send_modify(|authority| authority.revoked = true);
+        stop.cancel();
         assert_eq!(request(&authority, "acme/private.git"), None);
 
         authority.disable();

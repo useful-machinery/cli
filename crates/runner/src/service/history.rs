@@ -90,11 +90,6 @@ pub(super) enum LoggedEvent {
         cause: AgentLoginSetupCause,
         result: AgentLoginSetupResult,
     },
-    /// The runner settled the run interrupted for its lapsed grant of time.
-    LeaseLost {
-        run_id: String,
-        assignment_id: String,
-    },
     /// The runner accepted an offer that continues an earlier attempt.
     RunContinued {
         run_id: String,
@@ -191,14 +186,6 @@ impl LoggedEntry {
                 setup_cause: Some(OpenWord::Known(cause)),
                 setup_result: Some(OpenWord::Known(result)),
                 ..event(RunnerEventKind::AgentLoginsSetUp)?
-            },
-            LoggedEvent::LeaseLost {
-                run_id,
-                assignment_id,
-            } => OverviewEvent {
-                run_id: Some(run_id),
-                assignment_id: Some(assignment_id),
-                ..event(RunnerEventKind::LeaseLost)?
             },
             LoggedEvent::RunContinued {
                 run_id,

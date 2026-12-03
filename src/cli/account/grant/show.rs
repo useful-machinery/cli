@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use clap::Args;
 
 use super::super::super::integration_token::ListedToken;
 use crate::cli::{CommandFailure, CommandResult};
 use crate::exit_code::ExitCode;
-use useful_api::{GrantApi, GrantFailure, GrantUseList, MemberGrantFailure, MemberGrantKind};
+use useful_api::{
+    GrantApi, GrantFailure, GrantUseList, IntegrationTokenName, MemberGrantFailure, MemberGrantKind,
+};
 use useful_human_auth::Deployment;
 
 use super::{Found, GRANT_HELP, GrantArg, Options, Resolved, accounts, lookup, output};
 
 pub(super) const ABOUT: &str =
-    "Show one of your credentials with its runners and uses, or a token credential";
+    "Show one of your credentials with its runners and uses, a token credential or a secret";
 
 // The tokens issued from an OAuth grant that its detail shows unless `--uses` names another
 // number.
@@ -20,8 +22,11 @@ const USES_SHOWN: u16 = 20;
 
 #[derive(Debug, Args)]
 pub(super) struct Command {
-    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP)]
-    grant: GrantArg,
+    #[arg(value_name = "CREDENTIAL", value_parser = super::parse_grant, help = GRANT_HELP, required_unless_present = "secret")]
+    grant: Option<GrantArg>,
+
+    #[arg(long, value_name = "KEY", value_parser = crate::cli::integration_token::parse_key, conflicts_with = "grant", help = crate::cli::integration_token::SECRET_HELP)]
+    secret: Option<String>,
 
     #[arg(
         long = "uses",
@@ -41,12 +46,14 @@ impl Command {
     /// names no grant, the member's token of the token service it names, read once the served
     /// read names a token service. `--uses` is refused for a token credential, exit 2, once it is found.
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
+        let grant = super::selected(self.grant.clone(), self.secret.clone())
+            .context("choose a credential or --secret KEY")?;
         let json = self.options.json;
         let read = super::with_api(deployment, &self.options, |api| {
-            let found = lookup(api, &self.grant)?;
+            let found = lookup(api, &grant)?;
             let organizations = match &found {
                 Found::Grant(Resolved::Grant(grant)) => {
-                    accounts::organization_slugs(api, std::slice::from_ref(grant))
+                    accounts::organization_slugs(api, grant.organization_id.as_deref())
                 }
                 Found::Grant(Resolved::Ambiguous { .. }) | Found::Token(_) => BTreeMap::new(),
             };
@@ -67,16 +74,25 @@ impl Command {
             }
             Ok((Found::Token(token), _)) => {
                 if self.uses.is_some() {
-                    return Err(CommandFailure::with_exit_code(
-                        anyhow!(
+                    let message = match &token.name {
+                        IntegrationTokenName::Service(service) => anyhow!(
                             "--uses does not apply to a token credential\n\nA token credential records no use. Show it \
-                             without --uses:\n  useful account credential show {}",
-                            token.provider
+                             without --uses:\n  useful account credential show {service}"
                         ),
+                        IntegrationTokenName::Key(key) => anyhow!(
+                            "--uses does not apply to a secret\n\nShow it \
+                             without --uses:\n  useful account credential show --secret {key}"
+                        ),
+                    };
+                    return Err(CommandFailure::with_exit_code(
+                        message,
                         ExitCode::UsageError,
                     ));
                 }
                 return Ok(ListedToken::member(*token).write_shown(api_url, json)?);
+            }
+            Err(failure) if matches!(grant, GrantArg::Secret(_)) => {
+                return Ok(output::secret_failure(api_url, &failure, json)?);
             }
             Err(failure) => return Ok(output::failure(api_url, &failure, json)?),
         };

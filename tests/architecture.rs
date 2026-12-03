@@ -507,7 +507,6 @@ fn execution_and_runner_receive_identity_without_reading_root_build_policy() {
                 "crate::exit_code",
                 "USEFUL_VERSION",
                 "USEFUL_BUILD_IDENTITY",
-                "USEFUL_RELEASE_COMMIT",
                 "CARGO_PKG_VERSION",
             ] {
                 let present = if forbidden.starts_with("crate::") {

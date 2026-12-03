@@ -62,6 +62,25 @@ impl LoginDirectory {
         &self.0
     }
 
+    /// Writes a credential file after making each of its directories private.
+    pub(super) fn write_credential_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        temporary_prefix: &str,
+    ) -> io::Result<()> {
+        let mut directories: Vec<&Path> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| ancestor.starts_with(self.path()))
+            .collect();
+        directories.reverse();
+        directories
+            .into_iter()
+            .try_for_each(ensure_private_directory)?;
+        write_file(path, bytes, temporary_prefix)
+    }
+
     /// The Codex home the runner keeps a `codex` agent login in and offers
     /// as `CODEX_HOME`.
     pub(crate) fn codex_home(&self) -> PathBuf {

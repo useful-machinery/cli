@@ -32,7 +32,6 @@ pub(super) fn manager_fixture_with_harnesses(
     let work_root =
         WorkRootLease::acquire_for_test(config.assignment().work_root(), boot_id).unwrap();
     let mut manager = manager_with_fixture_source(&config, &source, work_root);
-    manager.retain_lease_policy(&policy()).unwrap();
     let mut environment = manager.environment.variables().clone();
     environment.insert(
         OsString::from("CLAUDE_CONFIG_DIR"),
@@ -446,6 +445,7 @@ fn assert_codex_failure_diagnostic(reports: &[ExecutionReport]) {
                 },
                 "asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
                 "atm_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                NOW,
             );
             let encoded = encode_runner_frame(&frame).expect("diagnostic is valid on wire");
             assert!(

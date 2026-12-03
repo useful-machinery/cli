@@ -6,5 +6,5 @@ steps:
 finalizers:
   cleanup:
     kind: cmd
-    workspace: new
+    workspace: shared
     command: {argv: ["true"]}

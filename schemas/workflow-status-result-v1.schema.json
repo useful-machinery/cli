@@ -286,12 +286,21 @@
     "Continuation": {
       "type": "object", "additionalProperties": false,
       "required": ["request", "fromSteps", "reexecutedSteps", "inheritedSteps", "definitionSource", "workspace"],
+      "if": {"properties": {"request": {"properties": {"fromSteps": {"minItems": 1}}}}},
+      "then": {"properties": {"fromSteps": {"minItems": 1}, "reexecutedSteps": {"minItems": 1}}},
+      "else": {"required": ["reason"], "properties": {
+        "reason": {"const": "resume"},
+        "fromSteps": {"maxItems": 0},
+        "rebuiltWorkspaces": false,
+        "definitionSource": {"properties": {"kind": {"const": "inherited"}}},
+        "workspace": {"required": ["preparation"], "properties": {"preparation": {"const": "ready"}}}
+      }},
       "properties": {
         "request": {
           "type": "object", "additionalProperties": false,
           "required": ["fromSteps", "definition"],
           "properties": {
-            "fromSteps": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "fromSteps": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "definition": {"oneOf": [
               {"const": "inherited"},
               {"type": "object", "additionalProperties": false, "required": ["replaced"],
@@ -305,8 +314,8 @@
         "edge": {"$ref": "#/$defs/ContinuationEdge"},
         "rebuiltWorkspaces": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
         "revalidatedSteps": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-        "fromSteps": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-        "reexecutedSteps": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "fromSteps": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "reexecutedSteps": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "inheritedSteps": {"type": "array", "items": {"type": "object", "additionalProperties": false,
           "required": ["id", "priorState", "definitionChanged"],
           "properties": {"id": {"type": "string", "minLength": 1},
@@ -1793,6 +1802,9 @@
             "cancelled"
           ]
         },
+        "started": {
+          "type": "boolean"
+        },
         "outputs": {
           "type": "array",
           "maxItems": 4096,
@@ -2529,11 +2541,6 @@
               "state"
             ]
           },
-          "then": {
-            "required": [
-              "takenEdge"
-            ]
-          },
           "else": {
             "not": {
               "required": [
@@ -2992,7 +2999,7 @@
       ],
       "properties": {
         "schemaVersion": {
-          "const": 1
+          "const": 2
         },
         "localRunId": {
           "$ref": "#/$defs/Uuid"
@@ -3127,7 +3134,8 @@
             "stop",
             "external",
             "children",
-            "host"
+            "host",
+            "credential"
           ]
         },
         "since": {
@@ -3203,26 +3211,11 @@
         "release": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["permitted"],
+          "required": ["resumesFrom"],
           "properties": {
-            "permitted": { "type": "boolean" },
-            "executionRootSteps": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {
-                  "id": { "$ref": "#/$defs/Identifier" },
-                  "child": { "type": "string", "minLength": 1 }
-                }
-              }
-            }
-          },
-          "if": { "properties": { "permitted": { "const": false } } },
-          "then": { "required": ["executionRootSteps"] },
-          "else": { "not": { "required": ["executionRootSteps"] } }
+            "resumesFrom": { "$ref": "#/$defs/Identifier" },
+            "handBackResumesFrom": { "$ref": "#/$defs/Identifier" }
+          }
         },
         "payload": {
           "type": "object"

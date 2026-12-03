@@ -53,19 +53,18 @@ impl Held<'_> {
             .filter(move |grant| grant.provider.as_str() == provider.name())
     }
 
-    /// What the member holds of the provider `kind` names, or `None` for a kind with no grant
-    /// provider, a token service.
-    pub(super) fn of(&self, kind: CredentialKind) -> Option<ProviderView<'_>> {
-        let provider = Provider::of_kind(kind)?;
+    /// What the member holds of the provider `kind` names.
+    pub(super) fn of(&self, kind: CredentialKind) -> ProviderView<'_> {
+        let provider = Provider::of_kind(kind);
         let credentials: Vec<_> = self
             .of_provider(provider)
             .map(|grant| GrantView::new(grant, self.runner))
             .collect();
-        Some(ProviderView {
+        ProviderView {
             provider: provider.name(),
             status: credentials.is_empty().then(|| provider.not_connected()),
             credentials,
-        })
+        }
     }
 
     /// What the runner `--runner` names makes of the requirement of `kind`, or `None` when no
@@ -74,8 +73,7 @@ impl Held<'_> {
     /// since a host's own login projects as `not_delivered`. Otherwise a grant is usable there
     /// when its runner state is `ready`, `unverified` or `pending`: a runner sets a login up
     /// for each assignment it admits before offering anything. Of several grants the one nearest
-    /// to usable is reported, one authorized for the runner before one that is not. A kind with no
-    /// grant provider, a token service, has nothing to report.
+    /// to usable is reported, one authorized for the runner before one that is not.
     pub(super) fn on_runner(&self, kind: CredentialKind) -> Option<OnRunner> {
         let runner = self.runner?;
         if matches!(kind, CredentialKind::ClaudeCode | CredentialKind::Codex)
@@ -83,7 +81,7 @@ impl Held<'_> {
         {
             return Some(OnRunner::Host);
         }
-        let provider = Provider::of_kind(kind)?;
+        let provider = Provider::of_kind(kind);
         let nearest = self
             .of_provider(provider)
             .map(|grant| {
@@ -93,10 +91,15 @@ impl Held<'_> {
                     || grant_authorization_status(grant, None),
                     |entry| entry.status(grant),
                 );
-                (grant, authorized.is_some(), status)
+                (
+                    grant,
+                    authorized.is_some(),
+                    status,
+                    authorized.and_then(|entry| entry.resets_at()),
+                )
             })
-            .min_by_key(|(_, authorized, status)| (!usable(status.runner_state), !authorized));
-        let Some((grant, _, status)) = nearest else {
+            .min_by_key(|(_, authorized, status, _)| (!usable(status.runner_state), !authorized));
+        let Some((grant, _, status, resets_at)) = nearest else {
             return Some(OnRunner::Shortfall(Shortfall::new(
                 "credential_not_connected",
                 Failing::Missing,
@@ -109,8 +112,8 @@ impl Held<'_> {
             | RunnerCredentialState::Pending => {
                 return Some(OnRunner::Grant);
             }
-            RunnerCredentialState::Refused => {
-                ("credential_needs_attention", Failing::ReconnectRequired)
+            RunnerCredentialState::Refused | RunnerCredentialState::Exhausted => {
+                ("credential_needs_attention", Failing::NeedsAttention)
             }
             RunnerCredentialState::NotDelivered => {
                 let code = match status.next_action {
@@ -125,7 +128,7 @@ impl Held<'_> {
         Some(OnRunner::Shortfall(Shortfall::new(
             code,
             failing,
-            &MemberStatus::new(status, grant_subject(grant)),
+            &MemberStatus::with_reset(status, grant_subject(grant), resets_at),
         )))
     }
 }
@@ -144,14 +147,14 @@ const fn usable(runner_state: RunnerCredentialState) -> bool {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Failing {
     Missing,
-    ReconnectRequired,
+    NeedsAttention,
 }
 
 impl Failing {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Missing => "missing",
-            Self::ReconnectRequired => "needs_attention",
+            Self::NeedsAttention => "needs_attention",
         }
     }
 }
@@ -223,7 +226,7 @@ impl<'a> GrantView<'a> {
             .map(|(runner_id, entry)| RunnerView {
                 runner_id,
                 access: entry.access,
-                status: MemberStatus::new(entry.status(grant), subject),
+                status: MemberStatus::with_reset(entry.status(grant), subject, entry.resets_at()),
             })
             .collect();
         let (organization_id, identity_id) = match grant.kind {

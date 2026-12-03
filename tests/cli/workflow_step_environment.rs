@@ -77,7 +77,7 @@ steps:
 fn continuation_replaces_the_callers_legacy_context_with_the_engine_context() {
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
-environmentPassthrough: []
+environmentPassthrough: [OBSERVATION_DIRECTORY]
 steps:
   inspect:
     kind: cmd
@@ -86,26 +86,30 @@ steps:
         - sh
         - -ec
         - |
-          if test -f initial.env; then
-            env > continued.env
+          if test -f "$OBSERVATION_DIRECTORY/retry"; then
+            env > "$OBSERVATION_DIRECTORY/continued.env"
           else
-            env > initial.env
+            env > "$OBSERVATION_DIRECTORY/initial.env"
             exit 75
           fi
 "#,
     );
+    let observations = bundle.initial_cwd().join("observations");
+    fs::create_dir(&observations).unwrap();
     let destination = bundle.result("continuation");
     let legacy = "SCHERZO_CONTINUATION_CONTEXT";
     let current = "USEFUL_CONTINUATION_CONTEXT";
     let output = isolated_command(&bundle.args(&destination))
+        .env("OBSERVATION_DIRECTORY", &observations)
         .env(legacy, "callers-context")
         .candidate_output()
         .unwrap();
     assert_exit(&output, 1);
-    let initial = read_environment(&bundle.execution_root().join("initial.env"));
+    let initial = read_environment(&observations.join("initial.env"));
     assert!(!initial.contains_key(legacy));
     assert!(!initial.contains_key(current));
 
+    fs::write(observations.join("retry"), b"").unwrap();
     let output = isolated_command(&[
         "workflow".to_owned(),
         "run".to_owned(),
@@ -114,49 +118,62 @@ steps:
         "--from".to_owned(),
         "inspect".to_owned(),
     ])
+    .env("OBSERVATION_DIRECTORY", &observations)
     .env(legacy, "callers-context")
     .candidate_output()
     .unwrap();
     assert_exit(&output, 0);
-    let continued = read_environment(&bundle.execution_root().join("continued.env"));
+    let continued = read_environment(&observations.join("continued.env"));
     let context = &continued[current];
     assert!(Path::new(context).is_file(), "{context}");
     assert_eq!(&continued[legacy], context);
 }
 
 #[test]
-fn declared_provider_names_reach_steps_and_narrowed_recovery_handlers() {
-    let integrations = [
-        ("github", ["GH_TOKEN", "GH_TOKEN_FILE"]),
-        ("gitlab.com", ["GITLAB_TOKEN", "GITLAB_TOKEN_FILE"]),
+fn declared_provider_and_secret_names_reach_steps_and_narrowed_recovery_handlers() {
+    // The retired token services are required as secrets under their variable names.
+    let requirements = [
+        ("integrations", "github", ["GH_TOKEN", "GH_TOKEN_FILE"]),
         (
+            "integrations",
+            "gitlab.com",
+            ["GITLAB_TOKEN", "GITLAB_TOKEN_FILE"],
+        ),
+        (
+            "integrations",
             "linear",
             [
                 "USEFUL_LINEAR_ACCESS_TOKEN",
                 "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
             ],
         ),
-        ("mergify", ["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"]),
         (
-            "buildkite",
+            "secrets",
+            "MERGIFY_TOKEN",
+            ["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"],
+        ),
+        (
+            "secrets",
+            "BUILDKITE_API_TOKEN",
             ["BUILDKITE_API_TOKEN", "BUILDKITE_API_TOKEN_FILE"],
         ),
         (
-            "cloudflare",
+            "secrets",
+            "CLOUDFLARE_API_TOKEN",
             ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN_FILE"],
         ),
     ];
-    let provider_environment: BTreeMap<_, _> = integrations
+    let provider_environment: BTreeMap<_, _> = requirements
         .iter()
-        .flat_map(|(_, names)| names)
+        .flat_map(|(_, _, names)| names)
         .map(|&name| (name, format!("local-{name}")))
         .collect();
-    for (provider, required_names) in integrations {
+    for (kind, provider, required_names) in requirements {
         let bundle = RunBundle::new(&format!(
             r#"schemaVersion: 1
 environmentPassthrough: [WORKFLOW_VISIBLE]
 requires:
-  integrations:
+  {kind}:
     {provider}: {{}}
 steps:
   inspect:

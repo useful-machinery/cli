@@ -371,7 +371,11 @@ struct CodexErrorInfo {
 }
 
 impl CodexErrorInfo {
-    fn failure_detail(self, truncated: bool) -> AgentHarnessFailureDetail {
+    fn failure_detail(
+        self,
+        truncated: bool,
+        latest_limit_reset: Option<u64>,
+    ) -> AgentHarnessFailureDetail {
         let code = match self.kind {
             CodexErrorKind::ContextWindowExceeded => "contextWindowExceeded",
             CodexErrorKind::UsageLimitExceeded
@@ -396,7 +400,8 @@ impl CodexErrorInfo {
             } else {
                 CanonicalHarnessFailure::ModelError
             },
-            diagnostic: HarnessFailureDiagnostic::from_code(code, self.http_status_code),
+            diagnostic: HarnessFailureDiagnostic::from_code(code, self.http_status_code)
+                .with_limit_reset(latest_limit_reset),
         }
     }
 }
@@ -456,6 +461,7 @@ pub(super) struct CodexAppServerV1Parser {
     interrupt_requested: bool,
     retry_active: bool,
     native_error: Option<NativeErrorObservation>,
+    latest_limit_reset: Option<u64>,
     truncated_provider_stream_seen: bool,
     pending_result_candidate: Option<Arc<Value>>,
     accepted_result: Option<CapturedJson>,
@@ -532,6 +538,7 @@ impl CodexAppServerV1Parser {
             interrupt_requested: false,
             retry_active: false,
             native_error: None,
+            latest_limit_reset: None,
             truncated_provider_stream_seen: false,
             pending_result_candidate: None,
             accepted_result: None,
@@ -1247,6 +1254,22 @@ impl CodexAppServerV1Parser {
                     self.required_notification_params(object)?,
                     value,
                 );
+            }
+            "account/rateLimits/updated" => {
+                self.latest_limit_reset = value.pointer("/params/rateLimits").and_then(|limits| {
+                    ["primary", "secondary"]
+                        .into_iter()
+                        .filter_map(|name| {
+                            let window = limits.get(name)?;
+                            let used_percent = window.get("usedPercent")?.as_i64()?;
+                            if used_percent < 100 {
+                                return None;
+                            }
+                            u64::try_from(window.get("resetsAt")?.as_i64()?).ok()
+                        })
+                        .max()
+                });
+                self.observe_unrecognized(method, value);
             }
             _ => {
                 if required_object(object, "params")
@@ -2062,7 +2085,7 @@ impl CodexAppServerV1Parser {
             } else {
                 AgentHarnessFailureDetail::ModelError
             },
-            |info| info.failure_detail(truncated),
+            |info| info.failure_detail(truncated, self.latest_limit_reset),
         ))
     }
 

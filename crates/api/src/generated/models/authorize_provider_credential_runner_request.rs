@@ -21,7 +21,7 @@ pub struct AuthorizeProviderCredentialRunnerRequest {
     /// A runner registration of an organization the owner is an active member of; for a native credential, of the credential's organization.
     #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<String>,
-    /// The owner's personal runner pool.
+    /// The active runner pool to authorize.
     #[serde(rename = "runnerPoolId", skip_serializing_if = "Option::is_none")]
     pub runner_pool_id: Option<String>,
 }

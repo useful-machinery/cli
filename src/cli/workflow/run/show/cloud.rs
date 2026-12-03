@@ -9,9 +9,10 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use useful_api::{Publication, Run, RunFailure, RunRead, RunSlackMessage, RunTriggerDelivery};
+use useful_execution::CredentialFacts;
 
 use super::super::cloud::{failure_diagnostic, wire};
 use super::super::cloud_api::observation::{self, ObservationContext};
@@ -580,7 +581,7 @@ fn write_report(
     }
     write_claim(out, report, run)?;
     cloud_api::write_rejection(out, typed)?;
-    write_progress(out, &run["workflowProgress"])?;
+    write_progress(out, run)?;
     write_exits(out, &run["exits"])?;
     write_controls(out, controls.0, controls.1)?;
     write_deliveries(out, deliveries.0, deliveries.1)?;
@@ -628,7 +629,8 @@ fn write_claim(out: &mut impl Write, report: &Report, run: &Value) -> io::Result
     Ok(())
 }
 
-fn write_progress(out: &mut impl Write, progress: &Value) -> io::Result<()> {
+fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
+    let progress = &run["workflowProgress"];
     if !progress.is_object() {
         return writeln!(out, "progress: none");
     }
@@ -645,9 +647,32 @@ fn write_progress(out: &mut impl Write, progress: &Value) -> io::Result<()> {
         write!(out, " · running")?;
     }
     writeln!(out, " · reported {}", field(progress, "reportedAt"))?;
+    let release = &wait["release"];
+    if release.is_object() {
+        write!(
+            out,
+            "release: another runner resumes from {}",
+            field(release, "resumesFrom")
+        )?;
+        if let Some(step) = release["handBackResumesFrom"].as_str() {
+            write!(out, " · on hand-back from {}", text(step))?;
+        }
+        writeln!(out)?;
+    }
     write_failed_stage(out, wait)?;
     if wait["kind"] == "answer" {
         write_questions(out, &wait["questions"])?;
+    }
+    if wait["kind"] == "credential"
+        && let Ok(facts) = CredentialFacts::deserialize(&wait["credential"])
+    {
+        cloud_api::write_credential_wait(
+            out,
+            &facts,
+            run["actor"]["requesterPrincipalId"].as_str(),
+            run["id"].as_str().unwrap_or("RUN"),
+            false,
+        )?;
     }
     Ok(())
 }

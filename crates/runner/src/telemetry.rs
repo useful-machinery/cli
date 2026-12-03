@@ -65,11 +65,6 @@ pub(crate) mod attribute {
     pub(crate) const EFFECT_ACKNOWLEDGEMENTS_CONFIRMED: &str =
         "um.runner.effect_acknowledgements_confirmed";
     pub(crate) const EFFECT_ID: &str = "um.effect.id";
-    pub(crate) const LEASE_DISPOSITION: &str = "um.lease.disposition";
-    pub(crate) const LEASE_DECISION_DELAY_MS: &str = "um.lease.decision_delay_ms";
-    pub(crate) const LEASE_CANCELLATION_HEADROOM_MS: &str = "um.lease.cancellation_headroom_ms";
-    pub(crate) const LEASE_REQUEST_AGE_MS: &str = "um.lease.request_age_ms";
-    pub(crate) const LEASE_LOSS_REASON: &str = "um.lease.loss_reason";
     pub(crate) const EFFECTS_RECEIVED: &str = "um.runner.effects_received";
     pub(crate) const ERROR_TYPE: &str = "error.type";
     pub(crate) const FAILURE_KIND: &str = "um.connection.failure_kind";
@@ -154,7 +149,6 @@ pub(crate) mod attribute {
     pub(crate) const PROTOCOL_EVENT: &str = "um.protocol.event";
     pub(crate) const PROTOCOL_FRAME_KIND: &str = "um.protocol.frame_kind";
     pub(crate) const PROTOCOL_FRAME_TYPE: &str = "um.protocol.frame_type";
-    pub(crate) const PROTOCOL_LEASE_SEQUENCE: &str = "um.protocol.lease_sequence";
     pub(crate) const PROTOCOL_MESSAGE_ID: &str = "um.protocol.message_id";
     pub(crate) const PROTOCOL_ORDER: &str = "um.protocol.order";
     pub(crate) const PROTOCOL_PAYLOAD_VERSION: &str = "um.protocol.payload_version";

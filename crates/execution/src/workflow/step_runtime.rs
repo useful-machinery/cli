@@ -18,15 +18,17 @@ use crate::disk_space::{StepFence, StepPass};
 use crate::process::start_in_new_session;
 
 use super::admission::{
-    AdmittedWorkflow, CancellationReason, CancellationSource, EnvironmentSnapshot, ResolvedInput,
-    ResolvedInputs, StepCredentialObservation, StepCredentialRequest,
+    AdmittedWorkflow, CancellationReason, CancellationSource, EnvironmentSnapshot,
+    FailedStepCredential, ResolvedInput, ResolvedInputs, ResolvedStepEnvironment,
+    StepCredentialIdentity, StepCredentialLeases, StepCredentialObservation, StepCredentialOutcome,
+    StepCredentialRequest, WorkflowExecutionContract,
 };
 use super::agent::dispatch::AgentInvocationDispatcher;
 use super::agent::{
     AgentFailure, AgentFailureCause, AgentInvocation, AgentInvocationIdentity,
     AgentObservationEnvelope, AgentObservationSink, AgentOutcome, AgentProcessControl,
-    AgentStartReceiveError, CompletedAgentInvocation, WorkflowRunId, agent_start_channel,
-    failed_agent_outcome,
+    AgentStartReceiveError, CompletedAgentInvocation, CredentialFailure, WorkflowRunId,
+    agent_start_channel, failed_agent_outcome,
 };
 use super::agent_diagnostics::AgentDiagnosticSessionStore;
 use super::agent_input::{
@@ -69,7 +71,7 @@ use super::recovery::{
 use super::runtime::{
     Action, ActionId, ActionInput, ChildEnding, ChildInterruption, FOR_EACH_INPUT, FailurePhase,
     ProvisionalStepResources, RecoveryDecision, RecoveryRoundNumber, RecoveryRoundRecord,
-    RequestedAction, later_step,
+    RequestedAction, TargetExecutionNumber, later_step,
 };
 use super::start_gate::{START_GATE_REREAD, StartGateReading, StepStartGate};
 use super::step_workspace::workspace_root;
@@ -238,6 +240,17 @@ pub enum StepFailureCause {
     Execution(StepExecutionFailure),
     OutputCapture(OutputCaptureFailure),
     RecoveryHandler(RecoveryHandlerFailure),
+}
+
+impl StepFailureCause {
+    pub(crate) fn credential_failure(&self) -> Option<CredentialFailure> {
+        match self {
+            Self::Execution(StepExecutionFailure::Agent(failure)) => {
+                failure.cause().credential_failure()
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The closed kind of a `StepFailureCause`, which telemetry reports without its
@@ -862,6 +875,7 @@ pub(crate) struct StepRuntime<
     children: ChildRuns<Children>,
     /// The gate a command or agent step waits at before it is prepared.
     start_gate: Option<Arc<dyn StepStartGate>>,
+    retried_credential_step: Option<String>,
     step_fence: Option<Arc<StepFence>>,
     clock: Clock,
     observer: Observer,
@@ -1036,6 +1050,7 @@ where
             agents,
             children: ChildRuns::Disabled,
             start_gate: None,
+            retried_credential_step: None,
             step_fence: None,
             clock,
             observer,
@@ -1065,6 +1080,7 @@ where
             agents: self.agents,
             children,
             start_gate: self.start_gate,
+            retried_credential_step: self.retried_credential_step,
             step_fence: self.step_fence,
             clock: self.clock,
             observer: self.observer,
@@ -1109,6 +1125,7 @@ where
         self.execute_registered_step(
             step,
             action,
+            TargetExecutionNumber::FIRST,
             BTreeMap::new(),
             ChosenSources::new(),
             cancellation,
@@ -1204,6 +1221,7 @@ where
         &self,
         step: String,
         action: ActionId,
+        execution_number: TargetExecutionNumber,
         inputs: BTreeMap<String, ActionInput<CapturedValue>>,
         input_sources: ChosenSources,
         mut cancellation: oneshot::Receiver<()>,
@@ -1238,17 +1256,19 @@ where
                     .await;
             }
         }
-        let _step_pass = if matches!(body, Some(StepBody::Command(_) | StepBody::Agent(_))) {
+        let gated = self.is_gated_step(&step);
+        let mut reported_start_hold = false;
+        let mut step_pass = if matches!(body, Some(StepBody::Command(_) | StepBody::Agent(_))) {
             // Finalizers need the step pass without waiting for a disk reading.
-            let gate = self.start_gate.as_ref().filter(|_| {
-                self.admitted
-                    .workflow()
-                    .definition
-                    .steps
-                    .contains_key(&step)
-            });
+            let gate = self.start_gate.as_ref().filter(|_| gated);
             match self
-                .wait_to_start(gate, &step, action, &mut cancellation)
+                .wait_to_start(
+                    gate,
+                    &step,
+                    action,
+                    &mut cancellation,
+                    &mut reported_start_hold,
+                )
                 .await
             {
                 StepStartWait::Ready(pass) => pass,
@@ -1257,14 +1277,64 @@ where
         } else {
             None
         };
+        let environment = if gated
+            && self.admitted.execution().has_step_credential_resolver()
+            && self.admitted.capacity().execution_contract == WorkflowExecutionContract::General
+            && execution_number == TargetExecutionNumber::FIRST
+        {
+            let Some(environment) = self
+                .wait_for_step_credentials(
+                    &step,
+                    action,
+                    &mut cancellation,
+                    &mut step_pass,
+                    &mut reported_start_hold,
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            Some(environment)
+        } else {
+            None
+        };
         let preparation_runtime = self.clone();
         let preparation_step = step.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            preparation_runtime.prepare_step(&preparation_step, action, &inputs, &input_sources)
+            let environment = environment.or_else(|| {
+                matches!(
+                    workflow_node(&preparation_runtime.admitted, &preparation_step)
+                        .map(StepBody::from),
+                    Some(StepBody::Command(_) | StepBody::Agent(_))
+                )
+                .then(|| {
+                    preparation_runtime
+                        .admitted
+                        .resolve_node_environment(&preparation_step, false)
+                        .0
+                })
+            });
+            let (environment, mut leases) = environment
+                .map_or((None, StepCredentialLeases::default()), |resolved| {
+                    (Some(resolved.environment), resolved.leases)
+                });
+            match preparation_runtime.prepare_step(
+                &preparation_step,
+                action,
+                &inputs,
+                &input_sources,
+                environment,
+            ) {
+                Ok(prepared) => Ok((prepared, leases)),
+                Err(failure) => {
+                    leases.release_blocking();
+                    Err(failure)
+                }
+            }
         })
         .await
         .unwrap_or(Err(StepStartFailure::PreparationTaskUnavailable));
-        let prepared = match prepared {
+        let (prepared, mut leases) = match prepared {
             Ok(prepared) => prepared,
             Err(failure) => return self.settle_start_failure(step, action, failure).await,
         };
@@ -1273,28 +1343,32 @@ where
             BeginLaunch::Launch => {}
             BeginLaunch::Cancelled(cancellation) => {
                 drop(prepared);
+                leases.release(None).await;
                 return self.quiesce_unlaunched(action, cancellation).await;
             }
             BeginLaunch::Gone => {
                 drop(prepared);
+                leases.release(None).await;
                 return Ok(());
             }
         }
 
-        match prepared.body {
+        let result = match prepared.body {
             PreparedStepBody::Command(command) => {
-                self.execute_prepared_command(step, action, command, cancellation)
+                self.execute_prepared_command(step, action, command, &mut leases, cancellation)
                     .await
             }
             PreparedStepBody::Agent(agent) => {
-                self.execute_prepared_agent(step, action, *agent, cancellation)
+                self.execute_prepared_agent(step, action, *agent, &mut leases, cancellation)
                     .await
             }
             PreparedStepBody::Workflow(child) => {
                 self.execute_prepared_child(step, action, child, cancellation)
                     .await
             }
-        }
+        };
+        leases.release(None).await;
+        result
     }
 
     // The withdrawal's cancellation reaches the step it was requested before as it reaches
@@ -1327,6 +1401,17 @@ where
         }
     }
 
+    // The start gate stands only before a command or agent step of the workflow's own steps:
+    // a finalizer is not one of them, a recovery handler never reaches the driver's start
+    // path, and a `workflow` step's child holds its own steps.
+    fn is_gated_step(&self, step: &str) -> bool {
+        self.admitted.workflow().definition.steps.contains_key(step)
+            && matches!(
+                workflow_node(&self.admitted, step).map(StepBody::from),
+                Some(StepBody::Command(_) | StepBody::Agent(_))
+            )
+    }
+
     // An open disk gate permits trying the pass. After waiting for reclaim, read the gate
     // again before trying the pass: the disk could have gone low while the step waited.
     async fn wait_to_start(
@@ -1335,8 +1420,8 @@ where
         step: &str,
         action: ActionId,
         cancellation: &mut oneshot::Receiver<()>,
+        reported: &mut bool,
     ) -> StepStartWait<'_> {
-        let mut reported = false;
         loop {
             let reading = if let Some(gate) = gate {
                 let gate = Arc::clone(gate);
@@ -1356,8 +1441,8 @@ where
                     available_bytes,
                     minimum_free_bytes,
                 } => {
-                    if !reported {
-                        reported = true;
+                    if !*reported {
+                        *reported = true;
                         self.observer
                             .observe(ExecutionObservation::StartHeld(StartHeldObservation {
                                 step: step.to_owned(),
@@ -1398,6 +1483,140 @@ where
         }
     }
 
+    /// Waits one `START_GATE_REREAD` of the runtime's clock; answers whether the
+    /// start's wake fired first.
+    async fn wait_to_reread_start(&self, cancellation: &mut oneshot::Receiver<()>) -> bool {
+        let reread_at = self.clock.clone().now() + START_GATE_REREAD;
+        tokio::select! {
+            biased;
+            _ = cancellation => true,
+            () = self.clock.wait_until(reread_at) => false,
+        }
+    }
+
+    // Resolve before materializing inputs or launching a process. An unanswered credential
+    // leaves the step starting and releases its pass so reclaim can run between polls.
+    async fn wait_for_step_credentials<'a>(
+        &'a self,
+        step: &str,
+        action: ActionId,
+        cancellation: &mut oneshot::Receiver<()>,
+        step_pass: &mut Option<StepPass<'a>>,
+        reported_start_hold: &mut bool,
+    ) -> Result<Option<ResolvedStepEnvironment>, StepRuntimeError> {
+        let retrying_credential_wait = self.retried_credential_step.as_deref() == Some(step);
+        loop {
+            let admitted = self.admitted.clone();
+            let reading_step = step.to_owned();
+            let reading = tokio::select! {
+                biased;
+                _ = &mut *cancellation => {
+                    self.withdraw_woken(step.to_owned(), action).await?;
+                    return Ok(None);
+                }
+                reading = tokio::task::spawn_blocking(move || {
+                    admitted.resolve_node_environment(&reading_step, retrying_credential_wait)
+                }) => reading,
+            };
+            let (mut environment, outcomes) = match reading {
+                Ok(reading) => reading,
+                Err(_) => {
+                    self.settle_start_failure(
+                        step.to_owned(),
+                        action,
+                        StepStartFailure::PreparationTaskUnavailable,
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+            };
+            let unmet = outcomes
+                .iter()
+                .find_map(|(&provider, &outcome)| match outcome {
+                    StepCredentialOutcome::Unmet { reason, resets_at } => {
+                        Some((provider, CredentialFailure { reason, resets_at }))
+                    }
+                    _ => None,
+                });
+            if let Some((provider, failure)) = unmet {
+                let stopped = self
+                    .settle_credential_wait(step, action, provider, failure)
+                    .await;
+                if matches!(&stopped, Ok(false)) {
+                    return Ok(Some(environment));
+                }
+                environment.leases.release(None).await;
+                return stopped.map(|_| None);
+            }
+            if !outcomes
+                .values()
+                .any(|outcome| *outcome == StepCredentialOutcome::Unanswered)
+            {
+                return Ok(Some(environment));
+            }
+            environment.leases.release(None).await;
+            drop(step_pass.take());
+            if self.wait_to_reread_start(cancellation).await {
+                self.withdraw_woken(step.to_owned(), action).await?;
+                return Ok(None);
+            }
+            *step_pass = match self
+                .wait_to_start(
+                    self.start_gate.as_ref(),
+                    step,
+                    action,
+                    cancellation,
+                    reported_start_hold,
+                )
+                .await
+            {
+                StepStartWait::Ready(pass) => pass,
+                StepStartWait::Woken => {
+                    self.withdraw_woken(step.to_owned(), action).await?;
+                    return Ok(None);
+                }
+            };
+        }
+    }
+
+    // A rejected occurrence leaves the start registered. A different ending may already
+    // have won, or the step may have been cancelled while credentials were being resolved.
+    async fn settle_credential_wait(
+        &self,
+        step: &str,
+        action: ActionId,
+        provider: IntegrationProvider,
+        failure: CredentialFailure,
+    ) -> Result<bool, StepRuntimeError> {
+        match self.with_work(|work| work.completion_status(action)) {
+            CompletionClaim::Lifecycle => {}
+            CompletionClaim::Cancelled(cancellation) => {
+                self.quiesce_unlaunched(action, cancellation).await?;
+                return Ok(true);
+            }
+            CompletionClaim::Gone => return Ok(true),
+        }
+        let occurrence = DriverOccurrence::credential_wait_entered(
+            step.to_owned(),
+            action,
+            provider,
+            failure.reason,
+            failure.resets_at,
+        );
+        match self.occurrences.send_acknowledged(occurrence).await {
+            Ok(DriverOccurrenceAcceptance::Accepted(finalization)) => {
+                self.with_work(|work| work.abandon(action));
+                finalization.finalize();
+                Ok(true)
+            }
+            Ok(DriverOccurrenceAcceptance::Rejected(finalization)) => {
+                finalization.finalize();
+                Ok(false)
+            }
+            Err(_) => Err(StepRuntimeError::OccurrenceReceiverClosed),
+        }
+    }
+
     // Keep recovery preparation separate from ordinary DAG input preparation: sharing this
     // lifecycle-shaped code would make graph inputs representable at the handler boundary.
     async fn execute_recovery_handler(
@@ -1410,7 +1629,7 @@ where
     ) -> Result<(), StepRuntimeError> {
         self.diagnostics.mark_recovery_handler(&step, action);
         let _step_pass = match self
-            .wait_to_start(None, &step, action, &mut cancellation)
+            .wait_to_start(None, &step, action, &mut cancellation, &mut false)
             .await
         {
             StepStartWait::Ready(pass) => pass,
@@ -1436,7 +1655,7 @@ where
         })
         .await
         .unwrap_or(Err(RecoveryHandlerFailure::ContextUnavailable));
-        let prepared = match prepared {
+        let (prepared, mut leases) = match prepared {
             Ok(prepared) => prepared,
             Err(failure) => {
                 return self
@@ -1449,24 +1668,35 @@ where
             BeginLaunch::Launch => {}
             BeginLaunch::Cancelled(cancellation) => {
                 drop(prepared);
+                leases.release(None).await;
                 return self.quiesce_unlaunched(action, cancellation).await;
             }
             BeginLaunch::Gone => {
                 drop(prepared);
+                leases.release(None).await;
                 return Ok(());
             }
         }
 
-        match prepared {
-            PreparedRecoveryHandler::Command { command, context } => {
-                self.execute_recovery_command(step, round, action, command, context, cancellation)
+        let result = match prepared {
+            PreparedRecoveryHandler::Command(command) => {
+                self.execute_recovery_command(
+                    step,
+                    round,
+                    action,
+                    *command,
+                    &mut leases,
+                    cancellation,
+                )
+                .await
+            }
+            PreparedRecoveryHandler::Agent(agent) => {
+                self.execute_recovery_agent(step, round, action, *agent, &mut leases, cancellation)
                     .await
             }
-            PreparedRecoveryHandler::Agent { agent, context } => {
-                self.execute_recovery_agent(step, round, action, *agent, context, cancellation)
-                    .await
-            }
-        }
+        };
+        leases.release(None).await;
+        result
     }
 
     fn prepare_recovery_handler(
@@ -1475,20 +1705,23 @@ where
         round: RecoveryRoundNumber,
         action: ActionId,
         history: &[RecoveryRoundRecord<StepFailureCause>],
-    ) -> Result<PreparedRecoveryHandler, RecoveryHandlerFailure> {
+    ) -> Result<(PreparedRecoveryHandler, StepCredentialLeases), RecoveryHandlerFailure> {
         let staging = RecoveryStaging::create(self.admitted.execution().root())?;
         let context =
             staging.materialize(&self.admitted, step, round, history, &self.diagnostics)?;
         let handler = recovery_definition(&self.admitted, step)
             .and_then(|recovery| recovery.handler.as_ref())
             .ok_or(RecoveryHandlerFailure::HandlerUnavailable)?;
-        match handler {
+        let ResolvedStepEnvironment {
+            environment,
+            mut leases,
+        } = self.admitted.recovery_handler_environment(step);
+        let prepared = (|| match handler {
             ValidatedRecoveryHandler::Command { argv, cwd, .. } => {
                 let cwd = recovery_handler_cwd(&self.admitted, step, cwd.as_deref())
                     .map_err(|()| RecoveryHandlerFailure::HandlerUnavailable)?;
                 let cwd = resolve_step_working_directory(&self.admitted, step, cwd)
                     .map_err(|_| RecoveryHandlerFailure::WorkingDirectoryUnavailable)?;
-                let environment = self.admitted.recovery_handler_environment(step);
                 let mut command = prepare_command(argv, cwd, environment.clone())
                     .map_err(|_| RecoveryHandlerFailure::CommandPreparationFailed)?;
                 command.environment = environment
@@ -1500,7 +1733,12 @@ where
                         RECOVERY_RESULT_VARIABLE.into(),
                         context.result_path().as_os_str().to_owned(),
                     );
-                Ok(PreparedRecoveryHandler::Command { command, context })
+                Ok(PreparedRecoveryHandler::Command(Box::new(
+                    PreparedRecovery {
+                        body: command,
+                        context,
+                    },
+                )))
             }
             ValidatedRecoveryHandler::Agent { .. } => {
                 let AgentExecution::Enabled {
@@ -1521,6 +1759,7 @@ where
                     identity,
                     step,
                     context.context_path(),
+                    environment,
                     self.admitted.execution().cancellation().source().clone(),
                     self.process_guards.clone(),
                     accounting,
@@ -1545,10 +1784,17 @@ where
                     }
                     RecoveryHandlerFailure::AgentInputFailed
                 })?;
-                Ok(PreparedRecoveryHandler::Agent {
-                    agent: Box::new(agent),
+                Ok(PreparedRecoveryHandler::Agent(Box::new(PreparedRecovery {
+                    body: agent,
                     context,
-                })
+                })))
+            }
+        })();
+        match prepared {
+            Ok(prepared) => Ok((prepared, leases)),
+            Err(failure) => {
+                leases.release_blocking();
+                Err(failure)
             }
         }
     }
@@ -1637,10 +1883,14 @@ where
         step: String,
         round: RecoveryRoundNumber,
         action: ActionId,
-        command: PreparedCommand,
-        context: super::recovery::RecoveryInvocationStaging,
+        prepared: PreparedRecovery<PreparedCommand>,
+        leases: &mut StepCredentialLeases,
         mut cancellation: oneshot::Receiver<()>,
     ) -> Result<(), StepRuntimeError> {
+        let PreparedRecovery {
+            body: command,
+            context,
+        } = prepared;
         // Recovery commands always cross the authenticated child-guard boundary,
         // including source-neutral tests whose commit port has no durable guard store.
         let mut launched = match self
@@ -1649,6 +1899,7 @@ where
         {
             CommandLaunchBoundary::Launched(launched) => launched,
             CommandLaunchBoundary::Cancelled(cancellation) => {
+                leases.release(None).await;
                 drop(context);
                 return self.quiesce_unlaunched(action, cancellation).await;
             }
@@ -1657,6 +1908,7 @@ where
                 return Ok(());
             }
             CommandLaunchBoundary::Failed(failure) => {
+                leases.release(None).await;
                 drop(context);
                 return self
                     .settle_recovery_start_failure(
@@ -1671,6 +1923,7 @@ where
         let Some(process_group) = launched.process_group().cloned() else {
             let _ = launched.force_stop().await;
             launched.finish_resources(&self.clock).await;
+            leases.release(None).await;
             drop(context);
             return self
                 .settle_recovery_start_failure(
@@ -1693,7 +1946,7 @@ where
                     let _ = interrupt_authenticated_process_group(&group);
                 }
                 let result = self
-                    .cancel_launched(action, &mut launched, cancellation)
+                    .cancel_launched(action, &mut launched, leases, cancellation)
                     .await;
                 drop(context);
                 return result;
@@ -1714,7 +1967,7 @@ where
             }
             Ok(StartDelivery::Cancelled(cancellation)) => {
                 let result = self
-                    .cancel_launched(action, &mut launched, cancellation)
+                    .cancel_launched(action, &mut launched, leases, cancellation)
                     .await;
                 drop(context);
                 return result;
@@ -1740,7 +1993,7 @@ where
             && let Some(cancellation) = self.cancellation_for(action)
         {
             let result = self
-                .cancel_launched(action, &mut launched, cancellation)
+                .cancel_launched(action, &mut launched, leases, cancellation)
                 .await;
             drop(context);
             return result;
@@ -1768,6 +2021,7 @@ where
             }
         };
         launched.finish_resources(&self.clock).await;
+        leases.release(None).await;
         if context.release().is_err() {
             outcome = Err(RecoveryHandlerFailure::SettlementFailed);
         }
@@ -1782,10 +2036,14 @@ where
         step: String,
         round: RecoveryRoundNumber,
         action: ActionId,
-        agent: MaterializedAgentInvocation,
-        context: super::recovery::RecoveryInvocationStaging,
+        prepared: PreparedRecovery<MaterializedAgentInvocation>,
+        leases: &mut StepCredentialLeases,
         mut cancellation: oneshot::Receiver<()>,
     ) -> Result<(), StepRuntimeError> {
+        let PreparedRecovery {
+            body: agent,
+            context,
+        } = prepared;
         let process_control = agent.invocation().process_control().clone();
         match self.with_work(|work| work.record_agent_launch(action, process_control)) {
             RecordLaunch::Running => {}
@@ -1863,7 +2121,7 @@ where
             }
             AgentLifecycleBoundary::Terminal(outcome) => (false, outcome),
         };
-        self.observe_harness_login(requested_credential, login_variable, &outcome)
+        self.settle_harness_credentials(requested_credential, login_variable, &outcome, leases)
             .await;
         if matches!(outcome, AgentOutcome::Cancelled { .. })
             && self
@@ -1914,34 +2172,39 @@ where
             .await
     }
 
-    /// Report the outcome once to the resolver asked for the harness's credential.
-    /// When the resolver identifies an API key, skip native login tracking.
-    async fn observe_harness_login(
+    /// Reports the harness's answer once to the resolver asked for its credential, then
+    /// releases the step's leases with it. When the resolver identifies an API key, the
+    /// answer says nothing of a native login.
+    async fn settle_harness_credentials(
         &self,
         requested_credential: Option<(Arc<StepCredentialRequest>, IntegrationProvider)>,
         login_variable: Option<&'static str>,
         outcome: &AgentOutcome,
+        leases: &mut StepCredentialLeases,
     ) {
-        let execution = self.admitted.execution();
-        if let Some((request, provider)) = requested_credential
-            && execution
-                .observe_step_credentials(StepCredentialObservation {
-                    workflow_path: request.workflow_path.clone(),
-                    step: request.step.clone(),
-                    provider,
-                    outcome: outcome.step_credential_outcome(),
-                })
-                .await
-        {
-            return;
+        let mut native = login_variable.zip(outcome.harness_login_outcome());
+        if let Some((request, provider)) = requested_credential {
+            let identity = leases.identity(provider).cloned();
+            if matches!(identity, Some(StepCredentialIdentity::Key { .. })) {
+                native = None;
+            }
+            if let Some(answer) = outcome.api_key_outcome()
+                && self
+                    .admitted
+                    .execution()
+                    .observe_step_credentials(StepCredentialObservation {
+                        workflow_path: request.workflow_path.clone(),
+                        step: request.step.clone(),
+                        provider,
+                        identity,
+                        outcome: answer,
+                    })
+                    .await
+            {
+                native = None;
+            }
         }
-        if let (Some(observer), Some(variable), Some(answer)) = (
-            execution.harness_login_observer(),
-            login_variable,
-            outcome.harness_login_outcome(),
-        ) {
-            observer.observe(variable, answer);
-        }
+        leases.release(native).await;
     }
 
     async fn report_recovery_handler_started(
@@ -2043,6 +2306,7 @@ where
         step: String,
         action: ActionId,
         command: PreparedCommand,
+        leases: &mut StepCredentialLeases,
         mut cancellation: oneshot::Receiver<()>,
     ) -> Result<(), StepRuntimeError> {
         let mut launched = match self
@@ -2057,16 +2321,19 @@ where
         {
             CommandLaunchBoundary::Launched(launched) => launched,
             CommandLaunchBoundary::Cancelled(cancellation) => {
+                leases.release(None).await;
                 return self.quiesce_unlaunched(action, cancellation).await;
             }
             CommandLaunchBoundary::Gone => return Ok(()),
             CommandLaunchBoundary::Failed(failure) => {
+                leases.release(None).await;
                 return self.settle_start_failure(step, action, failure).await;
             }
         };
         let Some(process_group) = launched.process_group().cloned() else {
             let _ = launched.force_stop().await;
             launched.finish_resources(&self.clock).await;
+            leases.release(None).await;
             return self
                 .settle_start_failure(
                     step,
@@ -2086,7 +2353,7 @@ where
                     let _ = interrupt_authenticated_process_group(&group);
                 }
                 return self
-                    .cancel_launched(action, &mut launched, cancellation)
+                    .cancel_launched(action, &mut launched, leases, cancellation)
                     .await;
             }
             RecordLaunch::Gone => {
@@ -2105,7 +2372,7 @@ where
             }
             Ok(StartDelivery::Cancelled(cancellation)) => {
                 return self
-                    .cancel_launched(action, &mut launched, cancellation)
+                    .cancel_launched(action, &mut launched, leases, cancellation)
                     .await;
             }
             Ok(StartDelivery::Gone) => {
@@ -2127,11 +2394,11 @@ where
             && let Some(cancellation) = self.cancellation_for(action)
         {
             return self
-                .cancel_launched(action, &mut launched, cancellation)
+                .cancel_launched(action, &mut launched, leases, cancellation)
                 .await;
         }
 
-        self.settle_launched(step, action, &mut launched, waited)
+        self.settle_launched(step, action, &mut launched, waited, leases)
             .await
     }
 
@@ -2140,6 +2407,7 @@ where
         step: String,
         action: ActionId,
         agent: PreparedAgent,
+        leases: &mut StepCredentialLeases,
         mut cancellation: oneshot::Receiver<()>,
     ) -> Result<(), StepRuntimeError> {
         let process_control = agent.materialized.invocation().process_control().clone();
@@ -2186,7 +2454,7 @@ where
             result = &mut invocation_task => AgentLifecycleBoundary::Terminal(agent_task_outcome(result)),
         };
 
-        let (lifecycle_started, outcome) = match boundary {
+        let (lifecycle_started, mut outcome) = match boundary {
             AgentLifecycleBoundary::Started(Ok(())) => {
                 match self
                     .report_step_started(&step, action, &mut cancellation)
@@ -2222,7 +2490,19 @@ where
             }
             AgentLifecycleBoundary::Terminal(outcome) => (false, outcome),
         };
-        self.observe_harness_login(requested_credential, login_variable, &outcome)
+        if let AgentOutcome::Failed(failure) = &mut outcome
+            && failure.cause().credential_failure().is_some()
+            && let Some((_, provider)) = &requested_credential
+            && let Some(identity) = leases.identity(*provider)
+            && let Ok(failed_at) =
+                useful_support::utc_now().format(&time::format_description::well_known::Rfc3339)
+        {
+            failure.failed_credential = Some(Box::new(FailedStepCredential {
+                identity: identity.clone(),
+                failed_at,
+            }));
+        }
+        self.settle_harness_credentials(requested_credential, login_variable, &outcome, leases)
             .await;
 
         if matches!(outcome, AgentOutcome::Cancelled { .. }) {
@@ -2755,6 +3035,7 @@ where
         action: ActionId,
         launched: &mut LaunchedStepBody,
         waited: Option<Result<ExitStatus, ()>>,
+        leases: &mut StepCredentialLeases,
     ) -> Result<(), StepRuntimeError> {
         let waited = match waited {
             Some(result) => result,
@@ -2787,6 +3068,7 @@ where
         };
         let completion = self.claim_completion_occurrence(action, occurrence).await;
         launched.finish_resources(&self.clock).await;
+        leases.release(None).await;
         self.finalize_claimed_completion(action, completion?).await
     }
 
@@ -2794,6 +3076,7 @@ where
         &self,
         action: ActionId,
         launched: &mut LaunchedStepBody,
+        leases: &mut StepCredentialLeases,
         cancellation: CommandCancellation<Clock::Instant>,
     ) -> Result<(), StepRuntimeError> {
         if let Some(group) = self.with_work(|work| work.ensure_interrupt(action)) {
@@ -2816,6 +3099,7 @@ where
             }
         }
         launched.finish_resources(&self.clock).await;
+        leases.release(None).await;
         self.finish_cancellation(action, cancellation).await
     }
 
@@ -2870,6 +3154,7 @@ where
         action: ActionId,
         action_inputs: &BTreeMap<String, ActionInput<CapturedValue>>,
         input_sources: &ChosenSources,
+        environment: Option<EnvironmentSnapshot>,
     ) -> Result<PreparedStep, StepStartFailure> {
         let definition =
             workflow_node(&self.admitted, step).ok_or(StepStartFailure::StepUnavailable)?;
@@ -2904,7 +3189,7 @@ where
                 let mut prepared = prepare_command(
                     command.argv.as_slice(),
                     cwd,
-                    self.admitted.node_environment(step),
+                    environment.ok_or(StepStartFailure::StepUnavailable)?,
                 )?;
                 if command.inputs.keys().ne(action_inputs.keys()) {
                     return Err(StepStartFailure::InputsUnavailable);
@@ -2952,6 +3237,7 @@ where
                     &agent,
                     &upstream,
                     finalization_context,
+                    environment.ok_or(StepStartFailure::StepUnavailable)?,
                     self.admitted.execution().cancellation().source().clone(),
                     self.process_guards.clone(),
                     AgentExecutionObservationSink {
@@ -4246,7 +4532,7 @@ where
             match requested.action {
                 Action::StartStep {
                     step,
-                    execution_number: _,
+                    execution_number,
                     inputs,
                     input_sources,
                 } => {
@@ -4265,6 +4551,7 @@ where
                                 .execute_registered_step(
                                     step,
                                     requested.id,
+                                    execution_number,
                                     inputs,
                                     input_sources,
                                     cancellation,
@@ -4411,6 +4698,7 @@ pub struct WorkflowExecutionStart {
     seed: super::runtime::ExecutionSeed<CapturedValue>,
     finalization_identity: Option<(String, String)>,
     start_gate: Option<Arc<dyn StepStartGate>>,
+    retried_credential_step: Option<String>,
     step_fence: Option<Arc<StepFence>>,
 }
 
@@ -4428,6 +4716,7 @@ impl WorkflowExecutionStart {
             seed,
             finalization_identity: None,
             start_gate: None,
+            retried_credential_step: None,
             step_fence: None,
         }
     }
@@ -4441,6 +4730,12 @@ impl WorkflowExecutionStart {
     /// prepared.
     pub fn with_start_gate(mut self, start_gate: Arc<dyn StepStartGate>) -> Self {
         self.start_gate = Some(start_gate);
+        self
+    }
+
+    /// Marks the first start at the step continued by a credential wait's retry.
+    pub fn with_retried_credential_step(mut self, step: Option<String>) -> Self {
+        self.retried_credential_step = step;
         self
     }
 
@@ -4572,6 +4867,7 @@ where
         seed,
         finalization_identity,
         start_gate,
+        retried_credential_step,
         step_fence,
     } = start.into();
     if !artifacts.is_bound_to(admitted.execution()) {
@@ -4591,7 +4887,7 @@ where
     }
     let channel_capacity = admitted.execution().limits().maximum_parallel_steps();
     let (sender, receiver) = occurrence_channel(channel_capacity);
-    let actions = StepRuntime::with_observer(
+    let mut actions = StepRuntime::with_observer(
         admitted.clone(),
         artifacts.clone(),
         inputs.clone(),
@@ -4605,6 +4901,7 @@ where
     .with_children(children)
     .with_start_gate(start_gate)
     .with_step_fence(step_fence);
+    actions.retried_credential_step = retried_credential_step;
     let lifecycle = actions.clone();
     let result = Coordinator::new_seeded(admitted, receiver, clock, commits, actions, seed)
         .with_finalization_identity(finalization_identity)
@@ -4763,14 +5060,13 @@ fn completed_agent_outputs(
 }
 
 enum PreparedRecoveryHandler {
-    Command {
-        command: PreparedCommand,
-        context: super::recovery::RecoveryInvocationStaging,
-    },
-    Agent {
-        agent: Box<MaterializedAgentInvocation>,
-        context: super::recovery::RecoveryInvocationStaging,
-    },
+    Command(Box<PreparedRecovery<PreparedCommand>>),
+    Agent(Box<PreparedRecovery<MaterializedAgentInvocation>>),
+}
+
+struct PreparedRecovery<T> {
+    body: T,
+    context: super::recovery::RecoveryInvocationStaging,
 }
 
 struct PreparedStep {
@@ -5074,7 +5370,11 @@ impl PreparedCommand {
         let step = parameters.step.clone();
         let invocation = parameters.invocation;
         let mut launched = self
-            .launch::<Deadline, _>(parameters, cancellation)
+            .launch::<Deadline, _>(
+                parameters,
+                process_guards.children_lock_path(),
+                cancellation,
+            )
             .map_err(BlockingCommandLaunchFailure::before_launch)?;
         let process_group = match launched.process_group().cloned() {
             Some(process_group) => process_group,
@@ -5123,6 +5423,7 @@ impl PreparedCommand {
     fn launch<Deadline, Observer>(
         self,
         parameters: CommandLaunchParameters<Observer>,
+        children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
     ) -> Result<LaunchedStepBody, StepStartFailure>
     where
@@ -5163,6 +5464,7 @@ impl PreparedCommand {
                     &program,
                     &arguments,
                     &environment,
+                    children_lock_path,
                     cancellation,
                     |command| {
                         cwd.bind_command(command);
@@ -5460,7 +5762,13 @@ pub(super) fn resolve_step_working_directory(
     declared_cwd: Option<&str>,
 ) -> Result<AdmittedWorkingDirectory, WorkingDirectoryFailure> {
     let step = workflow_node(admitted, node).ok_or(WorkingDirectoryFailure::Unavailable)?;
-    workspace_root(admitted, &step.common().workspace)?
+    let workspace = workspace_root(admitted, &step.common().workspace)?;
+    if super::admission::has_git_output(step)
+        && !workspace.is_same_directory(admitted.execution().root_identity())
+    {
+        return Err(WorkingDirectoryFailure::ExecutionRootRebound);
+    }
+    workspace
         .select_working_directory(declared_cwd)
         .map_err(WorkingDirectoryFailure::from)
 }

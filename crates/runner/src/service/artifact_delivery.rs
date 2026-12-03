@@ -1782,7 +1782,6 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_start_failures_retain_the_local_cause_without_payloads() {
-        use super::super::assignment::MAXIMUM_SERVICE_OBSERVATIONS;
         for (failure, code) in [
             (OutboxFailure::Encoding, "outbox_encoding"),
             (OutboxFailure::Capacity, "outbox_capacity"),
@@ -1796,11 +1795,7 @@ mod tests {
             match failure {
                 OutboxFailure::Encoding => spec.sha256 = "not-a-digest".to_owned(),
                 OutboxFailure::Sequence => broker.lock().next_id = u64::MAX,
-                OutboxFailure::Capacity => {
-                    for _ in 0..MAXIMUM_SERVICE_OBSERVATIONS {
-                        outbox.enqueue(register_observation(1, &spec)).unwrap();
-                    }
-                }
+                OutboxFailure::Capacity => outbox.block_writes(),
             }
             assert_eq!(broker.start(spec).unwrap_err(), failure);
             assert!(broker.lock().deliveries.is_empty());

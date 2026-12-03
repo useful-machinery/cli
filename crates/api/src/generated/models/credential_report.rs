@@ -30,6 +30,9 @@ pub struct CredentialReport {
     /// When the runner says that last use was, as the runner's clock stated it, to the microsecond; omitted when the runner stated no last use or no time for it.
     #[serde(rename = "lastUseAt", skip_serializing_if = "Option::is_none")]
     pub last_use_at: Option<String>,
+    /// The reset time the runner reported for an `exhausted` last use, when known.
+    #[serde(rename = "resetsAt", skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
     /// When Cloud recorded the report.
     #[serde(rename = "reportedAt")]
     pub reported_at: String,
@@ -43,6 +46,7 @@ impl CredentialReport {
             generation: None,
             last_use: None,
             last_use_at: None,
+            resets_at: None,
             reported_at,
         }
     }
@@ -80,6 +84,8 @@ pub enum LastUse {
     CredentialReportLastUseAccepted,
     #[serde(rename = "refused")]
     CredentialReportLastUseRefused,
+    #[serde(rename = "exhausted")]
+    CredentialReportLastUseExhausted,
 }
 
 impl Default for LastUse {

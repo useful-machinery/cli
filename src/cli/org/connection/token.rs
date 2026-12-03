@@ -1,24 +1,31 @@
-//! The organization's token of a token service, as `useful org credential` acts on it:
-//! connected and reconnected through `integration_token`, shown and listed with who connected
-//! it named from the organization's directory, authorized for a runner of the organization,
-//! alone or with every token credential of the organization, and disconnected. Each is read and sent
+//! The organization's token of a token service and its secrets, as `useful org credential` acts
+//! on them, and the fall-through to its OAuth credential for a name that is no token it holds: connected and reconnected through `integration_token`, shown and listed with who
+//! connected each named from the organization's directory, authorized for a runner of the
+//! organization, alone or with every token credential and secret of the organization, and
+//! disconnected. Each is read and sent
 //! under the member's session, which Cloud admits for an owner alone; a service API key
 //! reaches none of them.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 
 use anyhow::{Context as _, anyhow};
 use useful_api::{
-    HttpTransportPolicy, IntegrationToken, IntegrationTokenOwner, MemberGrantApi,
-    MemberGrantFailure, ServedTokenService,
+    CredentialAuthorizationTarget, HttpTransportPolicy, IntegrationToken, IntegrationTokenKind,
+    IntegrationTokenName, IntegrationTokenOwner, MemberGrant, MemberGrantApi, MemberGrantFailure,
+    RunnerPool, ServedTokenService,
 };
 use useful_human_auth::Deployment;
 
-use super::list::Provider;
-use crate::cli::account::grant::confirmation::{self, TOKEN_DEAUTHORIZE, TOKEN_REVOKE};
+use super::authorize::{Leaf, POOL_AUTHORIZE, POOL_TOKEN_DEAUTHORIZE, named_pool};
+use super::oauth::{self, AuthorizationChange};
+use crate::cli::account::grant::authorization::{EndedTarget, Holder, write_deauthorized};
+use crate::cli::account::grant::confirmation::{
+    self, SECRET_DEAUTHORIZE, SECRET_REVOKE, Stated, TOKEN_DEAUTHORIZE, TOKEN_REVOKE,
+};
 use crate::cli::account::grant::output::{self as grant_output, Family};
 use crate::cli::account::grant::{Subject, authorize, deauthorize, replayed, runner_choice};
-use crate::cli::integration_token::{self, ListedToken, Tokens};
+use crate::cli::integration_token::{self, ListedToken, SecretTarget, Tokens};
 use crate::cli::{
     ApiFailureReport, CommandFailure, CommandResult, PrincipalAuthenticationArgs,
     PrincipalAuthenticationKind, with_human_session_api,
@@ -36,8 +43,33 @@ pub(super) const ORG_TOKEN_AUTHORIZE: &[&str] = &[
      organization's token",
 ];
 
+/// Who can use the organization's secret once a runner is authorized for it.
+pub(super) const ORG_SECRET_AUTHORIZE: &[&str] = &[
+    "an eligible run of the organization on the runner can be issued the secret when a workflow \
+     requires its key with side org or any",
+    "only steps in a workflow requiring the key receive the organization's secret",
+];
+
+/// What a leaf names of the organization's stored credentials: its token of a token service, or
+/// one of its secrets.
+#[derive(Clone, Debug)]
+pub(super) enum Stored {
+    Service(String),
+    Secret(SecretTarget),
+}
+
+impl Stored {
+    /// How a command line names it.
+    pub(super) fn argument(&self) -> String {
+        match self {
+            Self::Service(service) => service.clone(),
+            Self::Secret(secret) => secret.argument(),
+        }
+    }
+}
+
 /// Refuses a service API key for what only a member's session reaches: the organization's
-/// tokens and its connection authorizations, exit 2 before any request.
+/// tokens, its secrets and its connection authorizations, exit 2 before any request.
 pub(super) fn member_session(
     authentication: &PrincipalAuthenticationArgs,
     what: &str,
@@ -46,10 +78,9 @@ pub(super) fn member_session(
         PrincipalAuthenticationKind::HumanSession => Ok(()),
         PrincipalAuthenticationKind::ServiceApiKey => Err(CommandFailure::with_exit_code(
             anyhow!(
-                "--api-key-file does not apply to {what}\n\nThe organization's token credentials and \
-                 integration authorizations are managed by an owner's own session: a service API \
-                 key reaches neither. Name an integration, or run the command without \
-                 --api-key-file."
+                "--api-key-file does not apply to {what}\n\nUse your own human session to manage the \
+                 organization's OAuth credentials, token credentials, secrets and integration \
+                 authorizations. Run the command without --api-key-file."
             ),
             ExitCode::UsageError,
         )),
@@ -66,6 +97,12 @@ pub(super) struct OrgTokens<'a> {
     pub(super) organization: &'a str,
 }
 
+pub(super) enum TokenLookup {
+    Held(Box<IntegrationToken>),
+    Missing,
+    NotServed,
+}
+
 impl OrgTokens<'_> {
     fn owner(&self) -> IntegrationTokenOwner<'_> {
         IntegrationTokenOwner::Organization(self.organization)
@@ -79,7 +116,68 @@ impl OrgTokens<'_> {
     /// owner's refusal, a token stored meanwhile, a service the organization holds no token
     /// of and the refusals that name the token's authorizations, each with a remedy that
     /// names the organization; any other as a grant's.
-    pub(super) fn report(&self, failure: &MemberGrantFailure, service: &str) -> ApiFailureReport {
+    pub(super) fn report(&self, failure: &MemberGrantFailure, target: &Stored) -> ApiFailureReport {
+        match target {
+            Stored::Service(service) => self.token_report(failure, service),
+            Stored::Secret(secret) => self.secret_report(failure, secret),
+        }
+    }
+
+    /// [`Self::report`] for a secret.
+    fn secret_report(
+        &self,
+        failure: &MemberGrantFailure,
+        target: &SecretTarget,
+    ) -> ApiFailureReport {
+        let org = self.organization;
+        let argument = target.argument();
+        let refused = |outcome, summary: String, remedy: String| {
+            ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
+        };
+        let shown =
+            format!("Show the secret's authorizations:\n  {GROUP} show {argument} --org {org}");
+        match failure {
+            MemberGrantFailure::Forbidden => ApiFailureReport::new(
+                "forbidden",
+                format!("! Only an owner of the organization {org} can manage its secrets."),
+                format!(
+                    "Ask an owner of {org} to connect it, or connect your own:\n  \
+                     useful account credential connect --secret KEY"
+                ),
+                OutcomeClass::Forbidden,
+            ),
+            MemberGrantFailure::IntegrationTokenNotFound => refused(
+                "credential_not_found",
+                format!("error: the organization {org} holds no secret named by {argument}"),
+                format!(
+                    "List the organization's secrets:\n  \
+                     {GROUP} list --org {org}"
+                ),
+            ),
+            MemberGrantFailure::IntegrationTokenExists => refused(
+                "credential_exists",
+                format!("error: the secret {argument} was connected while this command ran"),
+                format!(
+                    "Store the next version of the organization's secret instead:\n  \
+                     {GROUP} reconnect {argument} --org {org}"
+                ),
+            ),
+            MemberGrantFailure::IntegrationTokenAlreadyAuthorized => refused(
+                "already_authorized",
+                "error: this secret is already authorized for that runner".to_owned(),
+                shown,
+            ),
+            MemberGrantFailure::IntegrationTokenAuthorizationNotFound => refused(
+                "authorization_not_found",
+                "error: that runner holds no authorization of this secret".to_owned(),
+                shown,
+            ),
+            _ => grant_output::secret_report(self.api_url(), failure),
+        }
+    }
+
+    /// [`Self::report`] for the token of `service`.
+    fn token_report(&self, failure: &MemberGrantFailure, service: &str) -> ApiFailureReport {
         let org = self.organization;
         let refused = |outcome, summary: String, remedy: String| {
             ApiFailureReport::new(outcome, summary, remedy, OutcomeClass::GeneralFailure)
@@ -115,65 +213,125 @@ impl OrgTokens<'_> {
                      {GROUP} reconnect {service} --org {org}"
                 ),
             ),
+            MemberGrantFailure::RunnerPoolNotFound => refused(
+                "runner_pool_not_found",
+                format!("error: runner pool not found in the organization {org}"),
+                format!("List the organization's pools:\n  useful runner pool list --org {org}"),
+            ),
             MemberGrantFailure::IntegrationTokenAlreadyAuthorized => refused(
                 "already_authorized",
-                "error: this token credential is already authorized for that runner".to_owned(),
+                "error: this token credential is already authorized for the selected runner or pool".to_owned(),
                 shown,
             ),
             MemberGrantFailure::IntegrationTokenAuthorizationNotFound => refused(
                 "authorization_not_found",
-                "error: that runner holds no authorization of this token credential".to_owned(),
+                "error: there is no authorization of this token credential for the selected runner or pool".to_owned(),
                 shown,
             ),
             _ => grant_output::report(self.api_url(), failure),
         }
     }
 
-    /// The organization's token of `service`, which `leaf` acts on, or the exit status of the
-    /// refusal reported in its place. The providers the deployment serves are read first: a name
-    /// that is no token service it serves is a usage error, exit 2, naming the three providers
-    /// and the token services, with no token read. A service the organization holds no token of
-    /// is `credential_not_found`, whose remedy for `reconnect`, which makes no token, is `connect`.
-    fn find(
+    /// What `leaf` acts on, or the exit status of the refusal reported in its place: one of the
+    /// organization's secrets, or, for a name, its token of that service and, failing that, its
+    /// OAuth credential at that provider.
+    fn find(&self, target: &Stored, leaf: &str) -> anyhow::Result<Result<Subject, ExitCode>> {
+        match target {
+            Stored::Service(service) => self.find_credential(service),
+            Stored::Secret(secret) => Ok(self
+                .find_secret(secret, leaf)?
+                .map(|token| Subject::Token(Box::new(token)))),
+        }
+    }
+
+    /// The organization token comes first. A miss falls through to the OAuth credential list.
+    fn find_credential(&self, service: &str) -> anyhow::Result<Result<Subject, ExitCode>> {
+        match self.lookup(service)? {
+            Ok(TokenLookup::Held(token)) => return Ok(Ok(Subject::Token(token))),
+            Ok(TokenLookup::Missing | TokenLookup::NotServed) => {}
+            Err(failure) => {
+                return self
+                    .token_report(&failure, service)
+                    .write(self.api_url(), self.json)
+                    .map(Err);
+            }
+        }
+        let credential =
+            with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
+                oauth::held(api, self.organization, service)
+            })?;
+        match credential {
+            Ok(Some(credential)) => Ok(Ok(Subject::Grant(Box::new(credential)))),
+            Ok(None) => oauth::not_held(self.organization, service)
+                .write(self.api_url(), self.json)
+                .map(Err),
+            Err(failure) => self.oauth().refuse(service, &failure).map(Err),
+        }
+    }
+
+    fn oauth(&self) -> oauth::Management<'_> {
+        oauth::Management {
+            deployment: self.deployment,
+            policy: self.policy,
+            json: self.json,
+            organization: self.organization,
+        }
+    }
+
+    /// Looks for a token without reporting a miss. A served token service is read as before.
+    pub(super) fn lookup(
         &self,
         service: &str,
+    ) -> anyhow::Result<Result<TokenLookup, MemberGrantFailure>> {
+        with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
+            let served = integration_token::served(api)?;
+            if !served.iter().any(|served| served.name == service) {
+                return Ok(TokenLookup::NotServed);
+            }
+            Ok(integration_token::held(api, self.owner(), service)?
+                .map_or(TokenLookup::Missing, |token| {
+                    TokenLookup::Held(Box::new(token))
+                }))
+        })
+    }
+
+    /// The organization's secret `target` names, or the exit status of the refusal reported in
+    /// its place: one it does not hold is `credential_not_found`, whose remedy for `reconnect`
+    /// is `connect`.
+    fn find_secret(
+        &self,
+        target: &SecretTarget,
         leaf: &str,
     ) -> anyhow::Result<Result<IntegrationToken, ExitCode>> {
         let read = with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
-            let served = integration_token::served(api)?;
-            if !served.iter().any(|served| served.name == service) {
-                return Ok(Err(served));
-            }
-            Ok(Ok(integration_token::held(api, self.owner(), service)?))
+            integration_token::held_secret(api, self.owner(), target)
         })?;
         match read {
-            Ok(Ok(Some(token))) => Ok(Ok(token)),
-            Ok(Ok(None)) if leaf == "reconnect" => integration_token::write_refusal(
-                self.api_url(),
-                &integration_token::not_held(
+            Ok(Some(token)) => Ok(Ok(token)),
+            Ok(None) if leaf == "reconnect" => {
+                let secret_key = match target {
+                    SecretTarget::Key(key) => key,
+                    SecretTarget::Id(_) => "KEY",
+                };
+                let report = integration_token::not_held(
                     &format!(
-                        "the organization {} holds no {service} token credential",
+                        "the organization {} holds no secret named by {}",
+                        self.organization,
+                        target.argument()
+                    ),
+                    &format!(
+                        "{GROUP} connect --secret {secret_key} --org {}",
                         self.organization
                     ),
-                    &format!("{GROUP} connect {service} --org {}", self.organization),
-                ),
-                self.json,
-            )
-            .map(Err),
-            Ok(Ok(None)) => self
-                .report(&MemberGrantFailure::IntegrationTokenNotFound, service)
+                );
+                integration_token::write_refusal(self.api_url(), &report, self.json).map(Err)
+            }
+            Ok(None) => self
+                .secret_report(&MemberGrantFailure::IntegrationTokenNotFound, target)
                 .write(self.api_url(), self.json)
                 .map(Err),
-            Ok(Err(served)) => {
-                writeln!(
-                    io::stderr().lock(),
-                    "error: {}",
-                    not_served(service, &served, &format!("{GROUP} {leaf} CREDENTIAL"))
-                )?;
-                Ok(Err(ExitCode::UsageError))
-            }
             Err(failure) => self
-                .report(&failure, service)
+                .secret_report(&failure, target)
                 .write(self.api_url(), self.json)
                 .map(Err),
         }
@@ -181,9 +339,10 @@ impl OrgTokens<'_> {
 
     /// `show SERVICE`: the organization's token of it, with who connected it named from the
     /// organization's directory, whose failed read names nobody.
-    pub(super) fn show(&self, service: &str) -> anyhow::Result<ExitCode> {
-        let token = match self.find(service, "show")? {
-            Ok(token) => token,
+    pub(super) fn show(&self, target: &Stored) -> anyhow::Result<ExitCode> {
+        let token = match self.find(target, "show")? {
+            Ok(Subject::Token(token)) => *token,
+            Ok(Subject::Grant(credential)) => return self.oauth().show(&credential),
             Err(exit) => return Ok(exit),
         };
         let names =
@@ -195,23 +354,104 @@ impl OrgTokens<'_> {
             .write_shown(self.api_url(), self.json)
     }
 
-    /// The organization's tokens, which `list` prints after its connections, read only where
-    /// the deployment serves a token service, each with who connected it named from the
-    /// organization's directory, which is read only for an organization that holds a token.
-    /// A failed read of the tokens is the inner error.
-    pub(super) fn listed(&self) -> anyhow::Result<Result<Tokens, MemberGrantFailure>> {
+    /// The organization's tokens, its secrets and its OAuth credentials, which `list` prints
+    /// after its connections. Each kind is read only where the deployment serves it. A
+    /// deployment without the integration credential key holds no secret, which is no failure
+    /// of the list. The organization's directory, which names who connected each, is read only
+    /// for an organization that holds one, and once for the three lists. A failed read is the
+    /// inner error.
+    pub(super) fn listed(&self) -> anyhow::Result<Result<ListedCredentials, MemberGrantFailure>> {
         with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
-            if integration_token::served(api)?.is_empty() {
-                return Ok(Tokens::default());
-            }
-            let tokens = integration_token::every(api, self.owner())?;
-            let names = if tokens.is_empty() {
-                Default::default()
+            let served = api.served_integrations()?;
+            let tokens = match &served {
+                Some(served) if !served.token_services.is_empty() => {
+                    integration_token::every(api, self.owner())?
+                }
+                _ => Vec::new(),
+            };
+            let secrets = match integration_token::every_secret(api, self.owner()) {
+                Err(MemberGrantFailure::ProviderUnavailable) => Vec::new(),
+                secrets => secrets?,
+            };
+            let oauth = match &served {
+                Some(served)
+                    if !oauth::providers_for_organization(
+                        api,
+                        self.organization,
+                        &served.providers,
+                    )?
+                    .is_empty() =>
+                {
+                    oauth::every(api, self.organization)?
+                }
+                _ => Vec::new(),
+            };
+            let directory = if tokens.is_empty() && secrets.is_empty() && oauth.is_empty() {
+                BTreeMap::new()
             } else {
                 integration_token::directory(api, self.organization)
             };
-            Ok(Tokens::organization(tokens, self.organization, &names))
+            Ok(ListedCredentials {
+                tokens: Tokens::organization(tokens, self.organization, &directory),
+                secrets: Tokens::organization(secrets, self.organization, &directory),
+                oauth,
+                directory,
+            })
         })
+    }
+
+    /// `connect --secret KEY`: stores the organization's first secret under `name`; one it holds
+    /// is refused with exit 2 before any value is read, naming `reconnect`.
+    pub(super) fn connect_secret(
+        &self,
+        name: &str,
+        from_file: Option<&std::path::Path>,
+        expires_at: Option<&str>,
+    ) -> CommandResult {
+        let target = SecretTarget::Key(name.to_owned());
+        let org = self.organization;
+        self.store(
+            integration_token::Stored::Secret {
+                key: name,
+                expires_at,
+            },
+            from_file,
+        )
+        .connect(
+            |failure| self.secret_report(failure, &target),
+            |held| {
+                CommandFailure::with_exit_code(
+                    anyhow!(
+                        "the organization {org} already holds the secret {name}: {}\n\nStore the next \
+                         version, keeping its ID and authorizations:\n  {GROUP} reconnect --secret {name} --org {org}",
+                        held.id
+                    ),
+                    ExitCode::UsageError,
+                )
+            },
+        )
+    }
+
+    /// `reconnect --secret KEY`: stores the next version of the organization's secret, which
+    /// keeps its ID and its authorizations.
+    pub(super) fn reconnect_secret(
+        &self,
+        target: &SecretTarget,
+        from_file: Option<&std::path::Path>,
+        expires_at: Option<&str>,
+    ) -> CommandResult {
+        let secret = match self.find_secret(target, "reconnect")? {
+            Ok(secret) => secret,
+            Err(exit) => return Ok(exit),
+        };
+        self.store(
+            integration_token::Stored::Secret {
+                key: secret.name.as_str(),
+                expires_at,
+            },
+            from_file,
+        )
+        .store(true, |failure| self.secret_report(failure, target))
     }
 
     /// `connect SERVICE`: stores the organization's first token of `service`, read from
@@ -224,8 +464,8 @@ impl OrgTokens<'_> {
     ) -> CommandResult {
         let name = service.name.as_str();
         let org = self.organization;
-        self.store(service, from_file).connect(
-            |failure| self.report(failure, name),
+        self.store(integration_token::Stored::Service(service), from_file).connect(
+            |failure| self.token_report(failure, name),
             |held| {
                 CommandFailure::with_exit_code(
                     anyhow!(
@@ -241,26 +481,23 @@ impl OrgTokens<'_> {
     }
 
     /// `reconnect SERVICE`: stores the next version of the organization's token of `service`,
-    /// which keeps its ID and its authorizations.
+    /// which keeps its ID and its authorizations. The caller has found the held token.
     pub(super) fn reconnect(
         &self,
         service: &str,
         from_file: Option<&std::path::Path>,
     ) -> CommandResult {
-        if let Err(exit) = self.find(service, "reconnect")? {
-            return Ok(exit);
-        }
         let served = ServedTokenService {
             name: service.to_owned(),
             display_name: None,
         };
-        self.store(&served, from_file)
-            .store(true, |failure| self.report(failure, service))
+        self.store(integration_token::Stored::Service(&served), from_file)
+            .store(true, |failure| self.token_report(failure, service))
     }
 
     fn store<'a>(
         &'a self,
-        service: &'a ServedTokenService,
+        stored: integration_token::Stored<'a>,
         from_file: Option<&'a std::path::Path>,
     ) -> integration_token::Store<'a> {
         integration_token::Store {
@@ -269,30 +506,42 @@ impl OrgTokens<'_> {
             json: self.json,
             owner: self.owner(),
             slug: Some(self.organization),
-            service,
+            stored,
             from_file,
         }
     }
 
     /// `disconnect SERVICE --yes`: states what revoking a token does, then erases the
     /// organization's token of `service` from Cloud; it stays valid at the service.
-    pub(super) fn disconnect(&self, service: &str) -> anyhow::Result<ExitCode> {
-        let token = match self.find(service, "disconnect")? {
-            Ok(token) => token,
+    pub(super) fn disconnect(&self, target: &Stored) -> anyhow::Result<ExitCode> {
+        let token = match self.find(target, "disconnect")? {
+            Ok(Subject::Token(token)) => token,
+            Ok(Subject::Grant(credential)) => return self.oauth().disconnect(&credential),
             Err(exit) => return Ok(exit),
         };
-        confirmation::state(
-            format_args!(
-                "Revoking {} token credential {} of the organization {}:",
-                token.provider, token.id, self.organization
-            ),
-            TOKEN_REVOKE,
-        )?;
+        match &token.name {
+            IntegrationTokenName::Service(service) => confirmation::state(
+                format_args!(
+                    "Revoking {service} token credential {} of the organization {}:",
+                    token.id, self.organization
+                ),
+                TOKEN_REVOKE,
+            )?,
+            IntegrationTokenName::Key(key) => confirmation::state(
+                format_args!(
+                    "Revoking secret {key} ({}) of the organization {}:",
+                    token.id, self.organization
+                ),
+                SECRET_REVOKE,
+            )?,
+        }
         let key = useful_support::generate_idempotency_key()
             .context("generate token credential revocation request key")?;
         let revoked =
             with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
-                replayed(|| api.revoke_integration_token(self.owner(), &token.id, &key))
+                replayed(|| {
+                    api.revoke_integration_token(self.owner(), token.kind(), &token.id, &key)
+                })
             })?;
         match revoked {
             Ok(()) => integration_token::write_revoked(
@@ -302,23 +551,133 @@ impl OrgTokens<'_> {
                 self.json,
             ),
             Err(failure) => self
-                .report(&failure, service)
+                .report(&failure, target)
                 .write(self.api_url(), self.json),
         }
     }
 
-    /// The organization's token of `service` as the subject of `authorize` or `deauthorize`, or
-    /// the exit status of the refusal reported in its place.
-    fn subject(&self, service: &str, leaf: &str) -> anyhow::Result<Result<Subject, ExitCode>> {
-        Ok(self
-            .find(service, leaf)?
-            .map(|token| Subject::Token(Box::new(token))))
+    /// Authorizes or deauthorizes the organization's token for the selected pool.
+    pub(super) fn act_on_pool(
+        &self,
+        target: &Stored,
+        pool: &RunnerPool,
+        leaf: Leaf,
+        asks: bool,
+    ) -> anyhow::Result<ExitCode> {
+        let token = match self.find(target, leaf.name())? {
+            Ok(Subject::Token(token)) => token,
+            Ok(Subject::Grant(credential)) => {
+                writeln!(
+                    io::stderr().lock(),
+                    "error: an OAuth credential is authorized for a runner, not for a pool\n\nName \
+                     the runner:\n  {GROUP} {} {} --runner RUNNER --org {} --yes",
+                    leaf.name(),
+                    credential.provider,
+                    self.organization
+                )?;
+                return Ok(ExitCode::UsageError);
+            }
+            Err(exit) => return Ok(exit),
+        };
+        let named = named_pool(pool);
+        let report = |failure: &MemberGrantFailure| {
+            self.report(failure, target)
+                .write(self.api_url(), self.json)
+        };
+        let selection = match leaf {
+            Leaf::Authorize => {
+                confirmation::state(
+                    format_args!(
+                        "Authorizing pool {named} for {} token credential {} of {}:",
+                        token.name.as_str(),
+                        token.id,
+                        self.organization
+                    ),
+                    &[
+                        POOL_AUTHORIZE,
+                        "an eligible run of the organization on a runner in the pool can be issued the token when a workflow declares, with side org or any, the service or, for a coding agent's API key, the coding agent",
+                        ORG_TOKEN_AUTHORIZE[1],
+                    ],
+                )?;
+                None
+            }
+            Leaf::Deauthorize => {
+                let Some(authorization) = token.authorizations.iter().find(|authorization| {
+                    authorization.runner_pool_id.as_deref() == Some(pool.id.as_str())
+                }) else {
+                    return report(&MemberGrantFailure::IntegrationTokenAuthorizationNotFound);
+                };
+                confirmation::state(
+                    format_args!(
+                        "Ending pool {named}'s authorization for {} token credential {} of {}:",
+                        token.name.as_str(),
+                        token.id,
+                        self.organization
+                    ),
+                    POOL_TOKEN_DEAUTHORIZE,
+                )?;
+                Some(authorization.id.as_str())
+            }
+        };
+        if let Err(exit) = confirmation::go_on(asks)? {
+            return Ok(exit);
+        }
+        let key = useful_support::generate_idempotency_key()
+            .context("generate token credential authorization request key")?;
+        if let Some(id) = selection {
+            let ended =
+                with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
+                    replayed(|| {
+                        api.deauthorize_integration_token(
+                            self.owner(),
+                            token.kind(),
+                            &token.id,
+                            id,
+                            &key,
+                        )
+                    })
+                })?;
+            return match ended {
+                Ok(()) => write_deauthorized(
+                    self.api_url(),
+                    Holder::IntegrationToken(&token.id),
+                    id,
+                    EndedTarget::CredentialPool {
+                        runner_pool_id: &pool.id,
+                        runner_pool_name: &pool.name,
+                    },
+                    self.json,
+                ),
+                Err(failure) => report(&failure),
+            };
+        }
+        let made = with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
+            replayed(|| {
+                api.authorize_integration_token(
+                    self.owner(),
+                    token.kind(),
+                    &token.id,
+                    CredentialAuthorizationTarget::Pool(&pool.id),
+                    &key,
+                )
+            })
+        })?;
+        match made {
+            Ok(made) => authorize::write(
+                self.api_url(),
+                &Subject::Token(token),
+                &authorize::Made::Token(made),
+                self.json,
+            ),
+            Err(failure) => report(&failure),
+        }
     }
 
     /// The command line of `leaf` for the token of `service` and `runner`.
-    fn command_line(&self, leaf: &str, service: &str, runner: &str) -> String {
+    fn command_line(&self, leaf: &str, target: &Stored, runner: &str) -> String {
         format!(
-            "{GROUP} {leaf} {service} --runner {runner} --org {} --yes",
+            "{GROUP} {leaf} {} --runner {runner} --org {} --yes",
+            target.argument(),
             self.organization
         )
     }
@@ -327,17 +686,31 @@ impl OrgTokens<'_> {
     /// among the organization's runners, for the organization's token of `service`, stating who
     /// can use it and asking first where `asks`. Given no runner it names the organization's
     /// runners the token is not authorized for, and exits 2.
-    pub(super) fn authorize(
+    pub(super) fn authorize<C: Stated>(
         &self,
-        service: &str,
+        target: &Stored,
         runner: Option<&str>,
         asks: bool,
     ) -> anyhow::Result<ExitCode> {
-        let subject = match self.subject(service, "authorize")? {
-            Ok(subject) => subject,
+        let subject = match self.find(target, "authorize")? {
+            Ok(subject @ Subject::Token(_)) => subject,
+            Ok(subject @ Subject::Grant(_)) => {
+                return self.oauth().change_authorization(
+                    AuthorizationChange::Authorize,
+                    subject,
+                    runner,
+                    asks,
+                );
+            }
             Err(exit) => return Ok(exit),
         };
-        let example = |runner_id: &str| self.command_line("authorize", service, runner_id);
+        // The caller left a named credential's confirmation until it was read.
+        if matches!(target, Stored::Service(_))
+            && let Err(exit) = confirmation::asks::<C>(!asks, self.json)?
+        {
+            return Ok(exit);
+        }
+        let example = |runner_id: &str| self.command_line("authorize", target, runner_id);
         let holder = Some(subject.holder());
         let Some(named) = runner else {
             let offer = runner_choice::to_authorize(self.deployment, self.policy, &subject)?;
@@ -369,7 +742,10 @@ impl OrgTokens<'_> {
                 runner.named,
                 subject.named()
             ),
-            ORG_TOKEN_AUTHORIZE,
+            match subject.token_kind() {
+                Some(IntegrationTokenKind::Secret) => ORG_SECRET_AUTHORIZE,
+                _ => ORG_TOKEN_AUTHORIZE,
+            },
         )?;
         if let Err(exit) = confirmation::go_on(asks)? {
             return Ok(exit);
@@ -382,7 +758,7 @@ impl OrgTokens<'_> {
         match made {
             Ok(made) => authorize::write(self.api_url(), &subject, &made, self.json),
             Err(failure) => self
-                .report(&failure, service)
+                .report(&failure, target)
                 .write(self.api_url(), self.json),
         }
     }
@@ -400,18 +776,24 @@ impl OrgTokens<'_> {
         let example = |runner_id: &str| {
             format!("{GROUP} authorize --all --runner {runner_id} --org {org} --yes")
         };
-        let every = format!("every token credential of the organization {org}");
+        let every = format!("every token credential and secret of the organization {org}");
         // The tokens first: an organization that holds none is told so before any runner is
         // named, stated or asked about.
         let read = with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
-            integration_token::every(api, self.owner())
+            let mut stored = integration_token::every(api, self.owner())?;
+            stored.extend(integration_token::every_secret(api, self.owner())?);
+            Ok(stored)
         })?;
+        let all = Stored::Service("SERVICE".to_owned());
         let subjects: Vec<_> = match read {
             Ok(tokens) if tokens.is_empty() => {
                 return ApiFailureReport::new(
                     "credential_not_found",
-                    format!("error: the organization {org} holds no token credential"),
-                    format!("Connect one for it first:\n  {GROUP} connect SERVICE --org {org}"),
+                    format!("error: the organization {org} holds no token credential or secret"),
+                    format!(
+                        "Connect one for it first:\n  {GROUP} connect SERVICE --org {org}\n  \
+                         {GROUP} connect --secret KEY --org {org}"
+                    ),
                     OutcomeClass::GeneralFailure,
                 )
                 .write(self.api_url(), self.json);
@@ -421,9 +803,7 @@ impl OrgTokens<'_> {
                 .map(|token| Subject::Token(Box::new(token)))
                 .collect(),
             Err(failure) => {
-                return self
-                    .report(&failure, "SERVICE")
-                    .write(self.api_url(), self.json);
+                return self.report(&failure, &all).write(self.api_url(), self.json);
             }
         };
         let Some(named) = runner else {
@@ -454,9 +834,21 @@ impl OrgTokens<'_> {
             Ok(runner) => runner,
             Err(exit) => return Ok(exit),
         };
+        let holds = |kind| {
+            subjects
+                .iter()
+                .any(|subject: &Subject| subject.token_kind() == Some(kind))
+        };
+        let mut statement = Vec::new();
+        if holds(IntegrationTokenKind::Service) {
+            statement.extend_from_slice(ORG_TOKEN_AUTHORIZE);
+        }
+        if holds(IntegrationTokenKind::Secret) {
+            statement.extend_from_slice(ORG_SECRET_AUTHORIZE);
+        }
         confirmation::state(
             format_args!("Authorizing runner {} for {every}:", runner.named),
-            ORG_TOKEN_AUTHORIZE,
+            &statement,
         )?;
         if let Err(exit) = confirmation::go_on(asks)? {
             return Ok(exit);
@@ -468,7 +860,7 @@ impl OrgTokens<'_> {
             self.owner(),
             &subjects,
             &runner.id,
-            |failure| self.report(failure, "SERVICE"),
+            |failure| self.report(failure, &all),
         )
     }
 
@@ -478,15 +870,23 @@ impl OrgTokens<'_> {
     /// runners and exits 2.
     pub(super) fn deauthorize(
         &self,
-        service: &str,
+        target: &Stored,
         runner: Option<&str>,
         asks: bool,
     ) -> anyhow::Result<ExitCode> {
-        let subject = match self.subject(service, "deauthorize")? {
-            Ok(subject) => subject,
+        let subject = match self.find(target, "deauthorize")? {
+            Ok(subject @ Subject::Token(_)) => subject,
+            Ok(subject @ Subject::Grant(_)) => {
+                return self.oauth().change_authorization(
+                    AuthorizationChange::Deauthorize,
+                    subject,
+                    runner,
+                    asks,
+                );
+            }
             Err(exit) => return Ok(exit),
         };
-        let example = |runner_id: &str| self.command_line("deauthorize", service, runner_id);
+        let example = |runner_id: &str| self.command_line("deauthorize", target, runner_id);
         let holder = Some(subject.holder());
         let Some(named) = runner else {
             let offer = runner_choice::to_deauthorize(runner_choice::authorized(
@@ -522,7 +922,10 @@ impl OrgTokens<'_> {
                 runner.named,
                 subject.named()
             ),
-            TOKEN_DEAUTHORIZE,
+            match subject.token_kind() {
+                Some(IntegrationTokenKind::Secret) => SECRET_DEAUTHORIZE,
+                _ => TOKEN_DEAUTHORIZE,
+            },
         )?;
         if let Err(exit) = confirmation::go_on(asks)? {
             return Ok(exit);
@@ -536,24 +939,16 @@ impl OrgTokens<'_> {
         match ended {
             Ok(ended) => deauthorize::write(self.api_url(), &subject, &runner.id, ended, self.json),
             Err(failure) => self
-                .report(&failure, service)
+                .report(&failure, target)
                 .write(self.api_url(), self.json),
         }
     }
 }
 
-/// Why `service` names nothing of the organization's: it is neither `github`, `gitlab` nor
-/// `linear`, nor a token service the deployment serves, which are those `served` names; with the
-/// command line `example` that names one.
-pub(super) fn not_served(service: &str, served: &[ServedTokenService], example: &str) -> String {
-    let given: Vec<_> = Provider::ALL
-        .iter()
-        .map(|provider| provider.as_str())
-        .chain(served.iter().map(|served| served.name.as_str()))
-        .collect();
-    format!(
-        "{service} is neither github, gitlab, linear nor slack, nor a token service this deployment \
-         serves\n\nName one of {}:\n  {example}",
-        given.join(", ")
-    )
+#[derive(Default)]
+pub(super) struct ListedCredentials {
+    pub(super) tokens: Tokens,
+    pub(super) secrets: Tokens,
+    pub(super) oauth: Vec<MemberGrant>,
+    pub(super) directory: BTreeMap<String, String>,
 }

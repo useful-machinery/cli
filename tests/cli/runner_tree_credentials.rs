@@ -4,10 +4,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustix::process::test_kill_process;
 use serde_json::{Value, json};
+use useful_test_support::watchdog::host_scaled_duration;
 
 use super::api_test_support::split_request;
 use super::assignment::{
@@ -16,8 +18,9 @@ use super::assignment::{
 };
 use super::claude_code_harness::{ClaudeCodeScript, ClaudeCodeStandIn};
 use super::gateway::{RunnerHttpReply, RunnerWelcome};
-use super::harness::only_recorded_launch;
+use super::harness::{RecordedLaunch, only_recorded_launch};
 use super::poll_until;
+use super::poll_until_with_timeout;
 use super::run;
 use super::run_records::{RunRecordStore, TreeFile};
 use super::runner_agent_login::{
@@ -27,6 +30,7 @@ use super::runner_agent_login::{
 use super::runner_agent_login_setup::authorized;
 use super::runner_grant_tokens::{issued, wait_for_token};
 use super::runner_tree_handover::{continuation_offer, released_run};
+use super::runner_tree_wait::wait_for_wait;
 use super::workflow_run::fixture_path_with_host_tools;
 
 const ROOT: &str = "workflow.yaml";
@@ -38,7 +42,7 @@ const DELIVERY: &str = "/v1/runner/credentials/delivery";
 const ACCESS_TOKEN: &str = "/v1/runner/credentials/access-token";
 const TOKEN_FAILURE: &str = "/v1/runner/credentials/token-failure";
 const OAUTH_PROVIDERS: &str = "/v1/runner/credentials/oauth-providers";
-const TOKEN_PROVIDERS: &str = "/v1/runner/credentials/token-providers";
+const SECRET: &str = "/v1/runner/credentials/secret";
 const PROVIDERS: &str = "/v1/runner/credentials/providers";
 const HOST_DECLARATIONS: &str = "/v1/runner/credentials/host-declarations";
 const SOURCES: &str = "/v1/runner/credential-sources";
@@ -88,7 +92,6 @@ struct CloudState {
     providers: Vec<Value>,
     github: Option<GithubReply>,
     github_member: Option<GithubReply>,
-    github_lifetime: Option<time::Duration>,
 }
 
 enum Codex {
@@ -185,7 +188,7 @@ impl Cloud {
                 | ACCESS_TOKEN
                 | TOKEN_FAILURE
                 | OAUTH_PROVIDERS
-                | TOKEN_PROVIDERS
+                | SECRET
                 | PROVIDERS
                 | HOST_DECLARATIONS
                 | SOURCES
@@ -235,7 +238,19 @@ impl Cloud {
                 }))
             }
             OAUTH_PROVIDERS => ok(&json!({"schemaVersion": 1, "providers": state.oauth_providers})),
-            TOKEN_PROVIDERS => ok(&json!({"schemaVersion": 1, "providers": []})),
+            // A coding agent's key is asked for by its key service over the secret route.
+            SECRET => {
+                assert_eq!(body["schemaVersion"], 1, "{body}");
+                assert!(body.get("key").is_none(), "{body}");
+                let side = body["side"].as_str().unwrap();
+                assert!(matches!(side, "any" | "member" | "org"), "{body}");
+                match body["provider"].as_str().unwrap() {
+                    provider @ ("anthropic" | "openai") => {
+                        coding_agent_key_answer(&state, provider, side)
+                    }
+                    other => panic!("unexpected key service {other}: {body}"),
+                }
+            }
             PROVIDERS => ok(&json!({"schemaVersion": 1, "providers": state.providers})),
             HOST_DECLARATIONS => {
                 let declarations: Vec<_> = state.bedrock.then(|| json!({
@@ -254,7 +269,7 @@ impl Cloud {
                 };
                 match (body["provider"].as_str().unwrap(), github) {
                     (provider @ ("anthropic" | "openai"), _) => {
-                        coding_agent_key_answer(&state, provider, side)
+                        panic!("the access-token route was asked for the {provider} key: {body}")
                     }
                     (
                         "github",
@@ -268,17 +283,20 @@ impl Cloud {
                         issuer,
                         &github_token(generation),
                         generation,
-                        state.github_lifetime.unwrap_or(time::Duration::hours(1)),
+                        time::Duration::hours(1),
                         refresh_after_seconds,
                     ),
                     ("github", Some(GithubReply::NeedsAttention)) => source_response(
                         "409 Conflict",
-                        json!({"schemaVersion": 1, "reason": "needs_attention"}),
+                        json!({
+                            "schemaVersion": 2, "reason": "needs_attention",
+                            "credentialReason": "expired",
+                        }),
                     )
                     .into(),
                     ("github", Some(GithubReply::Revoked)) => source_response(
                         "409 Conflict",
-                        json!({"schemaVersion": 1, "reason": "revoked"}),
+                        json!({"schemaVersion": 2, "reason": "revoked"}),
                     )
                     .into(),
                     ("github", Some(GithubReply::Unavailable)) => {
@@ -286,7 +304,7 @@ impl Cloud {
                     }
                     _ => source_response(
                         "409 Conflict",
-                        json!({"schemaVersion": 1, "reason": "unauthorized"}),
+                        json!({"schemaVersion": 2, "reason": "unauthorized"}),
                     )
                     .into(),
                 }
@@ -341,23 +359,29 @@ fn coding_agent_key_answer(state: &CloudState, provider: &str, side: &str) -> Ru
         return source_response(
             "200 OK",
             json!({
-                "schemaVersion": 2,
+                "schemaVersion": 1,
                 "provider": provider,
                 "side": side,
-                "issuerId": id,
-                "generation": generation,
-                "accessToken": coding_agent_key_material(provider, generation),
+                "tokenId": id,
+                "version": generation,
+                "value": coding_agent_key_material(provider, generation),
                 "expiresAt": wire_time(time::Duration::hours(1)),
                 "refreshAfterSeconds": 600,
             }),
         )
         .into();
     }
-    source_response(
-        "409 Conflict",
-        json!({"schemaVersion": 1, "reason": "unauthorized"}),
-    )
-    .into()
+    // Cloud says why it set the member's key aside once a failure of it is recorded.
+    let set_aside = state.member_key_needs_attention
+        && provider == "anthropic"
+        && side == "member"
+        && state.coding_agent_keys.contains_key(&(provider, side));
+    let refusal = if set_aside {
+        json!({"schemaVersion": 1, "reason": "needs_attention", "credentialReason": "refused"})
+    } else {
+        json!({"schemaVersion": 1, "reason": "unauthorized"})
+    };
+    source_response("409 Conflict", refusal).into()
 }
 
 fn coding_agent_key_material(provider: &str, generation: u64) -> String {
@@ -588,11 +612,11 @@ fn make_gate(path: &Path) {
 }
 
 #[tokio::test]
-async fn sync_is_busy_and_does_not_ask_cloud_during_a_resumed_step() {
+async fn sync_is_busy_while_a_resumed_step_holds_the_login_it_would_replace() {
     let witnesses = Witnesses::new();
     let gate = witnesses.path("gate");
     make_gate(&gate);
-    let records = approval_tree(&[], true).await;
+    let records = approval_tree(&["CODEX_HOME"], true).await;
     let offer = records.offer_without_source(ROOT);
     let cloud = Cloud::default();
     let mut session = connect(&records, &cloud, &witnesses, None, &[]).await;
@@ -606,16 +630,18 @@ async fn sync_is_busy_and_does_not_ask_cloud_during_a_resumed_step() {
         codex_material(1)
     );
 
-    let before = cloud.requests(STATUS).len();
     approve(&mut session, &offer, &wait, 10).await;
     // The shell, rather than a polled progress observation, witnesses the resumed command.
     let pid_path = witnesses.path("pid");
     let pid = tokio::task::spawn_blocking(move || wait_for_step_pid(&pid_path))
         .await
         .unwrap();
+    // The resumed step was given generation 1, which Cloud now replaces.
+    cloud.codex(2);
     let before_sync = test_kill_process(pid);
     let busy = sync(&session).await;
     let after_sync = test_kill_process(pid);
+    let held = fs::read_to_string(auth_path(&session)).unwrap();
     release_step_gate(&gate);
 
     assert!(before_sync.is_ok(), "{before_sync:?}");
@@ -626,7 +652,7 @@ async fn sync_is_busy_and_does_not_ask_cloud_during_a_resumed_step() {
         String::from_utf8_lossy(&busy.stderr).contains("runner_busy"),
         "{busy:?}"
     );
-    assert_eq!(cloud.requests(STATUS).len(), before);
+    assert_eq!(held, codex_material(1));
     finish_approval(&mut session, &offer).await;
 }
 
@@ -726,7 +752,7 @@ async fn an_unset_offer_prefers_issued_github_and_keeps_service_gitlab_on_refusa
 }
 
 #[tokio::test]
-async fn cloud_strips_service_values_and_unset_uses_them_as_fallback() {
+async fn cloud_waits_rather_than_use_service_values_and_unset_uses_them_as_fallback() {
     let service: Vec<_> = SERVICE_BLOCKED
         .iter()
         .chain(MERGIFY_NAMES)
@@ -762,6 +788,16 @@ async fn cloud_strips_service_values_and_unset_uses_them_as_fallback() {
         let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
         let mut session = connect(&records, &cloud, &witnesses, mode, &environment_to_offer).await;
         session.start(&offer).await;
+        if mode.is_some() {
+            // Cloud mode strips the service's values, so the first step waits for a
+            // forwarded provider that Cloud holds no credential for.
+            let wait = wait_for_wait(&mut session, &offer, "credential").await;
+            assert_eq!(wait["credential"]["reason"], "missing", "{wait}");
+            assert_ne!(wait["credential"]["provider"], "github", "{wait}");
+            assert!(!witnesses.path("before").exists());
+            assert!(!cloud.requests(PROVIDERS).is_empty());
+            continue;
+        }
         let wait = wait_for_approval(&mut session, &offer).await;
         approve(&mut session, &offer, &wait, 10).await;
         finish_approval(&mut session, &offer).await;
@@ -776,24 +812,15 @@ async fn cloud_strips_service_values_and_unset_uses_them_as_fallback() {
         assert!(!env.contains_key("GITHUB_TOKEN"), "{mode:?}");
         assert_eq!(env["GH_TOKEN"], github_token(1));
         assert_ne!(env["GH_TOKEN_FILE"], "/host/gh-token");
-        if mode.is_none() {
-            assert!(cloud.requests(PROVIDERS).is_empty());
-            // The host's API key is the step's one Claude Code credential, so its sign-in
-            // token stays with the host.
-            assert!(!env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
-            for &(name, value) in SERVICE_BLOCKED.iter().chain(MERGIFY_NAMES) {
-                if !matches!(name, "GITHUB_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN")
-                    && !GITHUB_NAMES.contains(&name)
-                {
-                    assert_eq!(env.get(name).map(String::as_str), Some(value), "{name}");
-                }
-            }
-            continue;
-        }
-        assert!(!cloud.requests(PROVIDERS).is_empty());
-        for &(name, _) in SERVICE_BLOCKED.iter().chain(MERGIFY_NAMES) {
-            if !GITHUB_NAMES.contains(&name) {
-                assert!(!env.contains_key(name), "{name}");
+        assert!(cloud.requests(PROVIDERS).is_empty());
+        // The host's API key is the step's one Claude Code credential, so its sign-in
+        // token stays with the host.
+        assert!(!env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        for &(name, value) in SERVICE_BLOCKED.iter().chain(MERGIFY_NAMES) {
+            if !matches!(name, "GITHUB_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN")
+                && !GITHUB_NAMES.contains(&name)
+            {
+                assert_eq!(env.get(name).map(String::as_str), Some(value), "{name}");
             }
         }
     }
@@ -846,11 +873,11 @@ async fn cloud_uses_an_organization_github_token_and_reports_its_source() {
     assert_eq!(
         report,
         &json!({
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "bootId": accepted["bootId"],
             "assignmentId": offer["payload"]["assignmentId"],
             "picks": [{
-                "workflowPath": BEFORE, "integration": "github", "requirement": "any",
+                "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 0, "step": null, "source": "org_integration",
                 "authorizationId": AUTHORIZATION_ID, "reason": null,
             }],
@@ -987,7 +1014,7 @@ async fn wait_for_picks(cloud: &Cloud, offer: &Value, count: usize) -> Value {
     })
     .await
     .unwrap();
-    assert_eq!(report["schemaVersion"], 2);
+    assert_eq!(report["schemaVersion"], 3);
     report
 }
 
@@ -1018,6 +1045,23 @@ impl CodingAgentStep {
         step.accept().await;
         step.run().await;
         step
+    }
+
+    /// Starts the offer and answers the credential wait its step entered before it ran.
+    async fn waiting(
+        cloud: &Cloud,
+        requirement: Option<(&str, &str)>,
+        names: &[&str],
+        mode: Option<&'static str>,
+        service: &[(&str, &str)],
+    ) -> (Self, Value) {
+        let mut step = Self::connect(cloud, requirement, names, mode, service).await;
+        step.accept().await;
+        step.session.authorize_start(&step.offer, 2).await;
+        let wait = wait_for_wait(&mut step.session, &step.offer, "credential").await;
+        assert!(!step.witnesses.path("before").exists(), "{wait}");
+        let credential = wait["credential"].clone();
+        (step, credential)
     }
 
     async fn connect(
@@ -1080,7 +1124,7 @@ impl CodingAgentStep {
             .iter()
             .map(|side| {
                 json!({
-                    "schemaVersion": 2,
+                    "schemaVersion": 1,
                     "bootId": self.boot_id,
                     "assignmentId": self.offer["payload"]["assignmentId"],
                     "provider": provider,
@@ -1088,7 +1132,8 @@ impl CodingAgentStep {
                 })
             })
             .collect();
-        assert_eq!(cloud.requests(ACCESS_TOKEN), expected);
+        assert_eq!(cloud.requests(SECRET), expected);
+        assert!(cloud.requests(ACCESS_TOKEN).is_empty());
     }
 
     async fn assert_pick(
@@ -1100,7 +1145,7 @@ impl CodingAgentStep {
         credential: Option<&str>,
     ) {
         let mut pick = json!({
-            "workflowPath": ROOT, "integration": agent, "requirement": side,
+            "workflowPath": ROOT, "kind": "integration", "integration": agent, "replacedIntegration": null, "requirement": side,
             "ordinal": 0, "step": null, "source": source, "reason": null,
         });
         if let Some(id) = credential {
@@ -1109,7 +1154,7 @@ impl CodingAgentStep {
         assert_eq!(
             wait_for_picks(cloud, &self.offer, 1).await,
             json!({
-                "schemaVersion": 2,
+                "schemaVersion": 3,
                 "bootId": self.boot_id,
                 "assignmentId": self.offer["payload"]["assignmentId"],
                 "picks": [pick],
@@ -1229,26 +1274,24 @@ async fn observe_coding_agent_token_failure(
         witnesses.path("claude"),
     )
     .unwrap();
-    let gate = witnesses.path("gate");
-    make_gate(&gate);
 
-    // Resolve the next step from the same workflow and assignment while the failure's
-    // issued key is still held, through a finalizer that runs after the failed agent.
-    let mut workflow = observer("TREE_CREDENTIAL_AFTER", &[], true);
-    workflow["name"] = "observeTokenFailure".into();
-    let observe = workflow["steps"]["observe"].take();
-    workflow["requires"]["integrations"][integration] = json!({"as": "any"});
-    workflow["agentProfiles"]["claude"]["harness"] = json!({
-        "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
+    // The failed step waits for its credential. A retry resolves it again from the same
+    // workflow and assignment while the failure's issued key is still held.
+    let workflow = json!({
+        "schemaVersion": 1,
+        "name": "observeTokenFailure",
+        "requires": {"integrations": {integration: {"as": "any"}}},
+        "agentProfiles": {"claude": {"harness": {
+            "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
+        }}},
+        "steps": {"invoke": {
+            "kind": "agent",
+            "agent": {
+                "profile": "claude", "systemPrompt": "system.md",
+                "message": {"text": [{"file": "system.md"}]}
+            }
+        }}
     });
-    workflow["steps"] = json!({"invoke": {
-        "kind": "agent",
-        "agent": {
-            "profile": "claude", "systemPrompt": "system.md",
-            "message": {"text": [{"file": "system.md"}]}
-        }
-    }});
-    workflow["finalizers"] = json!({"observe": observe});
     let document = workflow.to_string();
     let records = RunRecordStore::start(&[
         TreeFile {
@@ -1271,50 +1314,82 @@ async fn observe_coding_agent_token_failure(
         .await;
     let accepted = session.expect(&offer, "assignment_accepted").await;
     session.authorize_start(&offer, 2).await;
-    wait_for_credential_step(&witnesses).await;
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    let mut expected_wait = json!({
+        "provider": "claude_code", "reason": "refused", "repairers": ["member", "org"],
+    });
+    if matches!(failure, ClaudeKeyFailure::UsageLimit) {
+        expected_wait["reason"] = "exhausted".into();
+        expected_wait["resetsAt"] = "2025-10-24T20:00:00Z".into();
+    }
+    assert_eq!(wait["credential"], expected_wait, "{wait}");
+    let initial = only_recorded_launch(claude.launches());
 
-    let launch = only_recorded_launch(claude.launches());
-    let initial = |name| {
+    session
+        .socket
+        .send_frame(&effect(
+            &offer,
+            "run_control",
+            10,
+            json!({
+                "controlId": format!("rct_{:026}", 10),
+                "control": {"kind": "retry", "wait": {"kind": "credential", "since": wait["since"]}}
+            }),
+        ))
+        .await;
+    let again = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_ne!(again["since"], wait["since"], "{again}");
+
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    let retried = launches
+        .into_iter()
+        .find(|launch| launch.directory != initial.directory)
+        .unwrap();
+    let variable = |launch: &RecordedLaunch, name: &str| {
         launch
             .process
             .environment
             .iter()
             .find(|(key, _)| key == name)
             .and_then(|(_, value)| value.to_str())
+            .map(str::to_owned)
     };
-    let after = environment(&witnesses.path("after"));
     let matched = integration == "claude_code";
     let recorded = matched && matches!(reply, TokenFailureReply::Recorded);
     if matched {
         let member_key = coding_agent_key_material(provider, 3);
         let next_key = coding_agent_key_material(provider, if recorded { 2 } else { 3 });
-        assert_eq!(initial("ANTHROPIC_API_KEY"), Some(member_key.as_str()));
-        assert_eq!(after["ANTHROPIC_API_KEY"], next_key);
+        assert_eq!(variable(&initial, "ANTHROPIC_API_KEY"), Some(member_key));
+        assert_eq!(variable(&retried, "ANTHROPIC_API_KEY"), Some(next_key));
         assert_eq!(
-            cloud.requests(TOKEN_FAILURE),
-            [failure.expected_report(&accepted["bootId"], &offer)],
+            cloud.requests(TOKEN_FAILURE)[0],
+            failure.expected_report(&accepted["bootId"], &offer),
         );
     } else {
-        assert_eq!(initial("ANTHROPIC_API_KEY"), None);
-        let home = Path::new(initial("CODEX_HOME").unwrap());
-        let key: Value =
-            serde_json::from_slice(&fs::read(home.join("auth.json")).unwrap()).unwrap();
-        assert_eq!(
-            key,
-            json!({"OPENAI_API_KEY": coding_agent_key_material(provider, 3)})
-        );
+        for launch in [&initial, &retried] {
+            assert_eq!(variable(launch, "ANTHROPIC_API_KEY"), None);
+            let home = variable(launch, "CODEX_HOME").unwrap();
+            let key: Value =
+                serde_json::from_slice(&fs::read(Path::new(&home).join("auth.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                key,
+                json!({"OPENAI_API_KEY": coding_agent_key_material(provider, 3)})
+            );
+        }
         assert!(cloud.requests(TOKEN_FAILURE).is_empty());
     }
 
     let mut picks = vec![json!({
-        "workflowPath": ROOT, "integration": integration, "requirement": "any",
+        "workflowPath": ROOT, "kind": "integration", "integration": integration, "replacedIntegration": null, "requirement": "any",
         "ordinal": 0, "step": null, "source": "token", "credentialId": MEMBER_AGENT_KEY,
         "reason": null,
     })];
     if recorded {
         picks.push(json!({
-            "workflowPath": ROOT, "integration": integration, "requirement": "any",
-            "ordinal": 1, "step": "observe", "source": "token", "credentialId": ORG_AGENT_KEY,
+            "workflowPath": ROOT, "kind": "integration", "integration": integration, "replacedIntegration": null, "requirement": "any",
+            "ordinal": 1, "step": "invoke", "source": "token", "credentialId": ORG_AGENT_KEY,
             "reason": "needs_attention",
         }));
     }
@@ -1322,14 +1397,9 @@ async fn observe_coding_agent_token_failure(
         wait_for_picks(&cloud, &offer, picks.len()).await["picks"],
         json!(picks)
     );
-    let access = json!({
-        "schemaVersion": 2, "bootId": accepted["bootId"],
-        "assignmentId": offer["payload"]["assignmentId"], "provider": provider, "side": "any",
-    });
-    assert_eq!(cloud.requests(ACCESS_TOKEN), vec![access; picks.len()]);
 
-    release_step_gate(&gate);
-    session.finish_tree(&offer, "failed").await;
+    session.cancel_gracefully(&offer, 20).await;
+    session.finish_tree(&offer, "cancelled").await;
     session.wait_for_idle().await;
     session.signal_stop();
     assert!(session.wait_for_exit().await.success());
@@ -1338,13 +1408,14 @@ async fn observe_coding_agent_token_failure(
         .filter(|record| record["event.name"] == "runner.credential_token_failure")
         .collect();
     if matched && matches!(reply, TokenFailureReply::Unavailable) {
-        let [record] = records.as_slice() else {
-            panic!("expected one classified failure record: {records:?}");
-        };
-        assert_eq!(record["um.assignment.id"], offer["payload"]["assignmentId"]);
-        assert_eq!(record["error.type"], "http_status");
-        assert_eq!(record["um.outcome"], "failure");
-        assert!(!record.to_string().contains(MEMBER_AGENT_KEY));
+        // The step and its retry each failed on the member's key.
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in records {
+            assert_eq!(record["um.assignment.id"], offer["payload"]["assignmentId"]);
+            assert_eq!(record["error.type"], "http_status");
+            assert_eq!(record["um.outcome"], "failure");
+            assert!(!record.to_string().contains(MEMBER_AGENT_KEY));
+        }
     } else {
         assert!(records.is_empty(), "{records:?}");
     }
@@ -1471,7 +1542,7 @@ async fn coding_agent_credentials_any_prefers_the_member_key_then_uses_the_org_k
 }
 
 #[tokio::test]
-async fn coding_agent_credentials_unnamed_falls_back_to_host_and_cloud_isolates_it() {
+async fn coding_agent_credentials_unnamed_falls_back_to_host_and_cloud_waits_without_it() {
     let cases = [
         (
             [
@@ -1497,24 +1568,36 @@ async fn coding_agent_credentials_unnamed_falls_back_to_host_and_cloud_isolates_
             .copied()
             .chain([(BEDROCK_SELECTOR, "1")])
             .collect();
-        for mode in [None, Some("cloud")] {
-            let cloud = Cloud::default();
-            let step = CodingAgentStep::start(
-                &cloud,
-                Some(("claude_code", "any")),
-                &[BEDROCK_SELECTOR],
-                mode,
-                &service,
-            )
+        // Cloud mode gives the step none of the service's values, so it waits unstarted.
+        let cloud = Cloud::default();
+        let (step, wait) = CodingAgentStep::waiting(
+            &cloud,
+            Some(("claude_code", "any")),
+            &[BEDROCK_SELECTOR],
+            Some("cloud"),
+            &service,
+        )
+        .await;
+        assert_eq!(
+            wait,
+            json!({"provider": "claude_code", "reason": "missing", "repairers": ["member", "org"]})
+        );
+        step.assert_requests(&cloud, "anthropic", &["any"]);
+
+        let cloud = Cloud::default();
+        let step = CodingAgentStep::start(
+            &cloud,
+            Some(("claude_code", "any")),
+            &[BEDROCK_SELECTOR],
+            None,
+            &service,
+        )
+        .await;
+        assert_step_variables(&step.environment(), CLAUDE_VARIABLES, &[fallback]);
+        step.assert_pick(&cloud, "claude_code", "any", "host", None)
             .await;
-            let expected = mode.is_none().then_some(fallback);
-            assert_step_variables(&step.environment(), CLAUDE_VARIABLES, expected.as_slice());
-            let source = if mode.is_none() { "host" } else { "none" };
-            step.assert_pick(&cloud, "claude_code", "any", source, None)
-                .await;
-            step.assert_requests(&cloud, "anthropic", &["any"]);
-            step.finish().await;
-        }
+        step.assert_requests(&cloud, "anthropic", &["any"]);
+        step.finish().await;
     }
 }
 
@@ -1729,11 +1812,12 @@ async fn coding_agent_credentials_org_openai_key_uses_a_private_assignment_codex
 }
 
 #[tokio::test]
-async fn coding_agent_credentials_forwarded_openai_key_requires_no_resolved_home_and_unnamed_mode()
-{
+async fn coding_agent_credentials_forwarded_openai_key_waits_for_the_declared_organization_side() {
+    // The workflow requires the organization's side, which holds no key, so the step waits
+    // in either mode and the service's forwarded key never stands in for it.
     for mode in [None, Some("cloud")] {
         let cloud = Cloud::default();
-        let step = CodingAgentStep::start(
+        let (step, wait) = CodingAgentStep::waiting(
             &cloud,
             Some(("codex", "org")),
             &["OPENAI_API_KEY"],
@@ -1741,17 +1825,12 @@ async fn coding_agent_credentials_forwarded_openai_key_requires_no_resolved_home
             &[("OPENAI_API_KEY", "host-openai-key")],
         )
         .await;
-        let forwarded = mode
-            .is_none()
-            .then_some(("OPENAI_API_KEY", "host-openai-key"));
-        assert_step_variables(
-            &step.environment(),
-            &["CODEX_HOME", "OPENAI_API_KEY"],
-            forwarded.as_slice(),
+        assert_eq!(
+            wait,
+            json!({"provider": "codex", "reason": "missing", "repairers": ["org"]}),
+            "{mode:?}"
         );
-        step.assert_pick(&cloud, "codex", "org", "none", None).await;
         step.assert_requests(&cloud, "openai", &["org"]);
-        step.finish().await;
     }
 }
 
@@ -1806,7 +1885,7 @@ async fn step_github_member_changes_to(member: GithubReply) {
     );
 
     let expected: Value = serde_json::from_str(include_str!(
-        "../fixtures/runner-credential-sources/v2/request.json"
+        "../fixtures/runner-credential-sources/v3/request.json"
     ))
     .unwrap();
     let pick_count = if restored { 3 } else { 2 };
@@ -1879,76 +1958,49 @@ async fn repeated_github_step() -> RunRecordStore {
     records(&[(ROOT, root), (BEFORE, build)]).await
 }
 
+// A step whose Cloud token request goes unanswered keeps the token it already holds. Without
+// one it waits for Cloud, which the in-crate step credential tests cover.
 #[tokio::test]
-async fn unanswered_steps_keep_held_tokens_or_use_only_the_unnamed_service_fallback() {
+async fn an_unanswered_step_keeps_its_held_token() {
     let records = repeated_github_step().await;
-    for (mode, initially_held, expected_source) in [
-        (None, false, "host"),
-        (Some("cloud"), false, "none"),
-        (Some("cloud"), true, "org_integration"),
-    ] {
-        let cloud = Cloud::with_github(if initially_held {
-            installation(1, 600)
-        } else {
-            GithubReply::Unavailable
-        });
-        let witnesses = Witnesses::new();
-        let gate = witnesses.path("gate");
-        make_gate(&gate);
-        let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
-        let mut session = connect(
-            &records,
-            &cloud,
-            &witnesses,
-            mode,
-            &[("GH_TOKEN", "host-gh-token")],
-        )
-        .await;
-        session.start(&offer).await;
-        let wait = wait_for_approval(&mut session, &offer).await;
-        cloud.github(GithubReply::Unavailable);
-        cloud.github_member(GithubReply::Unavailable);
-        let requests_before_resume = cloud.requests(ACCESS_TOKEN).len();
-        approve(&mut session, &offer, &wait, 10).await;
-        wait_for_credential_step(&witnesses).await;
-        let requests = cloud.requests(ACCESS_TOKEN);
-        let mut expected_pick = json!({
-            "workflowPath": BEFORE, "integration": "github", "requirement": "any",
-            "ordinal": 0, "step": null, "source": expected_source, "reason": null,
-        });
-        if initially_held {
-            assert_eq!(requests[requests_before_resume]["side"], "member");
-            let first = witnessed_github_token(&witnesses.path("before"), 1);
-            assert_eq!(witnessed_github_token(&witnesses.path("after"), 1), first);
-            assert_eq!(fs::read_to_string(first).unwrap(), github_token(1));
-            expected_pick["authorizationId"] = AUTHORIZATION_ID.into();
-        } else {
-            assert_eq!(requests[requests_before_resume]["side"], "any");
-            let expected_token = mode.is_none().then_some("host-gh-token");
-            for name in ["before", "after"] {
-                let witness = witnesses.path(name);
-                let env = environment(&witness);
-                assert_eq!(
-                    env.get("GH_TOKEN").map(String::as_str),
-                    expected_token,
-                    "{mode:?} {name}"
-                );
-                assert!(!env.contains_key("GH_TOKEN_FILE"), "{mode:?} {name}");
-                assert!(!witness.with_extension("token").exists());
-            }
-        }
-        let report = wait_for_picks(&cloud, &offer, 1).await;
+    let mode = Some("cloud");
+    let cloud = Cloud::with_github(installation(1, 600));
+    let witnesses = Witnesses::new();
+    let gate = witnesses.path("gate");
+    make_gate(&gate);
+    let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
+    let mut session = connect(
+        &records,
+        &cloud,
+        &witnesses,
+        mode,
+        &[("GH_TOKEN", "host-gh-token")],
+    )
+    .await;
+    session.start(&offer).await;
+    let wait = wait_for_approval(&mut session, &offer).await;
+    cloud.github(GithubReply::Unavailable);
+    cloud.github_member(GithubReply::Unavailable);
+    let requests_before_resume = cloud.requests(ACCESS_TOKEN).len();
+    approve(&mut session, &offer, &wait, 10).await;
+    wait_for_credential_step(&witnesses).await;
+    let requests = cloud.requests(ACCESS_TOKEN);
+    assert_eq!(requests[requests_before_resume]["side"], "member");
+    let first = witnessed_github_token(&witnesses.path("before"), 1);
+    assert_eq!(witnessed_github_token(&witnesses.path("after"), 1), first);
+    assert_eq!(fs::read_to_string(first).unwrap(), github_token(1));
+    let expected_pick = json!({
+        "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
+        "ordinal": 0, "step": null, "source": "org_integration", "reason": null,
+        "authorizationId": AUTHORIZATION_ID,
+    });
+    let report = wait_for_picks(&cloud, &offer, 1).await;
+    assert_eq!(report["picks"], json!([expected_pick]));
+    release_step_gate(&gate);
+    finish_approval(&mut session, &offer).await;
+    session.wait_for_idle().await;
+    for report in cloud.requests(SOURCES) {
         assert_eq!(report["picks"], json!([expected_pick]));
-        release_step_gate(&gate);
-        finish_approval(&mut session, &offer).await;
-        session.wait_for_idle().await;
-        for report in cloud.requests(SOURCES) {
-            assert_eq!(
-                report["picks"],
-                json!([expected_pick]),
-                "{mode:?} held={initially_held}"
-            );
-        }
     }
 }
 
@@ -1961,10 +2013,7 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
     org["requires"]["integrations"] = json!({"codex": {"as": "org"}});
     let records = records(&[(ROOT, root), (BEFORE, any), (AFTER, org)]).await;
 
-    for (mode, org_home, org_source) in [
-        (None, Some("/host/codex"), "host"),
-        (Some("cloud"), None, "none"),
-    ] {
+    for mode in [None, Some("cloud")] {
         let cloud = Cloud::default();
         let witnesses = Witnesses::new();
         let gate = witnesses.path("gate");
@@ -1991,18 +2040,33 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
         session.authorize_start(&offer, 2).await;
         let wait = wait_for_approval(&mut session, &offer).await;
         approve(&mut session, &offer, &wait, 10).await;
-        wait_for_credential_step(&witnesses).await;
         assert_eq!(
             environment(&witnesses.path("before"))["CODEX_HOME"],
             runner_home.to_str().unwrap()
         );
+        if mode == Some("cloud") {
+            // Cloud mode strips the service's home and the organization holds no key, so
+            // the step that requires the organization's side waits before it starts.
+            let waiting = wait_for_wait(&mut session, &offer, "credential").await;
+            assert_eq!(
+                waiting["credential"],
+                json!({"provider": "codex", "reason": "missing", "repairers": ["org"]}),
+                "{waiting}"
+            );
+            assert!(!witnesses.path("after").exists());
+            assert_eq!(fs::read_to_string(auth).unwrap(), codex_material(1));
+            assert!(cloud.requests(DELIVERY).is_empty());
+            continue;
+        }
+        wait_for_credential_step(&witnesses).await;
         let after = environment(&witnesses.path("after"));
-        assert_eq!(after.get("CODEX_HOME").map(String::as_str), org_home);
+        assert_eq!(after["CODEX_HOME"], "/host/codex");
         assert_eq!(fs::read_to_string(auth).unwrap(), codex_material(1));
         assert_eq!(cloud.requests(STATUS), status_requests);
         assert!(cloud.requests(DELIVERY).is_empty());
         // Only the org side asks for the organization's key; the sign-in serves `any`.
-        let tokens = cloud.requests(ACCESS_TOKEN);
+        assert!(cloud.requests(ACCESS_TOKEN).is_empty());
+        let tokens = cloud.requests(SECRET);
         assert!(!tokens.is_empty());
         for token in &tokens {
             assert_eq!(
@@ -2017,11 +2081,11 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
             report["picks"],
             json!([
                 {
-                    "workflowPath": AFTER, "integration": "codex", "requirement": "org",
-                    "ordinal": 0, "step": null, "source": org_source, "reason": null,
+                    "workflowPath": AFTER, "kind": "integration", "integration": "codex", "replacedIntegration": null, "requirement": "org",
+                    "ordinal": 0, "step": null, "source": "host", "reason": null,
                 },
                 {
-                    "workflowPath": BEFORE, "integration": "codex", "requirement": "any",
+                    "workflowPath": BEFORE, "kind": "integration", "integration": "codex", "replacedIntegration": null, "requirement": "any",
                     "ordinal": 0, "step": null, "source": "credential", "reason": null,
                 }
             ])
@@ -2094,12 +2158,12 @@ async fn the_installation_file_refreshes_and_revokes_independently_after_promoti
         report["picks"],
         json!([
             {
-                "workflowPath": BEFORE, "integration": "github", "requirement": "any",
+                "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 0, "step": null, "source": "org_integration",
                 "authorizationId": AUTHORIZATION_ID, "reason": null,
             },
             {
-                "workflowPath": BEFORE, "integration": "github", "requirement": "any",
+                "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 1, "step": "observe", "source": "credential",
                 "credentialId": GRANT_ID, "reason": "preferred_credential_available",
             }
@@ -2143,9 +2207,6 @@ async fn github_demotion_reports(reply: GithubReply, reason: &str) {
         .offer_and_prepare(&offer, time::Duration::minutes(15))
         .await;
     session.expect(&offer, "assignment_accepted").await;
-    if matches!(reply, GithubReply::Unavailable) {
-        cloud.0.lock().unwrap().github_lifetime = Some(time::Duration::seconds(8));
-    }
     cloud.github(GithubReply::Issued {
         issuer: GRANT_ID,
         generation: 1,
@@ -2173,12 +2234,12 @@ async fn github_demotion_reports(reply: GithubReply, reason: &str) {
         report["picks"],
         json!([
             {
-                "workflowPath": BEFORE, "integration": "github", "requirement": "any",
+                "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 0, "step": null, "source": "credential",
                 "credentialId": GRANT_ID, "reason": null,
             },
             {
-                "workflowPath": BEFORE, "integration": "github", "requirement": "any",
+                "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 1, "step": "observe", "source": "host", "reason": reason,
             }
         ])
@@ -2188,12 +2249,11 @@ async fn github_demotion_reports(reply: GithubReply, reason: &str) {
 }
 
 #[tokio::test]
-async fn a_demotion_reports_the_cloud_refusal_or_unavailability() {
+async fn a_demotion_reports_the_cloud_refusal() {
     tokio::join!(
         github_demotion_reports(GithubReply::Unauthorized, "unauthorized"),
         github_demotion_reports(GithubReply::Revoked, "revoked"),
         github_demotion_reports(GithubReply::NeedsAttention, "needs_attention"),
-        github_demotion_reports(GithubReply::Unavailable, "cloud_unavailable"),
     );
 }
 
@@ -2244,7 +2304,7 @@ async fn continuation_admission_has_no_pick_report_until_a_step_resolves() {
     assert_eq!(
         report["picks"],
         json!([{
-            "workflowPath": AFTER, "integration": "github", "requirement": "any",
+            "workflowPath": AFTER, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
             "ordinal": 0, "step": null, "source": "credential",
             "credentialId": GRANT_ID, "reason": null,
         }])
@@ -2253,7 +2313,9 @@ async fn continuation_admission_has_no_pick_report_until_a_step_resolves() {
     finish_approval(&mut session, &next).await;
 }
 
-async fn decline_before_create(
+/// Starts `offer` on a runner welcomed in Cloud credential mode and answers the wait its
+/// only step entered before it started.
+async fn credential_wait_before_the_step(
     records: &RunRecordStore,
     cloud: &Cloud,
     offer: &Value,
@@ -2261,48 +2323,31 @@ async fn decline_before_create(
 ) -> Value {
     let witnesses = Witnesses::new();
     let mut session = connect(records, cloud, &witnesses, Some("cloud"), service).await;
-    session
-        .offer_and_prepare(offer, time::Duration::minutes(15))
-        .await;
-    let rejected = session.expect(offer, "assignment_rejected").await;
-    session.flush_observations().await;
-    session.assert_never_accepted(offer);
-    let home = session
-        .work_root()
-        .join(rejected["bootId"].as_str().unwrap())
-        .join(offer["payload"]["assignmentId"].as_str().unwrap())
-        .join("private/home/workflows");
-    if let Ok(definitions) = fs::read_dir(home) {
-        for directory in definitions {
-            assert!(
-                !directory.unwrap().path().join("runs").exists(),
-                "{rejected}"
-            );
-        }
-    }
-    assert!(!witnesses.path("before").exists());
-    rejected["payload"]["decline"].clone()
+    session.start(offer).await;
+    let wait = wait_for_wait(&mut session, offer, "credential").await;
+    assert!(!witnesses.path("before").exists(), "{wait}");
+    wait
 }
 
 #[tokio::test]
-async fn cloud_declines_a_revoked_required_github_before_create() {
+async fn cloud_waits_before_the_step_for_a_revoked_required_github() {
     let records = observed_tree(GITHUB_NAMES, |_| {}).await;
     let cloud = Cloud::with_github(GithubReply::Revoked);
     let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
-    let decline =
-        decline_before_create(&records, &cloud, &offer, &[("GH_TOKEN", "host-gh-token")]).await;
-    assert_eq!(decline["type"], "execution_spec_invalid", "{decline}");
-    assert_eq!(decline["reason"], "grant_required", "{decline}");
+    let wait =
+        credential_wait_before_the_step(&records, &cloud, &offer, &[("GH_TOKEN", "host-gh-token")])
+            .await;
+    assert_eq!(wait["step"], json!(["observe"]), "{wait}");
     assert_eq!(
-        decline["diagnostic"]["providers"],
-        json!(["github"]),
-        "{decline}"
+        wait["credential"],
+        json!({"provider": "github", "reason": "missing", "repairers": ["member", "org"]}),
+        "{wait}"
     );
     assert_eq!(cloud.requests(ACCESS_TOKEN)[0]["provider"], "github");
 }
 
 #[tokio::test]
-async fn cloud_declines_before_create_when_no_listed_linear_credential_covers_the_binding() {
+async fn cloud_starts_a_run_whose_binding_no_listed_linear_credential_covers() {
     let records = observed_tree(&[], |root| {
         root["bindings"]["team"] = json!({"kind": "linear.team"})
     })
@@ -2313,34 +2358,59 @@ async fn cloud_declines_before_create_when_no_listed_linear_credential_covers_th
     tree["bindings"] = json!({"team": {"kind": "linear.team", "value": "AUTO"}});
     tree["resolution"] =
         json!({"team": {"kind": "linear.team", "value": "AUTO", "id": "team-auto"}});
-    let decline = decline_before_create(&records, &cloud, &offer, &[]).await;
-    assert_eq!(decline["type"], "execution_spec_invalid", "{decline}");
-    assert_eq!(decline["reason"], "grant_required", "{decline}");
-    assert_eq!(
-        decline["diagnostic"]["providers"],
-        json!(["linear"]),
-        "{decline}"
-    );
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    session.finish_tree(&offer, "succeeded").await;
+    assert!(witnesses.path("before").exists());
     assert!(cloud.requests(ACCESS_TOKEN).is_empty());
 }
 
 #[tokio::test]
-async fn an_unanswered_required_token_declines_cloud_as_unable_before_create() {
+async fn an_unanswered_required_token_holds_the_cloud_step_until_cloud_answers() {
     let records = observed_tree(GITHUB_NAMES, |_| {}).await;
     let cloud = Cloud::with_github(GithubReply::Unavailable);
     let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
-    let decline = decline_before_create(&records, &cloud, &offer, &[]).await;
-    assert_eq!(decline["type"], "runner_unable", "{decline}");
-    assert_eq!(decline["reason"], "input_service_unavailable", "{decline}");
-    assert_eq!(
-        decline["diagnostic"]["declineCause"], "cloud_unanswered",
-        "{decline}"
-    );
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    session
+        .expect_matching(&offer, "tree_progress", |frame| {
+            frame["payload"]["state"] == "running"
+        })
+        .await;
+    session.flush_observations().await;
+    assert!(!witnesses.path("before").exists());
     assert_eq!(cloud.requests(ACCESS_TOKEN)[0]["provider"], "github");
+
+    // The held step asks again when it next reads its start gate, 30 seconds on.
+    cloud.github(grant());
+    wait_for_held_step(&witnesses.path("before")).await;
+    session.finish_tree(&offer, "succeeded").await;
+    assert_eq!(
+        environment(&witnesses.path("before"))["GH_TOKEN"],
+        github_token(1)
+    );
+    assert!(cloud.requests(ACCESS_TOKEN).len() > 1);
+}
+
+/// Waits past the 30 seconds after which a step held for a credential asks again.
+async fn wait_for_held_step(witness: &Path) {
+    let witness = witness.to_owned();
+    tokio::task::spawn_blocking(move || {
+        poll_until_with_timeout(
+            "the held step to start",
+            host_scaled_duration(Duration::from_secs(60)),
+            || witness.exists(),
+            |started| *started,
+        )
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
-async fn resumed_steps_receive_the_login_replaced_or_removed_by_sync() {
+async fn resumed_steps_receive_the_login_replaced_by_sync_and_wait_once_it_is_removed() {
     let records = approval_tree(&["CODEX_HOME"], false).await;
     for replacement in [Some(2), None] {
         let cloud = Cloud::default();
@@ -2376,12 +2446,18 @@ async fn resumed_steps_receive_the_login_replaced_or_removed_by_sync() {
         }
 
         approve(&mut session, &offer, &wait, 10).await;
+        if replacement.is_none() {
+            // With the login removed nothing meets the forwarded name in Cloud mode, so
+            // the resumed step waits before it starts.
+            let waiting = wait_for_wait(&mut session, &offer, "credential").await;
+            assert_eq!(waiting["credential"]["provider"], "codex", "{waiting}");
+            assert_eq!(waiting["credential"]["reason"], "missing", "{waiting}");
+            assert!(!witnesses.path("after").exists());
+            continue;
+        }
         finish_approval(&mut session, &offer).await;
         let after = environment(&witnesses.path("after"));
-        assert_eq!(
-            after.get("CODEX_HOME").map(String::as_str),
-            replacement.map(|_| kept_home)
-        );
+        assert_eq!(after["CODEX_HOME"], kept_home);
     }
 }
 

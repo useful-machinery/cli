@@ -8,6 +8,7 @@ use useful_execution::format_bytes;
 use useful_human_auth::Deployment;
 use useful_runner::RequestFailure;
 use useful_runner::{AssignmentCounts, DiskReclaimCause, Operation, Response, StatusSnapshot};
+use useful_support::utc_now;
 
 use super::super::context::OrgArgs;
 use super::super::{CommandFailure, CommandResult};
@@ -176,18 +177,22 @@ fn write_status(output: &mut impl Write, status: &StatusSnapshot) -> io::Result<
         format_assignments(status.assignment_counts)?
     )?;
     for held in &status.held_runs {
-        writeln!(
+        write!(
             output,
             "run:            {} · {}",
             held.run_id,
             enum_json(held.state)?
         )?;
+        if let Some(since) = &held.waiting_for_cloud_since {
+            write!(output, " · waiting for Cloud since {since}")?;
+        }
+        writeln!(output)?;
     }
     if let Some(failure) = status.last_connection_failure {
         writeln!(output, "last failure:   {}", enum_json(failure)?)?;
     }
     if let Some(readiness) = &status.agent_logins {
-        super::sync::write_readiness(output, readiness, status.credential_mode)?;
+        super::sync::write_readiness(output, readiness, status.credential_mode, utc_now())?;
     }
     Ok(())
 }

@@ -91,7 +91,18 @@ async fn failed_gitlab_assignment_retains_edits_without_relay_wiring() {
 // work tree.
 #[tokio::test]
 async fn failed_gitlab_assignment_continues_with_fresh_grants_and_retained_workspace() {
-    let workflow = "schemaVersion: 1\nsteps:\n  produce:\n    kind: cmd\n    command: {argv: [\"sh\", \"-c\", \"printf retained > note.txt\"]}\n    outputs:\n      note: {kind: text, from: path, path: note.txt}\n  check:\n    kind: cmd\n    dependsOn: [produce]\n    command: {argv: [\"sh\", \"-c\", \"if test -f .git/fixture-failed; then test $(cat note.txt) = repaired; else touch .git/fixture-failed; exit 75; fi\"]}\n";
+    let workflow = r#"schemaVersion: 1
+steps:
+  produce:
+    kind: cmd
+    command: {argv: [sh, -c, 'printf repaired > note.txt']}
+    outputs:
+      note: {kind: text, from: path, path: note.txt}
+  check:
+    kind: cmd
+    dependsOn: [produce]
+    command: {argv: [sh, -ec, 'test -n "${USEFUL_CONTINUATION_CONTEXT:-}" || exit 75; test "$(cat note.txt)" = repaired']}
+"#;
     let (_temporary, mut manager, initial, broker) = gitlab_assignment_fixture(workflow);
     manager.handle_offer(initial.clone()).unwrap();
     prepare_current(&mut manager, &initial).await;
@@ -104,8 +115,7 @@ async fn failed_gitlab_assignment_continues_with_fresh_grants_and_retained_works
         matches!(reports.last(), Some(ExecutionReport::Finished { outcome, .. }) if outcome["outcome"] == "failed")
     );
     acknowledge_terminal_and_settle(&mut manager).await;
-    assert_eq!(fs::read(workspace.join("note.txt")).unwrap(), b"retained");
-    fs::write(workspace.join("note.txt"), b"repaired").unwrap();
+    assert_eq!(fs::read(workspace.join("note.txt")).unwrap(), b"repaired");
     assert_eq!(
         run_fixture_git(&workspace, &["remote", "get-url", "origin"]),
         GITLAB_CANONICAL_URL

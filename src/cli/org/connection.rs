@@ -1,38 +1,45 @@
 //! `useful org credential`: the organization's connections to GitHub, GitLab, Linear and Slack, its
-//! tokens of token services, host credential declarations, and the runners authorized for
-//! connections or tokens. Each provider keeps its own
+//! tokens of token services, stored secrets, host credential declarations, and the runners
+//! authorized for connections, tokens or secrets. Each provider keeps its own
 //! client, failures and output in its module here; a token is acted on through
 //! `integration_token` and a connection authorization in `authorization`.
 mod authorization;
 mod authorize;
-mod consent;
+pub(super) mod consent;
 mod create;
 mod github;
 mod gitlab;
 mod host_credential;
 pub(in crate::cli) mod linear;
 pub(in crate::cli) mod list;
+mod oauth;
 pub(in crate::cli) mod reach;
 mod reconnect;
 mod remove;
 mod repository;
 mod show;
-pub(in crate::cli::org) mod slack;
+pub(in crate::cli) mod slack;
 pub(in crate::cli) mod target;
 mod team;
 mod token;
 
 use std::io::{self, Write};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use useful_api::IntegrationCredential;
 
-pub(super) const ABOUT: &str =
-    "Manage the organization's integrations, tokens and host credentials";
+pub(super) const ABOUT: &str = "Manage the organization's integrations, OAuth credentials, tokens, secrets and host credentials";
 pub(super) const INTEGRATION_ABOUT: &str =
     "Work with repositories and teams from the organization's integrations";
 const CREDENTIAL: &str = "credential";
 const NAME: &str = "integration";
+
+/// Which runs can use a credential.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Runs {
+    App,
+    All,
+}
 
 fn write_credential(output: &mut impl Write, credential: &IntegrationCredential) -> io::Result<()> {
     writeln!(output, "credential state: {}", credential.state)?;

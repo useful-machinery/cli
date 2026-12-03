@@ -1,4 +1,6 @@
 use super::*;
+use rustix::fs::{Mode, OFlags, open};
+use useful_execution::StepWorkspaces;
 
 impl ExecutionJob {
     pub(super) async fn run_workflow(
@@ -9,13 +11,9 @@ impl ExecutionJob {
         attempt_id: &str,
         run_id: &str,
     ) -> ExecutionCompletion {
-        let post_stop_fence = PostStopFence::with_workflow_git(self.accepted.workflow_git.clone());
         let cancellation = admitted.execution().cancellation().source().clone();
-        if let Err(completion) = self
-            .ensure_execution_authority(&post_stop_fence, assignment_id, attempt_id)
-            .await
-        {
-            return completion;
+        if self.assignment_stop.is_cancelled() {
+            return ExecutionCompletion::fenced(None);
         }
         if self
             .enqueue(assignment_id, attempt_id, ExecutionReport::Started)
@@ -24,7 +22,7 @@ impl ExecutionJob {
             return self.abort_retained(assignment_id, attempt_id, 0, "runner_internal_failure");
         }
         if let Err(completion) = self
-            .wait_for_start_authority(&cancellation, &post_stop_fence, assignment_id, attempt_id)
+            .wait_for_start_authority(&cancellation, assignment_id, attempt_id)
             .await
         {
             return completion;
@@ -39,23 +37,35 @@ impl ExecutionJob {
                 "workflow_git_activation",
             );
         }
-        if let Err(completion) = self
-            .ensure_execution_authority(&post_stop_fence, assignment_id, attempt_id)
-            .await
-        {
-            return completion;
+        if self.assignment_stop.is_cancelled() {
+            return ExecutionCompletion::fenced(None);
         }
-        let initial_authority = self.authority_updates.borrow().clone();
-        let initial_wait = match self
-            .lease_clock
-            .start_wait(initial_authority.renewal_request)
-        {
-            Ok(wait) => wait,
-            Err(error) => {
-                self.lease_clock_failure(error);
-                return self
-                    .fail_before_execution(&post_stop_fence, assignment_id, attempt_id)
-                    .await;
+        let private = self.accepted.root.private.path();
+        let workspace_directory = match open(
+            private,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(directory) => directory,
+            Err(_) => {
+                return self.execution_environment_lost(
+                    assignment_id,
+                    attempt_id,
+                    "workspace_directory_unavailable",
+                    "step_workspaces",
+                );
+            }
+        };
+        let workspaces = StepWorkspaces::new(Arc::new(workspace_directory), private.to_path_buf());
+        admitted = match admitted.with_step_workspaces(workspaces) {
+            Ok(admitted) => admitted,
+            Err(_) => {
+                return self.execution_environment_lost(
+                    assignment_id,
+                    attempt_id,
+                    "workspace_directory_invalid",
+                    "step_workspaces",
+                );
             }
         };
         let artifacts = match self.stage_or_abort(
@@ -139,11 +149,8 @@ impl ExecutionJob {
             None
         };
 
-        if let Err(completion) = self
-            .ensure_execution_authority(&post_stop_fence, assignment_id, attempt_id)
-            .await
-        {
-            return completion;
+        if self.assignment_stop.is_cancelled() {
+            return ExecutionCompletion::fenced(None);
         }
         self.run_event.enter(RunPhase::Execution);
         view.mark_execution_started();
@@ -156,7 +163,7 @@ impl ExecutionJob {
             attempt_id.to_owned(),
             self.accepted.transition_budget,
             self.outbox.clone(),
-            post_stop_fence.clone(),
+            self.assignment_stop.clone(),
             cancellation.clone(),
             RunnerInvocationEvidence {
                 diagnostics: diagnostics.clone(),
@@ -173,6 +180,11 @@ impl ExecutionJob {
             .accepted
             .process_guards
             .registry(self.accepted.guard_processes);
+        let process_guard_registry = if self.accepted.guard_processes {
+            process_guard_registry.with_children_lock(self.accepted.root.children_lock_path())
+        } else {
+            process_guard_registry
+        };
         let seed = if let Some(continuation) = &self.accepted.continuation {
             let admitted = admitted.clone();
             let artifacts = artifacts.clone();
@@ -329,36 +341,19 @@ impl ExecutionJob {
             );
             // Enabled and disabled execution carry distinct static dispatcher types;
             // keeping each engine call explicit avoids a dynamic adapter boundary.
-            // The engine future is heap-pinned here, before the wrappers take it:
-            // `run_under_lease` and `mark_engine_terminal` each keep the future they are
-            // given in their own state, so held inline it would be copied once per wrapper
-            // into the frames above the engine. A pin inside either wrapper would leave the
-            // full future in that wrapper's unresumed state.
+            // Heap-pin the engine before wrapping it to keep the caller stack bounded.
             mark_engine_terminal(
-                run_under_lease(
-                    Box::pin(execute_workflow(
-                        admitted.clone(),
-                        &artifacts,
-                        &inputs,
-                        &diagnostics,
-                        agents,
-                        RunnerExecutionClock,
-                        cloud_commit,
-                        viewed.clone(),
-                        start,
-                    )),
-                    &self.lease_loss,
-                    &self.lease_clock,
-                    self.authority_updates.clone(),
-                    self.infrastructure_interruption.clone(),
-                    Some((initial_authority.sequence, initial_wait)),
-                    &self.causal_lease,
-                    &self.outbox,
-                    assignment_id,
-                    attempt_id,
-                    &post_stop_fence,
-                    &self.accepted.process_guards,
-                ),
+                Box::pin(execute_workflow(
+                    admitted.clone(),
+                    &artifacts,
+                    &inputs,
+                    &diagnostics,
+                    agents,
+                    RunnerExecutionClock,
+                    cloud_commit,
+                    viewed.clone(),
+                    start,
+                )),
                 Arc::clone(&self.engine_terminal),
             )
             .await
@@ -366,30 +361,17 @@ impl ExecutionJob {
             // See the enabled branch: the no-agent dispatcher is intentionally a different type,
             // and its engine future is heap-pinned for the same reason.
             mark_engine_terminal(
-                run_under_lease(
-                    Box::pin(execute_workflow(
-                        admitted.clone(),
-                        &artifacts,
-                        &inputs,
-                        &diagnostics,
-                        AgentExecution::disabled(),
-                        RunnerExecutionClock,
-                        cloud_commit,
-                        viewed.clone(),
-                        start,
-                    )),
-                    &self.lease_loss,
-                    &self.lease_clock,
-                    self.authority_updates.clone(),
-                    self.infrastructure_interruption.clone(),
-                    Some((initial_authority.sequence, initial_wait)),
-                    &self.causal_lease,
-                    &self.outbox,
-                    assignment_id,
-                    attempt_id,
-                    &post_stop_fence,
-                    &self.accepted.process_guards,
-                ),
+                Box::pin(execute_workflow(
+                    admitted.clone(),
+                    &artifacts,
+                    &inputs,
+                    &diagnostics,
+                    AgentExecution::disabled(),
+                    RunnerExecutionClock,
+                    cloud_commit,
+                    viewed.clone(),
+                    start,
+                )),
                 Arc::clone(&self.engine_terminal),
             )
             .await
@@ -399,66 +381,32 @@ impl ExecutionJob {
         }
 
         let phase_end = match &execution {
-            LeaseExecution::Completed {
-                output: Ok(result), ..
-            } => match &result.outcome {
+            Ok(result) => match &result.outcome {
                 RunOutcome::Succeeded => PhaseEnd::Succeeded,
                 RunOutcome::Failed { .. } => PhaseEnd::Failed,
-                RunOutcome::Cancelled {
-                    reason: CancellationReason::ExecutionLeaseExpired,
-                } => self
-                    .lease_loss
-                    .reason()
-                    .map_or(PhaseEnd::TimedOut, PhaseEnd::LeaseLost),
                 RunOutcome::Cancelled { .. } => PhaseEnd::Cancelled,
                 // Cloud admission refuses `workflow` steps, so no runner attempt waits or
                 // continues.
                 RunOutcome::Waiting { .. } | RunOutcome::Continued { .. } => PhaseEnd::Failed,
             },
-            LeaseExecution::Completed { output: Err(_), .. }
-            | LeaseExecution::LeaseClockFailed { .. } => PhaseEnd::Failed,
-            LeaseExecution::ContainmentDeadline => PhaseEnd::TimedOut,
+            Err(_) => PhaseEnd::Failed,
         };
-        let (result, infrastructure_interruption) = match execution {
-            LeaseExecution::Completed {
-                output: Ok(result),
-                infrastructure_interruption,
-            } => (result, infrastructure_interruption),
-            LeaseExecution::Completed {
-                output: Err(error), ..
-            } => {
+        let infrastructure_interruption = *self.infrastructure_interruption.borrow();
+        let result = match execution {
+            Ok(result) => result,
+            Err(error) => {
                 self.run_event.leave(phase_end);
                 self.collapse(
                     "runner_internal_failure",
                     coordination_cause(error),
                     "harness_execution",
                 );
-                return self
-                    .abort_unless_fenced(
-                        &post_stop_fence,
-                        assignment_id,
-                        attempt_id,
-                        observer.last_sequence(),
-                        "runner_internal_failure",
-                    )
-                    .await;
-            }
-            LeaseExecution::ContainmentDeadline => {
-                self.run_event.leave(phase_end);
-                return ExecutionCompletion::fenced(None);
-            }
-            LeaseExecution::LeaseClockFailed { quiescent, error } => {
-                self.run_event.leave(phase_end);
-                self.lease_clock_failure(error);
-                let report = quiescent.then(|| {
-                    self.abort(
-                        assignment_id,
-                        attempt_id,
-                        observer.last_sequence(),
-                        "runner_internal_failure",
-                    )
-                });
-                return ExecutionCompletion::lease_clock_failed(report.flatten());
+                return self.abort_unless_fenced(
+                    assignment_id,
+                    attempt_id,
+                    observer.last_sequence(),
+                    "runner_internal_failure",
+                );
             }
         };
         if let Some(fault) = observer.fault() {
@@ -468,15 +416,12 @@ impl ExecutionJob {
                 fault.cause(),
                 "harness_execution",
             );
-            return self
-                .abort_unless_fenced(
-                    &post_stop_fence,
-                    assignment_id,
-                    attempt_id,
-                    observer.last_sequence(),
-                    "runner_internal_failure",
-                )
-                .await;
+            return self.abort_unless_fenced(
+                assignment_id,
+                attempt_id,
+                observer.last_sequence(),
+                "runner_internal_failure",
+            );
         }
         self.run_event.leave(phase_end);
         let last_sequence = observer.last_sequence();
@@ -496,15 +441,12 @@ impl ExecutionJob {
         };
         if let Some(cause) = inconsistency {
             self.collapse("engine_result_inconsistent", cause, "harness_execution");
-            return self
-                .abort_unless_fenced(
-                    &post_stop_fence,
-                    assignment_id,
-                    attempt_id,
-                    last_sequence,
-                    "engine_result_inconsistent",
-                )
-                .await;
+            return self.abort_unless_fenced(
+                assignment_id,
+                attempt_id,
+                last_sequence,
+                "engine_result_inconsistent",
+            );
         }
 
         // Preserve private step outputs (including unexported ones) independently
@@ -549,15 +491,12 @@ impl ExecutionJob {
                 "continuation_evidence_retention_failed",
                 "continuation_execution",
             );
-            return self
-                .abort_unless_fenced(
-                    &post_stop_fence,
-                    assignment_id,
-                    attempt_id,
-                    last_sequence,
-                    "runner_internal_failure",
-                )
-                .await;
+            return self.abort_unless_fenced(
+                assignment_id,
+                attempt_id,
+                last_sequence,
+                "runner_internal_failure",
+            );
         }
         // The settling owner snapshots after finalizers, before publication can
         // fail. Keep the snapshot with the retained report even without a set.
@@ -681,51 +620,42 @@ impl ExecutionJob {
                     .deliver_artifacts(assignment_id, attempt_id, &artifacts, prepared)
                     .await;
                 self.run_event.leave(match &delivery {
-                    Ok(
-                        ArtifactDeliveryOutcome::Delivered { .. }
-                        | ArtifactDeliveryOutcome::Prepared { .. },
-                    ) => PhaseEnd::Succeeded,
-                    Ok(
-                        ArtifactDeliveryOutcome::Failed(_) | ArtifactDeliveryOutcome::AuthorityLost,
-                    )
-                    | Err(_) => PhaseEnd::Failed,
+                    ArtifactDeliveryOutcome::Delivered { .. }
+                    | ArtifactDeliveryOutcome::Prepared { .. } => PhaseEnd::Succeeded,
+                    ArtifactDeliveryOutcome::Failed(_) | ArtifactDeliveryOutcome::AuthorityLost => {
+                        PhaseEnd::Failed
+                    }
                 });
                 delivery
             }
-            _ => Ok(internal_delivery_failure("preparation")),
+            _ => internal_delivery_failure("preparation"),
         };
-        let delivery = match delivery {
-            Ok(delivery) => delivery,
-            Err(error) => {
-                self.lease_loss.name(LeaseLossReason::ClockFailed);
-                self.lease_clock_failure(error);
-                post_stop_fence.fence();
-                self.accepted.process_guards.begin_forced_containment();
-                return ExecutionCompletion::lease_clock_failed(self.abort(
-                    assignment_id,
-                    attempt_id,
-                    last_sequence,
-                    "runner_internal_failure",
-                ));
-            }
-        };
-        if delivery == ArtifactDeliveryOutcome::AuthorityLost {
+        // Authority may be withdrawn during artifact preparation or delivery.
+        // Keep the execution report even though this session can no longer
+        // register artifacts.
+        let late_withdrawal = (*self.infrastructure_interruption.borrow())
+            .filter(|interruption| *interruption == InfrastructureInterruption::AuthorityWithdrawn);
+        let authority_withdrawn = late_withdrawal.is_some();
+        if delivery == ArtifactDeliveryOutcome::AuthorityLost
+            && (!authority_withdrawn || self.assignment_stop.is_cancelled())
+        {
             return ExecutionCompletion::fenced(None);
         }
-        let infrastructure_interruption = infrastructure_interruption.or(match &result.outcome {
-            RunOutcome::Cancelled {
-                reason: CancellationReason::RunnerShutdown,
-            } => Some(InfrastructureInterruption::RunnerShutdown),
-            RunOutcome::Cancelled {
-                reason: CancellationReason::ExecutionLeaseExpired,
-            } => Some(InfrastructureInterruption::ExecutionLeaseExpired),
-            RunOutcome::Succeeded
-            | RunOutcome::Failed { .. }
-            | RunOutcome::Cancelled { .. }
-            | RunOutcome::Waiting { .. }
-            | RunOutcome::Continued { .. } => None,
-        });
+        let infrastructure_interruption =
+            late_withdrawal
+                .or(infrastructure_interruption)
+                .or(match &result.outcome {
+                    RunOutcome::Cancelled {
+                        reason: CancellationReason::RunnerShutdown,
+                    } => Some(InfrastructureInterruption::RunnerShutdown),
+                    RunOutcome::Succeeded
+                    | RunOutcome::Failed { .. }
+                    | RunOutcome::Cancelled { .. }
+                    | RunOutcome::Waiting { .. }
+                    | RunOutcome::Continued { .. } => None,
+                });
         let workspace_disposition = match (&result.outcome, &delivery) {
+            _ if authority_withdrawn => WorkspaceDisposition::Retain(RetentionReason::Interrupted),
             (RunOutcome::Succeeded, ArtifactDeliveryOutcome::Prepared { .. }) => {
                 WorkspaceDisposition::Remove
             }
@@ -800,7 +730,7 @@ impl ExecutionJob {
             },
             RunOutcome::Cancelled { reason } => {
                 let report = if let Some(interruption) = infrastructure_interruption {
-                    let Some(report) = self.interruption_report(
+                    self.interruption_report(
                         last_sequence,
                         interruption,
                         terminal_outcome(
@@ -812,15 +742,7 @@ impl ExecutionJob {
                             recovery_summaries,
                         ),
                         artifact_delivery,
-                    ) else {
-                        return self.abort_retained(
-                            assignment_id,
-                            attempt_id,
-                            last_sequence,
-                            "runner_internal_failure",
-                        );
-                    };
-                    report
+                    )
                 } else if matches!(
                     reason,
                     CancellationReason::UserRequest | CancellationReason::ForceAbort
@@ -844,15 +766,12 @@ impl ExecutionJob {
                         "unexpected_cancellation_reason",
                         "harness_execution",
                     );
-                    return self
-                        .abort_unless_fenced(
-                            &post_stop_fence,
-                            assignment_id,
-                            attempt_id,
-                            last_sequence,
-                            "runner_internal_failure",
-                        )
-                        .await;
+                    return self.abort_unless_fenced(
+                        assignment_id,
+                        attempt_id,
+                        last_sequence,
+                        "runner_internal_failure",
+                    );
                 };
                 if matches!(
                     reason,
@@ -870,22 +789,19 @@ impl ExecutionJob {
                     "unexpected_waiting_outcome",
                     "harness_execution",
                 );
-                return self
-                    .abort_unless_fenced(
-                        &post_stop_fence,
-                        assignment_id,
-                        attempt_id,
-                        last_sequence,
-                        "runner_internal_failure",
-                    )
-                    .await;
+                return self.abort_unless_fenced(
+                    assignment_id,
+                    attempt_id,
+                    last_sequence,
+                    "runner_internal_failure",
+                );
             }
         };
         ExecutionCompletion::containment_gated(report, workspace_disposition)
     }
 
     /// A tree run: `useful workflow run create`, or the adopted run of a continuation, and the
-    /// resume loop under the assignment's lease, its root progress and step observations
+    /// resume loop under the assignment, its root progress and step observations
     /// queued as they change, then the record's exit as the attempt's one terminal report,
     /// after the gate transitions that reach it and with no step transition.
     pub(super) async fn run_tree(
@@ -894,13 +810,9 @@ impl ExecutionJob {
         assignment_id: &str,
         attempt_id: &str,
     ) -> ExecutionCompletion {
-        let post_stop_fence = PostStopFence::with_workflow_git(self.accepted.workflow_git.clone());
         let cancellation = tree.cancellation().source().clone();
-        if let Err(completion) = self
-            .ensure_execution_authority(&post_stop_fence, assignment_id, attempt_id)
-            .await
-        {
-            return completion;
+        if self.assignment_stop.is_cancelled() {
+            return ExecutionCompletion::fenced(None);
         }
         if self
             .enqueue(assignment_id, attempt_id, ExecutionReport::Started)
@@ -909,13 +821,13 @@ impl ExecutionJob {
             return self.abort_retained(assignment_id, attempt_id, 0, "runner_internal_failure");
         }
         if let Err(completion) = self
-            .wait_for_start_authority(&cancellation, &post_stop_fence, assignment_id, attempt_id)
+            .wait_for_start_authority(&cancellation, assignment_id, attempt_id)
             .await
         {
             return completion;
         }
         // A tree run on a GitHub project serves the workspace's Git read access under the
-        // lease as an engine run does; one on a GitLab project has no relay to start.
+        // assignment as an engine run does; one on a GitLab project has no relay to start.
         if self.accepted.workflow_git.is_some() {
             if !self.activate_workflow_git().await
                 && cancellation.cancellation_reason() != Some(CancellationReason::RunnerShutdown)
@@ -927,46 +839,14 @@ impl ExecutionJob {
                     "workflow_git_activation",
                 );
             }
-            if let Err(completion) = self
-                .ensure_execution_authority(&post_stop_fence, assignment_id, attempt_id)
-                .await
-            {
-                return completion;
+            if self.assignment_stop.is_cancelled() {
+                return ExecutionCompletion::fenced(None);
             }
         }
-        let initial_authority = self.authority_updates.borrow().clone();
-        let initial_wait = match self
-            .lease_clock
-            .start_wait(initial_authority.renewal_request)
-        {
-            Ok(wait) => wait,
-            Err(error) => {
-                self.lease_clock_failure(error);
-                return self
-                    .fail_before_execution(&post_stop_fence, assignment_id, attempt_id)
-                    .await;
-            }
-        };
         self.run_event.enter(RunPhase::Execution);
         let report = |report| self.enqueue(assignment_id, attempt_id, report).is_some();
-        let execution = mark_engine_terminal(
-            run_under_lease(
-                tree.drive(&report),
-                &self.lease_loss,
-                &self.lease_clock,
-                self.authority_updates.clone(),
-                self.infrastructure_interruption.clone(),
-                Some((initial_authority.sequence, initial_wait)),
-                &self.causal_lease,
-                &self.outbox,
-                assignment_id,
-                attempt_id,
-                &post_stop_fence,
-                &self.accepted.process_guards,
-            ),
-            Arc::clone(&self.engine_terminal),
-        )
-        .await;
+        let execution =
+            mark_engine_terminal(tree.drive(&report), Arc::clone(&self.engine_terminal)).await;
         if let Some(workflow_git) = &self.accepted.workflow_git {
             workflow_git.disable();
         }
@@ -986,13 +866,8 @@ impl ExecutionJob {
             ));
         }
         let end = match execution {
-            LeaseExecution::Completed {
-                output: Ok(end), ..
-            } => end,
-            LeaseExecution::Completed {
-                output: Err(super::super::tree_run::DriveFailure::ReportUnqueued),
-                ..
-            } => {
+            Ok(end) => end,
+            Err(super::super::tree_run::DriveFailure::ReportUnqueued) => {
                 self.run_event.leave(PhaseEnd::Failed);
                 return self.abort_retained(
                     assignment_id,
@@ -1001,32 +876,15 @@ impl ExecutionJob {
                     "runner_internal_failure",
                 );
             }
-            LeaseExecution::Completed {
-                output: Err(super::super::tree_run::DriveFailure::Cause(cause)),
-                ..
-            } => {
+            Err(super::super::tree_run::DriveFailure::Cause(cause)) => {
                 self.run_event.leave(PhaseEnd::Failed);
                 self.collapse("runner_internal_failure", cause, "harness_execution");
-                return self
-                    .abort_unless_fenced(
-                        &post_stop_fence,
-                        assignment_id,
-                        attempt_id,
-                        0,
-                        "runner_internal_failure",
-                    )
-                    .await;
-            }
-            LeaseExecution::ContainmentDeadline => {
-                self.run_event.leave(PhaseEnd::TimedOut);
-                return ExecutionCompletion::fenced(None);
-            }
-            LeaseExecution::LeaseClockFailed { quiescent, error } => {
-                self.run_event.leave(PhaseEnd::Failed);
-                self.lease_clock_failure(error);
-                let report = quiescent
-                    .then(|| self.abort(assignment_id, attempt_id, 0, "runner_internal_failure"));
-                return ExecutionCompletion::lease_clock_failed(report.flatten());
+                return self.abort_unless_fenced(
+                    assignment_id,
+                    attempt_id,
+                    0,
+                    "runner_internal_failure",
+                );
             }
         };
         // A `mirror/` the runner could not read reports no writes and no
@@ -1057,26 +915,17 @@ impl ExecutionJob {
             TreeConclusion::Unreportable(cause) => {
                 self.run_event.leave(PhaseEnd::Failed);
                 self.collapse("runner_internal_failure", cause, "harness_execution");
-                return self
-                    .abort_unless_fenced(
-                        &post_stop_fence,
-                        assignment_id,
-                        attempt_id,
-                        0,
-                        "runner_internal_failure",
-                    )
-                    .await;
+                return self.abort_unless_fenced(
+                    assignment_id,
+                    attempt_id,
+                    0,
+                    "runner_internal_failure",
+                );
             }
         };
         self.run_event.leave(match &result {
             TransportResult::Released | TransportResult::Succeeded => PhaseEnd::Succeeded,
             TransportResult::Failed { .. } => PhaseEnd::Failed,
-            TransportResult::Interrupted {
-                reason: CancellationReason::ExecutionLeaseExpired,
-            } => self
-                .lease_loss
-                .reason()
-                .map_or(PhaseEnd::TimedOut, PhaseEnd::LeaseLost),
             TransportResult::Cancelled { .. } | TransportResult::Interrupted { .. } => {
                 PhaseEnd::Cancelled
             }
@@ -1097,25 +946,13 @@ impl ExecutionJob {
                 },
                 WorkspaceDisposition::Retain(RetentionReason::Released),
             ),
-            TransportResult::Interrupted { reason } => {
-                let interruption = if reason == CancellationReason::RunnerShutdown {
-                    InfrastructureInterruption::RunnerShutdown
-                } else {
-                    InfrastructureInterruption::ExecutionLeaseExpired
-                };
-                let Some(report) = self.interruption_report(
+            TransportResult::Interrupted { .. } => {
+                let report = self.interruption_report(
                     last_sequence,
-                    interruption,
+                    InfrastructureInterruption::RunnerShutdown,
                     result.outcome(),
                     artifact_delivery,
-                ) else {
-                    return self.abort_retained(
-                        assignment_id,
-                        attempt_id,
-                        last_sequence,
-                        "runner_internal_failure",
-                    );
-                };
+                );
                 (
                     report,
                     WorkspaceDisposition::Retain(RetentionReason::Interrupted),
@@ -1191,17 +1028,12 @@ impl ExecutionJob {
         interruption: InfrastructureInterruption,
         terminal_outcome: Value,
         artifact_delivery: Value,
-    ) -> Option<ExecutionReport> {
-        let lease_loss = match interruption {
-            InfrastructureInterruption::RunnerShutdown => None,
-            InfrastructureInterruption::ExecutionLeaseExpired => Some(self.lease_loss.reason()?),
-        };
-        Some(ExecutionReport::Interrupted {
+    ) -> ExecutionReport {
+        ExecutionReport::Interrupted {
             final_execution_event_sequence,
             reason: interruption.report_reason().to_owned(),
-            lease_loss,
             terminal_outcome,
             artifact_delivery,
-        })
+        }
     }
 }

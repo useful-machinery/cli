@@ -22,6 +22,13 @@ use crate::workflow_run::{RunBundle, fixture_path_with_host_tools, isolated_comm
 
 const RECORDING_VARIABLE: &str = "HARNESS_STAND_IN_RECORDINGS";
 const SHELL_VARIABLES: &[&str] = &[RECORDING_VARIABLE, "PWD", "OLDPWD", "SHLVL", "_"];
+/// On macOS, CoreFoundation sets this in the launching guard worker's own environment,
+/// and the launched program inherits it.
+const PLATFORM_VARIABLES: &[&str] = if cfg!(target_os = "macos") {
+    &["__CF_USER_TEXT_ENCODING"]
+} else {
+    &[]
+};
 
 #[derive(Debug)]
 pub(super) struct RecordedLaunch {
@@ -112,7 +119,12 @@ pub(super) fn record_process(root: &Path, stdin: Vec<u8>) -> RecordedLaunch {
     let directory = root.join(pid.to_string());
     fs::create_dir(&directory).unwrap();
     let mut environment: Vec<_> = env::vars_os()
-        .filter(|(name, _)| !SHELL_VARIABLES.iter().any(|variable| name == variable))
+        .filter(|(name, _)| {
+            !SHELL_VARIABLES
+                .iter()
+                .chain(PLATFORM_VARIABLES)
+                .any(|variable| name == variable)
+        })
         .collect();
     environment.sort();
     let process = RecordedProcess {
@@ -604,6 +616,17 @@ fn share_pi_result_connection(connection: &UnixStream, observer: &Path) {
         .unwrap(),
         1
     );
+    let held = observed_connection_marker(observer);
+    crate::poll_until(
+        "the observer to hold the result connection",
+        || held.exists(),
+        |held| *held,
+    );
+}
+
+/// The file a reply observer creates once it holds the shared result connection.
+pub(super) fn observed_connection_marker(observer: &Path) -> PathBuf {
+    observer.with_file_name("connection-held")
 }
 
 pub(super) fn read_pi_result_reply(connection: &mut UnixStream, read_eof: bool) -> Value {

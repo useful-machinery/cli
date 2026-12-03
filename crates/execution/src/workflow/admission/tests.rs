@@ -1894,8 +1894,11 @@ fn workflow_admission_only_forwards_base_and_explicit_safe_names() {
         ("USEFUL_SOURCE_TOKEN_FD", "9"),
     ]);
 
-    let filtered =
-        environment.for_workflow_children(&["VISIBLE".to_owned()].into(), &BTreeSet::new());
+    let filtered = environment.for_workflow_children(
+        &["VISIBLE".to_owned()].into(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    );
     assert_eq!(
         filtered.variable(OsStr::new("PATH")),
         Some(OsStr::new("/bin"))
@@ -1933,7 +1936,7 @@ fn workflow_admission_forwards_only_the_declared_grant_token_names() {
 
     assert_eq!(
         environment
-            .for_workflow_children(&declared, &BTreeSet::new())
+            .for_workflow_children(&declared, &BTreeSet::new(), &BTreeSet::new())
             .variables()
             .keys()
             .collect::<Vec<_>>(),
@@ -1941,7 +1944,7 @@ fn workflow_admission_forwards_only_the_declared_grant_token_names() {
     );
     assert_eq!(
         environment
-            .for_workflow_children(&BTreeSet::new(), &BTreeSet::new())
+            .for_workflow_children(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new())
             .variables()
             .keys()
             .collect::<Vec<_>>(),
@@ -1965,7 +1968,7 @@ fn node_narrowing_drops_only_root_names_the_node_omits() {
         .into();
     let kept = ["VISIBLE".to_owned()].into();
 
-    let narrowed = environment.narrowed_for_node(&root, &kept, &BTreeSet::new());
+    let narrowed = environment.narrowed_for_node(&root, &kept, &BTreeSet::new(), &BTreeSet::new());
     assert_eq!(
         narrowed.variables().keys().collect::<Vec<_>>(),
         [
@@ -1982,7 +1985,7 @@ fn node_narrowing_drops_only_root_names_the_node_omits() {
         .iter()
         .copied()
         .collect();
-    let narrowed = environment.narrowed_for_node(&root, &kept, &integrations);
+    let narrowed = environment.narrowed_for_node(&root, &kept, &integrations, &BTreeSet::new());
     assert_eq!(
         narrowed.variables().keys().collect::<Vec<_>>(),
         [
@@ -1996,7 +1999,7 @@ fn node_narrowing_drops_only_root_names_the_node_omits() {
     );
 }
 
-/// Launching environment names used by the integration fixtures.
+/// The launching environment includes provider names and ordinary token variables.
 const INTEGRATION_ENVIRONMENT: [(&str, &str); 13] = [
     ("GH_TOKEN", "launching-gh-token"),
     ("GH_TOKEN_FILE", "/launching/gh-token"),
@@ -2123,11 +2126,6 @@ fn admission_keeps_the_environment_names_of_each_declared_integration() {
             &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"][..],
         ),
         ("codex", &["CODEX_HOME"][..]),
-        ("mergify", &["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"][..]),
-        (
-            "buildkite",
-            &["BUILDKITE_API_TOKEN", "BUILDKITE_API_TOKEN_FILE"][..],
-        ),
     ] {
         let fixture = WorkflowFixture::new(&declaring_workflow(&format!(
             "requires:\n  integrations:\n    {provider}: {{}}\n"
@@ -2235,7 +2233,7 @@ steps:
         declared
     );
     assert_eq!(
-        named_values(&admitted.recovery_handler_environment("handled")),
+        named_values(&admitted.recovery_handler_environment("handled").environment),
         declared
     );
     assert_eq!(
@@ -2250,6 +2248,249 @@ steps:
     );
 }
 
+const SECRET_ENVIRONMENT: [(&str, &str); 5] = [
+    ("DEPLOY_KEY", "launching-deploy-key"),
+    ("DEPLOY_KEY_FILE", "/launching/deploy-key"),
+    ("NOTIFY_TOKEN", "launching-notify-token"),
+    ("PATH", "/bin"),
+    ("UNRELATED", "private"),
+];
+
+#[test]
+fn required_secret_does_not_forward_runner_private_github_token() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {secrets: {GITHUB_TOKEN: {}}}\n",
+    ));
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([("GITHUB_TOKEN", "synthetic-runner-token")]),
+        ),
+    )
+    .unwrap();
+    assert!(
+        admitted
+            .node_environment("check")
+            .variable(OsStr::new("GITHUB_TOKEN"))
+            .is_none()
+    );
+}
+
+struct IssuedGithubToken;
+
+impl StepCredentialResolver for IssuedGithubToken {
+    fn resolve(&self, _: StepCredentialRequest) -> std::io::Result<StepCredentialAnswer> {
+        Ok(StepCredentialAnswer {
+            environment: [("GITHUB_TOKEN".into(), "issued-secret".into())]
+                .into_iter()
+                .collect(),
+            ..StepCredentialAnswer::default()
+        })
+    }
+}
+
+// No key is reserved: a secret the resolver issues under a runner-private name reaches the
+// step, where the launching environment's value under that name never does.
+#[test]
+fn a_resolved_secret_reaches_a_step_under_a_runner_private_name() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {secrets: {GITHUB_TOKEN: {}}}\n",
+    ));
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([("GITHUB_TOKEN", "synthetic-runner-token")]),
+        )
+        .with_step_credentials(Arc::new(IssuedGithubToken)),
+    )
+    .unwrap();
+    assert_eq!(
+        admitted
+            .node_environment("check")
+            .variable(OsStr::new("GITHUB_TOKEN")),
+        Some(OsStr::new("issued-secret")),
+    );
+}
+
+#[test]
+fn steps_keep_the_names_of_required_secrets_without_passthrough() {
+    let fixture = WorkflowFixture::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [DEPLOY_KEY]
+requires:
+  secrets: {DEPLOY_KEY: {}, NOTIFY_TOKEN: {}}
+steps:
+  check:
+    kind: cmd
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        environmentPassthrough: []
+        command:
+          argv: ["true"]
+    command:
+      argv: ["true"]
+  narrowed:
+    kind: cmd
+    environmentPassthrough: []
+    command:
+      argv: ["true"]
+finalizers:
+  release:
+    kind: cmd
+    environmentPassthrough: []
+    command:
+      argv: ["true"]
+"#,
+    );
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(&fixture, EnvironmentSnapshot::new(SECRET_ENVIRONMENT)),
+    )
+    .unwrap();
+    let expected = &SECRET_ENVIRONMENT[..4];
+    for node in ["check", "narrowed", "release"] {
+        assert_eq!(named_values(&admitted.node_environment(node)), expected);
+    }
+    assert_eq!(
+        named_values(&admitted.recovery_handler_environment("check").environment),
+        expected,
+    );
+
+    let undeclared = WorkflowFixture::new(&declaring_workflow(""));
+    let admitted = admit_local_workflow(
+        undeclared.resolve(),
+        ResolvedInputs::default(),
+        integration_context(&undeclared, EnvironmentSnapshot::new(SECRET_ENVIRONMENT)),
+    )
+    .unwrap();
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [("PATH", "/bin")],
+    );
+}
+
+// SC-SECRET-1
+#[test]
+fn a_nested_stage_cannot_restore_a_secret_its_requirement_drops() {
+    for passthrough in ["", "environmentPassthrough: [DEPLOY_KEY]\n"] {
+        let fixture = WorkflowFixture::new(&format!(
+            "schemaVersion: 1\n{passthrough}requires:\n  secrets: {{DEPLOY_KEY: {{}}, NOTIFY_TOKEN: {{}}}}\nsteps:\n  deploy:\n    kind: workflow\n    workflow: stage.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
+        ));
+        let stage = Path::new("stage.yaml");
+        fs::write(
+            fixture.source_root.join(stage),
+            declaring_workflow(&format!(
+                "{passthrough}requires: {{secrets: {{NOTIFY_TOKEN: {{}}}}}}\n",
+            )),
+        )
+        .unwrap();
+        let tree = validated_tree(&fixture.source_root);
+        let parent = admit_local_workflow(
+            fixture.resolve(),
+            ResolvedInputs::default(),
+            integration_context(&fixture, EnvironmentSnapshot::new(SECRET_ENVIRONMENT))
+                .with_tree(tree.clone()),
+        )
+        .unwrap();
+        let execution = parent.execution();
+        let admitted = admit_local_workflow(
+            resolution::resolve(&fixture.source_root, stage).unwrap(),
+            ResolvedInputs::default(),
+            integration_context(&fixture, execution.environment().clone())
+                .with_tree(tree)
+                .with_parent_integration_requirement(
+                    execution.integration_requirement().clone(),
+                    execution.forwarded_integration_names().clone(),
+                )
+                .with_parent_secret_requirement(execution.secret_requirement().clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            named_values(&admitted.node_environment("check")),
+            [("NOTIFY_TOKEN", "launching-notify-token"), ("PATH", "/bin")],
+        );
+    }
+}
+
+#[test]
+fn a_stage_keeps_a_name_it_still_requires_as_a_secret_or_an_integration() {
+    let fixture = WorkflowFixture::new(
+        "schemaVersion: 1\nrequires:\n  integrations: {github: {}, linear: {}}\n  secrets: {GH_TOKEN: {}, DEPLOY_KEY: {}}\nsteps:\n  deploy:\n    kind: workflow\n    workflow: stage.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
+    );
+    let stage = Path::new("stage.yaml");
+    let launching = EnvironmentSnapshot::new([
+        ("DEPLOY_KEY", "launching-deploy-key"),
+        ("GH_TOKEN", "launching-github-token"),
+        ("GH_TOKEN_FILE", "/launching/github-token"),
+        ("PATH", "/bin"),
+    ]);
+    for (requires, expected) in [
+        // The stage drops the `github` integration and keeps the `GH_TOKEN` secret.
+        (
+            "requires: {integrations: {linear: {}}}\n",
+            &[
+                ("DEPLOY_KEY", "launching-deploy-key"),
+                ("GH_TOKEN", "launching-github-token"),
+                ("GH_TOKEN_FILE", "/launching/github-token"),
+                ("PATH", "/bin"),
+            ][..],
+        ),
+        // The stage drops the `GH_TOKEN` secret and keeps the `github` integration.
+        (
+            "requires: {secrets: {DEPLOY_KEY: {}}}\n",
+            &[
+                ("DEPLOY_KEY", "launching-deploy-key"),
+                ("GH_TOKEN", "launching-github-token"),
+                ("GH_TOKEN_FILE", "/launching/github-token"),
+                ("PATH", "/bin"),
+            ][..],
+        ),
+        // The stage drops both, so neither name reaches it.
+        (
+            "requires: {integrations: {linear: {}}, secrets: {DEPLOY_KEY: {}}}\n",
+            &[("DEPLOY_KEY", "launching-deploy-key"), ("PATH", "/bin")][..],
+        ),
+    ] {
+        fs::write(
+            fixture.source_root.join(stage),
+            declaring_workflow(requires),
+        )
+        .unwrap();
+        let tree = validated_tree(&fixture.source_root);
+        let parent = admit_local_workflow(
+            fixture.resolve(),
+            ResolvedInputs::default(),
+            integration_context(&fixture, launching.clone()).with_tree(tree.clone()),
+        )
+        .unwrap();
+        let execution = parent.execution();
+        let admitted = admit_local_workflow(
+            resolution::resolve(&fixture.source_root, stage).unwrap(),
+            ResolvedInputs::default(),
+            integration_context(&fixture, execution.environment().clone())
+                .with_tree(tree)
+                .with_parent_integration_requirement(
+                    execution.integration_requirement().clone(),
+                    execution.forwarded_integration_names().clone(),
+                )
+                .with_parent_secret_requirement(execution.secret_requirement().clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            named_values(&admitted.node_environment("check")),
+            expected,
+            "{requires}"
+        );
+    }
+}
+
 #[derive(Default)]
 struct RecordingStepCredentials {
     requests: Mutex<Vec<StepCredentialRequest>>,
@@ -2259,10 +2500,7 @@ struct RecordingStepCredentials {
 }
 
 impl StepCredentialResolver for RecordingStepCredentials {
-    fn resolve(
-        &self,
-        request: StepCredentialRequest,
-    ) -> std::io::Result<StepCredentialEnvironment> {
+    fn resolve(&self, request: StepCredentialRequest) -> std::io::Result<StepCredentialAnswer> {
         let mut requests = self.requests.lock().unwrap();
         requests.push(request);
         if self.refuse {
@@ -2270,6 +2508,9 @@ impl StepCredentialResolver for RecordingStepCredentials {
         }
         let call = requests.len();
         let mut answer: StepCredentialEnvironment = [
+            ("DEPLOY_KEY", format!("resolved-deploy-key-{call}")),
+            ("DEPLOY_KEY_FILE", format!("/deploy-key-{call}")),
+            ("NOTIFY_TOKEN", format!("resolved-notify-token-{call}")),
             ("GH_TOKEN", format!("github-{call}")),
             ("GH_TOKEN_FILE", format!("/github-{call}")),
             ("USEFUL_LINEAR_ACCESS_TOKEN", format!("linear-{call}")),
@@ -2295,7 +2536,10 @@ impl StepCredentialResolver for RecordingStepCredentials {
                 format!("claude-{call}").into(),
             );
         }
-        Ok(answer)
+        Ok(StepCredentialAnswer {
+            environment: answer,
+            ..StepCredentialAnswer::default()
+        })
     }
 }
 
@@ -2322,6 +2566,78 @@ steps:
       argv: [\"true\"]
 ",
     )
+}
+
+#[test]
+fn each_step_resolves_required_secrets_at_its_files_side() {
+    let fixture = WorkflowFixture::new(
+        "schemaVersion: 1\nenvironmentPassthrough: [GH_TOKEN]\nrequires:\n  secrets: {DEPLOY_KEY: {as: org}, GH_TOKEN: {}, NOTIFY_TOKEN: {}}\nsteps:\n  deploy:\n    kind: workflow\n    workflow: stage.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
+    );
+    let stage = Path::new("stage.yaml");
+    fs::write(
+        fixture.source_root.join(stage),
+        declaring_workflow(
+            "environmentPassthrough: [GH_TOKEN]\nrequires: {secrets: {NOTIFY_TOKEN: {as: member}}}\n",
+        ),
+    )
+    .unwrap();
+    let tree = validated_tree(&fixture.source_root);
+    let resolver = Arc::new(RecordingStepCredentials::default());
+    let parent = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(&fixture, EnvironmentSnapshot::new(SECRET_ENVIRONMENT))
+            .with_tree(tree.clone())
+            .with_step_credentials(resolver.clone()),
+    )
+    .unwrap();
+    let environment = parent.node_environment("deploy");
+    assert_eq!(
+        environment.variable(OsStr::new("DEPLOY_KEY")),
+        Some(OsStr::new("resolved-deploy-key-1")),
+    );
+    assert_eq!(
+        environment.variable(OsStr::new("DEPLOY_KEY_FILE")),
+        Some(OsStr::new("/deploy-key-1")),
+    );
+    assert!(environment.variable(OsStr::new("GITLAB_TOKEN")).is_none());
+
+    let execution = parent.execution();
+    let child = admit_local_workflow(
+        resolution::resolve(&fixture.source_root, stage).unwrap(),
+        ResolvedInputs::default(),
+        integration_context(&fixture, execution.environment().clone())
+            .with_tree(tree)
+            .with_parent_integration_requirement(
+                execution.integration_requirement().clone(),
+                execution.forwarded_integration_names().clone(),
+            )
+            .with_parent_secret_requirement(execution.secret_requirement().clone())
+            .with_step_credentials(resolver.clone()),
+    )
+    .unwrap();
+    let environment = child.node_environment("check");
+    assert_eq!(
+        environment.variable(OsStr::new("NOTIFY_TOKEN")),
+        Some(OsStr::new("resolved-notify-token-2")),
+    );
+    assert!(environment.variable(OsStr::new("DEPLOY_KEY")).is_none());
+    assert!(environment.variable(OsStr::new("GH_TOKEN")).is_none());
+    let requests = resolver.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].requirements.is_empty());
+    assert_eq!(
+        serde_json::to_value(&requests[0]).unwrap()["secrets"],
+        serde_json::json!([
+            ["DEPLOY_KEY", "org"],
+            ["GH_TOKEN", "any"],
+            ["NOTIFY_TOKEN", "any"]
+        ]),
+    );
+    assert_eq!(
+        serde_json::to_value(&requests[1]).unwrap()["secrets"],
+        serde_json::json!([["NOTIFY_TOKEN", "member"]]),
+    );
 }
 
 fn step_credentials_context(
@@ -2383,7 +2699,7 @@ fn each_step_start_resolves_its_requirements_and_passthrough_providers() {
             ]
         );
     }
-    let recovery = admitted.recovery_handler_environment("check");
+    let recovery = admitted.recovery_handler_environment("check").environment;
     assert_eq!(
         named_values(&recovery),
         [

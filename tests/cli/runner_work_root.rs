@@ -15,8 +15,10 @@ use super::runner_prune::prune;
 use super::runner_status::ServeStatusFixture;
 
 const LOCK: &str = ".useful-runner-serve.lock";
+const CHILDREN: &str = ".useful-runner-children";
 const STEP_FENCE: &str = ".useful-runner-step-fence";
 pub(super) const OWNER: &str = ".useful-runner-serve-owner-v1";
+const OBSERVATION_QUEUE: &str = ".useful-runner-observation-queue";
 pub(super) const ATTEMPT: &str = ".useful-runner-serve-attempt-v1";
 const RECOVERY_ROOT: &str = ".useful-recovery-root-v1.json";
 
@@ -99,13 +101,18 @@ fn unlinking_the_lock_does_not_let_another_config_serve_on_the_same_work_root() 
 
     assert_eq!(exit.code(), Some(5), "{stderr}");
     assert_eq!(fs::read(boot.join(OWNER)).unwrap(), marker);
-    assert_eq!(fs::read_dir(&boot).unwrap().count(), 1);
+    let mut owned: Vec<_> = fs::read_dir(&boot)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    owned.sort();
+    assert_eq!(owned, [boot.join(OBSERVATION_QUEUE), boot.join(OWNER)]);
     let mut entries: Vec<_> = fs::read_dir(&work)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
     entries.sort();
-    assert_eq!(entries, [work.join(STEP_FENCE), boot]);
+    assert_eq!(entries, [work.join(CHILDREN), work.join(STEP_FENCE), boot]);
     assert!(running.exited().is_none());
 }
 

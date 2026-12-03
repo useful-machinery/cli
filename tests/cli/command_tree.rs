@@ -160,9 +160,11 @@ fn installed_command_tree_follows_the_command_grammar() {
         "project update",
         "runner prune",
     ];
-    const UNPAGINATED_LISTS: [&str; 4] = [
+    const UNPAGINATED_LISTS: [&str; 6] = [
         "account credential list",
+        "account notification list",
         "org credential list",
+        "org provider list",
         "runner join-key list",
         "workflow definition list",
     ];

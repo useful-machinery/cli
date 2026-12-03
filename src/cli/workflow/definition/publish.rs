@@ -11,6 +11,7 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 use serde::Serialize;
 
+use super::cloud_report::{NAME_REPOSITORIES, repositories_required};
 use super::report::{display, write_invalid, write_json};
 use super::target::{self, Answer, Found, InEffect, Leaf, Named, On, Options, Project};
 use super::{resend_once, with_api};
@@ -693,6 +694,7 @@ fn write_cloud_published(
                 .map(|failure| cloud_failure(failure).0),
             status: refusal.map(|refusal| refusal.status),
             problem: refusal.map(|refusal| refusal.problem.as_str()),
+            reason: refusal.and_then(|refusal| refusal.reason.as_deref()),
             workflow: refusal.and_then(|refusal| refusal.workflow.as_ref()),
             diagnostic: reached.as_ref().err().and_then(invalid_response_diagnostic),
         };
@@ -762,6 +764,13 @@ fn write_cloud_published(
                     {
                         writeln!(stderr, "integration: {}", display(integration))?;
                     }
+                    if let Some(repository) = refusal
+                        .workflow
+                        .as_ref()
+                        .and_then(|detail| detail.repository.as_deref())
+                    {
+                        writeln!(stderr, "repository: {}", display(repository))?;
+                    }
                     if let Some(key) = refusal
                         .workflow
                         .as_ref()
@@ -797,6 +806,9 @@ fn write_cloud_published(
                         diagnostic.write(&mut stderr)?;
                     }
                 }
+            }
+            if refusal.is_some_and(|refusal| repositories_required(refusal)) {
+                writeln!(stderr, "\n{NAME_REPOSITORIES}")?;
             }
             let ambiguous =
                 refusal.is_some_and(|refusal| refusal.problem == DEFINITION_REUSE_AMBIGUOUS);
@@ -897,8 +909,8 @@ struct JsonCloudPublished<'a> {
 
 /// The Cloud publication: the existing definition it was addressed to, the definition and
 /// revision it reached with whether it was created, reused or published to and whether the tree
-/// was reused, or its failure with a refusal's status, problem slug and `workflow` safe facts
-/// or an invalid response's diagnostic.
+/// was reused, or its failure with a refusal's status, problem slug, `reason` and `workflow`
+/// safe facts or an invalid response's diagnostic.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonCloud<'a> {
@@ -930,6 +942,8 @@ struct JsonCloud<'a> {
     status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     problem: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workflow: Option<&'a WorkflowProblemDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]

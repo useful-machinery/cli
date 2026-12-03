@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::assignment::{AssignmentFixture, AssignmentSession, Source, effect};
+use super::assignment::{AssignmentFixture, AssignmentSession, Source};
 use super::claude_code_harness::{ClaudeCodeScript, ClaudeCodeStandIn};
 use super::gateway::RunnerWelcome;
 use super::pi_installation::quote;
@@ -145,16 +145,6 @@ async fn tree_assignment_lists_work_in_order_and_reads_the_settled_run() {
     assert_eq!(settled["outputs"], report_output(true));
     assert_eq!(step(run, "cleanup")["state"], "succeeded");
     assert!(after["entry"].get("runningSteps").is_none(), "{after}");
-    session
-        .socket
-        .send_frame(&effect(
-            &offer,
-            "assignment_release",
-            20,
-            json!({"reason": "execution_lease_expired"}),
-        ))
-        .await;
-    session.finish_tree(&offer, "succeeded").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -592,7 +592,10 @@ fn execute_deletion_blocking(
         |api| match invocation.kind {
             DeletionKind::Runner => api
                 .get_registration(&invocation.organization, &invocation.resource_ref)
-                .map(|runner| runner.id),
+                .map(|runner| {
+                    cloud::warn_before_removing_runner(&runner);
+                    runner.id
+                }),
             DeletionKind::Pool => api
                 .get_pool(&invocation.organization, &invocation.resource_ref)
                 .map(|pool| pool.id),

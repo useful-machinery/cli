@@ -119,6 +119,7 @@ impl Standing {
             Self::Waiting(WaitKind::Approval) => "is waiting for approval",
             Self::Waiting(WaitKind::Repair) => "is waiting for repair",
             Self::Waiting(WaitKind::Host) => "is waiting for its host",
+            Self::Waiting(WaitKind::Credential) => "is waiting for a credential",
             Self::Waiting(WaitKind::Stop) => "is paused at a hold",
             Self::Waiting(WaitKind::External) => "is waiting on an external condition",
             Self::Waiting(WaitKind::Children) => "is waiting on its child runs",
@@ -141,7 +142,9 @@ impl Standing {
                 &["approve", "hand-back", "upgrade", "pause", "cancel"]
             }
             Self::Waiting(WaitKind::Repair) => &["retry", "upgrade", "pause", "cancel"],
-            Self::Waiting(WaitKind::Host) => &["resume", "retry", "upgrade", "pause", "cancel"],
+            Self::Waiting(WaitKind::Host | WaitKind::Credential) => {
+                &["resume", "retry", "upgrade", "pause", "cancel"]
+            }
             Self::Waiting(WaitKind::Stop) => &["unpause", "upgrade", "pause", "cancel"],
             Self::Waiting(WaitKind::External | WaitKind::Children) => {
                 &["resume", "upgrade", "pause", "cancel"]

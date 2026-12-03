@@ -25,6 +25,9 @@ account invitation list
 account invitation show
 account login
 account logout
+account notification
+account notification list
+account notification update
 account restore
 account service
 account service create
@@ -69,9 +72,15 @@ org member event list
 org member list
 org member remove
 org member update
-org notification
-org notification show
-org notification update
+org provider
+org provider add
+org provider disable
+org provider discover
+org provider list
+org provider remove
+org provider show
+org provider test
+org provider update
 org restore
 org show
 org update
@@ -163,7 +172,6 @@ workflow run create
 workflow run deliver
 workflow run event
 workflow run hand-back
-workflow run handover
 workflow run input
 workflow run input delete
 workflow run input download

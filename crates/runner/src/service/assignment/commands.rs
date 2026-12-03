@@ -1,5 +1,6 @@
-use super::finalization::BeforeExecutionEnd;
 use super::*;
+
+const AUTHORITY_STOP_WITHIN: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::service) struct AssignmentPrepare {
@@ -18,7 +19,6 @@ pub(in crate::service) struct AssignmentStart {
     pub(in crate::service) run_id: String,
     pub(in crate::service) attempt_id: String,
     pub(in crate::service) execution_spec_id: String,
-    pub(in crate::service) lease: ExecutionLeaseGrant,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,7 +40,7 @@ pub(in crate::service) struct AssignmentRelease {
     pub(in crate::service) reason: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::service) struct AssignmentCancellationApplication {
     pub(in crate::service) effect_id: String,
     pub(in crate::service) request_id: String,
@@ -60,15 +60,6 @@ pub(super) struct RetainedCancellation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::service) struct AssignmentRenewal {
-    pub(in crate::service) effect_id: String,
-    pub(in crate::service) assignment_id: String,
-    pub(in crate::service) run_id: String,
-    pub(in crate::service) attempt_id: String,
-    pub(in crate::service) lease: ExecutionLeaseGrant,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::service) struct AssignmentStartAuthorization {
     pub(in crate::service) effect_id: String,
     pub(in crate::service) assignment_id: String,
@@ -76,7 +67,7 @@ pub(in crate::service) struct AssignmentStartAuthorization {
     pub(in crate::service) attempt_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::service) enum AssignmentDecision {
     Accepted {
         effect_id: String,
@@ -121,69 +112,6 @@ impl AssignmentDecision {
                 assignment_id: assignment_id.clone(),
                 decline: decline.clone(),
             },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RenewalDisposition {
-    Applied,
-    ReplayApplied,
-    ReplayRejected,
-    UnknownAssignment,
-    NotRunning,
-    CancellationStarted,
-    StaleSequence,
-    MissingBasis,
-}
-
-impl RenewalDisposition {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Applied => "applied",
-            Self::ReplayApplied => "replay_applied",
-            Self::ReplayRejected => "replay_rejected",
-            Self::UnknownAssignment => "unknown_assignment",
-            Self::NotRunning => "not_running",
-            Self::CancellationStarted => "cancellation_started",
-            Self::StaleSequence => "stale_sequence",
-            Self::MissingBasis => "missing_basis",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::service) struct RenewalDecision {
-    pub(super) disposition: RenewalDisposition,
-    pub(in crate::service) cancellation_headroom_ms: Option<i64>,
-    pub(in crate::service) request_age_ms: Option<i64>,
-}
-
-impl RenewalDecision {
-    pub(super) fn untimed(disposition: RenewalDisposition) -> Self {
-        Self {
-            disposition,
-            cancellation_headroom_ms: None,
-            request_age_ms: None,
-        }
-    }
-
-    pub(in crate::service) fn record(&self, event: &TelemetryEvent) {
-        use crate::telemetry::attribute;
-        event.set(opentelemetry::KeyValue::new(
-            attribute::LEASE_DISPOSITION,
-            self.disposition.as_str(),
-        ));
-        for (key, value) in [
-            (
-                attribute::LEASE_CANCELLATION_HEADROOM_MS,
-                self.cancellation_headroom_ms,
-            ),
-            (attribute::LEASE_REQUEST_AGE_MS, self.request_age_ms),
-        ] {
-            if let Some(value) = value {
-                event.set(opentelemetry::KeyValue::new(key, value));
-            }
         }
     }
 }
@@ -290,77 +218,32 @@ impl AssignmentManager {
                 Err(AssignmentManagerFailure::ConflictingOffer)
             };
         }
-        if start.lease.sequence != 1 {
-            return Err(AssignmentManagerFailure::ConflictingOffer);
-        }
         self.decisions[index].start = Some(start.clone());
 
         let Some(mut accepted) = self.take_held(&start.assignment_id, HeldAssignment::accepted)
         else {
             return Ok(None);
         };
-        let Some(causal_lease) = self.decisions[index].causal_lease.clone() else {
-            let identity = accepted.identity.clone();
-            let root = accepted.root;
-            self.finish_before_execution(
-                identity,
-                root,
-                BeforeExecutionEnd::LeaseLost(LeaseLossReason::AuthorityMissing),
-            )?;
-            return Ok(None);
+        let assignment_stop = match &accepted.execution {
+            AcceptedExecution::Engine(_) => CaptureCancellation::default(),
+            AcceptedExecution::Tree(tree) => tree.assignment_stop().clone(),
         };
-        let cancellation_grace = accepted.execution.cancellation().grace();
-        let authority =
-            match self.validate_grant(&start.lease, 1, cancellation_grace, &causal_lease) {
-                Ok(authority) => authority,
-                Err(GrantValidationFailure::MissingBasis) => {
-                    let identity = accepted.identity.clone();
-                    let root = accepted.root;
-                    self.finish_before_execution(
-                        identity,
-                        root,
-                        BeforeExecutionEnd::LeaseLost(LeaseLossReason::AuthorityMissing),
-                    )?;
-                    return Ok(None);
-                }
-                Err(GrantValidationFailure::Arithmetic(_)) => {
-                    self.hold(HeldAssignment::Accepted(accepted));
-                    self.lease_clock_failed = true;
-                    return Err(AssignmentManagerFailure::LeaseClock);
-                }
-            };
-        let now = match self.lease_clock.now() {
-            Ok(now) => now,
-            Err(_) => {
-                self.hold(HeldAssignment::Accepted(accepted));
-                self.lease_clock_failed = true;
-                return Err(AssignmentManagerFailure::LeaseClock);
-            }
+        let record_shutdown_deadline = match &accepted.execution {
+            AcceptedExecution::Tree(tree) => tree.record_shutdown_deadline(),
+            AcceptedExecution::Engine(_) => None,
         };
-        match now.checked_cmp(authority.cancellation_start) {
-            Ok(std::cmp::Ordering::Less) => {}
-            Ok(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) => {
-                let identity = accepted.identity.clone();
-                let root = accepted.root;
-                self.finish_before_execution(
-                    identity,
-                    root,
-                    BeforeExecutionEnd::LeaseLost(LeaseLossReason::StartLate),
-                )?;
-                return Ok(None);
-            }
-            Err(_) => {
-                self.hold(HeldAssignment::Accepted(accepted));
-                self.lease_clock_failed = true;
-                return Err(AssignmentManagerFailure::LeaseClock);
-            }
-        }
         let cancellation = accepted.execution.cancellation().source().clone();
-        let (authority_updates, authority_receiver) = tokio::sync::watch::channel(authority);
         let (start_authority, start_authority_receiver) = tokio::sync::watch::channel(false);
         let (infrastructure_interruption, infrastructure_interruption_receiver) =
             tokio::sync::watch::channel(None);
         let workflow_git = accepted.workflow_git.clone();
+        let cloud_waits = CloudWaits::default();
+        if let Some(workflow_git) = &workflow_git {
+            workflow_git.observe_cloud_waits(cloud_waits.clone());
+        }
+        if let Some(grant_tokens) = &accepted.grant_tokens {
+            grant_tokens.observe_cloud_waits(cloud_waits.clone());
+        }
         let engine_terminal = Arc::new(AtomicBool::new(false));
         // Open since the offer; a handle that was never offered starts empty
         // and opens at start authorization.
@@ -369,7 +252,6 @@ impl AssignmentManager {
             .entry(accepted.assignment_id().to_owned())
             .or_default()
             .clone();
-        let lease_loss = LeaseLoss::new(cancellation.clone(), run_event.clone());
         // The run's view, which the manager's reads and the run's observer
         // share; none for a tree run.
         let view = match &accepted.execution {
@@ -382,20 +264,18 @@ impl AssignmentManager {
         self.hold(HeldAssignment::Running(Box::new(RunningAssignment {
             identity: accepted.identity.clone(),
             cancellation,
-            lease_loss: lease_loss.clone(),
-            cancellation_grace,
-            current_grant: start.lease,
-            causal_lease: causal_lease.clone(),
-            authority_updates,
+            assignment_stop: assignment_stop.clone(),
             start_authority,
             infrastructure_interruption,
+            record_shutdown_deadline,
             workflow_git,
             engine_terminal: Arc::clone(&engine_terminal),
             workspace_release: None,
             run_event: run_event.clone(),
             // The held assignment, not the execution, holds its grant
             // tokens until the assignment ends.
-            _grant_tokens: accepted.grant_tokens.take(),
+            grant_tokens: accepted.grant_tokens.take(),
+            cloud_waits,
             activity: match &accepted.execution {
                 AcceptedExecution::Tree(tree) => Some(Arc::clone(tree.activity())),
                 AcceptedExecution::Engine(_) => None,
@@ -410,10 +290,7 @@ impl AssignmentManager {
             engine_terminal,
             run_event,
             ExecutionAuthority {
-                lease_loss,
-                lease_clock: self.lease_clock.clone(),
-                causal_lease,
-                updates: authority_receiver,
+                assignment_stop,
                 start_authority: start_authority_receiver,
                 infrastructure_interruption: infrastructure_interruption_receiver,
                 command_fence: Arc::clone(self.tree_run.fence()),
@@ -464,10 +341,6 @@ impl AssignmentManager {
                     .start
                     .as_ref()
                     .is_some_and(|start| start.effect_id == authorization.effect_id)
-                || decision.renewals.contains_key(&authorization.effect_id)
-                || decision
-                    .rejected_renewals
-                    .contains_key(&authorization.effect_id)
         }) {
             return Err(AssignmentManagerFailure::ConflictingOffer);
         }
@@ -500,6 +373,9 @@ impl AssignmentManager {
             && running.identity.run_id == authorization.run_id
             && running.identity.attempt_id == authorization.attempt_id
             && !self.has_pending_pre_execution_cancellation(&authorization.assignment_id)
+            && !self
+                .outbox
+                .assignment_is_stopped(&authorization.assignment_id)
         {
             if let Some(recorder) = &self.recorder {
                 running
@@ -509,164 +385,6 @@ impl AssignmentManager {
             running.start_authority.send_replace(true);
         }
         Ok(())
-    }
-
-    pub(in crate::service) fn handle_renewal(
-        &mut self,
-        renewal: AssignmentRenewal,
-    ) -> Result<RenewalDecision, AssignmentManagerFailure> {
-        self.drain_events();
-        if self.cancellation_uses_effect_id(&renewal.effect_id) {
-            return Err(AssignmentManagerFailure::ConflictingOffer);
-        }
-        if self.decisions.iter().any(|decision| {
-            decision.offer.effect_id == renewal.effect_id
-                || decision
-                    .start
-                    .as_ref()
-                    .is_some_and(|start| start.effect_id == renewal.effect_id)
-        }) {
-            return Err(AssignmentManagerFailure::ConflictingOffer);
-        }
-        if let Some((known, disposition)) = self.decisions.iter().find_map(|decision| {
-            decision
-                .renewals
-                .get(&renewal.effect_id)
-                .map(|known| (known, RenewalDisposition::ReplayApplied))
-                .or_else(|| {
-                    decision
-                        .rejected_renewals
-                        .get(&renewal.effect_id)
-                        .map(|known| (known, RenewalDisposition::ReplayRejected))
-                })
-        }) {
-            return if known == &renewal {
-                Ok(RenewalDecision::untimed(disposition))
-            } else {
-                Err(AssignmentManagerFailure::ConflictingOffer)
-            };
-        }
-        let Some(index) = self.matching_decision_index(
-            &renewal.assignment_id,
-            &renewal.run_id,
-            &renewal.attempt_id,
-        )?
-        else {
-            return Ok(RenewalDecision::untimed(
-                RenewalDisposition::UnknownAssignment,
-            ));
-        };
-        let decision = &self.decisions[index];
-        if decision
-            .renewals
-            .values()
-            .chain(decision.rejected_renewals.values())
-            .any(|known| known.lease.sequence == renewal.lease.sequence)
-        {
-            return Err(AssignmentManagerFailure::ConflictingOffer);
-        }
-        if self.running(&renewal.assignment_id).is_none() {
-            // A later causal request must not change this grant's replay disposition.
-            self.decisions[index]
-                .rejected_renewals
-                .insert(renewal.effect_id.clone(), renewal);
-            return Ok(RenewalDecision::untimed(RenewalDisposition::NotRunning));
-        }
-        let assignment_id = renewal.assignment_id.as_str();
-        let Some(running) = self.running(assignment_id) else {
-            return Ok(RenewalDecision::untimed(RenewalDisposition::NotRunning));
-        };
-        let now = match self.lease_clock.now() {
-            Ok(now) => now,
-            Err(error) => return Err(self.fail_lease_clock(assignment_id, error)),
-        };
-        let authority = running.authority_updates.borrow().clone();
-        let cancellation_order = match now.checked_cmp(authority.cancellation_start) {
-            Ok(ordering) => ordering,
-            Err(error) => return Err(self.fail_lease_clock(assignment_id, error)),
-        };
-        // These local monotonic durations diagnose queueing and deadline pressure;
-        // unavailable telemetry must not alter the authority decision.
-        let milliseconds =
-            |duration: Duration| crate::telemetry::integer_u128(duration.as_millis());
-        let cancellation_headroom_ms = match cancellation_order {
-            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => authority
-                .cancellation_start
-                .checked_duration_since(now)
-                .ok()
-                .map(milliseconds),
-            std::cmp::Ordering::Greater => now
-                .checked_duration_since(authority.cancellation_start)
-                .ok()
-                .map(|duration| -milliseconds(duration)),
-        };
-        let request_age_ms = running
-            .causal_lease
-            .basis(renewal.lease.sequence)
-            .and_then(|basis| now.checked_duration_since(basis).ok())
-            .map(milliseconds);
-        let timed = |disposition| RenewalDecision {
-            disposition,
-            cancellation_headroom_ms,
-            request_age_ms,
-        };
-        let cancellation_started =
-            authority.revoked || cancellation_order != std::cmp::Ordering::Less;
-        if cancellation_started {
-            let Some(running) = self.running_mut(assignment_id) else {
-                return Ok(timed(RenewalDisposition::NotRunning));
-            };
-            revoke_authority(running, LeaseLossReason::RenewalLate);
-            return Ok(timed(RenewalDisposition::CancellationStarted));
-        }
-        if renewal.lease.sequence <= running.current_grant.sequence {
-            return Ok(timed(RenewalDisposition::StaleSequence));
-        }
-        let expected_sequence = running
-            .current_grant
-            .sequence
-            .checked_add(1)
-            .ok_or(AssignmentManagerFailure::ConflictingOffer)?;
-        if renewal.lease.sequence != expected_sequence {
-            return Err(AssignmentManagerFailure::ConflictingOffer);
-        }
-        let cancellation_grace = running.cancellation_grace;
-        let causal_lease = running.causal_lease.clone();
-        let current_expiry = authority.local_expiry;
-        let next_authority = match self.validate_grant(
-            &renewal.lease,
-            expected_sequence,
-            cancellation_grace,
-            &causal_lease,
-        ) {
-            Ok(authority) => authority,
-            Err(GrantValidationFailure::MissingBasis) => {
-                self.decisions[index]
-                    .rejected_renewals
-                    .insert(renewal.effect_id.clone(), renewal);
-                return Ok(timed(RenewalDisposition::MissingBasis));
-            }
-            Err(GrantValidationFailure::Arithmetic(error)) => {
-                return Err(self.fail_lease_clock(assignment_id, error));
-            }
-        };
-        match next_authority.local_expiry.checked_cmp(current_expiry) {
-            Ok(std::cmp::Ordering::Greater) => {}
-            Ok(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => {
-                return Err(AssignmentManagerFailure::ConflictingOffer);
-            }
-            Err(error) => return Err(self.fail_lease_clock(assignment_id, error)),
-        }
-
-        let Some(running) = self.running_mut(assignment_id) else {
-            return Ok(timed(RenewalDisposition::NotRunning));
-        };
-        running.current_grant = renewal.lease.clone();
-        running.authority_updates.send_replace(next_authority);
-        self.decisions[index]
-            .renewals
-            .insert(renewal.effect_id.clone(), renewal);
-        Ok(timed(RenewalDisposition::Applied))
     }
 
     pub(in crate::service) fn handle_release(
@@ -720,7 +438,6 @@ impl AssignmentManager {
         let assignment_id = release.assignment_id.as_str();
         let run_id = release.run_id.as_str();
         let attempt_id = release.attempt_id.as_str();
-        let reason = release.reason.as_str();
         if let Some(preparing) = self.preparing(assignment_id) {
             if preparing.offer.run_id != run_id || preparing.offer.attempt_id != attempt_id {
                 return Err(AssignmentManagerFailure::ConflictingOffer);
@@ -765,21 +482,121 @@ impl AssignmentManager {
             );
             return Ok(());
         }
-        if reason == "execution_lease_expired"
-            && let Some(running) = self.running_mut(assignment_id)
-        {
-            revoke_authority(running, LeaseLossReason::RevokedByCloud);
-        }
         Ok(())
     }
 
+    pub(super) fn stop_welcome_assignment(&mut self, assignment_id: &str) {
+        self.finish_welcome_assignment(assignment_id, false);
+    }
+
+    pub(super) fn drop_welcome_assignment(&mut self, assignment_id: &str) {
+        self.finish_welcome_assignment(assignment_id, true);
+    }
+
+    fn finish_welcome_assignment(&mut self, assignment_id: &str, drop_workspace: bool) {
+        // Fence producers first. A running job can enqueue concurrently with reconciliation.
+        let held = self.held.remove(assignment_id);
+        if held.is_some() {
+            if drop_workspace {
+                self.outbox.drop_assignment(assignment_id);
+            } else {
+                self.outbox.stop_assignment(assignment_id);
+            }
+        }
+        self.retire_assignment_observations(assignment_id);
+        let Some(held) = held else {
+            if self.reporting.remove(assignment_id).is_some() {
+                self.notify_run_ended();
+            }
+            return;
+        };
+        let preparing_disposition = self.welcome_preparation_disposition(assignment_id);
+        match held {
+            HeldAssignment::Preparing(mut preparing) => {
+                preparing.cancellation.cancel();
+                if let Some(event) = preparing.preparation_event.take() {
+                    event.finish(TelemetryOutcome::Cancelled);
+                }
+                if let Some(root) = preparing.root.take() {
+                    self.begin_assignment_finalization(
+                        assignment_id.to_owned(),
+                        root,
+                        ProcessQuiescence::Proven,
+                        preparing_disposition,
+                        ReleaseAfter::Idle,
+                    );
+                } else {
+                    // The preparation worker still owns the possible workspace.
+                    self.hold(HeldAssignment::Preparing(preparing));
+                }
+            }
+            HeldAssignment::Accepted(accepted) => {
+                self.begin_assignment_finalization(
+                    assignment_id.to_owned(),
+                    accepted.root,
+                    ProcessQuiescence::Proven,
+                    preparing_disposition,
+                    ReleaseAfter::Idle,
+                );
+            }
+            HeldAssignment::Running(running) => {
+                // Cloud has settled this assignment. End the local work before cleanup.
+                running.assignment_stop.cancel();
+                if let Some(workflow_git) = &running.workflow_git {
+                    disable_workflow_git_off_thread(workflow_git);
+                }
+                running.interrupt_for_shutdown(InfrastructureInterruption::RunnerShutdown);
+                running
+                    .cancellation
+                    .request_cancellation(CancellationReason::RunnerShutdown);
+                self.hold(HeldAssignment::Running(running));
+            }
+            HeldAssignment::Finishing(finishing) => {
+                let disposition = self
+                    .outbox
+                    .stopped_workspace_disposition(assignment_id)
+                    .unwrap_or(WorkspaceDisposition::Retain(RetentionReason::Interrupted));
+                self.cleanup_retained_root(
+                    assignment_id.to_owned(),
+                    finishing.root,
+                    ProcessQuiescence::Proven,
+                    disposition,
+                    ReleaseAfter::Idle,
+                );
+            }
+            HeldAssignment::Releasing(mut releasing) => {
+                releasing.after = ReleaseAfter::Idle;
+                self.hold(HeldAssignment::Releasing(releasing));
+            }
+        }
+    }
+
+    pub(super) fn welcome_preparation_disposition(
+        &self,
+        assignment_id: &str,
+    ) -> WorkspaceDisposition {
+        match self.outbox.stopped_workspace_disposition(assignment_id) {
+            Some(WorkspaceDisposition::Remove) => WorkspaceDisposition::Remove,
+            _ => WorkspaceDisposition::Retain(RetentionReason::Failed),
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::service) fn pending_observations(
         &mut self,
         in_flight: &BTreeSet<u64>,
         limit: usize,
     ) -> Vec<PendingAssignmentObservation> {
+        self.read_pending_observations(in_flight, limit).unwrap()
+    }
+
+    pub(in crate::service) fn read_pending_observations(
+        &mut self,
+        in_flight: &BTreeSet<u64>,
+        limit: usize,
+    ) -> Result<Vec<PendingAssignmentObservation>, OutboxFailure> {
         self.drain_events();
-        self.outbox.pending(in_flight, limit)
+        self.outbox.read_pending(in_flight, limit)
     }
 
     pub(in crate::service) fn acknowledge_observation(&mut self, id: u64) {
@@ -787,52 +604,33 @@ impl AssignmentManager {
         let Some(observation) = self.outbox.acknowledge(id) else {
             return;
         };
-        if let AssignmentObservation::LeaseRenewalRequested {
-            assignment_id,
-            current_lease_sequence,
-            ..
-        } = &observation
-            && let Some(lease) = self
-                .decisions
-                .iter()
-                .find(|retained| retained.offer.assignment_id == *assignment_id)
-                .and_then(|retained| retained.causal_lease.as_ref())
-        {
-            lease.acknowledge_renewal(*current_lease_sequence, id);
-        }
-        if let AssignmentObservation::Artifact {
-            delivery_id,
-            request: ArtifactRequest::ConfirmResult { .. },
-        } = &observation
-        {
+        if let Some(delivery_id) = observation.confirmation_delivery_id {
             self.artifact_delivery
-                .acknowledged_result_confirmation(*delivery_id);
+                .acknowledged_result_confirmation(delivery_id);
         }
-        if let AssignmentObservation::CancellationApplied(application) = &observation
-            && let Some(retained) = self.cancellations.iter_mut().find(|retained| {
-                retained.command.request_id == application.request_id
-                    && retained.observation_id == Some(id)
-            })
+        if let Some(retained) = self
+            .cancellations
+            .iter_mut()
+            .find(|retained| retained.observation_id == Some(id))
         {
             retained.observation_id = None;
         }
-        if let AssignmentObservation::Decision(decision) = &observation
-            && let Some(retained) = self
-                .decisions
-                .iter_mut()
-                .find(|retained| retained.offer.assignment_id == decision.assignment_id())
-            && retained.response_observation_id == Some(id)
+        if let Some(retained) = self
+            .decisions
+            .iter_mut()
+            .find(|retained| retained.response_observation_id == Some(id))
         {
             retained.response_observation_id = None;
         }
-        if observation.is_terminal() {
-            if self.cleanup_failure_report == Some(id) {
-                self.cleanup_failure_report = None;
+        if observation.terminal {
+            self.cleanup_failure_reports.remove(&id);
+            if let Some(HeldAssignment::Releasing(releasing)) =
+                self.held.get_mut(&observation.assignment_id)
+                && matches!(releasing.after, ReleaseAfter::Reporting(_))
+            {
+                releasing.after = ReleaseAfter::Idle;
             }
-            self.finish_run_event(observation.assignment_id(), None);
-            if self.lease_clock_failure_report == Some(id) {
-                self.lease_clock_failure_report = None;
-            }
+            self.finish_run_event(&observation.assignment_id, None);
             let finished = self.held.values().find_map(|held| match held {
                 HeldAssignment::Finishing(finishing) if finishing.final_observation_id == id => {
                     Some(finishing.identity.assignment_id.clone())
@@ -855,7 +653,7 @@ impl AssignmentManager {
                         ReleaseAfter::Idle,
                     );
                 }
-            } else if self.reporting.remove(observation.assignment_id()).is_some() {
+            } else if self.reporting.remove(&observation.assignment_id).is_some() {
                 self.notify_run_ended();
             }
         }
@@ -865,9 +663,10 @@ impl AssignmentManager {
     pub(in crate::service) fn retain_observation_frame(
         &self,
         id: u64,
-        retained_frame: RetainedObservationFrame,
-    ) {
-        self.outbox.retain_frame(id, retained_frame);
+        observation: &AssignmentObservation,
+        retained_frame: &RetainedObservationFrame,
+    ) -> Result<(), OutboxFailure> {
+        self.outbox.retain_frame(id, observation, retained_frame)
     }
 
     pub(in crate::service) fn claim_observation_for_send(&self, id: u64) -> bool {
@@ -934,18 +733,115 @@ impl AssignmentManager {
         if self.idle_holds() != Some(holds)
             || self.shutting_down
             || self.cleanup_failed
-            || self.lease_clock_failed
             || !self.outbox.replay_obligations_dispatched()
         {
             return Ok(false);
         }
-        self.interrupt_held()?;
+        self.interrupt_held(None)?;
         Ok(true)
     }
 
     pub(in crate::service) fn begin_shutdown(&mut self) -> Result<(), AssignmentManagerFailure> {
         self.drain_events();
-        self.interrupt_held()
+        self.authority_shutdown = false;
+        self.interrupt_held(None)
+    }
+
+    pub(in crate::service) fn begin_graceful_shutdown(
+        &mut self,
+        stop_at: Instant,
+        connected: bool,
+    ) -> Result<(), AssignmentManagerFailure> {
+        self.stop_at = Some(stop_at);
+        self.stopping_notice_pending = connected;
+        self.begin_shutdown()
+    }
+
+    pub(in crate::service) fn stop_at(&self) -> Option<Instant> {
+        self.stop_at
+    }
+
+    pub(in crate::service) fn stopping_notice_pending(&self) -> bool {
+        self.stopping_notice_pending
+    }
+
+    pub(in crate::service) fn stopping_notice_sent(&mut self) {
+        self.stopping_notice_pending = false;
+        self.outbox.wake();
+    }
+
+    pub(in crate::service) fn begin_authority_shutdown(
+        &mut self,
+    ) -> Result<(), AssignmentManagerFailure> {
+        self.drain_events();
+        self.deferred_successor = None;
+        if !self.shutting_down {
+            self.authority_shutdown = true;
+        }
+        // Cloud withdrew the unaccepted offers. Give them up and keep delivering the
+        // reports of runs Cloud already knows this runner holds.
+        let preparing: Vec<_> = self
+            .held
+            .values()
+            .filter(|held| matches!(held, HeldAssignment::Preparing(_)))
+            .map(|held| held.assignment_id().to_owned())
+            .collect();
+        for assignment_id in preparing {
+            self.outbox.stop_assignment(&assignment_id);
+            self.retire_assignment_observations(&assignment_id);
+        }
+        let stop_at = self.sleeper.now() + self.stop_within.min(AUTHORITY_STOP_WITHIN);
+        let result = self.interrupt_held(Some(stop_at));
+        self.finish_authority_shutdown();
+        result
+    }
+
+    pub(super) fn finish_authority_shutdown(&mut self) {
+        if self.authority_shutdown && self.held.is_empty() {
+            self.authority_shutdown = false;
+            self.shutting_down = false;
+            self.shutdown_cleanup_deadline = None;
+        }
+    }
+
+    pub(in crate::service) fn begin_refusal_shutdown(
+        &mut self,
+    ) -> Result<BTreeSet<String>, AssignmentManagerFailure> {
+        self.drain_events();
+        self.deferred_successor = None;
+        let assignments: BTreeSet<_> = self
+            .held
+            .keys()
+            .chain(self.reporting.keys())
+            .cloned()
+            .collect();
+        for assignment_id in &assignments {
+            self.outbox.stop_assignment(assignment_id);
+            self.retire_assignment_observations(assignment_id);
+            if self.reporting.remove(assignment_id).is_some() {
+                self.notify_run_ended();
+            }
+        }
+        self.begin_shutdown()?;
+        Ok(assignments)
+    }
+
+    pub(in crate::service) fn refusal_shutdown_complete(
+        &mut self,
+        assignments: &BTreeSet<String>,
+        keep_shutting_down: bool,
+    ) -> bool {
+        self.drain_events();
+        if !self.held.is_empty() {
+            return false;
+        }
+        // A refused connection cannot deliver the reports queued while stopping.
+        self.outbox.discard_refused_observations(assignments);
+        if !keep_shutting_down {
+            self.shutting_down = false;
+            self.shutdown_cleanup_deadline = None;
+        }
+        true
     }
 
     /// Once a failed cleanup has fenced the boot, interrupts every assignment it still holds
@@ -954,7 +850,6 @@ impl AssignmentManager {
     pub(super) fn interrupt_held_after_cleanup_failure(&mut self) {
         if !self.cleanup_failed
             || self.shutting_down
-            || self.lease_clock_failed
             || self
                 .held
                 .values()
@@ -964,27 +859,38 @@ impl AssignmentManager {
         }
         // Any other failure gave up an assignment whose report could not be queued, its run
         // recorded `aborted`; the others are interrupted all the same.
-        if self.interrupt_held() == Err(AssignmentManagerFailure::LeaseClock) {
-            self.lease_clock_failed = true;
-        }
+        let _ = self.interrupt_held(None);
     }
 
     /// Applies the runner's shutdown to every held assignment.
-    fn interrupt_held(&mut self) -> Result<(), AssignmentManagerFailure> {
-        let cleanup_deadline = match self.shutdown_cleanup_deadline {
-            Some(deadline) => deadline,
-            None => self
-                .lease_clock
-                .now()
-                .and_then(|now| now.checked_add(super::super::SHUTDOWN_CLEANUP_START_TIMEOUT))
-                .map_err(|_| AssignmentManagerFailure::LeaseClock)?,
-        };
+    fn interrupt_held(
+        &mut self,
+        authority_stop_at: Option<Instant>,
+    ) -> Result<(), AssignmentManagerFailure> {
+        let cleanup_deadline = self.shutdown_cleanup_deadline.unwrap_or_else(|| {
+            let stop_at = self
+                .stop_at
+                .or(authority_stop_at)
+                .unwrap_or_else(|| self.sleeper.now() + self.stop_within);
+            TokioInstant::from_std(stop_at - super::super::SHUTDOWN_CLEANUP_RESERVE)
+        });
+        if self.shutdown_cleanup_deadline.is_none() {
+            for (&id, assignment_id) in &self.cleanup_failure_reports {
+                self.start_final_grace(assignment_id.clone(), id, cleanup_deadline, false);
+            }
+        }
         self.shutdown_cleanup_deadline = Some(cleanup_deadline);
         self.shutting_down = true;
+        let interruption = if authority_stop_at.is_some() {
+            InfrastructureInterruption::AuthorityWithdrawn
+        } else {
+            InfrastructureInterruption::RunnerShutdown
+        };
         let mut failure = None;
         let held: Vec<String> = self.held.keys().cloned().collect();
         for assignment_id in held {
-            if let Err(error) = self.shut_down_held(&assignment_id, cleanup_deadline) {
+            if let Err(error) = self.shut_down_held(&assignment_id, cleanup_deadline, interruption)
+            {
                 failure.get_or_insert(error);
             }
         }
@@ -1000,14 +906,35 @@ impl AssignmentManager {
     fn shut_down_held(
         &mut self,
         assignment_id: &str,
-        cleanup_deadline: LeaseInstant,
+        cleanup_deadline: TokioInstant,
+        interruption: InfrastructureInterruption,
     ) -> Result<(), AssignmentManagerFailure> {
         let Some(held) = self.held.remove(assignment_id) else {
             return Ok(());
         };
         match held {
-            HeldAssignment::Preparing(preparing) => {
+            HeldAssignment::Preparing(mut preparing) => {
                 preparing.cancellation.cancel();
+                // A withdrawn offer brings no prepare, release or expiry, so nothing
+                // else would give up an offer whose root is ready.
+                let stopped_root = if self.outbox.assignment_is_stopped(assignment_id) {
+                    preparing.root.take()
+                } else {
+                    None
+                };
+                if let Some(root) = stopped_root {
+                    if let Some(event) = preparing.preparation_event.take() {
+                        event.finish(TelemetryOutcome::Cancelled);
+                    }
+                    self.finish_offered_run(assignment_id, &preparing.run_event, "aborted");
+                    self.begin_assignment_cleanup(
+                        assignment_id.to_owned(),
+                        root,
+                        ProcessQuiescence::Proven,
+                        ReleaseAfter::Idle,
+                    );
+                    return Ok(());
+                }
                 let detached_root_preparation = preparing.root.is_none()
                     && preparing.prepare_effect_id.is_none()
                     && preparing
@@ -1028,32 +955,61 @@ impl AssignmentManager {
             }
             HeldAssignment::Accepted(accepted) => {
                 let identity = accepted.identity.clone();
-                let root = accepted.root;
-                self.finish_before_execution(identity, root, BeforeExecutionEnd::Shutdown)?;
+                if self.outbox.assignment_is_stopped(assignment_id) {
+                    self.cleanup_retained_root(
+                        assignment_id.to_owned(),
+                        Some(accepted.root),
+                        ProcessQuiescence::Proven,
+                        WorkspaceDisposition::Retain(RetentionReason::Interrupted),
+                        ReleaseAfter::Idle,
+                    );
+                } else {
+                    self.finish_before_execution(identity, accepted.root, cleanup_deadline)?;
+                }
             }
             HeldAssignment::Running(running) => {
-                running
-                    .infrastructure_interruption
-                    .send_replace(Some(InfrastructureInterruption::RunnerShutdown));
+                running.interrupt_for_shutdown(interruption);
+                if interruption == InfrastructureInterruption::AuthorityWithdrawn {
+                    self.artifact_delivery.cancel_assignment(assignment_id);
+                    self.outbox.fence_artifact_requests(assignment_id);
+                }
+                if let Some(deadline) = &running.record_shutdown_deadline {
+                    deadline.send_replace(Some(cleanup_deadline));
+                }
                 if let Some(workflow_git) = &running.workflow_git {
                     disable_workflow_git_off_thread(workflow_git);
                 }
                 running
                     .cancellation
                     .request_cancellation(CancellationReason::RunnerShutdown);
+                if self.outbox.assignment_is_stopped(assignment_id) {
+                    running.assignment_stop.cancel();
+                }
                 self.hold(HeldAssignment::Running(running));
             }
             HeldAssignment::Finishing(finishing) => {
+                if self.outbox.assignment_is_stopped(assignment_id) {
+                    self.cleanup_retained_root(
+                        assignment_id.to_owned(),
+                        finishing.root,
+                        ProcessQuiescence::Proven,
+                        WorkspaceDisposition::Retain(RetentionReason::Interrupted),
+                        ReleaseAfter::Idle,
+                    );
+                    return Ok(());
+                }
                 self.start_final_grace(
                     finishing.identity.assignment_id.clone(),
                     finishing.final_observation_id,
                     cleanup_deadline,
                     false,
-                )
-                .map_err(|_| AssignmentManagerFailure::LeaseClock)?;
+                );
                 self.hold(HeldAssignment::Finishing(finishing));
             }
-            HeldAssignment::Releasing(releasing) => {
+            HeldAssignment::Releasing(mut releasing) => {
+                if self.outbox.assignment_is_stopped(assignment_id) {
+                    releasing.after = ReleaseAfter::Idle;
+                }
                 self.hold(HeldAssignment::Releasing(releasing));
             }
         }

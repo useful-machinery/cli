@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::*;
+use crate::codex::ValidatedCodexInstallation;
 use crate::workflow::admission::{
     AdmittedWorkflow, CancellationPolicy, CancellationReason, CancellationSource, CaptureLimits,
     EnvironmentSnapshot, ExecutionContext, ExecutionPolicyLimits, InputLimits, ResolvedInput,
@@ -51,6 +52,7 @@ fn definition(
                     RuntimeStep {
                         role: WorkflowNodeRole::Step,
                         is_agent: false,
+                        credential_provider: None,
                         failure_policy: FailurePolicy::Required,
                         condition: None,
                         condition_values: BTreeMap::new(),
@@ -99,6 +101,7 @@ fn definition(
             .collect(),
         maximum_parallel_steps: NonZeroUsize::new(maximum_parallel_steps).unwrap(),
         maximum_transitions: 10_000,
+        execution_contract: WorkflowExecutionContract::General,
         text_inputs: BTreeMap::new(),
         json_inputs: BTreeMap::new(),
         scheduling: RuntimeScheduling::Dataflow,
@@ -410,6 +413,7 @@ fn finalizer_definition(
                 RuntimeStep {
                     role: WorkflowNodeRole::Step,
                     is_agent: false,
+                    credential_provider: None,
                     failure_policy: *policy,
                     condition: None,
                     condition_values: BTreeMap::new(),
@@ -431,6 +435,7 @@ fn finalizer_definition(
                 RuntimeStep {
                     role: WorkflowNodeRole::Finalizer,
                     is_agent: false,
+                    credential_provider: None,
                     failure_policy: *policy,
                     condition: None,
                     condition_values: BTreeMap::new(),
@@ -499,6 +504,7 @@ fn finalizer_definition(
         exports: BTreeMap::new(),
         maximum_parallel_steps: NonZeroUsize::new(maximum_parallel_steps).unwrap(),
         maximum_transitions: 10_000,
+        execution_contract: WorkflowExecutionContract::General,
         text_inputs: BTreeMap::new(),
         json_inputs: BTreeMap::new(),
         scheduling: RuntimeScheduling::Dataflow,
@@ -575,11 +581,7 @@ steps:
     command: {argv: ["true"]}
 "#,
     );
-    for (value, require_inherited, keep) in [
-        ("same", false, true),
-        ("other", false, false),
-        ("same", true, false),
-    ] {
+    for (value, keep) in [("same", true), ("other", false)] {
         let kept = inherited_seed(
             "consumer",
             crate::workflow::evidence::InheritedPriorState::Succeeded,
@@ -589,14 +591,14 @@ steps:
         .steps
         .remove("consumer")
         .unwrap();
+        let runtime = RuntimeDefinition::from_admitted(&admitted);
+        let ResolvedValueSource::Output(source) = &runtime.steps["consumer"].inputs["input"] else {
+            panic!("consumer must read the producer's output");
+        };
         let seed = RevalidatedStepSeed {
             kept,
-            reproduced: BTreeMap::from([("producer".into(), output_set(&[("out", "same")]))]),
-            unchanged: if require_inherited {
-                BTreeSet::from(["producer".into()])
-            } else {
-                BTreeSet::new()
-            },
+            inputs: BTreeMap::from([(source.clone(), "same".to_owned())]),
+            input_sources: Vec::new(),
         };
         let seed = ExecutionSeed::new_with_revalidated(
             &admitted,
@@ -3171,6 +3173,7 @@ fn resumed_repair_wait() -> EnteredWait {
         on_hand_back: None,
         rule: None,
         interrupted: None,
+        credential: None,
         kept: None,
         counted: false,
     }
@@ -6211,6 +6214,284 @@ fn recovery_trace_infrastructure_preserves_the_target_failure_and_starts_no_rech
 }
 
 #[test]
+fn a_credential_failure_waits_for_running_siblings_without_finalizing() {
+    let mut graph = definition(
+        &[
+            ("verify", &[], &[]),
+            ("work", &[], &[]),
+            ("queued", &["work"], &[]),
+        ],
+        &[],
+        2,
+    );
+    let finalizers = finalizer_definition(
+        &[],
+        &[(
+            "notify",
+            FailurePolicy::Required,
+            &[FinalizationTrigger::Succeeded, FinalizationTrigger::Failed],
+            &[],
+            &[],
+        )],
+        1,
+    );
+    graph.steps.extend(finalizers.steps);
+    graph.finalizer_ids = finalizers.finalizer_ids;
+    graph.finalizer_presentation_order = finalizers.finalizer_presentation_order;
+    let step = graph.steps.get_mut("verify").unwrap();
+    step.is_agent = true;
+    step.credential_provider = Some(IntegrationProvider::ClaudeCode);
+    let initialized = initialize_test(graph);
+    let verify = started_step(&initialized, "verify").unwrap();
+    let work = started_step(&initialized, "work").unwrap();
+    let mut state = initialized.state;
+    reduce_and_advance(
+        &mut state,
+        Occurrence::StepStarted {
+            step: "work".into(),
+            action: work,
+        },
+    );
+    let failed = fail_recovery_execution(&mut state, verify, "credential:refused");
+    assert!(failed.actions.is_empty());
+    assert_eq!(
+        state.workflow,
+        WorkflowState::Executing {
+            gate: SchedulingGate::Open
+        }
+    );
+    assert_eq!(
+        state.steps["verify"].state,
+        failed_state(FailurePhase::Execution, "credential:refused")
+    );
+    assert_eq!(state.steps["queued"].state, not_reached());
+    assert_step(&state, "work", StepStateKind::Running);
+
+    let mut sibling_fails = state.clone();
+    let failure = reduce_and_advance(
+        &mut sibling_fails,
+        Occurrence::StepExecutionFailed {
+            step: "work".into(),
+            action: work,
+            cause: "command failed".into(),
+        },
+    );
+    let notify = started_step(&failure, "notify").unwrap();
+    reduce_and_advance(
+        &mut sibling_fails,
+        Occurrence::StepStartFailed {
+            step: "notify".into(),
+            action: notify,
+            cause: "finalizer failed".into(),
+        },
+    );
+    assert!(matches!(
+        sibling_fails.workflow,
+        WorkflowState::Failed { primary_issue, .. }
+            if primary_issue == self::failure("work", FailurePhase::Execution, "command failed")
+    ));
+
+    let completed = reduce_and_advance(
+        &mut state,
+        Occurrence::StepExecutionCompleted {
+            step: "work".into(),
+            action: work,
+            provisional: "work finished".into(),
+        },
+    );
+    let captured = reduce_and_advance(
+        &mut state,
+        Occurrence::OutputsCaptured {
+            step: "work".into(),
+            action: completed.actions[0].id,
+            outputs: output_set(&[]),
+        },
+    );
+    assert_step(&state, "work", StepStateKind::Succeeded);
+    assert!(matches!(
+        &state.workflow,
+        WorkflowState::Waiting { wait }
+            if wait.kind() == WaitKind::Credential
+                && wait.step() == "verify"
+                && wait.then() == "verify"
+    ));
+    assert!(started_step(&captured, "notify").is_none());
+    assert_eq!(state.finalization_summary, None);
+}
+
+#[test]
+fn credential_refusal_waits_only_in_the_general_execution_contract() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    fs::write(root.join("prompt.md"), "Verify the workflow.").unwrap();
+    fs::write(
+        root.join("workflow.yaml"),
+        r#"schemaVersion: 1
+agentProfiles:
+  coding:
+    harness:
+      kind: codex
+      config: {model: gpt-5.4, effort: xhigh}
+steps:
+  verify:
+    kind: agent
+    agent:
+      profile: coding
+      systemPrompt: prompt.md
+      message:
+        text:
+          - file: prompt.md
+    recovery: {retries: 1}
+"#,
+    )
+    .unwrap();
+    let workflow = resolution::resolve(root, Path::new("workflow.yaml")).unwrap();
+    let context = ExecutionContext::new(
+        root.to_path_buf(),
+        ExecutionPolicyLimits::new(
+            1,
+            CaptureLimits::new(1024, 1024 * 1024, 64 * 1024 * 1024),
+            InputLimits::new(1024, 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024),
+            1024 * 1024,
+        ),
+        EnvironmentSnapshot::default(),
+        CancellationPolicy::new(CancellationSource::new(), Duration::from_secs(1)),
+    )
+    .with_codex_installation(ValidatedCodexInstallation::fixture(root.join("codex")));
+    let general =
+        admit_workflow(workflow.clone(), ResolvedInputs::default(), context.clone()).unwrap();
+    let embedded = admit_runner_workflow(workflow, ResolvedInputs::default(), context).unwrap();
+    let cause = "credential:refused";
+
+    let general: TestReduction = initialize(&general, None);
+    let mut state = general.state;
+    fail_recovery_execution(&mut state, general.actions[0].id, cause);
+    assert!(matches!(
+        &state.workflow,
+        WorkflowState::Waiting { wait }
+            if wait.kind() == WaitKind::Credential && wait.step() == "verify"
+    ));
+    assert!(
+        state.steps["verify"]
+            .recovery
+            .as_ref()
+            .unwrap()
+            .rounds
+            .is_empty()
+    );
+
+    let embedded: TestReduction = initialize(&embedded, None);
+    let mut state = embedded.state;
+    let first = fail_recovery_execution(&mut state, embedded.actions[0].id, cause);
+    let rerun = started_step(&first, "verify").expect("embedded refusal starts ordinary recovery");
+    fail_recovery_execution(&mut state, rerun, cause);
+    assert!(matches!(
+        &state.workflow,
+        WorkflowState::Failed { primary_issue, .. }
+            if *primary_issue == failure("verify", FailurePhase::Execution, cause)
+    ));
+}
+
+#[test]
+fn recovery_trace_credential_failure_bypasses_the_first_round_only_with_a_provider() {
+    for (is_agent, provider) in [
+        (true, Some(IntegrationProvider::ClaudeCode)),
+        (true, Some(IntegrationProvider::Codex)),
+        (true, None),
+        (false, None),
+    ] {
+        let mut graph = definition(&[("verify", &[], &[])], &[], 1);
+        let step = graph.steps.get_mut("verify").unwrap();
+        step.is_agent = is_agent;
+        step.credential_provider = provider;
+        configure_recovery(
+            &mut graph,
+            "verify",
+            1,
+            Some(RecoveryHandlerKind::Command),
+            13,
+        );
+        let initialized = initialize_test(graph);
+        let mut state = initialized.state;
+        let action = initialized.actions[0].id;
+        let cause = "credential:refused";
+        let failed = fail_recovery_execution(&mut state, action, cause);
+        let step = &state.steps["verify"];
+        let recovery = step.recovery.as_ref().unwrap();
+
+        if provider.is_some() {
+            assert!(recovery.rounds.is_empty(), "{provider:?}");
+            assert_eq!(recovery.terminal_disposition, None);
+            assert_eq!(step.state, failed_state(FailurePhase::Execution, cause));
+            assert_eq!(step.failure_kind, Some(StepFailureKind::Execution));
+            assert_eq!(step.failure_class, None);
+            assert!(failed.actions.iter().all(|action| !matches!(
+                action.action,
+                Action::StartStep { .. } | Action::StartRecoveryHandler { .. }
+            )));
+        } else {
+            assert_eq!(recovery.rounds.len(), 1);
+            assert!(matches!(
+                failed.actions.as_slice(),
+                [RequestedAction {
+                    action: Action::StartRecoveryHandler { .. },
+                    ..
+                }]
+            ));
+        }
+    }
+}
+
+#[test]
+fn recovery_trace_credential_failure_after_a_round_starts_uses_the_next_round() {
+    let mut graph = definition(&[("verify", &[], &[])], &[], 1);
+    let step = graph.steps.get_mut("verify").unwrap();
+    step.is_agent = true;
+    step.credential_provider = Some(IntegrationProvider::Codex);
+    configure_recovery(&mut graph, "verify", 2, None, 18);
+    let initialized = initialize_test(graph);
+    let mut state = initialized.state;
+    let first = fail_recovery_execution(&mut state, initialized.actions[0].id, "first failure");
+    let second = fail_recovery_execution(&mut state, first.actions[0].id, "credential:refused");
+    let recovery = state.steps["verify"].recovery.as_ref().unwrap();
+
+    assert_eq!(recovery.rounds.len(), 2);
+    assert_eq!(
+        recovery.rounds[1].failed_execution.cause,
+        "credential:refused"
+    );
+    assert!(matches!(
+        second.actions.as_slice(),
+        [RequestedAction {
+            action: Action::StartStep { .. },
+            ..
+        }]
+    ));
+}
+
+fn fail_recovery_execution(
+    state: &mut TestRuntimeState,
+    action: ActionId,
+    cause: &str,
+) -> TestReduction {
+    reduce_and_advance(
+        state,
+        Occurrence::StepStarted {
+            step: "verify".into(),
+            action,
+        },
+    );
+    reduce_and_advance(
+        state,
+        Occurrence::StepExecutionFailed {
+            step: "verify".into(),
+            action,
+            cause: cause.into(),
+        },
+    )
+}
+
+#[test]
 fn recovery_trace_required_exhaustion_selects_latest_failure_once() {
     let mut graph = definition(&[("compile", &[], &[])], &[], 1);
     configure_recovery(&mut graph, "compile", 1, None, 13);
@@ -7253,6 +7534,7 @@ fn a_wait_edge_ends_the_attempt_waiting_without_finalization() {
         on_hand_back: None,
         rule: None,
         interrupted: None,
+        credential: None,
         kept: None,
         counted: false,
     };
@@ -7332,6 +7614,7 @@ fn a_stop_entered_before_an_authorized_step_ends_the_attempt_waiting() {
                 on_hand_back: None,
                 rule: None,
                 interrupted: None,
+                credential: None,
                 kept: None,
                 counted: false,
             },
@@ -7399,6 +7682,38 @@ fn a_continuation_starts_the_step_its_seed_names() {
     assert_eq!(state.steps["build"].state, not_reached());
     assert_eq!(state.workflow, WorkflowState::Succeeded);
     assert_eq!(state.exit_outcome.as_deref(), Some("landed"));
+}
+
+#[test]
+fn continuation_workspace_order_does_not_propagate_an_advisory_failure() {
+    let mut definition = definition(&[("read", &[], &[]), ("write", &[], &[])], &[], 2);
+    definition.steps.get_mut("write").unwrap().failure_policy = FailurePolicy::Advisory;
+    let seed = ExecutionSeed::empty()
+        .with_workspace_replay_order(BTreeMap::from([("read".into(), vec!["write".into()])]));
+    let initial = ReductionBuilder::<String, TestDeadline>::new(definition)
+        .seeded(seed)
+        .build::<String, String>();
+    let action = started_step(&initial, "write").unwrap();
+    assert_step(&initial.state, "read", StepStateKind::Pending);
+
+    let mut state = initial.state;
+    reduce_and_advance(
+        &mut state,
+        Occurrence::StepStarted {
+            step: "write".into(),
+            action,
+        },
+    );
+    let failed = reduce_and_advance(
+        &mut state,
+        Occurrence::StepExecutionFailed {
+            step: "write".into(),
+            action,
+            cause: "failed after writing".into(),
+        },
+    );
+    assert_step(&state, "write", StepStateKind::Failed);
+    assert!(started_step(&failed, "read").is_some());
 }
 
 #[test]
@@ -7952,6 +8267,7 @@ fn carried(kind: WaitKind, interrupted: Option<ChildInterruption>) -> EnteredWai
         on_hand_back: None,
         rule: None,
         interrupted,
+        credential: None,
         kept: None,
         counted: false,
     }
@@ -7962,9 +8278,18 @@ fn carried(kind: WaitKind, interrupted: Option<ChildInterruption>) -> EnteredWai
 // the step, with no finalization; only the running step's completion carries one.
 #[test]
 fn a_nested_runs_wait_ends_the_walk_on_the_carried_wait() {
+    for (completion, kind) in [
+        ("waits:answer", WaitKind::Answer),
+        ("waits:credential", WaitKind::Credential),
+    ] {
+        assert_nested_wait_carried(completion, kind);
+    }
+}
+
+fn assert_nested_wait_carried(completion: &str, kind: WaitKind) {
     let initialization = initialize_test(design_build_review());
     let initial = initialization.state;
-    let stale = reduce(&initial, child_completed("waits:answer"));
+    let stale = reduce(&initial, child_completed(completion));
     assert!(!stale.occurrence_accepted);
     assert_noop(&initial, &stale);
 
@@ -7976,13 +8301,13 @@ fn a_nested_runs_wait_ends_the_walk_on_the_carried_wait() {
             action: action_id(1),
         },
     );
-    let waiting = reduce_and_advance(&mut state, child_completed("waits:answer"));
+    let waiting = reduce_and_advance(&mut state, child_completed(completion));
     assert!(waiting.occurrence_accepted);
     for step in ["design", "build", "review"] {
         assert_eq!(state.steps[step].state, not_reached(), "{step}");
     }
     assert_eq!(state.steps["design"].active_invocation, None);
-    let wait = carried(WaitKind::Answer, None);
+    let wait = carried(kind, None);
     assert_eq!(
         state.workflow,
         WorkflowState::Waiting { wait: wait.clone() }
@@ -8459,4 +8784,65 @@ fn a_started_step_records_its_message_sources_through_recovery_and_failure() {
     fail(&mut state, second);
     assert_step(&state, "c", StepStateKind::Failed);
     assert_eq!(state.steps["c"].input_sources, recorded);
+}
+
+#[test]
+fn a_credential_wait_does_not_stop_a_running_sibling() {
+    let initialization = initialize_test(definition(
+        &[("sibling", &[], &[]), ("waiting", &[], &[])],
+        &[],
+        2,
+    ));
+    let sibling = started_step(&initialization, "sibling").unwrap();
+    let waiting = started_step(&initialization, "waiting").unwrap();
+    let mut state = initialization.state;
+    reduce_and_advance(
+        &mut state,
+        Occurrence::StepStarted {
+            step: "sibling".to_owned(),
+            action: sibling,
+        },
+    );
+    let reduction = reduce_and_advance(
+        &mut state,
+        Occurrence::CredentialWaitEntered {
+            step: "waiting".to_owned(),
+            action: waiting,
+            provider: IntegrationProvider::ClaudeCode,
+            reason: CredentialWaitReason::Exhausted,
+            resets_at: Some(4_102_444_800),
+        },
+    );
+    assert!(reduction.occurrence_accepted);
+    assert!(reduction.actions.is_empty());
+    assert_step(&state, "sibling", StepStateKind::Running);
+    assert_eq!(state.steps["waiting"].state, not_reached());
+
+    reduce_and_advance(
+        &mut state,
+        Occurrence::StepExecutionCompleted {
+            step: "sibling".to_owned(),
+            action: sibling,
+            provisional: "sibling finished".to_owned(),
+        },
+    );
+    assert_step(&state, "sibling", StepStateKind::Succeeded);
+    let WorkflowState::Waiting { wait } = &state.workflow else {
+        panic!("expected a credential wait, got {:?}", state.workflow);
+    };
+    assert_eq!(
+        (wait.step(), wait.kind(), wait.then()),
+        ("waiting", WaitKind::Credential, "waiting")
+    );
+    assert!(matches!(
+        wait.credential.as_deref(),
+        Some(EnteredCredentialWait {
+            provider: IntegrationProvider::ClaudeCode,
+            failure: CredentialFailure {
+                reason: CredentialWaitReason::Exhausted,
+                resets_at: Some(4_102_444_800)
+            },
+            origin: CredentialWaitOrigin::Unstarted,
+        })
+    ));
 }

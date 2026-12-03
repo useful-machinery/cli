@@ -4,6 +4,7 @@
 //! of each provider beside it and where a declaring file's integrations and the inference differ,
 //! printed as a checklist or a JSON document.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,9 +16,10 @@ use crate::exit_code::ExitCode;
 use useful_api::{CredentialOwner, HostCredentialCloudProvider};
 use useful_execution::ClaudeCodeCloudProvider;
 use useful_runner::{
-    CredentialKind, CredentialRequirement, Declaration, DeclarationKind, DerivedCredentials,
-    Difference, IntegrationDifference, Node, NodeKind, OriginDeclaration, ReadinessCode,
-    RepositorySource, UnknownDeclaration, WorkflowCredentials, read_workflow_credentials,
+    CredentialKind, CredentialOrigin, CredentialRequirement, Declaration, DeclarationKind,
+    DerivedCredentials, Difference, IntegrationDifference, Node, NodeKind, OriginDeclaration,
+    ReadinessCode, RepositorySource, UnknownDeclaration, WorkflowCredentials,
+    read_workflow_credentials,
 };
 
 use super::authorizations::{Authorization, InForce};
@@ -93,9 +95,63 @@ impl Verdict {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Requirement<'a> {
+    Provider(&'a CredentialRequirement),
+    Secret(&'a str, &'a [CredentialOrigin]),
+}
+
+impl<'a> Requirement<'a> {
+    fn provider(self) -> Option<&'a CredentialRequirement> {
+        match self {
+            Self::Provider(requirement) => Some(requirement),
+            Self::Secret(..) => None,
+        }
+    }
+
+    fn key(self) -> Option<&'a str> {
+        match self {
+            Self::Provider(_) => None,
+            Self::Secret(key, _) => Some(key),
+        }
+    }
+
+    fn origins(self) -> &'a [CredentialOrigin] {
+        match self {
+            Self::Provider(requirement) => &requirement.origins,
+            Self::Secret(_, origins) => origins,
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        self.provider()
+            .map_or("secret", |provider| provider.kind.as_str())
+    }
+
+    fn verdict(self, report: &Report<'_>) -> Verdict {
+        let key = match self {
+            Self::Provider(requirement) => return report.verdict(requirement),
+            Self::Secret(key, _) => key,
+        };
+        let org_option = report
+            .organization
+            .map_or_else(String::new, |org| format!(" --org {org}"));
+        let code = ReadinessCode::RunnerUnverified;
+        Verdict {
+            state: code.state(),
+            code: code.as_str(),
+            met_by: None,
+            next_action: format!(
+                "Store your secret with useful account credential connect --secret {key} and authorize a runner with useful account credential authorize --secret {key} --runner RUNNER --yes, or store the organization's secret with useful org credential connect --secret {key}{org_option} and useful org credential authorize --secret {key} --runner RUNNER{org_option} --yes."
+            ),
+        }
+    }
+}
+
 /// The derivation's result, after any Cloud reads, and what the report names beside it.
 pub(super) struct Report<'a> {
     pub(super) credentials: WorkflowCredentials,
+    pub(super) required_secrets: BTreeMap<String, Vec<CredentialOrigin>>,
     /// Where a declaring file's integrations and the inference differ, when a named file
     /// declares them; they change no requirement, count or exit status.
     pub(super) differences: Option<Vec<IntegrationDifference>>,
@@ -105,9 +161,8 @@ pub(super) struct Report<'a> {
     pub(super) organization: Option<&'a str>,
     /// The project in effect, for the next actions.
     pub(super) project: Option<&'a str>,
-    /// The GitHub connection authorization read for the project in effect and `--runner`:
-    /// `None` when it was not read or the read was passed over, else the one in force or
-    /// none.
+    /// The GitHub integration authorization read for the selected runner:
+    /// `None` when the read did not run or Cloud did not serve it.
     pub(super) authorization: Option<Authorization<'a>>,
     /// The member's grants, when they were read.
     pub(super) grants: Option<Held<'a>>,
@@ -130,6 +185,7 @@ impl<'a> Report<'a> {
     ) -> Self {
         Self {
             credentials: derived.reported,
+            required_secrets: derived.required_secrets,
             differences: derived.differences,
             slack,
             organization: None,
@@ -141,12 +197,30 @@ impl<'a> Report<'a> {
         }
     }
 
+    fn requirements(&self) -> impl Iterator<Item = Requirement<'_>> {
+        self.credentials
+            .requirements
+            .iter()
+            .map(Requirement::Provider)
+            .chain(
+                self.required_secrets
+                    .iter()
+                    .map(|(key, origins)| Requirement::Secret(key, origins)),
+            )
+    }
+
     /// The connection authorization read beside the requirement, which only `github`
     /// has.
-    fn authorization(&self, requirement: &CredentialRequirement) -> Option<&Authorization<'a>> {
-        self.authorization
-            .as_ref()
-            .filter(|_| requirement.kind == CredentialKind::Github)
+    fn authorization(&self, requirement: Requirement<'_>) -> Option<&Authorization<'a>> {
+        self.authorization.as_ref().filter(|_| {
+            requirement
+                .provider()
+                .is_some_and(|r| r.kind == CredentialKind::Github)
+        })
+    }
+
+    fn credential(&self, requirement: Requirement<'_>) -> Option<ProviderView<'_>> {
+        Some(self.grants.as_ref()?.of(requirement.provider()?.kind))
     }
 
     /// With a runner named, the host's login and usable sign-in grants take precedence.
@@ -243,7 +317,7 @@ impl<'a> Report<'a> {
                 return Verdict::met(met_by, code, format!("{description} on runner {runner}."));
             }
             Some(Provision::NeedsAttention(source))
-                if shortfall.state != Failing::ReconnectRequired =>
+                if shortfall.state != Failing::NeedsAttention =>
             {
                 (shortfall.code, shortfall.next_action) = match source {
                     Source::Key(key) => (
@@ -272,7 +346,7 @@ impl<'a> Report<'a> {
                         )
                     }
                 };
-                shortfall.state = Failing::ReconnectRequired;
+                shortfall.state = Failing::NeedsAttention;
             }
             Some(Provision::Unauthorized(key)) if shortfall.code == "credential_not_connected" => {
                 shortfall.code = "credential_not_authorized";
@@ -316,6 +390,7 @@ impl<'a> Report<'a> {
     fn summary(&self) -> Summary {
         let mut summary = Summary {
             unknown: self.credentials.unknown.len(),
+            unverified: self.required_secrets.len(),
             ..Summary::default()
         };
         for requirement in &self.credentials.requirements {
@@ -378,11 +453,12 @@ fn write_human_report_to(output: &mut impl Write, report: &Report<'_>) -> io::Re
     }
     writeln!(output)?;
 
-    if credentials.requirements.is_empty() {
+    let mut requirements = report.requirements().peekable();
+    if requirements.peek().is_none() {
         writeln!(output, "✓ The workflows declare no credentials.")?;
         writeln!(output)?;
     }
-    for requirement in &credentials.requirements {
+    for requirement in requirements {
         write_requirement(output, requirement, report)?;
     }
 
@@ -467,29 +543,36 @@ fn describe_difference(difference: &IntegrationDifference) -> String {
 
 fn write_requirement(
     output: &mut impl Write,
-    requirement: &CredentialRequirement,
+    requirement: Requirement<'_>,
     report: &Report<'_>,
 ) -> io::Result<()> {
-    let verdict = report.verdict(requirement);
+    let verdict = requirement.verdict(report);
     let marker = match verdict.met_by {
         Some(_) => '✓',
         None if verdict.fails() => '✗',
         None => '!',
     };
-    writeln!(output, "{marker} {}", requirement.kind.title())?;
-    writeln!(output, "  kind: {}", requirement.kind.as_str())?;
+    let title = match requirement {
+        Requirement::Provider(requirement) => requirement.kind.title(),
+        Requirement::Secret(key, _) => key,
+    };
+    writeln!(output, "{marker} {title}")?;
+    writeln!(output, "  kind: {}", requirement.kind())?;
     writeln!(output, "  state: {}", verdict.state)?;
     if let Some(met_by) = verdict.met_by {
         writeln!(output, "  met by: {}", met_by.as_str())?;
     }
     writeln!(output, "  code: {}", verdict.code)?;
-    if let Some(cloud) = requirement.cloud() {
+    if let Some(cloud) = requirement
+        .provider()
+        .and_then(CredentialRequirement::cloud)
+    {
         writeln!(output, "  cloud: {cloud}")?;
     }
     if let Some(authorization) = report.authorization(requirement) {
         authorization.write_human(output)?;
     }
-    for origin in &requirement.origins {
+    for origin in requirement.origins() {
         writeln!(
             output,
             "  needed by: {} · {}",
@@ -499,12 +582,7 @@ fn write_requirement(
     }
     writeln!(output)?;
     writeln!(output, "  {}", verdict.next_action)?;
-    // A kind with no grant provider, a token service, has no grants to show.
-    if let Some(held) = report
-        .grants
-        .as_ref()
-        .and_then(|held| held.of(requirement.kind))
-    {
+    if let Some(held) = report.credential(requirement) {
         writeln!(output)?;
         held.write_human(output)?;
     }
@@ -520,6 +598,7 @@ impl HumanLabel for OriginDeclaration {
     fn label(self) -> &'static str {
         match self {
             Self::Integration => "declared integration",
+            Self::RequiredSecret => "required secret",
             Self::AgentProfile => "agent profile",
             Self::ForwardedVariable => "forwarded variable",
             Self::Binding => "binding",
@@ -595,9 +674,8 @@ impl<'a> JsonReport<'a> {
             command: super::COMMAND_NAME,
             deployment: report.deployment,
             workflows: &credentials.workflows,
-            requirements: credentials
-                .requirements
-                .iter()
+            requirements: report
+                .requirements()
                 .map(|requirement| JsonRequirement::from_requirement(requirement, report))
                 .collect(),
             unknown: credentials
@@ -628,6 +706,8 @@ impl<'a> JsonReport<'a> {
 #[serde(rename_all = "camelCase")]
 struct JsonRequirement<'a> {
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
     state: &'static str,
     /// What meets the requirement, present only when it is met.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,40 +718,39 @@ struct JsonRequirement<'a> {
     cloud: Option<&'static str>,
     next_action: String,
     origins: Vec<JsonDeclaration<'a>>,
-    /// On `github`, where it was read, the connection authorization in force, or `null` where
-    /// none is.
+    /// On `github`, the integration authorizations in force when Cloud served the read.
     #[serde(
-        rename = "integrationAuthorization",
+        rename = "integrationAuthorizations",
         skip_serializing_if = "Option::is_none"
     )]
-    connection_authorization: Option<Option<&'a InForce>>,
+    connection_authorizations: Option<&'a [InForce]>,
     /// What the member holds of the kind's provider, when the credentials were read.
     #[serde(skip_serializing_if = "Option::is_none")]
     credential: Option<ProviderView<'a>>,
 }
 
 impl<'a> JsonRequirement<'a> {
-    fn from_requirement(requirement: &'a CredentialRequirement, report: &'a Report<'a>) -> Self {
-        let verdict = report.verdict(requirement);
+    fn from_requirement(requirement: Requirement<'a>, report: &'a Report<'a>) -> Self {
+        let verdict = requirement.verdict(report);
         Self {
-            kind: requirement.kind.as_str(),
+            kind: requirement.kind(),
+            key: requirement.key(),
             state: verdict.state,
             met_by: verdict.met_by.map(MetBy::as_str),
             code: verdict.code,
-            cloud: requirement.cloud(),
+            cloud: requirement
+                .provider()
+                .and_then(CredentialRequirement::cloud),
             next_action: verdict.next_action,
             origins: requirement
-                .origins
+                .origins()
                 .iter()
                 .map(JsonDeclaration::from_declaration)
                 .collect(),
-            connection_authorization: report
+            connection_authorizations: report
                 .authorization(requirement)
                 .map(Authorization::in_force),
-            credential: report
-                .grants
-                .as_ref()
-                .and_then(|held| held.of(requirement.kind)),
+            credential: report.credential(requirement),
         }
     }
 }
@@ -790,6 +869,7 @@ mod tests {
                 inferred: credentials.clone(),
                 reported: credentials,
                 differences: None,
+                required_secrets: Default::default(),
                 slack: Vec::new(),
             },
             &super::Bindings::new(),

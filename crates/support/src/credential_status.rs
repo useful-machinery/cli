@@ -18,17 +18,20 @@ pub enum RunnerCredentialState {
     Unverified,
     /// Refused at its last use, or an OAuth grant that needs a new consent.
     Refused,
+    /// In place and at its provider's usage limit.
+    Exhausted,
     /// No delivery, for example because installation failed or no authorization is in force.
     NotDelivered,
 }
 
 impl RunnerCredentialState {
     /// Every runner credential state, in declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Pending,
         Self::Ready,
         Self::Unverified,
         Self::Refused,
+        Self::Exhausted,
         Self::NotDelivered,
     ];
 
@@ -39,6 +42,7 @@ impl RunnerCredentialState {
             Self::Ready => "ready",
             Self::Unverified => "unverified",
             Self::Refused => "refused",
+            Self::Exhausted => "exhausted",
             Self::NotDelivered => "not_delivered",
         }
     }
@@ -49,6 +53,7 @@ impl RunnerCredentialState {
         match self {
             Self::Ready | Self::Unverified => Some(NextAction::None),
             Self::Refused => Some(NextAction::Reconnect),
+            Self::Exhausted => Some(NextAction::WaitForReset),
             Self::Pending => Some(NextAction::WaitForRunner),
             Self::NotDelivered => None,
         }
@@ -65,6 +70,8 @@ pub enum NextAction {
     Reconnect,
     /// Wait for the runner to install what Cloud holds and report it.
     WaitForRunner,
+    /// Wait for the provider's usage limit to reset.
+    WaitForReset,
     /// Ask the runner to set up its agent logins again.
     SyncRunner,
     /// Check that the deployment serves the provider for the runner's
@@ -82,10 +89,11 @@ pub enum NextAction {
 
 impl NextAction {
     /// Every next action, in declaration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::None,
         Self::Reconnect,
         Self::WaitForRunner,
+        Self::WaitForReset,
         Self::SyncRunner,
         Self::CheckTarget,
         Self::ResolveServiceLogin,
@@ -100,6 +108,7 @@ impl NextAction {
             Self::None => "none",
             Self::Reconnect => "reconnect",
             Self::WaitForRunner => "wait_for_runner",
+            Self::WaitForReset => "wait_for_reset",
             Self::SyncRunner => "sync_runner",
             Self::CheckTarget => "check_target",
             Self::ResolveRunnerConflict => "resolve_runner_conflict",

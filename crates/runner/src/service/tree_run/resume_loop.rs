@@ -1,11 +1,11 @@
-//! The tree run's resume loop: one assignment, lease and claim carry the run through every engine
+//! The tree run's resume loop: one assignment and claim carry the run through every engine
 //! attempt. After `useful workflow run create` and each later `useful` process exits, the loop
 //! reads `run.json`: `exited` ends the loop; `waiting` reads `wait.json` and, for a rule
 //! with source `um` or `cloud`, runs `useful workflow run resume` once a control or event
 //! is applied. For other conditions it runs on entry and then at an interval, longer while
 //! the condition is unavailable; `running` with no process left (an abandoned attempt or an
 //! unchained `continued` edge) runs `resume` once. A cancellation of a waiting run is
-//! `useful workflow run cancel`; the runner's shutdown or lease loss ends the loop with the record
+//! `useful workflow run cancel`; the runner's shutdown ends the loop with the record
 //! as it stands. Between and during the processes the loop reports each new root position as
 //! `tree_progress`, numbered from 1 apart from the attempt's transitions, with the step
 //! observations of the run and its child runs that are new or changed since it last reported them,
@@ -79,7 +79,7 @@ use super::exports::{EXPORT_READER_LOST, read_exports};
 use super::records::{
     ClassifiedEnd, EngineResult, MIRROR_READER_LOST, RecordState, RefusedCommand, TreeConclusion,
     TreeRecord, TreeWait, conclude, conclude_classified, mirror_read_failure, published_read,
-    read_record, read_recorded_result, read_wait,
+    read_record, read_recorded_result, read_resume_steps, read_wait,
 };
 use super::steps::{self, StepKey, StepReader};
 use super::{PendingStop, TreeRun, TreeStart};
@@ -303,8 +303,13 @@ enum Woken {
     Cancelled(CancellationReason),
 }
 
-/// A root observation: the record's attempt count, position and wait.
-type RootObservation = (u64, Vec<Value>, Option<TreeProgressWait>);
+#[derive(Clone, PartialEq)]
+struct RootObservation {
+    attempt: u64,
+    position: Vec<Value>,
+    wait: Option<TreeProgressWait>,
+    resumed_from: Option<Vec<String>>,
+}
 
 /// The progress reports sent so far: the last root observation, so an unchanged one is
 /// not sent again, the state each step observation was last reported in, so only a new
@@ -313,6 +318,8 @@ struct Progress<'a> {
     delivery: Option<RecordProgress>,
     // Keep the previous assignment's record until the engine starts a new attempt.
     restored_attempt: Option<u64>,
+    // Once known, the root steps the assignment's first engine attempt started from.
+    resumed_from: Option<Vec<String>>,
     sink: ReportSink<'a>,
     sequence: u64,
     last: Option<RootObservation>,
@@ -360,16 +367,16 @@ impl RecordProgress {
 }
 
 impl Progress<'_> {
-    /// Reports the record's attempt, position and wait when they differ from the last
-    /// report, and the observations among `steps` that are new or changed, at most 64 a
-    /// report. A report for steps alone restates the last root observation, or, before
-    /// any, the record's attempt and position with no wait. A waiting record whose wait
-    /// record is not yet written reports nothing, and an exited one reports only steps. A
-    /// report for steps alone that the sink refuses is not a failure: its observations and
-    /// those after it stay unreported, under the same sequence, for the next read to offer
-    /// again. This updates whether the run is waiting only when the loop queues a report
-    /// that carries the root as news. The last read is kept for the overview on every
-    /// observation.
+    /// Reports changes to the root's attempt, position, wait or resume steps, and the
+    /// observations among `steps` that are new or changed, at most 64 a report. A report for
+    /// steps alone restates the last root observation, or, before any, the record's attempt
+    /// and position with no wait. A waiting record whose wait record is still unwritten
+    /// reports nothing. An exited record reports newly discovered resume steps as root news
+    /// before offering any changed step observations separately. A report for steps alone
+    /// that the sink refuses is not a failure: its observations and those after it stay
+    /// unreported, under the same sequence, for the next read to offer again. This updates
+    /// whether the run is waiting only when the loop queues a report that carries the root
+    /// as news. The last read is kept for the overview on every observation.
     fn observe(
         &mut self,
         run: &TreeRun,
@@ -390,23 +397,31 @@ impl Progress<'_> {
         {
             delivery.observe(record, wait, &steps);
         }
+        let observe_root = |wait| RootObservation {
+            attempt: record.attempts,
+            position: record.position.clone(),
+            wait,
+            resumed_from: self.resumed_from.clone(),
+        };
+        let new_resume_steps = self.resumed_from.is_some()
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|root| root.resumed_from.is_none());
         let observed = match (record.state, wait) {
             (RecordState::Waiting, None) => return Ok(()),
-            (RecordState::Exited, _) => None,
-            (RecordState::Running, _) => Some((record.attempts, record.position.clone(), None)),
-            (RecordState::Waiting, Some(wait)) => Some((
-                record.attempts,
-                record.position.clone(),
-                Some(TreeProgressWait {
-                    kind: wait.kind.clone(),
-                    since: wait.since.clone(),
-                    step: wait.step.clone(),
-                    questions: wait.questions.clone(),
-                    failed_child: wait.failed_child.clone(),
-                    accepts: wait.accepts.clone(),
-                    release: wait.release.clone(),
-                }),
-            )),
+            (RecordState::Exited, _) => new_resume_steps.then(|| observe_root(None)),
+            (RecordState::Running, _) => Some(observe_root(None)),
+            (RecordState::Waiting, Some(wait)) => Some(observe_root(Some(TreeProgressWait {
+                kind: wait.kind.clone(),
+                since: wait.since.clone(),
+                step: wait.step.clone(),
+                questions: wait.questions.clone(),
+                failed_child: wait.failed_child.clone(),
+                accepts: wait.accepts.clone(),
+                release: wait.release.clone(),
+                credential: wait.credential.clone(),
+            }))),
         };
         let root = match observed {
             Some(observed) if self.last.as_ref() != Some(&observed) => Some(observed),
@@ -424,14 +439,18 @@ impl Progress<'_> {
         let mut steps_only = root.is_none();
         let root = root
             .or_else(|| self.last.clone())
-            .unwrap_or_else(|| (record.attempts, record.position.clone(), None));
+            .unwrap_or_else(|| observe_root(None));
         let reported_at = run
             .sleeper
             .utc_now()
             .format(&Rfc3339)
             .map_err(|_| DriveFailure::Cause("tree_run_progress_timestamp_unavailable"))?;
         loop {
-            let rest = changed.split_off(changed.len().min(MAXIMUM_REPORT_STEPS));
+            let rest = if !steps_only && record.state == RecordState::Exited {
+                std::mem::take(&mut changed)
+            } else {
+                changed.split_off(changed.len().min(MAXIMUM_REPORT_STEPS))
+            };
             let sequence = self
                 .sequence
                 .checked_add(1)
@@ -441,7 +460,12 @@ impl Progress<'_> {
                 .iter()
                 .map(|observation| observation.state)
                 .collect::<Vec<_>>();
-            let (attempt, position, wait) = root.clone();
+            let RootObservation {
+                attempt,
+                position,
+                wait,
+                resumed_from,
+            } = root.clone();
             if !(self.sink)(ExecutionReport::TreeProgress {
                 progress_sequence: sequence,
                 progress: TreeRootProgress {
@@ -450,6 +474,7 @@ impl Progress<'_> {
                     wait: wait.map(Box::new),
                     reported_at: reported_at.clone(),
                     steps,
+                    resumed_from,
                 },
                 steps_only,
             }) {
@@ -463,7 +488,7 @@ impl Progress<'_> {
                 };
             }
             if !steps_only {
-                run.activity().reported(root.2.is_some());
+                run.activity().reported(root.wait.is_some());
             }
             self.sequence = sequence;
             self.last = Some(root.clone());
@@ -489,6 +514,8 @@ struct Driver<'a> {
     run: &'a TreeRun,
     progress: Progress<'a>,
     directory: Option<PathBuf>,
+    /// The attempt after the record this assignment adopted or restored.
+    first_attempt: Option<u64>,
     /// How many writes the run's `mirror/` held when the runner took the run, which are
     /// earlier attempts': none for a run `create` made, and for an adopted run the count
     /// read before anything is applied to it, or the class of the failure to read it.
@@ -541,7 +568,6 @@ fn refusal(document: Option<&Value>) -> Option<Option<String>> {
 pub(super) async fn drive(run: &TreeRun, sink: ReportSink<'_>) -> Result<TreeEnd, DriveFailure> {
     let (signal, receiver) =
         tokio::sync::watch::channel(super::record_delivery::Signal::Progress(None));
-    let (finished, ended) = tokio::sync::oneshot::channel();
     let record_progress = run.delivery.as_ref().map(|_| RecordProgress {
         signal,
         directory: None,
@@ -553,12 +579,14 @@ pub(super) async fn drive(run: &TreeRun, sink: ReportSink<'_>) -> Result<TreeEnd
         progress: Progress {
             delivery: record_progress,
             restored_attempt: None,
+            resumed_from: None,
             sink,
             sequence: 0,
             last: None,
             reported: HashMap::new(),
         },
         directory: None,
+        first_attempt: matches!(run.start, TreeStart::Create { .. }).then_some(1),
         earlier_writes: Ok(0),
         steps: Arc::default(),
         applied: BTreeSet::new(),
@@ -594,10 +622,9 @@ pub(super) async fn drive(run: &TreeRun, sink: ReportSink<'_>) -> Result<TreeEnd
             };
             progress.signal.send_replace(signal);
         }
-        let _ = finished.send(());
         end
     };
-    let (end, ()) = tokio::join!(drive, super::record_delivery::deliver(run, receiver, ended));
+    let (end, ()) = tokio::join!(drive, super::record_delivery::deliver(run, receiver));
     let end = end?;
     Ok(match driver.directory {
         Some(directory) => {
@@ -672,6 +699,7 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                     match restored {
                         Ok((directory, attempts)) => {
                             driver.progress.restored_attempt = Some(attempts);
+                            driver.first_attempt = attempts.checked_add(1);
                             Some(directory)
                         }
                         Err(reason) => {
@@ -686,7 +714,6 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                                 &tree.workflow_path,
                                 RefusedCommand::HandoverRecord,
                                 Some(reason.into()),
-                                None,
                             )
                             .await;
                         }
@@ -699,7 +726,12 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                 Some(directory) => {
                     // The writes the run already holds are earlier attempts', counted before
                     // a delivery or command of this attempt can add one.
-                    adopted_wait = current_wait(&directory).await;
+                    if let Some((record, wait)) = observe_record(directory.clone()).await {
+                        if matches!(&run.start, TreeStart::Adopt(_)) {
+                            driver.first_attempt = record.attempts.checked_add(1);
+                        }
+                        adopted_wait = wait.as_ref().map(TreeWait::identity);
+                    }
                     driver.earlier_writes = count_mirror_writes(directory.clone()).await;
                     driver.apply_adopted_pending(&directory).await?
                 }
@@ -788,21 +820,12 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
             && exit.cancellation.is_none()
             && let Some(code) = refusal(exit.document.as_ref())
         {
-            let step = exit.document.as_ref().and_then(|document| {
-                let location = &document["diagnostics"][0]["location"];
-                (location["kind"] == "execution_root_step")
-                    .then(|| location["id"].as_str())
-                    .flatten()
-                    .filter(|step| useful_support::is_identifier(step))
-                    .map(str::to_owned)
-            });
             return handover_failure(
                 steps,
                 private,
                 &tree.workflow_path,
                 RefusedCommand::Handover,
                 code,
-                step,
             )
             .await;
         }
@@ -820,7 +843,7 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
         } = observed;
         // A process the cancellation reached ends the loop, settled or not.
         if let Some(cancellation) = exit.cancellation {
-            driver.flush(&record, steps, exit.cancellation)?;
+            driver.flush(&record, steps)?;
             // A first resume from named steps that left the adopted record exited on the
             // same attempt started nothing: the record is the earlier attempt's.
             let classified = (record.state == RecordState::Exited
@@ -838,7 +861,7 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                 if adopted_exit == Some(record.attempts) {
                     return Err(DriveFailure::Cause("tree_run_resume_stalled"));
                 }
-                driver.flush(&record, steps, None)?;
+                driver.flush(&record, steps)?;
                 // An adopted record that already exited has no document: the end-of-drive
                 // read takes its result from the run directory.
                 return Ok(TreeEnd::after(Some(record), exit));
@@ -871,14 +894,10 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                 resumed_running = None;
                 let identity = wait.identity();
                 let entered = entered_wait.as_deref() != Some(identity.as_str());
-                // Cloud continues a released run for a delivery or a control alone, so a
-                // wait whose condition this runner polls stays held.
-                let may_release = adopted_wait.as_ref() != Some(&identity)
-                    && wait.awaits_delivery_or_control()
-                    && wait
-                        .release
-                        .as_ref()
-                        .is_some_and(|release| release.permitted());
+                // Cloud continues a released run for a delivery, a control or a credential
+                // repair alone, so a wait whose other condition this runner polls stays held.
+                let may_release =
+                    adopted_wait.as_ref() != Some(&identity) && wait.can_release_runner();
                 entered_wait = Some(identity);
                 if may_release
                     && let Some(delivery) = &driver.progress.delivery
@@ -947,9 +966,8 @@ async fn handover_failure(
     workflow_path: &str,
     command: RefusedCommand,
     code: Option<String>,
-    validation_step: Option<String>,
 ) -> Result<TreeEnd, DriveFailure> {
-    let step = match validation_step.as_ref().or(steps.first()) {
+    let step = match steps.first() {
         Some(step) => step.clone(),
         None => {
             let tree_directory = super::TreeLayout::under(private).tree;
@@ -967,7 +985,7 @@ async fn handover_failure(
             command,
             step,
             code,
-            validation_step,
+            validation_step: None,
         }),
         ..TreeEnd::of(None, None, None)
     })
@@ -1343,11 +1361,30 @@ impl Driver<'_> {
             )?;
             return Ok(None);
         }
-        if let (RunControlAction::Retry { .. }, Some(wait)) = (&control.action, wait) {
+        if let (RunControlAction::Retry { wait: requested }, Some(wait)) = (&control.action, wait) {
             self.run.activity().set_waiting(false);
-            let exit = self
+            let mut exit = self
                 .command(command::retry_arguments(directory, self.handover_root()))
                 .await?;
+            if exit.cancellation.is_none()
+                && matches!(requested.kind.as_str(), "repair" | "host")
+                && let Some(repair) = self.run.repair_workspace.as_ref()
+                && self.handover_root().is_none()
+                && refusal(exit.document.as_ref()).flatten().as_deref()
+                    == Some("continuation_execution_root_unavailable")
+            {
+                let cancellation = self.run.cancellation.source();
+                let replaced = repair.replace(cancellation).await;
+                if let Some(reason) = cancellation.cancellation_reason() {
+                    return Ok(Some(Woken::Cancelled(reason)));
+                }
+                let root = replaced.map_err(DriveFailure::Cause)?;
+                // The refused retry already recorded its control. Replay that resolution
+                // from the fresh checkout without delivering the control a second time.
+                exit = self
+                    .command(command::resume_from_arguments(directory, &[], Some(&root)))
+                    .await?;
+            }
             let outcome =
                 command::retry_outcome(&self.run.useful, exit.document.clone(), directory, wait)
                     .await;
@@ -1362,7 +1399,7 @@ impl Driver<'_> {
                 .progress
                 .last
                 .as_ref()
-                .is_some_and(|root| root.2.is_some());
+                .is_some_and(|root| root.wait.is_some());
             self.run.activity().set_waiting(waiting);
             return Ok(None);
         }
@@ -1431,7 +1468,7 @@ impl Driver<'_> {
         Ok(())
     }
 
-    /// Ends a run no process holds: the runner's shutdown and lease loss leave the record
+    /// Ends a run no process holds: the runner's shutdown leaves the record
     /// as it stands (`command::leaves_record`), and any other cancellation runs
     /// `useful workflow run cancel`, which ends a waiting or abandoned record `canceled`.
     async fn cancelled(
@@ -1446,7 +1483,7 @@ impl Driver<'_> {
         let _ = command::cancel_run(&self.run.useful, self.runs()?).await;
         let record = match self.observe(directory.to_owned()).await {
             Some(observed) => {
-                self.flush(&observed.record, observed.steps, Some(reason))?;
+                self.flush(&observed.record, observed.steps)?;
                 Some(observed.record)
             }
             None => None,
@@ -1455,41 +1492,50 @@ impl Driver<'_> {
     }
 
     /// Before the loop ends on an exited record, reports the step observations that
-    /// changed since the last report, so they precede the terminal report; after lease
-    /// loss the assignment is no longer active and nothing is sent.
+    /// changed since the last report, so they precede the terminal report.
     fn flush(
         &mut self,
         record: &TreeRecord,
         steps: Vec<TreeStepObservation>,
-        cancellation: Option<CancellationReason>,
     ) -> Result<(), DriveFailure> {
-        if record.state != RecordState::Exited
-            || cancellation == Some(CancellationReason::ExecutionLeaseExpired)
-        {
+        if record.state != RecordState::Exited || self.run.assignment_stop().is_cancelled() {
             return Ok(());
         }
         self.progress.observe(self.run, record, None, steps)
     }
 
-    /// Reads the run directory on a blocking worker: its record, its wait record while
-    /// it waits, and its steps and its child runs' through the driver's step reader.
-    async fn observe(&self, directory: PathBuf) -> Option<Observation> {
+    /// Reads the run directory on a blocking worker, including the assignment's resume
+    /// steps while they are unknown and step observations from the run and its children.
+    async fn observe(&mut self, directory: PathBuf) -> Option<Observation> {
         let reader = Arc::clone(&self.steps);
-        tokio::task::spawn_blocking(move || {
+        let first_attempt = self
+            .first_attempt
+            .filter(|_| self.progress.resumed_from.is_none());
+        let (observed, resumed_from) = tokio::task::spawn_blocking(move || {
             let (record, wait) = read_state(&directory)?;
+            let resumed_from = first_attempt
+                .filter(|attempt| record.attempts >= *attempt)
+                .and_then(|attempt| read_resume_steps(&directory, attempt));
             let steps = reader
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .scan(&directory);
-            Some(Observation {
-                record,
-                wait,
-                steps,
-            })
+            Some((
+                Observation {
+                    record,
+                    wait,
+                    steps,
+                },
+                resumed_from,
+            ))
         })
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+        if resumed_from.is_some() {
+            self.progress.resumed_from = resumed_from;
+        }
+        Some(observed)
     }
 }
 

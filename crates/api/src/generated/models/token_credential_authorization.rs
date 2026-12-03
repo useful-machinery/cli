@@ -15,19 +15,28 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// TokenCredentialAuthorization : One runner an token credential is authorized for, in force.
+/// TokenCredentialAuthorization : An authorization in force for a runner or pool. Exactly one of runnerId and runnerPoolId is present.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenCredentialAuthorization {
     /// The authorization's opaque identifier.
     #[serde(rename = "id")]
     pub id: String,
-    /// The runner registration the token is authorized for.
-    #[serde(rename = "runnerId")]
-    pub runner_id: String,
-    /// The runner registration's name.
-    #[serde(rename = "runnerName")]
-    pub runner_name: String,
-    /// The organization of the runner registration.
+    /// The runner registration. Present with runnerName for a runner authorization.
+    #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// The runner registration's name. Present with runnerId for a runner authorization.
+    #[serde(rename = "runnerName", skip_serializing_if = "Option::is_none")]
+    pub runner_name: Option<String>,
+    /// The runner pool. Present with runnerPoolName and runners for a pool authorization.
+    #[serde(rename = "runnerPoolId", skip_serializing_if = "Option::is_none")]
+    pub runner_pool_id: Option<String>,
+    /// The runner pool's name. Present with runnerPoolId and runners for a pool authorization.
+    #[serde(rename = "runnerPoolName", skip_serializing_if = "Option::is_none")]
+    pub runner_pool_name: Option<String>,
+    /// The pool's active runner registrations, oldest first. Present with runnerPoolId and runnerPoolName for a pool authorization.
+    #[serde(rename = "runners", skip_serializing_if = "Option::is_none")]
+    pub runners: Option<Vec<models::AuthorizedPoolRunner>>,
+    /// The organization of the runner registration or pool.
     #[serde(rename = "organizationId")]
     pub organization_id: String,
     /// When the authorization was made.
@@ -36,18 +45,19 @@ pub struct TokenCredentialAuthorization {
 }
 
 impl TokenCredentialAuthorization {
-    /// One runner an token credential is authorized for, in force.
+    /// An authorization in force for a runner or pool. Exactly one of runnerId and runnerPoolId is present.
     pub fn new(
         id: String,
-        runner_id: String,
-        runner_name: String,
         organization_id: String,
         created_at: String,
     ) -> TokenCredentialAuthorization {
         TokenCredentialAuthorization {
             id,
-            runner_id,
-            runner_name,
+            runner_id: None,
+            runner_name: None,
+            runner_pool_id: None,
+            runner_pool_name: None,
+            runners: None,
             organization_id,
             created_at,
         }

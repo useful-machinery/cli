@@ -3,7 +3,7 @@
 //! them with the revision's bindings into a run-scoped home under the assignment's private
 //! directory, checks the digest the local publish reports against the spec's and writes the
 //! revision's resolution record beside the published snapshot; execution runs
-//! `useful workflow run create` under the assignment's lease, resumes the run through its waits and
+//! `useful workflow run create` while the assignment is held, resumes the run through its waits and
 //! attempts (`resume_loop`), reporting its root progress and the step states of the run and its
 //! child runs (`steps`), and reports the record's exit once, with the root's text exports its
 //! current attempt published (`exports`). It applies each trigger delivery for the assignment with
@@ -12,7 +12,7 @@
 //! attempt adopts the run an earlier attempt created instead (`adopt`): it downloads and publishes
 //! nothing, keeps the resolution record the first attempt wrote and drives the run directory the
 //! retained home holds, applying its deliveries and controls in the same loop. A handover
-//! downloads the tree in preparation and fetches the kept record under the started lease.
+//! downloads the tree in preparation and fetches the kept record while the started assignment is held.
 //! It publishes the record's definition and restores the run into a new home.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -24,10 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant as TokioInstant;
 use useful_execution::{
-    CancellationPolicy, CancellationSource, CaptureCancellation, ResolvedInput, ResolvedInputs,
-    RunnerDiskGate, StepFence,
+    CancellationPolicy, CancellationSource, CaptureCancellation, EnvironmentSnapshot,
+    ResolvedInput, ResolvedInputs, RunnerDiskGate, StepFence,
 };
 use useful_runner_protocol::{
     AssignmentDecline, ExecutionSpecInvalidReason, ExecutionSpecV1RunnerProjection, RunControl,
@@ -36,11 +37,14 @@ use useful_runner_protocol::{
 };
 
 use super::Sleeper;
+use super::assignment::materialization_failure_name;
 use super::command_fence::CommandFence;
 use super::run_inputs::PreparationDeadline;
+use super::source::{self, MaterializationRequest, SourceCredentialBroker};
 use super::step_credentials::StepCredentialSocket;
+use super::workflow_git::WorkflowGitAuthority;
+use super::workspace::WorkspaceReplay;
 use crate::agent_login::CommandEnvironment;
-use crate::agent_login::required::CredentialCheck;
 
 mod activity;
 mod command;
@@ -77,6 +81,9 @@ const RESOLVED_LINEAR_KINDS: [&str; 2] = ["team", "state"];
 /// runner's own `useful` release.
 pub(super) type UsefulExecutable = Arc<dyn Fn() -> std::io::Result<PathBuf> + Send + Sync>;
 
+type RetainedWorkspaceCheck =
+    Arc<dyn Fn(&Path, &Path, &[String]) -> useful_execution::RetainedWorkspace + Send + Sync>;
+
 /// The disk a tree command reads and the work root's fence shared by both engines.
 #[derive(Clone)]
 pub(in crate::service) struct DiskStepGate {
@@ -90,9 +97,9 @@ pub(in crate::service) struct DiskStepGate {
 pub(super) struct TreeRunDependencies {
     broker: Option<Arc<dyn TreeBroker>>,
     record_broker: Option<Arc<dyn RecordBroker>>,
-    final_delivery_bound: Duration,
     executable: UsefulExecutable,
     helper_executable: UsefulExecutable,
+    retained_workspace_check: RetainedWorkspaceCheck,
     intervals: ResumeIntervals,
     command_bound: Duration,
     deliveries: Inbox<TriggerDelivery>,
@@ -104,16 +111,24 @@ pub(super) struct TreeRunDependencies {
     /// The disk gate and step fence each `useful` command receives; none when the service
     /// runs no disk monitor or its minimum is 0.
     disk_gate: Option<DiskStepGate>,
+    children_lock_path: Option<PathBuf>,
 }
 
 impl TreeRunDependencies {
     pub(super) fn new(broker: Option<Arc<dyn TreeBroker>>) -> Self {
+        Self::with_retained_workspace_check(broker, Arc::new(retained_workspace_on_disk))
+    }
+
+    pub(super) fn with_retained_workspace_check(
+        broker: Option<Arc<dyn TreeBroker>>,
+        checker: RetainedWorkspaceCheck,
+    ) -> Self {
         Self {
             broker,
             record_broker: None,
-            final_delivery_bound: Duration::from_secs(60),
             executable: Arc::new(std::env::current_exe),
             helper_executable: Arc::new(std::env::current_exe),
+            retained_workspace_check: checker,
             intervals: ResumeIntervals::default(),
             command_bound: command::SHORT_COMMAND_BOUND,
             deliveries: Inbox::default(),
@@ -121,7 +136,17 @@ impl TreeRunDependencies {
             wait_events: Inbox::default(),
             fence: CommandFence::new(),
             disk_gate: None,
+            children_lock_path: None,
         }
+    }
+
+    pub(super) fn retained_workspace(
+        &self,
+        home: &Path,
+        root: &Path,
+        from: &[String],
+    ) -> useful_execution::RetainedWorkspace {
+        (self.retained_workspace_check)(home, root, from)
     }
 
     pub(super) fn with_record_broker(mut self, broker: Arc<dyn RecordBroker>) -> Self {
@@ -129,9 +154,8 @@ impl TreeRunDependencies {
         self
     }
 
-    #[cfg(test)]
-    fn with_record_delivery_timing(mut self, bound: Duration) -> Self {
-        self.final_delivery_bound = bound;
+    pub(super) fn with_children_lock(mut self, path: &Path) -> Self {
+        self.children_lock_path = Some(path.to_owned());
         self
     }
 
@@ -220,6 +244,17 @@ impl TreeRunDependencies {
         self.command_bound = bound;
         self
     }
+}
+
+fn retained_workspace_on_disk(
+    home: &Path,
+    root: &Path,
+    from: &[String],
+) -> useful_execution::RetainedWorkspace {
+    command::only_entry(&home.join("workflows"))
+        .and_then(|definition| command::only_entry(&definition.join("runs")))
+        .and_then(|run| useful_execution::retained_tree_workspace(&run, root, from).ok())
+        .unwrap_or(useful_execution::RetainedWorkspace::Unavailable)
 }
 
 /// An item the connection hands a tree run, by the id Cloud redelivers it under.
@@ -439,6 +474,7 @@ struct TreeOffer<'a> {
 pub(super) struct TreeRun {
     delivery: Option<Delivery>,
     cancellation: CancellationPolicy,
+    assignment_stop: CaptureCancellation,
     sleeper: Arc<dyn Sleeper>,
     useful: UsefulCommand,
     start: TreeStart,
@@ -454,6 +490,73 @@ pub(super) struct TreeRun {
     /// The deliveries the offer carried, applied before the run's first step: after
     /// `create`, or before an adopted run's first command.
     pending: Vec<TriggerDelivery>,
+    repair_workspace: Option<RepairWorkspace>,
+}
+
+pub(super) struct RepairSource {
+    pub(super) broker: Arc<dyn SourceCredentialBroker>,
+    pub(super) environment: EnvironmentSnapshot,
+    pub(super) assignment_id: String,
+    pub(super) request: MaterializationRequest,
+    pub(super) relay: Option<WorkflowGitAuthority>,
+}
+
+#[derive(Clone)]
+struct RepairWorkspace {
+    workspace: WorkspaceReplay,
+    source: Option<Arc<RepairSource>>,
+}
+
+impl RepairWorkspace {
+    async fn replace(&self, signal: &CancellationSource) -> Result<PathBuf, &'static str> {
+        struct CancelOnDrop(CaptureCancellation);
+
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let cancellation = CancelOnDrop(CaptureCancellation::default());
+        let worker_cancellation = cancellation.0.clone();
+        let replay = self.clone();
+        let mut replaced = tokio::task::spawn_blocking(move || {
+            replay
+                .workspace
+                .replace(&worker_cancellation, |checkout_root, private| {
+                    let Some(source) = replay.source else {
+                        return Ok(());
+                    };
+                    let checkout = source::checkout_for_repair(
+                        source.broker.as_ref(),
+                        &source.environment,
+                        &source.assignment_id,
+                        &source.request,
+                        &worker_cancellation,
+                        checkout_root,
+                        private,
+                    )
+                    .map_err(materialization_failure_name)?;
+                    match (&source.relay, checkout.relay_origin()) {
+                        (Some(relay), Some(origin)) => relay
+                            .configure_replacement(checkout_root, &origin, &worker_cancellation)
+                            .map_err(|_| "repair_workflow_git_configuration_failed"),
+                        (None, None) => Ok(()),
+                        _ => Err("repair_source_origin_changed"),
+                    }
+                })?;
+            Ok(replay.workspace.path())
+        });
+        tokio::select! {
+            biased;
+            _ = signal.wait_for_cancellation() => {
+                cancellation.0.cancel();
+                let _ = replaced.await;
+                Err("repair_workspace_cancelled")
+            }
+            result = &mut replaced => result.map_err(|_| "repair_workspace_worker_failed")?,
+        }
+    }
 }
 
 impl TreeRun {
@@ -469,6 +572,7 @@ impl TreeRun {
         layout: TreeLayout,
     ) -> Self {
         Self {
+            assignment_stop: CaptureCancellation::default(),
             cancellation: CancellationPolicy::new(
                 CancellationSource::new(),
                 Duration::from_secs(
@@ -483,7 +587,6 @@ impl TreeRun {
                     Arc::clone(broker),
                     Scope::new(offer.assignment_id, offer.attempt_id),
                     layout.record_files,
-                    dependencies.final_delivery_bound,
                 )
             }),
             sleeper: Arc::clone(sleeper),
@@ -496,7 +599,20 @@ impl TreeRun {
             controls: dependencies.controls.of(offer.assignment_id),
             wait_events: dependencies.wait_events.of(offer.assignment_id),
             pending: offer.pending.to_vec(),
+            repair_workspace: None,
         }
+    }
+
+    pub(super) fn with_repair_workspace(
+        mut self,
+        workspace: WorkspaceReplay,
+        source: Option<RepairSource>,
+    ) -> Self {
+        self.repair_workspace = Some(RepairWorkspace {
+            workspace,
+            source: source.map(Arc::new),
+        });
+        self
     }
 
     pub(super) fn record_delivery(&self) -> record_delivery::Summary {
@@ -504,6 +620,16 @@ impl TreeRun {
             .as_ref()
             .map(Delivery::summary)
             .unwrap_or_default()
+    }
+
+    pub(super) fn record_shutdown_deadline(&self) -> Option<watch::Sender<Option<TokioInstant>>> {
+        self.delivery
+            .as_ref()
+            .map(|delivery| delivery.shutdown_deadline.clone())
+    }
+
+    pub(super) fn assignment_stop(&self) -> &CaptureCancellation {
+        &self.assignment_stop
     }
 
     pub(super) fn cancellation(&self) -> &CancellationPolicy {
@@ -538,9 +664,6 @@ pub(super) struct TreePreparation<'a> {
     pub(super) private: &'a Path,
     pub(super) workspace: &'a Path,
     pub(super) environment: &'a CommandEnvironment,
-    /// The check of an assignment admitted in `cloud`, which a fresh run's preparation
-    /// makes and a handover's does not; none for any other.
-    pub(super) credential_check: Option<&'a CredentialCheck>,
     pub(super) deadline: PreparationDeadline,
     pub(super) cancellation: &'a CaptureCancellation,
     pub(super) sleeper: Arc<dyn Sleeper>,
@@ -597,7 +720,7 @@ pub(super) fn prepare(
     let useful = UsefulCommand {
         executable: (dependencies.executable)()
             .map_err(|_| environment_decline("workflow_tree_publication"))?,
-        environment: preparation.environment.clone(),
+        environment: preparation.environment.for_runner_workflow(),
         step_credentials: bind_step_credentials(preparation.private, preparation.environment)?,
         activity: activity_logging_to(&layout.log),
         home: layout.home.clone(),
@@ -606,6 +729,7 @@ pub(super) fn prepare(
         bound: dependencies.command_bound,
         fence: Arc::clone(&dependencies.fence),
         disk_gate: dependencies.disk_gate.clone(),
+        children_lock_path: dependencies.children_lock_path.clone(),
     };
     let (start, runs) = match start {
         PreparationStart::Create(inputs) => {
@@ -696,9 +820,6 @@ fn prepare_create(
         )
         .diagnosed("workflow_tree_publication", "workflow_tree_digest_mismatch"));
     }
-    if let Some(check) = preparation.credential_check {
-        check.check(&layout.tree, &preparation.tree.workflow_path)?;
-    }
     let definition = layout.home.join("workflows").join(&published.definition);
     write_resolution(
         &definition,
@@ -778,7 +899,7 @@ pub(super) fn adopt(
     let useful = UsefulCommand {
         executable: (dependencies.executable)()
             .map_err(|_| environment_decline("workflow_tree_adoption"))?,
-        environment: adoption.environment.clone(),
+        environment: adoption.environment.for_runner_workflow(),
         step_credentials: bind_step_credentials(adoption.private, adoption.environment)?,
         activity: activity_logging_to(&layout.log),
         home: adoption.home.to_owned(),
@@ -787,6 +908,7 @@ pub(super) fn adopt(
         bound: dependencies.command_bound,
         fence: Arc::clone(&dependencies.fence),
         disk_gate: dependencies.disk_gate.clone(),
+        children_lock_path: dependencies.children_lock_path.clone(),
     };
     Ok(TreeRun::new(
         dependencies,

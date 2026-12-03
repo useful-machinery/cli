@@ -5,13 +5,12 @@ use anyhow::{Context, anyhow};
 use clap::Args;
 use serde::Serialize;
 
+use crate::cli::ObservationControl;
 use crate::exit_code::{ExitCode, OutcomeClass};
-#[cfg(test)]
-use useful_api::RunRead;
 use useful_api::{
     HttpTransportPolicy, RetryConflict, Run, RunApi, RunArtifactDelivery, RunCancellationMode,
     RunCancellationResolutionKind, RunFailure, RunLinearLifecycle, RunLinearLifecycleUpdate,
-    RunObservation, RunState,
+    RunObservation, RunRead, RunState,
 };
 use useful_execution::visible_text;
 use useful_human_auth::Deployment;
@@ -27,7 +26,8 @@ pub(super) use continuation::{
 pub(in crate::cli) use output::CloudSnapshot;
 pub(super) use output::{
     reported_field, reported_text, step_path, wait_phrase, write_automatic_publication,
-    write_held_with, write_rejection, write_route, write_waiting, write_workflow_state,
+    write_credential_wait, write_held_with, write_rejection, write_route, write_waiting,
+    write_workflow_state,
 };
 pub(super) use retry::Request as RetryRequest;
 
@@ -260,6 +260,9 @@ impl Cancellation {
             self.options.http.transport_policy(),
             &self.options.authentication,
             |api| {
+                if self.force && !control.dispatched() && control.admit_read() {
+                    warn_before_take(api, &self.organization, &self.run_id);
+                }
                 api.cancel(
                     &self.organization,
                     &self.run_id,
@@ -792,29 +795,12 @@ fn write_observation_human(
             "  target: {} / {} / generation {}",
             assignment.runner_id, assignment.boot_id, assignment.presence_generation
         )?;
-        writeln!(
-            out,
-            "  Cloud lease: sequence {}, expires {} ({})",
-            assignment
-                .lease_sequence
-                .map_or_else(|| "none".to_owned(), |n| n.to_string()),
-            assignment.lease_expires_at.as_deref().unwrap_or("none"),
-            if assignment.lease_valid {
-                "valid"
-            } else {
-                "not valid"
-            }
-        )?;
-        writeln!(
-            out,
-            "  matching runner connected: {}",
-            assignment.runner_connected
-        )?;
-        writeln!(
-            out,
-            "  matching runner last seen: {}",
-            assignment.runner_last_seen_at.as_deref().unwrap_or("none")
-        )?;
+        let connectivity = &assignment.runner_connectivity;
+        let state = enum_text(&connectivity.state)?;
+        match &connectivity.unreachable_since {
+            Some(since) => writeln!(out, "  matching runner: {state} since {since}")?,
+            None => writeln!(out, "  matching runner: {state}")?,
+        }
     } else {
         writeln!(out, "  no current assignment")?;
     }
@@ -847,6 +833,51 @@ fn write_observation_human(
         writeln!(out, "  none reported")?;
     }
     Ok(())
+}
+
+pub(super) fn unreachable_assignment(run: &Run) -> Option<(&str, Option<&str>)> {
+    let assignment = run.observation.as_deref()?.assignment.as_deref()?;
+    let state = useful_support::wire_name(assignment.state)?;
+    let connectivity = &assignment.runner_connectivity;
+    if !matches!(state.as_str(), "accepted" | "active")
+        || useful_support::wire_name(connectivity.state).as_deref() != Some("unreachable")
+    {
+        return None;
+    }
+    Some((
+        &assignment.runner_id,
+        connectivity.unreachable_since.as_deref(),
+    ))
+}
+
+/// Writes the warning when the run is held by an unreachable runner.
+pub(super) fn warn_unreachable_runner(read: &RunRead, takes_run: bool) -> bool {
+    let RunRead::Materialized(run) = read else {
+        return false;
+    };
+    let Some((runner, since)) = unreachable_assignment(run) else {
+        return false;
+    };
+    let consequence = if takes_run {
+        "Cloud can end the run without its confirmation."
+    } else {
+        "Cloud waits for its confirmation."
+    };
+    let since = since.map_or_else(String::new, |since| {
+        format!(" since {}", visible_text(since))
+    });
+    let _ = writeln!(
+        io::stderr().lock(),
+        "Runner {} reads unreachable{since} and may still be working. {consequence}",
+        visible_text(runner),
+    );
+    true
+}
+
+/// Reads only to warn before a possible take. The mutation still goes through on a miss.
+fn warn_before_take(api: &RunApi<'_>, organization: &str, run_id: &str) -> bool {
+    api.get(organization, run_id)
+        .is_ok_and(|read| warn_unreachable_runner(&read, true))
 }
 
 fn write_run_terminal_issue(out: &mut impl Write, run: &Run) -> anyhow::Result<()> {
@@ -1059,9 +1090,6 @@ pub(in crate::cli) fn write_run_sources_through_continuation(
                 .as_deref()
                 .unwrap_or("none")
         )?;
-        if let Some(reason) = interruption.lease_loss.as_ref() {
-            writeln!(out, "  lease loss: {}", enum_text(reason)?)?;
-        }
         writeln!(
             out,
             "  stop confirmed: {}",
@@ -1582,9 +1610,8 @@ mod tests {
             "placement": {"runnerId": "runner-b", "runnerName": "second",
                 "poolId": "pool-b", "poolName": "work"},
             "assignment": {"id": "assignment-b", "state": "active", "runnerId": "runner-b",
-                "bootId": "boot-b", "presenceGeneration": 2, "leaseSequence": 9,
-                "leaseExpiresAt": "2026-08-03T13:00:00Z", "leaseValid": false,
-                "runnerConnected": true, "runnerLastSeenAt": null},
+                "bootId": "boot-b", "presenceGeneration": 2,
+                "runnerConnectivity": {"state": "online", "connectedAt": "2026-08-03T11:00:00Z"}},
             "lastDecline": {"code": "runner_unable", "reason": "source_service_unavailable",
                 "runnerId": "runner-c", "declinedAt": "2026-08-03T11:59:00Z",
                 "diagnostic": {"stage": "decline-stage-sentinel",
@@ -1815,7 +1842,7 @@ mod tests {
         document["continuation"] = serde_json::json!({
             "runner": "retaining",
             "request": { "fromSteps": ["rerun"], "definition": "inherited" },
-            "fromSteps": ["rerun"], "reexecutedSteps": ["rerun"],
+            "fromSteps": ["rerun"], "resumedFrom": null, "reexecutedSteps": ["rerun"],
             "inheritedSteps": [{"id": "produce", "priorState": "succeeded", "definitionChanged": false}],
             "definitionSource": {
                 "kind": "inherited",
@@ -1839,7 +1866,7 @@ mod tests {
         document["state"] = serde_json::json!("interrupted");
         document["interruption"] = serde_json::json!({
             "phase": "accepted", "cause": "retained_workspace_unavailable",
-            "executorFault": null, "leaseLoss": null, "stopConfirmed": false
+            "executorFault": null, "stopConfirmed": false
         });
         document["continuation"]["workspace"]["preparation"] = serde_json::json!("unavailable");
         let unavailable: Run = serde_json::from_value(document).unwrap();

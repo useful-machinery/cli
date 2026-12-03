@@ -24,7 +24,7 @@ pub struct ProviderCredentialAuthorization {
     /// The runner registration the credential is authorized for.
     #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<String>,
-    /// The owner's personal runner pool.
+    /// The authorized runner pool.
     #[serde(rename = "runnerPoolId", skip_serializing_if = "Option::is_none")]
     pub runner_pool_id: Option<String>,
     /// Present exactly for a pool authorization. The registrations the pool currently holds, oldest first.

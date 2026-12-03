@@ -35,13 +35,13 @@ pub use control_protocol::{
     AssignmentRun, AssignmentStep, AssignmentWorkflow, ConnectionFailure, ConnectionState,
     ControlError, CredentialMode, CredentialSource, DiskReclaimCause, HeldRun, HeldRunState,
     KeptAnswer, KeptBound, KeptCache, KeptCacheState, KeptReason, KeptReport, KeptRunsBounds,
-    KeptWorkspace, KeptWorkspaceState, LeaseHealth, LiveStepState, OpenWord, Operation, Overview,
+    KeptWorkspace, KeptWorkspaceState, LiveStepState, OpenWord, Operation, Overview,
     OverviewAgentLogins, OverviewAnswer, OverviewAssignment, OverviewConnection, OverviewCounts,
-    OverviewDisk, OverviewEvent, OverviewLease, OverviewProviderReadiness,
-    OverviewRecentAssignment, OverviewRunElement, OverviewRunner, OverviewRunningStep,
-    OverviewWait, ProcessState, ProtocolFailure, ProviderReadiness, PruneAnswer, PruneReport,
-    PruneScope, PrunedCache, PrunedDirectory, PrunedOutcome, Response, RunResult, RunnerEventKind,
-    StatusDisk, StatusSnapshot, StepPathPart,
+    OverviewDisk, OverviewEvent, OverviewProviderReadiness, OverviewRecentAssignment,
+    OverviewRunElement, OverviewRunner, OverviewRunningStep, OverviewWait, ProcessState,
+    ProtocolFailure, ProviderReadiness, PruneAnswer, PruneReport, PruneScope, PrunedCache,
+    PrunedDirectory, PrunedOutcome, Response, RunResult, RunnerEventKind, StatusDisk,
+    StatusSnapshot, StepPathPart,
 };
 pub use control_protocol::{DeclarationReadiness, DeclarationState};
 pub use doctor::{

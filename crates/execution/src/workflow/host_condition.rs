@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 use time::format_description::well_known::Rfc3339;
 
 use super::admission::{
-    EnvironmentSnapshot, declared_integration_environment_names, find_program, program_directories,
-    program_search_directories, unavailable_required_tool,
+    EnvironmentSnapshot, declared_integration_environment_names, declared_secret_environment_names,
+    find_program, program_directories, program_search_directories, unavailable_required_tool,
 };
 use super::local_run::{LocalRunDirectoryError, host_condition_run};
 use super::resolution::{ResolvedWorkflow, resolve};
@@ -88,6 +88,7 @@ impl<'a> HostContext<'a> {
         let inherited = environment.for_workflow_children(
             &root.definition.environment_passthrough,
             &declared_integration_environment_names(None, root),
+            &declared_secret_environment_names(root),
         );
         let check_environment = inherited.with_tree_copy(tree_copy, programs).ok()?;
         Some(Self {

@@ -409,6 +409,9 @@ fn pinned_submission(
         &command.options,
         "acquire human session for Cloud run retry",
         |api| {
+            if !control.dispatched() && control.admit_read() {
+                super::warn_before_take(api, &command.run.organization, &command.run.run_id);
+            }
             api.request_retry(
                 &command.run.organization,
                 &command.run.run_id,

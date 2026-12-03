@@ -487,6 +487,7 @@ fn valid_delivery(value: &WebhookDelivery) -> bool {
             | "run.failed"
             | "run.cancelled"
             | "run.interrupted"
+            | "run.runner_unreachable"
             | "run.rejected"
             | "step.started"
             | "step.succeeded"
@@ -580,5 +581,37 @@ fn child<'a>(org: &'a str, project: &'a str, webhook: &'a str, child: &'a str) -
 impl Drop for WebhookApi {
     fn drop(&mut self) {
         super::clear_generated_access_token(&mut self.configuration);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WebhookDelivery, valid_delivery};
+
+    #[test]
+    fn runner_unreachable_delivery_requires_run_identity() -> anyhow::Result<()> {
+        let mut delivery = WebhookDelivery {
+            id: "whd_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
+            event_id: "evt_01k0z6r1w8f4jy2m7q9v3x5abc".into(),
+            event_type: "run.runner_unreachable".into(),
+            run_id: Some("run_01k0z6r1w8f4jy2m7q9v3x5abc".into()),
+            attempt_id: Some("atm_01k0z6r1w8f4jy2m7q9v3x5abc".into()),
+            workflow_path: Some("workflows/build.yaml".into()),
+            sequence: Some(8),
+            subscription_version: 1,
+            created_at: "2026-08-03T12:15:00Z".into(),
+            ..WebhookDelivery::default()
+        };
+        anyhow::ensure!(
+            valid_delivery(&delivery),
+            "runner-unreachable delivery with run identity should be valid"
+        );
+
+        delivery.run_id = None;
+        anyhow::ensure!(
+            !valid_delivery(&delivery),
+            "runner-unreachable delivery without a run ID should be invalid"
+        );
+        Ok(())
     }
 }

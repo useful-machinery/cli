@@ -9,8 +9,7 @@ use tokio_tungstenite::tungstenite::Message;
 use useful_test_support::watchdog::host_scaled_watchdog;
 
 use super::assignment::{
-    AssignmentFixture, AssignmentSession, Source, WATCHDOG, cloud_frame, effect,
-    execution_transitions,
+    AssignmentFixture, AssignmentSession, Source, WATCHDOG, effect, execution_transitions,
 };
 use super::gateway::{HeldGitRequest, decode_runner_frame, open_runner_session};
 use super::runner_enrollment::serve_command;
@@ -224,6 +223,16 @@ async fn sigterm_while_cloud_holds_start_authorization_interrupts_without_runnin
         .await;
     assert_eq!(retained["payload"]["state"], "retained");
     assert_eq!(session.wait_for_exit().await.code(), Some(0));
+    // The first shutdown signal tells Cloud when every run will have stopped.
+    let stopping = session
+        .observed
+        .iter()
+        .find(|frame| frame["type"] == "runner_stopping")
+        .unwrap_or_else(|| panic!("no runner_stopping: {:?}", session.observed));
+    assert!(
+        stopping["payload"]["stopWithinSeconds"].as_u64() > Some(0),
+        "{stopping}"
+    );
     assert_step_did_not_start(
         &fixture,
         &session,
@@ -322,77 +331,6 @@ async fn shutdown_of_started_work_reports_cancelled_finalization() {
     assert_eq!(finalization["trigger"], "cancelled", "{interruption}");
     assert_eq!(finalization["cancellation"]["reason"], "runner_shutdown");
     assert_eq!(session.wait_for_exit().await.code(), Some(0));
-}
-
-async fn release_with_a_pending_artifact_response(
-    fixture: &AssignmentFixture,
-) -> (AssignmentSession, Value, Value) {
-    let mut session = fixture.connect(None).await;
-    session.withhold_artifact_responses();
-    session.start(&fixture.offer).await;
-    let request = session
-        .until_before_ack("pending artifact result registration", |frame| {
-            frame["type"] == "artifact_result_register"
-        })
-        .await;
-    let release = effect(
-        &fixture.offer,
-        "assignment_release",
-        4,
-        json!({"reason": "execution_lease_expired"}),
-    );
-    session.socket.send_frame(&release).await;
-    // Revocation cancels the pending delivery. Keep its observation in flight while
-    // the runner drops the assignment so the next frame still has a request to match.
-    session.wait_for_idle().await;
-    (session, request, release)
-}
-
-#[tokio::test]
-async fn an_exact_late_artifact_response_preserves_the_session() {
-    let fixture = AssignmentFixture::new(false, Source::Available);
-    let (mut session, request, release) = release_with_a_pending_artifact_response(&fixture).await;
-    let response = cloud_frame(
-        "artifact_result_registration",
-        100,
-        json!({
-            "requestMessageId": request["messageId"],
-            "outcome": "retryable"
-        }),
-    );
-    let before = session.observed.len();
-    session.answer_artifact_request(request, &response).await;
-    session.flush_observations().await;
-    let after = &session.observed[before + 1..];
-    assert!(
-        after.iter().any(|frame| {
-            frame["type"] == "effect_acknowledged"
-                && frame["payload"]["effectId"] == release["payload"]["effectId"]
-        }),
-        "{after:?}"
-    );
-    assert!(
-        after.iter().all(|frame| {
-            let kind = frame["type"].as_str().unwrap();
-            !kind.starts_with("artifact_") && kind != "execution_finished"
-        }),
-        "{after:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_late_artifact_response_of_the_wrong_kind_ends_the_runner() {
-    let fixture = AssignmentFixture::new(false, Source::Available);
-    let (mut session, request, _) = release_with_a_pending_artifact_response(&fixture).await;
-    let mut response: Value = serde_json::from_str(include_str!(
-        "../fixtures/runner-protocol/v1/valid/cloud-artifact-result-confirmation.json"
-    ))
-    .unwrap();
-    response["payload"]["requestMessageId"] = request["messageId"].clone();
-    session.stop_serving_http().await;
-    session.socket.send_frame(&response).await;
-    let exit = session.wait_for_exit().await;
-    assert_eq!(exit.code(), Some(1), "{exit}");
 }
 
 async fn rejects_admission(source: Source, decline_type: &str, reason: &str) {

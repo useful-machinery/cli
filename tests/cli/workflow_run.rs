@@ -232,6 +232,21 @@ impl TreeBundle {
         fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Installs a program with an absolute path to its test controls and observations.
+    pub(super) fn write_fixture_program(&self, path: &str, script: &str) {
+        let fixture = self.fixture_dir();
+        fs::create_dir_all(&fixture).unwrap();
+        let shell_path = fixture.to_str().unwrap().replace('\'', "'\\''");
+        self.write_program(
+            path,
+            &script.replace("FIXTURE_DIR", &format!("'{shell_path}'")),
+        );
+    }
+
+    pub(super) fn fixture_dir(&self) -> PathBuf {
+        self.temporary.path().join("fixture")
+    }
+
     pub(super) fn write_source(&self, path: &str, bytes: &str) {
         let destination = self.source_root.join(path);
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
@@ -3259,9 +3274,17 @@ fn codex_native_failure_is_attributed_without_value_publication_or_fallback() {
 
     let output = run_codex_scenario(&bundle, &fixture, &destination, "native-failure");
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(workflow_run_schema().is_valid(&terminal), "{terminal}");
+    assert_eq!(terminal["outcome"], "waiting", "{terminal}");
+    assert_eq!(terminal["wait"]["kind"], "credential");
+    assert_eq!(
+        terminal["wait"]["payload"]["credential"],
+        serde_json::json!({"provider": "codex", "reason": "refused", "repairers": ["host"]})
+    );
     let result = result_json(&destination);
-    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["outcome"], "waiting");
     assert_eq!(result["steps"][0]["detail"]["code"], "harness_failed");
     assert_eq!(
         result["exports"]["response"],
@@ -3408,12 +3431,7 @@ fn codex_cancellation_quiesces_before_atomic_publication() {
         result["exports"]["response"],
         serde_json::json!({"state": "unavailable", "reason": "source_failed"})
     );
-    assert!(
-        fs::read_dir(destination.join(".private"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert!(private_staging_entries(&destination).is_empty());
 }
 
 #[test]
@@ -3474,12 +3492,7 @@ fn mixed_local_run_invokes_each_harness_once_and_publishes_both_exports() {
         let path = result["exports"][name]["path"].as_str().unwrap();
         assert_eq!(fs::read(result_root.join(path)).unwrap(), expected);
     }
-    assert!(
-        fs::read_dir(destination.join(".private"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert!(private_staging_entries(&destination).is_empty());
 }
 
 fn two_pi_steps_and_claude_source() -> String {
@@ -3860,12 +3873,7 @@ fn mixed_local_failure_and_cancellation_publish_only_after_quiescence() {
             Err(rustix::io::Errno::SRCH),
             "the contained Claude process survived {mode} publication"
         );
-        assert!(
-            fs::read_dir(destination.join(".private"))
-                .unwrap()
-                .next()
-                .is_none()
-        );
+        assert!(private_staging_entries(&destination).is_empty());
     }
 }
 
@@ -4044,12 +4052,7 @@ fn compatible_path_pi_is_validated_once_and_pinned_after_path_order_changes() {
         fs::read(attempt_result(&destination).join("exports/0001")).unwrap(),
         b"hello world"
     );
-    assert!(
-        fs::read_dir(destination.join(".private"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert!(private_staging_entries(&destination).is_empty());
     let diagnostic_root = destination.join("attempts/000001/diagnostics/pi-json-v1");
     let invocation_directories = fs::read_dir(&diagnostic_root)
         .unwrap()
@@ -4755,7 +4758,7 @@ fn json_run_executes_named_inputs_closed_stdin_publication_and_offline_boundarie
     );
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(destination.join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["schemaVersion"], 1);
+    assert_eq!(state["schemaVersion"], 2);
     assert_eq!(state["localRunId"], run_document["localRunId"]);
     assert_eq!(state["currentAttemptNumber"], 1);
     assert_eq!(state["attempts"][0]["state"], "succeeded");
@@ -4958,10 +4961,7 @@ fn tui_releases_outer_private_staging_before_run_lock() {
     );
     fs::remove_file(&hold).unwrap();
     shown_once_settled(&destination);
-    let private_entries = fs::read_dir(destination.join(".private"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect::<Vec<_>>();
+    let private_entries = private_staging_entries(&destination);
 
     terminal.wait_for("TUI offers q", |screen| {
         screen.alternate() && screen.contains("q quit")
@@ -6106,13 +6106,23 @@ pub(super) fn run_with_unusable_tui(
     }
 }
 
+/// Run-scoped workspace evidence survives settlement. Staging must be released.
+fn private_staging_entries(run_directory: &Path) -> Vec<OsString> {
+    fs::read_dir(run_directory.join(".private"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            !(matches!(
+                entry.file_name().to_str(),
+                Some("workspace-sources" | "retained-checkouts")
+            ) && entry.file_type().unwrap().is_dir())
+        })
+        .map(|entry| entry.file_name())
+        .collect()
+}
+
 pub(super) fn assert_attempt_resources_released(run_directory: &Path) {
-    assert!(
-        fs::read_dir(run_directory.join(".private"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert!(private_staging_entries(run_directory).is_empty());
     assert!(!crate::run_is_owned(run_directory));
 }
 
@@ -8309,10 +8319,11 @@ fn the_run_record_carries_the_attempts_chosen_outcome_once_exited() {
 
     // A retry of every step or from a step writes its own attempt's outcome when it returns.
     for all in [true, false] {
-        let (bundle, destination, _output) = run_outcome_tree("shipped");
+        let (_bundle, destination, _output) = run_outcome_tree("shipped");
         let destination = fs::canonicalize(destination).unwrap();
         assert_eq!(exited(&destination)["outcome"], "failed", "{all}");
-        fs::write(bundle.execution_root().join("verdict-input"), "planned").unwrap();
+        let clean_root = tempfile::tempdir().unwrap();
+        fs::write(clean_root.path().join("verdict-input"), "planned").unwrap();
         let mut args = vec![
             "workflow".to_owned(),
             "run".to_owned(),
@@ -8320,15 +8331,15 @@ fn the_run_record_carries_the_attempts_chosen_outcome_once_exited() {
             destination.to_string_lossy().into_owned(),
         ];
         if all {
-            args.extend([
-                "--all".to_owned(),
-                "--execution-root".to_owned(),
-                bundle.execution_root().to_string_lossy().into_owned(),
-            ]);
+            args.push("--all".to_owned());
         } else {
             args.extend(["--from".to_owned(), "decide".to_owned()]);
         }
-        args.push("--json".to_owned());
+        args.extend([
+            "--execution-root".to_owned(),
+            clean_root.path().to_string_lossy().into_owned(),
+            "--json".to_owned(),
+        ]);
         succeeded(&run(&args));
         let record = exited(&destination);
         assert_eq!(record["outcome"], "planned", "{all}");
@@ -8709,7 +8720,7 @@ steps:
       failed: exit.failed
 ";
 
-const CHILD_TREE_DESIGN: &str = "schemaVersion: 1
+pub(super) const CHILD_TREE_DESIGN: &str = "schemaVersion: 1
 inputs:
   ticket:
     kind: text
@@ -9216,11 +9227,12 @@ fn a_child_run_reads_the_parents_tree_copy() {
 /// `decide` that, while the execution root holds `hold`, marks `started` and sleeps.
 pub(super) const HOLDING_CHILD_DECIDE: &str = "#!/bin/sh
 set -eu
-if [ -e hold ]; then
-  : > started
+fixture=.
+if [ -e \"$fixture/hold\" ]; then
+  : > \"$fixture/started\"
   exec sleep 30
 fi
-verdict=$(cat verdict-input)
+verdict=$(cat \"$fixture/verdict-input\")
 printf %s \"$verdict\" > verdict.txt
 printf 'plan: %s' \"$(cat \"$USEFUL_STEP_INPUTS/values/ticket\")\" > plan.txt
 ";
@@ -9228,15 +9240,20 @@ printf 'plan: %s' \"$(cat \"$USEFUL_STEP_INPUTS/values/ticket\")\" > plan.txt
 /// Starts the child tree with `design`'s child held in `decide` and returns once it runs.
 pub(super) fn spawn_held_child_tree(name: &str) -> (TreeBundle, PathBuf, crate::BufferedCandidate) {
     let bundle = child_tree(HOLDING_CHILD_DECIDE);
-    fs::write(bundle.execution_root().join("verdict-input"), "planned").unwrap();
-    fs::write(bundle.execution_root().join("hold"), "").unwrap();
+    bundle.write_fixture_program(
+        "bin/decide",
+        &HOLDING_CHILD_DECIDE.replace("fixture=.", "fixture=FIXTURE_DIR"),
+    );
+    let fixture = bundle.fixture_dir();
+    fs::write(fixture.join("verdict-input"), "planned").unwrap();
+    fs::write(fixture.join("hold"), "").unwrap();
     let destination = bundle.result(name);
     let child = isolated_command(&child_tree_args(&bundle, &destination))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_buffered()
         .unwrap();
-    let started = bundle.execution_root().join("started");
+    let started = fixture.join("started");
     poll_until(
         "the child's decide starts",
         || started.exists(),

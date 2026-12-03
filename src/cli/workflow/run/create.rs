@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -27,8 +27,8 @@ use useful_execution::{
     CommitFailure, ContinuingControl, CoordinationError, CoordinatorClock, DisplayDeadline,
     DurableDeadline, DurableInvocationStateV1, DurableInvocationV1, EnvironmentSnapshot,
     ExecutionContext, ExecutionObservation, ExecutionObserver, FailurePolicy, InitialLocalRun,
-    InputStaging, IntegrationRequirement, InvocationAccountingLog, LocalAttemptOwner,
-    LocalAttemptOwnershipReleased, LocalPublicationError, LocalPublicationPhase,
+    InputStaging, IntegrationAs, IntegrationRequirement, InvocationAccountingLog,
+    LocalAttemptOwner, LocalAttemptOwnershipReleased, LocalPublicationError, LocalPublicationPhase,
     MAXIMUM_PARALLEL_STEPS, ObservationClock, PresentationConfig, PresentationFailure,
     PresentationFailureOperation, PresentationMode, PublicationFailurePhaseV1,
     PublicationPresentation, RecoveryDiagnosticKindV1, RecoveryInvocationDiagnosticV1,
@@ -58,14 +58,14 @@ use useful_execution::{
 use useful_execution::{
     AttemptControls, CONTROL_CANCEL, CONTROL_INTERRUPT, CONTROL_STOP, CapturedValue,
     ChildCommitFailure, ChildInputValue, ChildRunControl, ChildRunDispatcher, ChildRunOutcome,
-    ChildRunParent, ChildRunRequest, ChildRuns, ContinuationDefinitionMode, ContinuationEdgeV1,
-    ContinuationReasonV1, ControlEvent, ControlsLock, EnteredWait, ExportValue,
-    LocalContinuationOpen, LocalRetryBeginError, LocalRetryOpen, Mirror, RejectionDiagnostic,
-    Scheduling, SourceRootName, WaitKind, WaitRecord, acquire_local_continuation,
-    acquire_local_retry, admit_local_continuation_workflow, adopted_child_outcome, append_control,
-    attempt_controls, await_child_start_gate, await_release_gate, await_settled_gate,
-    position_path, read_controls, read_numbered_controls, replayed_nested_wait, stop_in_force,
-    wait_payload, wait_release,
+    ChildRunParent, ChildRunRequest, ChildRuns, ChildWorkspace, ContinuationDefinitionMode,
+    ContinuationEdgeV1, ContinuationReasonV1, ControlEvent, ControlsLock, CredentialWaitContext,
+    EnteredWait, ExportValue, LocalContinuationOpen, LocalRetryBeginError, LocalRetryOpen, Mirror,
+    PendingLocalContinuation, RejectionDiagnostic, Scheduling, SourceRootName, WaitKind,
+    WaitRecord, acquire_local_continuation, acquire_local_retry, admit_local_continuation_workflow,
+    adopted_child_outcome, append_control, attempt_controls, await_child_start_gate,
+    await_release_gate, await_settled_gate, position_path, read_controls, read_numbered_controls,
+    replayed_nested_wait, stop_in_force, wait_payload, wait_release,
 };
 use useful_execution::{
     DefinitionError, SubjectClaim, SubjectError, WITHDRAWN_OUTCOME, WorkflowHome, check_subject,
@@ -813,9 +813,18 @@ impl RunCreation {
         // A refusal here drops the claim before it names a run, so no slot is
         // written.
         refuse_when_signalled()?;
-        let owned_run =
+        // A runner rebuilds a checkout from the run's pinned source, so only a run it does
+        // not manage records a reproducible source for its starting files.
+        let owned_run = if is_runner_managed() {
             InitialLocalRun::create_with_record(&run_directory, &admitted, record.as_ref())
-                .map_err(|error| CreationFailure::Other(anyhow::Error::new(error)))?;
+        } else {
+            InitialLocalRun::create_with_workspace_source(
+                &run_directory,
+                &admitted,
+                record.as_ref(),
+            )
+        }
+        .map_err(|error| CreationFailure::Other(anyhow::Error::new(error)))?;
         // The slot names the run only now that its directory exists.
         if let (Some(claim), Some(record)) = (&claim, &record) {
             claim.name(&record.id).map_err(|error| {
@@ -1056,6 +1065,11 @@ fn tree_relative_workflow(workflow: Option<&Path>) -> String {
 
 pub(super) const TREE_COPY_PATH_FAILURE: &str = "prepare local workflow paths: the run directory of a tree run cannot contain ':', since its tree copy's programs lead PATH";
 
+pub(super) fn is_runner_managed() -> bool {
+    env::var_os(useful_execution::USEFUL_RUNNER_MANAGED_WORKFLOW)
+        .is_some_and(|managed| managed == "1")
+}
+
 /// A source root with `workflow.yaml` directly under it is a tree, validated before the
 /// selected workflow file resolves; any other source root is not.
 fn local_workflow_tree(source_root: &Path) -> Result<Option<ValidatedTree>, Vec<TreeDiagnostic>> {
@@ -1189,6 +1203,9 @@ struct AttemptTeardown {
     /// The edge the attempt ended `continued` on, which the attempt loop continues
     /// from.
     continued: Option<useful_execution::TakenEdgeRecord>,
+    /// A root wait the attempt resolved by replay, which the attempt loop continues from.
+    replayed_wait: Option<super::resume::ReplayedWait>,
+    remaining_child_recoveries: ChildRecoveries,
     /// The root attempt's mirror, which writes `onOutcome` for the failure outcome
     /// too.
     mirror: Option<Arc<Mirror>>,
@@ -1214,6 +1231,8 @@ impl AttemptTeardown {
             execution_started: false,
             armed: true,
             continued: None,
+            replayed_wait: None,
+            remaining_child_recoveries: ChildRecoveries::default(),
             mirror: None,
         }
     }
@@ -1334,6 +1353,8 @@ impl Drop for AttemptTeardown {
                 execution_started: self.execution_started,
                 armed: false,
                 continued: None,
+                replayed_wait: None,
+                remaining_child_recoveries: ChildRecoveries::default(),
                 mirror: self.mirror.take(),
             };
             runtime.spawn(async move { pending.teardown().await });
@@ -1362,7 +1383,7 @@ struct AttemptSettings<Hooks> {
     child: Option<ChildPresentation>,
     /// The child run an abandoned parent's continuation adopts or retries in place, or the
     /// child an independent repair completed that a repair retry adopts.
-    child_recovery: Option<ChildRecovery>,
+    child_recovery: ChildRecoveries,
     /// The control journals the command's signal observer reads, which the attempt's run
     /// directory and its children's join while they run.
     journals: ControlJournals,
@@ -1427,7 +1448,7 @@ pub(super) async fn execute_owned_attempt(
         cancellation,
         signal_task,
         (presentation_config, leaf),
-        None,
+        ChildRecoveries::default(),
     )
     .await
 }
@@ -1442,7 +1463,7 @@ pub(super) async fn execute_recovering_attempt(
     cancellation: CancellationSource,
     signal_task: SignalObservation,
     (presentation_config, leaf): (PresentationConfig, ExecutionLeaf),
-    child_recovery: Option<ChildRecovery>,
+    child_recovery: ChildRecoveries,
 ) -> super::super::super::CommandResult {
     let journals = signal_task.journals.clone();
     execute_owned_attempt_with(
@@ -1504,36 +1525,40 @@ async fn execute_owned_attempt_with(
         }
     }
     let result = result.unwrap_or_else(|error| Err(error.into()));
-    match (attempt.continued.take(), &result) {
-        // An interruption holds back the next attempt, leaving the run `running` for
-        // `useful workflow run resume`.
-        (Some(edge), Ok(ExitCode::Success))
-            if !admitted
-                .execution()
-                .cancellation()
-                .source()
-                .interruption_requested() =>
-        {
-            let bridge = attempt.bridge.take();
-            let signal_task = start_signal_observation(cancellation.clone(), UnixSignals::new()?);
-            Box::pin(super::resume::continue_run(
-                super::resume::Continuation {
-                    run_directory,
-                    from_steps: Vec::new(),
-                    workflow: None,
-                    execution_root: None,
-                    handover: false,
-                    leaf,
-                    edge: Some(edge.into()),
-                    bridge,
-                },
-                config,
-                cancellation,
-                signal_task,
-            ))
-            .await
-        }
-        _ => result,
+    let edge = attempt.continued.take().map(Into::into);
+    let replayed_wait = attempt.replayed_wait.take();
+    // An interruption holds back the next attempt, leaving the run `running` for
+    // `useful workflow run resume`.
+    if (edge.is_some() || replayed_wait.is_some())
+        && matches!(result, Ok(ExitCode::Success))
+        && !admitted
+            .execution()
+            .cancellation()
+            .source()
+            .interruption_requested()
+    {
+        let bridge = attempt.bridge.take();
+        let signal_task = start_signal_observation(cancellation.clone(), UnixSignals::new()?);
+        Box::pin(super::resume::continue_selected_run(
+            super::resume::Continuation {
+                run_directory,
+                from_steps: Vec::new(),
+                workflow: None,
+                execution_root: None,
+                handover: false,
+                leaf,
+                edge,
+                bridge,
+            },
+            config,
+            cancellation,
+            signal_task,
+            replayed_wait,
+            std::mem::take(&mut attempt.remaining_child_recoveries),
+        ))
+        .await
+    } else {
+        result
     }
 }
 
@@ -1856,19 +1881,13 @@ async fn execute_attempt_phases(
     if let Some(fence) = step_fence {
         execution_start = execution_start.with_step_fence(Arc::new(fence));
     }
-    let commit_port =
-        attempt
-            .run()?
-            .commit_port(diagnostics.clone(), accounting, artifacts.clone());
+    let run = attempt.run()?;
+    let commit_port = run.commit_port(diagnostics.clone(), accounting, artifacts.clone());
     // The text of the port's failed commit outlives the engine's port.
     let commit_failure_text = commit_port.failure_text();
-    // A nested run, a child attempt whose workflow has `workflow` steps, runs its stages
-    // through a dispatcher of its own under the root it belongs to.
-    let dispatcher = if !has_workflow_steps(workflow) {
-        None
-    } else {
-        // The values the resolved waits leave this attempt; a nested run has no controls of
-        // its own and reads the root's.
+    let dispatches_children = has_workflow_steps(workflow);
+    let controls = if dispatches_children || attempt_number > 1 {
+        // A nested run has no controls of its own and reads the root's.
         let run_directory = attempt.run()?.run_directory().to_owned();
         // The attempt's own continuation reason; `state.json` already records it, and a
         // nested run's equals its root's for a carried host wait.
@@ -1878,11 +1897,8 @@ async fn execute_attempt_phases(
             .map_err(anyhow::Error::new)
             .context("read the attempt's continuation")?
             .and_then(|continuation| continuation.reason());
-        let (root, nested) = match root {
-            Some(root) => (root.clone(), Some(root)),
-            None => (RunRoot::of(attempt.run()?, attempt.mirror.clone())?, None),
-        };
-        let controls = blocking_operation(move || {
+        let nested = root.clone();
+        blocking_operation(move || {
             match nested {
                 Some(RunRoot {
                     run_directory: root,
@@ -1898,12 +1914,32 @@ async fn execute_attempt_phases(
             BlockingOperationError::Operation(error) => error,
             BlockingOperationError::WorkerUnavailable => anyhow!("read the run's controls"),
         })
-        .context("read the run's controls")?;
+        .context("read the run's controls")?
+    } else {
+        AttemptControls::default()
+    };
+    execution_start =
+        execution_start.with_retried_credential_step(controls.retried_credential_step);
+    // A run with `workflow` steps dispatches its own stages under the root it belongs to.
+    let dispatcher = if dispatches_children {
+        let root = match root {
+            Some(root) => root,
+            None => RunRoot::of(attempt.run()?, attempt.mirror.clone())?,
+        };
         let (mut context, replacement) = (controls.controls, controls.replacement);
-        // An abandoned fan-out resumes at the element of the child it left, and a repair retry
-        // at the element of the repaired child it adopts.
-        if let Some((step, Some(item))) = child_recovery.as_ref().map(ChildRecovery::target) {
+        // An abandoned fan-out resumes at the element of the child it left. A repair retry
+        // starts at the waiting element unless earlier elements need to restore their writes.
+        if let Some((step, Some(item))) = child_recovery.primary.as_ref().map(ChildRecovery::target)
+        {
             context.resume_item = Some((step.to_owned(), item));
+        }
+        if let Some((step, item)) = &mut context.resume_item
+            && child_recovery
+                .replayed
+                .iter()
+                .any(|(stage, _)| stage == step)
+        {
+            *item = 1;
         }
         Some((
             LocalChildRunDispatcher::new(
@@ -1925,6 +1961,8 @@ async fn execute_attempt_phases(
             )?,
             context,
         ))
+    } else {
+        None
     };
     let children = match &dispatcher {
         None => ChildRuns::Disabled,
@@ -1973,6 +2011,9 @@ async fn execute_attempt_phases(
             return Err(anyhow::Error::new(error).context("execute admitted local workflow"));
         }
     };
+    if let Some((dispatcher, _)) = &dispatcher {
+        attempt.remaining_child_recoveries = dispatcher.take_remaining_child_recoveries();
+    }
     let durable_invocations = attempt.run()?.durable_invocations()?;
     let observed_timing = observer.snapshot();
     let run_timing = observed_run_timing(&observed_timing)
@@ -2028,7 +2069,19 @@ async fn execute_attempt_phases(
                 .ok_or_else(|| anyhow!("local attempt ownership unavailable"))?;
             let written = record.clone();
             let (owned_run, recorded) = match blocking_operation(move || {
-                let recorded = owned_run.record_wait(&written);
+                let replay = if kept || quiet {
+                    Ok(None)
+                } else {
+                    owned_run.replay_wait(&written)
+                };
+                let recorded = replay.and_then(|replay| {
+                    if replay.is_some() {
+                        owned_run.record_replayed_wait(&written)?;
+                    } else {
+                        owned_run.record_wait(&written)?;
+                    }
+                    Ok(replay)
+                });
                 Ok::<_, std::convert::Infallible>((owned_run, recorded))
             })
             .await
@@ -2040,25 +2093,33 @@ async fn execute_attempt_phases(
                 }
             };
             attempt.run = Some(owned_run);
-            recorded.context("record the local workflow wait")?;
-            // A nested run's wait, once its record is written, is its parent step's to
-            // carry.
-            if let Some(ActiveRunHost::Quiet(host)) = attempt.host.as_mut() {
-                host.outcome = Some(ChildRunOutcome::Waiting {
-                    wait: Box::new(record.clone()),
-                    interruption: wait.interrupted().cloned(),
+            if let Some(reason) = recorded.context("record the local workflow wait")? {
+                attempt.replayed_wait = Some(super::resume::ReplayedWait {
+                    attempt_number,
+                    target: record.then,
+                    reason,
                 });
+                None
+            } else {
+                // A nested run's wait, once its record is written, is its parent step's to
+                // carry.
+                if let Some(ActiveRunHost::Quiet(host)) = attempt.host.as_mut() {
+                    host.outcome = Some(ChildRunOutcome::Waiting {
+                        wait: Box::new(record.clone()),
+                        interruption: wait.interrupted().cloned(),
+                    });
+                }
+                // `onWait`, once the wait record is written, for a wait entered.
+                if !kept {
+                    let waited = record.clone();
+                    super::mirror::perform_blocking(
+                        attempt.mirror.as_ref(),
+                        Box::new(move |mirror, target| mirror.wait(target, &waited)),
+                    )
+                    .await;
+                }
+                Some(record)
             }
-            // `onWait`, once the wait record is written, for a wait entered.
-            if !kept {
-                let waited = record.clone();
-                super::mirror::perform_blocking(
-                    attempt.mirror.as_ref(),
-                    Box::new(move |mirror, target| mirror.wait(target, &waited)),
-                )
-                .await;
-            }
-            Some(record)
         }
         _ => None,
     };
@@ -2073,7 +2134,8 @@ async fn execute_attempt_phases(
     if let RunOutcome::Continued { edge } = &execution.outcome {
         attempt.continued = Some(edge.clone());
     }
-    let continued = attempt.continued.is_some();
+    let replayed_wait = attempt.replayed_wait.is_some();
+    let continued = attempt.continued.is_some() || replayed_wait;
     let outcome = if withdrawn {
         Some(WITHDRAWN_OUTCOME.to_owned())
     } else {
@@ -2115,11 +2177,15 @@ async fn execute_attempt_phases(
         .ok_or_else(|| anyhow!("local attempt ownership unavailable"))?;
     let (owned_run, publication, state_publication) = complete_blocking_phase(
         blocking_operation(move || {
-            let mut publication = publish_prepared_workflow_result(
-                &destination,
-                &publication_artifacts,
-                &publication_run,
-            );
+            let mut publication = if replayed_wait {
+                destination.publish_replayed_wait(&publication_artifacts, &publication_run)
+            } else {
+                publish_prepared_workflow_result(
+                    &destination,
+                    &publication_artifacts,
+                    &publication_run,
+                )
+            };
             if let Ok(terminal) = &mut publication {
                 match leaf {
                     ExecutionLeaf::Retry => terminal.mark_retry(),
@@ -2193,7 +2259,7 @@ async fn execute_attempt_phases(
             // withdrawal arriving between the attempts waits for that acquisition and finds the
             // run held.
             let ends_run = !quiet && !continued;
-            let last_read = settles_withdrawable && !withdrawn;
+            let last_read = settles_withdrawable && !withdrawn && !replayed_wait;
             let controls = (ends_run || chains)
                 .then(|| owned_run.lock_controls().ok())
                 .flatten();
@@ -2570,12 +2636,13 @@ fn execution_context_with_profile_failures(
     collect_all: bool,
     parent_environment: Option<ChildLaunchEnvironment>,
 ) -> (ExecutionContext, Vec<AgentHarnessInstallationFailure>) {
-    let (environment, parent_integrations) = match parent_environment {
+    let (environment, parent_requirements) = match parent_environment {
         Some(parent) => (
             parent.environment,
             Some((
                 parent.integration_requirement,
                 parent.forwarded_integration_names,
+                parent.secret_requirement,
             )),
         ),
         None => (EnvironmentSnapshot::new(env::vars_os()), None),
@@ -2591,8 +2658,10 @@ fn execution_context_with_profile_failures(
     if let Some(resolver) = useful_runner::step_credentials_from_environment() {
         context = context.with_step_credentials(resolver);
     }
-    if let Some((requirement, forwarded_names)) = parent_integrations {
-        context = context.with_parent_integration_requirement(requirement, forwarded_names);
+    if let Some((integrations, forwarded_names, secrets)) = parent_requirements {
+        context = context
+            .with_parent_integration_requirement(integrations, forwarded_names)
+            .with_parent_secret_requirement(secrets);
     }
     if workflow.requires_git_capture() {
         context = context.with_local_git_capture();
@@ -2706,6 +2775,10 @@ pub(super) enum ChildRecovery {
         step: String,
         item: Option<u64>,
         directory: PathBuf,
+        /// A verified child stays locked through adoption.
+        verified: Option<Box<PendingLocalContinuation>>,
+        /// Replay checks the rebuilt walk's mapped inputs and runs a new child on mismatch.
+        replay: bool,
     },
     Retry {
         step: String,
@@ -2717,11 +2790,18 @@ pub(super) enum ChildRecovery {
         item: Option<u64>,
         continuation: Box<super::child_recovery::ChildContinuation>,
     },
+    Replay {
+        step: String,
+        item: Option<u64>,
+        continuation: Box<super::child_recovery::ChildContinuation>,
+        stages: ChildReplayVisits,
+    },
     Nested {
         step: String,
         item: Option<u64>,
         continuation: Box<super::child_recovery::ChildContinuation>,
-        stage: Option<Box<ChildRecovery>>,
+        recoveries: Box<ChildRecoveries>,
+        replay: bool,
     },
     Waiting {
         step: String,
@@ -2738,10 +2818,42 @@ impl ChildRecovery {
             | Self::Adopt { step, item, .. }
             | Self::Retry { step, item, .. }
             | Self::Continue { step, item, .. }
+            | Self::Replay { step, item, .. }
             | Self::Nested { step, item, .. }
             | Self::Waiting { step, item, .. } => (step, *item),
         }
     }
+}
+
+pub(super) type ChildReplayVisits = VecDeque<(String, Vec<ChildRecovery>)>;
+
+#[derive(Default)]
+pub(super) struct ChildRecoveries {
+    pub(super) primary: Option<ChildRecovery>,
+    pub(super) replayed: ChildReplayVisits,
+}
+
+impl ChildRecoveries {
+    /// The waiting child belongs to the last recorded visit, after its earlier elements.
+    pub(super) fn queue_waiting_child(mut self, target: Option<&str>) -> Self {
+        if let Some(target) = target
+            && let Some((_, visit)) = self.replayed.back_mut().filter(|(step, _)| step == target)
+            && self
+                .primary
+                .as_ref()
+                .is_some_and(|child| child.target().0 == target)
+        {
+            visit.extend(self.primary.take());
+        }
+        self
+    }
+}
+
+struct AttemptChildRecoveries {
+    pending: ChildRecoveries,
+    /// Each stage runs at most once per attempt. All elements share the same visit,
+    /// including when some elements have no reusable child.
+    active_visits: BTreeMap<String, Vec<ChildRecovery>>,
 }
 
 /// The wait the attempt ended on, with the handover judgment for a release wait.
@@ -2755,17 +2867,22 @@ async fn entered_wait_record(
     let (mut record, releases_runner) =
         match dispatcher.and_then(|dispatcher| dispatcher.carried_wait(wait.step())) {
             Some(carried) => carried,
-            None => (
-                local_wait_record(wait, admitted, execution, run, dispatcher)?,
-                wait.releases_runner(),
-            ),
+            None => {
+                let record = local_wait_record(wait, admitted, execution, run, dispatcher)?;
+                let releases_runner = wait.releases_runner() || record.credential_releases_runner();
+                (record, releases_runner)
+            }
         };
     if releases_runner {
+        let starts = run
+            .stage_history()
+            .await
+            .context("read retained execution history for the local workflow wait")?;
         record.release = Some(
             wait_release(
                 admitted.workflow(),
                 &record,
-                &execution.steps,
+                &starts,
                 run.tree_copy_directory(),
             )
             .await
@@ -2812,13 +2929,21 @@ fn local_wait_record(
                 item,
             )
         });
-    // The waiting step's failed child, when it recorded one.
+    let execution_context = admitted.execution();
+    let credential_context = CredentialWaitContext {
+        requirement: wait
+            .credential_provider()
+            .and_then(|provider| admitted.node_credential_requirement(wait.step(), provider)),
+        has_step_credential_resolver: execution_context.has_step_credential_resolver(),
+        cloud_credential_mode: super::mirror::offered_names_only(),
+    };
     let payload = wait_payload(
         wait,
         &execution.steps,
         child.as_deref(),
         execution.failed_children.get(wait.step()),
         control.as_ref(),
+        credential_context,
     );
     WaitRecord::entered(
         wait,
@@ -2883,13 +3008,14 @@ struct LocalChildRunDispatcher {
     parent: Arc<LocalChildRunParent>,
 }
 
-/// The admitted environment, effective requirement and forwarded integration names a
+/// The admitted environment, effective requirements and forwarded integration names a
 /// parent passes together to its children's admission.
 #[derive(Clone)]
 pub(super) struct ChildLaunchEnvironment {
     environment: EnvironmentSnapshot,
     integration_requirement: IntegrationRequirement,
     forwarded_integration_names: BTreeSet<&'static str>,
+    secret_requirement: BTreeMap<String, IntegrationAs>,
 }
 
 impl ChildLaunchEnvironment {
@@ -2899,6 +3025,7 @@ impl ChildLaunchEnvironment {
             environment: execution.environment().clone(),
             integration_requirement: execution.integration_requirement().clone(),
             forwarded_integration_names: execution.forwarded_integration_names().clone(),
+            secret_requirement: execution.secret_requirement().clone(),
         }
     }
 }
@@ -2910,10 +3037,10 @@ struct LocalChildRunParent {
     /// `[<step>, {item: n}]` for a nested run's.
     root: RunRoot,
     copy_root: PathBuf,
-    execution_root: PathBuf,
+    execution_root: ChildWorkspace,
     maximum_parallel_steps: usize,
     /// Each child launches from the parent's admitted environment and inherits or narrows
-    /// its integrations. Admission strips engine variables and applies the child's
+    /// its integrations and secrets. Admission strips engine variables and applies the child's
     /// `environmentPassthrough`.
     environment: ChildLaunchEnvironment,
     /// The parent's source revision, which each child's admission sets again since it
@@ -2922,9 +3049,7 @@ struct LocalChildRunParent {
     /// The step a `control.retry` continues at and the agent-profile replacement its child
     /// resolves with.
     replacement: Option<(String, AgentProfileReplacementDocument)>,
-    /// Taken by the first child run of its step and element: an abandoned parent's child
-    /// or the repaired child a repair retry adopts.
-    recovery: std::sync::Mutex<Option<ChildRecovery>>,
+    recovery: std::sync::Mutex<AttemptChildRecoveries>,
     /// The latest child run directory each step started and the fan-out element it ran
     /// for, for a wait's payload and step.
     started: std::sync::Mutex<BTreeMap<String, (PathBuf, Option<u64>)>>,
@@ -2946,7 +3071,7 @@ impl LocalChildRunDispatcher {
         run: &LocalAttemptOwner,
         admitted: &AdmittedWorkflow,
         replacement: Option<(String, serde_json::Value)>,
-        (recovery, root): (Option<ChildRecovery>, RunRoot),
+        (recovery, root): (ChildRecoveries, RunRoot),
         journals: ControlJournals,
         presentation: Option<ParentPresentation>,
         child_failure: Arc<OnceLock<ChildCommitFailure>>,
@@ -2966,7 +3091,7 @@ impl LocalChildRunDispatcher {
                 run: parent,
                 root,
                 copy_root: run.tree_copy_directory(),
-                execution_root: admitted.execution().root().to_owned(),
+                execution_root: admitted.starting_workspace(),
                 maximum_parallel_steps: admitted
                     .execution()
                     .limits()
@@ -2975,7 +3100,10 @@ impl LocalChildRunDispatcher {
                 environment: ChildLaunchEnvironment::from_parent(admitted),
                 source_revision: admitted.execution().source_revision().cloned(),
                 replacement,
-                recovery: std::sync::Mutex::new(recovery),
+                recovery: std::sync::Mutex::new(AttemptChildRecoveries {
+                    pending: recovery,
+                    active_visits: BTreeMap::new(),
+                }),
                 started: std::sync::Mutex::new(BTreeMap::new()),
                 carried: std::sync::Mutex::new(BTreeMap::new()),
                 journals,
@@ -2983,6 +3111,14 @@ impl LocalChildRunDispatcher {
                 child_failure,
             }),
         })
+    }
+
+    fn take_remaining_child_recoveries(&self) -> ChildRecoveries {
+        self.parent
+            .recovery
+            .lock()
+            .map(|mut recovery| std::mem::take(&mut recovery.pending))
+            .unwrap_or_default()
     }
 
     /// The latest child run directory `step` started in this attempt and its element.
@@ -3016,16 +3152,48 @@ pub(super) fn control_replacement_document(
 }
 
 impl LocalChildRunParent {
-    fn record_started(
+    fn workspace_for(&self, workflow: &ResolvedWorkflow) -> Result<ChildWorkspace, String> {
+        let workspace = self
+            .run
+            .child_workspace(&self.execution_root, workflow, &self.copy_root)
+            .map_err(|_| "working_directory_unavailable".to_owned())?;
+        if workspace.established() && workflow.requires_git_capture() {
+            return Err("established_workspace_git_branch".to_owned());
+        }
+        Ok(workspace)
+    }
+
+    async fn record_started(
         &self,
         request: &ChildRunRequest,
         directory: &Path,
         control: &mut ChildRunControl,
-    ) {
+    ) -> Result<(), ChildRunOutcome> {
+        let run = self.run.clone();
+        let step = request.step.clone();
+        let item = request.item;
+        let child = directory.to_owned();
+        if let Err(error) =
+            blocking_operation(move || run.record_stage_child(&step, item, &child)).await
+        {
+            use useful_execution::ClassifiedCommitError as _;
+            let error = match error {
+                BlockingOperationError::Operation(error) => error,
+                BlockingOperationError::WorkerUnavailable => {
+                    useful_execution::LocalRunDirectoryError::StateWriteUnavailable
+                }
+            };
+            let _ = self.child_failure.set(ChildCommitFailure {
+                failure: error.commit_failure(),
+                text: Some(error.to_string()),
+            });
+            return Err(ChildRunOutcome::Interrupted);
+        }
         if let Ok(mut started) = self.started.lock() {
             started.insert(request.step.clone(), (directory.to_owned(), request.item));
         }
         control.report_started(directory.to_owned());
+        Ok(())
     }
 
     /// Keeps the root's record of the wait `step`'s nested run entered.
@@ -3039,15 +3207,31 @@ impl LocalChildRunParent {
     }
 
     fn take_recovery(&self, step: &str, item: Option<u64>) -> Option<ChildRecovery> {
-        let mut recovery = self.recovery.lock().ok()?;
-        if recovery
+        let mut recoveries = self.recovery.lock().ok()?;
+        let AttemptChildRecoveries {
+            pending,
+            active_visits,
+        } = &mut *recoveries;
+        let visit = active_visits.entry(step.to_owned()).or_insert_with(|| {
+            match pending.replayed.pop_front() {
+                Some((expected, children)) if expected == step => children,
+                _ => {
+                    pending.replayed.clear();
+                    Vec::new()
+                }
+            }
+        });
+        if pending
+            .primary
             .as_ref()
             .is_some_and(|recovery| recovery.target() == (step, item))
         {
-            recovery.take()
-        } else {
-            None
+            return pending.primary.take();
         }
+        let index = visit
+            .iter()
+            .position(|recovery| recovery.target() == (step, item))?;
+        Some(visit.remove(index))
     }
 }
 
@@ -3101,18 +3285,39 @@ async fn run_local_child(
             code: "child_preparation_unavailable".to_owned(),
         };
     }
-    let recovery = parent.take_recovery(&request.step, request.item);
-    if let Some(ChildRecovery::Adopt { directory, .. }) = recovery {
+    let mut recovery = parent.take_recovery(&request.step, request.item);
+    if let Some(ChildRecovery::Adopt {
+        directory,
+        verified,
+        replay,
+        ..
+    }) = &recovery
+    {
         // A child that exited settles the step from its record and published exports
         // without running again.
-        let adopted = directory.clone();
-        let outcome = blocking_operation(move || {
-            Ok::<_, std::convert::Infallible>(adopted_child_outcome(&adopted))
-        })
-        .await
-        .unwrap_or(ChildRunOutcome::Interrupted);
-        parent.record_started(&request, &directory, &mut control);
-        return outcome;
+        if let Some(child) = verified.as_deref()
+            && let Err(code) = super::child_recovery::retained_request(child, &request)
+        {
+            if !*replay {
+                return ChildRunOutcome::Rejected { code };
+            }
+            recovery = None;
+        } else {
+            let directory = directory.clone();
+            let adopted = directory.clone();
+            let outcome = blocking_operation(move || {
+                Ok::<_, std::convert::Infallible>(adopted_child_outcome(&adopted))
+            })
+            .await
+            .unwrap_or(ChildRunOutcome::Interrupted);
+            if let Err(failure) = parent
+                .record_started(&request, &directory, &mut control)
+                .await
+            {
+                return failure;
+            }
+            return outcome;
+        }
     }
     if let Some(ChildRecovery::Waiting {
         directory, wait, ..
@@ -3120,7 +3325,12 @@ async fn run_local_child(
     {
         // A nested run an abandoned root left waiting is carried as the wait it recorded;
         // nothing starts.
-        parent.record_started(&request, &directory, &mut control);
+        if let Err(failure) = parent
+            .record_started(&request, &directory, &mut control)
+            .await
+        {
+            return failure;
+        }
         let root = parent.root.descend(&request.step, request.item);
         let waiting = ChildRunOutcome::Waiting {
             wait,
@@ -3155,15 +3365,24 @@ async fn run_local_child(
     // The failed child the repair wait named, whose continuation its preflight admitted and
     // still holds locked: likewise the nested run the root's carried wait named, whose
     // first attempt takes over the recovery of its stage.
-    let mut stage = None;
+    let mut child_recoveries = ChildRecoveries::default();
     let (recovery, continuation) = match recovery {
         Some(ChildRecovery::Continue { continuation, .. }) => (None, Some(continuation)),
+        Some(ChildRecovery::Replay {
+            continuation,
+            stages,
+            ..
+        }) if super::child_recovery::replay_matches_request(&continuation, &request) => {
+            child_recoveries.replayed = stages;
+            (None, Some(continuation))
+        }
         Some(ChildRecovery::Nested {
             continuation,
-            stage: recovered,
+            recoveries,
+            replay,
             ..
-        }) => {
-            stage = recovered.map(|recovered| *recovered);
+        }) if !replay || super::child_recovery::replay_matches_request(&continuation, &request) => {
+            child_recoveries = *recoveries;
             (None, Some(continuation))
         }
         recovery => (recovery, None),
@@ -3176,8 +3395,10 @@ async fn run_local_child(
             };
             (
                 blocking_operation(move || {
+                    let workspace = preparation_parent.workspace_for(continuation.workflow())?;
                     super::child_recovery::begin(
                         *continuation,
+                        workspace,
                         &preparation_request,
                         preparation_cancellation,
                     )
@@ -3217,7 +3438,12 @@ async fn run_local_child(
         }
     };
     let directory = prepared.2.run_directory().to_owned();
-    parent.record_started(&request, &directory, &mut control);
+    if let Err(failure) = parent
+        .record_started(&request, &directory, &mut control)
+        .await
+    {
+        return failure;
+    }
     let root = parent.root.descend(&request.step, request.item);
     // The step drives its nested run's continuations in the same run directory, including
     // a wait whose resolution the root already holds.
@@ -3252,7 +3478,7 @@ async fn run_local_child(
                 leaf,
                 hooks: (|_| Ok(()), WorkflowTerminalHost::start, || None),
                 child: Some(presentation),
-                child_recovery: stage.take(),
+                child_recovery: std::mem::take(&mut child_recoveries),
                 journals: parent.journals.clone(),
                 root: Some(root.clone()),
             },
@@ -3272,6 +3498,7 @@ async fn run_local_child(
             attempt.teardown().await;
             return ChildRunOutcome::Interrupted;
         }
+        child_recoveries = std::mem::take(&mut attempt.remaining_child_recoveries);
         // An interruption holds the next attempt back, as it does a root's, and the nested
         // run stays `running`.
         match attempt.continued.take() {
@@ -3444,13 +3671,14 @@ fn begin_nested_continuation(
     continuation: NestedContinuation,
     cancellation: CancellationSource,
 ) -> Result<(ResolvedWorkflow, AdmittedWorkflow, LocalAttemptOwner), String> {
-    let pending = match acquire_local_continuation(directory) {
+    let mut pending = match acquire_local_continuation(directory) {
         Ok(LocalContinuationOpen::Acquired(pending)) => *pending,
         Ok(LocalContinuationOpen::Rejected(rejection)) => {
             return Err(rejection.reason().as_str().to_owned());
         }
         Err(_) => return Err(CHILD_CONTINUATION_UNAVAILABLE.to_owned()),
     };
+    pending.follow_stage_edge();
     let (target, reason, edge) = match continuation {
         NestedContinuation::Edge(edge) if super::resume::still_continues(&pending, &edge) => {
             (edge.target.clone(), ContinuationReasonV1::Edge, Some(edge))
@@ -3517,9 +3745,10 @@ fn child_execution_context(
     tree: ValidatedTree,
     cancellation: CancellationSource,
 ) -> Result<ExecutionContext, String> {
+    let workspace = parent.workspace_for(workflow)?;
     let (context, failures) = execution_context_with_profile_failures(
         workflow,
-        parent.execution_root.clone(),
+        workspace.path().to_owned(),
         parent.maximum_parallel_steps,
         cancellation,
         false,
@@ -3532,7 +3761,7 @@ fn child_execution_context(
                 .to_owned(),
         );
     }
-    let context = context.with_tree(tree);
+    let context = context.with_child_workspace(workspace).with_tree(tree);
     Ok(match &parent.source_revision {
         Some(source_revision) => context.with_source_revision(source_revision.clone()),
         None => context,
@@ -3588,7 +3817,13 @@ fn prepare_local_child(
     );
     let run = parent
         .run
-        .create_child(&request.step, request.item, &admitted, &record)
+        .create_child(
+            &request.step,
+            request.item,
+            &admitted,
+            &record,
+            !is_runner_managed(),
+        )
         .map_err(|_| "child_run_directory_unavailable".to_owned())?;
     Ok((workflow, admitted, run))
 }
@@ -5073,6 +5308,7 @@ fn build_run_result(
         // A step a stop kept from starting reached `starting` only to be settled
         // `not_run`, which records no timing.
         let timing = match timing.steps.get(id) {
+            _ if local_run.replays_ordinary_failure(id) => None,
             _ if matches!(state, useful_execution::StepState::NotRun { .. }) => None,
             None => None,
             Some(timing) => {
@@ -5673,7 +5909,7 @@ mod tests {
                     },
                     leaf: ExecutionLeaf::Run,
                     child: None,
-                    child_recovery: None,
+                    child_recovery: ChildRecoveries::default(),
                     journals: ControlJournals::default(),
                     root: None,
                     hooks: (
@@ -5769,7 +6005,7 @@ mod tests {
                 },
                 leaf: ExecutionLeaf::Run,
                 child: None,
-                child_recovery: None,
+                child_recovery: ChildRecoveries::default(),
                 journals: ControlJournals::default(),
                 root: None,
                 hooks: (
@@ -5866,7 +6102,7 @@ mod tests {
                     },
                     leaf: ExecutionLeaf::Run,
                     child: None,
-                    child_recovery: None,
+                    child_recovery: ChildRecoveries::default(),
                     journals: ControlJournals::default(),
                     root: None,
                     hooks: (

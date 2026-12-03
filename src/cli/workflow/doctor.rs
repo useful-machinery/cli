@@ -1,7 +1,7 @@
 //! `useful workflow doctor PATH... [--runner RUNNER] [--binding KEY=VALUE]`: what workflows need and what
 //! meets each need. It derives the requirements, then, when a workflow calls for a kind, reads
 //! the organization and the project in effect, the organization's connections, with `--runner`
-//! and a project the GitHub connection authorization in force for them and, with a human
+//! the GitHub integration authorizations in force for it and, with a human
 //! session, the member's grants. When those grants leave a coding agent the workflows declare
 //! unserved on the runner, it also reads API keys and host declarations before judging the
 //! requirements. The grant flow is `useful account credential connect --workflow`'s.
@@ -28,7 +28,7 @@ use crate::cli::{
 use crate::exit_code::ExitCode;
 use useful_api::{CommonOrganizationFailure, MemberGrantFailure};
 use useful_human_auth::Deployment;
-use useful_runner::{CredentialKind, DerivedCredentials, RepositorySource, UnknownDeclaration};
+use useful_runner::{CredentialKind, DerivedCredentials, RepositorySource};
 
 use super::definition::parse_binding;
 use grants::{Held, OnRunner};
@@ -85,8 +85,8 @@ pub(super) struct Command {
 
 impl Command {
     /// Derives the requirements with the `origin` remote naming the repository's provider. A
-    /// tree that needs no credentials and declares no Slack block is reported without loading
-    /// anything; any other is checked against the deployment.
+    /// tree that needs only secrets or no credentials and declares no Slack block is
+    /// reported without loading the deployment.
     pub(super) fn execute(mut self) -> CommandResult {
         // A runner is judged by the member's own grants, which a service API key cannot
         // read.
@@ -121,10 +121,9 @@ impl Command {
     }
 
     /// Resolves `--runner`, the organization and the project in effect, makes the connection reads, with
-    /// `--runner` and a project the GitHub connection authorization read and, with a human session, the
+    /// `--runner` the GitHub integration authorization read and, with a human session, the
     /// grants read, and writes the report. A caller who is not signed in gets the report of `derived` unless
-    /// `--runner` was given; any other failure ends the command with no report. Workflows that call for
-    /// token services alone are reported with nothing read.
+    /// `--runner` was given; any other failure ends the command with no report.
     fn check(
         self,
         deployment: &Deployment,
@@ -148,18 +147,7 @@ impl Command {
             runner: runner.is_some(),
             json,
         };
-        // Nothing is asked of Cloud about a token service, so workflows that call for no
-        // other kind ask Cloud nothing, with or without `--runner`, unless the repository is
-        // unknown, which the project in effect may name: its repository's provider can add a
-        // requirement.
-        let repository_unknown = derived
-            .reported
-            .unknown
-            .iter()
-            .any(|unknown| unknown.declaration == UnknownDeclaration::Repository);
-        if derived.reported.requirements.is_empty()
-            || (!repository_unknown && token_services_alone(&derived))
-        {
+        if derived.reported.requirements.is_empty() {
             if derived.slack.is_empty() {
                 return Report::unread(derived, bindings)
                     .write(json)
@@ -258,18 +246,6 @@ impl Command {
             },
             None => (derived.clone(), None),
         };
-        // The project named no other kind: the only remaining read is Slack, if declared.
-        if token_services_alone(&reported) {
-            let slack = read_slack(&session, &organization, &reported, bindings);
-            return Report {
-                deployment: (project.is_some() || slack.is_some()).then_some(api_url),
-                organization: Some(&organization),
-                project: project.as_deref(),
-                ..Report::from_derived(reported, slack)
-            }
-            .write(json)
-            .map_err(Into::into);
-        }
         for requirement in &mut reported.reported.requirements {
             let Some(read) = readiness::read_for(requirement.kind) else {
                 continue;
@@ -283,17 +259,16 @@ impl Command {
                 Err(ending) => return ended(ending, derived).map_err(Into::into),
             }
         }
-        // The GitHub connection authorization in force for the project on the runner, shown
-        // beside `github`.
-        let authorization = match (&project, &runner) {
-            (Some(project), Some(runner))
+        // Show the GitHub integration authorizations on the runner beside the requirement.
+        let authorization = match &runner {
+            Some(runner)
                 if reported
                     .reported
                     .requirements
                     .iter()
                     .any(|requirement| requirement.kind == CredentialKind::Github) =>
             {
-                match authorizations::read(&session, project, runner)? {
+                match authorizations::read(&session, runner)? {
                     Ok(authorization) => authorization,
                     Err(ending) => return ended(ending, derived).map_err(Into::into),
                 }
@@ -343,6 +318,7 @@ impl Command {
         };
         Report {
             credentials: reported.reported,
+            required_secrets: reported.required_secrets,
             differences: reported.differences,
             slack,
             organization: Some(&organization),
@@ -436,16 +412,6 @@ fn read_slack(
 ) -> Option<Vec<slack::SlackFinding>> {
     slack::read(session, organization, &derived.slack, bindings)
         .unwrap_or_else(|failure| slack::list_failed(&derived.slack, bindings, failure))
-}
-
-/// Whether the workflows call for token services alone, of which Cloud is asked
-/// nothing.
-fn token_services_alone(derived: &DerivedCredentials) -> bool {
-    let requirements = &derived.reported.requirements;
-    !requirements.is_empty()
-        && requirements
-            .iter()
-            .all(|requirement| requirement.kind.is_token_service())
 }
 
 /// How the command ends for a caller who is not signed in.

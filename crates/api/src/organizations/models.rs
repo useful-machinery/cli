@@ -191,6 +191,8 @@ pub struct OrganizationAuditSubject {
 #[serde(rename_all = "snake_case")]
 pub enum OrganizationAuditSubjectKind {
     Organization,
+    OrganizationProviderRow,
+    OrganizationProviderCredential,
     ArtifactSet,
     Run,
     Publication,
@@ -1184,6 +1186,14 @@ impl TryFrom<models::OrganizationAuditSubject> for OrganizationAuditSubject {
 
         let (kind, prefix) = match value.kind {
             Kind::Organization => (OrganizationAuditSubjectKind::Organization, "org_"),
+            Kind::OrganizationProviderRow => (
+                OrganizationAuditSubjectKind::OrganizationProviderRow,
+                "opr-",
+            ),
+            Kind::OrganizationProviderCredential => (
+                OrganizationAuditSubjectKind::OrganizationProviderCredential,
+                "pgr_",
+            ),
             Kind::ArtifactSet => (OrganizationAuditSubjectKind::ArtifactSet, "ats_"),
             Kind::Run => (OrganizationAuditSubjectKind::Run, "run_"),
             Kind::Publication => (OrganizationAuditSubjectKind::Publication, "pub_"),
@@ -1253,8 +1263,10 @@ impl From<models::OrganizationAuditChange> for OrganizationAuditChange {
             Field::State => "state",
             Field::Mode => "mode",
             Field::Version => "version",
+            Field::Key => "key",
             Field::RunnerPoolId => "runner_pool_id",
             Field::RepositoryConnectionId => "repository_connection_id",
+            Field::RepositoryConnectionIds => "repository_connection_ids",
             Field::ProviderRepositoryId => "provider_repository_id",
             Field::RepositoryFullName => "repository_full_name",
             Field::SelectedRepositoryIds => "selected_repository_ids",
@@ -1295,6 +1307,7 @@ impl From<models::OrganizationAuditChange> for OrganizationAuditChange {
             Field::Retryable => "retryable",
             Field::NoEffectReason => "no_effect_reason",
             Field::Provider => "provider",
+            Field::Audience => "audience",
             Field::RunnerId => "runner_id",
             Field::CredentialMode => "credential_mode",
             Field::ConnectionId => "connection_id",
@@ -1303,6 +1316,12 @@ impl From<models::OrganizationAuditChange> for OrganizationAuditChange {
             Field::GithubLogin => "github_login",
             Field::Runs => "runs",
             Field::Permissions => "permissions",
+            Field::Revision => "revision",
+            Field::ChangedMembers => "changed_members",
+            Field::ClientStored => "client_stored",
+            Field::ClientRemoved => "client_removed",
+            Field::Disabled => "disabled",
+            Field::TestId => "test_id",
         };
         Self {
             field: field.to_owned(),

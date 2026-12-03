@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
@@ -13,7 +14,8 @@ use serde_json::{Value, json};
 use crate::CandidateCommand as _;
 use crate::harness::{
     PI_RESULT_TOOL, PiResultAction, PiResultEndpoint, PiResultFraming, PiResultReply, PiScript,
-    PiStandIn, RecordedLaunch, activity_observations, read_pi_result_reply,
+    PiStandIn, RecordedLaunch, activity_observations, observed_connection_marker,
+    read_pi_result_reply,
 };
 use crate::monotonic_now;
 use crate::workflow_run::{RunBundle, response_agent_source, result_json};
@@ -448,8 +450,8 @@ fn bridge_uses_private_files_and_removes_them_after_exit() {
 
 struct ReplyObserver {
     _directory: tempfile::TempDir,
-    socket: UnixDatagram,
     address: PathBuf,
+    connection: JoinHandle<UnixStream>,
 }
 
 impl ReplyObserver {
@@ -458,12 +460,20 @@ impl ReplyObserver {
         let address = directory.path().join("reply");
         let socket = UnixDatagram::bind(&address).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
+        let held = observed_connection_marker(&address);
+        // macOS discards a passed socket whose sender closes it before the receiver
+        // takes it, so hold the connection before the stand-in sends its request.
+        let connection = thread::spawn(move || {
+            let connection = receive_connection(&socket);
+            File::create(held).unwrap();
+            connection
+        });
         Self {
             _directory: directory,
-            socket,
             address,
+            connection,
         }
     }
 
@@ -475,27 +485,33 @@ impl ReplyObserver {
         }
     }
 
-    fn read(&self) -> Value {
-        let mut byte = [0];
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let message = recvmsg(
-            &self.socket,
-            &mut [IoSliceMut::new(&mut byte)],
-            &mut control,
-            RecvFlags::empty(),
-        )
-        .unwrap();
-        assert_eq!(message.bytes, 1);
-        let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
-            panic!("stand-in did not share the result connection");
-        };
-        let mut connection = UnixStream::from(fds.next().unwrap());
-        connection
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+    fn read(self) -> Value {
+        let mut connection = self.connection.join().unwrap();
         read_pi_result_reply(&mut connection, true)
     }
+}
+
+fn receive_connection(socket: &UnixDatagram) -> UnixStream {
+    let mut byte = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let message = recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut byte)],
+        &mut control,
+        RecvFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(message.bytes, 1);
+    let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
+        panic!("stand-in did not share the result connection");
+    };
+    let connection = UnixStream::from(fds.next().unwrap());
+    // macOS refuses socket options once the adapter has disconnected.
+    connection
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    connection
 }
 
 #[track_caller]

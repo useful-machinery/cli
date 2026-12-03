@@ -19,9 +19,7 @@ use super::source::{
     CommitAvailability, CredentialBrokerFailure, ProviderCredential, SourceCredentialBroker,
     WorkflowGitRevocation,
 };
-use super::test_support::{
-    ConfigFixture, DeterminismTranscript, fixture_lease_clock, scripted_duplex, with_watchdog,
-};
+use super::test_support::{ConfigFixture, DeterminismTranscript, scripted_duplex, with_watchdog};
 use crate::credential::test_credential;
 use crate::telemetry::test_recorder;
 use useful_execution::CaptureCancellation;
@@ -459,6 +457,7 @@ async fn replay_conversation(conversation: Conversation) -> Result<(), Connectio
         opening.sequence,
         "conversation-replay",
         opening.credential_mode,
+        Vec::new(),
     )
     .expect("encode replay opening hello");
     let sleeper = LogicalSleeper::new();
@@ -468,7 +467,6 @@ async fn replay_conversation(conversation: Conversation) -> Result<(), Connectio
     let assignment_manager = manager_with_dependencies(
         &config,
         REPLAY_BOOT_ID.to_owned(),
-        fixture_lease_clock(),
         Arc::new(super::TokioSleeper),
         None,
         Some(Arc::new(UnavailableSourceBroker)),

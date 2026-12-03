@@ -1,48 +1,47 @@
 use super::*;
 
-// Decide the terminal path without inspecting mutable manager state or reading a clock.
-// The caller samples and clamps the deadline only when containment is proven and a
-// report has been selected; failed containment has its own acknowledgement path.
 #[derive(Debug, PartialEq)]
 enum FinishedDisposition {
     ContainmentFailed,
     PreExecutionCancellation,
+    Acknowledged,
     WithoutReport,
-    RetainAfterClockFailure(Option<LeaseClockError>),
-    AwaitAcknowledgement(u64, LeaseInstant),
+    AwaitAcknowledgement(u64, Option<TokioInstant>),
 }
 
 fn finished_disposition(
     quiescence: ProcessQuiescence,
     report: Option<u64>,
-    lease_clock_failed: bool,
+    acknowledged: bool,
     pending_pre_execution_cancellation: bool,
-    deadline: Option<Result<(LeaseInstant, bool), LeaseClockError>>,
+    deadline: Option<(TokioInstant, bool)>,
 ) -> FinishedDisposition {
     if quiescence == ProcessQuiescence::Failed {
         return FinishedDisposition::ContainmentFailed;
     }
+    if acknowledged {
+        return FinishedDisposition::Acknowledged;
+    }
     let Some(id) = report else {
-        return if !lease_clock_failed && pending_pre_execution_cancellation {
+        return if pending_pre_execution_cancellation {
             FinishedDisposition::PreExecutionCancellation
         } else {
             FinishedDisposition::WithoutReport
         };
     };
-    if lease_clock_failed {
-        return FinishedDisposition::RetainAfterClockFailure(None);
-    }
     match deadline {
-        Some(Ok((deadline, true))) => FinishedDisposition::AwaitAcknowledgement(id, deadline),
-        Some(Err(error)) => FinishedDisposition::RetainAfterClockFailure(Some(error)),
-        Some(Ok((_, false))) | None => FinishedDisposition::WithoutReport,
+        Some((deadline, true)) => FinishedDisposition::AwaitAcknowledgement(id, Some(deadline)),
+        Some((_, false)) => FinishedDisposition::WithoutReport,
+        None => FinishedDisposition::AwaitAcknowledgement(id, None),
     }
 }
 
 impl AssignmentManager {
     pub(super) fn drain_events(&mut self) {
         self.artifact_delivery.drain_uploads();
+        let mut handled_event = false;
         while let Ok(event) = self.events.try_recv() {
+            handled_event = true;
             match event {
                 ManagerEvent::WorkspacePrepared {
                     assignment_id,
@@ -61,7 +60,10 @@ impl AssignmentManager {
                     match root {
                         Ok(root) if preparing.cancellation.is_cancelled() => {
                             let identity = AssignmentIdentity::from_offer(&preparing.offer);
-                            if self.has_pending_pre_execution_cancellation(&assignment_id) {
+                            let disposition = self.welcome_preparation_disposition(&assignment_id);
+                            if disposition != WorkspaceDisposition::Remove
+                                && self.has_pending_pre_execution_cancellation(&assignment_id)
+                            {
                                 self.begin_assignment_finalization(
                                     assignment_id,
                                     root,
@@ -75,10 +77,11 @@ impl AssignmentManager {
                                     &preparing.run_event,
                                     "aborted",
                                 );
-                                self.begin_assignment_cleanup(
+                                self.begin_assignment_finalization(
                                     assignment_id,
                                     root,
                                     ProcessQuiescence::Proven,
+                                    disposition,
                                     ReleaseAfter::Idle,
                                 );
                             }
@@ -138,10 +141,7 @@ impl AssignmentManager {
                                     &decline,
                                 );
                                 let response = rejected(&offer, decline);
-                                if let Err(failure) = self.retain_decision(offer, response) {
-                                    self.lease_clock_failed |=
-                                        failure == AssignmentManagerFailure::LeaseClock;
-                                }
+                                let _ = self.retain_decision(offer, response);
                             } else if !cleanup_failed
                                 && self.has_pending_pre_execution_cancellation(&assignment_id)
                             {
@@ -194,7 +194,11 @@ impl AssignmentManager {
                             Err(failure) => failure.0,
                         };
                         let identity = AssignmentIdentity::from_offer(&offer);
-                        if self.has_pending_pre_execution_cancellation(&offer.assignment_id) {
+                        let disposition =
+                            self.welcome_preparation_disposition(&offer.assignment_id);
+                        if disposition != WorkspaceDisposition::Remove
+                            && self.has_pending_pre_execution_cancellation(&offer.assignment_id)
+                        {
                             self.begin_assignment_finalization(
                                 offer.assignment_id.clone(),
                                 root,
@@ -208,10 +212,11 @@ impl AssignmentManager {
                                 &preparing.run_event,
                                 "aborted",
                             );
-                            self.begin_assignment_cleanup(
+                            self.begin_assignment_finalization(
                                 offer.assignment_id.clone(),
                                 root,
                                 ProcessQuiescence::Proven,
+                                disposition,
                                 ReleaseAfter::Idle,
                             );
                         }
@@ -243,25 +248,23 @@ impl AssignmentManager {
                                     .execution_spec_id
                                     .clone(),
                             };
-                            if let Err(failure) = self.retain_decision(*offer, response) {
-                                self.lease_clock_failed |=
-                                    failure == AssignmentManagerFailure::LeaseClock;
-                                if let Some(accepted) = self.take_held(
+                            if self.retain_decision(*offer, response).is_err()
+                                && let Some(accepted) = self.take_held(
                                     &preparing.offer.assignment_id,
                                     HeldAssignment::accepted,
-                                ) {
-                                    self.finish_offered_run(
-                                        accepted.assignment_id(),
-                                        &preparing.run_event,
-                                        "aborted",
-                                    );
-                                    self.begin_assignment_cleanup(
-                                        accepted.identity.assignment_id.clone(),
-                                        accepted.root,
-                                        ProcessQuiescence::Proven,
-                                        ReleaseAfter::Idle,
-                                    );
-                                }
+                                )
+                            {
+                                self.finish_offered_run(
+                                    accepted.assignment_id(),
+                                    &preparing.run_event,
+                                    "aborted",
+                                );
+                                self.begin_assignment_cleanup(
+                                    accepted.identity.assignment_id.clone(),
+                                    accepted.root,
+                                    ProcessQuiescence::Proven,
+                                    ReleaseAfter::Idle,
+                                );
                             }
                         }
                         Err(failure) => {
@@ -276,10 +279,7 @@ impl AssignmentManager {
                                 assignment_id: offer.assignment_id.clone(),
                                 decline,
                             };
-                            if let Err(failure) = self.retain_decision(*offer, response) {
-                                self.lease_clock_failed |=
-                                    failure == AssignmentManagerFailure::LeaseClock;
-                            }
+                            let _ = self.retain_decision(*offer, response);
                             self.begin_assignment_cleanup(
                                 preparing.offer.assignment_id,
                                 root,
@@ -300,8 +300,6 @@ impl AssignmentManager {
                 ManagerEvent::Finished {
                     assignment_id,
                     final_observation_id,
-                    final_delivery_deadline,
-                    lease_clock_failed,
                     fenced,
                     retained_root,
                     quiescence,
@@ -314,38 +312,32 @@ impl AssignmentManager {
                     else {
                         continue;
                     };
+                    let stopped_disposition =
+                        self.outbox.stopped_workspace_disposition(&assignment_id);
+                    let stopped_by_cloud = stopped_disposition.is_some();
+                    let final_observation_id = final_observation_id.filter(|_| !stopped_by_cloud);
+                    // Cloud can acknowledge the report while the job releases its workspace.
+                    let acknowledged =
+                        final_observation_id.is_some_and(|id| !self.outbox.contains(id));
+                    let workspace_disposition =
+                        stopped_disposition.unwrap_or(workspace_disposition);
+                    let fenced = fenced || stopped_by_cloud;
                     let reported_wait = running.reported_wait();
                     self.keep_settled_run(&running);
-                    if running
-                        .run_event
-                        .interrupted_for(CancellationReason::ExecutionLeaseExpired.as_str())
-                    {
-                        self.record_lease_lost(&running.identity);
-                    }
                     let identity = running.identity;
                     let retained_root = retained_root.map(|root| *root);
-                    let deadline_status = if quiescence != ProcessQuiescence::Failed
-                        && final_observation_id.is_some()
-                        && !lease_clock_failed
-                    {
-                        final_delivery_deadline.map(|deadline| {
-                            self.clamp_to_shutdown_cleanup_deadline(deadline)
-                                .and_then(|deadline| {
-                                    self.lease_clock.now().and_then(|now| {
-                                        now.checked_cmp(deadline).map(|order| {
-                                            (deadline, order == std::cmp::Ordering::Less)
-                                        })
-                                    })
-                                })
-                        })
-                    } else {
-                        None
-                    };
+                    let deadline_status = self.shutdown_cleanup_deadline.map(|deadline| {
+                        (
+                            deadline,
+                            TokioInstant::from_std(useful_support::monotonic_now()) < deadline,
+                        )
+                    });
                     let disposition = finished_disposition(
                         quiescence,
                         final_observation_id,
-                        lease_clock_failed,
-                        self.has_pending_pre_execution_cancellation(&assignment_id),
+                        acknowledged,
+                        stopped_disposition != Some(WorkspaceDisposition::Remove)
+                            && self.has_pending_pre_execution_cancellation(&assignment_id),
                         deadline_status,
                     );
                     match disposition {
@@ -354,52 +346,34 @@ impl AssignmentManager {
                             // admitting another assignment, even after its roots are retained.
                             self.cleanup_failed = true;
                             self.quiescence_failure = quiescence_failure;
-                            // A transport send only marks the terminal frame encoded. Keep
-                            // the fenced boot alive for its Cloud acknowledgement (and
-                            // reconnect/replay) until the existing delivery deadline.
-                            if let (Some(id), Some(deadline)) =
-                                (final_observation_id, final_delivery_deadline)
-                                && !lease_clock_failed
-                            {
-                                let pending_deadline = self
-                                    .clamp_to_shutdown_cleanup_deadline(deadline)
-                                    .ok()
-                                    .filter(|deadline| {
-                                        self.lease_clock
-                                            .now()
-                                            .and_then(|now| now.checked_cmp(*deadline))
-                                            .is_ok_and(|order| order == std::cmp::Ordering::Less)
-                                    });
-                                if let Some(deadline) = pending_deadline {
-                                    self.cleanup_failure_report = Some(id);
-                                    if self
-                                        .start_final_grace(
-                                            assignment_id.clone(),
-                                            id,
-                                            deadline,
-                                            false,
-                                        )
-                                        .is_err()
-                                    {
-                                        self.cleanup_failure_report = None;
-                                        self.lease_clock_failed = true;
-                                        self.retire_assignment_observations(&assignment_id);
-                                    }
-                                } else {
-                                    self.retire_assignment_observations(&assignment_id);
+                            let pending_report = final_observation_id.filter(|_| {
+                                !acknowledged
+                                    && !deadline_status.is_some_and(|(_, pending)| !pending)
+                            });
+                            let after = if let Some(id) = pending_report {
+                                // Keep the fenced boot alive until Cloud has the report.
+                                self.cleanup_failure_reports
+                                    .insert(id, assignment_id.clone());
+                                if let Some((deadline, _)) = deadline_status {
+                                    self.start_final_grace(
+                                        assignment_id.clone(),
+                                        id,
+                                        deadline,
+                                        false,
+                                    );
                                 }
-                            }
-                            let after = if final_observation_id.is_some() {
                                 ReleaseAfter::Reporting(Box::new(ReportingAssignment {
                                     identity,
                                     reported_wait,
                                 }))
                             } else {
-                                self.finish_run_event(
-                                    &assignment_id,
-                                    Some(if fenced { "fenced" } else { "aborted" }),
-                                );
-                                self.retire_assignment_observations(&assignment_id);
+                                if !acknowledged {
+                                    self.finish_run_event(
+                                        &assignment_id,
+                                        Some(if fenced { "fenced" } else { "aborted" }),
+                                    );
+                                    self.retire_assignment_observations(&assignment_id);
+                                }
                                 ReleaseAfter::Idle
                             };
                             self.cleanup_retained_root(
@@ -419,8 +393,16 @@ impl AssignmentManager {
                                 ReleaseAfter::PreExecutionCancellation(Box::new(identity)),
                             );
                         }
+                        FinishedDisposition::Acknowledged => {
+                            self.cleanup_retained_root(
+                                assignment_id,
+                                retained_root,
+                                quiescence,
+                                workspace_disposition,
+                                ReleaseAfter::Idle,
+                            );
+                        }
                         FinishedDisposition::WithoutReport => {
-                            self.lease_clock_failed |= lease_clock_failed;
                             self.finish_without_reporting(
                                 assignment_id,
                                 retained_root,
@@ -428,29 +410,6 @@ impl AssignmentManager {
                                 workspace_disposition,
                                 fenced,
                             );
-                        }
-                        FinishedDisposition::RetainAfterClockFailure(error) => {
-                            if let Some(error) = error {
-                                self.classify_lease_clock(
-                                    &assignment_id,
-                                    error,
-                                    "terminal_acknowledgement",
-                                );
-                            }
-                            // Only a selected report can enter this disposition.
-                            if let Some(id) = final_observation_id {
-                                self.retain_after_lease_clock_failure(
-                                    assignment_id,
-                                    retained_root,
-                                    quiescence,
-                                    workspace_disposition,
-                                    ReportingAssignment {
-                                        identity,
-                                        reported_wait,
-                                    },
-                                    id,
-                                );
-                            }
                         }
                         FinishedDisposition::AwaitAcknowledgement(id, deadline) => {
                             self.hold(HeldAssignment::Finishing(Box::new(FinishingAssignment {
@@ -460,11 +419,8 @@ impl AssignmentManager {
                                 workspace_disposition,
                                 reported_wait,
                             })));
-                            if self
-                                .start_final_grace(identity.assignment_id, id, deadline, false)
-                                .is_err()
-                            {
-                                self.lease_clock_failed = true;
+                            if let Some(deadline) = deadline {
+                                self.start_final_grace(identity.assignment_id, id, deadline, false);
                             }
                         }
                     }
@@ -474,11 +430,12 @@ impl AssignmentManager {
                     final_observation_id,
                     continue_reporting,
                 } => {
-                    if self.cleanup_failure_report == Some(final_observation_id) {
-                        self.cleanup_failure_report = None;
-                        self.retire_assignment_observations(&assignment_id);
-                        self.reporting.remove(&assignment_id);
-                        self.notify_run_ended();
+                    if self
+                        .cleanup_failure_reports
+                        .remove(&final_observation_id)
+                        .is_some()
+                    {
+                        self.stop_welcome_assignment(&assignment_id);
                         continue;
                     }
                     if self.fenced_final_graces.remove(&FencedFinalGrace {
@@ -522,87 +479,48 @@ impl AssignmentManager {
                     assignment_id,
                     result,
                 } => self.finish_cleanup(assignment_id, result),
-                ManagerEvent::LeaseClockFailed {
-                    assignment_id,
-                    error,
-                } => {
-                    self.classify_lease_clock(&assignment_id, error, "terminal_acknowledgement");
-                    self.lease_clock_failed = true;
-                    if let Some(id) = self.cleanup_failure_report.take() {
-                        let assignment_id = {
-                            self.outbox
-                                .lock()
-                                .entries
-                                .iter()
-                                .find(|entry| entry.id == id)
-                                .map(|entry| entry.observation.assignment_id().to_owned())
-                        };
-                        if let Some(assignment_id) = assignment_id {
-                            self.retire_assignment_observations(&assignment_id);
-                        }
-                    }
-                    // The held assignments share the lease clock that failed.
-                    self.revoke_every_running_authority();
-                }
             }
         }
+        if handled_event {
+            self.outbox
+                .forget_stopped_assignments(|id| self.held.contains_key(id));
+        }
         self.interrupt_held_after_cleanup_failure();
+        self.finish_authority_shutdown();
         self.forget_ended_offer_facts();
     }
 
     pub(super) fn has_pending_pre_execution_cancellation(&self, assignment_id: &str) -> bool {
-        self.cancellations.iter().any(|retained| {
-            retained.command.assignment_id == assignment_id
-                && retained.application.is_some()
-                && !retained.ready
-        })
+        !self.outbox.assignment_is_stopped(assignment_id)
+            && self.cancellations.iter().any(|retained| {
+                retained.command.assignment_id == assignment_id
+                    && retained.application.is_some()
+                    && !retained.ready
+            })
     }
 
-    pub(super) fn clamp_to_shutdown_cleanup_deadline(
-        &self,
-        deadline: LeaseInstant,
-    ) -> Result<LeaseInstant, LeaseClockError> {
-        let Some(cleanup_deadline) = self.shutdown_cleanup_deadline else {
-            return Ok(deadline);
-        };
-        match deadline.checked_cmp(cleanup_deadline)? {
-            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => Ok(deadline),
-            std::cmp::Ordering::Greater => Ok(cleanup_deadline),
-        }
-    }
-
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "arm the local final acknowledgement deadline"
+    )]
     pub(super) fn start_final_grace(
         &self,
         assignment_id: String,
         final_observation_id: u64,
-        deadline: LeaseInstant,
+        deadline: TokioInstant,
         continue_reporting: bool,
-    ) -> Result<(), LeaseClockError> {
-        let wait = self
-            .lease_clock
-            .start_wait(deadline)
-            .inspect_err(|&error| {
-                self.classify_lease_clock(&assignment_id, error, "terminal_acknowledgement");
-            })?;
+    ) {
         let sender = self.event_sender.clone();
         let outbox = self.outbox.clone();
         tokio::spawn(async move {
-            let cancellation = LeaseWaitCancellation::default();
-            let event = match wait.wait(&cancellation).await {
-                Ok(_) => ManagerEvent::FinalGraceElapsed {
-                    assignment_id,
-                    final_observation_id,
-                    continue_reporting,
-                },
-                Err(error) => ManagerEvent::LeaseClockFailed {
-                    assignment_id,
-                    error,
-                },
-            };
-            let _ = sender.send(event);
+            tokio::time::sleep_until(deadline).await;
+            let _ = sender.send(ManagerEvent::FinalGraceElapsed {
+                assignment_id,
+                final_observation_id,
+                continue_reporting,
+            });
             outbox.wake();
         });
-        Ok(())
     }
 
     pub(super) fn apply_successor_fences(&mut self, successor_assignment_id: &str) {
@@ -682,7 +600,10 @@ impl AssignmentManager {
 
     pub(super) fn retire_assignment_observations(&mut self, assignment_id: &str) {
         self.finish_run_event(assignment_id, Some("fenced"));
-        self.outbox.fence_assignment(assignment_id);
+        let fenced = self.outbox.fence_assignment(assignment_id);
+        for id in fenced {
+            self.cleanup_failure_reports.remove(&id);
+        }
         self.artifact_delivery.cancel_assignment(assignment_id);
         for decision in &mut self.decisions {
             if decision.offer.assignment_id == assignment_id
@@ -731,15 +652,6 @@ impl AssignmentManager {
         offer: AssignmentOffer,
         response: AssignmentDecision,
     ) -> Result<(), AssignmentManagerFailure> {
-        let causal_lease = if matches!(response, AssignmentDecision::Accepted { .. }) {
-            let basis = self
-                .lease_clock
-                .now()
-                .map_err(|_| AssignmentManagerFailure::LeaseClock)?;
-            Some(CausalLease::new(basis))
-        } else {
-            None
-        };
         let response_observation_id = self
             .outbox
             .enqueue(AssignmentObservation::Decision(response.clone()))
@@ -748,11 +660,8 @@ impl AssignmentManager {
             offer,
             response,
             response_observation_id: Some(response_observation_id),
-            causal_lease,
             start: None,
             start_authorization: None,
-            renewals: BTreeMap::new(),
-            rejected_renewals: BTreeMap::new(),
         });
         Ok(())
     }
@@ -801,7 +710,6 @@ impl AssignmentManager {
             command_environment: crate::agent_login::CommandEnvironment::process(
                 self.environment.clone(),
             ),
-            harness_login_observer: None,
             execution_version: Arc::clone(&self.execution_version),
             outbox: self.outbox.clone(),
             guard_processes: self.guard_processes,
@@ -811,71 +719,6 @@ impl AssignmentManager {
             work_root: Arc::clone(&self.work_root),
         }
     }
-
-    pub(super) fn classify_lease_clock(
-        &self,
-        assignment_id: &str,
-        error: LeaseClockError,
-        stage: &'static str,
-    ) {
-        if let Some(event) = self.run_events.get(assignment_id) {
-            event.lease_clock_failure(error, stage);
-        }
-    }
-
-    /// Fails the lease clock, which the renewal of `assignment_id` met: records the failure
-    /// on that assignment's run and revokes the authority of every running assignment, since
-    /// they share the clock.
-    pub(super) fn fail_lease_clock(
-        &mut self,
-        assignment_id: &str,
-        error: LeaseClockError,
-    ) -> AssignmentManagerFailure {
-        if let Some(running) = self.running(assignment_id) {
-            running
-                .run_event
-                .lease_clock_failure(error, "lease_renewal");
-        }
-        self.revoke_every_running_authority();
-        self.lease_clock_failed = true;
-        AssignmentManagerFailure::LeaseClock
-    }
-
-    fn revoke_every_running_authority(&mut self) {
-        for held in self.held.values_mut() {
-            if let HeldAssignment::Running(running) = held {
-                revoke_authority(running, LeaseLossReason::ClockFailed);
-            }
-        }
-    }
-
-    pub(super) fn begin_lease_clock_failure_reporting(&mut self, final_observation_id: u64) {
-        self.lease_clock_failed = true;
-        self.lease_clock_failure_report = Some(final_observation_id);
-        self.outbox.retain_only(final_observation_id);
-        self.outbox.wake();
-    }
-
-    pub(super) fn validate_grant(
-        &self,
-        grant: &ExecutionLeaseGrant,
-        expected_sequence: u64,
-        cancellation_grace: Duration,
-        causal_lease: &CausalLease,
-    ) -> Result<LeaseAuthority, GrantValidationFailure> {
-        if grant.sequence != expected_sequence {
-            return Err(GrantValidationFailure::MissingBasis);
-        }
-        let policy = self
-            .lease_policy
-            .as_ref()
-            .ok_or(GrantValidationFailure::MissingBasis)?;
-        let basis = causal_lease
-            .basis(expected_sequence)
-            .ok_or(GrantValidationFailure::MissingBasis)?;
-        LeaseAuthority::derive(expected_sequence, basis, policy, cancellation_grace)
-            .map_err(GrantValidationFailure::Arithmetic)
-    }
 }
 
 #[cfg(test)]
@@ -884,52 +727,33 @@ mod tests {
 
     #[test]
     fn finished_paths_are_selected_without_mutating_manager_state() {
-        let (clock, _, _) = super::super::super::lease_clock::controlled_lease_clock();
-        let deadline = clock.now().expect("controlled lease instant");
-        let pending = Some(Ok((deadline, true)));
+        let deadline = TokioInstant::from_std(useful_support::monotonic_now());
+        let proven = ProcessQuiescence::Proven;
         assert_eq!(
-            finished_disposition(ProcessQuiescence::Failed, Some(7), true, true, pending),
-            FinishedDisposition::ContainmentFailed
+            finished_disposition(proven, Some(1), false, false, None),
+            FinishedDisposition::AwaitAcknowledgement(1, None)
         );
         assert_eq!(
-            finished_disposition(ProcessQuiescence::Proven, None, false, true, pending),
+            finished_disposition(proven, Some(1), false, false, Some((deadline, true))),
+            FinishedDisposition::AwaitAcknowledgement(1, Some(deadline))
+        );
+        assert_eq!(
+            finished_disposition(proven, Some(1), false, false, Some((deadline, false))),
+            FinishedDisposition::WithoutReport
+        );
+        assert_eq!(
+            finished_disposition(proven, None, false, true, None),
             FinishedDisposition::PreExecutionCancellation
         );
         assert_eq!(
-            finished_disposition(ProcessQuiescence::Proven, None, true, true, pending),
-            FinishedDisposition::WithoutReport
-        );
-        assert_eq!(
-            finished_disposition(ProcessQuiescence::Proven, Some(7), true, false, pending),
-            FinishedDisposition::RetainAfterClockFailure(None)
-        );
-        assert_eq!(
-            finished_disposition(ProcessQuiescence::Proven, Some(7), false, false, None),
-            FinishedDisposition::WithoutReport
-        );
-        assert_eq!(
             finished_disposition(
-                ProcessQuiescence::Proven,
-                Some(7),
+                ProcessQuiescence::Failed,
+                Some(1),
                 false,
                 false,
-                Some(Ok((deadline, false)))
+                Some((deadline, true))
             ),
-            FinishedDisposition::WithoutReport
-        );
-        assert_eq!(
-            finished_disposition(ProcessQuiescence::Proven, Some(7), false, false, pending),
-            FinishedDisposition::AwaitAcknowledgement(7, deadline)
-        );
-        assert_eq!(
-            finished_disposition(
-                ProcessQuiescence::Proven,
-                Some(7),
-                false,
-                false,
-                Some(Err(LeaseClockError::ClockUnavailable))
-            ),
-            FinishedDisposition::RetainAfterClockFailure(Some(LeaseClockError::ClockUnavailable))
+            FinishedDisposition::ContainmentFailed
         );
     }
 }

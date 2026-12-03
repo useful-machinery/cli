@@ -97,6 +97,7 @@
       "fromSteps": [
         "rerun"
       ],
+      "resumedFrom": null,
       "reexecutedSteps": [
         "rerun"
       ],

@@ -635,7 +635,7 @@ fn sync_prints_each_declaration_and_fails_for_a_missing_or_refused_credential() 
 }
 
 #[test]
-fn sync_exits_4_when_no_runner_is_live_or_a_run_it_holds_is_working() {
+fn sync_exits_4_when_no_runner_is_live_or_it_reports_a_busy_login() {
     let directory = private_credential_directory();
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
     let config = write_status_config(&directory, &runtime.path().join("runner.sock"));
@@ -1182,8 +1182,8 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
 }
 
 /// Each request to a route that asks Cloud for a credential or about one:
-/// agent-login status and delivery, the provider and token-service lists
-/// and a grant token.
+/// agent-login status and delivery, the provider lists, a grant token and
+/// a secret.
 static CREDENTIAL_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// [`cloud_with_agent_logins`], counting each request to a credential route
@@ -1199,8 +1199,8 @@ fn cloud_counting_credential_requests(request: &[u8]) -> Vec<u8> {
         "/v1/runner/credentials/delivery",
         "/v1/runner/credentials/oauth-providers",
         "/v1/runner/credentials/providers",
-        "/v1/runner/credentials/token-providers",
         "/v1/runner/credentials/access-token",
+        "/v1/runner/credentials/secret",
         "/v1/runner/credentials/host-declarations",
     ]
     .iter()
@@ -1313,7 +1313,7 @@ fn cloud_issuing_a_github_token(request: &[u8]) -> Vec<u8> {
             "409 Conflict",
             Some("application/json"),
             &[("Cache-Control", "private, no-store")],
-            br#"{"schemaVersion":1,"reason":"unauthorized"}"#,
+            br#"{"schemaVersion":2,"reason":"unauthorized"}"#,
         )
     }
 }
@@ -1667,12 +1667,14 @@ fn sync_shows_an_ended_assignments_grant_token_as_of_its_run_and_not_as_current(
         &grant_token_file(GITHUB_TOKEN_FILE),
     );
     let config = served.fixture.config.clone();
-    // The runner answers a sync only once it is idle.
-    let sync = poll_until(
-        "sync once the runner is idle",
-        || run(&["runner", "sync", "--config", &config]),
-        |output| output.status.code() != Some(4),
+    // The assignment's files are released before a setup marks its entry ended.
+    let token_file = served.token_file.clone();
+    poll_until(
+        "the token file's removal once the assignment ended",
+        || token_file.exists(),
+        |exists| !exists,
     );
+    let sync = run(&["runner", "sync", "--config", &config]);
     let json = run(&["runner", "sync", "--json", "--config", &config]);
     let serve_stderr = served.stop();
 

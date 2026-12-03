@@ -34,6 +34,10 @@ impl OrganizationAuditSubject {
 pub enum Kind {
     #[serde(rename = "organization")]
     Organization,
+    #[serde(rename = "organization_provider_row")]
+    OrganizationProviderRow,
+    #[serde(rename = "organization_provider_credential")]
+    OrganizationProviderCredential,
     #[serde(rename = "artifact_set")]
     ArtifactSet,
     #[serde(rename = "run")]

@@ -405,7 +405,8 @@ impl AssignmentProcessGuards {
         (surviving.is_empty() && !state.journal_failed, surviving)
     }
 
-    pub(in crate::service) fn is_quiescent(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn is_quiescent(&self) -> bool {
         self.quiescence_snapshot().0
     }
 

@@ -391,50 +391,43 @@ in that shard would still run in sequence.
 
 `package.rust-version` in `Cargo.toml` is the single Rust baseline declaration. Express
 it as the selected stable `MAJOR.MINOR` release line. The development and MSRV
-toolchains, production Nix package, and GitHub release builds derive their compiler from
-that value; do not add a `rust-toolchain` file, a second version constant, or an older
-compatibility build.
+toolchains, production Nix package, and GitHub macOS candidate build derive their
+compiler from that value. Keep it as the single declaration for those builds.
 
 Advance the baseline directly when the project intentionally adopts a newer compiler or
 dependency requirement. Before a bump, confirm that the release line is available from
-the pinned Rust overlay and from rustup on every native release runner. Update
+the pinned Rust overlay and from rustup on the macOS candidate runner. Update
 `Cargo.lock` only when the new baseline changes dependency resolution or when the same
 change deliberately refreshes dependencies. Because the CLI is pre-release, replace the
 old baseline rather than retaining parallel support.
 
+Whenever `Cargo.lock` or the Rust release in `Cargo.toml` changes, run
+`scripts/generate-third-party-notices` and commit the regenerated `THIRD-PARTY-NOTICES.txt`
+and `third-party-notices/toolchain/rust-COPYRIGHT-library.txt`. `./scripts/check` fails when the file is stale.
+
 Treat a higher source-build requirement as breaking release intent in the canonical
 private journal. Validate a bump with `./scripts/check`, the monorepo dependency-state
-check, and `nix flake check`; release CI builds every supported native target with the
-candidate version.
+check, and `nix flake check`. The canonical build produces each supported target
+with the candidate version.
 
 ## Release policy and archived notes
 
-`release.toml` schema 2 is static policy, not mutable next-version intent. Keep its
-initial version at `0.1.0`, development version at `0.0.0-dev`, and pre-1.0 breaking
-impact at `minor`. Keep the Cargo fallback in `Cargo.toml` and `Cargo.lock` permanently
-at `0.0.0-dev`. `./scripts/check-release` validates those values, and
-`./scripts/release-impact` derives a version only when given explicit impact and an
-optional latest stable version.
+Keep the Cargo fallback in `Cargo.toml` and `Cargo.lock` at `0.0.0-dev`. Candidate
+versions use `0.<N>.0`, where `N` is the revision count from canonical history.
 
 `changes/` is a frozen legacy archive. Do not add, modify, move, or delete fragments.
-New release intent is admitted through the canonical private repository's append-only
-journal and is intentionally absent from this exported source tree. Public notes still
-describe present-tense user behavior and must not include credentials, private URLs,
-customer or incident details, premature vulnerability details, or an `internal` marker
-that conceals a user-visible security fix. Run `./scripts/check-change-fragments` to
-validate the complete frozen archive offline.
+The canonical private repository's append-only journal is the source of release notes.
+Public notes describe present-tense user behavior. Keep credentials, private URLs,
+customer or incident details, and premature vulnerability details out of them. Use a
+public category for user-visible security fixes. Run `./scripts/check-change-fragments`
+to validate the frozen archive offline.
 
-Managed Buildkite advances public `main` to an untagged candidate after validating the
-canonical source-evidence artifact. Public Actions verifies the candidate contract with
-`scripts/verify-release-candidate`, checks Linux and macOS, and builds all three native
-archives before the protected `cli-release` environment asks a human to approve the
-proposed version and notes. The write-scoped `scripts/reconcile-release` publishes only a
-candidate that is still public `main`, accepts matching absent, direct-tag, or draft state,
-and leaves an exact published release unchanged. Run
-`python3 scripts/test-release-candidate` for the local Git and mocked GitHub fixture. A
-pre-tag failure is repaired by advancing `main` with a corrected candidate; do not reset
-the branch, move a stable tag, edit a published release, or restore allocation and recovery
-state.
+The canonical build appends this source tree to public `main`. The GitHub `Check`
+workflow builds the macOS candidate for that push using the commit's
+`Source-Revision` and `Useful-Version` trailers. Linux builds and candidate archive
+storage run in the canonical pipeline. Repair a failed candidate in the canonical
+repository so a new delivery can append the fix. Verify any archive downloaded from
+GitHub Releases against its `SHA256SUMS`.
 
 ## Security reports
 

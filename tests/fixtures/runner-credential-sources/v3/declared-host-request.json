@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 3,
+  "bootId": "rbt_01k0z6r1w8f4jy2m7q9v3x5abe",
+  "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abc",
+  "picks": [
+    {
+      "workflowPath": "build.yaml",
+      "kind": "integration",
+      "integration": "claude_code",
+      "requirement": "org",
+      "ordinal": 0,
+      "step": null,
+      "source": "declared_host",
+      "credentialId": "hcd_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "replacedIntegration": null,
+      "reason": null
+    }
+  ]
+}

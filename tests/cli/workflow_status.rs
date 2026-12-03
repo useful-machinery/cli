@@ -303,14 +303,10 @@ fn assert_live_finalization_status(args: &[String], run_directory: &Path, tree_r
         assert_eq!(settled["record"], serde_json::Value::Null, "{settled}");
     }
     assert_eq!(settled["state"]["attempts"][0]["state"], "cancelled");
-    assert_eq!(
-        settled["state"]["attempts"][0]["finalization"]["complete"],
-        true
-    );
-    assert_eq!(
-        settled["state"]["attempts"][0]["finalization"]["cancellation"]["reason"],
-        "user_request"
-    );
+    let finalization = &settled["state"]["attempts"][0]["finalization"];
+    assert_eq!(finalization["complete"], true);
+    assert_eq!(finalization["finalizers"][0]["started"], true);
+    assert_eq!(finalization["cancellation"]["reason"], "user_request");
     assert_eq!(settled["retry"]["eligible"], true);
 }
 
@@ -497,11 +493,21 @@ fn status_json_records_committed_pending_result_with_skipped_nodes() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert!(output.stderr.is_empty());
-    assert!(status_schema().is_valid(&status));
+    let schema = status_schema();
+    assert!(schema.is_valid(&status), "{status}");
+    let finalizers = &status["state"]["attempts"][0]["finalization"]["finalizers"];
+    assert_eq!(finalizers[0]["id"], "publish");
+    assert_eq!(finalizers[0]["started"], false);
+    assert_eq!(finalizers[1]["id"], "observe");
+    assert_eq!(finalizers[1]["started"], true);
     assert_eq!(
         read_state(&run_directory)["attempts"][0]["result"],
         published
     );
+
+    let mut invalid = status;
+    invalid["state"]["attempts"][0]["finalization"]["finalizers"][0]["started"] = "false".into();
+    assert!(!schema.is_valid(&invalid));
 }
 
 #[test]
@@ -590,6 +596,15 @@ fn status_json_and_plain_are_closed_read_only_snapshots() {
     for attempt in expected_state["attempts"].as_array_mut().unwrap() {
         attempt["forceAbort"] = serde_json::Value::Null;
     }
+    let raw_step = &mut expected_state["attempts"][0]["progress"]["steps"][0];
+    let settled = raw_step
+        .as_object_mut()
+        .unwrap()
+        .remove("settledAt")
+        .unwrap();
+    assert!(settled.is_string());
+    let projected_step = &result["state"]["attempts"][0]["progress"]["steps"][0];
+    assert!(projected_step.get("settledAt").is_none());
     assert_eq!(result["run"], expected_run);
     assert_eq!(result["state"], expected_state);
     assert!(result.get("private").is_none());

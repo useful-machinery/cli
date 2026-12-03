@@ -94,6 +94,8 @@ async fn delivers_valid_cloud_frames_through_runner_sessions() {
         "welcome" if fixture.frame["payload"]["registrationMode"] == "draining" => {
             SessionOutcome::Drained
         }
+        // A fresh runner holds no assignment, so a welcome that answers one is refused.
+        "welcome" if answers_an_assignment(fixture) => SessionOutcome::ProtocolClose,
         "registration_mode" if fixture.frame["payload"]["mode"] == "draining" => {
             SessionOutcome::Drained
         }
@@ -139,6 +141,12 @@ async fn deliver_fixtures(directory: &str, expected: impl Fn(&Fixture) -> Sessio
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn answers_an_assignment(fixture: &Fixture) -> bool {
+    fixture.frame["payload"]["assignmentAnswers"]
+        .as_array()
+        .is_some_and(|answers| !answers.is_empty())
+}
+
 async fn deliver_fixture(fixture: Fixture, expected: SessionOutcome) {
     const BARRIER: &[u8] = b"fixture-received";
     let name = &fixture.name;
@@ -168,7 +176,8 @@ async fn deliver_fixture(fixture: Fixture, expected: SessionOutcome) {
             "{name}: the fixed observation must be unmatched"
         );
     }
-    let is_welcome = fixture.kind() == "welcome" && expected != SessionOutcome::ProtocolClose;
+    let is_welcome = fixture.kind() == "welcome"
+        && (expected != SessionOutcome::ProtocolClose || answers_an_assignment(&fixture));
     if !is_welcome {
         socket.send(cloud_welcome()).await.unwrap();
         socket.acknowledge(&hello).await.unwrap();
@@ -177,7 +186,7 @@ async fn deliver_fixture(fixture: Fixture, expected: SessionOutcome) {
         .send(Message::Text(fixture.text.into()))
         .await
         .unwrap_or_else(|error| panic!("{name}: send fixture: {error}"));
-    if is_welcome && expected != SessionOutcome::Drained {
+    if is_welcome && expected == SessionOutcome::Pong {
         socket.acknowledge(&hello).await.unwrap();
     }
     let ping = if expected == SessionOutcome::Pong {
@@ -244,6 +253,8 @@ const ACCEPTED_ASSIGNMENT: RunnerFrameCoverage =
     Session("executes_an_accepted_assignment_and_reports_its_finish");
 const ARTIFACT_CARRIER: RunnerFrameCoverage =
     Session("uploads_and_confirms_each_export_carrier_before_registering_the_result");
+const SHUTDOWN: RunnerFrameCoverage =
+    Session("sigterm_while_cloud_holds_start_authorization_interrupts_without_running_a_step");
 const OPENING: RunnerFrameCoverage =
     Session("welcomes_the_runner_and_acknowledges_its_observations");
 
@@ -262,7 +273,7 @@ const RUNNER_FRAME_COVERAGE: &[(&str, RunnerFrameCoverage)] = &[
     ),
     (
         "assignment_interrupted",
-        Session("refuses_a_start_after_the_local_cancellation_deadline"),
+        Session("cancellation_before_start_or_during_authorization_never_runs_a_step"),
     ),
     ("assignment_preparation_progress", ACCEPTED_ASSIGNMENT),
     ("assignment_preparing", ACCEPTED_ASSIGNMENT),
@@ -280,14 +291,7 @@ const RUNNER_FRAME_COVERAGE: &[(&str, RunnerFrameCoverage)] = &[
         Session("a_blocked_workflow_git_socket_aborts_execution"),
     ),
     ("execution_finished", ACCEPTED_ASSIGNMENT),
-    (
-        "execution_interrupted",
-        Session("retries_acknowledged_renewal_and_registers_artifacts_before_interruption"),
-    ),
-    (
-        "execution_lease_renewal_requested",
-        Session("renews_on_causal_time_and_acknowledges_a_replayed_grant"),
-    ),
+    ("execution_interrupted", SHUTDOWN),
     (
         "execution_released",
         Session("stores_a_waiting_record_before_releasing_and_takes_another_offer"),
@@ -303,6 +307,7 @@ const RUNNER_FRAME_COVERAGE: &[(&str, RunnerFrameCoverage)] = &[
         "run_wait_event_applied",
         Session("current_cloud_wait_event_resumes_the_run_and_another_wait_is_skipped"),
     ),
+    ("runner_stopping", SHUTDOWN),
     (
         "tree_progress",
         Session("runs_an_offered_tree_and_reports_its_progress_and_exports"),

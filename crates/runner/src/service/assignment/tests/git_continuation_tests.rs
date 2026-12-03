@@ -10,6 +10,36 @@ async fn v3_continuation_executes_in_claimed_workspace_not_definition_checkout()
     exercise_retained_cloud_git_continuation(true).await;
 }
 
+#[tokio::test]
+async fn direct_continuation_keeps_edits_made_on_the_retaining_boot() {
+    let (_temporary, mut manager, initial, workspace, _baseline) =
+        retained_initial_attempt(false).await;
+    let git_status = run_fixture_git(&workspace, &["status", "--porcelain"]);
+    fs::write(workspace.join("partial.txt"), b"late write").unwrap();
+    assert_eq!(
+        run_fixture_git(&workspace, &["status", "--porcelain"]),
+        git_status
+    );
+    let successor = continuation_successor(&manager, &initial, &workspace);
+    let (decline, ready) =
+        test_support::prepare_continued(&mut manager, &successor, "eff_01k0z6r1w8f4jy2m7q9v3x5abj")
+            .await;
+    assert_eq!(decline, None);
+    assert!(ready);
+    let job = start_continuation(&mut manager, &successor);
+    job.spawn();
+    let reports = with_watchdog(wait_for_terminal(&mut manager))
+        .await
+        .unwrap();
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::Finished { outcome, .. }) if outcome["outcome"] == "succeeded")
+    );
+    assert_eq!(
+        fs::read(workspace.join("partial.txt")).unwrap(),
+        b"late write"
+    );
+}
+
 async fn exercise_retained_cloud_git_continuation(v3: bool) {
     let (_temporary, mut manager, initial, workspace, baseline) =
         retained_initial_attempt(v3).await;
@@ -128,20 +158,21 @@ pub(super) async fn retained_initial_attempt(
     PathBuf,
     String,
 ) {
-    // The `edit` script uses only shell builtins (`test`, `printf`, `:` and
-    // redirection), so its failing branch forks nothing and cannot be lost to a
-    // host that refuses `fork`. Exit 75 is the intended first failure; 76 means
-    // the workspace was retained but the marker is gone; 99 means the marker
-    // could not be written.
+    // The edit belongs to the completed step. The next step fails without
+    // changing its entry and can rerun in the claimed checkout.
     let workflow = r#"schemaVersion: 1
 steps:
+  prepare:
+    kind: cmd
+    command: {argv: [/bin/sh, -ec, 'printf "retained edits\n" > change.txt; mkdir -p .git/info; printf "\npartial.txt\n" >> .git/info/exclude']}
   edit:
     kind: cmd
+    dependsOn: [prepare]
     command:
       argv:
         - /bin/sh
         - -c
-        - 'if test -f .git/fixture-failed; then exit 0; fi; if test -f change.txt; then exit 76; fi; printf "retained edits\n" > change.txt; : > .git/fixture-failed || exit 99; exit 75'
+        - 'test -f change.txt || exit 76; test -n "${USEFUL_CONTINUATION_CONTEXT:-}" || exit 75'
   capture:
     kind: cmd
     dependsOn: [edit]
@@ -267,7 +298,9 @@ pub(super) fn continuation_successor(
             .clone(),
         request: json!({"fromSteps": ["edit"], "definition": "inherited"}),
         reexecuted_steps: vec!["edit".into(), "capture".into()],
-        inherited_steps: Vec::new(),
+        inherited_steps: vec![
+            json!({"id": "prepare", "priorState": "succeeded", "definitionChanged": false}),
+        ],
         prior_settlement_snapshot: None,
     }));
     successor

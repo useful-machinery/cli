@@ -8,8 +8,8 @@ use anyhow::anyhow;
 use crate::cli::CommandFailure;
 use crate::exit_code::ExitCode;
 use useful_api::{
-    MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantKind,
-    MemberGrantState,
+    CredentialReason, MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantFailure,
+    MemberGrantKind, MemberGrantState,
 };
 use useful_support::RunnerCredentialState;
 
@@ -50,11 +50,11 @@ pub(super) fn holds(grant: &MemberGrant, provider: &str, organization_id: Option
         )
 }
 
-/// Whether `grant`, one the member holds, needs reconnecting: its state is
-/// `needs_attention`, or its status on a runner it reaches, by that runner's own
-/// authorization or through the personal pool, is.
+/// Whether the grant needs reconnecting. An exhausted login remains held while it waits for
+/// its limit to reset. A refusal on any runner the grant reaches can still require reconnecting.
 pub(super) fn needs_reconnecting(grant: &MemberGrant) -> bool {
-    grant.state == MemberGrantState::CredentialStateNeedsAttention
+    (grant.state == MemberGrantState::CredentialStateNeedsAttention
+        && grant.reason != Some(CredentialReason::CredentialReasonExhausted))
         || projection::grant_runners(grant).values().any(|runner| {
             matches!(
                 runner.status(grant).runner_state,

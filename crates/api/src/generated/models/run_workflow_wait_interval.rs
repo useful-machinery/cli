@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// RunWorkflowWaitInterval : One wait of an attempt of a definition-backed run and the interval Cloud observed for it. `kind`, `since` and `step` are the wait's own, as `RunWorkflowWait` carries them while the wait is pending.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunWorkflowWaitInterval {
-    /// What the run waited for, an open set a client shows as given when it does not know it: today `answer`, `approval`, `repair`, `stop`, `external`, `children` or `host`.
+    /// What the run waited for, an open set a client shows as given when it does not know it: today `answer`, `approval`, `repair`, `stop`, `external`, `children`, `host` or `credential`.
     #[serde(rename = "kind")]
     pub kind: String,
     /// When the wait began, as its runner reported it.

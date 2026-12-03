@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::{Sleeper, TokioSleeper};
 
 impl ExecutionJob {
     pub(in crate::service) fn new(
@@ -12,15 +13,11 @@ impl ExecutionJob {
     ) -> Self {
         Self {
             accepted,
-            lease_loss: authority.lease_loss,
+            assignment_stop: authority.assignment_stop,
             outbox,
             artifact_delivery,
             manager_events,
             engine_terminal,
-            containment_clock: authority.lease_clock.clone(),
-            lease_clock: authority.lease_clock,
-            causal_lease: authority.causal_lease,
-            authority_updates: authority.updates,
             start_authority: authority.start_authority,
             infrastructure_interruption: authority.infrastructure_interruption,
             workspace_release_reported: AtomicBool::new(false),
@@ -71,14 +68,8 @@ impl ExecutionJob {
     }
 
     #[cfg(test)]
-    pub(in crate::service) fn use_containment_clock(&mut self, clock: LeaseClock) {
-        self.containment_clock = clock;
-    }
-
-    #[cfg(test)]
-    pub(in crate::service) fn finish_success_fixture(mut self, clock: LeaseClock) {
-        self.containment_clock = clock;
-        tokio::spawn(self.finish_execution(ExecutionCompletion::containment_gated(
+    pub(in crate::service) fn finish_success_fixture(self, sleeper: Arc<dyn Sleeper>) {
+        let completion = ExecutionCompletion::containment_gated(
             ExecutionReport::Finished {
                 diagnostic: None,
                 final_execution_event_sequence: 1,
@@ -86,7 +77,8 @@ impl ExecutionJob {
                 artifact_delivery: json!({"outcome": "prepared", "artifactSetId": "ats_01k0z6r1w8f4jy2m7q9v3x5abc"}),
             },
             WorkspaceDisposition::Remove,
-        )));
+        );
+        tokio::spawn(async move { self.finish_execution(completion, sleeper.as_ref()).await });
     }
 
     // the guard store separately owns the injected containment observation.
@@ -159,8 +151,6 @@ impl ExecutionJob {
                 let _ = manager_events.send(ManagerEvent::Finished {
                     assignment_id,
                     final_observation_id: None,
-                    final_delivery_deadline: None,
-                    lease_clock_failed: false,
                     fenced: false,
                     retained_root: Some(Box::new(root)),
                     quiescence,
@@ -219,10 +209,10 @@ impl ExecutionJob {
                 Box::pin(self.run_tree(&tree, &assignment_id, &attempt_id)).await
             }
         };
-        self.finish_execution(completion).await;
+        self.finish_execution(completion, &TokioSleeper).await;
     }
 
-    pub(super) async fn finish_execution(self, mut completion: ExecutionCompletion) {
+    async fn finish_execution(self, mut completion: ExecutionCompletion, sleeper: &dyn Sleeper) {
         self.run_event.enter(RunPhase::Teardown);
         let assignment_id = self.accepted.assignment_id().to_owned();
         let attempt_id = self.accepted.attempt_id().to_owned();
@@ -254,9 +244,7 @@ impl ExecutionJob {
                         break;
                     }
                 }
-                if !self.wait_for_containment_poll().await {
-                    break;
-                }
+                sleeper.sleep(Duration::from_millis(25)).await;
             }
             // The last wait can be the one during which the group exits.
             let check = guards.clone();
@@ -297,25 +285,33 @@ impl ExecutionJob {
                 completion.final_observation_id = self.enqueue(&assignment_id, &attempt_id, report);
             }
         }
-        if completion.final_observation_id.is_some() && !completion.lease_clock_failed {
-            match self.terminal_report_deadline() {
-                Ok(deadline) => completion.final_delivery_deadline = Some(deadline),
-                Err(error) => {
-                    self.lease_clock_failure(error);
-                    completion.lease_clock_failed = true;
-                }
-            }
+        if self.assignment_stop.is_cancelled() {
+            completion.workspace_disposition =
+                WorkspaceDisposition::Retain(RetentionReason::Interrupted);
         }
-        let release = self
-            .release_workspace(quiescence, completion.workspace_disposition)
-            .await;
-        self.run_event.leave(teardown_end(quiescence, release));
+        if quiescence == super::super::workspace::ProcessQuiescence::Proven
+            && matches!(
+                completion.workspace_disposition,
+                WorkspaceDisposition::Retain(_)
+            )
+        {
+            // Keep the workspace claim until Cloud settles the assignment. A Drop welcome
+            // can still change the disposition before the manager releases the root.
+            if let Some(workflow_git) = self.accepted.workflow_git.clone() {
+                let _ =
+                    tokio::task::spawn_blocking(move || workflow_git.teardown(quiescence)).await;
+            }
+            self.run_event.leave(PhaseEnd::Succeeded);
+        } else {
+            let release = self
+                .release_workspace(quiescence, completion.workspace_disposition)
+                .await;
+            self.run_event.leave(teardown_end(quiescence, release));
+        }
         let retained_root = self.accepted.root;
         let _ = self.manager_events.send(ManagerEvent::Finished {
             assignment_id,
             final_observation_id: completion.final_observation_id,
-            final_delivery_deadline: completion.final_delivery_deadline,
-            lease_clock_failed: completion.lease_clock_failed,
             fenced: completion.fenced,
             retained_root: Some(Box::new(retained_root)),
             quiescence,
@@ -325,25 +321,12 @@ impl ExecutionJob {
         self.outbox.wake();
     }
 
-    pub(super) async fn wait_for_containment_poll(&self) -> bool {
-        let wait = self
-            .containment_clock
-            .now()
-            .and_then(|now| now.checked_add(Duration::from_millis(25)))
-            .and_then(|deadline| self.containment_clock.start_wait(deadline));
-        match wait {
-            Ok(wait) => wait.wait(&LeaseWaitCancellation::default()).await.is_ok(),
-            Err(_) => false,
-        }
-    }
-
     pub(super) async fn activate_workflow_git(&self) -> bool {
         let Some(workflow_git) = self.accepted.workflow_git.clone() else {
             return false;
         };
-        let lease_clock = self.lease_clock.clone();
-        let authority = self.authority_updates.clone();
-        tokio::task::spawn_blocking(move || workflow_git.activate(lease_clock, authority).is_ok())
+        let assignment_stop = self.assignment_stop.clone();
+        tokio::task::spawn_blocking(move || workflow_git.activate(assignment_stop).is_ok())
             .await
             .unwrap_or(false)
     }
@@ -381,14 +364,6 @@ impl ExecutionJob {
         ] {
             self.run_event.set(KeyValue::new(key, value));
         }
-    }
-
-    pub(super) fn lease_clock_failure(&self, error: LeaseClockError) {
-        self.collapse(
-            "runner_internal_failure",
-            lease_clock_cause(error),
-            "execution_root",
-        );
     }
 
     pub(super) fn abort_retained(
@@ -702,7 +677,7 @@ impl ExecutionJob {
         attempt_id: &str,
         artifacts: &ArtifactStaging,
         prepared: PreparedCloudWorkflowResult,
-    ) -> Result<ArtifactDeliveryOutcome, LeaseClockError> {
+    ) -> ArtifactDeliveryOutcome {
         for carrier in prepared.carriers {
             let delivery = ArtifactDeliverySpec::cloud_carrier(
                 assignment_id.to_owned(),
@@ -710,9 +685,9 @@ impl ExecutionJob {
                 artifacts,
                 carrier,
             );
-            let outcome = self.await_delivery(assignment_id, delivery).await?;
+            let outcome = self.await_delivery(assignment_id, delivery).await;
             if !matches!(outcome, ArtifactDeliveryOutcome::Delivered { .. }) {
-                return Ok(outcome);
+                return outcome;
             }
         }
         let result = match prepared.result_file {
@@ -736,103 +711,29 @@ impl ExecutionJob {
         &self,
         assignment_id: &str,
         delivery: ArtifactDeliverySpec,
-    ) -> Result<ArtifactDeliveryOutcome, LeaseClockError> {
-        {
-            let authority = self.authority_updates.borrow();
-            if !authority.permits_artifact_delivery(self.lease_clock.now()?)? {
-                self.lease_loss
-                    .name(self.causal_lease.deadline_reason(authority.sequence));
-                return Ok(ArtifactDeliveryOutcome::AuthorityLost);
-            }
+    ) -> ArtifactDeliveryOutcome {
+        if self.assignment_stop.is_cancelled() {
+            return ArtifactDeliveryOutcome::AuthorityLost;
         }
-        let Ok(mut completion) = self.artifact_delivery.start(delivery) else {
-            return Ok(internal_delivery_failure("registration"));
+        let completion = {
+            // Publish a request before withdrawal can fence the queue, or skip
+            // the request if withdrawal already fenced it.
+            let interruption = self.infrastructure_interruption.borrow();
+            if *interruption == Some(InfrastructureInterruption::AuthorityWithdrawn) {
+                return internal_delivery_failure("registration");
+            }
+            self.artifact_delivery.start(delivery)
         };
-        let mut authority_updates = self.authority_updates.clone();
-        loop {
-            let authority = authority_updates.borrow_and_update().clone();
-            let now = self.lease_clock.now()?;
-            if !authority.permits_artifact_delivery(now)? {
-                self.lease_loss
-                    .name(self.causal_lease.deadline_reason(authority.sequence));
+        let Ok(mut completion) = completion else {
+            return internal_delivery_failure("registration");
+        };
+        tokio::select! {
+            biased;
+            () = self.assignment_stop.cancelled() => {
                 self.artifact_delivery.cancel_assignment(assignment_id);
-                return Ok(ArtifactDeliveryOutcome::AuthorityLost);
+                ArtifactDeliveryOutcome::AuthorityLost
             }
-            if !matches!(
-                now.checked_cmp(authority.renewal_request)?,
-                std::cmp::Ordering::Less
-            ) {
-                match self.causal_lease.request_renewal(
-                    authority.sequence,
-                    authority.renewal_retry_interval,
-                    assignment_id,
-                    self.accepted.attempt_id(),
-                    &self.lease_clock,
-                    &self.outbox,
-                ) {
-                    Ok(()) => {}
-                    Err(RenewalRequestFailure::LeaseClock) => {
-                        return Err(LeaseClockError::ClockUnavailable);
-                    }
-                    Err(RenewalRequestFailure::Outbox) => {
-                        self.record_preparation_failure(
-                            "delivery_wait",
-                            "lease_renewal_outbox_failed",
-                            Vec::new(),
-                        );
-                        return Ok(internal_delivery_failure("preparation"));
-                    }
-                    Err(RenewalRequestFailure::Sequence) => {
-                        self.record_preparation_failure(
-                            "delivery_wait",
-                            "lease_renewal_sequence_failed",
-                            Vec::new(),
-                        );
-                        return Ok(internal_delivery_failure("preparation"));
-                    }
-                }
-                // Until a grant replaces the authority, come round and ask again every
-                // retry interval; `CausalLease` withholds a repeat while the last request
-                // is retained and ignores one the outbox refuses.
-                tokio::select! {
-                    result = &mut completion => return Ok(self.delivery_completion(result)),
-                    changed = authority_updates.changed() => {
-                        if changed.is_err() {
-                            self.lease_loss.name(LeaseLossReason::AuthorityMissing);
-                            self.artifact_delivery.cancel_assignment(assignment_id);
-                            return Ok(ArtifactDeliveryOutcome::AuthorityLost);
-                        }
-                    }
-                    result = wait_for_lease_deadline(&self.lease_clock, authority.local_expiry) => {
-                        result?;
-                        self.lease_loss.name(self.causal_lease.deadline_reason(authority.sequence));
-                        self.artifact_delivery.cancel_assignment(assignment_id);
-                        return Ok(ArtifactDeliveryOutcome::AuthorityLost);
-                    }
-                    result = wait_to_ask_again(
-                        &self.lease_clock,
-                        now,
-                        authority.renewal_retry_interval,
-                        authority.local_expiry,
-                    ) => {
-                        result?;
-                    }
-                }
-                continue;
-            }
-            tokio::select! {
-                result = &mut completion => return Ok(self.delivery_completion(result)),
-                changed = authority_updates.changed() => {
-                    if changed.is_err() {
-                        self.lease_loss.name(LeaseLossReason::AuthorityMissing);
-                        self.artifact_delivery.cancel_assignment(assignment_id);
-                        return Ok(ArtifactDeliveryOutcome::AuthorityLost);
-                    }
-                }
-                result = wait_for_lease_deadline(&self.lease_clock, authority.renewal_request) => {
-                    result?;
-                }
-            }
+            result = &mut completion => self.delivery_completion(result),
         }
     }
 
@@ -853,70 +754,39 @@ impl ExecutionJob {
     pub(super) async fn wait_for_start_authority(
         &mut self,
         cancellation: &CancellationSource,
-        post_stop_fence: &PostStopFence,
         assignment_id: &str,
         attempt_id: &str,
     ) -> Result<(), ExecutionCompletion> {
         let reason = loop {
-            if *self.start_authority.borrow() {
-                return self
-                    .ensure_execution_authority(post_stop_fence, assignment_id, attempt_id)
-                    .await;
+            if self.assignment_stop.is_cancelled() {
+                return Err(ExecutionCompletion::fenced(None));
             }
-            if let Some(reason) = cancellation.cancellation_reason() {
-                break reason;
+            if *self.start_authority.borrow_and_update() {
+                return Ok(());
             }
-            self.ensure_execution_authority(post_stop_fence, assignment_id, attempt_id)
-                .await?;
-            let cancellation_start = self.authority_updates.borrow().cancellation_start;
             tokio::select! {
                 biased;
-                reason = cancellation.wait_for_cancellation() => {
-                    break reason;
+                () = self.assignment_stop.cancelled() => {
+                    return Err(ExecutionCompletion::fenced(None));
                 }
+                reason = cancellation.wait_for_cancellation() => break reason,
                 changed = self.start_authority.changed() => {
                     if changed.is_err() {
                         return Err(ExecutionCompletion::retained(None, RetentionReason::OutcomeUnknown));
                     }
                 }
-                changed = self.authority_updates.changed() => {
-                    if changed.is_err() {
-                        return Err(ExecutionCompletion::retained(None, RetentionReason::OutcomeUnknown));
-                    }
-                }
-                elapsed = wait_for_lease_deadline(&self.lease_clock, cancellation_start) => {
-                    if let Err(error) = elapsed {
-                        self.lease_clock_failure(error);
-                        return Err(self
-                            .fail_before_execution(
-                                post_stop_fence,
-                                assignment_id,
-                                attempt_id,
-                            )
-                            .await);
-                    }
-                    begin_forced_containment(
-                        &self.lease_loss,
-                        LeaseLossReason::StartLate,
-                        post_stop_fence,
-                        &self.accepted.process_guards,
-                    );
-                    return Err(ExecutionCompletion::fenced(None));
-                }
             }
         };
         Err(match reason {
             CancellationReason::RunnerShutdown => {
-                self.ensure_execution_authority(post_stop_fence, assignment_id, attempt_id)
-                    .await?;
                 self.shutdown_before_start(assignment_id, attempt_id)
             }
             CancellationReason::UserRequest | CancellationReason::ForceAbort => {
                 ExecutionCompletion::retained(None, RetentionReason::Cancelled)
             }
-            CancellationReason::TerminationRequest
-            | CancellationReason::CallerOutputFailure
-            | CancellationReason::ExecutionLeaseExpired => ExecutionCompletion::fenced(None),
+            CancellationReason::TerminationRequest | CancellationReason::CallerOutputFailure => {
+                ExecutionCompletion::fenced(None)
+            }
         })
     }
 
@@ -932,96 +802,26 @@ impl ExecutionJob {
             Ok(sequence) => sequence,
             Err(completion) => return *completion,
         };
-        let Some(report) = self.interruption_report(
+        let report = self.interruption_report(
             last_sequence,
             InfrastructureInterruption::RunnerShutdown,
             result.outcome(),
             artifact_delivery_result(&internal_delivery_failure("preparation")),
-        ) else {
-            return self.abort_retained(
-                assignment_id,
-                attempt_id,
-                last_sequence,
-                "runner_internal_failure",
-            );
-        };
+        );
         ExecutionCompletion::containment_gated(
             report,
             WorkspaceDisposition::Retain(RetentionReason::Interrupted),
         )
     }
 
-    pub(super) async fn ensure_execution_authority(
+    pub(super) fn abort_unless_fenced(
         &self,
-        post_stop_fence: &PostStopFence,
-        assignment_id: &str,
-        attempt_id: &str,
-    ) -> Result<(), ExecutionCompletion> {
-        match self.has_execution_authority() {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                self.lease_loss.name(LeaseLossReason::StartLate);
-                Err(ExecutionCompletion::fenced(None))
-            }
-            Err(error) => {
-                self.lease_clock_failure(error);
-                Err(self
-                    .fail_before_execution(post_stop_fence, assignment_id, attempt_id)
-                    .await)
-            }
-        }
-    }
-
-    pub(super) async fn fail_before_execution(
-        &self,
-        post_stop_fence: &PostStopFence,
-        assignment_id: &str,
-        attempt_id: &str,
-    ) -> ExecutionCompletion {
-        begin_forced_containment(
-            &self.lease_loss,
-            LeaseLossReason::ClockFailed,
-            post_stop_fence,
-            &self.accepted.process_guards,
-        );
-        ExecutionCompletion::lease_clock_failed(self.abort(
-            assignment_id,
-            attempt_id,
-            0,
-            "runner_internal_failure",
-        ))
-    }
-
-    pub(super) fn has_execution_authority(&self) -> Result<bool, LeaseClockError> {
-        let authority = self.authority_updates.borrow();
-        Ok(!authority.revoked
-            && matches!(
-                self.lease_clock
-                    .now()?
-                    .checked_cmp(authority.cancellation_start)?,
-                std::cmp::Ordering::Less
-            ))
-    }
-
-    pub(super) fn terminal_report_deadline(&self) -> Result<LeaseInstant, LeaseClockError> {
-        let selected_at = self.lease_clock.now()?;
-        let authority = self.authority_updates.borrow();
-        let budget_end = selected_at.checked_add(authority.terminal_report_delivery_budget)?;
-        match budget_end.checked_cmp(authority.local_expiry)? {
-            std::cmp::Ordering::Greater => Ok(authority.local_expiry),
-            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => Ok(budget_end),
-        }
-    }
-
-    pub(super) async fn abort_unless_fenced(
-        &self,
-        post_stop_fence: &PostStopFence,
         assignment_id: &str,
         attempt_id: &str,
         last_execution_event_sequence: u64,
         reason: &str,
     ) -> ExecutionCompletion {
-        if post_stop_fence.is_fenced() {
+        if self.assignment_stop.is_cancelled() {
             ExecutionCompletion::fenced(None)
         } else {
             self.abort_retained(
@@ -1044,11 +844,9 @@ impl ExecutionJob {
         if terminal {
             self.describe_report(&report);
         }
-        let enqueued = self.outbox.enqueue(AssignmentObservation::Execution {
-            assignment_id: assignment_id.to_owned(),
-            attempt_id: attempt_id.to_owned(),
-            report,
-        });
+        let enqueued = self
+            .outbox
+            .enqueue_execution(assignment_id, attempt_id, report);
         match enqueued {
             // Step reporting changes no run's result: the run event records why its latest
             // report for steps alone was refused, and the run goes on.

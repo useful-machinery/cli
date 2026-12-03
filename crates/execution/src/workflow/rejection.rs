@@ -117,7 +117,7 @@ pub struct RejectionLocation<'a> {
     export: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<&'a str>,
-    /// A root field of the workflow file.
+    /// A root field or a declared secret key of the workflow file.
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'a str>,
     /// The path of the field a structurally invalid workflow file or replacement document
@@ -238,9 +238,14 @@ impl<'a> RejectionLocation<'a> {
                 key: Some(key),
                 ..Self::simple("workflow")
             },
+            ValidationLocation::Secret { key } => Self {
+                key: Some(key),
+                ..Self::simple("secret")
+            },
             ValidationLocation::WorkflowGraph => Self::simple("workflow_graph"),
             ValidationLocation::WorkflowNamespace => Self::simple("workflow_namespace"),
             ValidationLocation::Step { step } => Self::for_step("step", step),
+            ValidationLocation::Finalizer { finalizer } => Self::for_finalizer("step", finalizer),
             ValidationLocation::AgentProfileReplacement { profile } => Self {
                 profile: Some(profile),
                 ..Self::simple("agent_profile_replacement")
@@ -795,7 +800,7 @@ fn validation_classification(kind: ValidationFailureKind) -> (&'static str, &'st
         ),
         ValidationFailureKind::WorkspaceAmbiguous => (
             "workspace_ambiguous",
-            "Name the step whose workspace this step continues in dependsOn, or declare workspace: new.",
+            "Name the node whose workspace this one continues, in dependsOn for a step or after for a finalizer, or declare workspace: new.",
         ),
         ValidationFailureKind::NewWorkspaceCwd => (
             "new_workspace_cwd",
@@ -1018,6 +1023,14 @@ fn validation_classification(kind: ValidationFailureKind) -> (&'static str, &'st
         ValidationFailureKind::EnvironmentPassthroughUndeclared => (
             "environment_passthrough_undeclared",
             "List the name in the workflow's root `environmentPassthrough` or remove it from the node.",
+        ),
+        ValidationFailureKind::SecretKeyProtected => (
+            "secret_key_protected",
+            "Choose a secret key whose name and _FILE partner are both available to the workflow.",
+        ),
+        ValidationFailureKind::SecretFilePartnerClash => (
+            "secret_file_partner_clash",
+            "Remove the secret key or its _FILE partner from requires.secrets.",
         ),
     }
 }
@@ -1393,6 +1406,7 @@ mod tests {
             },
             ValidationLocation::StepCondition { step: text() },
             ValidationLocation::Step { step: text() },
+            ValidationLocation::Finalizer { finalizer: text() },
             ValidationLocation::StepWorkflow { step: text() },
             ValidationLocation::StepEdge {
                 step: text(),

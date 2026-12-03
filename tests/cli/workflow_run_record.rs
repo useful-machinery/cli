@@ -9,13 +9,16 @@ use serde_json::Value;
 
 use super::workflow_continue::{
     AWAITED, attempt_count, chained, cloud_event, cloud_wait_tree, completed, decide, decide_each,
-    loop_tree, ordinals_of, partition_event, read_json, wait_tree,
+    loop_tree, ordinals_of, partition_event, read_json, status_document, wait_tree,
 };
-use super::workflow_run::{TreeBundle, isolated_command, run_record, workflow_run_schema};
+use super::workflow_run::{
+    TreeBundle, git, initialize_git_repository, isolated_command, run_record,
+};
 use super::workflow_run_control::{
-    LiveRun, OPERATOR, PublishedWaitTree, attempt_result, refused, states, step_states,
+    LiveRun, OPERATOR, PublishedWaitTree, attempt_result, file_tree, refused, states, step_states,
 };
 use super::workflow_status::{run_files, signed_out};
+use super::workflow_view::workflow_view_schema;
 
 fn run_command(home: &Path, args: &[&str]) -> Command {
     let mut command = isolated_command(&[]);
@@ -68,12 +71,16 @@ fn assert_create_refused(home: &Path, run: &Path, record: &Path, code: &str) {
 }
 
 fn path_command(bundle: &TreeBundle, home: &Path) -> Command {
+    path_command_at(bundle, home, bundle.execution_root())
+}
+
+fn path_command_at(bundle: &TreeBundle, home: &Path, execution_root: &Path) -> Command {
     let mut command = isolated_command(&[]);
     command
         .args(["workflow", "run", "create", "--path"])
         .arg(bundle.source_root())
         .arg("--execution-root")
-        .arg(bundle.execution_root())
+        .arg(execution_root)
         .arg("--json")
         .env("USEFUL_HOME", home)
         .env("USER", OPERATOR);
@@ -580,64 +587,3781 @@ steps:
     assert_eq!(fs::read_dir(new).unwrap().count(), 0);
 }
 
-fn handover_refusal(output: Output) -> Value {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(workflow_run_schema().is_valid(&result), "{result}");
-    assert_eq!(result["outcome"], "rejected");
-    assert_eq!(result["phase"], "continuation");
-    result
+// SC-HANDOVER-13
+#[test]
+fn continuation_rebuilds_a_declared_workspace_at_selected_entry() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  seed:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'test ! -e file.txt; printf original > file.txt']}
+  inspect:
+    kind: cmd
+    workspace: read
+    dependsOn: [seed]
+    command: {argv: [sh, -ec, 'cat file.txt > "inspected-$PHASE.txt"']}
+  edit:
+    kind: cmd
+    workspace: write
+    dependsOn: [inspect]
+    command: {argv: [sh, -ec, 'printf updated > file.txt']}
+  stop:
+    kind: cmd
+    workspace: none
+    dependsOn: [edit]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation']}
+"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    let new = root.join("execution-b");
+    let record = root.join("record");
+    fs::create_dir(&new).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial");
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "stop");
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+
+    let checkout_file = Path::new("runs").join(id).join("workspaces/seed/file.txt");
+    assert_eq!(
+        fs::read_to_string(home.join(&checkout_file)).unwrap(),
+        "updated"
+    );
+    assert!(!other.join(&checkout_file).exists());
+    fs::remove_dir(bundle.execution_root()).unwrap();
+    let mut retained = run_command(&home, &["retry", id, "--from", "inspect"]);
+    retained.env("PHASE", "continuation");
+    assert_eq!(completed(&signed_out(retained))["outcome"], "succeeded");
+
+    let mut restored = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--from",
+            "inspect",
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    restored.env("PHASE", "continuation");
+    assert_eq!(completed(&signed_out(restored))["outcome"], "succeeded");
+
+    let inspected = |home: &Path| {
+        fs::read_to_string(
+            home.join("runs")
+                .join(id)
+                .join("workspaces/seed/inspected-continuation.txt"),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        [inspected(&home), inspected(&other)],
+        ["updated", "original"]
+    );
+}
+
+#[test]
+fn continuation_replays_workspace_writes_in_recorded_order() {
+    use std::process::Stdio;
+
+    let mut replayed = Vec::new();
+    let gated = "    inputs:\n      gate: {ref: outputs.zGate.gate}\n";
+    // The gate releases the reader after the writer settled. Without it the reader waits
+    // for the writer's slot, and one commit settles the writer and starts the reader.
+    // Ready steps start in id order, so the ungated reader sorts after the writer.
+    for (workspace, seed_workspace, inspect, inspect_inputs) in [
+        ("declared", "    workspace: new\n", "aInspect", gated),
+        ("shared", "", "aInspect", gated),
+        ("freed slot", "", "cInspect", ""),
+    ] {
+        let bundle = TreeBundle::new(&format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, EVIDENCE, GATE]
+steps:
+  seed:
+    kind: cmd
+{seed_workspace}    command: {{argv: [sh, -ec, 'printf original > value']}}
+  bEdit:
+    kind: cmd
+    workspace: write
+    dependsOn: [seed]
+    command: {{argv: [sh, -ec, 'printf updated > value']}}
+  zGate:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$GATE/ready"
+          while test ! -e "$GATE/release"; do sleep 0.1; done
+          printf open > gate
+    outputs:
+      gate: {{kind: text, from: path, path: gate}}
+  {inspect}:
+    kind: cmd
+    workspace: read
+    dependsOn: [seed]
+{inspect_inputs}    command: {{argv: [sh, -ec, 'cat value >> "$EVIDENCE"; printf "\n" >> "$EVIDENCE"']}}
+  stop:
+    kind: cmd
+    workspace: none
+    dependsOn: [{inspect}, bEdit]
+    command: {{argv: [sh, -ec, 'test "$PHASE" = continuation']}}
+"#,
+        ));
+        let root = bundle.execution_root().parent().unwrap();
+        let home = root.join("home-a");
+        let other = root.join("home-b");
+        let new = root.join("execution-b");
+        let record = root.join("record");
+        let evidence = root.join("inspected");
+        let gate = root.join("gate");
+        fs::create_dir(&new).unwrap();
+        fs::create_dir(&gate).unwrap();
+        let mut initial = LiveRun {
+            process: path_command(&bundle, &home)
+                .args(["--max-parallel", "2"])
+                .env("PHASE", "initial")
+                .env("EVIDENCE", &evidence)
+                .env("GATE", &gate)
+                .env("USEFUL_CREDENTIALS_FILE", home.join("empty-credentials"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn_buffered()
+                .unwrap(),
+            release: gate.join("release"),
+        };
+        super::poll_until(
+            "zGate to start",
+            || gate.join("ready").exists(),
+            |ready| *ready,
+        );
+        let list = success(run(&home, &["list"]));
+        let initial_id = list["runs"][0]["id"].as_str().unwrap();
+        let state = home.join("runs").join(initial_id).join("state.json");
+        // Hold the gate outside the workflow graph so replay must learn the order from this run.
+        super::poll_until(
+            "bEdit to settle before zGate is released",
+            || step_states(&read_json(&state)["attempts"][0]["progress"]),
+            |steps| {
+                steps
+                    .iter()
+                    .any(|(id, state)| id == "bEdit" && state == "succeeded")
+            },
+        );
+        fs::write(&initial.release, "").unwrap();
+        let failed = initial.output();
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "stop");
+        assert_eq!(fs::read_to_string(&evidence).unwrap(), "updated\n");
+        let id = id(&terminal);
+        success(create(&home, id, &record));
+        success(restore(&other, &record));
+
+        let mut retained = run_command(&home, &["retry", id, "--from", inspect]);
+        retained
+            .env("PHASE", "continuation")
+            .env("EVIDENCE", &evidence)
+            .env("GATE", &gate);
+        let terminal = completed(&signed_out(retained));
+        assert_eq!(terminal["outcome"], "succeeded");
+        assert_eq!(
+            step_states(&terminal["result"]),
+            states(&[
+                ("seed", "inherited"),
+                ("bEdit", "inherited"),
+                ("zGate", "inherited"),
+                (inspect, "succeeded"),
+                ("stop", "succeeded"),
+            ])
+        );
+        assert_eq!(fs::read_to_string(&evidence).unwrap(), "updated\nupdated\n");
+
+        let mut restored = run_command(
+            &other,
+            &[
+                "retry",
+                id,
+                "--from",
+                inspect,
+                "--execution-root",
+                new.to_str().unwrap(),
+                "--handover",
+            ],
+        );
+        restored
+            .env("PHASE", "continuation")
+            .env("EVIDENCE", &evidence)
+            .env("GATE", &gate);
+        let terminal = completed(&signed_out(restored));
+        assert_eq!(terminal["outcome"], "succeeded");
+        assert_eq!(
+            step_states(&terminal["result"]),
+            states(&[
+                ("seed", "succeeded"),
+                ("bEdit", "succeeded"),
+                ("zGate", "inherited"),
+                (inspect, "succeeded"),
+                ("stop", "succeeded"),
+            ])
+        );
+        let restored_state = read_json(&other.join("runs").join(id).join("state.json"));
+        let steps = restored_state["attempts"][1]["progress"]["steps"]
+            .as_array()
+            .unwrap();
+        let started = |id| {
+            let step = steps.iter().find(|step| step["id"] == id).unwrap();
+            time::OffsetDateTime::parse(
+                step["startedAt"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+        };
+        let edit = started("bEdit");
+        let read = started(inspect);
+        assert!(
+            edit < read,
+            "{workspace} writer started at {edit}, reader at {read}"
+        );
+        replayed.push((workspace, fs::read_to_string(&evidence).unwrap()));
+    }
+    assert_eq!(
+        replayed,
+        [
+            ("declared", "updated\nupdated\nupdated\n".to_owned()),
+            ("shared", "updated\nupdated\nupdated\n".to_owned()),
+            ("freed slot", "updated\nupdated\nupdated\n".to_owned()),
+        ]
+    );
+}
+
+// A writer that started before the selected reader and wrote after it read left the
+// retained workspace past the reader's entry. Each wait is bounded, so a replay that put
+// the writer first reads `later` instead of hanging.
+#[test]
+fn retry_rebuilds_a_workspace_whose_writer_overlapped_the_reader() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, EVIDENCE, GATE]
+steps:
+  seed:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'printf original > value']}
+  aWriter:
+    kind: cmd
+    workspace: write
+    dependsOn: [seed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$GATE/started-$PHASE"
+          waited=0
+          while test ! -e "$GATE/read-$PHASE" && test "$waited" -lt 100; do
+            sleep 0.1
+            waited=$((waited + 1))
+          done
+          printf later > value
+  zGate:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          waited=0
+          while test ! -e "$GATE/started-$PHASE" && test "$waited" -lt 100; do
+            sleep 0.1
+            waited=$((waited + 1))
+          done
+          printf open > gate
+    outputs:
+      gate: {kind: text, from: path, path: gate}
+  inspect:
+    kind: cmd
+    workspace: read
+    dependsOn: [seed]
+    inputs:
+      gate: {ref: outputs.zGate.gate}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          cat value >> "$EVIDENCE"
+          printf "\n" >> "$EVIDENCE"
+          touch "$GATE/read-$PHASE"
+  stop:
+    kind: cmd
+    workspace: none
+    dependsOn: [inspect, aWriter]
+    command: {argv: [sh, -ec, 'test "$PHASE" != initial']}
+"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    let new = root.join("execution-b");
+    let record = root.join("record");
+    let evidence = root.join("inspected");
+    let gate = root.join("gate");
+    fs::create_dir(&new).unwrap();
+    fs::create_dir(&gate).unwrap();
+
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .args(["--max-parallel", "3"])
+        .env("PHASE", "initial")
+        .env("EVIDENCE", &evidence)
+        .env("GATE", &gate);
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "stop");
+    assert_eq!(fs::read_to_string(&evidence).unwrap(), "original\n");
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+
+    for (phase, home, handover) in [("retained", &home, false), ("handover", &other, true)] {
+        let mut retry = run_command(home, &["retry", id, "--from", "inspect"]);
+        if handover {
+            retry.args(["--execution-root", new.to_str().unwrap(), "--handover"]);
+        }
+        retry
+            .env("PHASE", phase)
+            .env("EVIDENCE", &evidence)
+            .env("GATE", &gate);
+        let terminal = completed(&signed_out(retry));
+        assert_eq!(terminal["outcome"], "succeeded", "{phase}: {terminal}");
+        assert_eq!(
+            step_states(&terminal["result"]),
+            states(&[
+                ("seed", if handover { "succeeded" } else { "inherited" }),
+                ("aWriter", if handover { "succeeded" } else { "inherited" }),
+                ("zGate", "inherited"),
+                ("inspect", "succeeded"),
+                ("stop", "succeeded"),
+            ]),
+            "{phase}"
+        );
+        let read = fs::read_to_string(&evidence).unwrap();
+        assert_eq!(
+            read.lines().last(),
+            Some(if handover { "original" } else { "later" }),
+            "{phase}: {read}"
+        );
+    }
+}
+
+#[test]
+fn failed_write_retry_preserves_live_files_and_recreates_lost_files() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  build:
+    kind: cmd
+    workspace: write
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test "$PHASE" = initial; then
+            touch partial.txt
+            exit 75
+          fi
+          partial=absent
+          if test -e partial.txt; then partial=present; fi
+          printf 'plan=%s partial=%s\n' "$(cat tracked.txt)" "$partial" > "$OBSERVE"
+          test "$(cat tracked.txt)" = baseline
+"#,
+    );
+    let original = bundle.source_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home-a");
+    let record = root.join("record");
+    initialize_git_repository(original);
+    git(original, &["add", "workflow.yaml"]);
+    git(original, &["commit", "--quiet", "-m", "workflow"]);
+
+    let mut initial = run_command(&home, &["create", "--path", original.to_str().unwrap()]);
+    initial
+        .args(["--execution-root", original.to_str().unwrap()])
+        .env("PHASE", "initial");
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "build");
+    assert!(original.join("partial.txt").is_file());
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+
+    for (mode, from, handover) in [
+        ("ended", false, false),
+        ("explicit", true, false),
+        ("ended-handover", false, true),
+        ("explicit-handover", true, true),
+    ] {
+        let replay_home = root.join(format!("home-{mode}"));
+        let clean = root.join(format!("checkout-{mode}"));
+        if handover {
+            success(restore(&replay_home, &record));
+            git(
+                original,
+                &["clone", "--quiet", ".", clean.to_str().unwrap()],
+            );
+        } else {
+            // Preserve the saved run's local evidence for both no-handover legs.
+            let copy = Command::new("cp")
+                .arg("-a")
+                .arg(&home)
+                .arg(&replay_home)
+                .output()
+                .unwrap();
+            assert!(copy.status.success(), "{copy:?}");
+        }
+        let observation = root.join(format!("{mode}.log"));
+        let mut retry = run_command(&replay_home, &["retry", id]);
+        if from {
+            retry.args(["--from", "build"]);
+        }
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        } else if from {
+            retry.args(["--execution-root", original.to_str().unwrap()]);
+        }
+        retry.env("PHASE", "retry").env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        assert_eq!(
+            fs::read_to_string(observation).as_deref().ok(),
+            Some(if handover {
+                "plan=baseline partial=absent\n"
+            } else {
+                "plan=baseline partial=present\n"
+            }),
+            "{mode}: {output:?}"
+        );
+        let outcome = completed(&output);
+        assert_eq!(outcome["attemptNumber"], 2, "{mode}: {outcome}");
+        assert_eq!(outcome["outcome"], "succeeded", "{mode}: {outcome}");
+        let event = partition_event(&output);
+        let continuation = &event["continuation"];
+        assert_eq!(continuation["fromSteps"], serde_json::json!(["build"]));
+        let selected = Path::new(continuation["workspace"]["executionRoot"].as_str().unwrap());
+        if handover {
+            assert_eq!(selected, clean.canonicalize().unwrap());
+        } else {
+            assert_eq!(selected, original.canonicalize().unwrap());
+        }
+        assert!(original.join("partial.txt").is_file());
+    }
+}
+
+#[test]
+fn retry_inherits_recorded_input_when_the_old_root_is_missing() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [COUNTER, OBSERVE, PHASE]
+steps:
+  save:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'test -r revision; echo saved >> "$COUNTER"']}
+    outputs:
+      revision: {kind: text, from: path, path: revision}
+  checkout:
+    kind: cmd
+    workspace: new
+    inputs:
+      revision: {ref: outputs.save.revision}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/revision" > checked-out']}
+  verify:
+    kind: cmd
+    workspace: read
+    dependsOn: [checkout]
+    command: {argv: [sh, -ec, 'cat checked-out > "$OBSERVE"; test "$PHASE" = retry']}
+"#,
+    );
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home");
+    let other = root.join("restored");
+    let record = root.join("record");
+    let clean = root.join("clean");
+    let counter = root.join("count");
+    let observation = root.join("initial.log");
+    fs::write(original.join("revision"), "rev-1").unwrap();
+    fs::create_dir(&clean).unwrap();
+
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("COUNTER", &counter)
+        .env("OBSERVE", &observation)
+        .env("PHASE", "initial");
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(
+        terminal["result"]["primaryIssue"]["node"]["id"], "verify",
+        "{terminal}"
+    );
+    assert_eq!(fs::read(&observation).unwrap(), b"rev-1");
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+    fs::remove_dir_all(original).unwrap();
+
+    for (home, handover) in [(&home, false), (&other, true)] {
+        let observation = home.with_extension("log");
+        let mut retry = run_command(home, &["retry", id, "--from", "checkout"]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        retry
+            .env("COUNTER", &counter)
+            .env("OBSERVE", &observation)
+            .env("PHASE", "retry");
+        let output = signed_out(retry);
+        let terminal = completed(&output);
+        assert_eq!(terminal["attemptNumber"], 2);
+        assert_eq!(
+            step_states(&terminal["result"]),
+            states(&[
+                ("save", "inherited"),
+                ("checkout", "succeeded"),
+                ("verify", "succeeded"),
+            ])
+        );
+        assert_eq!(fs::read(&observation).unwrap(), b"rev-1");
+        assert_eq!(fs::read(&counter).unwrap(), b"saved\n");
+    }
+}
+
+#[test]
+fn workspace_replay_preserves_starting_hard_links() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  build:
+    kind: cmd
+    workspace: write
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$(cat b.txt)" = baseline
+          printf changed > a.txt
+          cat b.txt > "$OBSERVE"
+          test "$(cat b.txt)" = changed
+          test "$PHASE" = retry
+"#,
+    );
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home");
+    let handover_home = root.join("home-handover");
+    let record = root.join("record");
+    let supplied = root.join("supplied");
+    let clean = root.join("clean");
+
+    for checkout in [original, supplied.as_path(), clean.as_path()] {
+        fs::create_dir_all(checkout).unwrap();
+        fs::write(checkout.join("a.txt"), "baseline").unwrap();
+        fs::hard_link(checkout.join("a.txt"), checkout.join("b.txt")).unwrap();
+    }
+
+    let observation = root.join("initial.log");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial").env("OBSERVE", &observation);
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(fs::read(&observation).unwrap(), b"changed");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let id = id(&terminal);
+    let state = home.join("runs").join(id).join("state.json");
+    let before = fs::read(&state).unwrap();
+
+    success(create(&home, id, &record));
+    success(restore(&handover_home, &record));
+
+    let lost = root.join("lost");
+    fs::rename(original, &lost).unwrap();
+    let observation = root.join("refused.log");
+    let mut retry = run_command(&home, &["retry", id]);
+    retry.env("PHASE", "retry").env("OBSERVE", &observation);
+    let output = signed_out(retry);
+    let rejection: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rejection["outcome"], "rejected", "{output:?}");
+    assert_eq!(rejection["attemptNumber"], 1);
+    let diagnostic = &rejection["diagnostics"][0];
+    assert_eq!(
+        diagnostic["code"],
+        "continuation_execution_root_unavailable"
+    );
+    let error = diagnostic["message"].as_str().unwrap();
+    assert!(
+        error.contains("--execution-root") && error.contains("--handover"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert!(!observation.exists());
+
+    for (home, checkout, name) in [(&home, supplied, "local"), (&handover_home, clean, "clean")] {
+        let observation = root.join(format!("{name}.log"));
+        let mut retry = run_command(
+            home,
+            &[
+                "retry",
+                id,
+                "--execution-root",
+                checkout.to_str().unwrap(),
+                "--handover",
+            ],
+        );
+        retry.env("PHASE", "retry").env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        assert_eq!(completed(&output)["attemptNumber"], 2);
+        assert_eq!(fs::read(&observation).unwrap(), b"changed", "{output:?}");
+        assert_eq!(fs::read(checkout.join("b.txt")).unwrap(), b"changed");
+    }
+    assert_eq!(fs::read(lost.join("a.txt")).unwrap(), b"changed");
+    assert_eq!(fs::read(lost.join("b.txt")).unwrap(), b"changed");
+}
+
+// SC-HANDOVER-14
+#[test]
+fn continuation_rebuilds_the_shared_root_at_selected_entry() {
+    let finalizer = r#"
+finalizers:
+  approve:
+    kind: cmd
+    when: [failed]
+    command: {argv: [sh, -ec, 'printf approved > plan.txt']}
+"#;
+    let handler = r#"
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        command:
+          argv:
+            - sh
+            - -ec
+            - |
+              touch partial.txt
+              printf '%s' '{"schemaVersion":1,"decision":"gave_up","summary":"Stopped","reason":"Check failed"}' > "$USEFUL_RECOVERY_RESULT"
+"#;
+    for (effect, command, recovery, finalizers) in [
+        ("finalizer", "test \"$PHASE\" != initial", "", finalizer),
+        (
+            "command",
+            "if test \"$PHASE\" = initial; then touch partial.txt; exit 75; fi",
+            "",
+            "",
+        ),
+        ("handler", "test \"$PHASE\" != initial", handler, ""),
+    ] {
+        let bundle = TreeBundle::new(&format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  test:
+    kind: cmd{recovery}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test "$PHASE" != retained; then test "$(cat plan.txt)" = baseline && test ! -e partial.txt; fi
+          {command}
+          touch ran
+{finalizers}
+"#
+        ));
+        let original = bundle.execution_root();
+        let root = original.parent().unwrap();
+        let home = root.join("home-a");
+        let other = root.join("home-b");
+        let clean = root.join("execution-b");
+        let record = root.join("record");
+        fs::write(original.join("plan.txt"), "baseline").unwrap();
+        initialize_git_repository(original);
+        git(original, &["add", "plan.txt"]);
+        git(original, &["commit", "--quiet", "-m", "plan"]);
+        git(
+            original,
+            &["clone", "--quiet", ".", clean.to_str().unwrap()],
+        );
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial");
+        let failed = signed_out(initial);
+        assert_eq!(failed.status.code(), Some(1), "{effect}: {failed:?}");
+        let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "test");
+        let id = id(&terminal);
+        success(create(&home, id, &record));
+        success(restore(&other, &record));
+        let contaminated = if effect == "finalizer" {
+            "plan.txt"
+        } else {
+            "partial.txt"
+        };
+        let retained_bytes = fs::read(original.join(contaminated)).unwrap();
+        if effect == "finalizer" {
+            assert_eq!(retained_bytes, b"approved");
+        }
+
+        // The restored record has no proof of the starting checkout and the
+        // original root has changed since the requested entry.
+        let mut retained = run_command(&other, &["retry", id, "--from", "test"]);
+        retained.env("PHASE", "continuation");
+        let output = signed_out(retained);
+        assert_eq!(output.status.code(), Some(1), "{effect}: {output:?}");
+        let rejection: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rejection["attemptNumber"], 1);
+        assert_eq!(rejection["outcome"], "rejected", "{rejection}");
+        assert_eq!(
+            rejection["diagnostics"][0]["code"],
+            "continuation_execution_root_unavailable"
+        );
+        let message = rejection["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(message.contains("--execution-root") && message.contains("--handover"));
+        assert_eq!(
+            fs::read(original.join(contaminated)).unwrap(),
+            retained_bytes
+        );
+        assert!(!original.join("ran").exists());
+
+        for (home, destination) in [(&home, None), (&other, Some(clean.as_path()))] {
+            let mut retry = run_command(home, &["retry", id, "--from", "test"]);
+            if let Some(destination) = destination {
+                retry.args([
+                    "--execution-root",
+                    destination.to_str().unwrap(),
+                    "--handover",
+                ]);
+            }
+            retry.env(
+                "PHASE",
+                if destination.is_some() {
+                    "continuation"
+                } else {
+                    "retained"
+                },
+            );
+            let output = signed_out(retry);
+            let outcome = completed(&output);
+            assert_eq!(outcome["attemptNumber"], 2, "{effect}: {outcome}");
+            assert_eq!(outcome["outcome"], "succeeded", "{effect}: {outcome}");
+            let event = partition_event(&output);
+            let selected = Path::new(
+                event["continuation"]["workspace"]["executionRoot"]
+                    .as_str()
+                    .unwrap(),
+            );
+            if let Some(destination) = destination {
+                assert_eq!(selected, destination.canonicalize().unwrap());
+            } else {
+                assert_eq!(selected, original.canonicalize().unwrap());
+            }
+            assert!(selected.join("ran").is_file());
+            assert_eq!(
+                fs::read(original.join(contaminated)).unwrap(),
+                retained_bytes
+            );
+            assert!(original.join("ran").is_file());
+        }
+    }
+}
+
+#[test]
+fn root_retry_adopts_independently_repaired_child_workspace() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    for mode in ["repair", "abandoned", "separate-edited", "fan-out"] {
+        let root_definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, READY, OBSERVATION]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: {wait: repair, then: design}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#;
+        let root_definition = if mode == "fan-out" {
+            root_definition
+                .replace("steps:\n", "inputs: {parts: {kind: json}}\nsteps:\n")
+                .replace(
+                    "workflow: design.yaml",
+                    "workflow: design.yaml\n    forEach: inputs.parts",
+                )
+        } else {
+            root_definition.to_owned()
+        };
+        let bundle = TreeBundle::new(&root_definition);
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, READY]
+steps:
+  plan:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s' "$PHASE" > plan.txt
+          if test "$PHASE" = initial; then
+            printf partial > partial.txt
+            if test -n "${READY:-}"; then
+              touch "$READY"
+              while test ! -e "$READY.release"; do sleep 1; done
+            fi
+            exit 1
+          fi
+"#,
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [OBSERVATION]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test -s plan.txt
+          printf '%s\n' "$PWD" "$(cat plan.txt)" > "$OBSERVATION"
+          if test -f partial.txt; then echo partial >> "$OBSERVATION"; fi
+"#,
+        );
+        let original = bundle.execution_root();
+        let root = original.parent().unwrap();
+        let home = root.join("home");
+        let observation = root.join("observation");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("PHASE", "initial")
+            .env("OBSERVATION", &observation);
+        let (directory, leaf) = if mode == "abandoned" {
+            let ready = root.join("ready");
+            let mut live = LiveRun {
+                process: initial
+                    .env("READY", &ready)
+                    .env("USEFUL_CREDENTIALS_FILE", home.join("empty-credentials"))
+                    .process_group(0)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn_buffered()
+                    .unwrap(),
+                release: root.join("ready.release"),
+            };
+            super::poll_until(
+                "the child to write partial.txt",
+                || ready.exists(),
+                |ready| *ready,
+            );
+            let group = Pid::from_raw(i32::try_from(live.process.id()).unwrap()).unwrap();
+            kill_process_group(group, Signal::KILL).unwrap();
+            assert!(!live.output().status.success());
+            let runs = success(run(&home, &["list"]));
+            (
+                home.join("runs")
+                    .join(runs["runs"][0]["id"].as_str().unwrap()),
+                "resume",
+            )
+        } else {
+            if mode == "fan-out" {
+                initial.args(["--input-json", "parts", "[1,2]"]);
+            }
+            let waiting = completed(&signed_out(initial));
+            assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+            (
+                PathBuf::from(waiting["runDirectory"].as_str().unwrap()),
+                "retry",
+            )
+        };
+        let stage_dir = if mode == "fan-out" {
+            directory.join("children/design/000001")
+        } else {
+            directory.join("children/design")
+        };
+        let child = stage_dir.join("000001");
+        let child_arg = child.to_str().unwrap();
+        let mut repair = if mode == "abandoned" {
+            run_command(&home, &["resume", child_arg])
+        } else {
+            run_command(&home, &["retry", child_arg, "--from", "plan"])
+        };
+        repair.env("PHASE", "retry");
+        let separate = root.join("child-checkout");
+        if mode != "repair" {
+            fs::create_dir(&separate).unwrap();
+            if mode == "separate-edited" {
+                fs::write(separate.join("operator-note"), "keep").unwrap();
+            }
+            repair.args(["--execution-root", separate.to_str().unwrap()]);
+        }
+        let repaired = signed_out(repair);
+        let child_result = completed(&repaired);
+        assert_eq!(child_result["attemptNumber"], 2);
+        let child_event = partition_event(&repaired);
+        let repair_root = child_event["continuation"]["workspace"]["executionRoot"]
+            .as_str()
+            .unwrap();
+        let expected_root = if mode == "repair" {
+            original
+        } else {
+            &separate
+        };
+        assert_eq!(
+            Path::new(repair_root),
+            expected_root.canonicalize().unwrap()
+        );
+        assert_eq!(
+            fs::read(Path::new(repair_root).join("plan.txt")).unwrap(),
+            b"retry"
+        );
+        assert_eq!(
+            Path::new(repair_root).join("partial.txt").exists(),
+            mode == "repair"
+        );
+
+        if mode == "separate-edited" {
+            fs::write(Path::new(repair_root).join("plan.txt"), "edited").unwrap();
+        }
+        let mut retry = run_command(&home, &[leaf, directory.to_str().unwrap()]);
+        retry.env("OBSERVATION", &observation);
+        let output = signed_out(retry);
+        if mode == "fan-out" {
+            assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+            let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(refusal["outcome"], "rejected", "{mode}: {refusal}");
+            let diagnostic = &refusal["diagnostics"][0];
+            assert_eq!(
+                diagnostic["code"], "continuation_execution_root_unavailable",
+                "{mode}: {refusal}"
+            );
+            assert!(
+                diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--execution-root NEW --handover")
+            );
+            assert_eq!(attempt_count(&directory), 1);
+            assert_eq!(run_record(&directory)["state"], "waiting");
+            assert!(!observation.exists());
+        } else {
+            let result = completed(&output);
+            assert_eq!(result["attemptNumber"], 2);
+            assert_eq!(
+                run_record(&directory)["outcome"],
+                "landed",
+                "{mode}: {result}"
+            );
+            assert_eq!(
+                partition_event(&output)["continuation"]["workspace"]["executionRoot"],
+                repair_root
+            );
+            let expected = match mode {
+                "repair" => format!("{repair_root}\nretry\npartial\n"),
+                "separate-edited" => format!("{repair_root}\nedited\n"),
+                _ => format!("{repair_root}\nretry\n"),
+            };
+            assert_eq!(fs::read_to_string(&observation).unwrap(), expected);
+            if mode == "separate-edited" {
+                assert_eq!(fs::read(separate.join("operator-note")).unwrap(), b"keep");
+            }
+        }
+        assert_eq!(ordinals_of(&stage_dir), ["000001"]);
+        assert_eq!(attempt_count(&child), 2);
+        if mode != "repair" {
+            assert_eq!(fs::read(original.join("plan.txt")).unwrap(), b"initial");
+        }
+        assert_eq!(fs::read(original.join("partial.txt")).unwrap(), b"partial");
+    }
+}
+
+#[test]
+fn root_retry_uses_its_checkout_after_an_independent_child_retry_fails() {
+    for mode in ["live", "lost-empty-start", "lost-unsupported-start"] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [landed, failed]
+steps:
+  prepare: {kind: workflow, workflow: prepare.yaml, on: {succeeded: design, failed: exit.failed}}
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: {wait: repair, then: design}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#,
+        );
+        bundle.write_source(
+            "prepare.yaml",
+            r#"schemaVersion: 1
+steps:
+  clean: {kind: cmd, command: {argv: [rm, -f, operator.txt]}}
+"#,
+        );
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  plan:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test "$PHASE" != success; then
+            touch "$PHASE.txt"
+            exit 1
+          fi
+          printf complete > plan.txt
+"#,
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'test "$(cat plan.txt)" = complete && test ! -e standalone.txt']}
+"#,
+        );
+        let original = bundle.execution_root();
+        let home = original.parent().unwrap().join("home");
+        if mode == "lost-unsupported-start" {
+            fs::write(original.join("operator.txt"), "starting file").unwrap();
+        }
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial");
+        let waiting = completed(&signed_out(initial));
+        assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+        let directory = Path::new(waiting["runDirectory"].as_str().unwrap());
+        let child = directory.join("children/design/000001");
+        let separate = original.with_file_name("standalone-checkout");
+        fs::create_dir(&separate).unwrap();
+        let mut standalone = run_command(
+            &home,
+            &[
+                "retry",
+                child.to_str().unwrap(),
+                "--from",
+                "plan",
+                "--execution-root",
+                separate.to_str().unwrap(),
+            ],
+        );
+        standalone.env("PHASE", "standalone");
+        let failed = signed_out(standalone);
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        let child_partition = partition_event(&failed);
+        let child_root = Path::new(
+            child_partition["continuation"]["workspace"]["executionRoot"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(child_root, separate.canonicalize().unwrap());
+        assert!(child_root.join("standalone.txt").exists());
+        let failed_attempt = attempt_result(&child, 2);
+        assert_eq!(failed_attempt["outcome"], "failed");
+
+        let displaced = original.with_file_name("lost-checkout");
+        if mode != "live" {
+            fs::rename(original, &displaced).unwrap();
+        }
+        let mut retry = run_command(&home, &["retry", directory.to_str().unwrap()]);
+        retry.env("PHASE", "success");
+        let output = signed_out(retry);
+        if mode != "lost-unsupported-start" {
+            chained(&output);
+            assert_eq!(run_record(directory)["outcome"], "landed");
+            let parent_attempt = attempt_result(directory, 2);
+            let parent_root = Path::new(
+                parent_attempt["continuation"]["workspace"]["executionRoot"]
+                    .as_str()
+                    .unwrap(),
+            );
+            if mode == "live" {
+                assert_eq!(parent_root, original.canonicalize().unwrap());
+                assert_eq!(
+                    ordinals_of(&directory.join("children/design")),
+                    ["000001", "000002"]
+                );
+                assert_eq!(attempt_count(&child), 2);
+            }
+            assert_ne!(parent_root, child_root);
+            assert_eq!(parent_root.join("initial.txt").is_file(), mode == "live");
+            assert!(!parent_root.join("standalone.txt").exists());
+            assert_eq!(fs::read(parent_root.join("plan.txt")).unwrap(), b"complete");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let refusal: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!("{error}: {}", String::from_utf8_lossy(&output.stdout))
+            });
+            assert_eq!(refusal["outcome"], "rejected", "{refusal}");
+            assert_eq!(
+                refusal["diagnostics"][0]["code"], "continuation_execution_root_unavailable",
+                "{refusal}"
+            );
+            assert!(
+                refusal["diagnostics"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--execution-root NEW --handover")
+            );
+            assert_eq!(attempt_count(directory), 1);
+            assert_eq!(attempt_count(&child), 2);
+            assert_eq!(run_record(directory)["state"], "waiting");
+        }
+        assert_eq!(attempt_result(&child, 2), failed_attempt);
+        let initial_checkout = if mode == "live" { original } else { &displaced };
+        assert!(initial_checkout.join("initial.txt").is_file());
+        assert!(child_root.join("standalone.txt").exists());
+    }
+}
+
+#[test]
+fn retry_keeps_the_workspace_of_a_continued_or_adopted_stage() {
+    for mode in ["continued", "adopted"] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, STOP, OBSERVATION]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: {wait: repair, then: design}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: design}}
+"#,
+        );
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, STOP, OBSERVATION]
+steps:
+  plan:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -e plan.txt; then echo present; else echo absent; fi >> "$OBSERVATION"
+          printf planned > plan.txt
+          if test "$PHASE" = initial && test "$STOP" = plan; then
+            printf partial > partial.txt
+            exit 1
+          fi
+  verify:
+    kind: cmd
+    workspace: read
+    dependsOn: [plan]
+    command: {argv: [sh, -ec, 'test "$PHASE" != initial']}
+"#,
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'test "$(cat plan.txt)" = planned && test "$PHASE" = final']}
+"#,
+        );
+        let original = bundle.execution_root();
+        let root = original.parent().unwrap();
+        let home = root.join("home");
+        let observation = root.join("observation");
+        let stop = if mode == "adopted" { "plan" } else { "verify" };
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("PHASE", "initial")
+            .env("STOP", stop)
+            .env("OBSERVATION", &observation);
+        let waiting = completed(&signed_out(initial));
+        assert_eq!(waiting["wait"]["step"][0], "design", "{mode}: {waiting}");
+        let directory = PathBuf::from(waiting["runDirectory"].as_str().unwrap());
+        let retry = |target: &Path, phase: &str| {
+            let mut retry = run_command(&home, &["retry", target.to_str().unwrap()]);
+            retry
+                .env("PHASE", phase)
+                .env("STOP", stop)
+                .env("OBSERVATION", &observation);
+            signed_out(retry)
+        };
+        if mode == "adopted" {
+            // Independently continue the child whose work the parent will adopt.
+            let repaired = retry(&directory.join("children/design/000001"), "retry");
+            assert_eq!(completed(&repaired)["outcome"], "succeeded", "{mode}");
+        }
+        // The stage settles from its recorded child, and the next stage sends the run back.
+        let returned = chained(&retry(&directory, "retry"));
+        let returned = returned.last().unwrap();
+        assert_eq!(returned["wait"]["step"][0], "build", "{mode}: {returned}");
+        assert_eq!(ordinals_of(&directory.join("children/design")), ["000001"]);
+
+        let landed = retry(&directory, "final");
+        chained(&landed);
+        assert_eq!(run_record(&directory)["outcome"], "landed", "{mode}");
+        // Later visits see the partial write in the same checkout.
+        let entries = fs::read_to_string(&observation).unwrap();
+        let expected = if mode == "adopted" {
+            vec!["absent", "present", "present"]
+        } else {
+            vec!["absent", "present"]
+        };
+        assert_eq!(entries.lines().collect::<Vec<_>>(), expected, "{mode}");
+    }
+}
+
+#[test]
+fn repair_wait_handover_preserves_the_failed_child_publication() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt.txt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt.txt}
+  check:
+    kind: cmd
+    workspace: read
+    inputs:
+      receipt: {ref: outputs.publish.receipt}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s %s\n' "$(cat plan.txt)" "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" > "$OBSERVE"
+          test "$PHASE" = retry
+"#,
+    );
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    let clean = root.join("execution-b");
+    let record = root.join("record");
+    let publications = root.join("publications");
+    let observation = root.join("observation");
+    fs::create_dir(&clean).unwrap();
+    for entry in [original, clean.as_path()] {
+        fs::write(entry.join("plan.txt"), "baseline").unwrap();
+    }
+
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("PUBLICATIONS", &publications)
+        .env("OBSERVE", &observation);
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(
+        fs::read_to_string(&observation).unwrap(),
+        "baseline receipt-1\n"
+    );
+    let id = id(&waiting);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+
+    let replaced = root.join("home-c");
+    let replacement_root = root.join("execution-c");
+    fs::create_dir(&replacement_root).unwrap();
+    fs::write(replacement_root.join("plan.txt"), "baseline").unwrap();
+    success(restore(&replaced, &record));
+    let definition = bundle.source_root().join("workflow.yaml");
+    for (home, flags) in [
+        (&home, vec![]),
+        (
+            &other,
+            vec!["--execution-root", clean.to_str().unwrap(), "--handover"],
+        ),
+        (
+            &replaced,
+            vec![
+                "--execution-root",
+                replacement_root.to_str().unwrap(),
+                "--handover",
+                "--workflow",
+                definition.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        retry
+            .args(flags)
+            .env("PHASE", "retry")
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        assert_eq!(completed(&output)["outcome"], "succeeded", "{output:?}");
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "baseline receipt-1\n",
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\n",
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn repair_wait_replays_completed_child_writes_without_republishing() {
+    // SC-HANDOVER-16
+    #[derive(Clone, Copy, Debug)]
+    enum FinalizerOwner {
+        Leaf,
+        Descendant,
+        Edge,
+    }
+    let finalizer = r#"finalizers:
+  materialize:
+    kind: cmd
+    workspace: write
+    when: [succeeded]
+    inputs:
+      receipt: {ref: outputs.publish.receipt}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" > plan.txt']}
+"#;
+    let view_schema = workflow_view_schema();
+    for (workspace, owner) in [
+        ("read", FinalizerOwner::Leaf),
+        ("write", FinalizerOwner::Leaf),
+        ("write", FinalizerOwner::Descendant),
+        ("write", FinalizerOwner::Edge),
+    ] {
+        let nested = !matches!(owner, FinalizerOwner::Leaf);
+        let edge_finalizer = matches!(owner, FinalizerOwner::Edge);
+        let design_outcome = if edge_finalizer {
+            "published"
+        } else {
+            "succeeded"
+        };
+        let bundle = TreeBundle::new(&format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, READS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {{{design_outcome}: stamp, failed: exit.failed}}
+  stamp:
+    kind: workflow
+    workflow: stamp.yaml
+    inputs: {{receipt: {{ref: outputs.design.receipt}}}}
+    on: {{succeeded: build, failed: exit.failed}}
+  build: {{kind: workflow, workflow: build.yaml, on: {{succeeded: exit.landed, failed: {{wait: repair, then: build}}}}}}
+"#,
+        ));
+        if edge_finalizer {
+            bundle.write_source(
+                "design.yaml",
+                &format!(
+                    r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+outcomes: [published, failed]
+steps:
+  publish: {{kind: workflow, workflow: publish.yaml, on: {{succeeded: exit.published, failed: unused}}}}
+  unused: {{kind: workflow, workflow: publish.yaml, on: {{succeeded: exit.published, failed: exit.failed}}}}
+exports:
+  receipt: {{ref: outputs.publish.receipt}}
+{finalizer}"#,
+                ),
+            );
+        } else if nested {
+            bundle.write_source(
+                "design.yaml",
+                r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  publish: {kind: workflow, workflow: publish.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+exports:
+  receipt: {ref: outputs.publish.receipt}
+"#,
+            );
+        }
+        let mut publish = r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$COUNTER"
+          printf 'receipt-%s' "$(wc -l < "$COUNTER" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+exports:
+  receipt: {ref: outputs.publish.receipt}
+"#
+        .to_owned();
+        if !edge_finalizer {
+            publish.push_str(finalizer);
+        }
+        bundle.write_source(
+            if nested {
+                "publish.yaml"
+            } else {
+                "design.yaml"
+            },
+            &publish,
+        );
+        bundle.write_source(
+            "stamp.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [READS]
+inputs: {receipt: {kind: text}}
+steps:
+  inspect:
+    kind: cmd
+    workspace: read
+    inputs: {expected: {ref: inputs.receipt}}
+    command: {argv: [sh, -ec, 'echo inspected >> "$READS"; cmp plan.txt "$USEFUL_STEP_INPUTS/values/expected"']}
+    outputs:
+      receipt: {kind: text, from: path, path: plan.txt}
+  stamp:
+    kind: cmd
+    workspace: write
+    inputs: {receipt: {ref: outputs.inspect.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" > stamped.txt']}
+"#,
+        );
+        let partial_write = if workspace == "write" {
+            "touch partial.txt"
+        } else {
+            ":"
+        };
+        bundle.write_source(
+            "build.yaml",
+            &format!(
+                r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check:
+    kind: cmd
+    workspace: {workspace}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test ! -e partial.txt
+          cmp plan.txt stamped.txt
+          cat plan.txt > "$OBSERVE"
+          if test "$PHASE" = initial; then
+            {partial_write}
+            exit 75
+          fi
+"#,
+            ),
+        );
+        let original = bundle.execution_root();
+        let home = original.with_file_name("home-a");
+        let restored = original.with_file_name("home-b");
+        let clean = original.with_file_name("execution-b");
+        let record = original.with_file_name("record");
+        let counter = original.with_file_name("publications");
+        let reads = original.with_file_name("reads");
+        let observation = original.with_file_name("observation");
+        fs::create_dir(&clean).unwrap();
+
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("PHASE", "initial")
+            .env("COUNTER", &counter)
+            .env("READS", &reads)
+            .env("OBSERVE", &observation);
+        let waiting = completed(&signed_out(initial));
+        assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+        assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+        assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1");
+        assert_eq!(original.join("partial.txt").exists(), workspace == "write");
+        let id = id(&waiting);
+        success(create(&home, id, &record));
+        success(restore(&restored, &record));
+        let lost = original.with_file_name("lost-checkout");
+        if workspace == "write" {
+            fs::rename(original, &lost).unwrap();
+        }
+        let mut inspection_count = 1;
+
+        for (home, handover) in [(&home, false), (&restored, true)] {
+            fs::remove_file(&observation).unwrap();
+            let mut retry = run_command(home, &["retry", id]);
+            if handover {
+                retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+            }
+            retry
+                .env("PHASE", "retry")
+                .env("COUNTER", &counter)
+                .env("READS", &reads)
+                .env("OBSERVE", &observation);
+            let output = signed_out(retry);
+            chained(&output);
+            let run_directory = home.join("runs").join(id);
+            assert_eq!(
+                run_record(&run_directory)["outcome"],
+                "landed",
+                "{owner:?}, {workspace}, handover={handover}: {output:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&observation).unwrap(),
+                "receipt-1",
+                "{owner:?}, {workspace}, handover={handover}"
+            );
+            assert_eq!(
+                fs::read_to_string(&counter).unwrap(),
+                "published\n",
+                "{owner:?}, {workspace}, handover={handover}"
+            );
+            let rebuilt = handover || workspace == "write";
+            if rebuilt {
+                inspection_count += 1;
+            }
+            assert_eq!(
+                fs::read_to_string(&reads).unwrap(),
+                "inspected\n".repeat(inspection_count),
+                "{owner:?}, {workspace}, handover={handover}"
+            );
+            let children = run_directory.join("children/design");
+            assert_eq!(ordinals_of(&children), ["000001"]);
+            let mut child = children.join("000001");
+            if nested {
+                assert_eq!(attempt_count(&child), if rebuilt { 2 } else { 1 });
+                let nested = child.join("children/publish");
+                assert_eq!(ordinals_of(&nested), ["000001"]);
+                let descendant = nested.join("000001");
+                if edge_finalizer {
+                    assert_eq!(attempt_count(&descendant), 1);
+                    assert!(!child.join("children/unused").exists());
+                    assert_eq!(run_record(&child)["outcome"], "published");
+                } else {
+                    child = descendant;
+                }
+            }
+            let status = status_document(&child);
+            assert_eq!(
+                status["state"]["attempts"].as_array().unwrap().len(),
+                if rebuilt { 2 } else { 1 }
+            );
+            if rebuilt {
+                let partition = &status["state"]["attempts"][1]["continuation"];
+                assert_eq!(partition["inheritedSteps"][0]["id"], "publish");
+                assert_eq!(partition["fromSteps"], serde_json::json!([]));
+                let expected = if edge_finalizer {
+                    let steps = status["state"]["attempts"][1]["progress"]["steps"]
+                        .as_array()
+                        .unwrap();
+                    let unused = steps.iter().find(|step| step["id"] == "unused").unwrap();
+                    assert_eq!(unused["state"], "not_run");
+                    assert_eq!(unused["detail"]["code"], "not_reached");
+                    serde_json::json!(["unused"])
+                } else {
+                    serde_json::json!([])
+                };
+                assert_eq!(partition["reexecutedSteps"], expected);
+                let view = success(run(home, &["view", child.to_str().unwrap()]));
+                assert!(view_schema.is_valid(&view), "{view}");
+                assert_eq!(view["result"]["continuation"], *partition);
+            }
+            assert_eq!(
+                ordinals_of(&run_directory.join("children/build")),
+                ["000001"]
+            );
+
+            let partition = partition_event(&output);
+            let continuation = &partition["continuation"];
+            let selected = Path::new(continuation["workspace"]["executionRoot"].as_str().unwrap());
+            if handover {
+                assert_eq!(selected, clean.canonicalize().unwrap());
+            } else if workspace == "write" {
+                assert!(lost.join("partial.txt").is_file());
+                assert!(!selected.join("partial.txt").exists());
+            } else {
+                assert_eq!(selected, original.canonicalize().unwrap());
+            }
+            assert_eq!(
+                fs::read_to_string(selected.join("plan.txt")).unwrap(),
+                "receipt-1"
+            );
+            assert_eq!(
+                fs::read_to_string(selected.join("stamped.txt")).unwrap(),
+                "receipt-1"
+            );
+        }
+    }
+}
+
+#[test]
+fn repair_wait_replays_each_completed_stage_visit_without_republishing() {
+    for nested in [false, true] {
+        let after_loop = if nested { "exit.succeeded" } else { "build" };
+        let design_steps = format!(
+            r#"
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {{succeeded: repeat, failed: exit.failed}}
+  repeat:
+    kind: workflow
+    workflow: repeat.yaml
+    on: {{succeeded: {{then: design, limit: 1, else: {after_loop}}}, failed: exit.failed}}
+"#,
+        );
+        let root_design = if nested {
+            r#"
+  designLoop:
+    kind: workflow
+    workflow: design-loop.yaml
+    on: {succeeded: build, failed: exit.failed}
+"#
+        } else {
+            &design_steps
+        };
+        let bundle = TreeBundle::new(&format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:{root_design}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {{succeeded: exit.landed, failed: {{wait: repair, then: build}}}}
+"#,
+        ));
+        if nested {
+            bundle.write_source(
+                "design-loop.yaml",
+                &format!(
+                    "schemaVersion: 1\nenvironmentPassthrough: [PUBLICATIONS]\nsteps:{design_steps}"
+                ),
+            );
+        }
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+finalizers:
+  materialize:
+    kind: cmd
+    workspace: write
+    when: [succeeded]
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" >> plan.txt']}
+"#,
+        );
+        bundle.write_source(
+            "repeat.yaml",
+            r#"schemaVersion: 1
+steps:
+  complete: {kind: cmd, workspace: none, command: {argv: ["true"]}}
+"#,
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          paste -sd ' ' plan.txt > "$OBSERVE"
+          test "$PHASE" = retry
+"#,
+        );
+        let original = bundle.execution_root();
+        let home = original.with_file_name("home-a");
+        let restored = original.with_file_name("home-b");
+        let clean = original.with_file_name("execution-b");
+        let record = original.with_file_name("record");
+        let publications = original.with_file_name("publications");
+        let observation = original.with_file_name("observation");
+        fs::create_dir(&clean).unwrap();
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("PHASE", "initial")
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let waiting_output = signed_out(initial);
+        let results = chained(&waiting_output);
+        let waiting = results.last().unwrap();
+        assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+        assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "receipt-1 receipt-2\n"
+        );
+        let id = id(waiting);
+        success(create(&home, id, &record));
+        success(restore(&restored, &record));
+
+        for (home, handover) in [(&home, false), (&restored, true)] {
+            fs::remove_file(&observation).unwrap();
+            let mut retry = run_command(home, &["retry", id]);
+            if handover {
+                retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+            }
+            retry
+                .env("PHASE", "retry")
+                .env("PUBLICATIONS", &publications)
+                .env("OBSERVE", &observation);
+            let output = signed_out(retry);
+            chained(&output);
+            assert_eq!(
+                run_record(&home.join("runs").join(id))["outcome"],
+                "landed",
+                "{output:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&observation).unwrap(),
+                "receipt-1 receipt-2\n",
+                "nested={nested}, handover={handover}"
+            );
+            assert_eq!(
+                fs::read_to_string(&publications).unwrap(),
+                "published\npublished\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn repair_wait_on_a_revisited_stage_keeps_each_visit_publication() {
+    check_revisited_stage_publications(&[], "receipt-1 receipt-2\n", 2);
+}
+
+#[test]
+fn explicit_retry_on_a_revisited_stage_repeats_only_the_selected_visit() {
+    check_revisited_stage_publications(&["--from", "design"], "receipt-1 receipt-3\n", 3);
+}
+
+fn check_revisited_stage_publications(
+    selection: &[&str],
+    expected_plan: &str,
+    expected_count: usize,
+) {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on:
+      succeeded: {then: design, limit: 1, else: exit.landed}
+      failed: {wait: repair, then: design}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [publish]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -f plan.txt; then
+            test "$PHASE" = retry
+          fi
+finalizers:
+  materialize:
+    kind: cmd
+    workspace: write
+    when: [succeeded]
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          cat "$USEFUL_STEP_INPUTS/values/receipt" >> plan.txt
+          paste -sd ' ' plan.txt > "$OBSERVE"
+"#,
+    );
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let restored = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let record = original.with_file_name("record");
+    let publications = original.with_file_name("publications");
+    let observation = original.with_file_name("observation");
+    fs::create_dir(&clean).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("PUBLICATIONS", &publications)
+        .env("OBSERVE", &observation);
+    let waiting_output = signed_out(initial);
+    let results = chained(&waiting_output);
+    let waiting = results.last().unwrap();
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["design"]));
+    assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1\n");
+    let publications_before_retry = fs::read_to_string(&publications).unwrap();
+    assert_eq!(publications_before_retry, "published\npublished\n");
+    let id = id(waiting);
+    success(create(&home, id, &record));
+    success(restore(&restored, &record));
+
+    for (home, handover) in [(&home, false), (&restored, true)] {
+        fs::remove_file(&observation).unwrap();
+        fs::write(&publications, &publications_before_retry).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        retry.args(selection);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        retry
+            .env("PHASE", "retry")
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        chained(&output);
+        assert_eq!(
+            run_record(&home.join("runs").join(id))["outcome"],
+            "landed",
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            expected_plan,
+            "handover={handover}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap().lines().count(),
+            expected_count,
+            "handover={handover}"
+        );
+    }
+}
+
+#[test]
+fn plain_retry_rebuilds_from_the_commit_used_by_the_last_full_retry() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [READY, OBSERVE]
+steps:
+  check:
+    kind: cmd
+    workspace: write
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          cat tracked.txt >> "$OBSERVE"
+          test -e "$READY"
+          touch partial
+          test "$(cat tracked.txt)" = baseline
+"#,
+    );
+    let checkout = bundle.execution_root();
+    initialize_git_repository(checkout);
+    let home = checkout.with_file_name("home");
+    let ready = checkout.with_file_name("ready");
+    let observation = checkout.with_file_name("observed");
+    let execute = |mut command: Command| {
+        command.env("READY", &ready).env("OBSERVE", &observation);
+        signed_out(command)
+    };
+    let first = execute(path_command(&bundle, &home));
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let id = id(&first);
+
+    fs::write(checkout.join("tracked.txt"), "broken\n").unwrap();
+    git(checkout, &["commit", "-qam", "broken revision"]);
+    fs::write(&ready, "").unwrap();
+    let full = execute(run_command(&home, &["retry", id, "--all"]));
+    assert_eq!(full.status.code(), Some(1), "{full:?}");
+    let retry = execute(run_command(&home, &["retry", id]));
+    assert_eq!(
+        fs::read_to_string(observation).unwrap(),
+        "baseline\nbroken\nbroken\n",
+        "{retry:?}"
+    );
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+}
+
+#[test]
+fn retry_of_a_read_step_keeps_its_recovery_write_only_on_the_live_checkout() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+steps:
+  setup:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'echo unapproved > decision']}
+  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [setup]
+    command: {argv: [sh, -ec, 'test "$(cat decision)" = approved']}
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        command:
+          argv:
+            - sh
+            - -ec
+            - |
+              echo approved > decision
+              echo '{"schemaVersion":1,"decision":"gave_up","summary":"Stopped","reason":"Check failed"}' > "$USEFUL_RECOVERY_RESULT"
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home");
+    let fresh_home = home.with_file_name("fresh-home");
+    let fresh_root = home.with_file_name("fresh-root");
+    fs::create_dir(&fresh_root).unwrap();
+    let record = home.with_file_name("record");
+    let failed = signed_out(path_command(&bundle, &home));
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+    success(restore(&fresh_home, &record));
+    let local = completed(&run(&home, &["retry", id]));
+    assert_eq!(local["outcome"], "succeeded");
+    let handover = run(
+        &fresh_home,
+        &[
+            "retry",
+            id,
+            "--handover",
+            "--execution-root",
+            fresh_root.to_str().unwrap(),
+        ],
+    );
+    let terminal: Value = serde_json::from_slice(&handover.stdout).unwrap();
+    assert_eq!(terminal["outcome"], "failed", "{handover:?}");
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "check");
+    assert_eq!(handover.status.code(), Some(1), "{handover:?}");
+}
+
+#[test]
+fn repair_handover_after_retry_all_uses_only_the_restarted_walk() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  setup:
+    kind: workflow
+    workflow: setup.yaml
+    on: {succeeded: build, failed: exit.failed}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+finalizers:
+  verify: {kind: cmd, workspace: none, when: [succeeded], command: {argv: [sh, -ec, 'test "$PHASE" != initial']}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs: {receipt: {kind: text, from: path, path: receipt}}
+  writePlan:
+    kind: cmd
+    workspace: write
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" > plan.txt']}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check: {kind: cmd, workspace: read, command: {argv: [sh, -ec, 'cat plan.txt > "$OBSERVE"; test "$PHASE" = initial']}}
+"#,
+    );
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let restored = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let record = original.with_file_name("record");
+    let publications = original.with_file_name("publications");
+    let observation = original.with_file_name("observation");
+    let execute = |mut command: Command, phase: &str| {
+        command
+            .env("PHASE", phase)
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        signed_out(command)
+    };
+    let first = execute(path_command(&bundle, &home), "initial");
+    let terminal: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(terminal["outcome"], "failed", "{first:?}");
+    assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1\n");
+    let id = id(&terminal);
+    let restart = execute(run_command(&home, &["retry", id, "--all"]), "restarted");
+    let assert_waiting_on_build = |output: &Output| {
+        let documents = chained(output);
+        let last = documents.last().unwrap();
+        assert_eq!(last["outcome"], "waiting", "{last}");
+        assert_eq!(last["wait"]["kind"], "repair");
+        assert_eq!(last["wait"]["step"], serde_json::json!(["build"]));
+        assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-2\n");
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\npublished\n"
+        );
+    };
+    assert_waiting_on_build(&restart);
+    success(create(&home, id, &record));
+    success(restore(&restored, &record));
+    fs::create_dir(&clean).unwrap();
+
+    for (home, handover) in [(&home, false), (&restored, true)] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        assert_waiting_on_build(&execute(retry, "restarted"));
+        assert_eq!(run_record(&home.join("runs").join(id))["state"], "waiting");
+    }
+}
+
+#[test]
+fn repair_wait_replays_a_failed_stage_finalizer_without_republishing() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, CHECKS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: exit.landed, failed: build}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, CHECKS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+  check:
+    kind: cmd
+    workspace: none
+    dependsOn: [publish]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo checked >> "$CHECKS"
+          test "$PHASE" = retry
+finalizers:
+  materialize:
+    kind: cmd
+    workspace: write
+    when: [failed]
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" > plan.txt']}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          cat plan.txt > "$OBSERVE"
+          test "$PHASE" = retry
+"#,
+    );
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let restored = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let record = original.with_file_name("record");
+    let publications = original.with_file_name("publications");
+    let checks = original.with_file_name("checks");
+    let observation = original.with_file_name("observation");
+    fs::create_dir(&clean).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("PUBLICATIONS", &publications)
+        .env("CHECKS", &checks)
+        .env("OBSERVE", &observation);
+    let waiting_output = signed_out(initial);
+    let results = chained(&waiting_output);
+    let waiting = results.last().unwrap();
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+    assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1\n");
+    let id = id(waiting);
+    success(create(&home, id, &record));
+    success(restore(&restored, &record));
+
+    for (home, handover) in [(&home, false), (&restored, true)] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        retry
+            .env("PHASE", "retry")
+            .env("PUBLICATIONS", &publications)
+            .env("CHECKS", &checks)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        chained(&output);
+        let directory = home.join("runs").join(id);
+        assert_eq!(run_record(&directory)["outcome"], "landed", "{output:?}");
+        assert_eq!(
+            fs::read_to_string(&checks).unwrap(),
+            "checked\n",
+            "handover={handover} {output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "receipt-1\n",
+            "handover={handover} {output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\n",
+            "handover={handover} {output:?}"
+        );
+        if handover {
+            let child = directory.join("children/design/000001");
+            let archived = success(run(home, &["view", child.to_str().unwrap()]));
+            assert_eq!(archived["result"]["outcome"], "failed");
+            assert_eq!(archived["result"]["finalization"]["trigger"], "failed");
+            let check = archived["result"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["id"] == "check")
+                .unwrap();
+            assert_eq!(check["state"], "failed");
+            assert!(check.get("startedAt").is_none(), "{check}");
+        }
+    }
+}
+
+#[test]
+fn repair_wait_handover_continues_a_stage_the_operator_entered_again() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  design:
+    kind: workflow
+    workflow: design.yaml
+    on: {succeeded: build, failed: {wait: repair, then: design}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [publish]
+    command: {argv: [sh, -ec, 'test "$PHASE" != design-fails']}
+finalizers:
+  materialize:
+    kind: cmd
+    workspace: write
+    when: [succeeded]
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" > plan.txt']}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          cat plan.txt > "$OBSERVE"
+          test "$PHASE" = retry
+"#,
+    );
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let restored = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let record = original.with_file_name("record");
+    let publications = original.with_file_name("publications");
+    let observation = original.with_file_name("observation");
+    fs::create_dir(&clean).unwrap();
+    let environment = |command: &mut Command, phase: &str| {
+        command
+            .env("PHASE", phase)
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+    };
+    let waiting_at = |output: &Output, step: &str| {
+        let results = chained(output);
+        let waiting = results.last().unwrap();
+        assert_eq!(waiting["wait"]["kind"], "repair", "{output:?}");
+        assert_eq!(waiting["wait"]["step"], serde_json::json!([step]));
+        id(waiting).to_owned()
+    };
+    let mut initial = path_command(&bundle, &home);
+    environment(&mut initial, "initial");
+    let id = waiting_at(&signed_out(initial), "build");
+    assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1\n");
+
+    // The operator runs the completed stage again, and this time it fails.
+    let mut again = run_command(&home, &["retry", &id, "--from", "design"]);
+    environment(&mut again, "design-fails");
+    waiting_at(&signed_out(again), "design");
+    success(create(&home, &id, &record));
+    success(restore(&restored, &record));
+
+    for (home, handover) in [(&home, false), (&restored, true)] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", &id]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        environment(&mut retry, "retry");
+        let output = signed_out(retry);
+        chained(&output);
+        assert_eq!(
+            run_record(&home.join("runs").join(&id))["outcome"],
+            "landed",
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "receipt-2\n",
+            "handover={handover}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\npublished\n",
+            "handover={handover}"
+        );
+    }
+}
+
+#[test]
+fn repair_wait_handover_keeps_the_reentered_stages_receipt() {
+    for rebuild_entry in [false, true] {
+        check_reentered_stage_receipt(rebuild_entry);
+    }
+}
+
+fn check_reentered_stage_receipt(rebuild_entry: bool) {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [READY, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  setup:
+    kind: workflow
+    workflow: setup.yaml
+    on: {succeeded: announce, failed: exit.failed}
+  announce:
+    kind: workflow
+    workflow: announce.yaml
+    on: {succeeded: build, failed: exit.failed}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    inputs: {receipt: {ref: outputs.announce.receipt}}
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+steps:
+  write: {kind: cmd, command: {argv: [sh, -ec, 'printf approved > plan.txt']}}
+"#,
+    );
+    bundle.write_source(
+        "announce.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+exports: {receipt: {ref: outputs.publish.receipt}}
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [READY, OBSERVE]
+inputs: {receipt: {kind: text}}
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    inputs: {receipt: {ref: inputs.receipt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s %s\n' "$(cat plan.txt)" "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" > "$OBSERVE"
+          test "$READY" = yes
+"#,
+    );
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let restored = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let reentry = original.with_file_name("execution-reentry");
+    let record = original.with_file_name("record");
+    let publications = original.with_file_name("publications");
+    let observation = original.with_file_name("observation");
+    fs::create_dir(&clean).unwrap();
+    let execute = |mut command: Command, ready: &str| {
+        command
+            .env("READY", ready)
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        signed_out(command)
+    };
+    let check_wait = |output: Output, expected: &str| {
+        let results = chained(&output);
+        let waiting = results.last().unwrap();
+        assert_eq!(waiting["wait"]["kind"], "repair", "{output:?}");
+        assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+        assert_eq!(fs::read_to_string(&observation).unwrap(), expected);
+        id(waiting).to_owned()
+    };
+    let id = check_wait(
+        execute(path_command(&bundle, &home), "no"),
+        "approved receipt-1\n",
+    );
+    let mut retry = run_command(&home, &["retry", &id, "--from", "announce"]);
+    if rebuild_entry {
+        fs::create_dir(&reentry).unwrap();
+        retry.args(["--execution-root", reentry.to_str().unwrap(), "--handover"]);
+    }
+    let reentered = execute(retry, "no");
+    if rebuild_entry {
+        assert_eq!(
+            partition_event(&reentered)["continuation"]["fromSteps"],
+            serde_json::json!(["setup"])
+        );
+    }
+    check_wait(reentered, "approved receipt-2\n");
+    success(create(&home, &id, &record));
+    success(restore(&restored, &record));
+
+    for (home, handover) in [(&home, false), (&restored, true)] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", &id]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        let output = execute(retry, "yes");
+        chained(&output);
+        assert_eq!(
+            run_record(&home.join("runs").join(&id))["outcome"],
+            "landed",
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "approved receipt-2\n",
+            "handover={handover}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\npublished\n",
+            "handover={handover}"
+        );
+    }
+}
+
+#[test]
+fn carried_repair_wait_reuses_completed_nested_publication() {
+    carried_wait_reuses_completed_nested_publication(
+        "repair",
+        "{succeeded: exit.succeeded, failed: {wait: repair, then: build}}",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+inputs: {receipt: {kind: text}}
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    inputs: {receipt: {ref: inputs.receipt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s %s\n' "$(cat plan.txt)" "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" > "$OBSERVE"
+          test "$PHASE" = retry
+"#,
+    );
+}
+
+// The failed stage leaves a file behind, so the retry in place rebuilds its entry too.
+#[test]
+fn carried_host_wait_reuses_completed_nested_publication() {
+    carried_wait_reuses_completed_nested_publication(
+        "host",
+        "{succeeded: exit.succeeded, failed: exit.failed, \
+         host_failed: {wait: host, then: build, limit: 2, else: exit.failed}}",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+outcomes: [succeeded, failed, host_failed]
+outcome: {from: outputs.check.verdict, onFailure: failed, onInfrastructure: host_failed}
+inputs: {receipt: {kind: text}}
+steps:
+  check:
+    kind: cmd
+    infrastructureExitCodes: [71]
+    inputs: {receipt: {ref: inputs.receipt}}
+    outputs: {verdict: {kind: text, from: path, path: verdict.txt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s %s\n' "$(cat plan.txt)" "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" > "$OBSERVE"
+          touch partial
+          test "$PHASE" = retry || exit 71
+          printf succeeded > verdict.txt
+"#,
+    );
+}
+
+/// One saved run whose nested `build` stage enters a wait of `kind` that the root carries,
+/// retried in place and by clean handover: each retry reads the first publication's receipt
+/// and nothing publishes again.
+fn carried_wait_reuses_completed_nested_publication(kind: &str, build_edges: &str, build: &str) {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  stage: {kind: workflow, workflow: stage.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "stage.yaml",
+        &format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+steps:
+  setup: {{kind: workflow, workflow: setup.yaml, on: {{succeeded: announce, failed: exit.failed}}}}
+  announce: {{kind: workflow, workflow: announce.yaml, on: {{succeeded: build, failed: exit.failed}}}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    inputs: {{receipt: {{ref: outputs.announce.receipt}}}}
+    on: {build_edges}
+"#
+        ),
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+steps:
+  write: {kind: cmd, workspace: write, command: {argv: [sh, -ec, 'printf approved > plan.txt']}}
+"#,
+    );
+    bundle.write_source(
+        "announce.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+exports:
+  receipt: {ref: outputs.publish.receipt}
+"#,
+    );
+    bundle.write_source("build.yaml", build);
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let restored = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let record = original.with_file_name("record");
+    let publications = original.with_file_name("publications");
+    let observation = original.with_file_name("observation");
+    fs::create_dir(&clean).unwrap();
+
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("PUBLICATIONS", &publications)
+        .env("OBSERVE", &observation);
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], kind, "{waiting}");
+    assert_eq!(
+        waiting["wait"]["step"],
+        serde_json::json!(["stage", "build"])
+    );
+    assert_eq!(
+        fs::read_to_string(&observation).unwrap(),
+        "approved receipt-1\n"
+    );
+    let id = id(&waiting);
+    success(create(&home, id, &record));
+    success(restore(&restored, &record));
+
+    for (home, handover) in [(&home, false), (&restored, true)] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        retry
+            .env("PHASE", "retry")
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        chained(&output);
+        assert_eq!(
+            run_record(&home.join("runs").join(id))["outcome"],
+            "landed",
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "approved receipt-1\n",
+            "handover={handover}"
+        );
+        assert_eq!(fs::read_to_string(&publications).unwrap(), "published\n");
+    }
+    assert_eq!(
+        fs::read_to_string(clean.join("plan.txt")).unwrap(),
+        "approved"
+    );
+}
+
+#[test]
+fn repair_wait_reuses_completed_stage_without_shared_writes() {
+    let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  setup:
+    kind: workflow
+    workflow: setup.yaml
+    on: {succeeded: announce, failed: exit.failed}
+  announce:
+    kind: workflow
+    workflow: announce.yaml
+    on: {succeeded: build, failed: exit.failed}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    inputs: {receipt: {ref: outputs.announce.receipt}}
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#;
+    let bundle = TreeBundle::new(definition);
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+steps:
+  write: {kind: cmd, command: {argv: [sh, -ec, 'printf approved > plan.txt']}}
+  independent: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'echo setup >> "$PUBLICATIONS.setup"']}}
+"#,
+    );
+    bundle.write_source(
+        "announce.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+exports:
+  receipt: {ref: outputs.publish.receipt}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+inputs: {receipt: {kind: text}}
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    inputs: {receipt: {ref: inputs.receipt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s %s\n' "$(cat plan.txt)" "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" > "$OBSERVE"
+          test "$PHASE" = land
+"#,
+    );
+    // Replacing the workflow can change a sibling while keeping the published child.
+    let replacement = definition
+        .replace("workflow: setup.yaml", "workflow: revised-setup.yaml")
+        .replace(
+            "[PHASE, PUBLICATIONS, OBSERVE]",
+            "[PHASE, PUBLICATIONS, OBSERVE, SETUP_ONLY]",
+        );
+    let setup = fs::read_to_string(bundle.source_root().join("setup.yaml")).unwrap();
+    bundle.write_source(
+        "revised-setup.yaml",
+        &setup.replace("printf approved", "touch revised; printf approved"),
+    );
+    bundle.write_source("replacement.yaml", &replacement);
+    let announce = fs::read_to_string(bundle.source_root().join("announce.yaml")).unwrap();
+    bundle.write_source(
+        "revised-announce.yaml",
+        &announce.replace("receipt-%s", "revised-%s"),
+    );
+    bundle.write_source(
+        "changed.yaml",
+        &replacement.replace("workflow: announce.yaml", "workflow: revised-announce.yaml"),
+    );
+    let original = bundle.execution_root();
+    let sibling = |name: &str| original.with_file_name(name);
+    let publications = sibling("publications");
+    let observation = sibling("observation");
+    let execute = |mut command: Command, phase: &str| {
+        if observation.exists() {
+            fs::remove_file(&observation).unwrap();
+        }
+        command
+            .env("PHASE", phase)
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let output = signed_out(command);
+        chained(&output).pop().unwrap()
+    };
+    let assert_observed = |visit: &str| {
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "approved receipt-1\n",
+            "{visit}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\n",
+            "{visit}"
+        );
+    };
+    let home_a = sibling("home-a");
+    let home_b = sibling("home-b");
+    let home_c = sibling("home-c");
+    let record_a = sibling("record-a");
+    let record_b = sibling("record-b");
+    let waiting = execute(path_command(&bundle, &home_a), "fail");
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+    assert_observed("initial run");
+    let id = id(&waiting);
+    success(create(&home_a, id, &record_a));
+    success(restore(&home_b, &record_a));
+
+    let in_place = execute(run_command(&home_a, &["retry", id]), "land");
+    assert_eq!(in_place["outcome"], "succeeded", "{in_place}");
+    assert_observed("in-place retry");
+
+    let handover = |home: &Path, root: &Path| {
+        fs::create_dir(root).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        retry.args(["--execution-root", root.to_str().unwrap(), "--handover"]);
+        retry
+    };
+    let waiting = execute(handover(&home_b, &sibling("execution-b")), "fail");
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+    assert_observed("first clean handover");
+    success(create(&home_b, id, &record_b));
+    success(restore(&home_c, &record_b));
+
+    let landed = execute(handover(&home_c, &sibling("execution-c")), "land");
+    assert_eq!(landed["outcome"], "succeeded", "{landed}");
+    assert_observed("second clean handover");
+    assert_eq!(
+        fs::read_to_string(publications.with_extension("setup")).unwrap(),
+        "setup\n"
+    );
+
+    for (file, expected, count) in [
+        ("replacement.yaml", "approved receipt-1\n", 1),
+        ("changed.yaml", "approved revised-2\n", 2),
+    ] {
+        let home = sibling(&format!("home-{file}"));
+        let checkout = sibling(&format!("checkout-{file}"));
+        success(restore(&home, &record_a));
+        let mut retry = handover(&home, &checkout);
+        retry
+            .args(["--from", "build", "--workflow"])
+            .arg(bundle.source_root().join(file));
+        let result = execute(retry, "land");
+        assert_eq!(result["outcome"], "succeeded", "{file}: {result}");
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            expected,
+            "{file}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap().lines().count(),
+            count,
+            "{file}"
+        );
+        assert!(checkout.join("revised").is_file(), "{file}");
+    }
+}
+
+#[test]
+fn a_failed_build_routes_directly_to_a_new_workspace_on_either_host() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [CALLS]
+outcomes: [landed, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: fix}}
+  fix:
+    kind: workflow
+    workflow: fix.yaml
+    on: {succeeded: exit.landed, failed: exit.failed}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [CALLS]
+steps:
+  compile:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo build >> "$CALLS"; touch partial; exit 1']}
+"#,
+    );
+    bundle.write_source(
+        "fix.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [CALLS]
+steps:
+  prepare:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'test ! -e partial; echo fix >> "$CALLS"']}
+"#,
+    );
+    let root = bundle.execution_root();
+    let home = root.with_file_name("home");
+    let calls = root.with_file_name("calls");
+    let execute = |mut command: Command| {
+        command.env("CALLS", &calls);
+        chained(&signed_out(command)).pop().unwrap()
+    };
+    let waiting = execute(path_command(&bundle, &home));
+    assert_eq!(waiting["wait"]["then"], "fix");
+    let id = id(&waiting);
+    let restored = root.with_file_name("restored-home");
+    let fresh = root.with_file_name("fresh-root");
+    let record = root.with_file_name("record");
+    fs::create_dir(&fresh).unwrap();
+    success(create(&home, id, &record));
+    success(restore(&restored, &record));
+    let retained = run_command(&home, &["retry", id]);
+    let handover = run_command(
+        &restored,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            fresh.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    for retry in [retained, handover] {
+        let done = execute(retry);
+        assert_eq!(
+            done["result"]["continuation"]["fromSteps"],
+            serde_json::json!(["fix"]),
+            "{done}"
+        );
+    }
+    assert_eq!(fs::read_to_string(calls).unwrap(), "build\nfix\nfix\n");
+}
+
+#[cfg_attr(
+    not(feature = "candidate-checkpoints"),
+    ignore = "requires workflow qualification checkpoints"
+)]
+#[test]
+fn resuming_before_child_dispatch_does_not_adopt_the_previous_visit() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [READY]
+outcomes: [landed, failed]
+steps:
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, then: build}}}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [READY]
+steps:
+  check: {kind: cmd, workspace: none, command: {argv: [sh, -ec, 'test -e "$READY"']}}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home");
+    let ready = home.with_file_name("ready");
+    let with_ready = |mut command: Command| {
+        command.env("READY", &ready);
+        command
+    };
+    let waiting = completed(&signed_out(with_ready(path_command(&bundle, &home))));
+    let id = id(&waiting);
+    fs::write(&ready, "").unwrap();
+    let stopped = super::workflow_run_control::signalled_at_child_start_gate(
+        with_ready(run_command(&home, &["retry", id, "--from", "build"])),
+        &home.with_file_name("gate"),
+        rustix::process::Signal::KILL,
+        || {},
+    );
+    assert!(!stopped.status.success());
+    let resumed = signed_out(with_ready(run_command(&home, &["resume", id])));
+    chained(&resumed);
+    let run = home.join("runs").join(id);
+    assert_eq!(run_record(&run)["outcome"], "landed", "{resumed:?}");
+    assert_eq!(
+        ordinals_of(&run.join("children/build")),
+        ["000001", "000002"]
+    );
+}
+
+#[test]
+fn a_second_rebuild_replays_the_visits_of_the_first() {
+    // The wait is at the first stage after a limited edge returned to it, so the request
+    // and the stage a rebuild starts at are the same.
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  check:
+    kind: workflow
+    workflow: check.yaml
+    on: {succeeded: publish, failed: {wait: repair, then: check}}
+  publish:
+    kind: workflow
+    workflow: publish.yaml
+    on: {succeeded: {then: check, limit: 1, else: exit.landed}, failed: exit.failed}
+"#,
+    );
+    bundle.write_source(
+        "check.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  read:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -e plan.txt; then paste -sd ' ' plan.txt; else echo none; fi > "$OBSERVE"
+          test ! -e plan.txt || test "$PHASE" = retry
+"#,
+    );
+    bundle.write_source(
+        "publish.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PUBLICATIONS]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+finalizers:
+  materialize:
+    kind: cmd
+    workspace: write
+    when: [succeeded]
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" >> plan.txt']}
+"#,
+    );
+    let original = bundle.execution_root();
+    let sibling = |name: &str| original.with_file_name(name);
+    let publications = sibling("publications");
+    let observation = sibling("observation");
+    let published = || fs::read_to_string(&publications).unwrap().lines().count();
+    let run = |mut command: Command, phase: &str| {
+        command
+            .env("PHASE", phase)
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let output = signed_out(command);
+        chained(&output).pop().unwrap()
+    };
+    let handover = |home: &Path, id: &str, root: &Path| {
+        fs::create_dir(root).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        retry.args(["--execution-root", root.to_str().unwrap(), "--handover"]);
+        retry
+    };
+    let waits_having_read_the_first_receipt = |waiting: &Value| {
+        assert_eq!(waiting["wait"]["step"], serde_json::json!(["check"]));
+        assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1\n");
+        assert_eq!(published(), 1);
+    };
+
+    let waiting = run(path_command(&bundle, &sibling("home-a")), "initial");
+    waits_having_read_the_first_receipt(&waiting);
+    let id = id(&waiting);
+    success(create(&sibling("home-a"), id, &sibling("record-a")));
+    success(restore(&sibling("home-b"), &sibling("record-a")));
+    let rebuilt = handover(&sibling("home-b"), id, &sibling("execution-b"));
+    waits_having_read_the_first_receipt(&run(rebuilt, "initial"));
+    success(create(&sibling("home-b"), id, &sibling("record-b")));
+    success(restore(&sibling("home-c"), &sibling("record-b")));
+
+    for retry in [
+        run_command(&sibling("home-b"), &["retry", id]),
+        handover(&sibling("home-c"), id, &sibling("execution-c")),
+    ] {
+        let before = published();
+        let landed = run(retry, "retry");
+        assert_eq!(landed["outcome"], "succeeded", "{landed}");
+        // The second visit to `check` reads what the first visit to `publish` left, and
+        // the second visit to `publish` is the one new publication.
+        assert_eq!(fs::read_to_string(&observation).unwrap(), "receipt-1\n");
+        assert_eq!(published(), before + 1);
+    }
+}
+
+#[test]
+fn repair_wait_retry_reuses_partial_files_or_rebuilds_a_lost_empty_start() {
+    for lost_checkout in [false, true] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [landed, failed]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, then: build}}}
+"#,
+        );
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+steps:
+  plan: {kind: cmd, command: {argv: [sh, -ec, 'test ! -e plan.txt; printf designed > plan.txt']}}
+"#,
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  work:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$(cat plan.txt)" = designed
+          if test "$PHASE" = initial; then
+            test ! -e partial.txt
+            printf interrupted > partial.txt
+            exit 75
+          fi
+          if test "$PHASE" = live; then
+            test -f partial.txt
+          else
+            test ! -e partial.txt
+          fi
+"#,
+        );
+        let original = bundle.execution_root();
+        let home = original.with_file_name("home");
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial");
+        let terminal = completed(&signed_out(initial));
+        assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
+        assert_eq!(fs::read(original.join("plan.txt")).unwrap(), b"designed");
+        assert_eq!(
+            fs::read(original.join("partial.txt")).unwrap(),
+            b"interrupted"
+        );
+        let original_path = original.canonicalize().unwrap();
+        let displaced = original.with_file_name("lost-checkout");
+        if lost_checkout {
+            fs::rename(original, &displaced).unwrap();
+        }
+
+        let mut retry = run_command(&home, &["retry", id(&terminal)]);
+        retry.env("PHASE", if lost_checkout { "rebuilt" } else { "live" });
+        let output = signed_out(retry);
+        let outcome = completed(&output);
+        let run_directory = Path::new(outcome["runDirectory"].as_str().unwrap());
+        assert_eq!(run_record(run_directory)["outcome"], "landed", "{output:?}");
+        let event = partition_event(&output);
+        let continuation = &event["continuation"];
+        let selected = Path::new(continuation["workspace"]["executionRoot"].as_str().unwrap());
+        if lost_checkout {
+            assert_eq!(
+                step_states(&attempt_result(run_directory, 2)),
+                states(&[("design", "succeeded"), ("build", "succeeded")])
+            );
+            assert_eq!(
+                fs::read(displaced.join("partial.txt")).unwrap(),
+                b"interrupted"
+            );
+        } else {
+            assert_eq!(selected, original_path);
+            assert_eq!(
+                step_states(&attempt_result(run_directory, 2)),
+                states(&[("design", "inherited"), ("build", "succeeded")])
+            );
+        }
+        assert_eq!(fs::read(selected.join("plan.txt")).unwrap(), b"designed");
+        assert_eq!(selected.join("partial.txt").exists(), !lost_checkout);
+    }
+}
+
+#[test]
+fn host_wait_retry_keeps_live_partial_files_and_rebuilds_on_handover() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+requires: {check: {argv: ["false"]}}
+outcomes: [landed, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on:
+      built: exit.landed
+      failed: exit.failed
+      host_failed: {wait: host, then: build, limit: 2, else: exit.failed}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+outcomes: [built, failed, host_failed]
+outcome: {from: outputs.work.verdict, onFailure: failed, onInfrastructure: host_failed}
+steps:
+  work:
+    kind: cmd
+    infrastructureExitCodes: [71]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -e partial; then echo present; else echo absent; fi >> "$OBSERVE"
+          if test "$PHASE" = initial; then
+            touch partial
+            exit 71
+          fi
+          printf built > verdict.txt
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+"#,
+    );
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    let clean = root.join("execution-b");
+    let record = root.join("record");
+    let observation = root.join("observation");
+    fs::create_dir(&clean).unwrap();
+
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial").env("OBSERVE", &observation);
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], "host", "{waiting}");
+    assert!(original.join("partial").is_file());
+    assert_eq!(fs::read_to_string(&observation).unwrap(), "absent\n");
+    let id = id(&waiting);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+
+    for (home, expected, flags) in [
+        (&home, "present\n", vec![]),
+        (
+            &other,
+            "absent\n",
+            vec!["--execution-root", clean.to_str().unwrap(), "--handover"],
+        ),
+    ] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        retry
+            .args(flags)
+            .env("PHASE", "retry")
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        let terminal = completed(&output);
+        assert_eq!(terminal["outcome"], "succeeded", "{output:?}");
+        assert_eq!(terminal["attemptNumber"], 2, "{terminal}");
+        assert_eq!(fs::read_to_string(&observation).unwrap(), expected);
+        let run_directory = Path::new(terminal["runDirectory"].as_str().unwrap());
+        assert_eq!(
+            ordinals_of(&run_directory.join("children/build")),
+            ["000001"]
+        );
+        assert!(original.join("partial").is_file());
+    }
+}
+
+#[test]
+fn repair_wait_retry_uses_the_live_failed_child_or_reconstructs_it_on_handover() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+outcomes: [landed, failed]
+inputs: {parts: {kind: json}}
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    forEach: inputs.parts
+    inputs: {part: {ref: item.name}}
+    on: {succeeded: merge, failed: {wait: repair, then: build}}
+  merge: {kind: workflow, workflow: merge.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "merge.yaml",
+        "schemaVersion: 1\nsteps:\n  merge: {kind: cmd, workspace: none, command: {argv: ['true']}}\n",
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+inputs: {part: {kind: text}}
+steps:
+  work:
+    kind: cmd
+    workspace: write
+    inputs: {part: {ref: inputs.part}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test "$(cat "$USEFUL_STEP_INPUTS/values/part")" = prepare; then
+            touch prepared.txt
+            exit 0
+          fi
+          partial=absent
+          if test -e partial.txt; then partial=present; fi
+          printf 'plan=%s partial=%s\n' "$(cat plan.txt)" "$partial" >> "$OBSERVE"
+          test -f prepared.txt
+          if test "$PHASE" = initial; then
+            printf interrupted > partial.txt
+            exit 75
+          fi
+          if test "$PHASE" = local; then
+            test "$(cat plan.txt)" = approved
+            test "$partial" = present
+          else
+            test "$(cat plan.txt)" = baseline
+            test "$partial" = absent
+          fi
+finalizers:
+  approve:
+    kind: cmd
+    workspace: write
+    when: [failed]
+    command: {argv: [sh, -ec, 'printf approved > plan.txt']}
+"#,
+    );
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    let new = root.join("execution-b");
+    let record = root.join("record");
+    let initial_observation = root.join("initial.log");
+    fs::create_dir(&new).unwrap();
+    for entry in [original, new.as_path()] {
+        fs::write(entry.join("plan.txt"), "baseline").unwrap();
+    }
+    initialize_git_repository(original);
+    git(original, &["add", "plan.txt"]);
+    git(original, &["commit", "--quiet", "-m", "starting plan"]);
+
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .args([
+            "--input-json",
+            "parts",
+            r#"[{"name":"prepare"},{"name":"work"}]"#,
+        ])
+        .env("PHASE", "initial")
+        .env("OBSERVE", &initial_observation);
+    let terminal = completed(&signed_out(initial));
+    assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
+    assert_eq!(
+        terminal["wait"]["step"],
+        serde_json::json!(["build", {"item": 2}])
+    );
+    assert_eq!(
+        fs::read_to_string(initial_observation).unwrap(),
+        "plan=baseline partial=absent\n"
+    );
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+
+    for (mode, home, expected, roots) in [
+        ("local", &home, "plan=approved partial=present\n", vec![]),
+        (
+            "handover",
+            &other,
+            "plan=baseline partial=absent\n",
+            vec!["--execution-root", new.to_str().unwrap(), "--handover"],
+        ),
+    ] {
+        let observation = root.join(format!("{mode}.log"));
+        let mut retry = run_command(home, &["retry", id]);
+        retry
+            .args(roots)
+            .env("PHASE", mode)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        assert_eq!(
+            fs::read_to_string(observation).unwrap(),
+            expected,
+            "{mode}: {output:?}"
+        );
+        let outcome = completed(&output);
+        assert_eq!(outcome["attemptNumber"], 2);
+        assert_eq!(outcome["outcome"], "succeeded");
+        assert_eq!(fs::read(original.join("plan.txt")).unwrap(), b"approved");
+        assert_eq!(
+            fs::read(original.join("partial.txt")).unwrap(),
+            b"interrupted"
+        );
+    }
+}
+
+#[test]
+fn only_a_local_run_records_its_reproducible_workspace_source() {
+    let bundle = TreeBundle::new(
+        "schemaVersion: 1\noutcomes: [landed, failed]\nsteps:\n  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: exit.failed}}\n",
+    );
+    bundle.write_source(
+        "build.yaml",
+        "schemaVersion: 1\nsteps:\n  work: {kind: cmd, command: {argv: ['true']}}\n",
+    );
+    let execution = bundle.execution_root();
+    initialize_git_repository(execution);
+    let commit = git(execution, &["rev-parse", "HEAD"]);
+    let root = execution.parent().unwrap();
+    for (name, runner_managed, mode) in [
+        ("local", false, None),
+        ("local-cloud-credentials", false, Some("cloud")),
+        ("runner-default", true, None),
+        ("runner-cloud-credentials", true, Some("cloud")),
+    ] {
+        let mut create = path_command(&bundle, &root.join(name));
+        create
+            .env_remove("USEFUL_RUNNER_MANAGED_WORKFLOW")
+            .env_remove("USEFUL_RUNNER_CREDENTIAL_MODE");
+        if runner_managed {
+            create.env("USEFUL_RUNNER_MANAGED_WORKFLOW", "1");
+        }
+        if let Some(mode) = mode {
+            create.env("USEFUL_RUNNER_CREDENTIAL_MODE", mode);
+        }
+        let terminal = completed(&signed_out(create));
+        let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+        let private = run.join(".private");
+        let sources = private.join("workspace-sources");
+        if runner_managed {
+            assert!(!sources.exists(), "{terminal}");
+        } else {
+            let state = read_json(&run.join("state.json"));
+            let attempt = state["attempts"][0]["attemptId"].as_str().unwrap();
+            assert_eq!(read_json(&sources.join(attempt))["commit"], commit.trim());
+        }
+    }
+}
+
+#[test]
+fn abandoned_child_resume_reuses_live_files_and_rebuilds_them_on_handover() {
+    abandoned_child_resume(false);
+    abandoned_child_resume(true);
+}
+
+fn abandoned_child_resume(write_partial: bool) {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [MARKERS]
+outcomes: [landed, failed]
+inputs: {parts: {kind: json}}
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    forEach: inputs.parts
+    inputs: {part: {ref: item.name}}
+    on: {succeeded: merge, failed: exit.failed}
+  merge: {kind: workflow, workflow: merge.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "merge.yaml",
+        "schemaVersion: 1\nsteps:\n  merge: {kind: cmd, workspace: none, command: {argv: ['true']}}\n",
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [MARKERS]
+inputs: {part: {kind: text}}
+steps:
+  check:
+    kind: cmd
+    workspace: write
+    command: {argv: [sh, -ec, 'printf verified > check.txt']}
+    outputs: {check: {kind: text, from: path, path: check.txt}}
+  work:
+    kind: cmd
+    workspace: write
+    inputs: {part: {ref: inputs.part}, check: {ref: outputs.check.check}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$(cat "$USEFUL_STEP_INPUTS/values/check")" = verified
+          if test "$(cat "$USEFUL_STEP_INPUTS/values/part")" = prepare; then
+            touch prepared.txt
+            exit 0
+          fi
+          partial=absent
+          if test -e partial.txt; then partial=present; fi
+          printf 'plan=%s partial=%s\n' "$(cat plan.txt)" "$partial" >> "$MARKERS/observations"
+          test -f prepared.txt
+          if test ! -e "$MARKERS/ready"; then
+            if test -e "$MARKERS/write-partial"; then printf abandoned > partial.txt; fi
+            touch "$MARKERS/ready"
+            while test ! -e "$MARKERS/release"; do sleep 1; done
+          fi
+"#,
+    );
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home");
+    let markers = root.join("markers");
+    fs::create_dir(&markers).unwrap();
+    if write_partial {
+        fs::write(markers.join("write-partial"), "").unwrap();
+    }
+    fs::write(original.join("plan.txt"), "baseline").unwrap();
+    initialize_git_repository(original);
+    git(original, &["add", "plan.txt"]);
+    git(original, &["commit", "--quiet", "-m", "starting plan"]);
+
+    let mut initial = LiveRun {
+        process: path_command(&bundle, &home)
+            .args([
+                "--input-json",
+                "parts",
+                r#"[{"name":"prepare"},{"name":"work"}]"#,
+            ])
+            .env("MARKERS", &markers)
+            .env("USEFUL_CREDENTIALS_FILE", home.join("empty-credentials"))
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn_buffered()
+            .unwrap(),
+        release: markers.join("release"),
+    };
+    super::poll_until(
+        "the child to reach the interruption marker",
+        || markers.join("ready").exists(),
+        |ready| *ready,
+    );
+    let group = Pid::from_raw(i32::try_from(initial.process.id()).unwrap()).unwrap();
+    kill_process_group(group, Signal::KILL).unwrap();
+    assert!(!initial.output().status.success());
+
+    let list = success(run(&home, &["list"]));
+    let id = list["runs"][0]["id"].as_str().unwrap();
+    let restored = root.join("restored");
+    let fresh = root.join("fresh");
+    if write_partial {
+        let record = root.join("abandoned-record");
+        success(create(&home, id, &record));
+        success(restore(&restored, &record));
+        git(
+            original,
+            &["clone", "--quiet", ".", fresh.to_str().unwrap()],
+        );
+    }
+    let mut resume = run_command(&home, &["resume", id]);
+    resume.env("MARKERS", &markers);
+    let output = signed_out(resume);
+    assert_eq!(
+        fs::read_to_string(markers.join("observations")).unwrap(),
+        if write_partial {
+            "plan=baseline partial=absent\nplan=baseline partial=present\n"
+        } else {
+            "plan=baseline partial=absent\nplan=baseline partial=absent\n"
+        },
+        "{output:?}"
+    );
+    let outcome = completed(&output);
+    assert_eq!(outcome["attemptNumber"], 2);
+    assert_eq!(outcome["outcome"], "succeeded");
+    let directory = Path::new(outcome["runDirectory"].as_str().unwrap());
+    assert_eq!(run_record(directory)["outcome"], "landed");
+    assert_eq!(fs::read(original.join("plan.txt")).unwrap(), b"baseline");
+    let first = directory.join("children/build/000001");
+    let second = directory.join("children/build/000002");
+    assert_eq!(original.join("partial.txt").exists(), write_partial);
+    assert_eq!(ordinals_of(&first), ["000001"]);
+    assert_eq!(ordinals_of(&second), ["000001"]);
+    assert_eq!(
+        step_states(&attempt_result(&second.join("000001"), 2)),
+        states(&[("check", "inherited"), ("work", "succeeded")])
+    );
+    if write_partial {
+        fs::rename(original, root.join("lost-checkout")).unwrap();
+        fs::remove_file(markers.join("observations")).unwrap();
+        let mut handover = run_command(
+            &restored,
+            &[
+                "resume",
+                id,
+                "--handover",
+                "--execution-root",
+                fresh.to_str().unwrap(),
+            ],
+        );
+        handover.env("MARKERS", &markers);
+        let terminal = completed(&signed_out(handover));
+        let run_directory = Path::new(terminal["runDirectory"].as_str().unwrap());
+        assert_eq!(run_record(run_directory)["outcome"], "landed");
+        assert_eq!(
+            fs::read_to_string(markers.join("observations")).unwrap(),
+            "plan=baseline partial=absent\n"
+        );
+        assert!(fresh.join("prepared.txt").is_file());
+        assert!(!fresh.join("partial.txt").exists());
+    }
+}
+
+#[test]
+fn continuation_rebuilds_the_shared_root_at_selected_entry_keeps_predecessor_effects() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [landed, failed]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, then: build}}}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+steps:
+  design: {kind: cmd, command: {argv: ["true"]}}
+finalizers:
+  approve: {kind: cmd, command: {argv: [sh, -ec, 'printf approved > plan.txt']}}
+"#,
+    );
+    bundle.write_source("build.yaml", r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  build: {kind: cmd, command: {argv: [sh, -ec, 'test "$(cat plan.txt)" = approved; test "$PHASE" = continuation']}}
+"#);
+    let home = bundle.execution_root().parent().unwrap().join("home");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial");
+    let terminal = completed(&signed_out(initial));
+    assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
+    assert_eq!(terminal["wait"]["step"], serde_json::json!(["build"]));
+    assert_eq!(
+        fs::read(bundle.execution_root().join("plan.txt")).unwrap(),
+        b"approved"
+    );
+
+    let mut retry = run_command(&home, &["retry", id(&terminal), "--from", "build"]);
+    retry.env("PHASE", "continuation");
+    let outcome = signed_out(retry);
+    assert_eq!(completed(&outcome)["outcome"], "succeeded");
+    assert_eq!(
+        partition_event(&outcome)["continuation"]["fromSteps"],
+        serde_json::json!(["build"])
+    );
 }
 
 // SC-HANDOVER-7
 #[test]
-fn handover_refuses_the_selected_execution_root_step_before_an_attempt() {
+fn handover_reruns_the_steps_that_used_the_execution_root() {
     let bundle = TreeBundle::new(
         r#"schemaVersion: 1
 environmentPassthrough: [PHASE]
 steps:
   prepare:
     kind: cmd
-    command: {argv: [sh, -c, 'true']}
+    command: {argv: [sh, -ec, 'touch prepared']}
   test:
     kind: cmd
     dependsOn: [prepare]
-    command: {argv: [sh, -ec, 'test "$PHASE" = continuation && touch ran']}
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation && test -f prepared && touch ran']}
 "#,
     );
-    let (mut retry, run, new) = restored_retry(&bundle, "test");
+    let (mut retry, _, new) = restored_retry(&bundle, "test");
     retry.arg("--handover");
-    let before = super::workflow_run_list::snapshot(&run);
-    let result = handover_refusal(signed_out(retry));
-    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
-    let diagnostic = &result["diagnostics"][0];
-    assert_eq!(diagnostic["code"], "handover_execution_root_required");
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let event = partition_event(&output);
+    let continuation = &event["continuation"];
     assert_eq!(
-        diagnostic["location"],
-        serde_json::json!({"kind": "execution_root_step", "id": "test"})
+        continuation["request"]["fromSteps"],
+        serde_json::json!(["test"])
     );
-    assert_eq!(attempt_count(&run), 1);
-    assert_eq!(super::workflow_run_list::snapshot(&run), before);
-
-    let home = new.with_file_name("home-b");
-    let mut retry = run_command(
-        &home,
-        &[
-            "retry",
-            run.file_name().unwrap().to_str().unwrap(),
-            "--from",
-            "test",
-            "--execution-root",
-            new.to_str().unwrap(),
-        ],
+    assert_eq!(
+        continuation["fromSteps"],
+        serde_json::json!(["prepare", "test"])
     );
-    retry.env("PHASE", "continuation");
-    assert_eq!(completed(&signed_out(retry))["attemptNumber"], 2);
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        serde_json::json!(["prepare", "test"])
+    );
     assert!(new.join("ran").is_file());
 }
 
 #[test]
-fn handover_judges_an_inherited_stage_reachable_only_by_a_backward_edge() {
+fn handover_can_retry_a_stage_whose_success_would_revisit_the_execution_root() {
     let bundle = TreeBundle::new(
         r#"schemaVersion: 1
 steps:
@@ -664,9 +4388,7 @@ steps:
     assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
     let id = id(&terminal);
     let (other, new) = move_run(&bundle, &home, id);
-    let restored = other.join("runs").join(id);
-    let before = super::workflow_run_list::snapshot(&restored);
-    let result = handover_refusal(run(
+    let retry = run(
         &other,
         &[
             "retry",
@@ -677,14 +4399,10 @@ steps:
             "--execution-root",
             new.to_str().unwrap(),
         ],
-    ));
-    assert_eq!(
-        result["diagnostics"],
-        serde_json::json!([{"code": "handover_execution_root_required",
-            "location": {"kind": "execution_root_step", "id": "design", "child": "prepare"}}])
     );
-    assert_eq!(super::workflow_run_list::snapshot(&restored), before);
-    assert_eq!(fs::read_dir(new).unwrap().count(), 0);
+    let retried = completed(&retry);
+    assert_eq!(retried["attemptNumber"], 2, "{retried}");
+    assert_eq!(retried["wait"]["step"], serde_json::json!(["build"]));
 }
 
 // SC-CONTINUE-16
@@ -741,7 +4459,7 @@ steps:
         - -ec
         - |
           test "$(cat file.txt)" = base-edited
-          test "$(cat "$USEFUL_STEP_INPUTS/values/base")" = base-initial
+          test "$(cat "$USEFUL_STEP_INPUTS/values/base")" = base-continuation
           test "$(cat "$USEFUL_STEP_INPUTS/values/edit")" = edit-continuation
           test "$PHASE" = continuation
 "#,
@@ -757,28 +4475,22 @@ steps:
     );
     assert_eq!(
         partition["reexecutedSteps"],
-        serde_json::json!(["candidate", "edit", "checkEdit", "publish"])
-    );
-    assert_eq!(
-        partition["revalidatedSteps"],
-        serde_json::json!(["checkBase"])
+        serde_json::json!(["candidate", "checkBase", "edit", "checkEdit", "publish"])
     );
     let steps = terminal["result"]["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 5);
     for step in steps {
-        let expected = if step["id"] == "checkBase" {
-            "inherited"
-        } else {
-            "succeeded"
-        };
-        assert_eq!(step["state"], expected, "{step}");
+        assert_eq!(step["state"], "succeeded", "{step}");
     }
     assert_eq!(
         fs::read_to_string(workspace.join("file.txt")).unwrap(),
         "base-edited"
     );
     let counter = bundle.execution_root().with_file_name("check-base-calls");
-    assert_eq!(fs::read_to_string(counter).unwrap(), "initial\n");
+    assert_eq!(
+        fs::read_to_string(counter).unwrap(),
+        "initial\ncontinuation\n"
+    );
 }
 
 // SC-CONTINUE-21
@@ -926,13 +4638,17 @@ exports:
                 r#"  amend:
     kind: cmd
     dependsOn: [prepare]
-    command: {argv: [sh, -ec, 'echo amend >> "$COUNTER"; touch amended.txt']}
+    command: {argv: [sh, -ec, 'echo amend >> "$COUNTER"; printf %s "$PHASE" > amended.txt']}
   check:
 "#,
             )
             .replace(
                 "workspace: read\n    dependsOn: [prepare]",
                 "workspace: read\n    dependsOn: [amend]",
+            )
+            .replace(
+                r#"test "$(cat checkout.txt)" = abc123"#,
+                r#"test "$(cat checkout.txt)" = abc123; test "$(cat amended.txt)" = "$PHASE""#,
             ),
         BuildWorkspace::ExecutionRoot => build
             .replace("dependsOn: [prepare]", "dependsOn: [checkout]")
@@ -982,33 +4698,3430 @@ fn retry_restored_stage(bundle: &TreeBundle) -> (PathBuf, PathBuf, String) {
 
 // SC-HANDOVER-1, SC-HANDOVER-7
 #[test]
-fn handover_judges_a_waiting_stage_by_its_child_workspaces() {
+fn repair_wait_handover_judges_the_stage_by_its_child_workspaces() {
     let bundle = repair_tree(BuildWorkspace::ExecutionRoot, true);
-    let (mut retry, run, _, _) = restored_stage_retry(
-        &bundle,
-        Some(
-            serde_json::json!({"permitted": false, "executionRootSteps": [{"id": "build", "child": "prepare"}]}),
-        ),
-    );
-    retry.arg("--handover");
-    let result = handover_refusal(signed_out(retry));
-    assert!(result["diagnostics"].as_array().unwrap().iter().any(|diagnostic|
-        diagnostic["code"] == "handover_execution_root_required"
-            && diagnostic["location"] == serde_json::json!({"kind": "execution_root_step", "id": "build", "child": "prepare"})
-    ), "{result}");
-    let build = run.join("children/build");
-    assert_eq!(ordinals_of(&build), ["000001"]);
-    assert_eq!(attempt_count(&build.join("000001")), 1);
-
-    let bundle = repair_tree(BuildWorkspace::Checkout, true);
     let (mut retry, run, _, _) =
-        restored_stage_retry(&bundle, Some(serde_json::json!({"permitted": true})));
+        restored_stage_retry(&bundle, Some(serde_json::json!({"resumesFrom": "build"})));
     retry.arg("--handover");
     chained(&signed_out(retry));
     assert_eq!(run_record(&run)["outcome"], "landed");
     let build = run.join("children/build");
     assert_eq!(ordinals_of(&build), ["000001"]);
     assert_eq!(attempt_count(&build.join("000001")), 2);
+
+    let bundle = repair_tree(BuildWorkspace::Checkout, true);
+    let (mut retry, run, _, _) =
+        restored_stage_retry(&bundle, Some(serde_json::json!({"resumesFrom": "build"})));
+    retry.arg("--handover");
+    chained(&signed_out(retry));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    let build = run.join("children/build");
+    assert_eq!(ordinals_of(&build), ["000001"]);
+    assert_eq!(attempt_count(&build.join("000001")), 2);
+}
+
+// SC-HANDOVER-12
+#[test]
+fn handover_restarts_the_last_workspace_creator_on_the_recorded_route() {
+    for requested in ["build", "review"] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [FAIL_STAGE, COUNTER]
+outcomes: [landed, failed]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: review, failed: exit.failed}}
+  review: {kind: workflow, workflow: review.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+finalizers:
+  requireReview:
+    kind: cmd
+    command: {argv: [test, -f, reviewed]}
+"#,
+        );
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  prepare:
+    kind: cmd
+    workspace: none
+    command: {argv: [sh, -ec, 'echo design >> "$COUNTER"']}
+"#,
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [FAIL_STAGE]
+steps:
+  build: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'test "$FAIL_STAGE" != build; touch package']}}
+"#,
+        );
+        bundle.write_source(
+            "review.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [FAIL_STAGE]
+steps:
+  review: {kind: cmd, command: {argv: [sh, -ec, 'test "$FAIL_STAGE" != review; test -f package; touch reviewed']}}
+"#,
+        );
+        let base = bundle.execution_root().parent().unwrap();
+        let home = base.join("home-a");
+        let counter = base.join("calls");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("FAIL_STAGE", requested)
+            .env("COUNTER", &counter);
+        // An exit edge names the run's outcome. The finalizer makes this a failed attempt too.
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(terminal["outcome"], "failed", "{terminal}");
+        assert_eq!(
+            run_record(Path::new(terminal["runDirectory"].as_str().unwrap()))["outcome"],
+            "failed"
+        );
+        let id = id(&terminal);
+        let (other, new) = move_run(&bundle, &home, id);
+        let mut retry = run_command(
+            &other,
+            &[
+                "retry",
+                id,
+                "--from",
+                requested,
+                "--execution-root",
+                new.to_str().unwrap(),
+                "--handover",
+            ],
+        );
+        retry.env("FAIL_STAGE", "").env("COUNTER", &counter);
+        let output = signed_out(retry);
+        let terminal = completed(&output);
+
+        assert_eq!(
+            step_states(&terminal["result"]),
+            states(&[
+                ("design", "inherited"),
+                ("build", "succeeded"),
+                ("review", "succeeded")
+            ])
+        );
+        let run = other.join("runs").join(id);
+        assert_eq!(run_record(&run)["outcome"], "landed");
+        assert_eq!(
+            ordinals_of(&run.join("children/build")),
+            ["000001", "000002"]
+        );
+        let partition = &partition_event(&output)["continuation"];
+        assert_eq!(
+            partition["request"]["fromSteps"],
+            serde_json::json!([requested])
+        );
+        assert_eq!(partition["fromSteps"], serde_json::json!(["build"]));
+        assert_eq!(
+            partition["reexecutedSteps"],
+            serde_json::json!(["build", "review"])
+        );
+        let inherited = partition["inheritedSteps"].as_array().unwrap();
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0]["id"], "design");
+        assert_eq!(fs::read_to_string(counter).unwrap(), "design\n");
+    }
+}
+
+// SC-HANDOVER-15
+#[test]
+fn continuation_counts_actual_finalizer_writes() {
+    for (workspace, trigger) in [
+        ("write", "failed"),
+        ("read", "succeeded"),
+        ("none", "succeeded"),
+    ] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER]
+outcomes: [landed, failed]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    inputs:
+      receipt: {ref: outputs.design.receipt}
+    on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: build}}
+"#,
+        );
+        bundle.write_source(
+            "design.yaml",
+            &format!(
+                r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  publish:
+    kind: cmd
+    workspace: none
+    command: {{argv: [sh, -ec, 'echo published >> "$COUNTER"; printf published > receipt']}}
+    outputs:
+      receipt: {{kind: text, from: path, path: receipt}}
+exports:
+  receipt: {{ref: outputs.publish.receipt}}
+finalizers:
+  cleanup:
+    kind: cmd
+    workspace: {workspace}
+    when: [{trigger}]
+    command: {{argv: ["true"]}}
+"#,
+            ),
+        );
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+inputs:
+  receipt: {kind: text}
+steps:
+  check:
+    kind: cmd
+    inputs:
+      receipt: {ref: inputs.receipt}
+    command: {argv: [sh, -ec, 'test "$PHASE" = retry; test "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" = published']}
+"#,
+        );
+        let execution = bundle.execution_root();
+        let home = execution.with_file_name("home-a");
+        let other = execution.with_file_name("home-b");
+        let record = execution.with_file_name("record");
+        let new = execution.with_file_name("execution-b");
+        let counter = execution.with_file_name("publications");
+        fs::create_dir(&new).unwrap();
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial").env("COUNTER", &counter);
+        let waiting = completed(&signed_out(initial));
+        assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+        let id = id(&waiting);
+        let run = home.join("runs").join(id);
+        let design = run.join("children/design/000001");
+        let expected = if trigger == "failed" {
+            "not_run"
+        } else {
+            "succeeded"
+        };
+        assert_eq!(
+            attempt_result(&design, 1)["finalization"]["finalizers"][0]["state"],
+            expected,
+            "{workspace}, {trigger}"
+        );
+        assert_eq!(
+            read_json(&run.join("wait.json"))["release"]["resumesFrom"],
+            "build"
+        );
+        success(create(&home, id, &record));
+
+        let mut retry = run_command(&home, &["retry", id]);
+        retry.env("PHASE", "retry").env("COUNTER", &counter);
+        chained(&signed_out(retry));
+        assert_eq!(fs::read_to_string(&counter).unwrap(), "published\n");
+
+        success(restore(&other, &record));
+        discard_source_host(&bundle, &home);
+        let mut handover = run_command(
+            &other,
+            &[
+                "retry",
+                id,
+                "--execution-root",
+                new.to_str().unwrap(),
+                "--handover",
+            ],
+        );
+        handover.env("PHASE", "retry").env("COUNTER", &counter);
+        let output = signed_out(handover);
+        chained(&output);
+        let restored = other.join("runs").join(id);
+        assert_eq!(run_record(&restored)["outcome"], "landed");
+        assert_eq!(
+            fs::read_to_string(&counter).unwrap(),
+            "published\n",
+            "{workspace}, {trigger}"
+        );
+        assert_eq!(
+            partition_event(&output)["continuation"]["fromSteps"],
+            serde_json::json!(["build"])
+        );
+        assert_eq!(ordinals_of(&restored.join("children/design")), ["000001"]);
+    }
+}
+
+#[test]
+fn a_finalizer_uses_live_files_and_rebuilds_a_lost_workspace() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PACKAGE]
+steps:
+  prepare:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'printf seed > checkout']}
+  edit:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'printf edited >> checkout; printf ready > status']}
+    outputs:
+      status: {kind: text, from: path, path: status}
+  test:
+    kind: cmd
+    workspace: none
+    dependsOn: [edit]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation']}
+finalizers:
+  cleanup:
+    kind: cmd
+    workspace: write
+    when: [failed]
+    inputs:
+      status: {ref: outputs.edit.status}
+    command: {argv: [sh, -ec, 'rm -f checkout']}
+  package:
+    kind: cmd
+    workspace: read
+    when: [succeeded]
+    inputs:
+      status: {ref: outputs.edit.status}
+    command: {argv: [sh, -ec, 'tar -cf "$PACKAGE" .']}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial");
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["result"]["primaryIssue"]["node"]["id"], "test");
+    compare_saved_retries(&home, id(&first), &["--from", "test"], |mut retry, home| {
+        let package = home.join("package.tar");
+        retry.env("PHASE", "continuation").env("PACKAGE", &package);
+        let output = signed_out(retry);
+        let terminal = completed(&output);
+        assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+        let archived = Command::new("tar")
+            .arg("-xOf")
+            .arg(package)
+            .arg("./checkout")
+            .output()
+            .unwrap();
+        if home.ends_with("home-a") {
+            assert!(
+                !archived.status.success(),
+                "cleanup removed checkout before retry"
+            );
+            assert_eq!(
+                partition_event(&output)["continuation"]["reexecutedSteps"],
+                serde_json::json!(["test"])
+            );
+            return;
+        }
+        assert!(archived.status.success());
+        assert_eq!(archived.stdout, b"seededited", "{home:?}: {archived:?}");
+        let continuation = &partition_event(&output)["continuation"];
+        assert_eq!(
+            continuation["reexecutedSteps"],
+            serde_json::json!(["prepare", "edit", "test"])
+        );
+        assert_eq!(continuation["fromSteps"], continuation["reexecutedSteps"]);
+    });
+    assert_eq!(
+        fs::read_dir(home.with_file_name("fresh")).unwrap().count(),
+        0
+    );
+}
+
+fn compare_saved_retries(
+    home: &Path,
+    id: &str,
+    args: &[&str],
+    mut check: impl FnMut(Command, &Path),
+) {
+    let other = home.with_file_name("home-b");
+    let record = home.with_file_name("record");
+    let fresh = home.with_file_name("fresh");
+    fs::create_dir(&fresh).unwrap();
+    success(create(home, id, &record));
+    success(restore(&other, &record));
+    for (home, handover) in [(home, false), (other.as_path(), true)] {
+        let mut retry = run_command(home, &["retry", id]);
+        retry.args(args);
+        if handover {
+            retry.arg("--handover").arg("--execution-root").arg(&fresh);
+        }
+        check(retry, home);
+    }
+}
+
+#[test]
+fn replacement_retry_discards_a_removed_writers_files() {
+    for declared in [false, true] {
+        let setup = if declared { "workspace: new, " } else { "" };
+        let seed = format!("  setup: {{kind: cmd, {setup}command: {{argv: [touch, baseline]}}}}\n");
+        let writer =
+            "  paint: {kind: cmd, dependsOn: [setup], command: {argv: [touch, removed]}}\n";
+        let definition = format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+{seed}{writer}  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [paint]
+    command: {{argv: [sh, -ec, 'test -f baseline; if test -e removed; then echo stale; else echo clean; fi > "$OBSERVE"; test "$PHASE" = retry']}}
+"#
+        );
+        let bundle = TreeBundle::new(&definition);
+        bundle.write_source(
+            "replacement.yaml",
+            &definition.replace(writer, "").replace("[paint]", "[setup]"),
+        );
+        let replacement = bundle.source_root().join("replacement.yaml");
+        let home = bundle.execution_root().with_file_name("home-a");
+        let observe = home.with_file_name("initial-observation");
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial").env("OBSERVE", &observe);
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(fs::read_to_string(&observe).unwrap(), "stale\n");
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        compare_saved_retries(
+            &home,
+            id(&terminal),
+            &[
+                "--from",
+                "check",
+                "--workflow",
+                replacement.to_str().unwrap(),
+            ],
+            |mut retry, home| {
+                let observe = home.join("observation");
+                retry.env("PHASE", "retry").env("OBSERVE", &observe);
+                let output = signed_out(retry);
+                assert_eq!(completed(&output)["outcome"], "succeeded");
+                assert_eq!(
+                    fs::read_to_string(observe).unwrap(),
+                    "clean\n",
+                    "declared={declared}, home={home:?}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn stage_retry_uses_live_edits_and_rebuilds_a_replacement_stage_entry() {
+    // At a new position the last settlement supplies the evidence. At an existing
+    // position a replacement can remove the stage that supplied its old entry.
+    for removed in [false, true] {
+        let route = if removed {
+            "build"
+        } else {
+            "{wait: repair, then: build}"
+        };
+        let design = format!(
+            "  design: {{kind: workflow, workflow: design.yaml, on: {{succeeded: {route}, failed: exit.failed}}}}\n"
+        );
+        let definition = format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+outcomes: [done, failed]
+steps:
+{design}  build: {{kind: workflow, workflow: build.yaml, on: {{succeeded: exit.done, failed: {{wait: repair, then: build}}}}}}
+"#
+        );
+        let bundle = TreeBundle::new(&definition);
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+steps:
+  write: {kind: cmd, command: {argv: [sh, -ec, 'echo wanted > marker']}}
+"#,
+        );
+        bundle.write_source("build.yaml", r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check: {kind: cmd, workspace: read, command: {argv: [sh, -ec, 'if test -e marker; then cat marker; else echo absent; fi > "$OBSERVE"; test "$PHASE" = retry']}}
+"#);
+        bundle.write_source("replacement.yaml", &definition.replace(&design, ""));
+        let replacement = bundle.source_root().join("replacement.yaml");
+        let home = bundle.execution_root().with_file_name("home-a");
+        let observe = home.with_file_name("initial-observation");
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial").env("OBSERVE", &observe);
+        let documents = chained(&signed_out(initial));
+        let terminal = documents.last().unwrap();
+        assert_eq!(terminal["wait"]["kind"], "repair");
+        let marker = bundle.execution_root().join("marker");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "wanted\n");
+        let args = if removed {
+            vec![
+                "--from",
+                "build",
+                "--workflow",
+                replacement.to_str().unwrap(),
+            ]
+        } else {
+            Vec::new()
+        };
+        compare_saved_retries(&home, id(terminal), &args, |mut retry, location| {
+            if !removed && location == home {
+                fs::write(&marker, "changed\n").unwrap();
+            }
+            let observe = location.join("observation");
+            retry.env("PHASE", "retry").env("OBSERVE", &observe);
+            let output = signed_out(retry);
+            assert_eq!(chained(&output).last().unwrap()["outcome"], "succeeded");
+            let wanted = if removed {
+                "absent\n"
+            } else if location == home {
+                "changed\n"
+            } else {
+                "wanted\n"
+            };
+            assert_eq!(
+                fs::read_to_string(observe).unwrap(),
+                wanted,
+                "removed={removed}, home={location:?}"
+            );
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SiblingWorkspaceRun {
+    Uninterrupted,
+    RetainedRetry,
+    DirectChildRetry,
+    DirectNestedFullRetry,
+    UntouchedRetry,
+    IndependentlyRetriedChild,
+    MissingCheckout,
+    Handover,
+}
+
+#[test]
+fn an_explicit_execution_root_supplies_the_selected_stage_and_its_successors() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: check, failed: exit.failed}}
+  check: {kind: workflow, workflow: check.yaml, on: {succeeded: finish, failed: {wait: repair, then: check}}}
+  finish: {kind: workflow, workflow: finish.yaml, on: {succeeded: exit.succeeded, failed: {wait: repair, then: finish}}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+steps:
+  seed: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'printf original > note']}}
+"#,
+    );
+    bundle.write_source("check.yaml", r#"schemaVersion: 1
+steps:
+  edit: {kind: cmd, command: {argv: [sh, -ec, 'test "$(cat note)" = supplied && printf checked >> note']}}
+"#);
+    bundle.write_source("finish.yaml", r#"schemaVersion: 1
+steps:
+  read: {kind: cmd, workspace: read, command: {argv: [sh, -ec, 'test "$(cat note)" = suppliedchecked && test -f ready']}}
+"#);
+    let root = bundle.execution_root();
+    let home = root.with_file_name("home");
+    let initial = path_run(&bundle, &home);
+    let rid = id(&initial);
+    assert_eq!(initial["wait"]["then"], "check");
+
+    let alternate = root.with_file_name("alternate");
+    fs::create_dir(&alternate).unwrap();
+    fs::write(alternate.join("note"), "supplied").unwrap();
+    let retried = completed(&run(
+        &home,
+        &[
+            "retry",
+            rid,
+            "--execution-root",
+            alternate.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(retried["wait"]["then"], "finish");
+    assert!(super::workflow_status::status_schema().is_valid(&success(run(&home, &["show", rid]))));
+    assert_eq!(
+        fs::read_to_string(alternate.join("note")).unwrap(),
+        "suppliedchecked"
+    );
+    let directory = home.join("runs").join(rid);
+    assert_eq!(
+        fs::read_to_string(directory.join("children/setup/000001/workspaces/seed/note")).unwrap(),
+        "original"
+    );
+
+    let record = root.with_file_name("record");
+    success(create(&home, rid, &record));
+    fs::write(alternate.join("ready"), "").unwrap();
+    assert_eq!(
+        completed(&run(&home, &["retry", rid]))["outcome"],
+        "succeeded"
+    );
+
+    let restored = root.with_file_name("restored");
+    success(restore(&restored, &record));
+    let fresh = root.with_file_name("fresh");
+    fs::create_dir(&fresh).unwrap();
+    fs::write(fresh.join("note"), "supplied").unwrap();
+    fs::write(fresh.join("ready"), "").unwrap();
+    let handover = run(
+        &restored,
+        &[
+            "retry",
+            rid,
+            "--execution-root",
+            fresh.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    assert_eq!(chained(&handover).last().unwrap()["outcome"], "succeeded");
+    assert_eq!(
+        fs::read_to_string(fresh.join("note")).unwrap(),
+        "suppliedchecked"
+    );
+}
+
+#[test]
+fn sibling_workspace_is_preserved_on_an_uninterrupted_run() {
+    check_sibling_workspace(SiblingWorkspaceRun::Uninterrupted);
+}
+
+#[test]
+fn sibling_workspace_keeps_uncommitted_repairs_on_live_retry() {
+    check_sibling_workspace(SiblingWorkspaceRun::RetainedRetry);
+}
+
+#[test]
+fn sibling_workspace_is_preserved_when_retrying_a_child_directly() {
+    check_sibling_workspace(SiblingWorkspaceRun::DirectChildRetry);
+    check_sibling_workspace(SiblingWorkspaceRun::DirectNestedFullRetry);
+}
+
+#[test]
+fn sibling_workspace_keeps_the_failed_childs_own_writes() {
+    check_sibling_workspace(SiblingWorkspaceRun::UntouchedRetry);
+}
+
+#[test]
+fn sibling_workspace_keeps_an_independently_retried_childs_failed_writes() {
+    check_sibling_workspace(SiblingWorkspaceRun::IndependentlyRetriedChild);
+}
+
+#[test]
+fn sibling_workspace_replays_from_its_creator_on_handover() {
+    check_sibling_workspace(SiblingWorkspaceRun::Handover);
+}
+
+#[test]
+fn sibling_workspace_replays_a_missing_creator_on_the_retaining_runner() {
+    check_sibling_workspace(SiblingWorkspaceRun::MissingCheckout);
+}
+
+fn check_sibling_workspace(placement: SiblingWorkspaceRun) {
+    let nested = matches!(placement, SiblingWorkspaceRun::DirectNestedFullRetry);
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, LOG]
+outcomes: [done, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: exit.failed}}
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: reset, failed: {wait: repair, then: design}}}
+  reset: {kind: workflow, workflow: reset.yaml, on: {succeeded: exit.done, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  checkout:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'pwd -P >> "$LOG/setups"; printf original > brief']}
+"#,
+    );
+    if nested {
+        bundle.write_source(
+            "design.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, LOG]
+steps:
+  nested: {kind: workflow, workflow: inspect.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        );
+    }
+    bundle.write_source(
+        if nested {
+            "inspect.yaml"
+        } else {
+            "design.yaml"
+        },
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, LOG]
+steps:
+  inspect:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          if test -f brief; then cat brief; else printf missing; fi >> "$LOG/observations"
+          echo >> "$LOG/observations"
+          if test "$PHASE" = fail_before_writing; then exit 1; fi
+          if test "$PHASE" != finish; then touch partial; exit 1; fi
+          if test -f partial; then echo partial >> "$LOG/live"; fi
+"#,
+    );
+    bundle.write_source(
+        "reset.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  clean:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'test ! -e brief; echo empty >> "$LOG/reset"']}
+"#,
+    );
+    let root = bundle.execution_root();
+    let home = root.with_file_name("home");
+    let log = root.with_file_name("observations");
+    fs::create_dir(&log).unwrap();
+    let finish = matches!(placement, SiblingWorkspaceRun::Uninterrupted);
+    let mut start = path_command(&bundle, &home);
+    start
+        .env(
+            "PHASE",
+            match placement {
+                SiblingWorkspaceRun::Uninterrupted => "finish",
+                SiblingWorkspaceRun::IndependentlyRetriedChild
+                | SiblingWorkspaceRun::DirectChildRetry
+                | SiblingWorkspaceRun::DirectNestedFullRetry => "fail_before_writing",
+                _ => "wait",
+            },
+        )
+        .env("LOG", &log);
+    let first = signed_out(start);
+    let first = chained(&first).pop().unwrap();
+    let mut expected = vec!["original"];
+    let mut expected_setups = 1;
+    if finish {
+        assert_eq!(first["outcome"], "succeeded");
+    } else {
+        assert_eq!(first["wait"]["kind"], "repair", "{first}");
+        let id = id(&first);
+        let setup = fs::read_to_string(log.join("setups")).unwrap();
+        let brief = Path::new(setup.trim_end()).join("brief");
+        assert_eq!(fs::read_to_string(&brief).unwrap(), "original");
+        if matches!(placement, SiblingWorkspaceRun::IndependentlyRetriedChild) {
+            let child =
+                Path::new(first["runDirectory"].as_str().unwrap()).join("children/design/000001");
+            let mut retry_child = run_command(
+                &home,
+                &["retry", child.to_str().unwrap(), "--from", "inspect"],
+            );
+            retry_child.env("PHASE", "wait").env("LOG", &log);
+            assert_eq!(signed_out(retry_child).status.code(), Some(1));
+            assert!(brief.with_file_name("partial").is_file());
+            expected.push("original");
+        }
+        if nested || matches!(placement, SiblingWorkspaceRun::DirectChildRetry) {
+            fs::write(&brief, "operator repair").unwrap();
+            expected.push("operator repair");
+            let published = Path::new(first["runDirectory"].as_str().unwrap());
+            let mut child = published.join("children/design/000001");
+            if nested {
+                child = child.join("children/nested/000001");
+            }
+            assert_eq!(run_record(&child)["outcome"], "failed");
+            if !nested {
+                let replacement = root.with_file_name("child-replacement");
+                fs::create_dir(&replacement).unwrap();
+                let mut handover = run_command(
+                    &home,
+                    &[
+                        "retry",
+                        child.to_str().unwrap(),
+                        "--execution-root",
+                        replacement.to_str().unwrap(),
+                        "--handover",
+                    ],
+                );
+                handover.env("PHASE", "finish").env("LOG", &log);
+                let output = signed_out(handover);
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                let rejection: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(rejection["outcome"], "rejected");
+                assert_eq!(rejection["attemptNumber"], 1);
+                assert_eq!(
+                    rejection["diagnostics"][0]["code"],
+                    "continuation_execution_root_unavailable"
+                );
+                assert_eq!(run_record(&child)["outcome"], "failed");
+                assert_eq!(
+                    fs::read_to_string(log.join("observations")).unwrap(),
+                    "original\n"
+                );
+            }
+            let mut retry = run_command(&home, &["retry", child.to_str().unwrap()]);
+            if nested {
+                retry.arg("--all");
+            }
+            retry.env("PHASE", "finish").env("LOG", &log);
+            let result = signed_out(retry);
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(chained(&result).last().unwrap()["outcome"], "succeeded");
+            let observations = fs::read_to_string(log.join("observations")).unwrap();
+            assert_eq!(observations.lines().collect::<Vec<_>>(), expected);
+            assert_eq!(fs::read_to_string(log.join("setups")).unwrap(), setup);
+            if nested {
+                return;
+            }
+        }
+        let mut retry = if matches!(
+            placement,
+            SiblingWorkspaceRun::RetainedRetry
+                | SiblingWorkspaceRun::DirectChildRetry
+                | SiblingWorkspaceRun::UntouchedRetry
+                | SiblingWorkspaceRun::IndependentlyRetriedChild
+                | SiblingWorkspaceRun::MissingCheckout
+        ) {
+            if matches!(placement, SiblingWorkspaceRun::RetainedRetry) {
+                fs::write(brief, "operator repair").unwrap();
+                expected.push("operator repair");
+            } else if !matches!(placement, SiblingWorkspaceRun::DirectChildRetry) {
+                expected.push("original");
+                if matches!(placement, SiblingWorkspaceRun::MissingCheckout) {
+                    expected_setups = 2;
+                    fs::rename(brief.parent().unwrap(), log.join("lost-checkout")).unwrap();
+                }
+            }
+            run_command(&home, &["retry", id])
+        } else {
+            let record = root.with_file_name("record");
+            let replacement = root.with_file_name("replacement");
+            let fresh = root.with_file_name("fresh");
+            fs::create_dir(&fresh).unwrap();
+            success(create(&home, id, &record));
+            success(restore(&replacement, &record));
+            discard_source_host(&bundle, &home);
+            expected.push("original");
+            expected_setups = 2;
+            run_command(
+                &replacement,
+                &[
+                    "retry",
+                    id,
+                    "--execution-root",
+                    fresh.to_str().unwrap(),
+                    "--handover",
+                ],
+            )
+        };
+        retry.env("PHASE", "finish").env("LOG", &log);
+        let result = signed_out(retry);
+        assert_eq!(chained(&result).last().unwrap()["outcome"], "succeeded");
+    }
+    assert_eq!(
+        log.join("live").exists(),
+        matches!(
+            placement,
+            SiblingWorkspaceRun::RetainedRetry
+                | SiblingWorkspaceRun::UntouchedRetry
+                | SiblingWorkspaceRun::IndependentlyRetriedChild
+        )
+    );
+    assert_eq!(fs::read_to_string(log.join("reset")).unwrap(), "empty\n");
+    let observations = fs::read_to_string(log.join("observations")).unwrap();
+    assert_eq!(observations.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        fs::read_to_string(log.join("setups"))
+            .unwrap()
+            .lines()
+            .count(),
+        expected_setups
+    );
+}
+
+#[test]
+fn nested_failure_before_a_new_step_keeps_the_incoming_workspace_on_start_and_replay() {
+    for wait in [false, true] {
+        let route = if wait {
+            "{wait: repair, then: nested}"
+        } else {
+            "nested"
+        };
+        let bundle = TreeBundle::new(&format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [OBSERVE]
+steps:
+  setup: {{kind: workflow, workflow: setup.yaml, on: {{succeeded: gate, failed: exit.failed}}}}
+  gate: {{kind: workflow, workflow: gate.yaml, on: {{succeeded: {route}, failed: exit.failed}}}}
+  nested: {{kind: workflow, workflow: nested.yaml, on: {{succeeded: exit.succeeded, failed: exit.failed}}}}
+"#
+        ));
+        bundle.write_source("setup.yaml", "schemaVersion: 1\nsteps:\n  create: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'test ! -e brief; printf established > brief']}}\n");
+        bundle.write_source("gate.yaml", "schemaVersion: 1\nsteps:\n  gate: {kind: cmd, workspace: none, command: {argv: [sh, -c, 'exit 0']}}\n");
+        bundle.write_source(
+            "nested.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [OBSERVE]
+steps:
+  attempt: {kind: workflow, workflow: attempt.yaml, on: {succeeded: read, failed: read}}
+  read: {kind: workflow, workflow: read.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        );
+        bundle.write_source(
+            "attempt.yaml",
+            r#"schemaVersion: 1
+steps:
+  abort: {kind: cmd, workspace: none, command: {argv: [sh, -c, 'exit 1']}}
+  reset: {kind: cmd, workspace: new, command: {argv: [sh, -c, 'printf replacement > brief']}}
+"#,
+        );
+        bundle.write_source("read.yaml", "schemaVersion: 1\nenvironmentPassthrough: [OBSERVE]\nsteps:\n  inspect: {kind: cmd, command: {argv: [sh, -ec, 'cat brief > \"$OBSERVE\"']}}\n");
+        let home = bundle.execution_root().with_file_name("home-a");
+        let observation = home.with_file_name("observation");
+        let mut start = path_command(&bundle, &home);
+        start
+            .args(["--max-parallel", "1"])
+            .env("OBSERVE", &observation);
+        let output = signed_out(start);
+        let terminal = chained(&output).pop().unwrap();
+        if wait {
+            assert_eq!(terminal["wait"]["kind"], "repair");
+            compare_saved_retries(&home, id(&terminal), &[], |mut retry, host| {
+                let observation = host.join("observation");
+                retry.env("OBSERVE", &observation);
+                let result = signed_out(retry);
+                assert!(result.status.success(), "{result:?}");
+                assert_eq!(fs::read_to_string(observation).unwrap(), "established");
+            });
+        } else {
+            assert_eq!(fs::read_to_string(observation).unwrap(), "established");
+        }
+    }
+}
+
+#[test]
+fn live_retry_keeps_the_failed_writers_files_and_runs_its_creator_once() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  setup:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'echo setup >> "$LOG/started"; echo original > brief']}
+  design:
+    kind: cmd
+    dependsOn: [setup]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          cat brief >> "$LOG/seen"
+          if test ! -f "$LOG/retry"; then
+            echo partial > brief
+            exit 1
+          fi
+"#,
+    );
+    for override_definition in ["pinned", "identical", "changed-design"] {
+        let home = bundle
+            .execution_root()
+            .with_file_name(format!("home-{override_definition}"));
+        let log = home.with_file_name(format!("log-{override_definition}"));
+        fs::create_dir(&log).unwrap();
+        let mut start = path_command(&bundle, &home);
+        start.env("LOG", &log);
+        let failed = signed_out(start);
+        assert_eq!(failed.status.code(), Some(1));
+        let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "design");
+        fs::write(log.join("retry"), "").unwrap();
+        let mut retry = run_command(&home, &["retry", id(&terminal)]);
+        if override_definition != "pinned" {
+            let source = bundle.source_root().join("workflow.yaml");
+            let contents = fs::read_to_string(&source).unwrap();
+            let override_file = bundle.source_root().join("override.yaml");
+            let contents = if override_definition == "identical" {
+                contents
+            } else {
+                contents.replace("cat brief >>", "test -f brief; cat brief >>")
+            };
+            fs::write(&override_file, contents).unwrap();
+            retry
+                .args(["--from", "design", "--workflow"])
+                .arg(override_file);
+        }
+        retry.env("LOG", &log);
+        assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+        assert_eq!(
+            fs::read_to_string(log.join("seen")).unwrap(),
+            "original\npartial\n"
+        );
+        assert_eq!(fs::read_to_string(log.join("started")).unwrap(), "setup\n");
+    }
+}
+
+#[test]
+fn dataflow_retry_rebuilds_only_the_missing_selected_workspace() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  left: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'echo left > note; pwd -P >> "$LOG/left"']}}
+  right: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'echo right > note; pwd -P >> "$LOG/right"']}}
+  amendLeft: {kind: cmd, dependsOn: [left], command: {argv: [sh, -ec, 'cat note >> "$LOG/saw-left"; echo partial >> note']}}
+  amendRight: {kind: cmd, dependsOn: [right], command: {argv: [sh, -ec, 'cat note >> "$LOG/saw-right"; echo partial >> note']}}
+  stop: {kind: cmd, dependsOn: [amendLeft, amendRight], workspace: none, command: {argv: [sh, -ec, 'test -f "$LOG/proceed"']}}
+"#,
+    );
+    for replace_directory in [false, true] {
+        let home = bundle
+            .execution_root()
+            .with_file_name(format!("home-{replace_directory}"));
+        let log = home.with_file_name(format!("log-{replace_directory}"));
+        fs::create_dir(&log).unwrap();
+        let mut start = path_command(&bundle, &home);
+        start.env("LOG", &log);
+        let output = signed_out(start);
+        assert_eq!(output.status.code(), Some(1));
+        let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let left = fs::read_to_string(log.join("left")).unwrap();
+        let left = Path::new(left.trim());
+        if replace_directory {
+            fs::rename(left, log.join("old-checkout")).unwrap();
+        } else {
+            fs::write(left.join("note"), "repair\n").unwrap();
+        }
+        fs::write(log.join("proceed"), "").unwrap();
+        let mut retry = run_command(
+            &home,
+            &[
+                "retry",
+                id(&first),
+                "--from",
+                "amendLeft",
+                "--from",
+                "amendRight",
+            ],
+        );
+        retry.env("LOG", &log);
+        assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+        let expected = if replace_directory {
+            "left\nleft\n"
+        } else {
+            "left\nrepair\n"
+        };
+        assert_eq!(fs::read_to_string(log.join("saw-left")).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(log.join("saw-right")).unwrap(),
+            "right\nright\npartial\n"
+        );
+    }
+}
+
+#[test]
+fn a_named_retry_keeps_repairs_only_in_the_checkout_of_the_selected_stage() {
+    for edit_selected in [false, true] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  first: {kind: workflow, workflow: first.yaml, on: {succeeded: amend, failed: exit.failed}}
+  amend: {kind: workflow, workflow: amend.yaml, on: {succeeded: reset, failed: exit.failed}}
+  reset: {kind: workflow, workflow: reset.yaml, on: {succeeded: finish, failed: exit.failed}}
+  finish: {kind: workflow, workflow: finish.yaml, on: {succeeded: exit.succeeded, failed: {wait: repair, then: finish}}}
+"#,
+        );
+        for (file, declaration, command) in [
+            (
+                "first",
+                "workspace: new, ",
+                r#"printf base > file; pwd -P > "$LOG/first""#,
+            ),
+            (
+                "amend",
+                "",
+                r#"cat file >> "$LOG/seen"; echo >> "$LOG/seen"; printf :owned >> file"#,
+            ),
+            (
+                "reset",
+                "workspace: new, ",
+                r#"printf last > file; pwd -P > "$LOG/reset""#,
+            ),
+            ("finish", "", r#"test -f "$LOG/proceed""#),
+        ] {
+            bundle.write_source(&format!("{file}.yaml"), &format!(
+                "schemaVersion: 1\nenvironmentPassthrough: [LOG]\nsteps:\n  work: {{kind: cmd, {declaration}command: {{argv: [sh, -ec, '{command}']}}}}\n"
+            ));
+        }
+        let home = bundle.execution_root().with_file_name("home");
+        let log = home.with_file_name("log");
+        fs::create_dir(&log).unwrap();
+        let mut create = path_command(&bundle, &home);
+        create.env("LOG", &log);
+        let first = chained(&signed_out(create)).pop().unwrap();
+        assert_eq!(first["wait"]["kind"], "repair");
+        let edited = if edit_selected { "first" } else { "reset" };
+        let checkout = fs::read_to_string(log.join(edited)).unwrap();
+        fs::write(Path::new(checkout.trim_end()).join("file"), "repair").unwrap();
+        fs::write(log.join("proceed"), "").unwrap();
+        let mut retry = run_command(&home, &["retry", id(&first), "--from", "amend"]);
+        retry.env("LOG", &log);
+        let result = chained(&signed_out(retry)).pop().unwrap();
+        assert_eq!(result["outcome"], "succeeded", "{result}");
+        let expected = if edit_selected {
+            "base\nrepair\n"
+        } else {
+            "base\nbase:owned\n"
+        };
+        assert_eq!(fs::read_to_string(log.join("seen")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_sibling_inherits_the_workspace_created_during_finalization() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+outcomes: [done, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: inspect, failed: exit.failed}}
+  inspect: {kind: workflow, workflow: inspect.yaml, on: {succeeded: exit.done, failed: {wait: repair, then: inspect}}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+steps:
+  prepare: {kind: cmd, command: {argv: [sh, -ec, 'echo old > brief']}}
+finalizers:
+  checkout: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'test ! -e brief; echo fresh > brief']}}
+"#,
+    );
+    bundle.write_source(
+        "inspect.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  read: {kind: cmd, command: {argv: [sh, -ec, 'cat brief >> "$LOG/seen"; test -f "$LOG/ready"']}}
+"#,
+    );
+
+    let home = bundle.execution_root().with_file_name("home");
+    let log = home.with_file_name("log");
+    fs::create_dir(&log).unwrap();
+    let mut start = path_command(&bundle, &home);
+    start.env("LOG", &log);
+    let first = completed(&signed_out(start));
+    assert_eq!(first["wait"]["then"], "inspect");
+    assert_eq!(fs::read_to_string(log.join("seen")).unwrap(), "fresh\n");
+
+    fs::write(log.join("ready"), "").unwrap();
+    compare_saved_retries(&home, id(&first), &[], |mut retry, retry_home| {
+        retry.env("LOG", &log);
+        chained(&signed_out(retry));
+        assert_eq!(
+            run_record(&retry_home.join("runs").join(id(&first)))["outcome"],
+            "done"
+        );
+    });
+    assert_eq!(
+        fs::read_to_string(log.join("seen")).unwrap(),
+        "fresh\nfresh\nfresh\n"
+    );
+}
+
+#[test]
+fn a_completed_child_rebuilds_its_checkout_from_the_saved_revision() {
+    let save = r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  save:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'if test -f "$LOG/proceed"; then echo revised; else echo approved; fi > revision; echo save >> "$LOG/steps"']}
+    outputs: {revision: {kind: text, from: path, path: revision}}
+"#;
+    let checkout = r#"  checkout:
+    kind: cmd
+    workspace: new
+    inputs: {revision: {ref: outputs.save.revision}}
+    command: {argv: [sh, -ec, 'cp "$USEFUL_STEP_INPUTS/values/revision" brief; echo checkout >> "$LOG/steps"']}
+"#;
+    for section in ["", "finalizers:\n"] {
+        check_child_checkout_replay(
+            &[save, section, checkout].concat(),
+            None,
+            "seed\nsave\ncheckout\ncheckout\n",
+            "approved\napproved\n",
+            None,
+        );
+    }
+}
+
+#[test]
+fn a_nested_finalizer_recreates_its_checkout_from_the_files_its_input_reader_needs() {
+    check_child_checkout_replay(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  collect: {kind: workflow, workflow: collect.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+finalizers:
+  checkout:
+    kind: cmd
+    workspace: new
+    inputs: {plan: {ref: outputs.collect.plan}}
+    command: {argv: [sh, -ec, 'test ! -e seed; cp "$USEFUL_STEP_INPUTS/values/plan" brief; echo checkout >> "$LOG/steps"']}
+"#,
+        Some(
+            r#"schemaVersion: 1
+steps:
+  read:
+    kind: cmd
+    workspace: read
+    command: {argv: [test, -f, seed]}
+    outputs: {plan: {kind: text, from: path, path: seed}}
+exports: {plan: {ref: outputs.read.plan}}
+"#,
+        ),
+        "seed\ncheckout\nseed\ncheckout\n",
+        "brief\nbrief\n",
+        None,
+    );
+}
+
+#[test]
+fn a_reader_finalizer_rebuilds_its_incoming_files_before_the_next_finalizer_creates_a_checkout() {
+    check_child_checkout_replay(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  checked: {kind: cmd, workspace: none, command: {argv: ['true']}}
+finalizers:
+  inspect:
+    kind: cmd
+    workspace: read
+    command: {argv: [test, -s, seed]}
+    outputs: {plan: {kind: text, from: path, path: seed}}
+  checkout:
+    kind: cmd
+    workspace: new
+    inputs: {plan: {ref: outputs.inspect.plan}}
+    command: {argv: [sh, -ec, 'cp "$USEFUL_STEP_INPUTS/values/plan" brief; echo checkout >> "$LOG/steps"']}
+"#,
+        None,
+        "seed\ncheckout\nseed\ncheckout\n",
+        "brief\nbrief\n",
+        None,
+    );
+}
+
+#[test]
+fn an_edge_finalizer_replays_in_its_childs_outgoing_checkout() {
+    check_outgoing_stage_finalizer(None);
+}
+
+#[test]
+fn a_separately_repaired_child_rebuilds_from_its_selected_workspace() {
+    check_outgoing_stage_finalizer(Some("collect"));
+}
+
+fn check_outgoing_stage_finalizer(repair_stage: Option<&str>) {
+    check_child_checkout_replay(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  first: {kind: workflow, workflow: collect.yaml, on: {succeeded: collect, failed: exit.failed}}
+  collect: {kind: workflow, workflow: collect.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+finalizers:
+  stamp:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test "$(cat brief)" = brief; echo stamped > brief; echo stamp >> "$LOG/steps"; test ! -e "$LOG/pause-stamp"']}
+"#,
+        Some(
+            r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  checkout: {kind: cmd, workspace: new, command: {argv: [sh, -ec, 'test ! -e seed; echo brief > brief; echo checkout >> "$LOG/steps"']}}
+"#,
+        ),
+        if repair_stage.is_some() {
+            "seed\ncheckout\ncheckout\nstamp\ncheckout\nstamp\ncheckout\nstamp\n"
+        } else {
+            "seed\ncheckout\ncheckout\nstamp\ncheckout\nstamp\n"
+        },
+        "stamped\nstamped\n",
+        repair_stage,
+    );
+}
+
+fn check_child_checkout_replay(
+    setup: &str,
+    child: Option<&str>,
+    expected_steps: &str,
+    expected_reads: &str,
+    repair_stage: Option<&str>,
+) {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  bootstrap: {kind: workflow, workflow: bootstrap.yaml, on: {succeeded: setup, failed: exit.failed}}
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: {wait: repair, then: setup}}}
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: exit.succeeded, failed: {wait: repair, then: design}}}
+"#,
+    );
+    bundle.write_source(
+        "bootstrap.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  seed: {kind: cmd, command: {argv: [sh, -ec, 'echo brief > seed; echo seed >> "$LOG/steps"']}}
+"#,
+    );
+    bundle.write_source("setup.yaml", setup);
+    if let Some(child) = child {
+        bundle.write_source("collect.yaml", child);
+    }
+    bundle.write_source("design.yaml", r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  read: {kind: cmd, workspace: read, command: {argv: [sh, -ec, 'cat brief >> "$LOG/seen"; test -f "$LOG/proceed"']}}
+"#);
+    let root = bundle.execution_root();
+    let home = root.with_file_name("home-a");
+    let log = root.with_file_name("log");
+    fs::create_dir(&log).unwrap();
+    if repair_stage.is_some() {
+        fs::write(log.join("pause-stamp"), "").unwrap();
+    }
+    let mut create = path_command(&bundle, &home);
+    create.env("LOG", &log);
+    let initial = chained(&signed_out(create)).pop().unwrap();
+    assert_eq!(initial["wait"]["kind"], "repair");
+    let id = id(&initial);
+    if let Some(selected) = repair_stage {
+        assert_eq!(initial["wait"]["then"], "setup");
+        fs::remove_file(log.join("pause-stamp")).unwrap();
+        let package = home.join("runs").join(id).join("children/setup/000001");
+        let mut repair = run_command(
+            &home,
+            &[
+                "retry",
+                package.to_str().unwrap(),
+                "--from",
+                selected,
+                "--execution-root",
+                root.to_str().unwrap(),
+            ],
+        );
+        repair.env("LOG", &log);
+        assert_eq!(completed(&signed_out(repair))["outcome"], "succeeded");
+        let mut retry = run_command(&home, &["retry", id]);
+        retry.env("LOG", &log);
+        assert_eq!(completed(&signed_out(retry))["wait"]["then"], "design");
+    } else {
+        assert_eq!(initial["wait"]["then"], "design");
+    }
+    let (other, fresh) = move_run(&bundle, &home, id);
+    fs::write(log.join("proceed"), "").unwrap();
+    let mut retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            fresh.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry.env("LOG", &log);
+    let final_run = chained(&signed_out(retry)).pop().unwrap();
+    assert_eq!(final_run["outcome"], "succeeded", "{final_run}");
+    assert_eq!(
+        run_record(&other.join("runs").join(id))["outcome"],
+        "succeeded"
+    );
+    assert_eq!(
+        fs::read_to_string(log.join("steps")).unwrap(),
+        expected_steps
+    );
+    assert_eq!(
+        fs::read_to_string(log.join("seen")).unwrap(),
+        expected_reads
+    );
+}
+
+#[test]
+fn a_reader_runs_again_when_its_workspace_is_rebuilt() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, VALUE, OBSERVE]
+steps:
+  aSetup:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf original > plan']}
+  bEdit:
+    kind: cmd
+    dependsOn: [aSetup]
+    command: {argv: [sh, -ec, 'printf %s "$VALUE" > plan']}
+  cInspect:
+    kind: cmd
+    dependsOn: [aSetup]
+    workspace: read
+    command: {argv: [test, -f, plan]}
+    outputs:
+      plan: {kind: text, from: path, path: plan}
+  verify:
+    kind: cmd
+    dependsOn: [bEdit]
+    workspace: read
+    inputs:
+      saved: {ref: outputs.cInspect.plan}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          file=$(cat plan)
+          saved=$(cat "$USEFUL_STEP_INPUTS/values/saved")
+          printf '%s/%s\n' "$file" "$saved" >> "$OBSERVE"
+          test "$PHASE" = finish
+          test "$file" = "$saved"
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("initial");
+    let observe = home.with_file_name("observed");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .args(["--max-parallel", "1"])
+        .env("PHASE", "first")
+        .env("VALUE", "original")
+        .env("OBSERVE", &observe);
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let id = id(&terminal);
+    let record = home.with_file_name("initial-record");
+    let second = home.with_file_name("second");
+    let checkout = home.with_file_name("second-checkout");
+    fs::create_dir(&checkout).unwrap();
+    success(create(&home, id, &record));
+    success(restore(&second, &record));
+    let mut retry = run_command(
+        &second,
+        &[
+            "retry",
+            id,
+            "--from",
+            "verify",
+            "--execution-root",
+            checkout.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry
+        .env("PHASE", "second")
+        .env("VALUE", "original")
+        .env("OBSERVE", &observe);
+    let failed = signed_out(retry);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let result = read_json(
+        &second
+            .join("runs")
+            .join(id)
+            .join("attempts/000002/result/result.json"),
+    );
+    let reader = result["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "cInspect")
+        .unwrap();
+    assert_eq!(reader["state"], "succeeded");
+    compare_saved_retries(&second, id, &["--from", "bEdit"], |mut retry, home| {
+        let observe = home.join("observed");
+        retry
+            .env("PHASE", "finish")
+            .env("VALUE", "revised")
+            .env("OBSERVE", &observe);
+        let result = signed_out(retry);
+        assert_eq!(fs::read_to_string(observe).unwrap(), "revised/revised\n");
+        assert_eq!(completed(&result)["outcome"], "succeeded");
+    });
+}
+
+#[test]
+fn rebuilding_a_shared_writer_reuses_a_private_publication_by_its_actual_inputs() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [CALLS, PHASE, VALUE]
+steps:
+  setup:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf approved > plan; printf %s "$VALUE" > value']}
+    outputs: {value: {kind: text, from: path, path: value}}
+  announce:
+    kind: cmd
+    workspace: new
+    inputs: {value: {ref: outputs.setup.value}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/value" >> "$CALLS"; echo >> "$CALLS"']}
+  verify:
+    kind: cmd
+    dependsOn: [setup]
+    condition: {any: [{disposition: {node: announce, is: succeeded}}, {disposition: {node: announce, is: inherited}}]}
+    workspace: read
+    command: {argv: [sh, -ec, 'test "$(cat plan)" = approved; test "$PHASE" = retry']}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let calls = home.with_file_name("initial-calls");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "first")
+        .env("VALUE", "original")
+        .env("CALLS", &calls);
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(fs::read_to_string(calls).unwrap(), "original\n");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let id = id(&terminal);
+    compare_saved_retries(&home, id, &["--from", "verify"], |mut retry, home| {
+        let calls = home.join("calls");
+        retry
+            .env("PHASE", "retry")
+            .env("VALUE", "original")
+            .env("CALLS", &calls);
+        assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+        assert!(!calls.exists(), "publication repeated in {home:?}");
+    });
+    let changed = home.with_file_name("changed");
+    let checkout = home.with_file_name("changed-checkout");
+    fs::create_dir(&checkout).unwrap();
+    success(restore(&changed, &home.with_file_name("record")));
+    let calls = changed.join("calls");
+    let mut retry = run_command(
+        &changed,
+        &[
+            "retry",
+            id,
+            "--from",
+            "verify",
+            "--execution-root",
+            checkout.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry
+        .env("PHASE", "retry")
+        .env("VALUE", "revised")
+        .env("CALLS", &calls);
+    assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+    assert_eq!(fs::read_to_string(calls).unwrap(), "revised\n");
+}
+
+#[test]
+fn local_repairs_belong_to_the_checkout_the_attempt_kept() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [OBSERVE]
+steps:
+  check: {kind: cmd, command: {argv: [sh, -ec, 'cat plan > "$OBSERVE"; test "$(cat plan)" = repaired']}}
+"#,
+    );
+    let root = bundle.execution_root();
+    fs::write(root.join("plan"), "original").unwrap();
+    let home = root.with_file_name("home");
+    let other = root.with_file_name("restored");
+    let record = root.with_file_name("record");
+    let observe = root.with_file_name("observed");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("OBSERVE", &observe);
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+    let retained = root.with_file_name("held-aside");
+    fs::rename(root, &retained).unwrap();
+    fs::create_dir(root).unwrap();
+    fs::write(root.join("plan"), "repaired").unwrap();
+    for home in [&home, &other] {
+        let mut retry = run_command(home, &["retry", id]);
+        retry.env("OBSERVE", &observe);
+        let output = signed_out(retry);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], "rejected", "{output:?}");
+        assert_eq!(fs::read_to_string(&observe).unwrap(), "original");
+    }
+    fs::remove_dir_all(root).unwrap();
+    fs::rename(retained, root).unwrap();
+    fs::write(root.join("plan"), "repaired").unwrap();
+    let mut retry = run_command(&home, &["retry", id]);
+    retry.env("OBSERVE", &observe);
+    assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+    assert_eq!(fs::read_to_string(observe).unwrap(), "repaired");
+}
+
+#[test]
+fn replacement_replays_a_writer_whose_effective_environment_changes() {
+    let definition = r#"schemaVersion: 1
+environmentPassthrough: [LOG]
+steps:
+  setup: {kind: cmd, command: {argv: [sh, -ec, 'printf %s "${MODE:-original}" > state']}}
+  check: {kind: cmd, workspace: read, dependsOn: [setup], command: {argv: [sh, -ec, 'cat state > "$LOG"; test "$(cat state)" = revised']}}
+"#;
+    let bundle = TreeBundle::new(definition);
+    bundle.write_source(
+        "replacement.yaml",
+        &definition.replace("[LOG]", "[LOG, MODE]"),
+    );
+    let replacement = bundle.source_root().join("replacement.yaml");
+    let home = bundle.execution_root().with_file_name("home-a");
+    let log = home.with_file_name("initial-log");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("MODE", "revised").env("LOG", &log);
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fs::read_to_string(log).unwrap(), "original");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    compare_saved_retries(
+        &home,
+        id(&terminal),
+        &[
+            "--from",
+            "check",
+            "--workflow",
+            replacement.to_str().unwrap(),
+        ],
+        |mut retry, home| {
+            let log = home.join("seen");
+            retry.env("MODE", "revised").env("LOG", &log);
+            let output = signed_out(retry);
+            assert_eq!(fs::read_to_string(log).unwrap(), "revised");
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+        },
+    );
+}
+
+#[test]
+fn retry_replays_a_write_between_two_selected_workspace_entries() {
+    let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, LOG]
+steps:
+  early: {kind: cmd, workspace: read, command: {argv: [sh, -ec, 'test ! -e marker']}}
+  paint: {kind: cmd, command: {argv: [sh, -ec, 'touch marker; echo paint >> "$LOG"']}}
+  late: {kind: cmd, workspace: read, dependsOn: [early, paint], command: {argv: [test, -f, marker]}}
+  stop: {kind: cmd, workspace: none, dependsOn: [late], command: {argv: [sh, -ec, 'test "$PHASE" = retry']}}
+finalizers:
+  reset: {kind: cmd, command: {argv: [rm, -f, marker]}}
+"#;
+    for selection in [
+        &["--from", "early"][..],
+        &["--from", "early", "--from", "late"][..],
+    ] {
+        let bundle = TreeBundle::new(definition);
+        let home = bundle.execution_root().with_file_name("home-a");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .args(["--max-parallel", "1"])
+            .env("PHASE", "initial")
+            .env("LOG", home.with_file_name("initial-log"));
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "stop");
+        assert!(!bundle.execution_root().join("marker").exists());
+        fs::rename(bundle.execution_root(), home.join("lost-execution")).unwrap();
+        compare_saved_retries(&home, id(&terminal), selection, |mut retry, home| {
+            let log = home.join("writes");
+            retry.env("PHASE", "retry").env("LOG", &log);
+            let output = signed_out(retry);
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+            assert_eq!(fs::read_to_string(log).unwrap(), "paint\n");
+        });
+    }
+}
+
+#[test]
+fn retry_rechecks_a_reader_that_overlapped_the_selected_writer() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [VERSION, OBSERVE]
+steps:
+  seed: {kind: cmd, command: {argv: [sh, -ec, 'printf original > plan']}}
+  edit:
+    kind: cmd
+    dependsOn: [seed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf %s "$VERSION" > plan
+          touch "$OBSERVE.written"
+          if test "$VERSION" = original; then
+            i=0
+            while test ! -f "$OBSERVE.read" && test "$i" -lt 100; do sleep 0.1; i=$((i+1)); done
+            test -f "$OBSERVE.read"
+          fi
+  inspect:
+    kind: cmd
+    workspace: read
+    dependsOn: [seed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          i=0
+          while test ! -f "$OBSERVE.written" && test "$i" -lt 100; do sleep 0.1; i=$((i+1)); done
+          test -f "$OBSERVE.written"
+          touch "$OBSERVE.read"
+    outputs: {plan: {kind: text, from: path, path: plan}}
+  verify:
+    kind: cmd
+    workspace: read
+    dependsOn: [edit]
+    inputs: {saved: {ref: outputs.inspect.plan}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s/%s' "$(cat plan)" "$(cat "$USEFUL_STEP_INPUTS/values/saved")" > "$OBSERVE"
+          test "$(cat "$OBSERVE")" = revised/revised
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let observe = home.with_file_name("initial-observation");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .args(["--max-parallel", "2"])
+        .env("VERSION", "original")
+        .env("OBSERVE", &observe);
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "verify");
+    assert_eq!(fs::read_to_string(&observe).unwrap(), "original/original");
+    compare_saved_retries(
+        &home,
+        id(&terminal),
+        &["--from", "edit"],
+        |mut retry, home| {
+            let observe = home.join("observation");
+            retry.env("VERSION", "revised").env("OBSERVE", &observe);
+            let output = signed_out(retry);
+            assert_eq!(fs::read_to_string(observe).unwrap(), "revised/revised");
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+        },
+    );
+}
+
+#[test]
+fn replacement_retry_rebuilds_workspace_observed_only_by_finalizer() {
+    let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  setup: {kind: cmd, command: {argv: [sh, -ec, 'printf original > plan']}}
+  build: {kind: cmd, workspace: none, dependsOn: [setup], command: {argv: [sh, -ec, 'test "$PHASE" = retry']}}
+finalizers:
+  inspect:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'cat plan > "$OBSERVE"']}
+"#;
+    let bundle = TreeBundle::new(definition);
+    let revised = definition.replace("printf original", "printf revised");
+    bundle.write_source("replacement.yaml", &revised);
+    let replacement = bundle.source_root().join("replacement.yaml");
+    let home = bundle.execution_root().with_file_name("home-a");
+    let observe = home.with_file_name("initial-observation");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial").env("OBSERVE", &observe);
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "build");
+    assert_eq!(fs::read_to_string(&observe).unwrap(), "original");
+
+    let fresh = TreeBundle::new(&revised);
+    let fresh_home = fresh.execution_root().with_file_name("home");
+    let fresh_observation = fresh_home.with_file_name("observation");
+    let mut create = path_command(&fresh, &fresh_home);
+    create
+        .env("PHASE", "retry")
+        .env("OBSERVE", &fresh_observation);
+    let output = signed_out(create);
+    assert_eq!(completed(&output)["outcome"], "succeeded");
+    let expected = fs::read_to_string(fresh_observation).unwrap();
+    assert_eq!(expected, "revised");
+
+    compare_saved_retries(
+        &home,
+        id(&terminal),
+        &[
+            "--from",
+            "build",
+            "--workflow",
+            replacement.to_str().unwrap(),
+        ],
+        |mut retry, home| {
+            let observe = home.join("observation");
+            retry.env("PHASE", "retry").env("OBSERVE", &observe);
+            let output = signed_out(retry);
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+            assert_eq!(fs::read_to_string(observe).unwrap(), expected, "{home:?}");
+        },
+    );
+}
+
+#[test]
+fn retry_rechecks_readers_of_rebuilt_workspaces() {
+    for (sibling_writer, replace_definition, shared_root) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (writer, prerequisite, selection) = if sibling_writer {
+            (
+                r#"  bWrite:
+    kind: cmd
+    workspace: write
+    dependsOn: [seed]
+    command: {argv: [sh, -ec, 'printf %s "$VERSION" > plan.txt']}
+"#,
+                "seed",
+                "bWrite",
+            )
+        } else {
+            ("", "seed", "seed")
+        };
+        let definition = format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, VERSION, OBSERVE]
+steps:
+  seed:
+    kind: cmd
+    workspace: new
+    command: {{argv: [sh, -ec, 'printf %s "$VERSION" > plan.txt']}}
+{writer}  cDigest:
+    kind: cmd
+    workspace: read
+    dependsOn: [{prerequisite}]
+    command: {{argv: [test, -s, plan.txt]}}
+    outputs: {{plan: {{kind: text, from: path, path: plan.txt}}}}
+  verify:
+    kind: cmd
+    workspace: read
+    inputs: {{digest: {{ref: outputs.cDigest.plan}}}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s/%s' "$(cat "$USEFUL_STEP_INPUTS/values/digest")" "$(cat plan.txt)" > "$OBSERVE"
+          test "$PHASE" = retry
+"#
+        );
+        // The same writer and reader as siblings in the execution root, with no `new` step.
+        let definition = if shared_root {
+            let (steps, rest) = definition.split_once("  seed:\n").unwrap();
+            let (_, rest) = rest.split_once("  bWrite:\n").unwrap();
+            format!("{steps}  bWrite:\n{rest}").replace("    dependsOn: [seed]\n", "")
+        } else {
+            definition
+        };
+        let bundle = TreeBundle::new(&definition);
+        let replacement = bundle.source_root().join("replacement.yaml");
+        if replace_definition {
+            let rewritten = writer.replace("printf %s \"$VERSION\"", "printf revised");
+            bundle.write_source("replacement.yaml", &definition.replace(writer, &rewritten));
+        }
+        let home = bundle.execution_root().with_file_name("home-a");
+        let initial_observation = home.with_file_name("initial-observation");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .args(["--max-parallel", "1"])
+            .env("VERSION", "original")
+            .env("PHASE", "initial")
+            .env("OBSERVE", &initial_observation);
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            terminal["result"]["primaryIssue"]["node"]["id"], "verify",
+            "{terminal}"
+        );
+        assert_eq!(
+            fs::read_to_string(initial_observation).unwrap(),
+            "original/original"
+        );
+
+        let mut observations = Vec::new();
+        // Selecting the reader leaves the changed writer for continuation to discover.
+        let entry = if replace_definition {
+            "cDigest"
+        } else {
+            selection
+        };
+        let mut args = vec!["--from", entry];
+        if shared_root {
+            // The failed verifier does not depend on the writer, so the retry names it too.
+            args.extend(["--from", "verify"]);
+        }
+        if replace_definition {
+            args.extend(["--workflow", replacement.to_str().unwrap()]);
+        }
+        let retry_version = if replace_definition {
+            "wrong"
+        } else {
+            "revised"
+        };
+        compare_saved_retries(&home, id(&terminal), &args, |mut retry, home| {
+            let observation = home.join("observation");
+            retry
+                .env("VERSION", retry_version)
+                .env("PHASE", "retry")
+                .env("OBSERVE", &observation);
+            assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+            observations.push(fs::read_to_string(observation).unwrap());
+        });
+        if replace_definition {
+            let clean = home.with_file_name("fresh-run-root");
+            fs::create_dir(&clean).unwrap();
+            let observation = home.with_file_name("fresh-observation");
+            let mut fresh =
+                path_command_at(&bundle, &home.with_file_name("fresh-run-home"), &clean);
+            fresh
+                .args(["--workflow", "replacement.yaml", "--max-parallel", "1"])
+                .env("VERSION", retry_version)
+                .env("PHASE", "retry")
+                .env("OBSERVE", &observation);
+            assert_eq!(completed(&signed_out(fresh))["outcome"], "succeeded");
+            observations.push(fs::read_to_string(observation).unwrap());
+        }
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation == "revised/revised"),
+            "sibling writer: {sibling_writer}, replaced definition: {replace_definition}, \
+             shared root: {shared_root}, reader: {observations:?}"
+        );
+    }
+}
+
+#[test]
+fn retry_rechecks_readers_of_rebuilt_git_workspaces() {
+    let mut observations = Vec::new();
+    for replace_definition in [false, true] {
+        let version = if replace_definition {
+            "original"
+        } else {
+            "$VERSION"
+        };
+        let definition = format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE, VERSION, OBSERVE]
+steps:
+  aSetup:
+    kind: cmd
+    workspace: write
+    command: {{argv: [sh, -ec, 'printf %s "{version}" > plan.txt']}}
+  bDigest:
+    kind: cmd
+    workspace: read
+    command: {{argv: [test, -s, plan.txt]}}
+    outputs: {{plan: {{kind: text, from: path, path: plan.txt}}}}
+  cMirror:
+    kind: cmd
+    workspace: write
+    command: {{argv: [cp, plan.txt, mirror.txt]}}
+  verify:
+    kind: cmd
+    workspace: read
+    inputs: {{digest: {{ref: outputs.bDigest.plan}}}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s/%s' "$(cat "$USEFUL_STEP_INPUTS/values/digest")" "$(cat plan.txt)" > "$OBSERVE"
+          test "$PHASE" = retry
+"#
+        );
+        let bundle = TreeBundle::new(&definition);
+        let original = bundle.execution_root();
+        initialize_git_repository(original);
+        fs::write(original.join("plan.txt"), "original").unwrap();
+        fs::write(original.join("mirror.txt"), "original").unwrap();
+        git(original, &["add", "plan.txt", "mirror.txt"]);
+        git(original, &["commit", "--quiet", "-m", "original plan"]);
+        let handover_root = original.with_file_name("handover-root");
+        let fresh_run_root = original.with_file_name("fresh-run-root");
+        for root in [&handover_root, &fresh_run_root] {
+            git(
+                original,
+                &[
+                    "clone",
+                    "--quiet",
+                    "--no-hardlinks",
+                    ".",
+                    root.to_str().unwrap(),
+                ],
+            );
+        }
+        let replacement = bundle.source_root().join("replacement.yaml");
+        if replace_definition {
+            bundle.write_source(
+                "replacement.yaml",
+                &definition.replace("printf %s \"original\"", "printf %s \"revised\""),
+            );
+        }
+
+        let home = original.with_file_name("home-a");
+        let initial_observation = original.with_file_name("initial-observation");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .args(["--max-parallel", "1"])
+            .env("VERSION", "original")
+            .env("PHASE", "initial")
+            .env("OBSERVE", &initial_observation);
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "verify");
+        assert_eq!(
+            fs::read_to_string(initial_observation).unwrap(),
+            "original/original"
+        );
+
+        let other = original.with_file_name("home-b");
+        let record = original.with_file_name("record");
+        let run = id(&terminal);
+        success(create(&home, run, &record));
+        success(restore(&other, &record));
+        for (leg, host, root) in [
+            ("retained", &home, original),
+            ("handover", &other, handover_root.as_path()),
+        ] {
+            let observation = host.join("observation");
+            let mut retry = run_command(host, &["retry", run]);
+            if replace_definition {
+                retry.args([
+                    "--from",
+                    "bDigest",
+                    "--workflow",
+                    replacement.to_str().unwrap(),
+                ]);
+            } else {
+                retry.args(["--from", "aSetup", "--from", "verify"]);
+            }
+            if host == &other {
+                retry.arg("--handover").arg("--execution-root").arg(root);
+            }
+            retry
+                .env(
+                    "VERSION",
+                    if replace_definition {
+                        "wrong"
+                    } else {
+                        "revised"
+                    },
+                )
+                .env("PHASE", "retry")
+                .env("OBSERVE", &observation);
+            let output = signed_out(retry);
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+            let partition = partition_event(&output);
+            let selected_root = Path::new(
+                partition["continuation"]["workspace"]["executionRoot"]
+                    .as_str()
+                    .unwrap(),
+            );
+            if !replace_definition || host == &other {
+                assert_eq!(selected_root, root.canonicalize().unwrap(), "{host:?}");
+            }
+            observations.push((
+                replace_definition,
+                leg,
+                fs::read_to_string(observation).unwrap(),
+                fs::read_to_string(selected_root.join("mirror.txt")).unwrap(),
+            ));
+        }
+        if replace_definition {
+            let observation = original.with_file_name("fresh-observation");
+            let mut fresh = path_command_at(
+                &bundle,
+                &home.with_file_name("fresh-run-home"),
+                &fresh_run_root,
+            );
+            fresh
+                .args(["--workflow", "replacement.yaml", "--max-parallel", "1"])
+                .env("VERSION", "wrong")
+                .env("PHASE", "retry")
+                .env("OBSERVE", &observation);
+            assert_eq!(completed(&signed_out(fresh))["outcome"], "succeeded");
+            observations.push((
+                replace_definition,
+                "fresh",
+                fs::read_to_string(observation).unwrap(),
+                fs::read_to_string(fresh_run_root.join("mirror.txt")).unwrap(),
+            ));
+
+            let vouched_home = original.with_file_name("home-vouched");
+            let vouched_root = original.with_file_name("vouched");
+            fs::create_dir(&vouched_root).unwrap();
+            fs::write(vouched_root.join("plan.txt"), "vouched").unwrap();
+            success(restore(&vouched_home, &record));
+            let observation = original.with_file_name("vouched-observation");
+            let mut retry = run_command(&vouched_home, &["retry", run]);
+            retry
+                .args(["--from", "bDigest", "--workflow"])
+                .arg(&replacement)
+                .arg("--execution-root")
+                .arg(&vouched_root)
+                .env("PHASE", "retry")
+                .env("OBSERVE", &observation);
+            let output = signed_out(retry);
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+            assert_eq!(fs::read_to_string(observation).unwrap(), "vouched/vouched");
+            assert!(!vouched_root.join("mirror.txt").exists());
+        }
+    }
+    assert!(
+        observations
+            .iter()
+            .all(|(_, _, reader, writer)| reader == "revised/revised" && writer == "revised"),
+        "replaced definition, leg, reader, writer: {observations:?}"
+    );
+}
+
+#[test]
+fn repair_replays_a_changed_setup_child_before_the_reader() {
+    let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: build, failed: exit.failed}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: build}}
+"#;
+    let setup = r#"schemaVersion: 1
+steps:
+  write:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf %s original > plan.txt']}
+"#;
+    let bundle = TreeBundle::new(definition);
+    bundle.write_source("setup.yaml", setup);
+    bundle.write_source("revised-setup.yaml", &setup.replace("original", "revised"));
+    bundle.write_source(
+        "replacement.yaml",
+        &definition.replace("setup.yaml", "revised-setup.yaml"),
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'cat plan.txt > "$OBSERVE"; test "$PHASE" = retry']}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let initial_observation = home.with_file_name("initial-observation");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("OBSERVE", &initial_observation);
+    let waiting = chained(&signed_out(initial)).pop().unwrap();
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(waiting["wait"]["then"], "build", "{waiting}");
+    assert_eq!(fs::read_to_string(initial_observation).unwrap(), "original");
+    let run = id(&waiting);
+
+    let mut observations = Vec::new();
+    let replacement = bundle.source_root().join("replacement.yaml");
+    compare_saved_retries(
+        &home,
+        run,
+        &[
+            "--from",
+            "build",
+            "--workflow",
+            replacement.to_str().unwrap(),
+        ],
+        |mut retry, host| {
+            let observation = host.join("observation");
+            retry.env("PHASE", "retry").env("OBSERVE", &observation);
+            let output = signed_out(retry);
+            chained(&output);
+            let continuation = &partition_event(&output)["continuation"];
+            assert_eq!(
+                continuation["request"]["fromSteps"],
+                serde_json::json!(["build"])
+            );
+            assert_eq!(
+                run_record(&host.join("runs").join(run))["outcome"],
+                "landed"
+            );
+            observations.push(fs::read_to_string(observation).unwrap());
+        },
+    );
+
+    let clean = home.with_file_name("fresh-run-root");
+    fs::create_dir(&clean).unwrap();
+    let observation = home.with_file_name("fresh-observation");
+    let mut fresh = path_command_at(&bundle, &home.with_file_name("fresh-run-home"), &clean);
+    fresh
+        .args(["--workflow", "replacement.yaml"])
+        .env("PHASE", "retry")
+        .env("OBSERVE", &observation);
+    let done = chained(&signed_out(fresh)).pop().unwrap();
+    let run = Path::new(done["runDirectory"].as_str().unwrap());
+    assert_eq!(run_record(run)["outcome"], "landed");
+    observations.push(fs::read_to_string(observation).unwrap());
+    assert_eq!(observations, ["revised", "revised", "revised"]);
+}
+
+#[test]
+fn repair_rechecks_a_reader_across_a_completed_child() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [VERSION, PHASE, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  prepare: {kind: workflow, workflow: prepare.yaml, on: {succeeded: digest, failed: exit.failed}}
+  digest: {kind: workflow, workflow: digest.yaml, on: {succeeded: verify, failed: exit.failed}}
+  verify:
+    kind: workflow
+    workflow: verify.yaml
+    inputs: {digest: {ref: outputs.digest.plan}}
+    on: {succeeded: exit.landed, failed: {wait: repair, then: verify}}
+"#,
+    );
+    bundle.write_source(
+        "prepare.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [VERSION]
+steps:
+  resolve:
+    kind: cmd
+    workspace: write
+    command: {argv: [sh, -ec, 'printf %s "$VERSION" > resolved']}
+    outputs: {version: {kind: text, from: path, path: resolved}}
+  store:
+    kind: cmd
+    workspace: write
+    inputs: {version: {ref: outputs.resolve.version}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/version" > plan.txt']}
+"#,
+    );
+    bundle.write_source(
+        "digest.yaml",
+        r#"schemaVersion: 1
+steps:
+  read:
+    kind: cmd
+    workspace: read
+    command: {argv: [test, -s, plan.txt]}
+    outputs: {plan: {kind: text, from: path, path: plan.txt}}
+  store:
+    kind: cmd
+    workspace: none
+    inputs: {plan: {ref: outputs.read.plan}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/plan" > digest']}
+    outputs: {plan: {kind: text, from: path, path: digest}}
+exports: {plan: {ref: outputs.store.plan}}
+"#,
+    );
+    bundle.write_source(
+        "verify.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+inputs: {digest: {kind: text}}
+steps:
+  verify:
+    kind: cmd
+    workspace: write
+    inputs: {digest: {ref: inputs.digest}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s/%s' "$(cat "$USEFUL_STEP_INPUTS/values/digest")" "$(cat plan.txt)" > "$OBSERVE"
+          if test "$PHASE" = initial; then
+            touch partial.txt
+            exit 75
+          fi
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let initial_observation = home.with_file_name("initial-observation");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("VERSION", "old")
+        .env("PHASE", "initial")
+        .env("OBSERVE", &initial_observation);
+    let terminal = completed(&signed_out(initial));
+    assert_eq!(terminal["wait"]["kind"], "repair", "{terminal}");
+    assert_eq!(fs::read_to_string(initial_observation).unwrap(), "old/old");
+
+    fs::rename(
+        bundle.execution_root(),
+        home.with_file_name("lost-checkout"),
+    )
+    .unwrap();
+    let mut observations = Vec::new();
+    compare_saved_retries(&home, id(&terminal), &[], |mut retry, home| {
+        let observation = home.join("observation");
+        retry
+            .env("VERSION", "new")
+            .env("PHASE", "retry")
+            .env("OBSERVE", &observation);
+        chained(&signed_out(retry));
+        assert_eq!(
+            run_record(&home.join("runs").join(id(&terminal)))["outcome"],
+            "landed"
+        );
+        observations.push(fs::read_to_string(observation).unwrap());
+        let child = home
+            .join("runs")
+            .join(id(&terminal))
+            .join("children/digest/000001");
+        let status = success(run(home, &["show", child.to_str().unwrap()]));
+        assert!(
+            super::workflow_status::status_schema().is_valid(&status),
+            "{status}"
+        );
+        let view = success(run(home, &["view", child.to_str().unwrap()]));
+        assert!(workflow_view_schema().is_valid(&view), "{view}");
+        assert_eq!(
+            view["result"]["continuation"]["fromSteps"],
+            serde_json::json!(["read"])
+        );
+        assert_eq!(
+            view["result"]["continuation"]["reexecutedSteps"],
+            serde_json::json!(["read"])
+        );
+        assert_eq!(
+            view["result"]["continuation"]["revalidatedSteps"],
+            serde_json::json!(["store"])
+        );
+    });
+    assert_eq!(observations, ["new/new", "new/new"]);
+}
+
+#[test]
+fn retry_preserves_matching_publication_inputs() {
+    let guarded = "    condition: {equals: [{ref: outputs.gate.value}, {value: \"yes\"}]}\n";
+    for (condition, winner, preferred, guard, fallback, expected) in [
+        (
+            "",
+            "stable",
+            "yes",
+            "yes",
+            "unused-revised",
+            "initial:stable\n",
+        ),
+        (
+            guarded,
+            "stable",
+            "yes",
+            "yes",
+            "unused-revised",
+            "initial:stable\n",
+        ),
+        (
+            guarded,
+            "changed",
+            "yes",
+            "yes",
+            "unused-revised",
+            "initial:stable\nretry:changed\n",
+        ),
+        (
+            guarded,
+            "stable",
+            "yes",
+            "no",
+            "unused-revised",
+            "initial:stable\n",
+        ),
+        (
+            guarded,
+            "stable",
+            "no",
+            "yes",
+            "stable",
+            "initial:stable\nretry:stable\n",
+        ),
+    ] {
+        let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, WINNER, PREFERRED, GUARD, FALLBACK, COUNTER]
+steps:
+  gate:
+    kind: cmd
+    workspace: none
+    command: {argv: [sh, -ec, 'printf %s "$GUARD" > guard; printf %s "$PREFERRED" > preferred']}
+    outputs:
+      value: {kind: text, from: path, path: guard}
+      preferred: {kind: text, from: path, path: preferred}
+  skipped:
+    kind: cmd
+    workspace: none
+    condition: {equals: [{ref: outputs.gate.value}, {value: never}]}
+    command: {argv: ["false"]}
+  winner:
+    kind: cmd
+    workspace: none
+    condition: {equals: [{ref: outputs.gate.preferred}, {value: "yes"}]}
+    command: {argv: [sh, -ec, 'printf %s "$WINNER" > value']}
+    outputs: {value: {kind: text, from: path, path: value}}
+  fallback:
+    kind: cmd
+    workspace: none
+    command: {argv: [sh, -ec, 'printf %s "$FALLBACK" > value']}
+    outputs: {value: {kind: text, from: path, path: value}}
+  publish:
+    kind: cmd
+    workspace: none
+    dependsOn: [skipped]
+PUBLISH_GUARD    inputs: {value: {firstOf: [outputs.winner.value, outputs.fallback.value]}}
+    command: {argv: [sh, -ec, 'printf "%s:%s\n" "$PHASE" "$(cat "$USEFUL_STEP_INPUTS/values/value")" >> "$COUNTER"']}
+  verify:
+    kind: cmd
+    workspace: none
+    dependsOn: [publish]
+    command: {argv: [sh, -ec, 'test "$PHASE" = retry']}
+"#;
+        let bundle = TreeBundle::new(&definition.replace("PUBLISH_GUARD", condition));
+        let home = bundle.execution_root().with_file_name("home-a");
+        let original_count = home.with_file_name("initial-publications");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("PHASE", "initial")
+            .env("WINNER", "stable")
+            .env("PREFERRED", "yes")
+            .env("FALLBACK", "unused-original")
+            .env("GUARD", "yes")
+            .env("COUNTER", &original_count);
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            terminal["result"]["primaryIssue"]["node"]["id"], "verify",
+            "{terminal}"
+        );
+        assert_eq!(
+            fs::read_to_string(&original_count).unwrap(),
+            "initial:stable\n"
+        );
+
+        let mut counts = Vec::new();
+        compare_saved_retries(
+            &home,
+            id(&terminal),
+            &["--from", "gate", "--from", "fallback", "--from", "winner"],
+            |mut retry, home| {
+                let counter = home.join("publications");
+                fs::copy(&original_count, &counter).unwrap();
+                retry
+                    .env("PHASE", "retry")
+                    .env("WINNER", winner)
+                    .env("PREFERRED", preferred)
+                    .env("FALLBACK", fallback)
+                    .env("GUARD", guard)
+                    .env("COUNTER", &counter);
+                assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+                counts.push(fs::read_to_string(counter).unwrap());
+            },
+        );
+        assert_eq!(
+            counts,
+            [expected, expected],
+            "winner {winner}, preferred {preferred}, guard {guard}, condition {condition}"
+        );
+    }
+}
+
+#[test]
+fn retry_keeps_a_guarded_publication_when_its_writer_is_replayed() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, OBSERVE]
+steps:
+  setup:
+    kind: cmd
+    workspace: write
+    command: {argv: [sh, -ec, 'printf approved > plan.txt']}
+  publish:
+    kind: cmd
+    workspace: none
+    dependsOn: [setup]
+    condition:
+      any:
+        - {disposition: {node: setup, is: succeeded}}
+        - {disposition: {node: setup, is: inherited}}
+    outputs: {receipt: {kind: text, from: path, path: receipt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$COUNTER"
+          printf 'receipt-%s' "$(wc -l < "$COUNTER" | tr -d ' ')" > receipt
+  build:
+    kind: cmd
+    workspace: read
+    dependsOn: [setup]
+    inputs: {receipt: {ref: outputs.publish.receipt}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf '%s/%s' "$(cat plan.txt)" "$(cat "$USEFUL_STEP_INPUTS/values/receipt")" > "$OBSERVE"
+          test "$PHASE" = retry
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let original_count = home.with_file_name("initial-publications");
+    let initial_observation = home.with_file_name("initial-observation");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("COUNTER", &original_count)
+        .env("OBSERVE", &initial_observation);
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        terminal["result"]["primaryIssue"]["node"]["id"], "build",
+        "{terminal}"
+    );
+    assert_eq!(
+        fs::read_to_string(initial_observation).unwrap(),
+        "approved/receipt-1"
+    );
+
+    // The handover replays `setup`, so the guard reads `succeeded` there and `inherited`
+    // in place. Neither leg publishes again.
+    let mut observations = Vec::new();
+    compare_saved_retries(
+        &home,
+        id(&terminal),
+        &["--from", "build"],
+        |mut retry, home| {
+            let counter = home.join("publications");
+            fs::copy(&original_count, &counter).unwrap();
+            let observation = home.join("observation");
+            retry
+                .env("PHASE", "retry")
+                .env("COUNTER", &counter)
+                .env("OBSERVE", &observation);
+            assert_eq!(completed(&signed_out(retry))["outcome"], "succeeded");
+            observations.push((
+                fs::read_to_string(observation).unwrap(),
+                fs::read_to_string(counter).unwrap(),
+            ));
+        },
+    );
+    let kept = ("approved/receipt-1".to_owned(), "published\n".to_owned());
+    assert_eq!(observations, [kept.clone(), kept]);
+}
+
+#[test]
+fn retry_preserves_a_live_file_deletion_and_replays_the_file_on_handover() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  seed:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'printf approved > plan.txt; touch marker']}
+  verify:
+    kind: cmd
+    workspace: read
+    dependsOn: [seed]
+    command: {argv: [sh, -ec, 'test -f marker; if test -f plan.txt; then cat plan.txt; else printf removed; fi > "$OBSERVE"; test "$PHASE" = retry']}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let initial_observation = home.with_file_name("initial-observation");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .env("PHASE", "initial")
+        .env("OBSERVE", &initial_observation);
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        terminal["result"]["primaryIssue"]["node"]["id"], "verify",
+        "{terminal}"
+    );
+    assert_eq!(fs::read_to_string(initial_observation).unwrap(), "approved");
+    let run = id(&terminal);
+    let mut observations = Vec::new();
+    compare_saved_retries(&home, run, &["--from", "verify"], |mut retry, host| {
+        if host == home {
+            let seed = home.join("runs").join(run).join("workspaces/seed");
+            fs::remove_file(seed.join("plan.txt")).unwrap();
+            assert!(seed.join("marker").is_file());
+        }
+        let observation = host.join("observation");
+        retry.env("PHASE", "retry").env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        observations.push((
+            output.status.code(),
+            fs::read_to_string(observation).unwrap_or_default(),
+        ));
+    });
+    assert_eq!(
+        observations,
+        [
+            (Some(0), "removed".to_owned()),
+            (Some(0), "approved".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn retry_rebuilds_each_workspace_at_the_entry_its_selected_writer_needs() {
+    let definition = r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+steps:
+  setupA:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'printf A > data']}
+  editA:
+    kind: cmd
+    workspace: write
+    dependsOn: [setupA]
+    command: {argv: [sh, -ec, 'printf x >> data']}
+    outputs:
+      data: {kind: text, from: path, path: data}
+  setupB:
+    kind: cmd
+    workspace: B_WORKSPACE
+    command: {argv: [sh, -ec, 'printf B > data']}
+  editB:
+    kind: cmd
+    workspace: write
+    dependsOn: [setupB]
+    condition: {disposition: {node: editA, is: succeeded}}
+    command: {argv: [sh, -ec, 'printf x >> data']}
+    outputs:
+      data: {kind: text, from: path, path: data}
+  test:
+    kind: cmd
+    workspace: none
+    inputs:
+      product: {ref: outputs.editB.data}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/product" > "$OBSERVE"; test "$PHASE" = retry']}
+finalizers:
+  cleanup:
+    kind: cmd
+    workspace: write
+    when: [failed]
+    inputs:
+      receipt: {ref: outputs.editA.data}
+    command: {argv: [sh, -ec, 'rm -f data']}
+  package:
+    kind: cmd
+    workspace: read
+    when: [succeeded]
+    inputs:
+      receipt: {ref: outputs.editA.data}
+    command: {argv: [sh, -ec, 'test "$(cat data)" = Ax']}
+"#;
+    for workspace in ["new", "write"] {
+        let bundle = TreeBundle::new(&definition.replace("B_WORKSPACE", workspace));
+        let home = bundle.execution_root().with_file_name("home-a");
+        let observed = bundle
+            .execution_root()
+            .with_file_name("initial-observation");
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial").env("OBSERVE", &observed);
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(first["result"]["primaryIssue"]["node"]["id"], "test");
+        assert_eq!(fs::read_to_string(observed).unwrap(), "Bx");
+
+        fs::rename(
+            home.join("runs").join(id(&first)).join("workspaces/setupA"),
+            home.join("lost-a"),
+        )
+        .unwrap();
+        compare_saved_retries(&home, id(&first), &["--from", "test"], |mut retry, home| {
+            let observed = home.join("observation");
+            retry.env("PHASE", "retry").env("OBSERVE", &observed);
+            let output = signed_out(retry);
+            assert_eq!(
+                fs::read_to_string(observed).unwrap(),
+                if home.ends_with("home-a") {
+                    "Bxx"
+                } else {
+                    "Bx"
+                },
+                "{workspace} {home:?}"
+            );
+            assert_eq!(completed(&output)["outcome"], "succeeded");
+        });
+    }
+}
+
+#[test]
+fn retry_replays_a_read_steps_recovery_write_and_keeps_its_dependents_receipt() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, OBSERVE]
+outcomes: [landed, failed]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    inputs:
+      receipt: {ref: outputs.design.receipt}
+    on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: build}}
+"#,
+    );
+    bundle.write_source("design.yaml", r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    command: {argv: [sh, -ec, 'test -e repaired']}
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        command:
+          argv:
+            - sh
+            - -ec
+            - |
+              touch repaired
+              echo '{"schemaVersion":1,"decision":"recheck","summary":"Fixed","reason":"Check failed"}' > "$USEFUL_RECOVERY_RESULT"
+  publish:
+    kind: cmd
+    workspace: none
+    dependsOn: [check]
+    command: {argv: [sh, -ec, 'echo published >> "$COUNTER"; wc -l < "$COUNTER" | tr -d " " > receipt']}
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+exports:
+  receipt: {ref: outputs.publish.receipt}
+"#);
+    bundle.write_source("build.yaml", r#"schemaVersion: 1
+environmentPassthrough: [PHASE, OBSERVE]
+inputs:
+  receipt: {kind: text}
+steps:
+  check:
+    kind: cmd
+    workspace: read
+    inputs:
+      receipt: {ref: inputs.receipt}
+    command: {argv: [sh, -ec, 'test -f repaired; cat "$USEFUL_STEP_INPUTS/values/receipt" > "$OBSERVE"; test "$PHASE" = retry']}
+"#);
+    let home = bundle.execution_root().with_file_name("home-a");
+    let count = home.with_file_name("publications");
+    let observed = home.with_file_name("observation");
+    let execute = |mut command: Command, phase: &str| {
+        command
+            .env("PHASE", phase)
+            .env("COUNTER", &count)
+            .env("OBSERVE", &observed);
+        signed_out(command)
+    };
+    let first = completed(&execute(path_command(&bundle, &home), "initial"));
+    assert_eq!(first["wait"]["kind"], "repair");
+    assert_eq!(fs::read_to_string(&observed).unwrap(), "1\n");
+    compare_saved_retries(&home, id(&first), &[], |retry, _| {
+        fs::remove_file(&observed).unwrap();
+        let output = execute(retry, "retry");
+        chained(&output);
+        assert_eq!(fs::read_to_string(&observed).unwrap(), "1\n");
+        assert_eq!(fs::read_to_string(&count).unwrap(), "published\n");
+    });
+}
+
+#[test]
+fn retry_rebuilds_a_recovery_handlers_files_and_rereads_them_when_the_handler_ran() {
+    for (from, prefilled, version) in [
+        ("check", "no", "v1"),
+        ("seed", "no", "v2"),
+        ("repair", "no", "v2"),
+        ("repair", "yes", "v2"),
+        ("repair", "yes", "v1"),
+    ] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [PREFILLED, VERSION, PHASE, OBSERVE]
+steps:
+  seed:
+    kind: cmd
+    workspace: new
+    command: {argv: [sh, -ec, 'if test "$PREFILLED" = yes; then printf v1 > repaired; fi']}
+  repair:
+    kind: cmd
+    workspace: read
+    dependsOn: [seed]
+    command: {argv: [sh, -ec, 'test -f repaired && test "$(cat repaired)" = "$VERSION"']}
+    recovery:
+      retries: 1
+      handler:
+        kind: cmd
+        command:
+          argv:
+            - sh
+            - -ec
+            - |
+              printf %s "$VERSION" > repaired
+              echo '{"schemaVersion":1,"decision":"recheck","summary":"Fixed","reason":"Missing file"}' > "$USEFUL_RECOVERY_RESULT"
+  digest:
+    kind: cmd
+    workspace: read
+    dependsOn: [repair]
+    command: {argv: [test, -f, repaired]}
+    outputs: {version: {kind: text, from: path, path: repaired}}
+  check:
+    kind: cmd
+    workspace: read
+    inputs: {version: {ref: outputs.digest.version}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/version" > "$OBSERVE"; cmp "$OBSERVE" repaired; test "$PHASE" = retry']}
+"#,
+        );
+        let home = bundle.execution_root().with_file_name("home-a");
+        let observed = home.with_file_name("initial-observation");
+        let mut initial = path_command(&bundle, &home);
+        initial
+            .env("PHASE", "initial")
+            .env("VERSION", "v1")
+            .env("PREFILLED", prefilled)
+            .env("OBSERVE", &observed);
+        let output = signed_out(initial);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(first["result"]["primaryIssue"]["node"]["id"], "check");
+        assert_eq!(fs::read_to_string(observed).unwrap(), "v1");
+
+        compare_saved_retries(&home, id(&first), &["--from", from], |mut retry, home| {
+            let observed = home.join("observation");
+            retry
+                .env("PHASE", "retry")
+                .env("VERSION", version)
+                .env("PREFILLED", prefilled)
+                .env("OBSERVE", &observed);
+            let output = signed_out(retry);
+            assert_eq!(
+                fs::read_to_string(observed).unwrap(),
+                version,
+                "{from} {home:?}"
+            );
+            let terminal = completed(&output);
+            assert_eq!(terminal["outcome"], "succeeded");
+            if prefilled == "yes" && version == "v1" {
+                let digest = terminal["result"]["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|step| step["id"] == "digest")
+                    .unwrap();
+                assert_eq!(digest["state"], "succeeded");
+            }
+        });
+    }
+}
+
+#[test]
+fn handover_replays_a_child_that_wrote_from_a_finalizer() {
+    for descendant in [false, true] {
+        let bundle = TreeBundle::new(
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [landed, failed]
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.landed, failed: {wait: repair, then: build}}}
+"#,
+        );
+        let approval = r#"schemaVersion: 1
+steps:
+  draft: {kind: cmd, workspace: none, command: {argv: [touch, draft.txt]}}
+finalizers:
+  approve:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test "$(cat plan.txt)" = baseline; printf approved > plan.txt']}
+"#;
+        if descendant {
+            bundle.write_source(
+                "design.yaml",
+                r#"schemaVersion: 1
+steps:
+  approval: {kind: workflow, workflow: approval.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+            );
+            bundle.write_source("approval.yaml", approval);
+        } else {
+            bundle.write_source("design.yaml", approval);
+        }
+        bundle.write_source(
+            "build.yaml",
+            r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  verify:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test "$PHASE" = retry; cp plan.txt built-from; test "$(cat built-from)" = approved']}
+"#,
+        );
+
+        let execution = bundle.execution_root();
+        let home = execution.with_file_name("home-a");
+        let other = execution.with_file_name("home-b");
+        let record = execution.with_file_name("record");
+        let new = execution.with_file_name("execution-b");
+        fs::create_dir(&new).unwrap();
+        for root in [execution, &new] {
+            fs::write(root.join("plan.txt"), "baseline").unwrap();
+        }
+        let mut initial = path_command(&bundle, &home);
+        initial.env("PHASE", "initial");
+        let waiting = completed(&signed_out(initial));
+        assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+        assert_eq!(waiting["wait"]["step"], serde_json::json!(["build"]));
+        let id = id(&waiting);
+        success(create(&home, id, &record));
+
+        let mut retry = run_command(&home, &["retry", id]);
+        retry.env("PHASE", "retry");
+        chained(&signed_out(retry));
+        let run = home.join("runs").join(id);
+        assert_eq!(run_record(&run)["outcome"], "landed");
+        assert_eq!(ordinals_of(&run.join("children/design")), ["000001"]);
+        assert_eq!(
+            fs::read_to_string(execution.join("built-from")).unwrap(),
+            "approved"
+        );
+
+        success(restore(&other, &record));
+        discard_source_host(&bundle, &home);
+        let mut handover = run_command(
+            &other,
+            &[
+                "retry",
+                id,
+                "--execution-root",
+                new.to_str().unwrap(),
+                "--handover",
+            ],
+        );
+        handover.env("PHASE", "retry");
+        let output = signed_out(handover);
+        chained(&output);
+        let restored = other.join("runs").join(id);
+        let partition = partition_event(&output);
+        assert_eq!(
+            partition["continuation"]["fromSteps"],
+            serde_json::json!(["design"]),
+            "descendant: {descendant}, partition: {partition}"
+        );
+        let design = restored.join("children/design/000001");
+        let author = if descendant {
+            design.join("children/approval/000001")
+        } else {
+            design
+        };
+        let replay = read_json(&author.join("attempts/000002/result/result.json"));
+        let draft = replay["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == "draft")
+            .unwrap();
+        assert_eq!(draft["state"], "inherited", "{replay}");
+        assert_eq!(run_record(&restored)["outcome"], "landed");
+        assert_eq!(
+            fs::read_to_string(new.join("built-from")).unwrap(),
+            "approved"
+        );
+    }
+}
+
+#[test]
+fn handover_rebuilds_the_execution_root_for_own_finalizers_in_steps() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  provision: {kind: cmd, command: {argv: [sh, -ec, 'echo ready >> resource.lock']}}
+  test:
+    kind: cmd
+    workspace: new
+    dependsOn: [provision]
+    command: {argv: [sh, -ec, 'test "$PHASE" = retry']}
+finalizers:
+  cleanup: {kind: cmd, command: {argv: [sh, -ec, 'test "$(cat resource.lock)" = ready']}}
+"#,
+    );
+    let execution = bundle.execution_root();
+    let home = execution.with_file_name("home-a");
+    let other = execution.with_file_name("home-b");
+    let record = execution.with_file_name("record");
+    let new = execution.with_file_name("execution-b");
+    fs::create_dir(&new).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial");
+    let output = signed_out(initial);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "test");
+    let id = id(&terminal);
+    success(create(&home, id, &record));
+
+    let mut retry = run_command(&home, &["retry", id, "--from", "test"]);
+    retry.env("PHASE", "retry");
+    let retried = completed(&signed_out(retry));
+    assert_eq!(retried["outcome"], "succeeded");
+    assert_eq!(
+        retried["result"]["finalization"]["finalizers"][0]["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        fs::read_to_string(execution.join("resource.lock")).unwrap(),
+        "ready\n"
+    );
+
+    success(restore(&other, &record));
+    discard_source_host(&bundle, &home);
+    let mut handover = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--from",
+            "test",
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    handover.env("PHASE", "retry");
+    let output = signed_out(handover);
+    let retried = completed(&output);
+    assert_eq!(retried["outcome"], "succeeded");
+    assert_eq!(
+        retried["result"]["finalization"]["finalizers"][0]["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        partition_event(&output)["continuation"]["fromSteps"],
+        serde_json::json!(["provision", "test"])
+    );
+    assert_eq!(
+        fs::read_to_string(new.join("resource.lock")).unwrap(),
+        "ready\n"
+    );
+}
+
+#[test]
+fn handover_rebuilds_the_execution_root_for_own_finalizers_in_edges() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [landed, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: build, failed: exit.failed}}
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: build}}
+finalizers:
+  cleanup: {kind: cmd, command: {argv: [sh, -ec, 'test "$(cat resource.lock)" = ready']}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+steps:
+  provision: {kind: cmd, command: {argv: [sh, -ec, 'echo ready >> resource.lock']}}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  test: {kind: cmd, workspace: none, command: {argv: [sh, -ec, 'test "$PHASE" = retry']}}
+"#,
+    );
+    let execution = bundle.execution_root();
+    let home = execution.with_file_name("home-a");
+    let other = execution.with_file_name("home-b");
+    let record = execution.with_file_name("record");
+    let new = execution.with_file_name("execution-b");
+    fs::create_dir(&new).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial");
+    let output = signed_out(initial);
+    // Inspect the durable repair wait even when create fails to render a waiting run
+    // whose root has finalizers.
+    let runs = home.join("runs");
+    let mut entries = fs::read_dir(runs).unwrap();
+    let run = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    let wait = read_json(&run.join("wait.json"));
+    assert_eq!(wait["kind"], "repair", "{output:?}");
+    let id = run.file_name().unwrap().to_str().unwrap();
+    success(create(&home, id, &record));
+
+    let mut retry = run_command(&home, &["retry", id]);
+    retry.env("PHASE", "retry");
+    chained(&signed_out(retry));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(
+        attempt_result(&run, 2)["finalization"]["finalizers"][0]["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        fs::read_to_string(execution.join("resource.lock")).unwrap(),
+        "ready\n"
+    );
+
+    success(restore(&other, &record));
+    discard_source_host(&bundle, &home);
+    let mut handover = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    handover.env("PHASE", "retry");
+    let output = signed_out(handover);
+    chained(&output);
+    let restored = other.join("runs").join(id);
+    assert_eq!(run_record(&restored)["outcome"], "landed");
+    assert_eq!(
+        attempt_result(&restored, 2)["finalization"]["finalizers"][0]["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        partition_event(&output)["continuation"]["fromSteps"],
+        serde_json::json!(["setup"])
+    );
+    assert_eq!(wait["release"]["resumesFrom"], "setup");
+    assert_eq!(
+        fs::read_to_string(new.join("resource.lock")).unwrap(),
+        "ready\n"
+    );
+}
+
+#[test]
+fn handover_preserves_an_explicit_request_on_a_backward_route() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [P_OUTCOME]
+outcomes: [landed, failed]
+steps:
+  a: {kind: workflow, workflow: own.yaml, on: {ready: x, landed: x, failed: exit.failed}}
+  p:
+    kind: workflow
+    workflow: own.yaml
+    on: {ready: {wait: repair, then: x}, landed: exit.landed, failed: exit.failed}
+  x: {kind: workflow, workflow: root-step.yaml, on: {succeeded: p, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "own.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [P_OUTCOME]
+outcomes: [ready, landed, failed]
+outcome: {from: outputs.work.verdict, onFailure: failed}
+steps:
+  work:
+    kind: cmd
+    workspace: none
+    command: {argv: [sh, -ec, 'printf "%s" "$P_OUTCOME" > verdict']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict}
+"#,
+    );
+    bundle.write_source(
+        "root-step.yaml",
+        r#"schemaVersion: 1
+steps:
+  work: {kind: cmd, command: {argv: [touch, rebuilt]}}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("P_OUTCOME", "ready");
+    let documents = chained(&signed_out(initial));
+    assert_eq!(documents.len(), 2);
+    let terminal = &documents[1];
+    assert_eq!(terminal["wait"]["kind"], "repair");
+    assert!(step_states(&terminal["result"]).contains(&("p".to_owned(), "succeeded".to_owned())));
+    let id = id(terminal);
+    let (other, new) = move_run(&bundle, &home, id);
+
+    let mut retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--from",
+            "p",
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry.env("P_OUTCOME", "landed");
+    let documents = chained(&signed_out(retry));
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0]["attemptNumber"], 3);
+    assert_eq!(documents[0]["outcome"], "continued");
+    assert_eq!(documents[1]["attemptNumber"], 4);
+    assert_eq!(documents[1]["outcome"], "succeeded");
+    assert!(
+        step_states(&documents[1]["result"]).contains(&("p".to_owned(), "succeeded".to_owned()))
+    );
+
+    let run = other.join("runs").join(id);
+    let result = attempt_result(&run, 3);
+    assert_eq!(
+        result["continuation"]["request"]["fromSteps"],
+        serde_json::json!(["p"])
+    );
+    assert_eq!(
+        result["continuation"]["fromSteps"],
+        serde_json::json!(["x"])
+    );
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert!(new.join("rebuilt").is_file());
+}
+
+#[test]
+fn handover_replays_a_root_writer_before_a_revisited_stage() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [P_OUTCOME]
+outcomes: [landed, failed]
+steps:
+  p:
+    kind: workflow
+    workflow: choose.yaml
+    on:
+      repeat: {then: s, limit: 1, else: {wait: repair, runner: release, then: p}}
+      consume: r
+      failed: exit.failed
+  s: {kind: workflow, workflow: prepare.yaml, on: {succeeded: p, failed: exit.failed}}
+  r: {kind: workflow, workflow: consume.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "choose.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [P_OUTCOME]
+outcomes: [repeat, consume, failed]
+outcome: {from: outputs.choose.verdict, onFailure: failed}
+steps:
+  choose:
+    kind: cmd
+    workspace: none
+    command: {argv: [sh, -ec, 'printf "%s" "$P_OUTCOME" > verdict']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict}
+"#,
+    );
+    bundle.write_source(
+        "prepare.yaml",
+        r#"schemaVersion: 1
+steps:
+  write: {kind: cmd, command: {argv: [touch, package]}}
+"#,
+    );
+    bundle.write_source(
+        "consume.yaml",
+        r#"schemaVersion: 1
+steps:
+  check: {kind: cmd, command: {argv: [test, -f, package]}}
+"#,
+    );
+    let execution = bundle.execution_root();
+    let home = execution.with_file_name("home-a");
+    let other = execution.with_file_name("home-b");
+    let record = execution.with_file_name("record");
+    let new = execution.with_file_name("execution-b");
+    fs::create_dir(&new).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("P_OUTCOME", "repeat");
+    let documents = chained(&signed_out(initial));
+    let waiting = documents.last().unwrap();
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["p"]));
+    let next_attempt = waiting["attemptNumber"].as_u64().unwrap() + 1;
+    let id = id(waiting);
+    let run = home.join("runs").join(id);
+    let wait = read_json(&run.join("wait.json"));
+    success(create(&home, id, &record));
+
+    let mut retry = run_command(&home, &["retry", id]);
+    retry.env("P_OUTCOME", "consume");
+    chained(&signed_out(retry));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(ordinals_of(&run.join("children/s")), ["000001"]);
+
+    success(restore(&other, &record));
+    discard_source_host(&bundle, &home);
+    let mut handover = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    handover.env("P_OUTCOME", "consume");
+    let output = signed_out(handover);
+    let restored = other.join("runs").join(id);
+    let continuation = &attempt_result(&restored, next_attempt)["continuation"];
+    assert_eq!(
+        continuation["request"]["fromSteps"],
+        serde_json::json!(["p"])
+    );
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["s"]));
+    assert_eq!(wait["release"]["resumesFrom"], continuation["fromSteps"][0]);
+    chained(&output);
+    assert_eq!(run_record(&restored)["outcome"], "landed");
+    assert_eq!(
+        ordinals_of(&restored.join("children/s")),
+        ["000001", "000002"]
+    );
+    assert!(new.join("package").is_file());
+}
+
+#[test]
+fn handover_replays_a_limited_edge_to_rebuild_the_execution_root() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [landed, failed]
+steps:
+  enter: {kind: workflow, workflow: pass.yaml, on: {succeeded: choose, failed: exit.failed}}
+  prepare: {kind: workflow, workflow: prepare.yaml, on: {succeeded: choose, failed: exit.failed}}
+  choose:
+    kind: workflow
+    workflow: pass.yaml
+    on:
+      succeeded: {then: prepare, limit: 1, else: consume}
+      failed: exit.failed
+  consume:
+    kind: workflow
+    workflow: consume.yaml
+    on: {succeeded: exit.landed, failed: {wait: repair, then: consume}}
+"#,
+    );
+    bundle.write_source(
+        "pass.yaml",
+        r#"schemaVersion: 1
+steps:
+  pass: {kind: cmd, command: {argv: ["true"]}}
+"#,
+    );
+    bundle.write_source(
+        "prepare.yaml",
+        r#"schemaVersion: 1
+steps:
+  write: {kind: cmd, command: {argv: [touch, package]}}
+"#,
+    );
+    bundle.write_source(
+        "consume.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  check: {kind: cmd, command: {argv: [sh, -ec, 'test -f package; test "$PHASE" = handover']}}
+"#,
+    );
+    let home = bundle.execution_root().with_file_name("home-a");
+    let mut initial = path_command(&bundle, &home);
+    initial.env("PHASE", "initial");
+    let documents = chained(&signed_out(initial));
+    let waiting = documents.last().unwrap();
+    assert_eq!(waiting["wait"]["kind"], "repair");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["consume"]));
+    assert!(bundle.execution_root().join("package").is_file());
+    let id = id(waiting);
+    let edges = serde_json::json!({"choose.succeeded": 1});
+    assert_eq!(success(run(&home, &["show", id]))["record"]["edges"], edges);
+    let (other, new) = move_run(&bundle, &home, id);
+    assert_eq!(fs::read_dir(&new).unwrap().count(), 0);
+
+    let mut retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry.env("PHASE", "handover");
+    let documents = chained(&signed_out(retry));
+    let restored = other.join("runs").join(id);
+    assert_eq!(
+        ordinals_of(&restored.join("children/prepare")),
+        ["000001", "000002"]
+    );
+    assert!(new.join("package").is_file());
+    assert_eq!(documents.last().unwrap()["outcome"], "succeeded");
+    assert_eq!(run_record(&restored)["outcome"], "landed");
+    assert_eq!(
+        success(run(&other, &["show", id]))["record"]["edges"],
+        edges
+    );
 }
 
 #[test]
@@ -1040,7 +8153,7 @@ steps:
         bundle.write_source("design.yaml", &design.replace("    workspace: none\n", ""));
         bundle.write_source(
             "ready.yaml",
-            "schemaVersion: 1\nsteps:\n  check: {kind: cmd, workspace: new, command: {argv: ['true']}}\n",
+            "schemaVersion: 1\nsteps:\n  check: {kind: cmd, workspace: none, command: {argv: ['true']}}\n",
         );
         let root = bundle.execution_root().parent().unwrap();
         let mut initial = path_command(&bundle, &root.join("home-a"));
@@ -1050,11 +8163,8 @@ steps:
         assert_eq!(wait["kind"], "approval");
         assert_eq!(wait["then"], "merge");
         assert_eq!(wait["onHandBack"], on_hand_back);
-        let expected = if on_hand_back == "merge" {
-            serde_json::json!({"permitted": true})
-        } else {
-            serde_json::json!({"permitted": false, "executionRootSteps": [{"id": "design", "child": "plan"}]})
-        };
+        let expected =
+            serde_json::json!({"resumesFrom": "merge", "handBackResumesFrom": on_hand_back});
         assert_eq!(wait["release"], expected);
         let run = Path::new(terminal["runDirectory"].as_str().unwrap());
         assert_eq!(read_json(&run.join("wait.json"))["release"], expected);
@@ -1068,7 +8178,10 @@ fn a_restored_stage_rebuilds_its_workspace_in_the_same_child() {
     let (run, new, calls) = retry_restored_stage(&bundle);
     let build = run.join("children/build");
     assert_eq!(ordinals_of(&build), ["000001"], "{calls}");
-    assert_eq!(calls, "design\nprepare\ncheck\npackage\nprepare\npackage\n");
+    assert_eq!(
+        calls,
+        "design\nprepare\ncheck\npackage\nprepare\ncheck\npackage\n"
+    );
     let child = build.join("000001");
     assert_eq!(attempt_count(&child), 2);
     let result = attempt_result(&child, 2);
@@ -1080,23 +8193,19 @@ fn a_restored_stage_rebuilds_its_workspace_in_the_same_child() {
     );
     assert_eq!(
         continuation["reexecutedSteps"],
-        serde_json::json!(["prepare", "package"])
-    );
-    assert_eq!(
-        continuation["revalidatedSteps"],
-        serde_json::json!(["check"])
+        serde_json::json!(["prepare", "check", "package"])
     );
     assert_eq!(
         step_states(&result),
         states(&[
             ("prepare", "succeeded"),
-            ("check", "inherited"),
+            ("check", "succeeded"),
             ("package", "succeeded")
         ])
     );
     assert_eq!(
         fs::read_to_string(run.join("attempts/000002/result/exports/0001")).unwrap(),
-        "abc123+checked-initial"
+        "abc123+checked-continuation"
     );
     assert_eq!(fs::read_dir(new).unwrap().count(), 0);
 }
@@ -1136,13 +8245,16 @@ fn retry_restores_binary_outputs_from_the_prior_attempt() {
     assert_eq!(terminal["outcome"], "failed", "{terminal}");
     let id = id(&terminal);
     let (other, new) = move_run(&bundle, &home, id);
+    let restored = other.join("runs").join(id);
+    let before = file_tree(&restored);
     let unavailable = run(&other, &["retry", id, "--from", "second"]);
     assert_eq!(unavailable.status.code(), Some(1));
     let refusal: Value = serde_json::from_slice(&unavailable.stdout).unwrap();
     assert_eq!(
-        refusal["diagnostics"][0]["code"], "execution_root_unavailable",
+        refusal["diagnostics"][0]["code"], "continuation_execution_root_unavailable",
         "{refusal}"
     );
+    assert_eq!(file_tree(&restored), before);
     fs::write(new.join("ready"), "").unwrap();
     let retried = completed(&run(
         &other,
@@ -1201,13 +8313,16 @@ fn resume_settles_the_restored_abandoned_attempt() {
 fn check_resumed_second_step(other: &Path, new: &Path, id: &str) {
     let status = success(run(other, &["show", id]));
     assert_eq!(status["recovery"]["status"], "abandoned");
+    let restored = other.join("runs").join(id);
+    let before = file_tree(&restored);
     let unavailable = run(other, &["resume", id]);
     assert_eq!(unavailable.status.code(), Some(1));
     let refusal: Value = serde_json::from_slice(&unavailable.stdout).unwrap();
     assert_eq!(
-        refusal["diagnostics"][0]["code"], "execution_root_unavailable",
+        refusal["diagnostics"][0]["code"], "continuation_execution_root_unavailable",
         "{refusal}"
     );
+    assert_eq!(file_tree(&restored), before);
     let after_refusal = success(run(other, &["show", id]));
     assert_eq!(after_refusal["recovery"]["status"], "abandoned");
     assert_eq!(
@@ -1326,9 +8441,28 @@ fn answer_resolves_the_restored_design_wait() {
 #[test]
 fn a_delivered_cloud_event_resolves_the_restored_wait() {
     let bundle = cloud_wait_tree();
+    let (other, new, id) = move_run_with_delivered_cloud_event(&bundle);
+    fs::write(new.join("verdict-merge"), "landed").unwrap();
+    let resumed = completed(&run(
+        &other,
+        &["resume", &id, "--execution-root", new.to_str().unwrap()],
+    ));
+    assert_eq!(resumed["attemptNumber"], 2);
+    assert_eq!(resumed["outcome"], "succeeded");
+    assert_eq!(
+        resumed["result"]["continuation"]["fromSteps"],
+        serde_json::json!(["merge"])
+    );
+    assert_eq!(
+        fs::read_to_string(new.join("seen-awaited")).unwrap(),
+        AWAITED
+    );
+}
+
+fn move_run_with_delivered_cloud_event(bundle: &TreeBundle) -> (PathBuf, PathBuf, String) {
     let root = bundle.execution_root().parent().unwrap();
     let home = root.join("home-a");
-    let terminal = path_run(&bundle, &home);
+    let terminal = path_run(bundle, &home);
     assert_eq!(terminal["wait"]["kind"], "external");
     let id = id(&terminal);
     let wait = format!("external@{}", terminal["wait"]["since"].as_str().unwrap());
@@ -1341,28 +8475,285 @@ fn a_delivered_cloud_event_resolves_the_restored_wait() {
     ));
     assert_eq!(delivered["outcome"], "recorded");
 
-    let (other, new) = move_run(&bundle, &home, id);
+    let (other, new) = move_run(bundle, &home, id);
     let run_dir = other.join("runs").join(id);
     assert_eq!(fs::read_dir(run_dir.join("events")).unwrap().count(), 1);
     assert_eq!(
         read_json(&run_dir.join(delivered["path"].as_str().unwrap())),
         event
     );
-    fs::write(new.join("verdict-merge"), "landed").unwrap();
-    let resumed = completed(&run(
-        &other,
-        &["resume", id, "--execution-root", new.to_str().unwrap()],
-    ));
-    assert_eq!(resumed["attemptNumber"], 2);
-    assert_eq!(resumed["outcome"], "succeeded");
-    assert_eq!(
-        resumed["result"]["continuation"]["fromSteps"],
-        serde_json::json!(["merge"])
+    (other, new, id.to_owned())
+}
+
+/// Writes into `new` what `cloud_wait_tree`'s stages read when a handover runs them again,
+/// `design` awaiting the run `awaited`.
+fn write_replayed_stages(new: &Path, awaited: &str) {
+    for (name, value) in [
+        ("verdict-design", "planned"),
+        ("verdict-design-pullRequest", awaited),
+        ("questions.txt", "keep the cache?"),
+        ("verdict-review", "proceed"),
+        ("findings.txt", "reviewed"),
+        ("verdicts-merge", "admitted\nlanded\n"),
+    ] {
+        fs::write(new.join(name), value).unwrap();
+    }
+}
+
+fn handover_resume(home: &Path, id: &str, new: &Path) -> Command {
+    run_command(
+        home,
+        &[
+            "resume",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    )
+}
+
+// SC-CONTINUE-25
+#[test]
+fn a_handover_replays_a_delivered_event_only_when_the_closed_rule_matches() {
+    let changed = "run_01jcf9a4r7t2m8k3v6x1z5n0pq";
+    for awaited in [AWAITED, changed] {
+        let bundle = cloud_wait_tree();
+        let (other, new, id) = move_run_with_delivered_cloud_event(&bundle);
+        let run_dir = other.join("runs").join(&id);
+        write_replayed_stages(&new, awaited);
+        let resumed = chained(&signed_out(handover_resume(&other, &id, &new)));
+        let continuation = &resumed[0]["result"]["continuation"];
+        assert_eq!(resumed[0]["attemptNumber"], 2);
+        assert_eq!(continuation["fromSteps"], serde_json::json!(["design"]));
+        assert_eq!(
+            continuation["request"]["fromSteps"],
+            serde_json::json!(["merge"])
+        );
+        let copy = run_dir.join("attempts/000002/wait.json");
+        assert!(copy.is_file(), "{resumed:?}");
+        let wait = read_json(&copy);
+        assert_eq!(wait["step"], serde_json::json!(["merge"]));
+        assert_eq!(wait["then"], "merge");
+        assert!(wait["rule"]["where"].as_str().unwrap().contains(awaited));
+        if awaited == AWAITED {
+            assert_eq!(resumed.len(), 2, "{resumed:?}");
+            assert_eq!(resumed[0]["outcome"], "continued");
+            assert_eq!(resumed[1]["attemptNumber"], 3);
+            assert_eq!(resumed[1]["outcome"], "succeeded");
+            let continuation = &resumed[1]["result"]["continuation"];
+            assert_eq!(continuation["reason"], "resume");
+            assert_eq!(continuation["fromSteps"], serde_json::json!(["merge"]));
+            assert_eq!(
+                fs::read_to_string(new.join("seen-awaited")).unwrap(),
+                AWAITED
+            );
+            assert!(!run_dir.join("wait.json").exists());
+            success(run(&other, &["view", &id, "--attempt", "2"]));
+            // The replaying attempt took no edge, and the run's status still fits its schema.
+            let replaying = &status_document(&run_dir)["state"]["attempts"][1];
+            assert_eq!(replaying["state"], "continued");
+            assert!(replaying.get("takenEdge").is_none(), "{replaying}");
+        } else {
+            assert_eq!(resumed.len(), 1, "{resumed:?}");
+            assert_eq!(resumed[0]["outcome"], "waiting");
+            assert_eq!(read_json(&run_dir.join("wait.json")), wait);
+            assert!(!new.join("seen-awaited").exists());
+        }
+    }
+}
+
+// A process that dies between the attempt that replayed a wait and the attempt it chains
+// leaves the run `running` with no wait record. `resume` continues at the wait's target with
+// the recorded event's fields.
+#[cfg_attr(
+    not(feature = "candidate-checkpoints"),
+    ignore = "requires workflow qualification checkpoints"
+)]
+#[test]
+fn resume_continues_a_replayed_wait_whose_process_died_before_the_next_attempt() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let bundle = cloud_wait_tree();
+    let (other, new, id) = move_run_with_delivered_cloud_event(&bundle);
+    let run_dir = other.join("runs").join(&id);
+    write_replayed_stages(&new, AWAITED);
+    // The gate holds each continuation before it takes the run lock: the command's own, then
+    // the one the replaying attempt chains.
+    let gate = new.with_extension("gate");
+    let inspected = gate.with_extension("inspected");
+    let mut process = handover_resume(&other, &id, &new)
+        .env("USEFUL_TEST_RUN_LOCK_GATE", &gate)
+        .env("USEFUL_CREDENTIALS_FILE", other.join("empty-credentials"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    super::poll_until(
+        "the command's continuation to reach the gate",
+        || inspected.exists(),
+        |held| *held,
     );
+    fs::remove_file(&inspected).unwrap();
+    fs::write(&gate, "").unwrap();
+    super::poll_until(
+        "the replaying attempt to begin",
+        || run_dir.join("attempts/000002").exists(),
+        |begun| *begun,
+    );
+    fs::remove_file(&gate).unwrap();
+    super::poll_until(
+        "the chained continuation to reach the gate",
+        || inspected.exists(),
+        |held| *held,
+    );
+    kill_process(
+        Pid::from_raw(i32::try_from(process.id()).unwrap()).unwrap(),
+        Signal::KILL,
+    )
+    .unwrap();
+    assert!(!process.wait().unwrap().success());
+    let record = run_record(&run_dir);
+    assert_eq!(record["state"], "running", "{record}");
+    assert_eq!(record["attempts"], 2, "{record}");
+    assert!(!run_dir.join("wait.json").exists());
+
+    let resumed = completed(&run(&other, &["resume", &id]));
+    assert_eq!(resumed["attemptNumber"], 3);
+    assert_eq!(resumed["outcome"], "succeeded");
+    let continuation = &resumed["result"]["continuation"];
+    assert_eq!(continuation["reason"], "resume");
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["merge"]));
     assert_eq!(
         fs::read_to_string(new.join("seen-awaited")).unwrap(),
         AWAITED
     );
+}
+
+#[test]
+fn fan_out_repair_wait_reuses_each_element_publication() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+outcomes: [landed, failed]
+inputs: {parts: {kind: json}}
+steps:
+  publish:
+    kind: workflow
+    workflow: item.yaml
+    forEach: inputs.parts
+    inputs: {part: {ref: item.name}}
+    on: {succeeded: finish, failed: {wait: repair, then: publish}}
+  finish: {kind: workflow, workflow: finish.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+"#,
+    );
+    bundle.write_source(
+        "item.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, PUBLICATIONS, OBSERVE]
+inputs: {part: {kind: text}}
+steps:
+  announce:
+    kind: cmd
+    workspace: none
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo published >> "$PUBLICATIONS"
+          printf 'receipt-%s\n' "$(wc -l < "$PUBLICATIONS" | tr -d ' ')" > receipt
+    outputs:
+      receipt: {kind: text, from: path, path: receipt}
+  record:
+    kind: cmd
+    workspace: write
+    inputs: {receipt: {ref: outputs.announce.receipt}}
+    command: {argv: [sh, -ec, 'cat "$USEFUL_STEP_INPUTS/values/receipt" >> receipts.txt']}
+  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [record]
+    inputs: {part: {ref: inputs.part}}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          part=$(cat "$USEFUL_STEP_INPUTS/values/part")
+          receipts=$(paste -sd ' ' receipts.txt)
+          if test "$part" = two; then
+            printf '%s\n' "$receipts" > "$OBSERVE"
+            test "$PHASE" != initial
+          fi
+"#,
+    );
+    bundle.write_source(
+        "finish.yaml",
+        r#"schemaVersion: 1
+steps:
+  finish: {kind: cmd, workspace: none, command: {argv: ["true"]}}
+"#,
+    );
+    let original = bundle.execution_root();
+    let home = original.with_file_name("home-a");
+    let publications = original.with_file_name("publications");
+    let observation = original.with_file_name("observation");
+    let mut initial = path_command(&bundle, &home);
+    initial
+        .args([
+            "--input-json",
+            "parts",
+            r#"[{"name":"one"},{"name":"two"}]"#,
+        ])
+        .env("PHASE", "initial")
+        .env("PUBLICATIONS", &publications)
+        .env("OBSERVE", &observation);
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], "repair", "{waiting}");
+    assert_eq!(
+        waiting["wait"]["step"],
+        serde_json::json!(["publish", {"item": 2}])
+    );
+    assert_eq!(
+        fs::read_to_string(&observation).unwrap(),
+        "receipt-1 receipt-2\n"
+    );
+    let id = id(&waiting);
+    let other = original.with_file_name("home-b");
+    let clean = original.with_file_name("execution-b");
+    let record = original.with_file_name("record");
+    fs::create_dir(&clean).unwrap();
+    success(create(&home, id, &record));
+    success(restore(&other, &record));
+
+    for (home, handover) in [(&home, false), (&other, true)] {
+        fs::remove_file(&observation).unwrap();
+        let mut retry = run_command(home, &["retry", id]);
+        if handover {
+            retry.args(["--execution-root", clean.to_str().unwrap(), "--handover"]);
+        }
+        retry
+            .env("PHASE", "retry")
+            .env("PUBLICATIONS", &publications)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        completed(&output);
+        assert_eq!(
+            run_record(&home.join("runs").join(id))["outcome"],
+            "landed",
+            "handover={handover}: {output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&observation).unwrap(),
+            "receipt-1 receipt-2\n",
+            "handover={handover}"
+        );
+        assert_eq!(
+            fs::read_to_string(&publications).unwrap(),
+            "published\npublished\n",
+            "handover={handover}"
+        );
+    }
 }
 
 // SC-RECORD-5
