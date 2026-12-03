@@ -60,8 +60,10 @@ Rust. A violation still in the code is a defect to fix, not precedent for new co
 
 Keep the Cargo package fallback and the Nix development version at `0.0.0-dev`.
 Nix development builds inject a source-derived build identity. Canonical candidates
-use `0.<N>.0`, where `N` is the revision count from canonical history, and embed
-the canonical source commit. Source validation runs offline with respect to public tags.
+use `0.MINOR.PATCH` and embed the canonical source commit. The minor comes from that
+commit's `cli-release/version.toml`, and the patch counts first-parent commits on
+canonical `main` since that minor was set. Source validation runs offline with respect
+to public tags.
 
 The canonical pipeline builds Linux candidates and appends to public `main`.
 The public `Check` workflow builds the macOS candidate using the version and

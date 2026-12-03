@@ -192,7 +192,7 @@ validate_command() {
   [[ "$command" =~ ^[a-z0-9][a-z0-9-]*$ ]] \
     || fail "COMMAND must begin with a Git subcommand"
   case "$command" in
-    add | branch | cat-file | checkout | commit | commit-tree | config | fetch | log | ls-tree | mktree | push | remote | reset | rev-list | rev-parse | show | symbolic-ref | switch | tag | update-ref)
+    add | branch | cat-file | checkout | commit | commit-tree | config | fetch | log | ls-tree | merge | mktree | push | remote | reset | rev-list | rev-parse | show | symbolic-ref | switch | tag | update-ref)
       ;;
     *)
       fail "Git subcommand is not allowed in fixtures: $command"

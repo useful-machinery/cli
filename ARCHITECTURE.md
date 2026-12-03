@@ -446,7 +446,9 @@ generated DTOs or map raw HTTP statuses independently.
 
 Native Cargo builds report the permanent `0.0.0-dev` fallback. Reproducible Nix
 builds inject `USEFUL_VERSION` and `USEFUL_BUILD_IDENTITY` at compile time. A candidate
-version is `0.<N>.0`, where `N` is the revision count from canonical history.
+version is `0.MINOR.PATCH`. The minor comes from the canonical commit's
+`cli-release/version.toml`, and the patch counts first-parent commits on canonical
+`main` since that minor was set.
 The executable embeds the canonical commit as its build identity. Both `useful version`
 and `useful --version` report the version. Structured output also reports the resolved
 executable path and the build identity. Packaging verifies the executable's version

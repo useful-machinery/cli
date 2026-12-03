@@ -3980,9 +3980,11 @@ logs or expose credentials.
 
 ## Release policy
 
-Canonical candidate versions use `0.<N>.0`, where `N` is the revision count from
-canonical history. Native Cargo builds and Nix development packages report
-`0.0.0-dev`. Nix development packages also report a source-derived build identity.
+Canonical candidate versions use `0.MINOR.PATCH`. The minor comes from the canonical
+commit's `cli-release/version.toml`, and the patch counts first-parent commits on
+canonical `main` since that minor was set. Native Cargo builds and Nix development
+packages report `0.0.0-dev`. Nix development packages also report a source-derived build
+identity.
 
 The canonical pipeline appends each mirrored candidate to public `main` and builds
 the Linux archives. Public GitHub Actions builds the Apple Silicon macOS archive,

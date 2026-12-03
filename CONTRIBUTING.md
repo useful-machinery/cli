@@ -413,7 +413,9 @@ with the candidate version.
 ## Release policy and archived notes
 
 Keep the Cargo fallback in `Cargo.toml` and `Cargo.lock` at `0.0.0-dev`. Candidate
-versions use `0.<N>.0`, where `N` is the revision count from canonical history.
+versions use `0.MINOR.PATCH`. The minor comes from the canonical commit's
+`cli-release/version.toml`, and the patch counts first-parent commits on canonical
+`main` since that minor was set.
 
 `changes/` is a frozen legacy archive. Do not add, modify, move, or delete fragments.
 The canonical private repository's append-only journal is the source of release notes.

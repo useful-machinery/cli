@@ -132,6 +132,7 @@ def prove_workflow_contract() -> None:
         "fetch-depth: 1",
         "source_revision=$(git log -1 --format='%(trailers:key=Source-Revision,valueonly)')",
         "version=$(git log -1 --format='%(trailers:key=Useful-Version,valueonly)')",
+        'if [[ ! "$version" =~ ^0[.][1-9][0-9]*[.](0|[1-9][0-9]*)$ ]]; then',
         "cargo build --locked --release --target aarch64-apple-darwin",
         "name: useful-cli-aarch64-apple-darwin",
     )
