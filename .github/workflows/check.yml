@@ -20,7 +20,7 @@ jobs:
   check:
     name: Public source
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,6 +36,8 @@ jobs:
       # and restores Cachix signing-key discovery (cachix/devenv#3176).
       - name: Install devenv
         run: nix profile add github:cachix/devenv/2418e1b43797c44de5166176622c8d8fa0149871
+      - name: Register nextest problem matcher
+        run: echo "::add-matcher::.github/nextest-problem-matcher.json"
       - name: Check public source
         run: ./scripts/check
 

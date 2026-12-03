@@ -1128,21 +1128,41 @@ fn finalizer_disposition_matches_definition(
         .collect::<BTreeSet<_>>();
     match finalizer.state {
         WorkflowStepStateV1::Blocked => {
-            finalizer.detail.as_ref().is_some_and(|detail| {
-                matches!(detail, NodeDetail::Blocked(detail)
-                    if detail.prerequisites.iter().all(|prerequisite| matches!(
-                        prerequisite,
-                        Prerequisite::Body { r#ref } if unavailable.contains(r#ref)
-                    ))
-                    && detail.prerequisites.len() == unavailable.len())
-            }) && !unavailable.is_empty()
+            let Some(NodeDetail::Blocked(detail)) = &finalizer.detail else {
+                return false;
+            };
+            let prerequisites = &detail.prerequisites;
+            let blocked_on_body = !unavailable.is_empty()
+                && prerequisites.len() == unavailable.len()
+                && prerequisites.iter().all(|prerequisite| {
+                    matches!(prerequisite, Prerequisite::Body { r#ref } if unavailable.contains(r#ref))
+                });
+            blocked_on_body
+                || (!prerequisites.is_empty()
+                    && prerequisites.iter().all(|prerequisite| {
+                        matches!(prerequisite, Prerequisite::Condition { r#ref }
+                        if condition_output_sources(&declared.body).any(|source| {
+                            source.reference() == *r#ref
+                                && !result_node_output_available(result, source)
+                        }))
+                    }))
         }
-        WorkflowStepStateV1::Succeeded
-        | WorkflowStepStateV1::Failed
-        | WorkflowStepStateV1::Cancelled => unavailable.is_empty(),
+        WorkflowStepStateV1::Succeeded | WorkflowStepStateV1::Cancelled => unavailable.is_empty(),
+        WorkflowStepStateV1::Failed => {
+            unavailable.is_empty()
+                || matches!(&finalizer.detail, Some(NodeDetail::Failed(detail))
+                    if detail.phase == super::evidence::FailurePhase::Condition)
+        }
         WorkflowStepStateV1::Skipped => true,
         WorkflowStepStateV1::Inherited | WorkflowStepStateV1::NotRun => false,
     }
+}
+
+fn condition_output_sources(step: &ValidatedStep) -> impl Iterator<Item = &ResolvedOutputSource> {
+    step.common()
+        .condition_values
+        .values()
+        .flat_map(|value| value.output_sources())
 }
 
 // Every source of a `firstOf` is consumed: a blocked step names each one that did not
@@ -1402,6 +1422,11 @@ fn validate_terminal_step_facts(
         match &step.detail {
             ArchivedStepDetail::Evidence(NodeDetail::Blocked(detail)) => {
                 let definition = workflow.definition.steps.get(&step.id).ok_or(())?;
+                let source_unavailable = |source: &ResolvedOutputSource| {
+                    !steps.iter().any(|producer| {
+                        producer.id == source.node.id && archived_step_data_available(producer)
+                    })
+                };
                 for blocker in &detail.prerequisites {
                     let valid = match blocker {
                         Prerequisite::Control { node } => direct_prerequisites(definition)
@@ -1413,15 +1438,10 @@ fn validate_terminal_step_facts(
                         Prerequisite::Body { r#ref } => consumed_output_sources(definition)
                             .into_iter()
                             .find(|source| source.reference() == *r#ref)
-                            .is_some_and(|source| {
-                                !steps.iter().any(|producer| {
-                                    producer.id == source.node.id
-                                        && (producer.state == WorkflowStepStateV1::Succeeded
-                                            || (producer.state == WorkflowStepStateV1::Inherited
-                                                && producer.inherited_data_available))
-                                })
-                            }),
-                        Prerequisite::Condition { .. } => false,
+                            .is_some_and(source_unavailable),
+                        Prerequisite::Condition { r#ref } => condition_output_sources(definition)
+                            .find(|source| source.reference() == *r#ref)
+                            .is_some_and(source_unavailable),
                     };
                     if !valid {
                         return Err(());

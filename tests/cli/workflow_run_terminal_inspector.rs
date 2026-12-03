@@ -61,6 +61,14 @@ fn row(screen: &Screen, text: &str) -> String {
         .unwrap_or_else(|| panic!("missing {text:?}\n{screen:?}"))
 }
 
+// A partially redrawn panel can still contain rows for the previous selection.
+fn has_row(screen: &Screen, marker: &str, detail: &str) -> bool {
+    screen.rows().any(|row| {
+        row.split_once(marker)
+            .is_some_and(|(_, tail)| tail.contains(detail))
+    })
+}
+
 fn row_index(screen: &Screen, text: &str) -> u16 {
     let index = screen
         .rows()
@@ -132,6 +140,10 @@ fn live_inspector_shows_command_states_output_dispositions_and_empty_logs() {
     let pending = checkpoint(&mut terminal, "report is selected but pending", |screen| {
         has_inspector(screen, "bReport", "cmd", "pending")
             && screen.contains("Waiting for this step to start.")
+            && has_row(screen, "│  command", "'hello world'")
+            && has_row(screen, "│  cwd", "work")
+            && has_row(screen, "│  depends on", "aPrepare")
+            && has_row(screen, "○  report  file", "pending")
     });
     assert!(row(&pending, "○  report  file").contains("pending"));
     assert!(
@@ -153,6 +165,11 @@ fn live_inspector_shows_command_states_output_dispositions_and_empty_logs() {
             has_inspector(screen, "bReport", "cmd", "running")
                 && screen.contains("Waiting for output…")
                 && single_digit_seconds(&screen.row(0))
+                && screen.contains("│  command")
+                && screen.contains("│  cwd")
+                && has_row(screen, "│  started", "Z")
+                && screen.contains("│  depends on")
+                && screen.contains("OUTPUTS")
         },
     );
     let command = row_index(&running, "command");
@@ -175,6 +192,8 @@ fn live_inspector_shows_command_states_output_dispositions_and_empty_logs() {
             // running mark and four-character timer in the steps panel.
             has_inspector(screen, "bReport", "cmd", "succeeded")
                 && screen.contains("No output received.")
+                && screen.contains("OUTPUTS")
+                && has_row(screen, "✓  report  file", "captured")
                 && screen.contains("2 ok")
                 && screen.contains("1 running")
                 && screen.rows().any(|row| {
@@ -202,7 +221,12 @@ fn live_inspector_shows_command_states_output_dispositions_and_empty_logs() {
     let failed = checkpoint(
         &mut terminal,
         "failed command and published result",
-        |screen| has_inspector(screen, "cFailure", "cmd", "failed") && screen.contains("q quit"),
+        |screen| {
+            has_inspector(screen, "cFailure", "cmd", "failed")
+                && screen.contains("q quit")
+                && has_row(screen, "│  failure", "command_exit")
+                && has_row(screen, "failureReport", "unavailable (failed)")
+        },
     );
     assert_field(&failed, "failure", "execution · command_exit · exit 17");
     assert!(row(&failed, "failureReport").contains("unavailable (failed)"));
@@ -210,6 +234,8 @@ fn live_inspector_shows_command_states_output_dispositions_and_empty_logs() {
     terminal.press(b"j");
     let blocked = checkpoint(&mut terminal, "blocked dependent", |screen| {
         has_inspector(screen, "dBlocked", "cmd", "blocked")
+            && has_row(screen, "│  prerequisites", "prerequisites_unsatisfied")
+            && has_row(screen, "blockedReport", "unavailable (blocked)")
     });
     assert_field(
         &blocked,
@@ -223,7 +249,11 @@ fn live_inspector_shows_command_states_output_dispositions_and_empty_logs() {
     let not_run = checkpoint(
         &mut terminal,
         "otherwise runnable step after failure stop",
-        |screen| has_inspector(screen, "eStopped", "cmd", "not-run"),
+        |screen| {
+            has_inspector(screen, "eStopped", "cmd", "not-run")
+                && has_row(screen, "│  not run", "failure_stop")
+                && has_row(screen, "stoppedReport", "unavailable (not-run)")
+        },
     );
     assert_field(&not_run, "not run", "failure_stop");
     assert!(row(&not_run, "stoppedReport").contains("unavailable (not-run)"));
@@ -260,7 +290,12 @@ steps:
     let screen = checkpoint(
         &mut terminal,
         "cancelled command and published result",
-        |screen| has_inspector(screen, "report", "cmd", "cancelled") && screen.contains("q quit"),
+        |screen| {
+            has_inspector(screen, "report", "cmd", "cancelled")
+                && screen.contains("q quit")
+                && has_row(screen, "│  cancellation", "user_request")
+                && has_row(screen, "report  file", "unavailable (cancelled)")
+        },
     );
     assert_field(&screen, "cancellation", "user_request");
     assert!(row(&screen, "report  file").contains("unavailable (cancelled)"));
@@ -309,12 +344,15 @@ fn compact_inspector_ellipsizes_unicode_and_keeps_an_omission_count() {
     });
     terminal.press(b"jjjjjjjj");
     let compact = checkpoint(&mut terminal, "compact report inspector", |screen| {
-        screen.rows().any(|row| {
-            row.contains("reportWithAn")
-                && row.contains("cmd")
-                && row.contains("running · required")
-                && single_digit_seconds(&row)
-        }) && screen.contains("Waiting for output…")
+        screen.contains("Waiting for output…")
+            && screen.contains("OUTPUTS")
+            && screen.contains("+2 more outputs")
+            && screen.rows().any(|row| {
+                row.contains("reportWithAn")
+                    && row.contains("cmd")
+                    && row.contains("running · required")
+                    && single_digit_seconds(&row)
+            })
     });
     assert!(compact.contains("OUTPUTS"), "{compact:?}");
     let title = row(&compact, "running · required");
@@ -330,7 +368,8 @@ fn compact_inspector_ellipsizes_unicode_and_keeps_an_omission_count() {
             screen.size() == (32, 100)
                 && screen.contains("running · required")
                 && single_digit_seconds(&screen.row(0))
-                && screen.contains("depends on")
+                && has_row(screen, "│  command", "…")
+                && has_row(screen, "│  depends on", " more")
         },
     );
     let command = row(&wide, "command");
@@ -405,7 +444,11 @@ fn live_inspector_describes_each_agent_profile_and_harness() {
         ),
     ] {
         let screen = checkpoint(&mut terminal, step, |screen| {
-            screen.contains("q quit") && has_inspector(screen, step, "agent", "succeeded")
+            screen.contains("q quit")
+                && has_inspector(screen, step, "agent", "succeeded")
+                && has_row(screen, "│  profile", profile)
+                && has_row(screen, "│  harness", harness)
+                && has_row(screen, "│  depends on", depends_on)
         });
         assert_field(&screen, "profile", profile);
         assert_field(&screen, "harness", harness);
@@ -437,11 +480,23 @@ fn live_steps_and_inspector_present_a_stage_with_failed_child_as_failed() {
     for (bundle, missing_plan_export) in [(ordinary, false), (unexported_stage_tree(), true)] {
         let destination = bundle.result("failed-child");
         let mut terminal = stage_screen(&bundle, &destination);
+        let plan_disposition = if missing_plan_export {
+            "unavailable (absent)"
+        } else {
+            "captured"
+        };
         let screen = checkpoint(
             &mut terminal,
             "failed child and published parent result",
             |screen| {
-                screen.contains("q quit") && has_inspector(screen, "design", "workflow", "failed")
+                screen.contains("q quit")
+                    && has_inspector(screen, "design", "workflow", "failed")
+                    && screen.row(1).contains("1 failed")
+                    && screen.row(3).contains("× design")
+                    && has_row(screen, "│  workflow", "design.yaml")
+                    && has_row(screen, "│  failure", "child")
+                    && has_row(screen, "outcome  text", "captured")
+                    && has_row(screen, "plan  text", plan_disposition)
             },
         );
         assert!(screen.row(1).contains("1 failed"), "{screen:?}");
@@ -466,11 +521,10 @@ fn live_steps_and_inspector_present_a_stage_with_failed_child_as_failed() {
             .unwrap();
         let committed_output = |name: &str| committed.iter().any(|output| output["name"] == name);
         assert!(committed_output("outcome"), "{state}");
+        assert!(plan.contains(plan_disposition), "{plan}");
         if missing_plan_export {
-            assert!(plan.contains("unavailable (absent)"), "{plan}");
             assert!(!committed_output("plan"), "{state}");
         } else {
-            assert!(plan.contains("captured"), "{plan}");
             assert!(committed_output("plan"), "{state}");
         }
         quit(terminal, 0);
@@ -493,8 +547,11 @@ fn live_inspector_reports_the_active_recovery_handler_round_and_state() {
         &mut terminal,
         "recovery handler actively running",
         |screen| {
-            screen.contains("recovery_handler cmd running · round 1/1")
-                && single_digit_seconds(&screen.row(0))
+            has_row(
+                screen,
+                "│  recovery",
+                "recovery_handler cmd running · round 1/1",
+            ) && single_digit_seconds(&screen.row(0))
         },
     );
     assert_field(
@@ -557,8 +614,8 @@ steps:
         |screen| {
             screen.contains("q quit")
                 && has_inspector(screen, "report", "cmd", "inherited")
-                && screen.contains("prior attempt 1")
-                && screen.contains("captured")
+                && has_row(screen, "│  inheritance", "prior attempt 1 (Succeeded)")
+                && has_row(screen, "✓  report  file", "captured")
         },
     );
     let inheritance = row(&inherited, "inheritance");

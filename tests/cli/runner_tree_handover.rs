@@ -1313,9 +1313,10 @@ async fn second_handover_uses_the_stored_nested_retry_without_waiting_again() {
         .await;
     assert_eq!(fixture.records.stored_run(&kept.request)["attempts"], 2);
     stop_on_reconnect(&mut session).await;
-    fs::remove_file(gate).unwrap();
 
     let last = start_replacement(&fixture, &mut session, &replacement, &kept.request, 60).await;
+    // Keep the predecessor's fix held until its process exits.
+    fs::remove_file(gate).unwrap();
     finish_landed(&mut session, &last).await;
     assert_wait_count(&session, &last, "repair", 0);
     assert_eq!(fixture.calls(), "prepare\nwork\nfix\nwork\n");

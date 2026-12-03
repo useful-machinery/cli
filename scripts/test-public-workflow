@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check the public workflow candidate and named-test contracts."""
+"""Check the public workflow's release candidate and test reporting."""
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import tomllib
@@ -12,6 +13,7 @@ from typing import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/check.yml"
+NEXTEST_MATCHER = ".github/nextest-problem-matcher.json"
 RUN_NAMED_TEST = "./scripts/run-named-test"
 PACKAGE_ARCHIVE = "./scripts/package-release-archive"
 
@@ -93,6 +95,44 @@ def prove_named_tests(workflow: str) -> None:
             fail(f"named-test contract accepted {description}")
 
 
+def prove_nextest_annotations(check_job: str) -> None:
+    steps = [
+        [line.strip() for line in workflow_commands(step)]
+        for step in re.split(r"^      - ", check_job, flags=re.MULTILINE)[1:]
+    ]
+    check_step = next(
+        (index for index, step in enumerate(steps) if "run: ./scripts/check" in step),
+        None,
+    )
+    registration = f'run: echo "::add-matcher::{NEXTEST_MATCHER}"'
+    if check_step is None or not any(registration in step for step in steps[:check_step]):
+        fail("check job does not register the nextest matcher before ./scripts/check")
+
+    matcher = json.loads((ROOT / NEXTEST_MATCHER).read_text(encoding="utf-8"))
+    pattern = matcher["problemMatcher"][0]["pattern"][0]
+    regexp = re.compile(pattern["regexp"])
+    message = (
+        "useful-e2e::cli "
+        "runner_tree_handover::second_handover_uses_the_stored_nested_retry_without_waiting_again"
+    )
+    # nextest names the signal as the status of a test that a signal ended.
+    for status in ("FAIL", "TIMEOUT", "SIGKILL", "SIGABRT"):
+        for counter in ("(1664/2770) ", ""):
+            line = f"{status:>12} [  18.927s] {counter}{message}"
+            match = regexp.search(line)
+            if match is None or match.group(pattern["message"]) != message:
+                fail(f"nextest matcher does not capture the test in {line!r}")
+
+    for line in (
+        "        PASS [   0.034s] ( 674/3301) useful-execution "
+        "workflow::codex::adapter_tests::normal::ordered_attachments_use_exact_wrappers_native_images_and_sealed_notices",
+        f"        SLOW [  18.927s] {message}",
+        "     Summary [1303.935s] 2770 tests run: 2769 passed (1 slow), 1 failed, 13 skipped",
+    ):
+        if regexp.search(line) is not None:
+            fail(f"nextest matcher unexpectedly matched {line!r}")
+
+
 def prove_workflow_contract() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     forbidden = (
@@ -120,6 +160,9 @@ def prove_workflow_contract() -> None:
         fail("public workflow has no jobs")
     parts = re.split(r"^  ([\w-]+):\s*$", jobs_text, flags=re.MULTILINE)
     jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+    if "check" not in jobs:
+        fail("public workflow has no check job")
+    prove_nextest_annotations(jobs["check"])
     packagers = [name for name, job in jobs.items() if PACKAGE_ARCHIVE in job]
     if packagers != ["candidate_macos"]:
         fail(f"expected candidate_macos to package the archive, found {packagers}")
@@ -159,4 +202,4 @@ def prove_workflow_contract() -> None:
 
 if __name__ == "__main__":
     prove_workflow_contract()
-    print("Public workflow candidate and named-test checks passed.")
+    print("Public workflow candidate, named-test and annotation checks passed.")

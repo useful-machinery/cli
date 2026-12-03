@@ -426,6 +426,161 @@ fn plain_view_shows_the_source_a_first_of_took_and_refuses_one_the_state_does_no
     );
 }
 
+#[test]
+fn archived_step_condition_blockers_require_unavailable_outputs() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  ok:
+    kind: cmd
+    command: {argv: ["/bin/sh", "-c", "printf x > ready.txt"]}
+    outputs:
+      ready: {kind: text, from: path, path: ready.txt}
+  zfail:
+    kind: cmd
+    dependsOn: [ok]
+    command: {argv: ["/bin/sh", "-c", "exit 4"]}
+    outputs:
+      v: {kind: text, from: path, path: v.txt}
+      w: {kind: text, from: path, path: w.txt}
+  condonz:
+    kind: cmd
+    condition:
+      all:
+        - equals: [{ref: outputs.ok.ready}, {value: x}]
+        - equals: [{ref: outputs.zfail.v}, {value: x}]
+    command: {argv: ["true"]}
+  mixed:
+    kind: cmd
+    dependsOn: [zfail]
+    condition:
+      equals: [{ref: outputs.zfail.v}, {value: x}]
+    inputs:
+      value: {ref: outputs.zfail.w}
+    command: {argv: ["true"]}
+"#,
+    );
+    let run_directory = bundle.result("step-condition-blockers");
+    let produced = run(&bundle.args(&run_directory));
+    assert_eq!(produced.status.code(), Some(1), "{produced:?}");
+
+    let viewed = run(&view_args(&run_directory, &["--json"]));
+    let view: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
+    assert_eq!(viewed.status.code(), Some(0), "{view}");
+    let schema = workflow_view_schema();
+    assert!(schema.is_valid(&view), "{view}");
+    let steps = view["result"]["steps"].as_array().unwrap();
+    for (id, prerequisites) in [
+        (
+            "condonz",
+            serde_json::json!([{"kind": "condition", "ref": "outputs.zfail.v"}]),
+        ),
+        (
+            "mixed",
+            serde_json::json!([
+                {"kind": "control", "node": "zfail"},
+                {"kind": "condition", "ref": "outputs.zfail.v"},
+                {"kind": "body", "ref": "outputs.zfail.w"},
+            ]),
+        ),
+    ] {
+        let step = steps.iter().find(|step| step["id"] == id).unwrap();
+        assert_eq!(step["state"], "blocked", "{step}");
+        assert_eq!(step["detail"]["prerequisites"], prerequisites, "{step}");
+    }
+    let plain = run(&view_args(&run_directory, &["--plain", "--color", "never"]));
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("condition outputs.zfail.v"), "{text}");
+
+    let state_path = run_directory.join("state.json");
+    let result_path = run_directory.join("attempts/000001/result/result.json");
+    let mut state = read_json(&state_path);
+    let mut result = read_json(&result_path);
+    write_attempt_json(&state_path, &state);
+    write_attempt_json(&result_path, &result);
+    let rewritten = run(&view_args(&run_directory, &["--json"]));
+    assert_eq!(rewritten.status.code(), Some(0), "{rewritten:?}");
+
+    // A declared condition source whose producer succeeded cannot be a blocker.
+    for steps in [
+        &mut state["attempts"][0]["progress"]["steps"],
+        &mut result["steps"],
+    ] {
+        let blocked = steps
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|step| step["id"] == "condonz")
+            .unwrap();
+        blocked["detail"]["prerequisites"][0]["ref"] = serde_json::json!("outputs.ok.ready");
+    }
+    write_attempt_json(&state_path, &state);
+    write_attempt_json(&result_path, &result);
+    assert_view_error(
+        &json_view_error(&run_directory),
+        &schema,
+        "published_result_invalid",
+        None,
+    );
+}
+
+#[test]
+fn archived_finalizers_show_condition_blockers_and_failures() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+inputs:
+  left: {kind: json}
+steps:
+  zfail:
+    kind: cmd
+    command: {argv: ["/bin/sh", "-c", "exit 4"]}
+    outputs:
+      v: {kind: text, from: path, path: v.txt}
+finalizers:
+  guarded:
+    kind: cmd
+    condition: {equals: [{ref: outputs.zfail.v}, {value: x}]}
+    command: {argv: ["true"]}
+  broken:
+    kind: cmd
+    condition: {equals: [{ref: inputs.left, pointer: /missing}, {value: 1}]}
+    inputs: {value: {ref: outputs.zfail.v}}
+    command: {argv: ["true"]}
+"#,
+    );
+    let run_directory = bundle.result("finalizer-conditions");
+    let mut args = bundle.args(&run_directory);
+    args.extend(["--input-json", "left", "{}"].map(str::to_owned));
+    let produced = run(&args);
+    assert_eq!(produced.status.code(), Some(1), "{produced:?}");
+
+    let viewed = run(&view_args(&run_directory, &["--json"]));
+    let view: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
+    assert_eq!(viewed.status.code(), Some(0), "{view}");
+    assert!(workflow_view_schema().is_valid(&view), "{view}");
+    let finalizers = view["result"]["finalization"]["finalizers"]
+        .as_array()
+        .unwrap();
+    let guarded = finalizers
+        .iter()
+        .find(|node| node["id"] == "guarded")
+        .unwrap();
+    assert_eq!(guarded["state"], "blocked", "{guarded}");
+    assert_eq!(
+        guarded["detail"]["prerequisites"],
+        serde_json::json!([{"kind": "condition", "ref": "outputs.zfail.v"}]),
+        "{guarded}"
+    );
+    let broken = finalizers
+        .iter()
+        .find(|node| node["id"] == "broken")
+        .unwrap();
+    assert_eq!(broken["state"], "failed", "{broken}");
+    assert_eq!(broken["detail"]["phase"], "condition", "{broken}");
+    assert_eq!(broken["detail"]["code"], "json_pointer_missing", "{broken}");
+}
+
 // `view` looks under the home alone, so an ID the home lacks is `run_not_found` naming `useful
 // workflow run show`, which reads a Cloud run, and nothing is sent to the deployment in effect.
 #[test]
@@ -1273,9 +1428,8 @@ pub(super) fn json_view_error(directory: &Path) -> Output {
         .unwrap()
 }
 
-#[cfg(target_os = "linux")]
-fn write_attempt_state(path: &Path, state: &serde_json::Value) {
-    let mut bytes = serde_json::to_vec_pretty(state).unwrap();
+fn write_attempt_json(path: &Path, document: &serde_json::Value) {
+    let mut bytes = serde_json::to_vec_pretty(document).unwrap();
     bytes.push(b'\n');
     fs::write(path, bytes).unwrap();
 }
@@ -1516,7 +1670,7 @@ fn json_view_reports_unpublished_and_failed_publications_separately() {
         ),
     ] {
         state["attempts"][0]["result"] = result;
-        write_attempt_state(&state_file, &state);
+        write_attempt_json(&state_file, &state);
         assert_view_error(&json_view_error(&directory), &schema, code, Some(1));
     }
 }
@@ -1558,7 +1712,7 @@ fn json_view_reports_an_interrupted_or_rejected_attempt_without_publication() {
     attempt.as_object_mut().unwrap().remove("interruption");
     attempt["rejection"] = serde_json::json!({"code": "immutable_specification_unusable"});
     attempt["result"] = serde_json::json!({"status": "not_published", "reason": "rejected"});
-    write_attempt_state(&state_file, &state);
+    write_attempt_json(&state_file, &state);
     assert_view_error(
         &json_view_error(&directory),
         &schema,

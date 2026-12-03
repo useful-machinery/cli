@@ -1,0 +1,14 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "nextest",
+      "severity": "error",
+      "pattern": [
+        {
+          "regexp": "^\\s*(?:FAIL|TIMEOUT|SIG[A-Z0-9]+)\\s+\\[\\s*\\d+(?:\\.\\d+)?s\\]\\s+(?:\\(\\s*\\d+/\\d+\\)\\s+)?(\\S+\\s+\\S.*)$",
+          "message": 1
+        }
+      ]
+    }
+  ]
+}
