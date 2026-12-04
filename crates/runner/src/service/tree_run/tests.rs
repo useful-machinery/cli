@@ -6216,6 +6216,192 @@ async fn assignment_cancellation_cancels_the_local_run() {
     assert_eq!(exit.chosen_outcome.as_deref(), Some("canceled"));
 }
 
+const CANCELLATION_FINALIZER_TREE: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: cancellationFinalizer
+environmentPassthrough: [RECORD]
+outcomes: [succeeded, failed]
+steps:
+  work: {kind: workflow, workflow: child.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "child.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [RECORD]
+steps:
+  hold:
+    kind: cmd
+    command: {argv: [sh, -ec, 'touch "$RECORD/running"; exec sleep 300']}
+finalizers:
+  release:
+    kind: cmd
+    when: [cancelled]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$RECORD/finalizing"
+          while test ! -e "$RECORD/proceed"; do sleep 0.05; done
+          sleep 3
+          touch "$RECORD/released"
+"#,
+        executable: false,
+    },
+];
+
+// SC-WFFINALIZE-3
+#[tokio::test]
+async fn a_graceful_cancellation_lets_a_finalizer_outlive_the_grace() {
+    let record = tempfile::tempdir().unwrap();
+    let mut fixture = fixture_sourced(
+        TREE_DIGEST,
+        "exited",
+        "null",
+        &[("RECORD", record.path().to_str().unwrap())],
+        None,
+        tuned(super::command::SHORT_COMMAND_BOUND),
+        fixture_source_broker,
+        OfferedTree {
+            files: CANCELLATION_FINALIZER_TREE,
+            useful: |_| built_useful(),
+        },
+    );
+    let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+    tree.digest = validated_digest(&built_useful(), CANCELLATION_FINALIZER_TREE);
+    tree.bindings = json!({});
+    tree.resolution = json!({});
+    tree.stop_before = None;
+
+    start(&mut fixture).await;
+    wait_for_record_condition(|| record.path().join("running").exists()).await;
+    cancel_assignment(&mut fixture);
+
+    wait_for_record_condition(|| record.path().join("finalizing").exists()).await;
+    fixture
+        .manager
+        .handle_cancel(AssignmentCancel {
+            effect_id: "eff_01k0z6r1w8f4jy2m7q9v3x5abn".to_owned(),
+            assignment_id: fixture.offer.assignment_id.clone(),
+            run_id: fixture.offer.run_id.clone(),
+            attempt_id: fixture.offer.attempt_id.clone(),
+            request_id: "cmd_01k0z6r1w8f4jy2m7q9v3x5abn".to_owned(),
+            mode: CancellationMode::Graceful,
+        })
+        .unwrap();
+    fs::write(record.path().join("proceed"), b"").unwrap();
+    let reports = finished_reports(&mut fixture.manager).await;
+
+    assert!(
+        record.path().join("released").exists(),
+        "the finalizer did not finish: {reports:#?}"
+    );
+    let Some(ExecutionReport::TreeFinished { outcome, .. }) = reports.last() else {
+        panic!("expected a tree finish: {reports:#?}");
+    };
+    assert_eq!(outcome["outcome"], "cancelled");
+    assert_eq!(outcome["reason"], "user_request");
+}
+
+#[tokio::test]
+async fn runner_shutdown_stops_a_gracefully_cancelled_tree_after_the_grace() {
+    use crate::service::test_support::with_bound;
+
+    const ROOT_FINALIZER_TREE: &[TreeFile] = &[TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: shutdownDuringFinalization
+environmentPassthrough: [RECORD]
+steps:
+  hold:
+    kind: cmd
+    command: {argv: [sh, -ec, 'touch "$RECORD/running"; exec sleep 300']}
+finalizers:
+  release:
+    kind: cmd
+    when: [cancelled]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$RECORD/finalizing"
+          while test ! -e "$RECORD/proceed"; do sleep 0.05; done
+          touch "$RECORD/released"
+"#,
+        executable: false,
+    }];
+
+    let record = tempfile::tempdir().unwrap();
+    let mut fixture = fixture_sourced(
+        TREE_DIGEST,
+        "exited",
+        "null",
+        &[("RECORD", record.path().to_str().unwrap())],
+        None,
+        tuned(super::command::SHORT_COMMAND_BOUND),
+        fixture_source_broker,
+        OfferedTree {
+            files: ROOT_FINALIZER_TREE,
+            useful: |_| built_useful(),
+        },
+    );
+    let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
+    tree.digest = validated_digest(&built_useful(), ROOT_FINALIZER_TREE);
+    tree.bindings = json!({});
+    tree.resolution = json!({});
+    tree.stop_before = None;
+
+    start(&mut fixture).await;
+    wait_for_record_condition(|| record.path().join("running").exists()).await;
+    cancel_assignment(&mut fixture);
+    wait_for_record_condition(|| record.path().join("finalizing").exists()).await;
+    fixture_sleeper().sleep(Duration::from_secs(3)).await;
+
+    fixture.manager.begin_shutdown().unwrap();
+    let reports = with_bound(
+        Duration::from_secs(5),
+        finished_reports(&mut fixture.manager),
+    )
+    .await;
+    if reports.is_err() {
+        fs::write(record.path().join("proceed"), b"").unwrap();
+        let _ = with_bound(
+            Duration::from_secs(5),
+            finished_reports(&mut fixture.manager),
+        )
+        .await;
+    }
+    let reports = reports.expect("runner shutdown did not stop a running finalizer");
+    assert!(interrupted_by_shutdown(&reports), "{reports:#?}");
+    // Let the finalizer through: one the shutdown stopped is no longer there to finish.
+    fs::write(record.path().join("proceed"), b"").unwrap();
+    fixture_sleeper().sleep(Duration::from_secs(1)).await;
+    assert!(!record.path().join("released").exists());
+}
+
+#[tokio::test]
+async fn a_cancellation_the_process_never_accepts_kills_its_group_at_the_grace() {
+    let mut fixture = fixture(TREE_DIGEST, "waiting", "null");
+    let hold = fixture.log.join("running");
+    fs::write(&hold, b"").unwrap();
+    start(&mut fixture).await;
+    wait_for_reports(&mut fixture.manager, |reports| {
+        reported_state(reports, "running")
+    })
+    .await;
+    cancel_assignment(&mut fixture);
+    let reports = finished_reports(&mut fixture.manager).await;
+
+    assert_eq!(terminal_count(&reports), 1);
+    assert!(hold.exists());
+    assert_eq!(local_record(&fixture.log)["state"], "running");
+}
+
 /// The contract fixture's delivery, as delivery `id`.
 fn delivery(id: &str) -> TriggerDelivery {
     let CloudFrame::TriggerDelivery { delivery, .. } = decode_cloud_frame(include_bytes!(concat!(

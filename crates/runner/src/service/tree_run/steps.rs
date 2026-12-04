@@ -18,6 +18,7 @@ use serde_json::Value;
 use useful_runner_protocol::{TreeStepObservation, TreeStepRunElement, TreeStepState};
 use useful_support::is_identifier;
 
+use super::records::read_json;
 use crate::control_protocol::{
     LiveStepState, MAXIMUM_RUNNING_STEPS, OpenWord, OverviewRunElement, OverviewRunningStep,
 };
@@ -187,6 +188,22 @@ fn parse(bytes: &[u8]) -> RunSteps {
         }
     }
     steps
+}
+
+/// Whether the newest attempt has recorded a cancellation or begun finalization.
+pub(super) fn cancellation_accepted(directory: &Path) -> bool {
+    let Some(state) = read_json(directory, STATE_FILE) else {
+        return false;
+    };
+    state["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|attempt| Some((attempt["attemptNumber"].as_u64()?, attempt)))
+        .max_by_key(|(number, _)| *number)
+        .is_some_and(|(_, attempt)| {
+            attempt["cancellation"].is_object() || attempt["finalization"].is_object()
+        })
 }
 
 /// One level of a run path: the `workflow` step, its fan-out element and the child ordinal.

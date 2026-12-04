@@ -1032,6 +1032,7 @@ impl Driver<'_> {
             self.runs()?.to_owned(),
             &run.documents,
             run.cancellation.source(),
+            run.shutdown(),
             run.cancellation.grace(),
         );
         tokio::pin!(supervised);

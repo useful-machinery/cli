@@ -532,6 +532,8 @@ struct RunningAssignment {
     identity: AssignmentIdentity,
     cancellation: CancellationSource,
     assignment_stop: CaptureCancellation,
+    /// Stops the tree subprocess independently of its cancellation phase.
+    tree_shutdown: Option<CaptureCancellation>,
     start_authority: tokio::sync::watch::Sender<bool>,
     infrastructure_interruption: tokio::sync::watch::Sender<Option<InfrastructureInterruption>>,
     record_shutdown_deadline: Option<tokio::sync::watch::Sender<Option<TokioInstant>>>,
@@ -558,6 +560,9 @@ impl RunningAssignment {
                 *current = Some(interruption);
             }
         });
+        if let Some(shutdown) = &self.tree_shutdown {
+            shutdown.cancel();
+        }
         if let Some(tokens) = &self.grant_tokens {
             tokens.stop_waiting();
         }
@@ -1431,6 +1436,7 @@ pub(super) mod test_support {
             identity,
             cancellation: cancellation.clone(),
             assignment_stop: CaptureCancellation::default(),
+            tree_shutdown: None,
             start_authority,
             infrastructure_interruption,
             record_shutdown_deadline: None,

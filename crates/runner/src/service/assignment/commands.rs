@@ -228,6 +228,10 @@ impl AssignmentManager {
             AcceptedExecution::Engine(_) => CaptureCancellation::default(),
             AcceptedExecution::Tree(tree) => tree.assignment_stop().clone(),
         };
+        let tree_shutdown = match &accepted.execution {
+            AcceptedExecution::Engine(_) => None,
+            AcceptedExecution::Tree(tree) => Some(tree.shutdown().clone()),
+        };
         let record_shutdown_deadline = match &accepted.execution {
             AcceptedExecution::Tree(tree) => tree.record_shutdown_deadline(),
             AcceptedExecution::Engine(_) => None,
@@ -265,6 +269,7 @@ impl AssignmentManager {
             identity: accepted.identity.clone(),
             cancellation,
             assignment_stop: assignment_stop.clone(),
+            tree_shutdown,
             start_authority,
             infrastructure_interruption,
             record_shutdown_deadline,

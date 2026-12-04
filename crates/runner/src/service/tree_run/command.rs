@@ -739,15 +739,17 @@ pub(in crate::service) const fn leaves_record(reason: CancellationReason) -> boo
 /// Runs a `useful workflow run create` or `resume` command line in its own process group
 /// until it exits, its stdout in `documents`. A requested cancellation runs
 /// `useful workflow run cancel` for the run, which signals a live process to cancel ordinary
-/// work. A force abort or a cancellation the process has not honored within `grace` kills its
-/// group, after which `cancel` ends the abandoned record. The runner's shutdown kills the group
-/// and leaves the record as the process left it (`leaves_record`).
+/// work. At `grace`, the runner kills the group only when the run has yet to record acceptance
+/// or start finalization. A force abort kills the group immediately. After either kill,
+/// `cancel` ends the abandoned record. The runner's shutdown kills the group and leaves the
+/// record as the process left it (`leaves_record`).
 pub(in crate::service) async fn supervise(
     useful: &UsefulCommand,
     arguments: Vec<OsString>,
     runs: PathBuf,
     documents: &Path,
     cancellation: &CancellationSource,
+    shutdown: &CaptureCancellation,
     grace: Duration,
 ) -> Result<CommandExit, CommandFailure> {
     // The documents go to a file, not a pipe: a descendant that inherited a pipe would
@@ -774,6 +776,13 @@ pub(in crate::service) async fn supervise(
             .map(|deadline: std::time::Instant| deadline.saturating_duration_since(sleeper.now()));
         tokio::select! {
             biased;
+            () = shutdown.cancelled(), if applied != Some(CancellationReason::RunnerShutdown) => {
+                applied = Some(CancellationReason::RunnerShutdown);
+                if !killed {
+                    child.process.kill_group();
+                    killed = true;
+                }
+            }
             status = child.process.wait() => break status,
             () = cancellation.wait_for_force_abort(), if !killed => {
                 applied = Some(CancellationReason::ForceAbort);
@@ -790,9 +799,23 @@ pub(in crate::service) async fn supervise(
                     canceller = Some(tokio::spawn(cancel_when_created(useful.clone(), runs.clone())));
                 }
             }
-            () = sleep_or_pending(sleeper.as_ref(), grace_remaining), if !killed => {
-                child.process.kill_group();
-                killed = true;
+            accepted = async {
+                sleep_or_pending(sleeper.as_ref(), grace_remaining).await;
+                let runs = runs.clone();
+                tokio::task::spawn_blocking(move || {
+                    only_entry(&runs)
+                        .as_deref()
+                        .is_some_and(super::steps::cancellation_accepted)
+                })
+                .await
+                .unwrap_or(false)
+            }, if !killed => {
+                if accepted {
+                    kill_at = None;
+                } else {
+                    child.process.kill_group();
+                    killed = true;
+                }
             }
         }
     };
@@ -807,8 +830,12 @@ pub(in crate::service) async fn supervise(
     if applied.is_some_and(|reason| !leaves_record(reason)) {
         // A process that exited before honoring the cancellation, or was killed, leaves its
         // record `running`; `cancel` ends that abandoned record `canceled` and refuses an
-        // exited one.
-        let _ = cancel_run(useful, &runs).await;
+        // exited one. A shutdown during reaping or cleanup leaves the record as it stands.
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => applied = Some(CancellationReason::RunnerShutdown),
+            _ = cancel_run(useful, &runs) => {}
+        }
     }
     let documents = documents.to_owned();
     let log = useful.log.clone();

@@ -475,6 +475,7 @@ pub(super) struct TreeRun {
     delivery: Option<Delivery>,
     cancellation: CancellationPolicy,
     assignment_stop: CaptureCancellation,
+    shutdown: CaptureCancellation,
     sleeper: Arc<dyn Sleeper>,
     useful: UsefulCommand,
     start: TreeStart,
@@ -573,6 +574,7 @@ impl TreeRun {
     ) -> Self {
         Self {
             assignment_stop: CaptureCancellation::default(),
+            shutdown: CaptureCancellation::default(),
             cancellation: CancellationPolicy::new(
                 CancellationSource::new(),
                 Duration::from_secs(
@@ -630,6 +632,10 @@ impl TreeRun {
 
     pub(super) fn assignment_stop(&self) -> &CaptureCancellation {
         &self.assignment_stop
+    }
+
+    pub(super) fn shutdown(&self) -> &CaptureCancellation {
+        &self.shutdown
     }
 
     pub(super) fn cancellation(&self) -> &CancellationPolicy {
