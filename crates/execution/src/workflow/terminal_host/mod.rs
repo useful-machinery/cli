@@ -30,7 +30,9 @@ use std::time::Duration;
 use super::text_fit::{display_width, ellipsize, fit_text};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use crossterm::{execute, queue};
 use futures_util::{FutureExt as _, StreamExt as _};
 use ratatui::backend::CrosstermBackend;

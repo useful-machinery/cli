@@ -193,17 +193,34 @@ impl CellStyle {
 struct ControlOutput {
     unhandled: Vec<String>,
     allow_underline_reset: bool,
+    synchronized_screen: Option<Screen>,
+    synchronized_updates: usize,
 }
 
 impl vt100::Callbacks for ControlOutput {
     fn unhandled_csi(
         &mut self,
-        _: &mut vt100::Screen,
+        screen: &mut vt100::Screen,
         first: Option<u8>,
         second: Option<u8>,
         params: &[&[u16]],
         action: char,
     ) {
+        match (first, second, params, action) {
+            (Some(b'?'), None, [[2026]], 'h') => {
+                self.synchronized_screen
+                    .get_or_insert_with(|| Screen(screen.clone()));
+                return;
+            }
+            (Some(b'?'), None, [[2026]], 'l') => {
+                if self.synchronized_screen.take().is_some() {
+                    self.synchronized_updates += 1;
+                }
+                return;
+            }
+            _ => {}
+        }
+
         // The color-enabled CLI resets underline color. The grid has no underline
         // color state, so this observed reset does not change its cells.
         if self.allow_underline_reset
@@ -340,7 +357,7 @@ impl TerminalModel {
                     // Save the alternate grid just before it disappears, even
                     // when the primary-screen output follows in the same read.
                     let was_alternate = self.parser.screen().alternate_screen();
-                    let before = was_alternate.then(|| self.screen());
+                    let before = was_alternate.then(|| self.live_screen());
                     self.parser.process(last_byte);
                     match (was_alternate, self.parser.screen().alternate_screen()) {
                         (false, true) => self.alternate_entries += 1,
@@ -375,7 +392,24 @@ impl TerminalModel {
     }
 
     pub fn screen(&self) -> Screen {
+        self.parser
+            .callbacks()
+            .synchronized_screen
+            .clone()
+            .unwrap_or_else(|| self.live_screen())
+    }
+
+    fn live_screen(&self) -> Screen {
         Screen(self.parser.screen().clone())
+    }
+
+    /// Release the held screen after the last output, even if an update is open.
+    pub fn finish_output(&mut self) {
+        self.parser.callbacks_mut().synchronized_screen = None;
+    }
+
+    pub fn synchronized_updates(&self) -> usize {
+        self.parser.callbacks().synchronized_updates
     }
 
     pub fn last_alternate(&self) -> Option<&Screen> {

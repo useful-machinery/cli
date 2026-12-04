@@ -206,12 +206,10 @@ impl TerminalSurface {
         color: bool,
     ) -> io::Result<()> {
         clamp_step_selection(&mut interaction.selected, view.steps.len());
-        let graph = self
-            .graph
-            .get_or_insert_with(|| DagLayout::for_steps(&view.steps));
-        self.terminal
-            .draw(|frame| render_archived(frame, view, graph, interaction, color))?;
-        Ok(())
+        self.draw_frame(|frame, graph| {
+            let graph = graph.get_or_insert_with(|| DagLayout::for_steps(&view.steps));
+            render_archived(frame, view, graph, interaction, color);
+        })
     }
 }
 

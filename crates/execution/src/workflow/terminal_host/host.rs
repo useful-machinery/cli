@@ -574,6 +574,7 @@ impl TerminalBoundary for SystemTerminalBoundary {
         self.surface = Some(TerminalSurface {
             terminal,
             area,
+            resize_pending: false,
             graph: None,
         });
         Ok(area)
@@ -607,9 +608,10 @@ impl WorkflowTerminalBoundary for SystemTerminalBoundary {
 }
 
 pub(super) struct TerminalSurface {
-    pub(super) terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
     area: Rect,
-    pub(super) graph: Option<DagLayout>,
+    resize_pending: bool,
+    graph: Option<DagLayout>,
 }
 
 impl TerminalSurface {
@@ -620,18 +622,37 @@ impl TerminalSurface {
         color: bool,
     ) -> io::Result<()> {
         clamp_step_selection(&mut interaction.selected, snapshot.steps.len());
-        let graph = self
-            .graph
-            .get_or_insert_with(|| DagLayout::for_steps(&snapshot.steps));
-        self.terminal
-            .draw(|frame| render(frame, snapshot, graph, interaction, color))?;
-        Ok(())
+        self.draw_frame(|frame, graph| {
+            let graph = graph.get_or_insert_with(|| DagLayout::for_steps(&snapshot.steps));
+            render(frame, snapshot, graph, interaction, color);
+        })
+    }
+
+    pub(super) fn draw_frame(
+        &mut self,
+        render: impl FnOnce(&mut Frame, &mut Option<DagLayout>),
+    ) -> io::Result<()> {
+        queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let draw = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // Ratatui clears the viewport on resize. Include that clear in the repaint.
+            if self.resize_pending {
+                self.terminal.resize(self.area)?;
+                self.resize_pending = false;
+            }
+            self.terminal
+                .draw(|frame| render(frame, &mut self.graph))
+                .map(|_| ())
+        }));
+        let end = execute!(self.terminal.backend_mut(), EndSynchronizedUpdate);
+        match draw {
+            Ok(result) => result.and(end),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     pub(super) fn resize(&mut self) -> io::Result<Rect> {
-        let area = selected_output_area()?;
-        self.terminal.resize(area)?;
-        self.area = area;
-        Ok(area)
+        self.area = selected_output_area()?;
+        self.resize_pending = true;
+        Ok(self.area)
     }
 }

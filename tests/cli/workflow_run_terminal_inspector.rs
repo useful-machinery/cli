@@ -61,7 +61,7 @@ fn row(screen: &Screen, text: &str) -> String {
         .unwrap_or_else(|| panic!("missing {text:?}\n{screen:?}"))
 }
 
-// A partially redrawn panel can still contain rows for the previous selection.
+// Until the next frame completes, the panel still holds rows for the previous selection.
 fn has_row(screen: &Screen, marker: &str, detail: &str) -> bool {
     screen.rows().any(|row| {
         row.split_once(marker)

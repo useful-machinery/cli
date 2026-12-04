@@ -132,6 +132,10 @@ The driver checks candidate behavior beyond command output.
   control sequence fails the session. The sole exception is the standalone `\x1b[59m`
   underline-colour reset. `scripts/compare-executables` compares the screens recorded by
   terminal tests, so different escape sequences can draw an equivalent screen.
+  The driver reads each frame as a synchronized update, `\x1b[?2026h` to `\x1b[?2026l`.
+  While an update is open a wait sees the screen as it was when the update opened. A
+  candidate that paints the alternate screen must complete at least one update, or the
+  session fails.
 - `USEFUL_TEST_POLL_INTERVAL_MILLISECONDS` is an upper bound on the interval between a
   waiting command's polls of Cloud. The driver sets it on most commands. A build that
   ignores it reaches the same results at the production cadence, where about fifty cases

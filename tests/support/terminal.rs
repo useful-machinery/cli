@@ -244,15 +244,24 @@ impl TerminalSession {
             .take()
             .map_or_else(Vec::new, |reader| reader.join().unwrap().unwrap());
         let exit = {
-            let model = self.model.lock().unwrap();
+            let mut model = self.model.lock().unwrap();
+            model.finish_output();
             assert!(
                 model.unhandled().is_empty(),
                 "unhandled terminal output: {:?}",
                 model.unhandled()
             );
+            let screen = model.screen();
+            let alternate = model.last_alternate().unwrap_or(&screen);
+            if alternate.alternate() && !alternate.text().trim().is_empty() {
+                assert!(
+                    model.synchronized_updates() > 0,
+                    "candidate painted the alternate screen without ending a synchronized update"
+                );
+            }
             TerminalExit {
                 status,
-                primary: model.screen(),
+                primary: screen,
                 last_alternate: model.last_alternate().cloned(),
                 alternate_entries: model.alternate_entries(),
                 output,

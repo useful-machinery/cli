@@ -1,4 +1,4 @@
-use useful_test_support::screen::TerminalModel;
+use useful_test_support::screen::{Screen, TerminalModel};
 
 #[test]
 fn two_renderings_of_one_screen_are_equal() {
@@ -37,4 +37,45 @@ fn model_rejects_unsupported_output_across_reads() {
         model.process(&sequence[1..]);
         assert!(!model.unhandled().is_empty(), "accepted {sequence:?}");
     }
+}
+
+#[test]
+fn model_publishes_whole_synchronized_updates() {
+    let mut model = TerminalModel::new(4, 12);
+    model.process(b"First\r\nframe");
+    let first = model.screen();
+    assert!(model.unhandled().is_empty(), "{:?}", model.unhandled());
+
+    model.process(b"\x1b[?2026h\x1b[2J\x1b[H");
+    model.process(b"Second");
+    let no_unhandled_output: &[String] = &[];
+    assert_eq!(
+        (model.screen(), model.unhandled()),
+        (first, no_unhandled_output)
+    );
+
+    model.process(b"\r\nframe\x1b[?2026l");
+    assert_eq!(model.screen().text(), "Second\nframe");
+    assert!(model.unhandled().is_empty(), "{:?}", model.unhandled());
+    assert_eq!(model.synchronized_updates(), 1);
+}
+
+#[test]
+fn model_releases_an_open_update_when_output_ends() {
+    let mut model = TerminalModel::new(4, 12);
+    model.process(b"\x1b[?1049h\x1b[HFirst");
+    let first = model.screen();
+
+    model.process(b"\x1b[?2026h\x1b[HLast!\x1b[?1049l\x1b[HFinal");
+    assert_eq!(model.screen(), first);
+
+    model.finish_output();
+    assert_eq!(model.screen().text(), "Final");
+    assert!(!model.screen().alternate());
+    assert_eq!(
+        model.last_alternate().map(Screen::text).as_deref(),
+        Some("Last!")
+    );
+    assert!(model.unhandled().is_empty(), "{:?}", model.unhandled());
+    assert_eq!(model.synchronized_updates(), 0);
 }

@@ -281,9 +281,7 @@ impl TerminalSurface {
         interaction: &mut RunnerWatchInteraction,
         color: bool,
     ) -> io::Result<()> {
-        self.terminal
-            .draw(|frame| render_runner_watch(frame, screen, interaction, color))?;
-        Ok(())
+        self.draw_frame(|frame, _| render_runner_watch(frame, screen, interaction, color))
     }
 }
 
