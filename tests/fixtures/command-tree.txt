@@ -63,6 +63,7 @@ org integration team show
 org invitation
 org invitation issue
 org invitation list
+org invitation remind
 org invitation revoke
 org leave
 org list

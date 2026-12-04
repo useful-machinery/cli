@@ -1789,11 +1789,17 @@ fn project_cancellation(
     attempt: &LocalAttemptV1,
     result: &WorkflowResultV1,
 ) -> Result<Option<ArchivedCancellation>, ()> {
-    if result.cancellation.is_some() != attempt.cancellation.is_some() {
-        return Err(());
-    }
     let Some(result_cancellation) = &result.cancellation else {
-        return Ok(None);
+        if attempt.cancellation.is_none() {
+            return Ok(None);
+        }
+        // The writer omits cancellation when an interruption ends the walk at an edge.
+        return match result.outcome {
+            WorkflowOutcomeV1::Waiting
+            | WorkflowOutcomeV1::Continued
+            | WorkflowOutcomeV1::Succeeded => Ok(None),
+            WorkflowOutcomeV1::Failed | WorkflowOutcomeV1::Cancelled => Err(()),
+        };
     };
     let durable = attempt.cancellation.as_ref().ok_or(())?;
     let reason = result_cancellation.reason;

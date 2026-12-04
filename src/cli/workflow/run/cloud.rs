@@ -148,14 +148,14 @@ impl Control {
         }
     }
 
-    /// The kinds of wait the control resolves, one of which the run must currently wait on (a
-    /// `retry` resolves a `repair` or a `host` wait); a `lift` names the run's `stop` wait
-    /// when it waits on one, and a `stop` and a `withdraw` name none.
+    /// The kinds of wait the control resolves, one of which the run must currently wait on.
+    /// A `retry` resolves a `repair`, `host` or `credential` wait. A `lift` names the run's
+    /// `stop` wait when it waits on one. A `stop` and a `withdraw` name none.
     fn resolves(&self) -> Option<&'static [&'static str]> {
         match self {
             Self::Answer { .. } => Some(&["answer"]),
             Self::Approve | Self::HandBack { .. } => Some(&["approval"]),
-            Self::Retry => Some(&["repair", "host"]),
+            Self::Retry => Some(&["repair", "host", "credential"]),
             Self::Lift { .. } | Self::Stop { .. } | Self::Withdraw => None,
         }
     }
@@ -451,11 +451,12 @@ impl CloudRun {
 
     /// `useful workflow run retry` with neither `--from` nor `--all` of the Cloud run the
     /// lookup found: reads the run; one that waits is sent the carried `retry` for its wait,
-    /// refused `wait_kind_mismatch` unless the wait is for repair. A run that ended other than
-    /// `succeeded`, or a running one whose runner is unreachable, is continued from the first
-    /// step its progress's position names and refused `continuation_step_required` when it
-    /// names none. A succeeded run is refused `latest_attempt_succeeded` and any other
-    /// `run_not_waiting`, each naming the run's state and the verbs that apply.
+    /// refused `wait_kind_mismatch` unless the wait is for repair, its host or a credential.
+    /// A run that ended other than `succeeded`, or a running one whose runner is unreachable,
+    /// is continued from the first step its progress's position names and refused
+    /// `continuation_step_required` when it names none. A succeeded run is refused
+    /// `latest_attempt_succeeded` and any other `run_not_waiting`, each naming the run's state
+    /// and the verbs that apply.
     pub(super) fn retry(
         mut self,
         expected_version: Option<i64>,

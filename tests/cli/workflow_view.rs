@@ -1428,7 +1428,7 @@ pub(super) fn json_view_error(directory: &Path) -> Output {
         .unwrap()
 }
 
-fn write_attempt_json(path: &Path, document: &serde_json::Value) {
+pub(super) fn write_attempt_json(path: &Path, document: &serde_json::Value) {
     let mut bytes = serde_json::to_vec_pretty(document).unwrap();
     bytes.push(b'\n');
     fs::write(path, bytes).unwrap();

@@ -22,8 +22,8 @@ use super::*;
 use crate::workflow::admission::{
     CancellationOperationId, CancellationPolicy, CancellationReason, CancellationSource,
     CaptureLimits, EnvironmentSnapshot, ExecutionContext, ExecutionPolicyLimits,
-    HarnessLoginOutcome, InputLimits, ResolvedAttachment, ResolvedInput, ResolvedInputs,
-    StepCredentialLease, admit_workflow,
+    HarnessLoginOutcome, InputLimits, OrdinaryCancellationRequestResult, ResolvedAttachment,
+    ResolvedInput, ResolvedInputs, StepCredentialLease, admit_workflow,
 };
 use crate::workflow::agent::{AgentProcessDirective, agent_process_control_channel};
 use crate::workflow::artifact::{
@@ -5174,7 +5174,7 @@ type ChildReport = (ChildRunRequest, Option<CancellationReason>, bool);
 /// A child dispatcher answering its scripted endings in order, the last for every later
 /// child; `started` reports the child's directory first, `await_cancellation` holds the
 /// child until its source is cancelled, and `await_force_abort` then holds it until its
-/// source is force-aborted.
+/// source is force-aborted. `held` lets the test control when the child exits.
 #[derive(Clone)]
 struct ScriptedChildDispatcher {
     outcomes: Arc<std::sync::Mutex<std::collections::VecDeque<ChildRunOutcome>>>,
@@ -5183,7 +5183,15 @@ struct ScriptedChildDispatcher {
     /// The steps a stop control is in force for.
     stopped: Vec<String>,
     await_force_abort: bool,
+    held: Option<HeldScriptedChild>,
     requests: mpsc::UnboundedSender<ChildReport>,
+}
+
+#[derive(Clone)]
+struct HeldScriptedChild {
+    finalizing: bool,
+    sources: mpsc::UnboundedSender<CancellationSource>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl ChildRunDispatcher for ScriptedChildDispatcher {
@@ -5192,8 +5200,18 @@ impl ChildRunDispatcher for ScriptedChildDispatcher {
     }
 
     async fn run(&self, request: ChildRunRequest, mut control: ChildRunControl) -> ChildRunOutcome {
+        if let Some(held) = &self.held
+            && held.finalizing
+        {
+            assert!(control.cancellation().begin_finalization_arm());
+            assert!(control.cancellation().complete_finalization_arm());
+        }
         if self.started {
             control.report_started(PathBuf::from("children/design/000001"));
+        }
+        if let Some(held) = &self.held {
+            held.sources.send(control.cancellation().clone()).unwrap();
+            held.release.notified().await;
         }
         let observed = if self.await_cancellation {
             let _ = self.requests.send((request.clone(), None, false));
@@ -5241,6 +5259,7 @@ fn scripted_children(
             await_cancellation: false,
             stopped: Vec::new(),
             await_force_abort: false,
+            held: None,
             requests,
         },
         received,
@@ -6054,6 +6073,220 @@ async fn parent_cancellation_reaches_the_child_and_cancels_the_step() {
         ));
     })
     .await;
+}
+
+#[tokio::test]
+async fn parent_ordinary_cancellation_preserves_the_child_finalizing_past_the_deadline() {
+    let child = ordinary_cancel_held_child(true).await;
+    assert!(!child.finalization_cancellation_requested());
+}
+
+#[tokio::test]
+async fn parent_ordinary_cancellation_reaches_the_ordinary_child_without_deadline_force() {
+    let child = ordinary_cancel_held_child(false).await;
+    assert_eq!(
+        child.cancellation_reason(),
+        Some(CancellationReason::UserRequest)
+    );
+}
+
+async fn ordinary_cancel_held_child(finalizing: bool) -> CancellationSource {
+    with_watchdog(async {
+        let fixture = admit_child_fixture();
+        let admitted = fixture.admitted;
+        let parent = admitted.execution().cancellation().source().clone();
+        let outcome = if finalizing {
+            ChildRunOutcome::Exited {
+                outcome: "planned".to_owned(),
+                exports: BTreeMap::new(),
+                interruption: None,
+                failure: None,
+            }
+        } else {
+            ChildRunOutcome::Cancelled
+        };
+        let (mut dispatcher, _requests) = scripted_child(outcome, true);
+        let (sources, mut child_source) = mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        dispatcher.held = Some(HeldScriptedChild {
+            finalizing,
+            sources,
+            release: Arc::clone(&release),
+        });
+        let (clock, mut clock_control) = AdvancingClock::new(TestInstant(Duration::ZERO));
+        let artifacts = test_artifacts(&admitted);
+        let (commits, mut committed) = mpsc::unbounded_channel();
+        let diagnostics = StepDiagnosticLog::default();
+        let execution = execute_workflow_observed_with_children(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &diagnostics,
+            clock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            ChildRuns::Enabled {
+                dispatcher,
+                controls: ControlContext::default(),
+            },
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+        );
+        let cancel = async {
+            let child = child_source.recv().await.unwrap();
+            while !matches!(
+                committed.recv().await.unwrap().state.steps["design"].state,
+                StepState::Running
+            ) {}
+            assert_eq!(
+                parent.request_ordinary_cancellation(CancellationReason::UserRequest),
+                OrdinaryCancellationRequestResult::Applied
+            );
+            while !matches!(
+                committed.recv().await.unwrap().state.steps["design"].state,
+                StepState::Cancelling { .. }
+            ) {}
+            clock_control.advance_to(TestInstant(Duration::from_secs(2)));
+            release.notify_one();
+            child
+        };
+        let (result, child) = tokio::join!(execution, cancel);
+        let result = result.unwrap();
+        assert!(matches!(
+            result.state.steps["design"].state,
+            StepState::Cancelled { .. }
+        ));
+        assert!(matches!(
+            result.state.workflow,
+            WorkflowState::Cancelled { .. }
+        ));
+        assert!(futures_util::FutureExt::now_or_never(child.wait_for_force_abort()).is_none());
+        assert!(clock_control.registrations.try_recv().is_err());
+        child
+    })
+    .await
+}
+
+/// A dispatcher for the fan-out parent whose `build` children declare finalizers. The first
+/// element arms its source for finalization, holds there until `release_first` when one is
+/// set, and exits `built`. A later element reports itself running and holds in its ordinary
+/// phase until its source is cancelled.
+#[derive(Clone)]
+struct FinalizingFanOutDispatcher {
+    built: Arc<std::sync::atomic::AtomicUsize>,
+    finalizing: mpsc::UnboundedSender<()>,
+    release_first: Option<Arc<tokio::sync::Notify>>,
+    running: mpsc::UnboundedSender<usize>,
+}
+
+impl ChildRunDispatcher for FinalizingFanOutDispatcher {
+    async fn stop_before(&self, _step: &str) -> bool {
+        false
+    }
+
+    async fn run(&self, request: ChildRunRequest, mut control: ChildRunControl) -> ChildRunOutcome {
+        control.report_started(PathBuf::from("children/build/000001"));
+        if request.step == "design" {
+            return planned_with_parts(parts_abc());
+        }
+        let element = self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if element == 0 {
+            assert!(control.cancellation().begin_finalization_arm());
+            assert!(control.cancellation().complete_finalization_arm());
+            let _ = self.finalizing.send(());
+            if let Some(release) = &self.release_first {
+                release.notified().await;
+            }
+            return exited("built");
+        }
+        let _ = self.running.send(element);
+        control.cancellation().wait_for_cancellation().await;
+        ChildRunOutcome::Cancelled
+    }
+}
+
+/// Runs the fan-out parent, requests an ordinary-only cancellation of it once the first
+/// `build` element finalizes (`during_first_finalization`) or once the second runs, and
+/// returns the later elements that started.
+async fn ordinary_cancel_fan_out(during_first_finalization: bool) -> Vec<usize> {
+    with_watchdog(async {
+        let fixture = admit_fan_out_fixture("outputs.design.parts", false);
+        let admitted = fixture.admitted;
+        let parent = admitted.execution().cancellation().source().clone();
+        let (finalizing, mut first_finalizing) = mpsc::unbounded_channel();
+        let (running, mut later) = mpsc::unbounded_channel();
+        let release_first = during_first_finalization.then(|| Arc::new(tokio::sync::Notify::new()));
+        let dispatcher = FinalizingFanOutDispatcher {
+            built: Arc::default(),
+            finalizing,
+            release_first: release_first.clone(),
+            running,
+        };
+        let artifacts = test_artifacts(&admitted);
+        let (commits, mut committed) = mpsc::unbounded_channel();
+        let diagnostics = StepDiagnosticLog::default();
+        let execution = execute_workflow_observed_with_children(
+            admitted,
+            &artifacts.staging,
+            &artifacts.inputs,
+            &diagnostics,
+            TestClock,
+            RecordingCommitPort { commits },
+            NoopExecutionObserver,
+            AgentExecution::disabled(),
+            ChildRuns::Enabled {
+                dispatcher,
+                controls: ControlContext::default(),
+            },
+            WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
+        );
+        let cancel = async {
+            first_finalizing.recv().await.unwrap();
+            let mut started = Vec::new();
+            if !during_first_finalization {
+                started.push(later.recv().await.unwrap());
+            }
+            assert_eq!(
+                parent.request_ordinary_cancellation(CancellationReason::UserRequest),
+                OrdinaryCancellationRequestResult::Applied
+            );
+            while !matches!(
+                committed.recv().await.unwrap().state.steps["build"].state,
+                StepState::Cancelling { .. }
+            ) {}
+            if let Some(release) = &release_first {
+                release.notify_one();
+            }
+            started
+        };
+        let (result, mut started) = tokio::join!(execution, cancel);
+        let result = result.unwrap();
+        assert!(matches!(
+            result.state.steps["build"].state,
+            StepState::Cancelled { .. }
+        ));
+        assert!(matches!(
+            result.state.workflow,
+            WorkflowState::Cancelled { .. }
+        ));
+        while let Ok(element) = later.try_recv() {
+            started.push(element);
+        }
+        started
+    })
+    .await
+}
+
+// The fan-out's elements run one after another, and an earlier element's finalization must
+// not shield a later element's ordinary steps from the cancellation.
+#[tokio::test]
+async fn parent_ordinary_cancellation_stops_the_fan_out_element_after_a_finalized_one() {
+    assert_eq!(ordinary_cancel_fan_out(false).await, [1]);
+}
+
+#[tokio::test]
+async fn parent_ordinary_cancellation_starts_no_fan_out_element_after_a_finalizing_one() {
+    assert_eq!(ordinary_cancel_fan_out(true).await, Vec::<usize>::new());
 }
 
 /// A root whose `design` and `build` steps run `design.yaml`: `{planned}` is `design`'s edge

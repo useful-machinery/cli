@@ -3515,10 +3515,10 @@ exports:
 fn run_two_pi_steps_and_claude(pi_version: &str) -> Output {
     let pi = PiFixture::with_execution(pi_version, COMPLETE_HELP, true, &response_pi_execution());
     let claude = ClaudeCodeFixture::with_execution(
-        "2.1.335 (Claude Code)",
+        "2.1.336 (Claude Code)",
         CLAUDE_CODE_COMPLETE_HELP,
         true,
-        &response_claude_code_execution_for_version("2.1.335"),
+        &response_claude_code_execution_for_version("2.1.336"),
     );
     let path = fixture_path_with_host_tools(&[pi.path_directory(), claude.path_directory()]);
     let bundle = RunBundle::new(&two_pi_steps_and_claude_source());
@@ -3548,22 +3548,22 @@ fn run_two_pi_steps_and_claude(pi_version: &str) -> Output {
 // SC-AGENT-6
 #[test]
 fn untested_harness_writes_one_stderr_advisory_per_selected_harness() {
-    let untested = run_two_pi_steps_and_claude("1.8.0");
+    let untested = run_two_pi_steps_and_claude("1.9.0");
     let stderr = String::from_utf8(untested.stderr).unwrap();
     let advisories = stderr
         .lines()
-        .filter(|line| line.contains("1.8.0") && line.contains("1.7.0"))
+        .filter(|line| line.contains("1.9.0") && line.contains("1.8.0"))
         .count();
     assert_eq!(advisories, 1, "stderr: {stderr}");
     assert!(
-        !stderr.lines().any(|line| line.contains("2.1.335")),
+        !stderr.lines().any(|line| line.contains("2.1.336")),
         "stderr: {stderr}"
     );
 
-    let qualified = run_two_pi_steps_and_claude("1.7.0");
+    let qualified = run_two_pi_steps_and_claude("1.8.0");
     let stderr = String::from_utf8(qualified.stderr).unwrap();
     assert!(
-        !stderr.lines().any(|line| line.contains("1.7.0")),
+        !stderr.lines().any(|line| line.contains("1.8.0")),
         "stderr: {stderr}"
     );
 }
@@ -3571,14 +3571,14 @@ fn untested_harness_writes_one_stderr_advisory_per_selected_harness() {
 fn untested_advisory_lines(output: &Output) -> usize {
     String::from_utf8_lossy(&output.stderr)
         .lines()
-        .filter(|line| line.contains("1.8.0") && line.contains("1.7.0"))
+        .filter(|line| line.contains("1.9.0") && line.contains("1.8.0"))
         .count()
 }
 
 // SC-AGENT-14
 #[test]
 fn retry_of_an_untested_harness_run_writes_the_advisory_once_more() {
-    let pi = PiFixture::with_execution("1.8.0", COMPLETE_HELP, true, &response_pi_execution());
+    let pi = PiFixture::with_execution("1.9.0", COMPLETE_HELP, true, &response_pi_execution());
     let path = fixture_path_with_host_tools(&[pi.path_directory()]);
     let bundle = RunBundle::new(
         r#"schemaVersion: 1
@@ -4401,9 +4401,9 @@ export default function fixtureWrite(pi: ExtensionAPI): void {
 fn pinned_real_pi_runs_the_complete_mixed_value_and_export_dag() {
     let pinned_pi = std::env::var_os("USEFUL_PI_CONFORMANCE_EXECUTABLE")
         .map(PathBuf::from)
-        .filter(|path| path.to_string_lossy().ends_with("-pi-1.7.0/bin/pi"))
+        .filter(|path| path.to_string_lossy().ends_with("-pi-1.8.0/bin/pi"))
         .unwrap_or_else(|| {
-            panic!("USEFUL_PI_CONFORMANCE_EXECUTABLE must name the pinned Pi 1.7.0 executable")
+            panic!("USEFUL_PI_CONFORMANCE_EXECUTABLE must name the pinned Pi 1.8.0 executable")
         });
     let bundle = RunBundle::new(mixed_agent_source());
     for (path, text) in [

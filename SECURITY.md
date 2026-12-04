@@ -13,9 +13,13 @@ Do not open a public Discussion for a suspected vulnerability. Do not include li
 credentials, customer data, or unrelated secrets in the report. Use minimal synthetic
 examples whenever possible.
 
-CLI archives on GitHub Releases are unsigned. Verify a downloaded archive against its
-`SHA256SUMS` before running it. Security reports about release artifacts, the source
-boundary, mirror contents, CI workflow, or implementation are welcome.
+For signed CLI archives, GitHub Releases and the public download host serve a `.sig` file
+alongside the archive. Each signature covers the version, target and archive SHA-256. The
+public keys are under [`release-keys/`](release-keys/). Use the checksum and signature
+steps before running a downloaded archive. [Verify the download](https://docs.usefulmachinery.com/getting-started/install/#verify-the-download)
+
+Security reports about release artifacts, the source boundary, mirror contents, CI
+workflow, or implementation are welcome.
 
 ## Human credentials
 
@@ -156,8 +160,8 @@ project, home, Claude configuration, and XDG directories with a cleared child
 environment, inherited `PATH` only for launcher interpreter resolution, fixed update and
 nonessential-traffic disables, and deterministic no-color controls. It requires a
 canonical stable version in `>=2.1.234 <2.2.0`, or any stable version newer than
-`2.1.335`, and the closed non-model capabilities used by the production adapter. The
-repository's exact qualification package remains `2.1.335`; accepting the range does not
+`2.1.336`, and the closed non-model capabilities used by the production adapter. The
+repository's exact qualification package remains `2.1.336`; accepting the range does not
 claim exact-binary conformance for every release or host, and a newer release is admitted
 as untested, under the same isolation, launch identity check, and validation of every
 submitted result, without any qualification evidence. The validator does not read ambient `CLAUDE_CONFIG_DIR`, provider credentials, or native

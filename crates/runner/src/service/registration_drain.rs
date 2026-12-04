@@ -13,10 +13,7 @@ pub(super) async fn drain(target: Target) -> Result<(), ControlError> {
     let answer = tokio::task::spawn_blocking(move || {
         let credential = target.credential();
         let body = serde_json::json!({"schemaVersion": 1, "runnerId": credential.runner_id()});
-        runner_http::post_json_with_client(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never()),
+        runner_http::post_json(
             &target.url(PATH),
             credential,
             body.to_string().into_bytes(),

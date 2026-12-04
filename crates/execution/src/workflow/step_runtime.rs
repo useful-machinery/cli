@@ -776,28 +776,37 @@ enum ExecutionControl {
     Child(CancellationSource),
 }
 
+#[derive(Clone, Copy)]
+enum ExecutionStopKind {
+    Cancellation,
+    OrdinaryCancellation,
+    Interruption,
+}
+
 impl ExecutionControl {
-    /// Stops the work; a child run receives the parent's interruption as an interruption
-    /// and any other stop as a cancellation.
-    fn interrupt(&self, reason: CancellationReason, interruption: bool) {
-        match self {
-            Self::Agent(control) => control.interrupt(),
-            Self::Child(cancellation) if reason == CancellationReason::ForceAbort => {
+    /// Stops the work, preserving the kind of stop when it reaches a child run.
+    fn interrupt(&self, reason: CancellationReason, kind: ExecutionStopKind) {
+        match (self, kind) {
+            (Self::Agent(control), _) => control.interrupt(),
+            (Self::Child(cancellation), _) if reason == CancellationReason::ForceAbort => {
                 let _ = cancellation.request_force_abort();
             }
-            Self::Child(cancellation) if interruption => {
+            (Self::Child(cancellation), ExecutionStopKind::Interruption) => {
                 let _ = cancellation.request_interruption(reason);
             }
-            Self::Child(cancellation) => {
+            (Self::Child(cancellation), ExecutionStopKind::OrdinaryCancellation) => {
+                let _ = cancellation.request_ordinary_cancellation(reason);
+            }
+            (Self::Child(cancellation), ExecutionStopKind::Cancellation) => {
                 let _ = cancellation.request_cancellation(reason);
             }
         }
     }
 
-    /// Whether the step's force-stop deadline forces this work: an interrupted child is
-    /// left to settle, its own grace period and finalizers included.
-    const fn forced_at_deadline(&self, interruption: bool) -> bool {
-        !(interruption && matches!(self, Self::Child(_)))
+    /// An interrupted or ordinary-only canceled child settles with its own grace period
+    /// and finalizers.
+    const fn forced_at_deadline(&self, kind: ExecutionStopKind) -> bool {
+        matches!(self, Self::Agent(_)) || matches!(kind, ExecutionStopKind::Cancellation)
     }
 
     fn force(&self) {
@@ -2582,7 +2591,7 @@ where
                 .await;
         };
         let dispatcher = dispatcher.clone();
-        let child_cancellation = CancellationSource::new();
+        let mut child_cancellation = CancellationSource::new();
         match self.with_work(|work| work.record_child_launch(action, child_cancellation.clone())) {
             RecordLaunch::Running => {}
             RecordLaunch::Cancelled { cancellation, .. } => {
@@ -2593,10 +2602,10 @@ where
 
         let PreparedChildRun { requests, empty } = child;
         let mut requests = requests.into_iter();
-        let run_child = |request: ChildRunRequest, started| {
+        let run_child = |request: ChildRunRequest, started, cancellation: CancellationSource| {
             let dispatcher = dispatcher.clone();
             let control = ChildRunControl {
-                cancellation: child_cancellation.clone(),
+                cancellation,
                 started,
             };
             tokio::spawn(async move { dispatcher.run(request, control).await })
@@ -2608,7 +2617,7 @@ where
         if let Some(request) = requests.next() {
             item = request.item;
             let (started_sender, started) = oneshot::channel();
-            let mut task = run_child(request, Some(started_sender));
+            let mut task = run_child(request, Some(started_sender), child_cancellation.clone());
             tokio::pin!(started);
             let started = tokio::select! {
                 biased;
@@ -2667,12 +2676,22 @@ where
             let Some(request) = requests.next() else {
                 break;
             };
-            if child_cancellation.is_cancelled() {
+            // Each element's child is a run with its own ordinary and finalization phases,
+            // so it takes its own source: one an earlier element armed for finalization
+            // would preserve this element's ordinary steps from an ordinary-only
+            // cancellation. A step that is being stopped starts no further element.
+            let next_cancellation = CancellationSource::new();
+            let continued = self.with_work(|work| {
+                !child_cancellation.is_cancelled()
+                    && work.continue_child_fan_out(action, next_cancellation.clone())
+            });
+            if !continued {
                 outcome = ChildRunOutcome::Cancelled;
                 break;
             }
+            child_cancellation = next_cancellation;
             item = request.item;
-            outcome = run_child(request, None)
+            outcome = run_child(request, None, child_cancellation.clone())
                 .await
                 .unwrap_or(ChildRunOutcome::Interrupted);
         }
@@ -3363,8 +3382,15 @@ where
         reason: CancellationReason,
         deadline: Clock::Instant,
     ) -> CancellationRegistration<Clock::Instant> {
-        let interruption = self.interruption_requested();
-        self.with_work(|work| work.cancel(step, action, reason, deadline, interruption))
+        let source = self.admitted.execution().cancellation().source();
+        let kind = if source.interruption_requested() {
+            ExecutionStopKind::Interruption
+        } else if source.ordinary_cancellation_requested() {
+            ExecutionStopKind::OrdinaryCancellation
+        } else {
+            ExecutionStopKind::Cancellation
+        };
+        self.with_work(|work| work.cancel(step, action, reason, deadline, kind))
     }
 
     /// Whether the run's stop is an interruption: the reducer settles its stopped steps
@@ -4167,6 +4193,23 @@ where
         }
     }
 
+    /// Hands a `workflow` step's control to its next fan-out element's `cancellation`. False
+    /// when the step is being stopped or its work is gone: the element then does not start.
+    fn continue_child_fan_out(
+        &mut self,
+        action: ActionId,
+        cancellation: CancellationSource,
+    ) -> bool {
+        let Some(work) = self.active.get_mut(&action) else {
+            return false;
+        };
+        if work.cancellation.is_some() {
+            return false;
+        }
+        work.control = Some(ExecutionControl::Child(cancellation));
+        true
+    }
+
     fn record_started(&mut self, action: ActionId) {
         if let Some(work) = self.active.get_mut(&action) {
             work.phase = WorkPhase::Started;
@@ -4194,7 +4237,7 @@ where
         action: ActionId,
         reason: CancellationReason,
         deadline: Deadline,
-        interruption: bool,
+        kind: ExecutionStopKind,
     ) -> CancellationRegistration<Deadline> {
         if !self.known_actions.insert(action) {
             return CancellationRegistration::Duplicate;
@@ -4228,12 +4271,12 @@ where
             _ => None,
         };
         if let Some(process_control) = &work.control {
-            process_control.interrupt(reason, interruption);
+            process_control.interrupt(reason, kind);
         }
         let agent_deadline = work
             .control
             .clone()
-            .filter(|process_control| process_control.forced_at_deadline(interruption))
+            .filter(|process_control| process_control.forced_at_deadline(kind))
             .map(|process_control| {
                 let (shutdown, deadline_shutdown) = oneshot::channel();
                 let (deadline_finished, finished) = oneshot::channel();
@@ -4321,7 +4364,10 @@ where
             // A child run observes only its own cancellation source, so a revoked
             // `workflow` step cancels its child here.
             if let Some(control @ ExecutionControl::Child(_)) = &work.control {
-                control.interrupt(CancellationReason::RunnerShutdown, false);
+                control.interrupt(
+                    CancellationReason::RunnerShutdown,
+                    ExecutionStopKind::Cancellation,
+                );
             }
             let interrupt = match (work.phase, work.process_group.clone()) {
                 (WorkPhase::Running | WorkPhase::Started, Some(process_group))

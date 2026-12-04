@@ -133,6 +133,8 @@ pub enum OrganizationAuditAction {
     InvitationDeclined,
     #[serde(rename = "invitation.revoked")]
     InvitationRevoked,
+    #[serde(rename = "invitation.reminded")]
+    InvitationReminded,
     #[serde(rename = "invitation.expired")]
     InvitationExpired,
     #[serde(rename = "invitation.principal_deleted")]
@@ -439,6 +441,7 @@ impl std::fmt::Display for OrganizationAuditAction {
             Self::InvitationAccepted => write!(f, "invitation.accepted"),
             Self::InvitationDeclined => write!(f, "invitation.declined"),
             Self::InvitationRevoked => write!(f, "invitation.revoked"),
+            Self::InvitationReminded => write!(f, "invitation.reminded"),
             Self::InvitationExpired => write!(f, "invitation.expired"),
             Self::InvitationPrincipalDeleted => write!(f, "invitation.principal_deleted"),
             Self::InvitationOrganizationDeleted => write!(f, "invitation.organization_deleted"),

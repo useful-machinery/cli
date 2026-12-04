@@ -197,6 +197,16 @@ pub enum InvitationTerminationOutcome {
     IdempotencyConflict,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum RemindInvitationOutcome {
+    Reminded(Box<Invitation>),
+    Common(CommonOrganizationFailure),
+    NotFound,
+    Unavailable,
+    RateLimited { retry_after: u64 },
+    IdempotencyConflict,
+}
+
 #[derive(Debug)]
 pub struct OrganizationError {
     operation: Operation,
@@ -283,6 +293,7 @@ enum Operation {
     Leave,
     IssueInvitation,
     ListOrganizationInvitations,
+    RemindInvitation,
     RevokeInvitation,
     ListInvitationInbox,
     PreviewInvitation,
@@ -305,6 +316,7 @@ impl Operation {
             Self::Leave => "leave",
             Self::IssueInvitation => "invitation issue",
             Self::ListOrganizationInvitations => "organization-invitation list",
+            Self::RemindInvitation => "invitation reminder",
             Self::RevokeInvitation => "invitation revocation",
             Self::ListInvitationInbox => "invitation inbox list",
             Self::PreviewInvitation => "invitation preview",
@@ -318,7 +330,10 @@ impl Operation {
             (self, status),
             (Self::Create | Self::IssueInvitation, StatusCode::CREATED)
                 | (
-                    Self::Update | Self::UpdateMembership | Self::AcceptInvitation,
+                    Self::Update
+                        | Self::UpdateMembership
+                        | Self::AcceptInvitation
+                        | Self::RemindInvitation,
                     StatusCode::OK
                 )
                 | (
@@ -338,6 +353,7 @@ impl Operation {
                 | Self::Update
                 | Self::UpdateMembership
                 | Self::IssueInvitation
+                | Self::RemindInvitation
                 | Self::AcceptInvitation
         )
     }
@@ -611,7 +627,7 @@ pub fn list_organization_membership_history(
 /// The audit vocabulary this release decodes: its subject and change tables hold every
 /// action, subject kind and change field the contract lists. A listing that named none would
 /// be shown in the vocabulary of releases before the parameter existed.
-const AUDIT_VOCABULARY: &str = "13";
+const AUDIT_VOCABULARY: &str = "14";
 
 pub fn list_organization_audit_records(
     client: &HttpClient,
@@ -798,6 +814,43 @@ pub fn list_organization_invitations(
             ListOrganizationInvitationsOutcome::Common(CommonOrganizationFailure::Unreachable(
                 category,
             ))
+        },
+    )
+}
+
+pub fn remind_invitation(
+    client: &HttpClient,
+    api_url: &str,
+    access_token: &str,
+    organization_ref: &str,
+    invitation_id: &str,
+    idempotency_key: &str,
+) -> Result<RemindInvitationOutcome, OrganizationError> {
+    let spec = request_spec(
+        client,
+        Operation::RemindInvitation,
+        Method::POST,
+        api_url,
+        &[
+            "v1",
+            "organizations",
+            organization_ref,
+            "invitations",
+            invitation_id,
+            "remind",
+        ],
+        access_token,
+        Some(idempotency_key),
+        None,
+        None,
+        MUTATION_ATTEMPTS,
+    )?;
+    execute_invitation_spec(
+        client,
+        &spec,
+        |response| decode_remind_invitation_response(response, idempotency_key),
+        |category| {
+            RemindInvitationOutcome::Common(CommonOrganizationFailure::Unreachable(category))
         },
     )
 }
@@ -1451,6 +1504,42 @@ fn decode_issue_invitation_response(
         }
         _ => decode_common_list_failure(Operation::IssueInvitation, &response)
             .map(IssueInvitationOutcome::Common),
+    }
+}
+
+fn decode_remind_invitation_response(
+    response: ReceivedResponse,
+    expected_idempotency_key: &str,
+) -> Result<RemindInvitationOutcome, OrganizationError> {
+    let operation = Operation::RemindInvitation;
+    match response.status {
+        StatusCode::OK => {
+            require_response_idempotency_key(operation, &response, expected_idempotency_key)?;
+            let invitation = decode_invitation(operation, &response)?;
+            Ok(RemindInvitationOutcome::Reminded(Box::new(invitation)))
+        }
+        StatusCode::NOT_FOUND => {
+            require_problem(operation, &response, NOT_FOUND, false)?;
+            Ok(RemindInvitationOutcome::NotFound)
+        }
+        StatusCode::CONFLICT => {
+            let problem_type = decode_problem_type(operation, &response, false)?;
+            match problem_type.as_str() {
+                INVITATION_UNAVAILABLE => Ok(RemindInvitationOutcome::Unavailable),
+                IDEMPOTENCY_CONFLICT => Ok(RemindInvitationOutcome::IdempotencyConflict),
+                _ => Err(OrganizationError::protocol(
+                    operation,
+                    "a 409 response has an unrecognized problem type",
+                    false,
+                )),
+            }
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            require_problem(operation, &response, RATE_LIMIT_EXCEEDED, false)?;
+            parse_retry_after(operation, &response)
+                .map(|retry_after| RemindInvitationOutcome::RateLimited { retry_after })
+        }
+        _ => decode_common_list_failure(operation, &response).map(RemindInvitationOutcome::Common),
     }
 }
 

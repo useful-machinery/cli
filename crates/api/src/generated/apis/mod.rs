@@ -121,6 +121,7 @@ impl From<&str> for ContentType {
 }
 
 pub mod artifacts_api;
+pub mod clients_api;
 pub mod delegations_api;
 pub mod integrations_api;
 pub mod linear_triggers_api;

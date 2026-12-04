@@ -738,10 +738,10 @@ pub(in crate::service) const fn leaves_record(reason: CancellationReason) -> boo
 
 /// Runs a `useful workflow run create` or `resume` command line in its own process group
 /// until it exits, its stdout in `documents`. A requested cancellation runs
-/// `useful workflow run cancel` for the run, which signals the process; a force abort, or a
-/// cancellation the process has not honored within `grace`, kills its group, after which
-/// `cancel` ends the abandoned record. The runner's shutdown kills the group
-/// and leave the record as the process left it (`leaves_record`).
+/// `useful workflow run cancel` for the run, which signals a live process to cancel ordinary
+/// work. A force abort or a cancellation the process has not honored within `grace` kills its
+/// group, after which `cancel` ends the abandoned record. The runner's shutdown kills the group
+/// and leaves the record as the process left it (`leaves_record`).
 pub(in crate::service) async fn supervise(
     useful: &UsefulCommand,
     arguments: Vec<OsString>,
@@ -877,8 +877,8 @@ async fn cancel_when_created(useful: UsefulCommand, runs: PathBuf) {
 }
 
 /// Runs `useful workflow run cancel RUN --control=cancel --json` for the home's run, output to
-/// the log: the cancellation whatever the run's state, a waiting run ended `canceled`. It is
-/// the cancellation's own command, so only its bound abandons it.
+/// the log. A live process takes this as an ordinary-phase cancellation and a waiting run
+/// ends `canceled`. It is the cancellation's own command, so only its bound abandons it.
 pub(in crate::service) async fn cancel_run(useful: &UsefulCommand, runs: &Path) -> io::Result<()> {
     let directory = {
         let runs = runs.to_owned();

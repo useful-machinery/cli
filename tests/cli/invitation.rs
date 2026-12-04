@@ -790,6 +790,87 @@ fn invitation_decline_and_owner_revoke_have_deterministic_success_output() {
 }
 
 #[test]
+fn organization_invitation_remind_prints_success_and_stable_refusals() {
+    let mut invitation = invitation("outstanding", None);
+    invitation
+        .as_object_mut()
+        .unwrap()
+        .remove("targetPrincipalId");
+    invitation["targetKind"] = "email".into();
+    invitation["targetEmail"] = "teammate@example.com".into();
+    invitation["deliveryState"] = "pending".into();
+    let success = mutation("200 OK", &invitation);
+    let (server, _directory, _path, credential_path) = prepared(vec![
+        success.clone(),
+        success,
+        problem_response_with_headers(
+            "429 Too Many Requests",
+            "https://api.usefulmachinery.com/problems/rate-limit-exceeded",
+            429,
+            &[("Retry-After", "17")],
+        ),
+        problem_response_with_headers(
+            "409 Conflict",
+            "https://api.usefulmachinery.com/problems/invitation-unavailable",
+            409,
+            &[],
+        ),
+    ]);
+    let environment = deployment_environment(&server.api_url, &credential_path);
+    let arguments = [
+        "org",
+        "invitation",
+        "remind",
+        INVITATION_ID,
+        "--org",
+        ORG_ID,
+        "--allow-insecure-http",
+    ];
+    let human = run_with_env(&arguments, &environment);
+    assert!(human.status.success(), "{human:?}");
+    assert!(human.stderr.is_empty());
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .contains("Invitation reminded")
+    );
+
+    let mut json_arguments = arguments.to_vec();
+    json_arguments.push("--json");
+    for (exit_code, outcome) in [
+        (0, "reminded"),
+        (4, "rate_limited"),
+        (1, "invitation_unavailable"),
+    ] {
+        let output = run_with_env(&json_arguments, &environment);
+        assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["schemaVersion"], 1);
+        assert_eq!(document["outcome"], outcome);
+        match outcome {
+            "reminded" => {
+                assert_eq!(document["invitation"]["id"], INVITATION_ID);
+                assert_eq!(document["invitation"]["deliveryState"], "pending");
+            }
+            "rate_limited" => assert_eq!(document["retryAfter"], 17),
+            _ => {}
+        }
+    }
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 4);
+    for request in requests {
+        assert!(request.starts_with(&format!(
+            "POST /api/v1/organizations/{ORG_ID}/invitations/{INVITATION_ID}/remind HTTP/1.1\r\n"
+        )));
+        assert_authenticated(&request);
+        assert!(!header_value(&request, "idempotency-key").is_empty());
+        assert!(request_body(&request).is_empty());
+    }
+}
+
+#[test]
 fn capability_file_rejects_group_access_without_printing_the_secret() {
     let credential_directory = private_credential_directory();
     let credential_path = credential_directory.path().join("credentials.json");

@@ -36,6 +36,9 @@ For a Cloud run the command reads the run and asks Cloud, under one request key 
 /// A control command's `--json` option.
 pub(super) type JsonOutput = super::super::super::JsonArgs<super::super::super::WorkflowJson>;
 
+pub(super) const CANCEL_SCOPE: &str = "scope";
+pub(super) const ORDINARY_CANCEL_SCOPE: &str = "ordinary";
+
 /// A run a control command acts on: its record and its wait as `inspect_wait` found them
 /// without taking the run lock. A control command observes no condition (`NoConditions`), so
 /// an `external` wait on a condition the CLI observes reads as held whatever its provider

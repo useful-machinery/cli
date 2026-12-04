@@ -1,12 +1,21 @@
 use std::fs;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::TcpListener;
+use std::process::Stdio;
+use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
-use super::poll_until;
 use super::workflow_continue::{completed, read_json};
-use super::workflow_run::{RunBundle, TreeBundle, result_json, run};
+use super::workflow_definition::Home;
+use super::workflow_run::{
+    RunBundle, TreeBundle, isolated_command, result_json, run, run_record,
+    tree_finalizer_signal_bundle,
+};
+use super::workflow_run_control::{control_command, recorded_as};
 use super::workflow_scheduling::{assert_result, create_args, start, wait_for_file};
+use super::{CandidateCommand, poll_until};
 
 fn finalizer<'a>(finalization: &'a Value, id: &str) -> &'a Value {
     finalization["finalizers"]
@@ -390,6 +399,229 @@ finalizers:
         "succeeded"
     );
     assert!(root.join("cleanup-ran").exists());
+}
+
+#[test]
+fn runner_cancel_during_finalization_preserves_a_successful_run() {
+    let bundle = tree_finalizer_signal_bundle();
+    let destination = bundle.result("cancel-during-finalization");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let run = isolated_command(&bundle.args(&destination))
+        .env(
+            "WORKFLOW_RUN_FIXTURE_SOCKET",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .env("WORKFLOW_RUN_FIXTURE_MODE", "signal-exit")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+    let (mut control, _) = listener.accept().unwrap();
+    let mut byte = [0_u8; 1];
+    control.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [1]);
+    let destination = fs::canonicalize(destination).unwrap();
+
+    let cancel = control_command(None, "cancel", &destination, &["--control", "cancel"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+    let control_path = destination.join("controls/0001-cancel.json");
+    wait_for_file(&control_path);
+    control
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let observed = control.read_exact(&mut byte);
+    let timed_out = matches!(
+        observed.as_ref().map_err(|error| error.kind()),
+        Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    );
+    if timed_out {
+        control.write_all(&[0]).unwrap();
+    }
+    drop(control);
+    let run = run.wait_with_output().unwrap();
+    let cancel = cancel.wait_with_output().unwrap();
+    assert!(
+        timed_out,
+        "expected no finalizer signal: {observed:?}, byte {byte:?}"
+    );
+
+    let result = assert_result(run, &destination, 0, "succeeded");
+    let finalization = &result["finalization"];
+    assert!(finalization.get("cancellation").is_none(), "{finalization}");
+    assert_eq!(finalizer(finalization, "active")["state"], "succeeded");
+    let record = run_record(&destination);
+    assert_eq!(record["state"], "exited", "{record}");
+    assert_eq!(record["outcome"], "succeeded", "{record}");
+    assert_eq!(
+        read_json(&control_path)["payload"],
+        json!({"scope": "ordinary"})
+    );
+    recorded_as(&cancel, "cancel", "recorded", &destination);
+}
+
+const HOLD_PHASE_PROGRAM: &str = r#"#!/bin/sh
+set -eu
+fixture=FIXTURE_DIR
+trap 'touch "$fixture/$1.signalled"; exit 0' TERM INT
+touch "$fixture/$1.ready"
+while [ -d "$fixture" ] && [ ! -e "$fixture/$1.continue" ]; do sleep 0.01; done
+"#;
+
+#[test]
+fn runner_cancel_preserves_the_finalizer_of_a_running_child() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+programs: [bin]
+outcomes: [landed, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on:
+      built: exit.landed
+      failed: {wait: repair, then: build}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+outcomes: [built, failed]
+outcome: {from: outputs.work.verdict, onFailure: failed}
+steps:
+  work:
+    kind: cmd
+    command: {argv: [sh, -c, 'printf built > verdict.txt']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+finalizers:
+  release:
+    kind: cmd
+    command: {argv: [hold-phase, release]}
+"#,
+    );
+    bundle.write_fixture_program("bin/hold-phase", HOLD_PHASE_PROGRAM);
+    let fixture = bundle.fixture_dir();
+    let destination = bundle.result("cancel-child-finalizing");
+    let run = isolated_command(&bundle.args(&destination))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+    wait_for_file(&fixture.join("release.ready"));
+    let destination = fs::canonicalize(destination).unwrap();
+    let cancel = control_command(None, "cancel", &destination, &["--control", "cancel"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+    wait_for_file(&destination.join("controls/0001-cancel.json"));
+    // Give the recorded control time to signal the run before releasing the finalizer.
+    crate::sleep(Duration::from_secs(2));
+    fs::write(fixture.join("release.continue"), []).unwrap();
+
+    let run = run.wait_with_output().unwrap();
+    let cancel = cancel.wait_with_output().unwrap();
+    assert!(!fixture.join("release.signalled").exists());
+    assert_result(run, &destination, 143, "cancelled");
+    let child = destination.join("children/build/000001");
+    let result = result_json(&child);
+    assert_eq!(
+        finalizer(&result["finalization"], "release")["state"],
+        "succeeded"
+    );
+    let child_record = run_record(&child);
+    assert_eq!(child_record["state"], "exited", "{child_record}");
+    assert_eq!(child_record["outcome"], "built", "{child_record}");
+    let record = run_record(&destination);
+    assert_eq!(record["state"], "exited", "{record}");
+    assert_eq!(record["outcome"], "canceled", "{record}");
+    recorded_as(&cancel, "cancel", "canceled", &destination);
+}
+
+// SC-WFFINALIZE-3: a graceful cancellation stops ordinary work and a second leaves cleanup running.
+#[test]
+fn repeated_runner_cancellation_lets_cleanup_finish() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+name: gracefulCancel
+programs: [bin]
+steps:
+  work:
+    kind: cmd
+    command: {argv: [hold-phase, work]}
+finalizers:
+  release:
+    kind: cmd
+    when: [cancelled]
+    command: {argv: [hold-phase, release]}
+"#,
+    );
+    bundle.write_fixture_program("bin/hold-phase", HOLD_PHASE_PROGRAM);
+    let fixture = bundle.fixture_dir();
+    let home = Home::new();
+    let published = home.json(&["publish", bundle.source_root().to_str().unwrap()]);
+    assert_eq!(published["outcome"], "published", "{published}");
+    let definition = published["definition"]["id"].as_str().unwrap();
+    let run = isolated_command(
+        &[
+            "workflow",
+            "run",
+            "create",
+            definition,
+            "--execution-root",
+            bundle.execution_root().to_str().unwrap(),
+            "--json",
+        ]
+        .map(str::to_owned),
+    )
+    .env("USEFUL_HOME", home.path())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn_buffered()
+    .unwrap();
+    wait_for_file(&fixture.join("work.ready"));
+    let mut runs = fs::read_dir(home.definition_directory(definition).join("runs")).unwrap();
+    let destination = fs::canonicalize(runs.next().unwrap().unwrap().path()).unwrap();
+    assert!(runs.next().is_none());
+    let cancel = || {
+        control_command(
+            Some(&home),
+            "cancel",
+            &destination,
+            &["--control", "cancel"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap()
+    };
+    let first_cancel = cancel();
+    wait_for_file(&fixture.join("release.ready"));
+    let second_cancel = cancel();
+    wait_for_file(&destination.join("controls/0002-cancel.json"));
+    // The second control is about to signal the run. Give an incorrectly stopped
+    // finalizer time to write its marker before releasing it.
+    crate::sleep(Duration::from_secs(2));
+    fs::write(fixture.join("release.continue"), []).unwrap();
+
+    let run = run.wait_with_output().unwrap();
+    let first_cancel = first_cancel.wait_with_output().unwrap();
+    let second_cancel = second_cancel.wait_with_output().unwrap();
+    assert!(fixture.join("work.signalled").exists());
+    assert!(!fixture.join("release.signalled").exists());
+    let result = assert_result(run, &destination, 143, "cancelled");
+    let finalization = &result["finalization"];
+    assert_eq!(finalization["trigger"], "cancelled");
+    assert!(finalization.get("cancellation").is_none(), "{finalization}");
+    assert_eq!(finalizer(finalization, "release")["state"], "succeeded");
+    let record = run_record(&destination);
+    assert_eq!(record["state"], "exited", "{record}");
+    assert_eq!(record["outcome"], "canceled", "{record}");
+    recorded_as(&first_cancel, "cancel", "canceled", &destination);
+    recorded_as(&second_cancel, "cancel", "canceled", &destination);
 }
 
 // SC-WFFINALIZE-1: release a resource after a required failure and record the same

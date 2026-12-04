@@ -277,8 +277,9 @@ mod runner_http {
     }
 
     /// POSTs `body` to `endpoint` with the runner's bearer and reads the
-    /// answer, whose body is read only for a status in `json_statuses`. It
-    /// blocks on a private runtime, so it must not run on a runtime thread.
+    /// answer, whose body is read only for a status in `json_statuses`.
+    /// It follows no redirect, and the HTTP library retries nothing.
+    /// It blocks on a private runtime, so it must not run on a runtime thread.
     pub(crate) fn post_json(
         endpoint: &Url,
         runner_credential: &Credential,
@@ -287,28 +288,10 @@ mod runner_http {
         timeout: Duration,
         cancellation: Option<&CaptureCancellation>,
     ) -> Result<Response, Failure> {
-        post_json_with_client(
-            reqwest::Client::builder(),
-            endpoint,
-            runner_credential,
-            body,
-            json_statuses,
-            timeout,
-            cancellation,
-        )
-    }
-
-    pub(crate) fn post_json_with_client(
-        client: reqwest::ClientBuilder,
-        endpoint: &Url,
-        runner_credential: &Credential,
-        body: Vec<u8>,
-        json_statuses: &[StatusCode],
-        timeout: Duration,
-        cancellation: Option<&CaptureCancellation>,
-    ) -> Result<Response, Failure> {
         useful_support::install_provider();
-        let client = client
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(timeout)
             .build()
             .map_err(|_| Failure::Unavailable)?;

@@ -13,9 +13,9 @@ use crate::exit_code::ExitCode;
 use useful_api::{
     AcceptInvitationOutcome, HttpClient, InvitationTarget, InvitationTerminationOutcome,
     IssueInvitationOutcome, ListInvitationInboxOutcome, ListOrganizationInvitationsOutcome,
-    OrganizationError, PreviewInvitationOutcome, accept_invitation, decline_invitation,
-    issue_invitation, list_invitation_inbox, list_organization_invitations, preview_invitation,
-    revoke_invitation,
+    OrganizationError, PreviewInvitationOutcome, RemindInvitationOutcome, accept_invitation,
+    decline_invitation, issue_invitation, list_invitation_inbox, list_organization_invitations,
+    preview_invitation, remind_invitation, revoke_invitation,
 };
 use useful_human_auth::Deployment;
 use useful_human_auth::SecretToken;
@@ -31,7 +31,7 @@ pub(super) type InvitationOptions =
 // Invitation leaves keep operation-local execution and error context rather than exposing
 // organization-profile terminology through a shared operation abstraction. The leaves parse
 // where the tree puts them: the organization's (`useful org invitation`) in `org`, which run
-// through `issue`, `list_for_organization` and `revoke` here, and the invited person's
+// through `issue`, `list_for_organization`, `remind` and `revoke` here, and the invited person's
 // (`useful account invitation`) in `account`, which run through `list_inbox` and `Access`
 // here, beside the renderer both sides share.
 
@@ -338,6 +338,30 @@ pub(super) fn list_for_organization(
     })
 }
 
+pub(super) fn remind(
+    options: InvitationOptions,
+    deployment: &Deployment,
+    org: OrgArgs,
+    invitation_id: &str,
+) -> CommandResult {
+    execute_in(options, deployment, org, |options, organization| {
+        options.execute_mutation(
+            deployment,
+            |client, api_url, access_token, idempotency_key| {
+                remind_invitation(
+                    client,
+                    api_url,
+                    access_token,
+                    organization,
+                    invitation_id,
+                    idempotency_key,
+                )
+            },
+            output::write_remind,
+        )
+    })
+}
+
 pub(super) fn revoke(
     options: InvitationOptions,
     deployment: &Deployment,
@@ -591,5 +615,6 @@ super::impl_organization_human_credential_outcome!(
     ListInvitationInboxOutcome,
     PreviewInvitationOutcome,
     AcceptInvitationOutcome,
+    RemindInvitationOutcome,
     InvitationTerminationOutcome,
 );

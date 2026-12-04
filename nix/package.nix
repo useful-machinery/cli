@@ -209,7 +209,7 @@ let
       };
       cargoArtifacts = testCargoArtifacts;
       cargoExtraArgs = "--locked --workspace";
-      cargoClippyExtraArgs = "--all-targets --all-features -- -D warnings";
+      cargoClippyExtraArgs = "--all-targets --all-features --keep-going -- -D warnings";
       CARGO_PROFILE = "";
       doInstallCargoArtifacts = false;
       env = testArgs.env // testProfileEnv;
@@ -308,7 +308,7 @@ let
     cargoArtifacts = null;
     cargoVendorDir = e2eVendorDir;
     env = testProfileEnv;
-    buildPhaseCargoCommand = "cargo clippy --locked --manifest-path tests/Cargo.toml --all-targets --all-features -- -D warnings";
+    buildPhaseCargoCommand = "cargo clippy --locked --manifest-path tests/Cargo.toml --all-targets --all-features --keep-going -- -D warnings";
     installPhaseCommand = "mkdir -p $out";
     doInstallCargoArtifacts = false;
   };

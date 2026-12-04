@@ -176,12 +176,12 @@ fn controlled_path_for(executable: &Path) -> tempfile::TempDir {
 fn conformance_executable() -> Option<PathBuf> {
     std::env::var_os("USEFUL_PI_CONFORMANCE_EXECUTABLE")
         .map(PathBuf::from)
-        .filter(|path| path.to_string_lossy().ends_with("-pi-1.7.0/bin/pi"))
+        .filter(|path| path.to_string_lossy().ends_with("-pi-1.8.0/bin/pi"))
 }
 
 fn require_conformance_executable() -> PathBuf {
     conformance_executable().unwrap_or_else(|| {
-        panic!("USEFUL_PI_CONFORMANCE_EXECUTABLE must name the pinned Pi 1.7.0 executable")
+        panic!("USEFUL_PI_CONFORMANCE_EXECUTABLE must name the pinned Pi 1.8.0 executable")
     })
 }
 
@@ -244,7 +244,7 @@ fn doctor_selects_path_pi_and_uses_only_the_two_closed_probes() {
     assert_eq!(reports[0]["checks"][0]["details"]["profile"], "PiJsonV1");
     assert_eq!(
         reports[0]["checks"][0]["details"]["supportedRange"],
-        ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1 || =1.7.0"
+        ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1 || =1.7.0 || =1.8.0"
     );
     assert_eq!(
         reports[0]["checks"][0]["details"]["capabilities"],
@@ -440,7 +440,8 @@ fn doctor_passes_a_newer_pi_as_untested_and_reports_qualification() {
         ("1.4.0", "untested"),
         ("1.6.1", "supported_range"),
         ("1.7.0", "supported_range"),
-        ("1.8.0", "untested"),
+        ("1.8.0", "supported_range"),
+        ("1.9.0", "untested"),
         ("2.0.0", "untested"),
     ] {
         let fixture = PiFixture::new(version, COMPLETE_HELP, true);
@@ -455,7 +456,7 @@ fn doctor_passes_a_newer_pi_as_untested_and_reports_qualification() {
             check["details"]["qualification"], qualification,
             "{version}"
         );
-        assert_eq!(check["details"]["qualificationVersion"], "1.7.0");
+        assert_eq!(check["details"]["qualificationVersion"], "1.8.0");
         assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{version}");
 
         let human = pi_doctor_human(fixture.path_directory(), &[]);
@@ -704,19 +705,19 @@ fn harness_untested_records(output: &std::process::Output) -> Vec<serde_json::Va
 
 #[test]
 fn runner_serve_records_harness_untested_for_a_newer_pi_and_still_fails_for_the_gateway() {
-    let untested = PiFixture::new("1.8.0", COMPLETE_HELP, true);
+    let untested = PiFixture::new("1.9.0", COMPLETE_HELP, true);
     let output = runner_serve_stderr_against_terminating_gateway(&untested);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(5));
     assert_eq!(untested.recorded_probes(), CLOSED_PROBES);
     let records = harness_untested_records(&output);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["um.harness.profile"], "PiJsonV1");
-    assert_eq!(records[0]["um.harness.version"], "1.8.0");
-    assert_eq!(records[0]["um.harness.qualification_version"], "1.7.0");
+    assert_eq!(records[0]["um.harness.version"], "1.9.0");
+    assert_eq!(records[0]["um.harness.qualification_version"], "1.8.0");
 
-    let qualified = PiFixture::new("1.7.0", COMPLETE_HELP, true);
+    let qualified = PiFixture::new("1.8.0", COMPLETE_HELP, true);
     let output = runner_serve_stderr_against_terminating_gateway(&qualified);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(5));
     assert_eq!(qualified.recorded_probes(), CLOSED_PROBES);
     assert!(harness_untested_records(&output).is_empty());
 }
@@ -835,11 +836,11 @@ fn pinned_real_pi_conformance_executable_is_exact_and_independent_of_saved_trust
 
     assert_eq!(reports[0], reports[1]);
     let details = &reports[0]["checks"][0]["details"];
-    assert_eq!(details["version"], "1.7.0");
+    assert_eq!(details["version"], "1.8.0");
     assert_eq!(details["profile"], "PiJsonV1");
     assert_eq!(
         details["supportedRange"],
-        ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1 || =1.7.0"
+        ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1 || =1.7.0 || =1.8.0"
     );
     assert_eq!(details["capabilities"], REQUIRED_CAPABILITIES);
     assert_eq!(

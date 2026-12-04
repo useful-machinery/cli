@@ -211,7 +211,7 @@ separate entity family.
   `hand-back`, `interrupt`, `issue`, `leave`, `link`, `list`, `login`,
   `logout`, `pause`, `propose`, `prune` (removes what a runner keeps on its host,
   and without `--yes` reports it), `publish`, `reconnect`, `reference`, `release`,
-  `remove`, `replay`, `restore`, `resume`, `retry`, `revoke`, `rotate`,
+  `remind`, `remove`, `replay`, `restore`, `resume`, `retry`, `revoke`, `rotate`,
   `schema`, `seal`, `serve`, `show`, `signup`, `sync`, `test`, `unarchive`,
   `unpause`, `update`, `upgrade`, `upload`, `validate`, `version`, `view`, `watch` (follows a
   live process and redraws until left; `view` shows a recorded one). A new leaf

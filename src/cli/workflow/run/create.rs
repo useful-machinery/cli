@@ -78,6 +78,7 @@ use useful_execution::{
 mod cloud;
 pub(in crate::cli::workflow) use cloud::write_input_acquisition_failure;
 
+use super::control::{CANCEL_SCOPE, ORDINARY_CANCEL_SCOPE};
 use super::target::Place;
 use crate::cli::workflow::definition::target::{self, Leaf, Named, PLACE};
 
@@ -4566,9 +4567,10 @@ impl SignalObservation {
 /// What a signal asks of the run's cancellation source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SignalRequest {
-    /// No run exists yet, or the run's or its live child's journal holds a `control.cancel`
-    /// recorded since this process took that run.
+    /// No run exists yet, or the latest new `control.cancel` is unscoped.
     Cancel,
+    /// The latest new `control.cancel` is scoped to ordinary work.
+    CancelOrdinary,
     /// Any other signal to a process that owns a run.
     Interrupt,
 }
@@ -4601,15 +4603,26 @@ pub(super) fn start_signal_observation(
     SignalObservation { task, journals }
 }
 
-/// A cancel when no run directory is known yet or a watched journal holds a new
-/// `control.cancel`, which `useful workflow run cancel` appends before it
-/// signals; otherwise an interruption.
+/// A cancel when no run directory is known yet, otherwise the scope of the latest new
+/// `control.cancel`, which `useful workflow run cancel` appends before it signals. Without
+/// such a control the signal is an interruption.
 async fn signal_request(journals: &ControlJournals) -> SignalRequest {
     let watched = journals.watched();
-    if watched.is_empty() || recorded_since(watched, CONTROL_CANCEL).await.is_some() {
-        SignalRequest::Cancel
+    if watched.is_empty() {
+        return SignalRequest::Cancel;
+    }
+    let Some(control) = recorded_since(watched, CONTROL_CANCEL).await else {
+        return SignalRequest::Interrupt;
+    };
+    let scope = control
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get(CANCEL_SCOPE))
+        .and_then(serde_json::Value::as_str);
+    if scope == Some(ORDINARY_CANCEL_SCOPE) {
+        SignalRequest::CancelOrdinary
     } else {
-        SignalRequest::Interrupt
+        SignalRequest::Cancel
     }
 }
 
@@ -4618,27 +4631,39 @@ async fn recorded_interrupt(journals: &ControlJournals) -> Option<ControlEvent> 
     recorded_since(journals.watched(), CONTROL_INTERRUPT).await
 }
 
-/// The first `event` control one of the `watched` journals holds above the ordinal it held
-/// when it was watched. A control recorded before this process took the run was an earlier
-/// attempt's, acted on or ignored then, and never cancels or interrupts this one. A
-/// journal that cannot be read holds none.
+/// The first matching interrupt control or the latest matching cancel control recorded above
+/// a journal's watched ordinal. Controls from an earlier attempt and unreadable journals
+/// do not affect the signal. For cancellation, compare timestamps between journals because
+/// each journal has its own ordinals.
 async fn recorded_since(watched: Vec<Watched>, event: &'static str) -> Option<ControlEvent> {
     blocking_operation(move || {
-        Ok::<_, std::convert::Infallible>(watched.into_iter().find_map(|watched| {
+        let latest = event == CONTROL_CANCEL;
+        let mut recorded = watched.into_iter().filter_map(|watched| {
             let taken = watched.taken?;
-            read_numbered_controls(&watched.directory)
+            let mut matching = read_numbered_controls(&watched.directory)
                 .ok()?
                 .into_iter()
-                .find(|(ordinal, control)| *ordinal > taken && control.event == event)
-                .map(|(_, control)| control)
-        }))
+                .filter(|(ordinal, control)| *ordinal > taken && control.event == event);
+            if latest {
+                matching.next_back()
+            } else {
+                matching.next()
+            }
+            .map(|(_, control)| control)
+        });
+        let control = if latest {
+            recorded.max_by_key(|control| OffsetDateTime::parse(&control.at, &Rfc3339).ok())
+        } else {
+            recorded.next()
+        };
+        Ok::<_, std::convert::Infallible>(control)
     })
     .await
     .unwrap_or(None)
 }
 
-/// Requests the stop `request` names; a signal that changes nothing then force-aborts a
-/// cancelling finalization, which ends the observation.
+/// Requests the stop `request` names. A repeated unscoped signal force-aborts a cancelling
+/// finalization, which ends the observation.
 fn handle_observed_signal(
     cancellation: &CancellationSource,
     reason: CancellationReason,
@@ -4646,6 +4671,10 @@ fn handle_observed_signal(
 ) -> bool {
     let requested = match request {
         SignalRequest::Cancel => cancellation.request_cancellation(reason),
+        SignalRequest::CancelOrdinary => {
+            cancellation.request_ordinary_cancellation(reason);
+            return false;
+        }
         SignalRequest::Interrupt => cancellation.request_interruption(reason),
     };
     if requested {
@@ -6725,6 +6754,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_signal_with_an_ordinary_cancel_preserves_finalization() {
+        let reason = CancellationReason::TerminationRequest;
+        for (armed, followed_by_bare_cancel) in [(false, false), (true, false), (true, true)] {
+            let cancellation = CancellationSource::new();
+            if armed {
+                assert!(cancellation.fixture_begin_finalization_arm());
+                assert!(cancellation.fixture_complete_finalization_arm());
+            }
+            let root = control_journal();
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let observer =
+                start_signal_observation(cancellation.clone(), InjectedSignals(receiver));
+            let _journal = observer.watch(root.path());
+            record_control_with_payload(
+                root.path(),
+                CONTROL_CANCEL,
+                Some(serde_json::json!({"scope": "ordinary"})),
+            );
+            if followed_by_bare_cancel {
+                record_control_with_payload(root.path(), CONTROL_CANCEL, None);
+            }
+            sender.send(SignalEvent::Signal(reason)).unwrap();
+            if armed && !followed_by_bare_cancel {
+                sender.send(SignalEvent::Signal(reason)).unwrap();
+            }
+            drop(sender);
+            observer.task.await.unwrap();
+
+            assert_eq!(
+                cancellation.finalization_cancellation_requested(),
+                followed_by_bare_cancel
+            );
+            if !armed {
+                assert_eq!(cancellation.cancellation_reason(), Some(reason));
+                assert!(!cancellation.interruption_requested());
+            }
+            assert!(cancellation.request_force_abort());
+        }
+    }
+
     struct InjectedSignals(tokio::sync::mpsc::UnboundedReceiver<SignalEvent>);
 
     impl SignalEvents for InjectedSignals {
@@ -6743,13 +6813,24 @@ mod tests {
     }
 
     fn record_control(root: &Path, event: &str, reason: &str) -> ControlEvent {
-        let payload = serde_json::json!({"reason": reason, "before": "build"});
+        record_control_with_payload(
+            root,
+            event,
+            Some(serde_json::json!({"reason": reason, "before": "build"})),
+        )
+    }
+
+    fn record_control_with_payload(
+        root: &Path,
+        event: &str,
+        payload: Option<serde_json::Value>,
+    ) -> ControlEvent {
         let control = ControlEvent::new(
             event,
             "run_01jcf9a4r7t2m8k3v6x1z5n0pq",
             "saeed",
             None,
-            payload.as_object().cloned(),
+            payload.map(|payload| payload.as_object().unwrap().clone()),
         )
         .unwrap();
         append_control(root, &control).unwrap();

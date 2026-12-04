@@ -23,11 +23,17 @@ pub struct EmailInvitationTarget {
     /// A single bare mailbox normalized before matching and storage.
     #[serde(rename = "email")]
     pub email: String,
+    #[serde(rename = "ifOutstanding", skip_serializing_if = "Option::is_none")]
+    pub if_outstanding: Option<models::InvitationOutstandingPolicy>,
 }
 
 impl EmailInvitationTarget {
     pub fn new(kind: Kind, email: String) -> EmailInvitationTarget {
-        EmailInvitationTarget { kind, email }
+        EmailInvitationTarget {
+            kind,
+            email,
+            if_outstanding: None,
+        }
     }
 }
 /// Selects a normalized email target.

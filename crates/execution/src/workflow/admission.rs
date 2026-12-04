@@ -138,6 +138,7 @@ struct CancellationOperationState {
     /// The ordinary-phase cancellation was requested as a withdrawal.
     withdrawal: bool,
     interruption_requested: bool,
+    ordinary_cancellation_requested: bool,
 }
 
 impl Default for CancellationOperationState {
@@ -153,6 +154,7 @@ impl Default for CancellationOperationState {
             force_abort_requested: false,
             withdrawal: false,
             interruption_requested: false,
+            ordinary_cancellation_requested: false,
         }
     }
 }
@@ -296,6 +298,11 @@ impl CancellationSource {
         lock_cancellation_operations(&self.operations).interruption_requested
     }
 
+    /// Whether ordinary execution accepted a cancellation that preserves finalizers.
+    pub fn ordinary_cancellation_requested(&self) -> bool {
+        lock_cancellation_operations(&self.operations).ordinary_cancellation_requested
+    }
+
     pub fn request_ordinary_cancellation(
         &self,
         reason: CancellationReason,
@@ -314,6 +321,7 @@ impl CancellationSource {
             let id = CancellationOperationId(state.next_id);
             state.next_id = state.next_id.saturating_add(1);
             state.phase_reason = Some(reason);
+            state.ordinary_cancellation_requested = true;
             state
                 .operations
                 .push(CancellationOperation::OrdinaryOnly { id, reason });
@@ -3547,8 +3555,8 @@ mod untested_advisory_tests {
             )))
             .with_pi_installation(ValidatedPiInstallation::fixture_with_version(
                 PathBuf::from("/bin/pi"),
-                (1, 8, 0),
-                "1.8.0",
+                (1, 9, 0),
+                "1.9.0",
             ));
         let advisories = untested.untested_harness_advisories();
         let named = advisories
@@ -3563,7 +3571,7 @@ mod untested_advisory_tests {
             .collect::<Vec<_>>();
         assert_eq!(
             named,
-            [("Pi", "1.8.0", "1.7.0"), ("Codex", "0.174.0", "0.173.0")]
+            [("Pi", "1.9.0", "1.8.0"), ("Codex", "0.174.0", "0.173.0")]
         );
     }
 }

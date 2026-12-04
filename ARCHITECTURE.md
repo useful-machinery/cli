@@ -106,11 +106,11 @@ executable's native version and help probes. The isolated probes retain inherite
 only so an environment-based launcher can resolve its interpreter; they never use it to
 select another harness candidate.
 
-Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, or `1.7.0` into
-`ValidatedPiInstallation`; the repository separately qualifies exact release `1.7.0`.
+Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, or `1.8.0` into
+`ValidatedPiInstallation`; the repository separately qualifies exact release `1.8.0`.
 Claude Code maps canonical stable versions in
 `>=2.1.234 <2.2.0` into `ValidatedClaudeCodeInstallation`; the repository separately
-qualifies exact release `2.1.335`. Codex maps stable `>=0.147.0 <0.174.0`
+qualifies exact release `2.1.336`. Codex maps stable `>=0.147.0 <0.174.0`
 installations with the maintained App Server schema capabilities into
 `ValidatedCodexInstallation`; the repository separately qualifies exact release
 `0.173.0`. Each harness also maps a capability-compatible stable release strictly newer
@@ -458,8 +458,12 @@ The canonical Buildkite pipeline stores the Linux candidates and appends the CLI
 subtree to public `main`, with `Source-Revision` and `Useful-Version` marking each
 mirror commit. The read-only GitHub Actions workflow builds the Apple Silicon macOS
 archive from that commit. A private collection build verifies and stores that archive
-under the canonical commit. The candidate path ends at registry storage. Archives
-downloaded from GitHub Releases are verified with the accompanying `SHA256SUMS`.
+under the canonical commit. When a signing key is configured, the canonical step that
+builds and stores an archive signs a statement of its version, target and SHA-256, and a
+separate step copies each signed archive and its signature to the public download
+address. Archives downloaded from GitHub Releases are verified with the accompanying
+`SHA256SUMS` and, when signed, with their `.sig` file as [`SECURITY.md`](SECURITY.md)
+describes.
 
 `changes/` is a frozen legacy archive. The canonical private repository's append-only
 release journal is the source of release notes.
@@ -473,8 +477,8 @@ types at their boundary instead of becoming the workflow model.
 The following decisions remain open:
 
 - supported service managers for long-running runner installation;
-- release signing, notarization, installers, package-manager metadata, and update
-  channels beyond the published archives and `SHA256SUMS`; and
+- notarization, installers, package-manager metadata, and update channels beyond the
+  published archives, their signatures and `SHA256SUMS`; and
 - whether the runner eventually warrants a dedicated executable.
 
 Selecting any of these must preserve the public source and credential boundaries above.

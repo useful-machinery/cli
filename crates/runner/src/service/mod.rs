@@ -905,6 +905,9 @@ impl fmt::Display for ServiceError {
             Self::ShutdownDeadlineExceeded => {
                 formatter.write_str("runner graceful shutdown deadline exceeded")
             }
+            Self::Connection(error) if error.admission_refused() => {
+                formatter.write_str("Cloud refused the runner")
+            }
             Self::Connection(error) => {
                 write!(formatter, "runner service stopped unexpectedly: {error}")
             }
@@ -940,7 +943,7 @@ impl ServiceError {
                 | Self::WorkRootIsolation
                 | Self::PreviousProcessChildren
                 | Self::WorkspaceCleanupFailed(_)
-        )
+        ) || matches!(self, Self::Connection(error) if error.admission_refused())
     }
 }
 
@@ -1867,6 +1870,21 @@ async fn connection_loop_with_work_root(
                     None,
                     Outcome::Failure,
                 );
+                if error.admission_refused() {
+                    let mut deadline = shutdown_deadline.take().unwrap_or_else(|| {
+                        let sleeper = Arc::clone(&sleeper);
+                        let timeout = config.stop_within();
+                        Box::pin(async move { sleeper.sleep(timeout).await })
+                    });
+                    finish_shutdown_cleanup(
+                        &work_root,
+                        &recorder,
+                        shutdown,
+                        &mut deadline,
+                        kept_runs,
+                    )
+                    .await?;
+                }
                 if error.kind() != FailureKind::TerminalAuthentication {
                     return Err(ServiceError::Connection(error));
                 }
@@ -3024,7 +3042,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_required_failures_are_closed_to_work_root_ownership() {
+    fn work_root_failures_require_operator_recovery() {
         for error in [
             ServiceError::WorkRootInUse,
             ServiceError::WorkRootIsolation,
@@ -6286,6 +6304,7 @@ mod tests {
             .expect("captured gateway connection should exist")
     }
 
+    // SC-RUNNERVERSION-1
     #[tokio::test]
     async fn exits_when_the_gateway_closes_with_policy_violation() {
         let (listener, endpoint) = fixture_listener().await;
@@ -6324,6 +6343,12 @@ mod tests {
         .await
         .expect("runner retried a terminal policy close")
         .expect_err("policy close did not stop the service");
+        assert!(error.requires_operator_recovery());
+        let boot = config
+            .assignment()
+            .work_root()
+            .join("rbt_00000000000000000000000001");
+        assert!(!boot.try_exists().unwrap());
         let ServiceError::Connection(connection_error) = error else {
             panic!("policy close changed service error variant");
         };
@@ -6426,8 +6451,8 @@ mod tests {
             config
                 .with_pi_installation(ValidatedPiInstallation::fixture_with_version(
                     PathBuf::from("/validated/pi"),
-                    (1, 8, 0),
-                    "1.8.0",
+                    (1, 9, 0),
+                    "1.9.0",
                 ))
                 .with_claude_code_installation(ValidatedClaudeCodeInstallation::fixture(
                     PathBuf::from("/validated/claude"),
@@ -6443,8 +6468,8 @@ mod tests {
         assert_eq!(untested.len(), 1);
         let record = untested[0];
         assert_eq!(record["um.harness.profile"], "PiJsonV1");
-        assert_eq!(record["um.harness.version"], "1.8.0");
-        assert_eq!(record["um.harness.qualification_version"], "1.7.0");
+        assert_eq!(record["um.harness.version"], "1.9.0");
+        assert_eq!(record["um.harness.qualification_version"], "1.8.0");
         assert_eq!(record["um.main"], false);
         let untested_index = names
             .iter()

@@ -1053,7 +1053,7 @@ Invitation commands use the selected human OAuth credential by default and accep
 `--api-key-file PATH|-` when an API operation permits a service actor. The
 deployment authorizes the exact acting principal. Active organization owners can issue
 invitations to either an active principal ID or an email address, inspect retained
-invitation history, and revoke an outstanding invitation:
+invitation history, revoke an outstanding invitation, and remind an outstanding email invitation:
 
 ```sh
 # Issue to exactly one target kind.
@@ -1068,6 +1068,9 @@ useful org invitation list --org acme-labs --limit 50
 # Revoke an outstanding invitation.
 useful org invitation revoke inv_01k0z6r1w8f4jy2m7q9v3x5abc \
   --org acme-labs --yes
+
+# Send another email for an outstanding email invitation.
+useful org invitation remind inv_01k0z6r1w8f4jy2m7q9v3x5abc --org acme-labs
 ```
 
 The current principal can list directly targeted outstanding invitations, show an
@@ -1104,7 +1107,7 @@ which condition applied. Owner history retains `outstanding`, `accepted`, `decli
 `revoked`, and `expired` states. Each list reads one page, preserves `nextCursor`, and does
 not follow it automatically; limits accept 1 through 200.
 
-Issue, revoke, accept, and decline generate a fresh opaque idempotency key and retry one
+Issue, remind, revoke, accept, and decline generate a fresh opaque idempotency key and retry one
 ambiguous transport failure with the same serialized request and key. They never retry a
 contracted HTTP response. `--json` emits schema-version-1 results. Authentication and
 failures use exit 3 when sign-in is required, exit 4 when the deployment is unreachable
@@ -2461,11 +2464,11 @@ and how to resolve it. See [Repair a credential wait](https://docs.usefulmachine
 Runner startup selects `pi`, `claude`, and `codex` independently from its inherited
 operator-controlled `PATH`. Useful Machinery installs none of them. Each successful installation
 is validated once and retained as an immutable executable, exact-version, profile, and
-capability snapshot for the process lifetime: Pi admits `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, or `1.7.0`, Claude Code
+capability snapshot for the process lifetime: Pi admits `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, or `1.8.0`, Claude Code
 admits `>=2.1.234 <2.2.0`, and Codex admits capability-compatible stable
 `>=0.147.0 <0.174.0` with exact repository qualification anchor `0.173.0`. Each also
 keeps, as an untested compatible harness, a capability-compatible stable release newer
-than its qualification release (Pi `1.7.0`, Claude Code `2.1.335`, Codex `0.173.0`), and
+than its qualification release (Pi `1.8.0`, Claude Code `2.1.336`, Codex `0.173.0`), and
 Runner Serve records one `runner.harness_untested` telemetry event per untested
 installation on its stderr telemetry stream at startup, before its first connection
 attempt. Admission and invocation never repeat a lookup or probe. A missing
@@ -2733,8 +2736,8 @@ probe and one capability-help probe. The probes clear the child environment exce
 the captured inherited `PATH`, fresh temporary Pi state and working-directory paths, and
 the required isolation controls. Retaining `PATH` lets an environment-based launcher
 resolve its interpreter without allowing another `pi` selection. It admits
-canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, or `1.7.0`;
-the repository qualifies exact Pi 1.7.0, and any stable release above 1.3.0 outside the qualified range is
+canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, or `1.8.0`;
+the repository qualifies exact Pi 1.8.0, and any stable release above 1.3.0 outside the qualified range is
 admitted as untested when its capabilities pass. The capability probe accepts both the 0.84.2
 `pi [options] [@files...] [messages...]` usage line and the 0.84.3+
 `pi [options] [--] [@files...] [messages...]` line, while still requiring the JSON
@@ -2748,14 +2751,14 @@ outcomes have distinct report codes.
 
 The Claude Code check follows the same first-candidate and immutable-path rules for
 `claude`, admitting canonical stable releases in its qualified range `>=2.1.234 <2.2.0`
-and, as untested, any stable release newer than `2.1.335`. Useful Machinery does not
+and, as untested, any stable release newer than `2.1.336`. Useful Machinery does not
 install or upgrade that executable. Its isolated `--version` and `--help` probes require the closed stream
 input/output, partial-message, subagent-forwarding, explicit-session-identity,
 permission-mode, allowed-tools, setting-source, model, effort, append-system-prompt-file, and
 MCP-configuration capabilities used by `ClaudeCodeStreamJsonV1`. The report contains only status, profile,
 observed version, supported range, exact repository qualification version,
 qualification (`supported_range` or `untested`), closed capabilities, and the selected
-absolute path. Qualification remains pinned to `2.1.335`
+absolute path. Qualification remains pinned to `2.1.336`
 and does not claim that every admitted release or unexecuted host received exact-binary
 conformance. The report never exposes environment values, credentials, or loaded Claude
 settings. The JSON report has no `ready` field.
@@ -3243,7 +3246,7 @@ executable candidate in inherited `PATH` and pins its canonical absolute path, e
 observed version, profile, and capabilities for the run. Each harness admits a
 canonical stable release in its qualified range, `>=2.1.234 <2.2.0` for Claude Code, and
 also admits, as untested, any capability-compatible stable release newer than its
-qualification release (Pi 1.7.0, Claude Code 2.1.335, Codex 0.173.0); Claude Code's
+qualification release (Pi 1.8.0, Claude Code 2.1.336, Codex 0.173.0); Claude Code's
 first initialization frame must report the pinned observed version exactly. After
 admission succeeds and before any step runs, the command writes one stderr advisory line
 per selected untested harness naming the harness, the installed version, and the
@@ -3992,8 +3995,10 @@ which a private collection build verifies and stores with the Linux archives.
 Candidate delivery has no approval step. See
 [`CONTRIBUTING.md`](CONTRIBUTING.md#release-policy-and-archived-notes).
 
-Release archives are unsigned. To check a downloaded archive before running it,
-place it beside the accompanying `SHA256SUMS` and run the command for your platform.
+A release carries a `.sig` file beside each signed archive. [`SECURITY.md`](SECURITY.md)
+says where the public keys are and how to verify a signature. To check a downloaded
+archive against its checksum before running it, place it beside the accompanying
+`SHA256SUMS` and run the command for your platform.
 
 ```sh
 # Linux

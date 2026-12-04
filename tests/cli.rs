@@ -3597,7 +3597,7 @@ fn privacy_and_malformed_configuration_make_no_otlp_request() {
 
         let output = run_with_env(&["runner", "serve", "--config", &config_path], &environment);
 
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(5));
         gateway.finish();
         assert!(matches!(
             otlp_listener.accept(),

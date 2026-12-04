@@ -108,6 +108,10 @@ impl ServingRunner {
     }
 
     pub(super) async fn assert_terminal_exit(&mut self, cause: &str) {
+        self.assert_exit(cause, 1).await;
+    }
+
+    async fn assert_exit(&mut self, cause: &str, code: i32) {
         let exit = host_scaled_watchdog(format!("runner exit after {cause}"), WATCHDOG, async {
             tokio::select! {
                 biased;
@@ -118,7 +122,7 @@ impl ServingRunner {
             }
         })
         .await;
-        assert_eq!(exit.code(), Some(1), "runner exit after {cause}: {exit}");
+        assert_eq!(exit.code(), Some(code), "runner exit after {cause}: {exit}");
     }
 }
 
@@ -576,7 +580,7 @@ async fn policy_unsupported_and_size_closes_end_the_runner() {
 async fn bad_request_upgrade_is_terminal_and_other_gateway_errors_retry() {
     let mut runner = ServingRunner::start().await;
     runner.reject_upgrade("400 Bad Request").await;
-    runner.assert_terminal_exit("upgrade answered 400").await;
+    runner.assert_exit("upgrade answered 400", 5).await;
 
     for status in [
         "403 Forbidden",

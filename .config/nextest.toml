@@ -6,6 +6,8 @@ external-process = { max-threads = 4 }
 external-process-macos = { max-threads = 6 }
 
 [profile.default]
+# A failing run reports every failing test.
+fail-fast = false
 # Report ordinary tests as slow after 30 seconds and terminate them after 60.
 retries = 0
 slow-timeout = { period = "30s", terminate-after = 2 }

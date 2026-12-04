@@ -8,7 +8,7 @@ use useful_api::{
     AcceptInvitationOutcome, AcceptedInvitationMembership, CommonOrganizationFailure, Invitation,
     InvitationDeliveryState, InvitationInboxEntry, InvitationState, InvitationTargetKind,
     InvitationTerminationOutcome, IssueInvitationOutcome, ListInvitationInboxOutcome,
-    ListOrganizationInvitationsOutcome, PreviewInvitationOutcome,
+    ListOrganizationInvitationsOutcome, PreviewInvitationOutcome, RemindInvitationOutcome,
 };
 
 use super::CapabilityError;
@@ -75,6 +75,39 @@ pub(super) fn write_issue(
             json,
         ),
         IssueInvitationOutcome::IdempotencyConflict => write_idempotency_conflict(deployment, json),
+    }
+}
+
+pub(super) fn write_remind(
+    deployment: &str,
+    outcome: &RemindInvitationOutcome,
+    authentication: super::super::PrincipalAuthenticationKind,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    match outcome {
+        RemindInvitationOutcome::Reminded(invitation) => {
+            write_invitation_result(deployment, "reminded", invitation, json)?;
+            Ok(ExitCode::Success)
+        }
+        RemindInvitationOutcome::Common(failure) => {
+            write_common(deployment, failure, authentication, json)
+        }
+        RemindInvitationOutcome::NotFound => write_invitation_not_found(deployment, json),
+        RemindInvitationOutcome::Unavailable => write_unavailable(deployment, json),
+        RemindInvitationOutcome::RateLimited { retry_after } => write_failure(
+            deployment,
+            "rate_limited",
+            None,
+            Some(*retry_after),
+            &format!(
+                "error: invitation reminder cooling down\n\nTry again in {retry_after} seconds."
+            ),
+            OutcomeClass::RateLimited,
+            json,
+        ),
+        RemindInvitationOutcome::IdempotencyConflict => {
+            write_idempotency_conflict(deployment, json)
+        }
     }
 }
 
@@ -282,15 +315,7 @@ pub(super) fn write_termination(
         InvitationTerminationOutcome::Common(failure) => {
             write_common(deployment, failure, authentication, json)
         }
-        InvitationTerminationOutcome::NotFound => write_failure(
-            deployment,
-            "not_found",
-            None,
-            None,
-            "error: organization or invitation not found or unavailable\n\nList organization invitation history and check the identifiers.",
-            OutcomeClass::GeneralFailure,
-            json,
-        ),
+        InvitationTerminationOutcome::NotFound => write_invitation_not_found(deployment, json),
         InvitationTerminationOutcome::Unavailable => write_unavailable(deployment, json),
         InvitationTerminationOutcome::IdempotencyConflict => {
             write_idempotency_conflict(deployment, json)
@@ -362,6 +387,18 @@ pub(super) fn write_common(
     write_failure(deployment, outcome, category, None, &message, class, json)
 }
 
+fn write_invitation_not_found(deployment: &str, json: bool) -> anyhow::Result<ExitCode> {
+    write_failure(
+        deployment,
+        "not_found",
+        None,
+        None,
+        "error: organization or invitation not found or unavailable\n\nList organization invitation history and check the identifiers.",
+        OutcomeClass::GeneralFailure,
+        json,
+    )
+}
+
 fn write_unavailable(deployment: &str, json: bool) -> anyhow::Result<ExitCode> {
     write_failure(
         deployment,
@@ -420,7 +457,7 @@ fn write_invitation_result(
         .context("write JSON invitation result")
     } else {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "✓ Invitation issued.\n")?;
+        writeln!(stdout, "✓ Invitation {outcome}.\n")?;
         write_invitation_fields(&mut stdout, invitation)?;
         writeln!(stdout, "deployment: {deployment}").context("write invitation deployment")
     }

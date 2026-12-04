@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use clap::{Args, ValueEnum};
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Map, Value};
 use useful_execution::{
     CANCELED_OUTCOME, CONTROL_CANCEL, CONTROL_RELEASE, CONTROL_WITHDRAW, LocalContinuationOpen,
     Mirror, PendingLocalContinuation, RetryIneligibilityReason, RunState, WITHDRAWN_OUTCOME,
@@ -17,7 +18,9 @@ use useful_execution::{
 };
 
 use super::cloud_api::{RunWaitArgs, parse_idempotency_key};
-use super::control::{Acted, ControlFailure, ControlTarget, Refusal};
+use super::control::{
+    Acted, CANCEL_SCOPE, ControlFailure, ControlTarget, ORDINARY_CANCEL_SCOPE, Refusal,
+};
 use super::target::{Found, RunArg};
 use crate::cli::context::OrgArgs;
 use crate::cli::{CommandFailure, HttpOptions, PrincipalAuthenticationArgs};
@@ -53,7 +56,7 @@ const RELEASE_POLLS: u32 = 300;
 /// the runner passes it for a Cloud cancellation and a carried withdrawal.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Transition {
-    /// End the run canceled, as cancel_run does
+    /// Cancel ordinary work in a live run or end an unheld run canceled
     Cancel,
     /// Withdraw the run, as withdraw_run does
     Withdraw,
@@ -128,7 +131,7 @@ impl Cancel {
                 }
                 let act = match self.control {
                     None => cancel,
-                    Some(Transition::Cancel) => cancel_run,
+                    Some(Transition::Cancel) => cancel_ordinary,
                     Some(Transition::Withdraw) => withdraw_run,
                 };
                 match super::control::act_on(CANCEL_COMMAND, &run_directory, json, act) {
@@ -252,7 +255,7 @@ fn release(target: &ControlTarget) -> Result<Acted, ControlFailure> {
 /// `withdrawn` at its wait, and anything else as `end_unheld` ends it `canceled`.
 fn cancel(target: &ControlTarget) -> Result<Acted, ControlFailure> {
     match &target.inspection {
-        WaitInspection::Locked(_) => cancel_live(target),
+        WaitInspection::Locked(_) => cancel_live(target, None),
         WaitInspection::Held { .. }
         | WaitInspection::Satisfied { .. }
         | WaitInspection::RuleInvalid { .. }
@@ -262,6 +265,18 @@ fn cancel(target: &ControlTarget) -> Result<Acted, ControlFailure> {
         WaitInspection::NoWait { .. } | WaitInspection::Continued { .. } => {
             end_unheld(target, CONTROL_CANCEL, CANCELED_OUTCOME)
         }
+    }
+}
+
+/// Applies the runner's graceful cancellation to ordinary work in a live run and ends an
+/// unheld run as canceled.
+fn cancel_ordinary(target: &ControlTarget) -> Result<Acted, ControlFailure> {
+    match &target.inspection {
+        WaitInspection::Locked(_) => {
+            let payload = Map::from_iter([(CANCEL_SCOPE.to_owned(), ORDINARY_CANCEL_SCOPE.into())]);
+            cancel_live(target, Some(payload))
+        }
+        _ => end_unheld(target, CONTROL_CANCEL, CANCELED_OUTCOME),
     }
 }
 
@@ -282,12 +297,11 @@ pub(super) fn withdraw_run(target: &ControlTarget) -> Result<Acted, ControlFailu
     }
 }
 
-/// Cancels the run `target` opened, as `useful workflow run cancel --control cancel` does; `useful
-/// workflow run event` applies a control trigger's `cancel` through it: a live one through
-/// `cancel_live`, and otherwise as `end_unheld` does.
+/// Applies a control trigger's `cancel` through `cancel_live` when held and `end_unheld`
+/// otherwise.
 pub(super) fn cancel_run(target: &ControlTarget) -> Result<Acted, ControlFailure> {
     match &target.inspection {
-        WaitInspection::Locked(_) => cancel_live(target),
+        WaitInspection::Locked(_) => cancel_live(target, None),
         _ => end_unheld(target, CONTROL_CANCEL, CANCELED_OUTCOME),
     }
 }
@@ -449,11 +463,13 @@ fn withdraw_live(target: &ControlTarget) -> Result<Acted, ControlFailure> {
     Ok(Acted::recorded(control, None))
 }
 
-/// Cancels a run a live process holds: signals that process to terminate, whose own
-/// cancellation marks the record `exited` `canceled`, and waits for it to release the
-/// run; `cancel_pending` when it has not within the wait.
-fn cancel_live(target: &ControlTarget) -> Result<Acted, ControlFailure> {
-    let control = target.record(CONTROL_CANCEL, None, None)?;
+/// Signals the process that holds the run after recording the control with its scope,
+/// and waits for it to release the run. The settled record determines the reported outcome.
+fn cancel_live(
+    target: &ControlTarget,
+    payload: Option<Map<String, Value>>,
+) -> Result<Acted, ControlFailure> {
+    let control = target.record(CONTROL_CANCEL, None, payload)?;
     if let Some(pid) = lock_holder(&target.run_directory)?
         && !signal_and_await_release(&target.run_directory, pid, Signal::TERM)?
     {
@@ -464,11 +480,17 @@ fn cancel_live(target: &ControlTarget) -> Result<Acted, ControlFailure> {
         .into());
     }
     match super::mirror::read_run_record(&target.run_directory) {
-        Some(record) if record.state == RunState::Exited => Ok(Acted {
-            control,
-            wait: None,
-            outcome: CANCELED_OUTCOME,
-        }),
+        Some(record) if record.state == RunState::Exited => {
+            if record.outcome.as_deref() == Some(CANCELED_OUTCOME) {
+                Ok(Acted {
+                    control,
+                    wait: None,
+                    outcome: CANCELED_OUTCOME,
+                })
+            } else {
+                Ok(Acted::recorded(control, None))
+            }
+        }
         _ => Err(Refusal::new(
             "cancel_pending",
             "The run's process released the run without marking it exited; the cancel stays recorded.",

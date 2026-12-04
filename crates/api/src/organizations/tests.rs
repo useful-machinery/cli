@@ -966,11 +966,11 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
     server.finish_one();
 
     for (limit, cursor, query) in [
-        (None, None, "?vocabulary=13"),
+        (None, None, "?vocabulary=14"),
         (
             Some(100),
             Some("opaque cursor"),
-            "?limit=100&cursor=opaque+cursor&vocabulary=13",
+            "?limit=100&cursor=opaque+cursor&vocabulary=14",
         ),
     ] {
         let page = serde_json::to_vec(&serde_json::json!({"items": []})).unwrap();
@@ -1369,6 +1369,99 @@ fn issue_invitation_retries_an_ambiguous_transport_failure_with_the_same_request
             "email": "teammate@example.com"
         })
     );
+}
+
+#[test]
+fn remind_invitation_retries_ambiguous_failures_with_the_same_empty_request() {
+    let invitation_id = "inv_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let invitation = serde_json::json!({
+        "id": invitation_id,
+        "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "issuerPrincipalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
+        "targetKind": "email",
+        "targetEmail": "teammate@example.com",
+        "state": "outstanding",
+        "issuedAt": "2026-09-07T03:00:00Z",
+        "deliveryState": "pending",
+        "expiresAt": "2026-09-14T03:00:00Z"
+    });
+    let success = response(
+        "200 OK",
+        Some(JSON_MEDIA_TYPE),
+        &[("Idempotency-Key", KEY)],
+        &serde_json::to_vec(&invitation).unwrap(),
+    );
+    let mut interrupted = success.clone();
+    interrupted.pop();
+    for first_response in [Vec::new(), interrupted] {
+        let server = ScriptedHttpServer::respond_in_sequence(vec![first_response, success.clone()]);
+
+        let outcome = remind_invitation(
+            &http_client(),
+            &server.api_url,
+            TOKEN,
+            "acme",
+            invitation_id,
+            KEY,
+        )
+        .expect("reminder should succeed after one ambiguous failure");
+
+        let RemindInvitationOutcome::Reminded(invitation) = outcome else {
+            panic!("expected reminded, got {outcome:?}");
+        };
+        assert_eq!(invitation.id, invitation_id);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        let request_line = format!(
+            "POST /api/v1/organizations/acme/invitations/{invitation_id}/remind HTTP/1.1\r\n"
+        );
+        assert!(requests[0].starts_with(&request_line));
+        assert_eq!(header_value(&requests[0], "idempotency-key"), KEY);
+        assert!(body(&requests[0]).is_empty());
+    }
+}
+
+#[test]
+fn remind_invitation_decodes_refusals_without_retrying() {
+    let cases = [
+        (
+            problem_response(
+                "429 Too Many Requests",
+                429,
+                RATE_LIMIT_EXCEEDED,
+                &[("Retry-After", "17")],
+            ),
+            RemindInvitationOutcome::RateLimited { retry_after: 17 },
+        ),
+        (
+            problem_response("409 Conflict", 409, INVITATION_UNAVAILABLE, &[]),
+            RemindInvitationOutcome::Unavailable,
+        ),
+        (
+            problem_response("409 Conflict", 409, IDEMPOTENCY_CONFLICT, &[]),
+            RemindInvitationOutcome::IdempotencyConflict,
+        ),
+        (
+            problem_response("404 Not Found", 404, NOT_FOUND, &[]),
+            RemindInvitationOutcome::NotFound,
+        ),
+    ];
+    for (response, expected) in cases {
+        let server = ScriptedHttpServer::respond(response);
+        let outcome = remind_invitation(
+            &http_client(),
+            &server.api_url,
+            TOKEN,
+            "acme",
+            "inv_01k0z6r1w8f4jy2m7q9v3x5abc",
+            KEY,
+        )
+        .expect("refusal should be an expected outcome");
+
+        assert_eq!(outcome, expected);
+        server.finish_one();
+    }
 }
 
 #[test]

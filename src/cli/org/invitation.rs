@@ -21,6 +21,8 @@ enum InvitationCommand {
     Issue(IssueCommand),
     #[command(about = "List organization invitation history")]
     List(ListCommand),
+    #[command(about = "Remind an outstanding email invitation")]
+    Remind(RemindCommand),
     #[command(about = "Revoke an organization invitation")]
     Revoke(RevokeCommand),
 }
@@ -71,6 +73,22 @@ struct ListCommand {
 }
 
 #[derive(Debug, Args)]
+struct RemindCommand {
+    #[command(flatten)]
+    org: OrgArgs,
+
+    #[arg(
+        value_name = "INVITATION",
+        value_parser = invitation::parse_invitation_id,
+        help = "Invitation ID"
+    )]
+    invitation_id: String,
+
+    #[command(flatten)]
+    options: InvitationOptions,
+}
+
+#[derive(Debug, Args)]
 struct RevokeCommand {
     #[command(flatten)]
     org: OrgArgs,
@@ -102,6 +120,12 @@ impl Command {
                     deployment,
                     command.org,
                     &command.pagination,
+                ),
+                InvitationCommand::Remind(command) => invitation::remind(
+                    command.options,
+                    deployment,
+                    command.org,
+                    &command.invitation_id,
                 ),
                 InvitationCommand::Revoke(command) => invitation::revoke(
                     command.options,

@@ -22,11 +22,17 @@ pub struct PrincipalInvitationTarget {
     pub kind: Kind,
     #[serde(rename = "principalId")]
     pub principal_id: String,
+    #[serde(rename = "ifOutstanding", skip_serializing_if = "Option::is_none")]
+    pub if_outstanding: Option<models::InvitationOutstandingPolicy>,
 }
 
 impl PrincipalInvitationTarget {
     pub fn new(kind: Kind, principal_id: String) -> PrincipalInvitationTarget {
-        PrincipalInvitationTarget { kind, principal_id }
+        PrincipalInvitationTarget {
+            kind,
+            principal_id,
+            if_outstanding: None,
+        }
     }
 }
 /// Selects an exact principal target.

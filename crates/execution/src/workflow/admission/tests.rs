@@ -337,6 +337,7 @@ fn cancellation_source_rearms_graceful_cancellation_and_authorizes_one_force_abo
         cloud_graceful.request_ordinary_cancellation(CancellationReason::UserRequest),
         OrdinaryCancellationRequestResult::Applied
     );
+    assert!(cloud_graceful.ordinary_cancellation_requested());
     assert_eq!(
         cloud_graceful.subscribe_operations().next_operation(),
         Some(CancellationOperation::OrdinaryOnly {
@@ -352,8 +353,22 @@ fn cancellation_source_rearms_graceful_cancellation_and_authorizes_one_force_abo
     );
     assert_eq!(cloud_graceful.cancellation_reason(), None);
 
+    let finalizing = CancellationSource::new();
+    assert!(finalizing.begin_finalization_arm());
+    assert!(finalizing.complete_finalization_arm());
+    assert_eq!(
+        finalizing.request_ordinary_cancellation(CancellationReason::UserRequest),
+        OrdinaryCancellationRequestResult::FinalizersPreserved
+    );
+    assert!(!finalizing.ordinary_cancellation_requested());
+
     let aborted = CancellationSource::new();
     assert!(aborted.request_cancellation(CancellationReason::UserRequest));
+    assert_eq!(
+        aborted.request_ordinary_cancellation(CancellationReason::UserRequest),
+        OrdinaryCancellationRequestResult::AlreadyRequested
+    );
+    assert!(!aborted.ordinary_cancellation_requested());
     let mut aborted_operations = aborted.subscribe_operations();
     assert!(aborted_operations.next_operation().is_some());
     assert!(aborted.begin_finalization_arm());
@@ -850,7 +865,7 @@ fn internal_claude_admission_retains_native_effort_and_profile_limits() {
         agent.installation().profile(),
         AgentCompatibilityProfile::ClaudeCodeStreamJsonV1
     );
-    assert_eq!(agent.installation().version().as_str(), "2.1.335");
+    assert_eq!(agent.installation().version().as_str(), "2.1.336");
     assert_eq!(agent.configuration().model, "claude-opus-4-1");
     assert_eq!(agent.configuration().effort, ClaudeCodeEffort::XHigh);
     assert_eq!(

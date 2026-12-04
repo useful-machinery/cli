@@ -10109,10 +10109,9 @@ mod workflow_run_cloud {
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
-    // Approve, hand-back, retry (of a repair or a host wait) and an `unpause` name the run's
-    // current wait with their kinds, `pause` and `unpause` sending the kinds `stop` and `lift`; an
-    // `unpause` of a run that does not wait on a stop, a `pause` and the withdrawal `cancel` sends
-    // a waiting run name none, and a `pause` does not read the run.
+    // Approve, hand-back, retry (of a repair, host or credential wait) and unpause of a stop wait
+    // name the current wait. Pause and unpause send `stop` and `lift`. A pause, an unpause without
+    // a stop wait and a cancel that withdraws a waiting run name no wait. Pause skips the run read.
     #[test]
     fn cloud_control_leaves_send_their_kinds() {
         let home = tempfile::tempdir().unwrap();
@@ -10141,6 +10140,12 @@ mod workflow_run_cloud {
                 &[][..],
                 Some("host"),
                 serde_json::json!({"kind": "retry", "wait": wait("host")}),
+            ),
+            (
+                "retry",
+                &[][..],
+                Some("credential"),
+                serde_json::json!({"kind": "retry", "wait": wait("credential")}),
             ),
             (
                 "unpause",

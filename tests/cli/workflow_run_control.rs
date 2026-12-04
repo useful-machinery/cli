@@ -26,7 +26,9 @@ use super::workflow_run::{
 };
 use super::workflow_run_list::shown_plain;
 use super::workflow_status::{RunFileDamage, run_files, show_error, status_schema};
-use super::workflow_view::{assert_view_error, json_view_error, workflow_view_schema};
+use super::workflow_view::{
+    assert_view_error, json_view_error, view_args, workflow_view_schema, write_attempt_json,
+};
 
 /// The login name every control command in these tests runs as.
 pub(super) const OPERATOR: &str = "control-operator";
@@ -1629,6 +1631,54 @@ fn cancel_ends_a_live_run() {
         Option::is_some,
     );
     assert!(exited.is_some());
+}
+
+#[test]
+fn cancel_reports_recorded_when_the_run_keeps_its_failure() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    command: {argv: [sh, -c, 'exit 1']}
+finalizers:
+  release:
+    kind: cmd
+    when: [failed]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch release.ready
+          while [ -d "$PWD" ]; do sleep 0.01; done
+"#,
+    );
+    let destination = bundle.result("failed-before-cancel");
+    let run = isolated_command(&bundle.args(&destination))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+    super::workflow_scheduling::wait_for_file(&bundle.execution_root().join("release.ready"));
+    let destination = fs::canonicalize(destination).unwrap();
+    let cancel = run_control(None, "cancel", &destination, &[]);
+    let result = super::workflow_scheduling::assert_result(
+        run.wait_with_output().unwrap(),
+        &destination,
+        1,
+        "failed",
+    );
+    assert_eq!(
+        result["finalization"]["cancellation"]["reason"],
+        "termination_request"
+    );
+    let record = run_record(&destination);
+    assert_eq!(record["state"], "exited", "{record}");
+    assert_eq!(record["outcome"], "failed", "{record}");
+    let document = recorded_as(&cancel, "cancel", "recorded", &destination);
+    let control = control_file(&destination, &document);
+    assert!(control.get("payload").is_none(), "{control}");
 }
 
 /// Starts the wait tree with its `design` stage held and planned, and waits until a live
@@ -5411,6 +5461,20 @@ pub(super) fn plain_view(run: &Path) -> String {
     String::from_utf8(view.stdout).unwrap()
 }
 
+fn checked_json_view(
+    run: &Path,
+    options: &[&str],
+    schema: &jsonschema::Validator,
+) -> serde_json::Value {
+    let output = isolated_command(&view_args(run, options))
+        .candidate_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let view = json(&output);
+    assert!(schema.is_valid(&view), "{view}");
+    view
+}
+
 /// The fields, split on ` · `, of the plain view's row for the node `node`.
 pub(super) fn view_row(view: &str, node: &str) -> Vec<String> {
     let prefix = format!("- node {node} ·");
@@ -6890,6 +6954,101 @@ fn a_signal_interrupts_a_staged_run_and_retry_continues_its_stage() {
     }
 }
 
+#[test]
+fn an_attempt_interrupted_into_a_wait_stays_viewable() {
+    let bundle = TreeBundle::new(
+        "schemaVersion: 1
+programs: [bin]
+outcomes: [landed, failed]
+steps:
+  outer:
+    kind: workflow
+    workflow: outer.yaml
+    on:
+      done: exit.landed
+      failed: exit.failed
+",
+    );
+    bundle.write_source(
+        "outer.yaml",
+        "schemaVersion: 1
+outcomes: [done, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: build.yaml
+    on:
+      built: exit.done
+      failed:
+        wait: repair
+        then: build
+",
+    );
+    bundle.write_source("build.yaml", INTERRUPT_TREE_BUILD);
+    bundle.write_fixture_program("bin/build-step", INTERRUPT_TREE_PROGRAM);
+    let hold_work = bundle.fixture_dir().join("hold-work");
+    fs::write(&hold_work, "").unwrap();
+
+    let (run, mut live) = held_stage(&bundle, "interrupted-into-a-wait");
+    let output = live.signal(Signal::INT);
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+
+    let outer = run.join("children/outer/000001");
+    let schema = workflow_view_schema();
+    for dir in [&run, &outer] {
+        let state = read_json(&dir.join("state.json"));
+        assert_eq!(
+            state["attempts"][0]["cancellation"]["reason"],
+            "user_request"
+        );
+        assert!(attempt_result(dir, 1)["cancellation"].is_null());
+
+        let view = checked_json_view(dir, &["--json"], &schema);
+        assert_eq!(view["attemptNumber"], 1, "{view}");
+        assert_eq!(view["result"]["outcome"], "waiting", "{view}");
+        assert!(view["result"].get("cancellation").is_none(), "{view}");
+        plain_view(dir);
+    }
+
+    let leaf = outer.join("children/build/000001");
+    let view = checked_json_view(&leaf, &["--json"], &schema);
+    assert_eq!(view["attemptNumber"], 1, "{view}");
+    assert_eq!(view["result"]["outcome"], "failed", "{view}");
+    assert_eq!(
+        view["result"]["cancellation"]["reason"], "user_request",
+        "{view}"
+    );
+    let result_path = leaf.join("attempts/000001/result/result.json");
+    let original_result = fs::read(&result_path).unwrap();
+    let mut result = attempt_result(&leaf, 1);
+    result.as_object_mut().unwrap().remove("cancellation");
+    write_attempt_json(&result_path, &result);
+    assert_view_error(
+        &json_view_error(&leaf),
+        &schema,
+        "published_result_invalid",
+        None,
+    );
+    fs::write(result_path, original_result).unwrap();
+
+    fs::remove_file(hold_work).unwrap();
+    let terminal = last_document(&run_control(None, "retry", &run, &[]));
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    for dir in [&run, &outer] {
+        let view = checked_json_view(dir, &["--json", "--attempt", "1"], &schema);
+        assert_eq!(view["attemptNumber"], 1, "{view}");
+        assert_eq!(view["result"]["outcome"], "waiting", "{view}");
+    }
+
+    let state_path = run.join("state.json");
+    let mut state = read_json(&state_path);
+    state["attempts"][1]["cancellation"] = state["attempts"][0]["cancellation"].clone();
+    write_attempt_json(&state_path, &state);
+    let view = checked_json_view(&run, &["--json"], &schema);
+    assert_eq!(view["attemptNumber"], 2, "{view}");
+    assert_eq!(view["result"]["outcome"], "succeeded", "{view}");
+}
+
 // SIGINT or SIGTERM to an `upgrade`, with or without `--from`, before its successor's run
 // directory exists ends the command with 130 or 143 and creates no successor, so none is left
 // `canceled`: the predecessor still waits, unchanged and holding its subject, and the same
@@ -7271,6 +7430,9 @@ fn an_interrupted_retry_keeps_the_wait_it_continued_from() {
         assert_eq!(build["state"], "not_run", "{second}");
         assert_eq!(build["detail"]["code"], "not_reached", "{second}");
         assert!(second["cancellation"].is_null(), "{second}");
+        let view = checked_json_view(&run, &["--json"], &workflow_view_schema());
+        assert_eq!(view["attemptNumber"], 2, "{view}");
+        assert_eq!(view["result"]["outcome"], "waiting", "{view}");
         assert_eq!(attempt_count(&child), 1);
         assert_eq!(file_tree(bundle.execution_root()), workspace);
         assert_eq!(build_counts(&fixture), [1, 1]);

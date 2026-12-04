@@ -950,6 +950,7 @@ pub(crate) struct ConnectionError {
     pub(crate) progress: ConnectionProgress,
     kind: FailureKind,
     cause: ConnectionCause,
+    policy_detail: Option<&'static str>,
 }
 
 impl ConnectionError {
@@ -958,6 +959,7 @@ impl ConnectionError {
             progress,
             kind: FailureKind::TerminalProtocol,
             cause,
+            policy_detail: None,
         }
     }
 
@@ -966,6 +968,7 @@ impl ConnectionError {
             progress,
             kind: FailureKind::TerminalAuthentication,
             cause,
+            policy_detail: None,
         }
     }
 
@@ -974,7 +977,20 @@ impl ConnectionError {
             progress,
             kind: FailureKind::Retryable,
             cause,
+            policy_detail: None,
         }
+    }
+
+    pub(crate) const fn admission_refused(&self) -> bool {
+        !self.progress.handshake_completed
+            && matches!(
+                self.cause,
+                ConnectionCause::GatewayPolicyViolation
+                    | ConnectionCause::GatewayOversizedFrames
+                    | ConnectionCause::GatewayUnsupportedFrames
+                    | ConnectionCause::ConnectionRequestRejected
+                    | ConnectionCause::RequiredSubprotocolNotSelected
+            )
     }
 
     pub(crate) const fn is_terminal(&self) -> bool {
@@ -992,6 +1008,13 @@ impl ConnectionError {
 
 impl fmt::Display for ConnectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.admission_refused() {
+            return write!(
+                formatter,
+                "{}\n\nCheck which runner version Cloud admits, correct the refusal, then restart the service.",
+                self.policy_detail.unwrap_or(self.cause.message())
+            );
+        }
         write!(
             formatter,
             "runner gateway connection failed: {}",
@@ -1008,16 +1031,28 @@ fn close_outcome(
     progress: ConnectionProgress,
     close: Option<CloseFrame>,
 ) -> Result<ConnectionProgress, ConnectionError> {
-    match close.map(|close| close.code) {
-        Some(CloseCode::Policy) => Err(ConnectionError::terminal(
-            progress,
-            ConnectionCause::GatewayPolicyViolation,
-        )),
-        Some(CloseCode::Unsupported) => Err(ConnectionError::terminal(
+    match close {
+        Some(frame) if frame.code == CloseCode::Policy => {
+            let mut error =
+                ConnectionError::terminal(progress, ConnectionCause::GatewayPolicyViolation);
+            // Only operator-facing reasons from the Gateway vocabulary may leave the socket.
+            error.policy_detail = [
+                "runner version is not admitted",
+                "runner credential routes capability is required",
+                "runner held assignments list is required",
+                "runner hello required",
+                "invalid runner identity",
+                "invalid runner frame",
+            ]
+            .into_iter()
+            .find(|reason| *reason == frame.reason.as_str());
+            Err(error)
+        }
+        Some(frame) if frame.code == CloseCode::Unsupported => Err(ConnectionError::terminal(
             progress,
             ConnectionCause::GatewayUnsupportedFrames,
         )),
-        Some(CloseCode::Size) => Err(ConnectionError::terminal(
+        Some(frame) if frame.code == CloseCode::Size => Err(ConnectionError::terminal(
             progress,
             ConnectionCause::GatewayOversizedFrames,
         )),
@@ -6130,6 +6165,24 @@ mod tests {
             .expect_err("terminal close status succeeded");
             assert!(error.is_terminal());
             assert_eq!(error.connection_cause(), cause);
+        }
+        for (reason, expected) in [
+            (
+                "runner version is not admitted",
+                Some("runner version is not admitted"),
+            ),
+            ("PRIVATE-PEER-DIAGNOSTIC", None),
+        ] {
+            let error = close_outcome(
+                ConnectionProgress::unacknowledged(),
+                Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: reason.into(),
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(error.policy_detail, expected);
+            assert!(!error.to_string().contains("PRIVATE-PEER-DIAGNOSTIC"));
         }
         for close in [
             None,

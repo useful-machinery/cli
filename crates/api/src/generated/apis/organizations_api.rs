@@ -371,6 +371,20 @@ pub enum PreviewInvitationError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`remind_invitation`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RemindInvitationError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status429(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`report_unreadable_records`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -1459,7 +1473,7 @@ pub fn get_organization_provider_credential(
     }
 }
 
-/// Issues a seven-day invitation to one exact active principal or one normalized email delivery address. Issuing for an already-outstanding organization-recipient pair atomically revokes and replaces the old invitation. The response and idempotency result never contain bearer capability material.  Problem types: 409 `recipient-unavailable`, `outstanding-invitation-limit-reached`, `quantity-limit-reached`; 429 `rate-limit-exceeded`.
+/// Issues a seven-day invitation to one exact active principal or one normalized email delivery address. When that target already has an outstanding invitation in the organization, `ifOutstanding: replace` (the default) atomically revokes and replaces it. `ifOutstanding: keep` returns it without revoking it or sending an email. When there is no outstanding invitation, either mode issues a new one. The response and idempotency result never contain bearer capability material.  Problem types: 409 `recipient-unavailable`, `outstanding-invitation-limit-reached`, `quantity-limit-reached`; 429 `rate-limit-exceeded`.
 pub fn issue_invitation(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2279,6 +2293,73 @@ pub fn preview_invitation(
     } else {
         let content = resp.text()?;
         let entity: Option<PreviewInvitationError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// An active owner, human or service, sends a new link to the invitation's email address. Existing links remain usable until the invitation ends or expires, and its expiry is unchanged. The request has no body.  Problem types: 409 `invitation-unavailable`; 429 `rate-limit-exceeded` during the 24-hour reminder cooldown.
+pub fn remind_invitation(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    invitation_id: &str,
+    idempotency_key: &str,
+) -> Result<models::Invitation, Error<RemindInvitationError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_path_invitation_id = invitation_id;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/invitations/{invitationId}/remind",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
+        invitationId = crate::generated::apis::urlencode(p_path_invitation_id)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::Invitation`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::Invitation`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<RemindInvitationError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
