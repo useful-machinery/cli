@@ -1336,6 +1336,16 @@
         "prefix": { "type": "string", "minLength": 1 }
       }
     },
+    "PriorityLabels": {
+      "type": "object",
+      "description": "The event's label list and the prefix that identifies labels carrying a run priority.",
+      "additionalProperties": false,
+      "required": ["labels", "prefix"],
+      "properties": {
+        "labels": { "type": "string", "minLength": 1 },
+        "prefix": { "type": "string", "minLength": 1 }
+      }
+    },
     "OwnerSource": {
       "description": "Who a run belongs to: a provider user read from the event, a list of them taken in order, or a member binding.",
       "oneOf": [
@@ -1386,6 +1396,12 @@
           "additionalProperties": { "type": "string" }
         },
         "stopBefore": { "$ref": "#/$defs/StopBefore" },
+        "priority": {
+          "oneOf": [
+            { "type": "integer", "minimum": -100, "maximum": 100 },
+            { "$ref": "#/$defs/PriorityLabels" }
+          ]
+        },
         "owner": { "$ref": "#/$defs/Owner" },
         "busyBehavior": {
           "description": "What a start does while the run for its subject is live: skip it, or queue the latest. Omitted, skip.",

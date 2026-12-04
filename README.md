@@ -1103,7 +1103,13 @@ logs, and issue reports for capability values.
 
 Show, accept, and decline intentionally collapse expired, revoked, consumed,
 inaccessible, and wrong-capability cases into `invitation_unavailable`; they do not reveal
-which condition applied. Owner history retains `outstanding`, `accepted`, `declined`,
+which condition applied. Show reports `recipientVerified` in JSON. It is true for a
+principal invitation or when the current sign-in verifies the invited email address.
+For an email invitation, accept and decline return `invitation_email_unverified` when
+the current sign-in does not verify that address. The invitation stays outstanding.
+Sign in with the invited address and retry.
+
+Owner history retains `outstanding`, `accepted`, `declined`,
 `revoked`, and `expired` states. Each list reads one page, preserves `nextCursor`, and does
 not follow it automatically; limits accept 1 through 200.
 
@@ -1745,11 +1751,11 @@ A runner pool is a named group of runners that projects run on. Every human memb
 organization also has a personal pool, named by the service, that shows its member in
 `useful runner pool show`; it serves that member's own runners and cannot serve a project.
 Owners administer every pool. A member administers the runners in their own personal pool:
-registering, renaming, changing the mode of and deleting them, and issuing their
-single-runner keys and join keys. Only owners create, rename or delete pools, move runners between pools,
-or set a runner's credential mode. Commands taking a pool or runner accept its ID or exact name, and
-every one acts in the organization in effect, like the `org` commands: `--org`, then
-`USEFUL_ORG`, then the project of this checkout, then your only organization.
+registering, renaming, changing their mode or minimum priority, deleting them, and issuing
+their single-runner keys and join keys. Only owners create, rename or delete pools, move
+runners between pools, or set a runner's credential mode. Commands taking a pool or runner
+accept its ID or exact name. Like the `org` commands, they act in the organization selected
+by `--org`, then `USEFUL_ORG`, then the project of this checkout, then your only organization.
 
 ```sh
 # Create a pool, and rename it.
@@ -1765,9 +1771,9 @@ useful runner pool show gpu-builders --org acme-labs
 useful runner list --pool gpu-builders --org acme-labs
 
 # Move a draining or disabled runner with no unfinished work to another pool, rename it, or
-# both. The move is sent first and the rename last; if the rename then fails, the runner
-# stays moved, and the command exits with the rename's failure and reports what it applied.
-useful runner update builder-one --pool gpu-builders --name gpu-one --org acme-labs
+# change its minimum priority. The command sends the pool change first, then the name and
+# minimum priority. If one fails, it reports what was already applied.
+useful runner update builder-one --pool gpu-builders --name gpu-one --min-priority 1 --org acme-labs
 
 # Register a runner named builder-one in a named pool, in a member's personal pool, or,
 # naming neither, in your own personal pool, and issue its single-runner key. The key file
@@ -1785,6 +1791,10 @@ prints how many runs the pool's runners hold, working and in a wait, all from on
 `--json` carries the counts, waiting runs and held runs as `status`. Against a Cloud release
 that does not report pool status, it shows the pool alone, and against one that does not
 report held runs, it omits them.
+
+`useful runner update RUNNER --min-priority N` sets the runner's minimum priority for Cloud
+placement to an integer from -100 to 100. `--no-min-priority` clears it. `useful runner list` and
+`useful runner show` print the minimum priority, with `none` when it is unset.
 
 A runner's credential mode is where the credentials of the runs it serves come from. An
 owner sets it with `useful runner credentials RUNNER MODE [--org ORG]`. The mode can
@@ -3475,13 +3485,15 @@ which exit 2 naming their IDs. Nothing under the `useful` home or any execution 
 root workflow is run when it is omitted. The command takes `--org` and `--project`,
 `--source-branch`, `--workspace-branch` or `--workspace-commit`, `--display-name`, the
 named-input options or `--input-set INPUT_SET`, `--integration-context-file`, `--max-parallel`
-from 1 to 64, sent only when given, and `--wait` with `--timeout`, uses one idempotency key per
-invocation, and writes one `create` result. `--on personal` starts a run owned by you, on your
-runners; `--on project` starts it with no owner, in the project's runner pools. The local
+from 1 to 64, `--priority` from -100 to 100, and `--wait` with `--timeout`. It sends the
+parallel limit and priority only when given, uses one idempotency key per invocation, and
+writes one `create` result. `--on personal` starts a run owned by you on your runners.
+`--on project` starts it with no owner in the project's runner pools. The local
 options (`--path`, `--execution-root`, `--run-dir`, `--agent-profiles`, `--pause-before`,
 `--owner`, `--external`, `--source-revision`) are usage errors beside a Cloud place, as the
-Cloud options are with `--on local`, the default. A run of a definition names no publication:
-publish an export of a succeeded run with `useful workflow run publication create`.
+Cloud options, including `--priority`, are with `--on local`, the default. A run of a
+definition names no publication. Publish an export of a succeeded run with
+`useful workflow run publication create`.
 
 ```sh
 # Admit an inputless run of the definition's root workflow without waiting for execution.

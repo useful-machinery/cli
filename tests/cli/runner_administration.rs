@@ -2361,6 +2361,177 @@ fn runner_update_moves_then_renames_each_under_its_own_key() {
     assert_ne!(keys[0], keys[1]);
 }
 
+fn assert_minimum_priority_request(request: &str, priority: Option<i32>) {
+    assert!(request.starts_with(&format!(
+        "PUT /api/v1/organizations/{ORGANIZATION}/runner-registrations/{RUNNER_ID}/minimum-priority HTTP/1.1\r\n"
+    )));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(request_body(request)).unwrap(),
+        serde_json::json!({"minimumPriority": priority})
+    );
+    assert_eq!(header_value(request, "idempotency-key").len(), 64);
+}
+
+#[test]
+fn runner_update_sets_or_clears_minimum_priority() {
+    for (flags, priority) in [
+        (&["--min-priority", "1"][..], Some(1)),
+        (&["--min-priority", "-5"][..], Some(-5)),
+        (&["--no-min-priority"][..], None),
+    ] {
+        let mut before = registration_body();
+        if priority.is_none() {
+            before["administration"]["minimumPriority"] = serde_json::json!(1);
+        }
+        let mut after = registration_body();
+        if let Some(priority) = priority {
+            after["administration"]["minimumPriority"] = serde_json::json!(priority);
+        }
+        let (server, _directory, credential_path) = prepared_runner(vec![
+            json_http_response("200 OK", before.clone()),
+            json_http_response("200 OK", before),
+            registration_change_response(&after),
+        ]);
+        let environment = deployment_environment(&server.api_url, &credential_path);
+        let mut args = vec!["runner", "update", RUNNER_ID];
+        args.extend_from_slice(flags);
+        args.extend(["--org", ORGANIZATION, "--json", "--allow-insecure-http"]);
+
+        let output = run_with_env(&args, &environment);
+
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], "updated");
+        assert_eq!(result["applied"], serde_json::json!(["minimumPriority"]));
+        assert_eq!(
+            result["runner"]["administration"]["minimumPriority"],
+            serde_json::json!(priority)
+        );
+        let requests = server.finish();
+        let changes = changes(&requests);
+        assert_eq!(changes.len(), 1, "{requests:?}");
+        assert_minimum_priority_request(changes[0], priority);
+    }
+}
+
+#[test]
+fn runner_update_rejects_conflicting_or_invalid_minimum_priority_before_network_access() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api_url = format!("http://{}/api", listener.local_addr().unwrap());
+    let directory = private_credential_directory();
+    let credential_path = directory.path().join("credentials.json");
+    write_credential_fixture(&credential_path, &api_url, TOKEN, "2999-01-01T00:00:00Z");
+    let environment = deployment_environment(&api_url, credential_path.to_str().unwrap());
+
+    for flags in [
+        &["--min-priority", "1", "--no-min-priority"][..],
+        &["--min-priority", "101"][..],
+        &["--min-priority", "-101"][..],
+        &["--min-priority", "x"][..],
+    ] {
+        let mut args = vec!["runner", "update", RUNNER_ID];
+        args.extend_from_slice(flags);
+        args.extend(["--org", ORGANIZATION, "--json", "--allow-insecure-http"]);
+        let output = run_with_env(&args, &environment);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn runner_update_renames_before_setting_minimum_priority_and_keeps_the_rename_on_refusal() {
+    for (refused, json) in [(false, true), (true, true), (true, false)] {
+        let before = registration_body();
+        let mut renamed = before.clone();
+        renamed["name"] = serde_json::json!("builder-two");
+        let mut updated = renamed.clone();
+        updated["administration"]["minimumPriority"] = serde_json::json!(1);
+        let response = if refused {
+            problem_http_response(
+                "403 Forbidden",
+                serde_json::json!({
+                    "type": "https://api.usefulmachinery.com/problems/forbidden",
+                    "title": "Forbidden",
+                    "status": 403
+                }),
+            )
+        } else {
+            registration_change_response(&updated)
+        };
+        let (server, _directory, credential_path) = prepared_runner(vec![
+            json_http_response("200 OK", before.clone()),
+            json_http_response("200 OK", before),
+            registration_change_response(&renamed),
+            json_http_response("200 OK", renamed),
+            response,
+        ]);
+        let environment = deployment_environment(&server.api_url, &credential_path);
+        let mut args = vec![
+            "runner",
+            "update",
+            RUNNER_ID,
+            "--name",
+            "builder-two",
+            "--min-priority",
+            "1",
+            "--org",
+            ORGANIZATION,
+            "--allow-insecure-http",
+        ];
+        if json {
+            args.push("--json");
+        }
+
+        let output = run_with_env(&args, &environment);
+
+        assert_eq!(output.status.code(), Some(i32::from(refused)), "{output:?}");
+        if json {
+            assert!(output.stderr.is_empty());
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if refused {
+                assert_eq!(result["outcome"], "forbidden");
+                assert_eq!(result["applied"], serde_json::json!(["name"]));
+            } else {
+                assert_eq!(result["outcome"], "updated");
+                assert_eq!(
+                    result["applied"],
+                    serde_json::json!(["name", "minimumPriority"])
+                );
+            }
+            assert_eq!(result["runner"]["name"], "builder-two");
+        } else {
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains(&format!(
+                    "useful runner update {RUNNER_ID} --min-priority 1 --org {ORGANIZATION}"
+                )),
+                "{stderr}"
+            );
+        }
+        let requests = server.finish();
+        let changes = changes(&requests);
+        assert_eq!(changes.len(), 2, "{requests:?}");
+        assert!(changes[0].starts_with(&format!(
+            "PATCH /api/v1/organizations/{ORGANIZATION}/runner-registrations/{RUNNER_ID} HTTP/1.1\r\n"
+        )));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(request_body(changes[0])).unwrap(),
+            serde_json::json!({"name": "builder-two"})
+        );
+        assert_minimum_priority_request(changes[1], Some(1));
+        let rename_key = header_value(changes[0], "idempotency-key");
+        assert_eq!(rename_key.len(), 64);
+        assert_ne!(rename_key, header_value(changes[1], "idempotency-key"));
+    }
+}
+
 // A rename that fails after the move leaves the move in place, and the command exits with
 // the rename's failure, naming what was applied and the runner as moved.
 #[test]
@@ -3162,7 +3333,8 @@ fn runner_show_and_list_print_the_credential_mode() {
             ORGANIZATION,
             "--allow-insecure-http",
         ]);
-        let line = format!("Mode: draining  Credential mode: {mode}  Enrollment:");
+        let line =
+            format!("Mode: draining  Minimum priority: none  Credential mode: {mode}  Enrollment:");
         assert!(list.contains(&line), "{case}: {list}");
 
         if case == "applied" {
@@ -3186,6 +3358,59 @@ fn runner_show_and_list_print_the_credential_mode() {
             );
         }
         assert_eq!(server.finish().len(), request_count);
+    }
+}
+
+#[test]
+fn runner_show_and_list_print_minimum_priority() {
+    for (priority, expected) in [(Some(1), "1"), (None, "none")] {
+        let mut runner = registration_body();
+        if let Some(priority) = priority {
+            runner["administration"]["minimumPriority"] = serde_json::json!(priority);
+        }
+        let (server, _directory, credential_path) = prepared_runner(vec![
+            json_http_response("200 OK", runner.clone()),
+            json_http_response("200 OK", serde_json::json!({"items": [runner]})),
+        ]);
+        let environment = deployment_environment(&server.api_url, &credential_path);
+
+        let show = run_with_env(
+            &[
+                "runner",
+                "show",
+                RUNNER_ID,
+                "--org",
+                ORGANIZATION,
+                "--allow-insecure-http",
+            ],
+            &environment,
+        );
+        assert!(show.status.success(), "{show:?}");
+        let show = String::from_utf8(show.stdout).unwrap();
+        assert!(
+            show.lines()
+                .any(|line| line == format!("    Minimum priority: {expected}")),
+            "{show}"
+        );
+
+        let list = run_with_env(
+            &[
+                "runner",
+                "list",
+                "--org",
+                ORGANIZATION,
+                "--allow-insecure-http",
+            ],
+            &environment,
+        );
+        assert!(list.status.success(), "{list:?}");
+        let list = String::from_utf8(list.stdout).unwrap();
+        assert!(
+            list.lines().any(|line| line.contains(RUNNER_ID)
+                && line.contains(&format!("  Minimum priority: {expected}  "))),
+            "{list}"
+        );
+        assert_eq!(server.finish().len(), 2);
     }
 }
 

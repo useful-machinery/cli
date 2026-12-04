@@ -154,6 +154,8 @@ pub enum Field {
     Permissions,
     #[serde(rename = "credential_mode")]
     CredentialMode,
+    #[serde(rename = "minimum_priority")]
+    MinimumPriority,
     #[serde(rename = "key")]
     Key,
     #[serde(rename = "revision")]

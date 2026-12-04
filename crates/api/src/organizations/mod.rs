@@ -49,6 +49,8 @@ const RECIPIENT_UNAVAILABLE: &str =
     "https://api.usefulmachinery.com/problems/recipient-unavailable";
 const INVITATION_UNAVAILABLE: &str =
     "https://api.usefulmachinery.com/problems/invitation-unavailable";
+const INVITATION_EMAIL_UNVERIFIED: &str =
+    "https://api.usefulmachinery.com/problems/invitation-email-unverified";
 const OUTSTANDING_INVITATION_LIMIT: &str =
     "https://api.usefulmachinery.com/problems/outstanding-invitation-limit-reached";
 const MEMBERSHIP_LIMIT: &str = "https://api.usefulmachinery.com/problems/membership-limit-reached";
@@ -183,6 +185,7 @@ pub enum AcceptInvitationOutcome {
     Common(CommonOrganizationFailure),
     HumanDisplayNameRequired,
     Unavailable,
+    EmailUnverified,
     MembershipLimitReached,
     QuantityLimitReached,
     IdempotencyConflict,
@@ -194,6 +197,7 @@ pub enum InvitationTerminationOutcome {
     Common(CommonOrganizationFailure),
     NotFound,
     Unavailable,
+    EmailUnverified,
     IdempotencyConflict,
 }
 
@@ -627,7 +631,7 @@ pub fn list_organization_membership_history(
 /// The audit vocabulary this release decodes: its subject and change tables hold every
 /// action, subject kind and change field the contract lists. A listing that named none would
 /// be shown in the vocabulary of releases before the parameter existed.
-const AUDIT_VOCABULARY: &str = "14";
+const AUDIT_VOCABULARY: &str = "15";
 
 pub fn list_organization_audit_records(
     client: &HttpClient,
@@ -1637,6 +1641,7 @@ fn decode_accept_invitation_response(
                     Ok(AcceptInvitationOutcome::HumanDisplayNameRequired)
                 }
                 INVITATION_UNAVAILABLE => Ok(AcceptInvitationOutcome::Unavailable),
+                INVITATION_EMAIL_UNVERIFIED => Ok(AcceptInvitationOutcome::EmailUnverified),
                 MEMBERSHIP_LIMIT => Ok(AcceptInvitationOutcome::MembershipLimitReached),
                 QUANTITY_LIMIT_REACHED => Ok(AcceptInvitationOutcome::QuantityLimitReached),
                 IDEMPOTENCY_CONFLICT => Ok(AcceptInvitationOutcome::IdempotencyConflict),
@@ -1699,6 +1704,11 @@ fn decode_invitation_termination_response(
             let problem_type = decode_problem_type(operation, &response, false)?;
             match problem_type.as_str() {
                 INVITATION_UNAVAILABLE => Ok(InvitationTerminationOutcome::Unavailable),
+                INVITATION_EMAIL_UNVERIFIED
+                    if matches!(operation, Operation::DeclineInvitation) =>
+                {
+                    Ok(InvitationTerminationOutcome::EmailUnverified)
+                }
                 IDEMPOTENCY_CONFLICT => Ok(InvitationTerminationOutcome::IdempotencyConflict),
                 _ => Err(OrganizationError::protocol(
                     operation,

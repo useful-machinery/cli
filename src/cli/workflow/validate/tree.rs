@@ -15,8 +15,8 @@ use super::super::definition::report::{
 use crate::exit_code::ExitCode;
 use useful_execution::{
     BindingValue, BusyBehavior, Integration, IntegrationAs, IntegrationProvider, OwnerDeclaration,
-    OwnerSource, SlackBlock, SlackTransition, StopBefore, TriggerControlAction, ValidatedTree,
-    validate_workflow_tree,
+    OwnerSource, PriorityDeclaration, SlackBlock, SlackTransition, StopBefore,
+    TriggerControlAction, ValidatedTree, validate_workflow_tree,
 };
 
 /// Validates the tree `directory` holds and prints its report: exit 0 for a valid tree, 1 for
@@ -353,6 +353,7 @@ fn valid_report(tree: &ValidatedTree) -> JsonReport<'_> {
                         subject: trigger.subject.as_deref(),
                         inputs: &trigger.inputs,
                         stop_before: trigger.stop_before.as_ref(),
+                        priority: trigger.priority.as_ref(),
                         owner: trigger.owner.as_ref(),
                         busy_behavior: trigger.busy_behavior.map(BusyBehavior::as_str),
                     },
@@ -506,7 +507,7 @@ impl<'a> From<&'a TriggerControlAction> for JsonControlAction<'a> {
 
 /// A provider trigger's `source`, `event` and `where`, a control's `action`, a schedule's `schedule` and
 /// `timezone`, or a definition trigger's `definition` and `outcomes`, then a start trigger's
-/// `subject`, `inputs` (input name to the value as written), `stopBefore`, `owner` as
+/// `subject`, `inputs` (input name to the value as written), `stopBefore`, `priority`, `owner` as
 /// `{from, only?, except?}` and `busyBehavior` as written, absent when undeclared.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -536,6 +537,8 @@ struct JsonTrigger<'a> {
     inputs: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_before: Option<&'a StopBefore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<&'a PriorityDeclaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<&'a OwnerDeclaration>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -10,9 +10,10 @@ use super::document::{
     FinalizationTrigger, FinalizerDefinition, ForEach, InputDeclaration, Integration,
     IntegrationAs, IntegrationBinding, IntegrationProvider, JsonDefault, MessageSource, NodeBody,
     OutcomeDeclaration, Output, OutputReference, OwnerDeclaration, OwnerSource, PresentationSource,
-    RecoveryHandler, RootBlocks, RootRequires, SourceReference, StartRule, StepDefinition,
-    StepRecovery, StopBefore, Trigger, TriggerControlAction, TriggerRule, ValueReference, WaitKind,
-    WaitRule, WaitRunner, WorkflowDocument, WorkflowNode, WorkspaceRebuild,
+    PriorityDeclaration, RecoveryHandler, RootBlocks, RootRequires, SourceReference, StartRule,
+    StepDefinition, StepRecovery, StopBefore, Trigger, TriggerControlAction, TriggerRule,
+    ValueReference, WaitKind, WaitRule, WaitRunner, WorkflowDocument, WorkflowNode,
+    WorkspaceRebuild,
 };
 use super::mirror::{MirrorBlock, MirrorState};
 use super::runner_loss::{RunnerLoss, RunnerLossAfter, RunnerLossHandling};
@@ -271,6 +272,7 @@ struct StartTriggerDto {
     inputs: BTreeMap<String, String>,
     #[serde(rename = "stopBefore")]
     stop_before: Option<StopBeforeDto>,
+    priority: Option<PriorityDto>,
     owner: Option<OwnerDto>,
     #[serde(rename = "busyBehavior")]
     busy_behavior: Option<BusyBehaviorDto>,
@@ -319,6 +321,13 @@ enum OutcomeNamesDto {
 struct StopBeforeDto {
     labels: String,
     prefix: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PriorityDto {
+    Literal(i32),
+    Labels { labels: String, prefix: String },
 }
 
 #[derive(Deserialize)]
@@ -445,6 +454,12 @@ impl TriggerDto {
                 stop_before: start.stop_before.map(|stop_before| StopBefore {
                     labels: stop_before.labels,
                     prefix: stop_before.prefix,
+                }),
+                priority: start.priority.map(|priority| match priority {
+                    PriorityDto::Literal(value) => PriorityDeclaration::Literal(value),
+                    PriorityDto::Labels { labels, prefix } => {
+                        PriorityDeclaration::Labels { labels, prefix }
+                    }
                 }),
                 owner: start.owner.map(OwnerDto::into_declaration),
                 busy_behavior: start.busy_behavior.map(|behavior| match behavior {

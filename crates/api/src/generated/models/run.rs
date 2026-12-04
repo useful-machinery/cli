@@ -36,6 +36,8 @@ pub struct Run {
     pub current_attempt_id: String,
     #[serde(rename = "currentAttemptNumber")]
     pub current_attempt_number: i32,
+    #[serde(rename = "priority")]
+    pub priority: i32,
     /// Mutable branch name retained as provenance, or null for a run with no source.
     #[serde(rename = "sourceBranch", deserialize_with = "Option::deserialize")]
     pub source_branch: Option<String>,
@@ -186,6 +188,7 @@ impl Run {
         version: i64,
         current_attempt_id: String,
         current_attempt_number: i32,
+        priority: i32,
         source_branch: Option<String>,
         workspace_source: Option<models::WorkspaceSourceSelection>,
         workspace_branch: Option<String>,
@@ -217,6 +220,7 @@ impl Run {
             version,
             current_attempt_id,
             current_attempt_number,
+            priority,
             source_branch,
             workspace_source: workspace_source.map(Box::new),
             workspace_branch,

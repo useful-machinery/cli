@@ -644,11 +644,14 @@ fn root_workflow_decodes_name_version_root_blocks_and_input_completion() {
         subject,
         inputs,
         stop_before: None,
+        priority: None,
         owner: None,
         busy_behavior: None,
     } = &root.triggers["start"]
     else {
-        panic!("start must be an event start trigger without stopBefore, owner or busyBehavior");
+        panic!(
+            "start must be an event start trigger without stopBefore, priority, owner or busyBehavior"
+        );
     };
     assert_eq!(on.source, "$connection");
     assert_eq!(on.event, "issue.state_entered");

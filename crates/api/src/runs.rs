@@ -184,6 +184,7 @@ pub struct CreateRunInput<'a> {
     pub input_set_id: Option<&'a str>,
     pub integration_context: Option<&'a BTreeMap<String, String>>,
     pub maximum_parallel_steps: Option<u8>,
+    pub priority: Option<i32>,
     /// Starts the run with no owner (`owner` `none`); otherwise the request names no owner
     /// and a human member's run is that member's.
     pub unowned: bool,
@@ -282,6 +283,7 @@ impl<'a> RunApi<'a> {
             )
         });
         request.maximum_parallel_steps = input.maximum_parallel_steps.map(i32::from);
+        request.priority = input.priority;
         request.owner = input
             .unowned
             .then_some(models::create_run_request::Owner::CreateRunOwnerNone);
@@ -3085,7 +3087,9 @@ mod run_client_tests {
             &storage,
         )
         .unwrap();
-        for (maximum_parallel_steps, unowned) in [(Some(4), true), (None, false)] {
+        for (maximum_parallel_steps, priority, unowned) in
+            [(Some(4), Some(-1), true), (None, None, false)]
+        {
             let _ = api.create(
                 "acme",
                 "fixture-key",
@@ -3101,6 +3105,7 @@ mod run_client_tests {
                     input_set_id: None,
                     integration_context: None,
                     maximum_parallel_steps,
+                    priority,
                     unowned,
                 },
                 || true,
@@ -3112,8 +3117,10 @@ mod run_client_tests {
             .map(|request| serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap())
             .collect();
         assert_eq!(bodies[0]["maximumParallelSteps"], serde_json::json!(4));
+        assert_eq!(bodies[0]["priority"], serde_json::json!(-1));
         assert_eq!(bodies[0]["owner"], serde_json::json!("none"));
         assert!(bodies[1].get("maximumParallelSteps").is_none());
+        assert!(bodies[1].get("priority").is_none());
         assert!(bodies[1].get("owner").is_none());
     }
 

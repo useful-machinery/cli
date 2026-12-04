@@ -1840,6 +1840,7 @@ pub(super) fn run_body_with_state(state: &str) -> serde_json::Value {
         "version": 7,
         "currentAttemptId": ATTEMPT_ID,
         "currentAttemptNumber": 2,
+        "priority": 0,
         "sourceBranch": "release/next",
         "workspaceSource": null,
         "workspaceBranch": null,
@@ -9310,6 +9311,22 @@ mod workflow_run_cloud {
         let waiting = reported(text, "waiting").unwrap_or_else(|| panic!("{text}"));
         assert!(waiting.contains(LAST_SEEN), "{text}");
         assert!(!waiting.contains("runners_offline"), "{text}");
+    }
+
+    #[test]
+    fn cloud_show_reports_zero_and_nonzero_priorities() {
+        let home = tempfile::tempdir().unwrap();
+        let mut run = queued_owned_run(offline_since_last_seen());
+        let (output, _) = show_in_cloud(RUN_ID, &[], path_run_responses(run.clone()), home.path());
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(reported(&text, "priority"), Some("0"), "{text}");
+
+        run["priority"] = serde_json::json!(3);
+        let (output, _) = show_in_cloud(RUN_ID, &[], path_run_responses(run), home.path());
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(reported(&text, "priority"), Some("3"), "{text}");
     }
 
     // SC-PLACEMENT-2: Cloud show names a run's owner, the rule that routed it, the pools it may

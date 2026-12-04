@@ -503,13 +503,14 @@ impl BindingValue {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Trigger {
-    /// Starts a run of the workflow. No local command acts on `stop_before`, `owner`,
-    /// `busy_behavior`, a schedule rule or a definition rule.
+    /// Starts a run of the workflow. No local command acts on `stop_before`, `priority`,
+    /// `owner`, `busy_behavior`, a schedule rule or a definition rule.
     Start {
         on: StartRule,
         subject: Option<String>,
         inputs: BTreeMap<String, String>,
         stop_before: Option<StopBefore>,
+        priority: Option<PriorityDeclaration>,
         owner: Option<OwnerDeclaration>,
         /// None when the trigger declares none, which reads as `skip`.
         busy_behavior: Option<BusyBehavior>,
@@ -556,6 +557,14 @@ pub struct StopBefore {
     /// An `event.<path>` as written.
     pub labels: String,
     pub prefix: String,
+}
+
+/// A start trigger's priority as written, either a number or an event label declaration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum PriorityDeclaration {
+    Literal(i32),
+    Labels { labels: String, prefix: String },
 }
 
 /// A start trigger's `busyBehavior`: what a start does while the subject's slot is busy.

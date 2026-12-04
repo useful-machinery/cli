@@ -596,7 +596,7 @@ pub enum UpdateOrganizationMembershipError {
     UnknownValue(serde_json::Value),
 }
 
-/// Consumes a valid invitation and creates one active member membership, or returns the caller's existing active membership without changing its role. Invitation acceptance can never grant owner. A suspended current membership cannot accept. After invitation authorization, a new human membership requires a valid stored human display name; an authorized missing-name attempt returns 409 human-display-name-required without consuming the offer or completing idempotency. Existing active reuse and successful replays remain successful.  Problem types: 409 `invitation-unavailable`, `human-display-name-required`, `membership-limit-reached`, `quantity-limit-reached`.
+/// Consumes a valid invitation and creates one active member membership, or returns the caller's existing active membership without changing its role. Invitation acceptance can never grant owner. A suspended current membership cannot accept. After invitation authorization, a new human membership requires a valid stored human display name; an authorized missing-name attempt returns 409 human-display-name-required without consuming the offer or completing idempotency. Existing active reuse and successful replays remain successful. An email invitation also requires the issuer to report the invited email address as verified for the caller.  Problem types: 409 `invitation-unavailable`, `invitation-email-unverified`, `human-display-name-required`, `membership-limit-reached`, `quantity-limit-reached`.
 pub fn accept_invitation(
     configuration: &configuration::Configuration,
     invitation_id: &str,
@@ -1218,7 +1218,7 @@ pub fn declare_organization_host_credential(
     }
 }
 
-/// The invited principal, or for an email invitation a signed-in human presenting its capability, declines an outstanding invitation. Missing, wrong, expired, terminal, and inaccessible invitations share one unavailable response.  Problem types: 409 `invitation-unavailable`.
+/// The invited principal, or for an email invitation a signed-in human presenting its capability whose issuer reports the invited email address as verified, declines an outstanding invitation. Missing, wrong, expired, terminal, and inaccessible invitations share one unavailable response.  Problem types: 409 `invitation-unavailable`, `invitation-email-unverified`.
 pub fn decline_invitation(
     configuration: &configuration::Configuration,
     invitation_id: &str,
@@ -2249,7 +2249,7 @@ pub fn list_organization_token_credentials(
     }
 }
 
-/// Reveals organization metadata only to the exact direct target or to a human presenting the valid email capability. Missing, wrong, expired, terminal, and inaccessible invitations share one unavailable response.  Problem types: 409 `invitation-unavailable`.
+/// Reveals organization metadata only to the exact direct target or to a human presenting the valid email capability. Missing, wrong, expired, terminal, and inaccessible invitations share one unavailable response. recipientVerified is true for a principal invitation or when the issuer reports the invited email address as verified for the caller.  Problem types: 409 `invitation-unavailable`.
 pub fn preview_invitation(
     configuration: &configuration::Configuration,
     invitation_id: &str,

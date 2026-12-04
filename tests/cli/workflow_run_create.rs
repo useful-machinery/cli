@@ -956,6 +956,23 @@ mod cloud {
     }
 
     #[test]
+    fn cloud_priority_reaches_the_request_as_given() {
+        for (options, priority) in [
+            (&["--priority", "5"][..], 5),
+            (&["--priority", "-1"], -1),
+            (&["--priority=-1"], -1),
+            (&["--priority", "0"], 0),
+        ] {
+            let cloud = Cloud::respond(vec![accepted()]);
+            let output = cloud.create(&definition_args(options));
+            assert_eq!(output.status.code(), Some(0), "{options:?}: {output:?}");
+            let requests = cloud.finish();
+            assert_eq!(requests.len(), 1, "{options:?}: {requests:?}");
+            assert_eq!(body(&requests[0])["priority"], priority, "{options:?}");
+        }
+    }
+
+    #[test]
     fn on_project_asks_for_an_unowned_run_and_on_personal_leaves_the_owner_to_cloud() {
         for (place, owner) in [
             ("project", Some(serde_json::json!("none"))),
@@ -1082,6 +1099,9 @@ mod cloud {
             ],
             &["--max-parallel", "65"],
             &["--max-parallel", "0"],
+            &["--priority", "101"],
+            &["--priority", "-101"],
+            &["--priority", "x"],
             &["--workflow", "../review.yaml"],
         ]
         .into_iter()
@@ -1105,6 +1125,7 @@ mod cloud {
             &["--workspace-commit", COMMIT],
             &["--display-name", "x"],
             &["--input-set", INPUT_SET_ID],
+            &["--priority", "1"],
             &["--integration-context-file", "context.json"],
             &["--wait"],
             &["--api-key-file", "key"],

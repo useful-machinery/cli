@@ -29,6 +29,9 @@ pub struct InvitationPreview {
     /// The invitation target variant proven by this preview.
     #[serde(rename = "targetKind")]
     pub target_kind: TargetKind,
+    /// True for a principal invitation or when the issuer reports the invited email address as verified for the caller.
+    #[serde(rename = "recipientVerified")]
+    pub recipient_verified: bool,
     /// The human inviter's name when the organization is represented by that person.
     #[serde(rename = "inviterDisplayName", skip_serializing_if = "Option::is_none")]
     pub inviter_display_name: Option<String>,
@@ -43,6 +46,7 @@ impl InvitationPreview {
         organization_display_name: String,
         organization_slug: String,
         target_kind: TargetKind,
+        recipient_verified: bool,
         expires_at: String,
     ) -> InvitationPreview {
         InvitationPreview {
@@ -51,6 +55,7 @@ impl InvitationPreview {
             organization_display_name,
             organization_slug,
             target_kind,
+            recipient_verified,
             inviter_display_name: None,
             expires_at,
         }

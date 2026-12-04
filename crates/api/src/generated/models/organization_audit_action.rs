@@ -157,6 +157,8 @@ pub enum OrganizationAuditAction {
     RunnerRegistrationPoolChanged,
     #[serde(rename = "runner_registration.credential_mode_changed")]
     RunnerRegistrationCredentialModeChanged,
+    #[serde(rename = "runner_registration.minimum_priority_changed")]
+    RunnerRegistrationMinimumPriorityChanged,
     #[serde(rename = "runner_registration.deleted")]
     RunnerRegistrationDeleted,
     #[serde(rename = "runner_activation.issued")]
@@ -454,6 +456,9 @@ impl std::fmt::Display for OrganizationAuditAction {
             Self::RunnerRegistrationPoolChanged => write!(f, "runner_registration.pool_changed"),
             Self::RunnerRegistrationCredentialModeChanged => {
                 write!(f, "runner_registration.credential_mode_changed")
+            }
+            Self::RunnerRegistrationMinimumPriorityChanged => {
+                write!(f, "runner_registration.minimum_priority_changed")
             }
             Self::RunnerRegistrationDeleted => write!(f, "runner_registration.deleted"),
             Self::RunnerActivationIssued => write!(f, "runner_activation.issued"),

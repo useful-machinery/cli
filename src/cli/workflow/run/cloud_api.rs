@@ -1790,6 +1790,7 @@ mod tests {
             "version": 1,
             "currentAttemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
             "currentAttemptNumber": 1,
+            "priority": 0,
             "sourceBranch": "main",
             "workspaceSource": null,
             "workspaceBranch": null,

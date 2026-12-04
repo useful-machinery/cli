@@ -116,7 +116,8 @@ pub use workflow::document::{
     IntegrationBinding, IntegrationProvider, IntegrationRequirement,
 };
 pub use workflow::document::{
-    BusyBehavior, OwnerDeclaration, OwnerSource, StopBefore, TriggerControlAction,
+    BusyBehavior, OwnerDeclaration, OwnerSource, PriorityDeclaration, StopBefore,
+    TriggerControlAction,
 };
 pub use workflow::evidence::{BlockedDetail, Prerequisite};
 pub use workflow::evidence::{

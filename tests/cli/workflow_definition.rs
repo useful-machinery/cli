@@ -2454,11 +2454,11 @@ fn start_policy_root() -> String {
         ),
         (
             "and event.state == $ownedState\"}\n    subject:",
-            "and event.state == $ownedState and event.issue.blocked == false\"}\n    stopBefore: {labels: event.issue.labels, prefix: \"hold:\"}\n    owner: {from: [event.issue.assignee, event.issue.creator], only: $includedOwners}\n    subject:",
+            "and event.state == $ownedState and event.issue.blocked == false\"}\n    stopBefore: {labels: event.issue.labels, prefix: \"hold:\"}\n    priority: {labels: event.issue.labels, prefix: \"run-priority:\"}\n    owner: {from: [event.issue.assignee, event.issue.creator], only: $includedOwners}\n    subject:",
         ),
         (
             "  release:",
-            "  nightly:\n    on: {schedule: \"0 6 * * *\", timezone: \"UTC\"}\n    subject: \"nightly-sweep\"\n    owner: $nightlyOwner\n    busyBehavior: queueLatest\n    inputs:\n      ticket: \"nightly\"\n  release:",
+            "  nightly:\n    on: {schedule: \"0 6 * * *\", timezone: \"UTC\"}\n    subject: \"nightly-sweep\"\n    owner: $nightlyOwner\n    priority: 2\n    busyBehavior: queueLatest\n    inputs:\n      ticket: \"nightly\"\n  release:",
         ),
     ];
     replacements
@@ -2488,6 +2488,12 @@ fn invalid_start_policies_name_the_trigger_and_field() {
             "labels: \"x\"",
             "stop_before_labels_invalid",
             json!({"kind": "trigger", "trigger": "start", "key": "stopBefore.labels"}),
+        ),
+        (
+            "priority: {labels: event.issue.labels",
+            "priority: {labels: \"x\"",
+            "priority_labels_invalid",
+            json!({"kind": "trigger", "trigger": "start", "key": "priority.labels"}),
         ),
         (
             "subject: \"nightly-sweep\"",
@@ -2548,6 +2554,7 @@ fn start_policies_and_schedule_triggers_are_reported_and_start_nothing() {
                 "subject": "event.issue.identifier",
                 "inputs": {"ticket": "event.issue.identifier", "baseBranch": "main"},
                 "stopBefore": {"labels": "event.issue.labels", "prefix": "hold:"},
+                "priority": {"labels": "event.issue.labels", "prefix": "run-priority:"},
                 "owner": {
                     "from": ["event.issue.assignee", "event.issue.creator"],
                     "only": "$includedOwners",
@@ -2560,6 +2567,7 @@ fn start_policies_and_schedule_triggers_are_reported_and_start_nothing() {
                 "subject": "nightly-sweep",
                 "inputs": {"ticket": "nightly"},
                 "owner": {"from": "$nightlyOwner"},
+                "priority": 2,
                 "busyBehavior": "queueLatest",
             },
             "release": {

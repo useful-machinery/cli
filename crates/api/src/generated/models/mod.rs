@@ -850,6 +850,8 @@ pub mod update_project_repository_patch;
 pub use self::update_project_repository_patch::UpdateProjectRepositoryPatch;
 pub mod update_runner_registration_credential_mode_request;
 pub use self::update_runner_registration_credential_mode_request::UpdateRunnerRegistrationCredentialModeRequest;
+pub mod update_runner_registration_minimum_priority_request;
+pub use self::update_runner_registration_minimum_priority_request::UpdateRunnerRegistrationMinimumPriorityRequest;
 pub mod update_runner_registration_mode_request;
 pub use self::update_runner_registration_mode_request::UpdateRunnerRegistrationModeRequest;
 pub mod webhook_attempt;

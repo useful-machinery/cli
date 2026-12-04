@@ -14,9 +14,10 @@ use serde::Serialize;
 
 use super::document::{
     Binding, BindingKey, BindingKind, BusyBehavior, Integration, IntegrationAs, IntegrationBinding,
-    IntegrationProvider, IntegrationRequirement, OwnerDeclaration, OwnerSource, RequirementRefusal,
-    RootBlocks, RootRequires, StartRule, StopBefore, Trigger, TriggerControlAction, TriggerRule,
-    effective_integration_requirement, effective_secret_requirement,
+    IntegrationProvider, IntegrationRequirement, OwnerDeclaration, OwnerSource,
+    PriorityDeclaration, RequirementRefusal, RootBlocks, RootRequires, StartRule, StopBefore,
+    Trigger, TriggerControlAction, TriggerRule, effective_integration_requirement,
+    effective_secret_requirement,
 };
 use super::mirror::{MirrorBlock, MirrorGuard, MirrorGuardError, Template, hook_variables};
 use super::presentation_feed::normalize_terminal_scalar;
@@ -89,7 +90,7 @@ impl fmt::Debug for TreeFile {
 
 /// A trigger as `useful workflow validate DIR` reports it: a provider rule's source,
 /// event and `where`, a schedule's timetable or a definition rule's binding and outcomes, and
-/// a start trigger's `subject`, `inputs`, `stopBefore`, `owner` and `busyBehavior`, or a
+/// a start trigger's `subject`, `inputs`, `stopBefore`, `priority`, `owner` and `busyBehavior`, or a
 /// control trigger's `action`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeTrigger {
@@ -118,6 +119,7 @@ pub struct TreeTrigger {
     /// A start trigger's `inputs`, input name to the value as written; empty for a control.
     pub inputs: BTreeMap<String, String>,
     pub stop_before: Option<StopBefore>,
+    pub priority: Option<PriorityDeclaration>,
     pub owner: Option<OwnerDeclaration>,
     /// A start trigger's `busyBehavior` as declared; none when undeclared and for a control.
     pub busy_behavior: Option<BusyBehavior>,
@@ -475,15 +477,24 @@ pub fn validate_workflow_tree(root: &Path) -> Result<ValidatedTree, Vec<TreeDiag
 
 impl From<&Trigger> for TreeTrigger {
     fn from(trigger: &Trigger) -> Self {
-        let (on, subject, inputs, stop_before, owner, busy_behavior) = match trigger {
+        let (on, subject, inputs, stop_before, priority, owner, busy_behavior) = match trigger {
             Trigger::Start {
                 on,
                 subject,
                 inputs,
                 stop_before,
+                priority,
                 owner,
                 busy_behavior,
-            } => (on, subject, inputs, stop_before, owner, busy_behavior),
+            } => (
+                on,
+                subject,
+                inputs,
+                stop_before,
+                priority,
+                owner,
+                busy_behavior,
+            ),
             Trigger::Control { on, control } => {
                 return Self {
                     action: Some(control.clone()),
@@ -511,6 +522,7 @@ impl From<&Trigger> for TreeTrigger {
             subject: subject.clone(),
             inputs: inputs.clone(),
             stop_before: stop_before.clone(),
+            priority: priority.clone(),
             owner: owner.clone(),
             busy_behavior: *busy_behavior,
             ..trigger
@@ -543,6 +555,7 @@ impl TreeTrigger {
             subject: None,
             inputs: BTreeMap::new(),
             stop_before: None,
+            priority: None,
             owner: None,
             busy_behavior: None,
         }
@@ -822,6 +835,7 @@ fn check_triggers(
             subject,
             inputs,
             stop_before,
+            priority,
             owner,
             busy_behavior,
         } = trigger
@@ -863,6 +877,22 @@ fn check_triggers(
                 TreeLocation::trigger(name).key("stopBefore.labels"),
             ));
         }
+        if let Some(PriorityDeclaration::Labels { labels, .. }) = priority {
+            if !is_event_path(labels) {
+                diagnostics.push(TreeDiagnostic::new(
+                    "priority_labels_invalid",
+                    TreeLocation::trigger(name).key("priority.labels"),
+                ));
+            }
+            if let StartRule::Event(rule) = on
+                && !rule.event.starts_with("issue.")
+            {
+                diagnostics.push(TreeDiagnostic::new(
+                    "priority_labels_unavailable",
+                    TreeLocation::trigger(name).key("priority"),
+                ));
+            }
+        }
         if let Some(owner) = owner {
             check_owner(name, owner, blocks, diagnostics);
         }
@@ -872,12 +902,16 @@ fn check_triggers(
             StartRule::Definition { .. } => Some(&DEFINITION_READS),
         };
         if let Some(reads) = reads {
+            let label_keys = [
+                stop_before.as_ref().map(|_| "stopBefore"),
+                matches!(priority, Some(PriorityDeclaration::Labels { .. })).then_some("priority"),
+            ];
             check_event_reads(
                 name,
                 reads,
                 subject.as_deref(),
                 inputs,
-                stop_before.as_ref(),
+                label_keys.into_iter().flatten(),
                 owner.as_ref(),
                 diagnostics,
             );
@@ -1085,13 +1119,14 @@ const DEFINITION_READS: EventReads = EventReads {
 
 /// A start trigger on a schedule or another definition's run: each `subject` or `inputs` value that
 /// begins `event.` is one its event holds, any other value being a literal, its owner is a
-/// `$binding` or absent, and it declares no `stopBefore`.
+/// `$binding` or absent, and it declares no `stopBefore` or label-based `priority`, whose keys
+/// `label_keys` holds when the trigger declares them.
 fn check_event_reads(
     name: &str,
     reads: &EventReads,
     subject: Option<&str>,
     inputs: &BTreeMap<String, String>,
-    stop_before: Option<&StopBefore>,
+    label_keys: impl Iterator<Item = &'static str>,
     owner: Option<&OwnerDeclaration>,
     diagnostics: &mut Vec<TreeDiagnostic>,
 ) {
@@ -1117,8 +1152,8 @@ fn check_event_reads(
     if owner.is_some_and(|owner| !matches!(owner.from, OwnerSource::Binding(_))) {
         invalid(at("owner"));
     }
-    if stop_before.is_some() {
-        invalid(at("stopBefore"));
+    for key in label_keys {
+        invalid(at(key));
     }
 }
 

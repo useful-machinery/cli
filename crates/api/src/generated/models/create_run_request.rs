@@ -53,6 +53,9 @@ pub struct CreateRunRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub maximum_parallel_steps: Option<i32>,
+    /// Omission means 0. Cloud offers runs with higher priorities first.
+    #[serde(rename = "priority", skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
     /// Who owns a run by `definition`. `requester`, the default, makes a human member who creates the run its owner, so routing gives it that member's personal pool; `none` starts it with no owner, at project scope. A run by `workflowPath` or created by a service principal has no owner, and `requester` answers 400 for it. An omission and `requester` are the same request for replay.
     #[serde(rename = "owner", skip_serializing_if = "Option::is_none")]
     pub owner: Option<Owner>,
@@ -72,6 +75,7 @@ impl CreateRunRequest {
             publication: None,
             integration_context: None,
             maximum_parallel_steps: None,
+            priority: None,
             owner: None,
         }
     }

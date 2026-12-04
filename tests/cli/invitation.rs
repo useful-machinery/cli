@@ -588,6 +588,7 @@ fn invitation_inbox_and_preview_are_available_to_the_current_principal() {
                 "organizationDisplayName": "Example Organization",
                 "organizationSlug": "example",
                 "targetKind": "email",
+                "recipientVerified": false,
                 "expiresAt": "2026-01-09T03:04:05Z"
             }),
         ),
@@ -616,9 +617,10 @@ fn invitation_inbox_and_preview_are_available_to_the_current_principal() {
         &environment,
     );
     assert!(preview.status.success(), "{preview:?}");
-    let stdout = String::from_utf8(preview.stdout).unwrap();
-    assert!(stdout.contains("\"outcome\": \"previewed\""));
-    assert!(stdout.contains("\"targetKind\": \"email\""));
+    let document: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(document["outcome"], "previewed");
+    assert_eq!(document["invitation"]["targetKind"], "email");
+    assert_eq!(document["invitation"]["recipientVerified"], false);
     assert!(preview.stderr.is_empty());
 
     let requests = server.finish();
@@ -714,6 +716,56 @@ fn invitation_accept_name_gate_reports_a_recoverable_schema_one_failure() {
         assert!(request.starts_with(&format!(
             "POST /api/v1/invitations/{INVITATION_ID}/accept HTTP/1.1\r\n"
         )));
+    }
+}
+
+#[test]
+fn invitation_answers_report_unverified_email() {
+    for action in ["accept", "decline"] {
+        for json in [false, true] {
+            let (server, _directory, _path, credential_path) =
+                prepared(vec![problem_response_with_headers(
+                    "409 Conflict",
+                    "https://api.usefulmachinery.com/problems/invitation-email-unverified",
+                    409,
+                    &[],
+                )]);
+            let environment = deployment_environment(&server.api_url, &credential_path);
+            let mut arguments = vec![
+                "account",
+                "invitation",
+                action,
+                INVITATION_ID,
+                "--allow-insecure-http",
+            ];
+            if action == "decline" {
+                arguments.push("--yes");
+            }
+            if json {
+                arguments.push("--json");
+            }
+
+            let output = run_with_env(&arguments, &environment);
+
+            assert_eq!(output.status.code(), Some(1), "{action}: {output:?}");
+            if json {
+                let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(document["schemaVersion"], 1);
+                assert_eq!(document["outcome"], "invitation_email_unverified");
+                assert!(output.stderr.is_empty());
+            } else {
+                let message = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    message.contains("Sign in with the invited address"),
+                    "{message}"
+                );
+            }
+            let request = server.finish().pop().unwrap();
+            assert_authenticated(&request);
+            assert!(request.starts_with(&format!(
+                "POST /api/v1/invitations/{INVITATION_ID}/{action} HTTP/1.1\r\n"
+            )));
+        }
     }
 }
 

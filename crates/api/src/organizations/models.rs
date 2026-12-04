@@ -359,6 +359,7 @@ pub struct InvitationPreview {
     pub organization_display_name: String,
     pub organization_slug: String,
     pub target_kind: InvitationTargetKind,
+    pub recipient_verified: bool,
     pub expires_at: String,
 }
 
@@ -694,6 +695,7 @@ impl TryFrom<models::InvitationPreview> for InvitationPreview {
                 }
                 models::invitation_preview::TargetKind::Email => InvitationTargetKind::Email,
             },
+            recipient_verified: value.recipient_verified,
             expires_at: value.expires_at,
         })
     }
@@ -1310,6 +1312,7 @@ impl From<models::OrganizationAuditChange> for OrganizationAuditChange {
             Field::Audience => "audience",
             Field::RunnerId => "runner_id",
             Field::CredentialMode => "credential_mode",
+            Field::MinimumPriority => "minimum_priority",
             Field::ConnectionId => "connection_id",
             Field::TriggerName => "trigger_name",
             Field::GithubUserId => "github_user_id",

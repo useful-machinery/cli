@@ -200,6 +200,7 @@ pub(super) fn write_preview(
                 )?;
                 writeln!(stdout, "organization slug: {}", preview.organization_slug)?;
                 writeln!(stdout, "target: {}", target_kind(preview.target_kind))?;
+                writeln!(stdout, "recipient verified: {}", preview.recipient_verified)?;
                 writeln!(stdout, "expires: {}", preview.expires_at)?;
                 writeln!(stdout, "deployment: {deployment}")?;
             }
@@ -237,6 +238,7 @@ pub(super) fn write_accept(
             write_common(deployment, failure, authentication, json)
         }
         AcceptInvitationOutcome::Unavailable => write_unavailable(deployment, json),
+        AcceptInvitationOutcome::EmailUnverified => write_email_unverified(deployment, json),
         AcceptInvitationOutcome::HumanDisplayNameRequired => write_failure(
             deployment,
             "human_display_name_required",
@@ -317,6 +319,7 @@ pub(super) fn write_termination(
         }
         InvitationTerminationOutcome::NotFound => write_invitation_not_found(deployment, json),
         InvitationTerminationOutcome::Unavailable => write_unavailable(deployment, json),
+        InvitationTerminationOutcome::EmailUnverified => write_email_unverified(deployment, json),
         InvitationTerminationOutcome::IdempotencyConflict => {
             write_idempotency_conflict(deployment, json)
         }
@@ -406,6 +409,18 @@ fn write_unavailable(deployment: &str, json: bool) -> anyhow::Result<ExitCode> {
         None,
         None,
         "error: invitation unavailable\n\nThe invitation may be expired, revoked, already used, inaccessible, or paired with the wrong capability. Ask an organization owner for a current invitation.",
+        OutcomeClass::GeneralFailure,
+        json,
+    )
+}
+
+fn write_email_unverified(deployment: &str, json: bool) -> anyhow::Result<ExitCode> {
+    write_failure(
+        deployment,
+        "invitation_email_unverified",
+        None,
+        None,
+        "error: your sign-in does not report the invited email address as verified\n\nThe invitation is unchanged. Sign in with the invited address and retry.",
         OutcomeClass::GeneralFailure,
         json,
     )

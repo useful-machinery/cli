@@ -7,6 +7,9 @@ use useful_test_support::{ScriptedHttpServer, SilentHttpPeer};
 
 const TOKEN: &str = "organization-unit-test-token-sentinel";
 const KEY: &str = "organization-unit-test-idempotency-key";
+const INVITATION_ID: &str = "inv_01k0z6r1w8f4jy2m7q9v3x5abc";
+const INVITATION_EMAIL_UNVERIFIED_PROBLEM: &str =
+    "https://api.usefulmachinery.com/problems/invitation-email-unverified";
 
 fn http_client() -> HttpClient {
     HttpClient::new(HttpTransportPolicy::AllowInsecureHttp).expect("HTTP client should build")
@@ -966,11 +969,11 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
     server.finish_one();
 
     for (limit, cursor, query) in [
-        (None, None, "?vocabulary=14"),
+        (None, None, "?vocabulary=15"),
         (
             Some(100),
             Some("opaque cursor"),
-            "?limit=100&cursor=opaque+cursor&vocabulary=14",
+            "?limit=100&cursor=opaque+cursor&vocabulary=15",
         ),
     ] {
         let page = serde_json::to_vec(&serde_json::json!({"items": []})).unwrap();
@@ -1526,6 +1529,105 @@ fn authorized_invitation_name_gate_is_a_non_retryable_outcome() {
 
     assert_eq!(outcome, AcceptInvitationOutcome::HumanDisplayNameRequired);
     assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
+fn accept_invitation_decodes_unverified_email_without_retrying() {
+    let server = ScriptedHttpServer::respond(problem_response(
+        "409 Conflict",
+        409,
+        INVITATION_EMAIL_UNVERIFIED_PROBLEM,
+        &[],
+    ));
+
+    let outcome = accept_invitation(
+        &http_client(),
+        &server.api_url,
+        TOKEN,
+        INVITATION_ID,
+        None,
+        KEY,
+    )
+    .expect("email verification refusal should decode");
+
+    assert_eq!(outcome, AcceptInvitationOutcome::EmailUnverified);
+    server.finish_one();
+}
+
+#[test]
+fn decline_invitation_decodes_unverified_email_without_retrying() {
+    let server = ScriptedHttpServer::respond(problem_response(
+        "409 Conflict",
+        409,
+        INVITATION_EMAIL_UNVERIFIED_PROBLEM,
+        &[],
+    ));
+
+    let outcome = decline_invitation(
+        &http_client(),
+        &server.api_url,
+        TOKEN,
+        INVITATION_ID,
+        None,
+        KEY,
+    )
+    .expect("email verification refusal should decode");
+
+    assert_eq!(outcome, InvitationTerminationOutcome::EmailUnverified);
+    server.finish_one();
+}
+
+#[test]
+fn revoke_invitation_rejects_an_unverified_email_problem_as_unrecognized() {
+    let server = ScriptedHttpServer::respond(problem_response(
+        "409 Conflict",
+        409,
+        INVITATION_EMAIL_UNVERIFIED_PROBLEM,
+        &[],
+    ));
+
+    let error = revoke_invitation(
+        &http_client(),
+        &server.api_url,
+        TOKEN,
+        "example",
+        INVITATION_ID,
+        KEY,
+    )
+    .expect_err("email verification does not apply to owner revocation");
+
+    assert_protocol_error(&error);
+    server.finish_one();
+}
+
+#[test]
+fn invitation_preview_preserves_recipient_verification() {
+    for recipient_verified in [false, true] {
+        let preview = serde_json::json!({
+            "id": INVITATION_ID,
+            "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "organizationDisplayName": "Example Organization",
+            "organizationSlug": "example",
+            "targetKind": "email",
+            "recipientVerified": recipient_verified,
+            "expiresAt": "2026-09-14T03:00:00Z"
+        });
+        let server = ScriptedHttpServer::respond(response(
+            "200 OK",
+            Some(JSON_MEDIA_TYPE),
+            &[],
+            &serde_json::to_vec(&preview).unwrap(),
+        ));
+
+        let outcome =
+            preview_invitation(&http_client(), &server.api_url, TOKEN, INVITATION_ID, None)
+                .expect("invitation preview should decode");
+        let PreviewInvitationOutcome::Previewed(preview) = outcome else {
+            panic!("expected an invitation preview, got {outcome:?}");
+        };
+        assert_eq!(preview.recipient_verified, recipient_verified);
+        server.finish_one();
+    }
 }
 
 #[test]

@@ -25,6 +25,8 @@ pub struct RunnerAdministration {
     pub updated_at: String,
     #[serde(rename = "credentialMode", skip_serializing_if = "Option::is_none")]
     pub credential_mode: Option<models::RunnerCredentialMode>,
+    #[serde(rename = "minimumPriority", skip_serializing_if = "Option::is_none")]
+    pub minimum_priority: Option<i32>,
 }
 
 impl RunnerAdministration {
@@ -34,6 +36,7 @@ impl RunnerAdministration {
             created_at,
             updated_at,
             credential_mode: None,
+            minimum_priority: None,
         }
     }
 }

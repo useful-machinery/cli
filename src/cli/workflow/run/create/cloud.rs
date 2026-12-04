@@ -162,7 +162,7 @@ impl super::Command {
 const INTEGRATION_CONTEXT_FILE_HELP: &str =
     "Read private immutable integration context from a JSON file, or - for standard input";
 
-/// The source, workspace, name and input-set options of a Cloud run's creation.
+/// The source, workspace, name, priority and input-set options of a Cloud run's creation.
 #[derive(Debug, Args)]
 struct CreationOptions {
     #[arg(
@@ -196,6 +196,15 @@ struct CreationOptions {
 
     #[arg(
         long,
+        value_name = "PRIORITY",
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i32).range(-100..=100),
+        help = "Set the Cloud run's priority from -100 to 100 (higher offered first, 0 when omitted)"
+    )]
+    priority: Option<i32>,
+
+    #[arg(
+        long,
         value_name = "INPUT_SET",
         value_parser = parse_input_set_id,
         conflicts_with_all = [
@@ -220,6 +229,7 @@ impl CreationOptions {
             (self.workspace_branch.is_some(), "--workspace-branch"),
             (self.workspace_commit.is_some(), "--workspace-commit"),
             (self.display_name.is_some(), "--display-name"),
+            (self.priority.is_some(), "--priority"),
             (self.input_set.is_some(), "--input-set"),
         ]
         .into_iter()
@@ -576,6 +586,7 @@ impl Creation {
                         input_set_id: input_set_id.as_deref(),
                         integration_context: integration_context.as_ref(),
                         maximum_parallel_steps: self.max_parallel,
+                        priority: self.selection.priority,
                         unowned: self.unowned,
                     },
                     || control.begin_dispatch_with_recovery(dispatch_recovery.clone()),
@@ -1022,6 +1033,7 @@ mod tests {
                 input_set_id: Some("ris_explicit"),
                 integration_context: None,
                 maximum_parallel_steps: None,
+                priority: None,
                 unowned: false,
             },
             begin_dispatch,

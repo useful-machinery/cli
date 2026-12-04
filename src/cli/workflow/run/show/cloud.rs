@@ -562,6 +562,7 @@ fn write_report(
     writeln!(out, "workflow outcome: {}", field(run, "workflowOutcome"))?;
     cloud_api::write_run_attempt(out, typed)?;
     cloud_api::write_route(out, typed)?;
+    writeln!(out, "priority: {}", typed.priority)?;
     if let Some(observation) = typed.observation.as_deref() {
         cloud_api::write_waiting(out, observation)?;
         cloud_api::write_held_with(out, observation)?;

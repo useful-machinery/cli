@@ -1301,6 +1301,96 @@ fn stop_before_labels_must_be_an_event_path() {
     );
 }
 
+const LABEL_PRIORITY: &str = "{labels: event.issue.labels, prefix: \"run-priority:\"}";
+
+#[test]
+fn start_trigger_priority_accepts_literals_and_issue_labels() {
+    let root = TRIGGER_ROOT
+        .replacen("  start:\n", "  start:\n    priority: 2\n", 1)
+        .replacen("  nightly:\n", "  nightly:\n    priority: -1\n", 1);
+    let tree = trigger_tree(&root);
+    let validated = validate_workflow_tree(tree.path())
+        .unwrap_or_else(|diagnostics| panic!("tree should be valid: {diagnostics:?}"));
+    assert_eq!(
+        validated.triggers["start"].priority,
+        Some(PriorityDeclaration::Literal(2))
+    );
+    assert_eq!(
+        validated.triggers["nightly"].priority,
+        Some(PriorityDeclaration::Literal(-1))
+    );
+
+    let root = root.replacen("priority: 2", &format!("priority: {LABEL_PRIORITY}"), 1);
+    let tree = trigger_tree(&root);
+    let validated = validate_workflow_tree(tree.path())
+        .unwrap_or_else(|diagnostics| panic!("tree should be valid: {diagnostics:?}"));
+    assert_eq!(
+        validated.triggers["start"].priority,
+        Some(PriorityDeclaration::Labels {
+            labels: "event.issue.labels".to_owned(),
+            prefix: "run-priority:".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn start_trigger_priority_checks_label_paths_and_event_availability() {
+    let start = "  start:\n";
+    assert_eq!(
+        single_trigger_rejection(
+            start,
+            "  start:\n    priority: {labels: \"x\", prefix: \"run-priority:\"}\n"
+        ),
+        ("priority_labels_invalid", Some("priority.labels"))
+    );
+    assert_eq!(
+        trigger_rejections(
+            &TRIGGER_ROOT
+                .replacen(
+                    start,
+                    &format!("{start}    priority: {LABEL_PRIORITY}\n"),
+                    1
+                )
+                .replacen("event: issue.state_entered", "event: push", 1)
+        ),
+        [(
+            "priority_labels_unavailable",
+            Some("start".to_owned()),
+            Some("priority"),
+            None
+        )]
+    );
+
+    for value in [101, -101] {
+        let (code, _) = single_trigger_rejection(start, &format!("{start}    priority: {value}\n"));
+        assert_eq!(code, "invalid_workflow_structure", "{value}");
+    }
+}
+
+#[test]
+fn schedule_and_definition_triggers_reject_label_priority() {
+    let nightly = "  nightly:\n";
+    assert_eq!(
+        single_trigger_rejection(
+            nightly,
+            &format!("{nightly}    priority: {LABEL_PRIORITY}\n")
+        ),
+        ("schedule_trigger_invalid", Some("priority"))
+    );
+    assert_eq!(
+        trigger_rejections(&definition_trigger_root(
+            "{definition: $verify, outcome: broken}",
+            &format!("    priority: {LABEL_PRIORITY}\n    inputs: {{ticket: event.runId}}\n")
+        )),
+        [(
+            "definition_trigger_invalid",
+            Some("repair".to_owned()),
+            Some("priority"),
+            None
+        )]
+    );
+}
+
 // A schedule trigger reads no event, and its timetable has the cron and zone shape.
 #[test]
 fn a_schedule_trigger_reads_no_event_and_has_a_timetable_of_the_right_shape() {

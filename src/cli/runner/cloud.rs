@@ -265,11 +265,12 @@ fn write_runner_list_human_to(
         };
         writeln!(
             output,
-            "  Runner: {}  Name: {}  Pool: {}  Mode: {}  Credential mode: {}  Enrollment: {}  Connectivity: {connectivity}  Activity: {}",
+            "  Runner: {}  Name: {}  Pool: {}  Mode: {}  Minimum priority: {}  Credential mode: {}  Enrollment: {}  Connectivity: {connectivity}  Activity: {}",
             runner.id,
             runner.name,
             runner.runner_pool.name,
             enum_text(&runner.administration.mode)?,
+            minimum_priority_text(runner),
             credential_mode_text(runner)?,
             enum_text(&runner.enrollment.state)?,
             enum_text(&runner.activity.state)?,
@@ -407,6 +408,11 @@ fn write_runner_human_to(
     )?;
     writeln!(
         output,
+        "    Minimum priority: {}",
+        minimum_priority_text(runner)
+    )?;
+    writeln!(
+        output,
         "    Credential mode: {}",
         credential_mode_text(runner)?
     )?;
@@ -540,6 +546,13 @@ fn write_assigned_run_to(
     writeln!(output, "{indent}Project:     {project_id}")?;
     writeln!(output, "{indent}Assigned at: {assigned_at}")?;
     Ok(())
+}
+
+fn minimum_priority_text(runner: &RunnerRegistration) -> String {
+    match runner.administration.minimum_priority {
+        Some(priority) => priority.to_string(),
+        None => "none".to_owned(),
+    }
 }
 
 // A registration with an unset or omitted credential mode uses the cloud-first default.

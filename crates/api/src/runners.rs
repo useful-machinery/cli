@@ -493,6 +493,24 @@ impl RunnerApi {
         .map_err(classify_runner_error)
     }
 
+    pub fn update_registration_minimum_priority(
+        &self,
+        organization: &str,
+        runner_ref: &str,
+        idempotency_key: &str,
+        minimum_priority: Option<i32>,
+    ) -> Result<RunnerRegistration, RunnerFailure> {
+        let runner = self.get_registration(organization, runner_ref)?;
+        runners_api::update_runner_registration_minimum_priority(
+            &self.configuration,
+            organization,
+            &runner.id,
+            idempotency_key,
+            models::UpdateRunnerRegistrationMinimumPriorityRequest::new(minimum_priority),
+        )
+        .map_err(classify_runner_error)
+    }
+
     pub fn move_registration(
         &self,
         organization: &str,
