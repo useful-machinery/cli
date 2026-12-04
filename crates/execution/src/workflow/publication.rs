@@ -147,6 +147,9 @@ pub struct ContinuationRecordV1 {
     /// The edge a `reason` `edge` continuation took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) edge: Option<ContinuationEdgeV1>,
+    /// The earlier attempt that supplies inherited steps when it precedes the prior attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inherited_from_attempt: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) rebuilt_workspaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -258,6 +261,7 @@ pub fn cloud_continuation_record(
         workspace,
         reason: None,
         edge: None,
+        inherited_from_attempt: None,
         rebuilt_workspaces: Vec::new(),
         revalidated_steps: Vec::new(),
     };
@@ -269,6 +273,38 @@ pub fn cloud_continuation_record(
 }
 
 impl ContinuationRecordV1 {
+    /// The attempt and restarted stage supplying the replay's control inputs: the attempt
+    /// `inherited_from_attempt` names, or attempt `prior_attempt_number` when the entry
+    /// moved from the requested stage back to a visit that attempt ran.
+    pub(crate) fn control_replay_source(&self, prior_attempt_number: u64) -> Option<(u64, &str)> {
+        let [step] = self.from_steps.as_slice() else {
+            return None;
+        };
+        let source = match self.inherited_from_attempt {
+            Some(source) => source,
+            None if self.changed_entry() => prior_attempt_number,
+            None => return None,
+        };
+        Some((source, step))
+    }
+
+    /// Whether the attempt starts at steps other than the requested ones.
+    pub(crate) fn changed_entry(&self) -> bool {
+        self.from_steps != self.request.from_steps
+    }
+
+    pub(crate) fn inheritance_source_attempt_number(
+        &self,
+        prior_attempt_number: u64,
+    ) -> Option<u64> {
+        match self.inherited_from_attempt {
+            None => Some(prior_attempt_number),
+            Some(number) => (1..prior_attempt_number)
+                .contains(&number)
+                .then_some(number),
+        }
+    }
+
     pub fn reexecuted_steps(&self) -> &[String] {
         &self.reexecuted_steps
     }

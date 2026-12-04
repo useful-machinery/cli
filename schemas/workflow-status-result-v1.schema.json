@@ -312,6 +312,7 @@
         },
         "reason": {"enum": ["resume", "retry", "host", "edge", "restart"]},
         "edge": {"$ref": "#/$defs/ContinuationEdge"},
+        "inheritedFromAttempt": {"type": "integer", "minimum": 1},
         "rebuiltWorkspaces": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
         "revalidatedSteps": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
         "fromSteps": {"type": "array", "items": {"type": "string", "minLength": 1}},

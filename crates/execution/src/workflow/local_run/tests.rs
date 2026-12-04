@@ -2755,7 +2755,7 @@ fn a_successors_imported_wait_copy_resolves_by_the_control_recorded_under_its_ru
     let (predecessor_path, predecessor_record, _predecessor_writable) =
         answered_predecessor(&fixture, "predecessor");
     let answers = json!({"1": "keep"});
-    let predecessor_controls = attempt_controls(&predecessor_path, 2, None)
+    let predecessor_controls = attempt_controls(&predecessor_path, 2, None, None)
         .unwrap()
         .controls;
     assert_eq!(
@@ -2781,7 +2781,9 @@ fn a_successors_imported_wait_copy_resolves_by_the_control_recorded_under_its_ru
     drop(pending);
 
     // The copied control names the predecessor and resolves the imported attempt's copy.
-    let controls = attempt_controls(&successor_path, 2, None).unwrap().controls;
+    let controls = attempt_controls(&successor_path, 2, None, None)
+        .unwrap()
+        .controls;
     assert_eq!(
         controls
             .answers
@@ -2790,8 +2792,8 @@ fn a_successors_imported_wait_copy_resolves_by_the_control_recorded_under_its_ru
         Some(answers)
     );
     assert_eq!(
-        controls.wait.as_ref().map(|(step, _)| step.as_str()),
-        Some("second")
+        controls.wait.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["second"]
     );
 
     // Imported again, the attempt keeps the mark of the run it was recorded under.
@@ -2874,11 +2876,13 @@ fn attempt_controls_keep_the_entering_fields_through_a_host_wait_the_condition_r
         ("text".to_owned(), "keep".to_owned()),
     ]);
     let continued = |run_path: &Path, reason| {
-        let controls = attempt_controls(run_path, 3, reason).unwrap().controls;
+        let controls = attempt_controls(run_path, 3, reason, None)
+            .unwrap()
+            .controls;
         (controls.wait, controls.resume_item)
     };
     let kept = (
-        Some(("second".to_owned(), entering)),
+        BTreeMap::from([("second".to_owned(), entering)]),
         Some(("second".to_owned(), 2)),
     );
     let (run_path, _writable) = host_waiting("host-supplied");
@@ -2895,7 +2899,7 @@ fn attempt_controls_keep_the_entering_fields_through_a_host_wait_the_condition_r
     ] {
         assert_eq!(
             continued(&run_path, Some(reason)),
-            (None, None),
+            (BTreeMap::new(), None),
             "{reason:?}"
         );
     }
@@ -2910,7 +2914,7 @@ fn attempt_controls_keep_the_entering_fields_through_a_host_wait_the_condition_r
         (
             "resume-recorded",
             crate::workflow::publication::ContinuationReasonV1::Resume,
-            (None, None),
+            (BTreeMap::new(), None),
         ),
     ] {
         let (run_path, _writable) = host_waiting(name);
@@ -3317,6 +3321,7 @@ fn attempt_controls_carry_the_first_matching_cloud_events_text_fields() {
             &run,
             2,
             Some(crate::workflow::publication::ContinuationReasonV1::Resume),
+            None,
         )
         .unwrap()
         .controls
@@ -3336,21 +3341,21 @@ fn attempt_controls_carry_the_first_matching_cloud_events_text_fields() {
         HOME_DEFINITION,
         "ok",
     );
-    assert_eq!(fields(), None);
+    assert!(fields().is_empty());
     append("failed", &wait_id, HOME_DEFINITION, "failed");
-    assert_eq!(fields(), None);
+    assert!(fields().is_empty());
     append("matched", &wait_id, HOME_DEFINITION, "ok");
     append("later", &wait_id, OTHER_HOME_DEFINITION, "ok");
     assert_eq!(
         fields(),
-        Some((
+        BTreeMap::from([(
             "second".to_owned(),
             BTreeMap::from([
                 ("definitionId".to_owned(), HOME_DEFINITION.to_owned()),
                 ("runId".to_owned(), UNKNOWN_RUN_ID.to_owned()),
                 ("outcome".to_owned(), "ok".to_owned()),
             ])
-        ))
+        )])
     );
 }
 
@@ -3395,16 +3400,16 @@ fn a_chains_successor_carries_the_answer_recorded_on_the_run_that_carried_the_wa
     };
     crate::workflow::wait::append_control(&carrier_path, &answer).unwrap();
     let carried = |run_path: &Path| {
-        let controls = attempt_controls(run_path, 2, None).unwrap().controls;
+        let controls = attempt_controls(run_path, 2, None, None).unwrap().controls;
         (
             controls
                 .answers
                 .get("second")
                 .map(|value| (**value).clone()),
-            controls.wait.map(|(step, _)| step),
+            controls.wait.into_keys().collect::<Vec<_>>(),
         )
     };
-    let expected = (Some(answers), Some("second".to_owned()));
+    let expected = (Some(answers), vec!["second".to_owned()]);
     assert_eq!(carried(&carrier_path), expected);
 
     // The next successor imports the attempt, marked with the run it was recorded under,
@@ -3898,12 +3903,13 @@ fn an_upgraded_successor_carries_the_wait_position_and_edges() {
         }
     );
     assert_eq!(
-        attempt_controls(&successor_path, 2, None)
+        attempt_controls(&successor_path, 2, None, None)
             .unwrap()
             .controls
             .wait
-            .map(|(step, _)| step),
-        Some("second".to_owned())
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["second"]
     );
 
     // Its first own attempt continues from `then` under the successor's definition.
@@ -6953,8 +6959,7 @@ fn inherited_seed_loads_required_values_and_preserves_full_durable_references() 
     assert_eq!(staged.st_ino, original.st_ino);
 }
 
-#[test]
-fn continuation_validation_binds_inheritance_to_the_immediate_prior_step() {
+fn three_attempt_inheritance_fixture() -> LocalRunStateV2 {
     let fixture = AdmittedFixture::from_source(
         "schemaVersion: 1
 steps:
@@ -6980,7 +6985,6 @@ steps:
     settle_as_succeeded(&run);
     let mut state = read_state(run.root_handle()).unwrap();
     let run_metadata = read_run(run.root_handle()).unwrap();
-    let producer_attempt_id = state.attempts[0].attempt_id.clone();
     let source = RetainedOutputV1::Text {
         name: "message".to_owned(),
         producer: None,
@@ -6995,7 +6999,7 @@ steps:
             digest: DigestV1::sha256(b"evidence\n"),
         },
     };
-    state.attempts[0].progress.steps[0].outputs = Some(vec![source.clone()]);
+    state.attempts[0].progress.steps[0].outputs = Some(vec![source]);
 
     let mut second = fresh_attempt(
         &fixture.admitted,
@@ -7088,6 +7092,19 @@ steps:
     );
     state.current_attempt_number = 3;
     state.attempts.push(third);
+    state
+}
+
+#[test]
+fn continuation_validation_binds_inheritance_to_the_immediate_prior_step() {
+    let state = three_attempt_inheritance_fixture();
+    let producer_attempt_id = state.attempts[0].attempt_id.clone();
+    let second_attempt_id = state.attempts[1].attempt_id.clone();
+    let source = state.attempts[0].progress.steps[0]
+        .outputs
+        .as_ref()
+        .unwrap()[0]
+        .clone();
     assert_eq!(validate_state(&state), Ok(()));
 
     let mut missing_full_reexecution_record = state.clone();
@@ -7280,6 +7297,79 @@ steps:
         validate_state(&stale_producer),
         Err(LocalRunDirectoryError::AttemptInheritedOutputInvalid)
     );
+}
+
+#[test]
+fn continuation_validation_binds_inheritance_to_the_named_earlier_attempt() {
+    use crate::workflow::evidence::InheritedPriorState;
+
+    let mut state = three_attempt_inheritance_fixture();
+    let initial_attempt_id = state.attempts[0].attempt_id.clone();
+    let mut inherited = state.attempts[0].progress.steps[0]
+        .outputs
+        .as_ref()
+        .unwrap()[0]
+        .clone();
+    inherited.set_producer(crate::workflow::runtime::OutputProducer {
+        attempt_id: initial_attempt_id.clone(),
+        attempt_number: 1,
+        node: "first".to_owned(),
+        output: "message".to_owned(),
+    });
+
+    let prior = &mut state.attempts[1];
+    prior.state = AttemptStateV1::WorkflowFailed;
+    prior.progress.steps[0].state = AttemptStepStateV1::Failed;
+    prior.progress.steps[0].detail = Some(NodeDetail::Failed(harness_failure_detail()));
+    prior.progress.steps[1].state = AttemptStepStateV1::Blocked;
+    prior.progress.steps[1].detail = Some(NodeDetail::Blocked(
+        crate::workflow::evidence::BlockedDetail::new([
+            crate::workflow::evidence::Prerequisite::control("first").unwrap(),
+        ])
+        .unwrap(),
+    ));
+
+    let current = &mut state.attempts[2];
+    let continuation = current.continuation.as_mut().unwrap();
+    continuation.inherited_from_attempt = Some(1);
+    continuation.inherited_steps[0].prior_state = InheritedPriorState::Succeeded;
+    current.progress.steps[0].detail = Some(NodeDetail::Inherited(
+        crate::workflow::evidence::InheritedDetail {
+            prior_attempt_id: initial_attempt_id,
+            prior_attempt_number: 1,
+            prior_state: InheritedPriorState::Succeeded,
+            definition_changed: false,
+        },
+    ));
+    current.progress.steps[0].outputs = Some(vec![inherited]);
+    assert_eq!(validate_state(&state), Ok(()));
+
+    let mut changed_payload = state.clone();
+    let RetainedOutputV1::Text { carrier, .. } = &mut changed_payload.attempts[2].progress.steps[0]
+        .outputs
+        .as_mut()
+        .unwrap()[0]
+    else {
+        panic!("fixture must contain an inherited text output");
+    };
+    carrier.digest = DigestV1::sha256(b"tampered\n");
+    assert_eq!(
+        validate_state(&changed_payload),
+        Err(LocalRunDirectoryError::AttemptInheritedOutputInvalid)
+    );
+
+    for invalid in [0, 2, 3, 4] {
+        state.attempts[2]
+            .continuation
+            .as_mut()
+            .unwrap()
+            .inherited_from_attempt = Some(invalid);
+        assert_eq!(
+            validate_state(&state),
+            Err(LocalRunDirectoryError::AttemptContinuationInvalid),
+            "attempt {invalid}"
+        );
+    }
 }
 
 #[test]

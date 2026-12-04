@@ -6752,10 +6752,10 @@ async fn control_values_reach_only_the_step_they_name() {
         );
         let answers = Arc::new(serde_json::json!({"1": "yes"}));
         let controls = ControlContext {
-            wait: Some((
+            wait: BTreeMap::from([(
                 "fix".to_owned(),
                 BTreeMap::from([("notes".to_owned(), "keep it".to_owned())]),
-            )),
+            )]),
             answers: BTreeMap::from([("design".to_owned(), Arc::clone(&answers))]),
             resume_item: None,
         };

@@ -2,7 +2,7 @@ mod cloud_retained;
 mod stage_walk;
 pub(super) use stage_walk::current_stage_workspace;
 pub use stage_walk::dispatched_child_run;
-use stage_walk::{StageWalk, stage_history};
+use stage_walk::{StageReplayEntry, StageWalk, stage_history};
 mod workspace_replay;
 pub(crate) use cloud_retained::retain_cloud_completed_steps;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -751,6 +751,10 @@ pub(super) struct LocalRunStateV2 {
 }
 
 impl LocalRunStateV2 {
+    fn recorded_attempt(&self, attempt_number: u64) -> Option<&LocalAttemptV1> {
+        self.attempts.get(state_attempt_index(attempt_number)?)
+    }
+
     /// A full retry starts every step afresh. Only that attempt and its continuations
     /// describe the execution whose workspace and step results can be replayed.
     fn replay_attempts(&self) -> &[LocalAttemptV1] {
@@ -1945,8 +1949,9 @@ pub struct PendingLocalContinuation {
     /// The effective workspace selection, prepared from the requested steps before admission.
     workspace_entry: WorkspaceEntry,
     supplied_workspace: bool,
-    edge_stage_start: Option<usize>,
-    /// Started edge stages whose results cannot be inherited when the walk moves back.
+    edge_replay_entry: Option<StageReplayEntry>,
+    /// Stages affected when the walk moves back, used to reset the routing budget and
+    /// select unfinished steps when inheriting from the latest attempt.
     restarted_stages: BTreeSet<String>,
     /// A completed child opened solely to reconstruct inherited workspace effects.
     completed_child_replay: bool,
@@ -2196,7 +2201,7 @@ impl PendingLocalContinuation {
             .map(|imported| imported.run.as_str())
     }
 
-    /// The retained child outcome of each `workflow` step the last attempt succeeded or
+    /// The retained child outcome of each `workflow` step the source attempt succeeded or
     /// inherited, by step: its `text` output `CHILD_OUTCOME_OUTPUT`, read through its
     /// carrier and checked against it. A step that retained no outcome is absent. Nothing
     /// is written.
@@ -2204,12 +2209,12 @@ impl PendingLocalContinuation {
         &self,
     ) -> Result<BTreeMap<String, String>, LocalRunDirectoryError> {
         let mut outcomes = BTreeMap::new();
-        let Some(prior) = self.state.attempts.last() else {
+        let Some(source) = self.inheritance_attempt() else {
             return Ok(outcomes);
         };
-        for step in &prior.progress.steps {
+        for step in &source.progress.steps {
             let Some(output) =
-                completed_step_output(prior, step, super::validation::CHILD_OUTCOME_OUTPUT)
+                completed_step_output(source, step, super::validation::CHILD_OUTCOME_OUTPUT)
                     .filter(|output| matches!(output, RetainedOutputV1::Text { .. }))
             else {
                 continue;
@@ -2224,7 +2229,7 @@ impl PendingLocalContinuation {
 
     /// The length of the list the `forEach` step `step` of `workflow` fans out over, as this
     /// run would read it: a `json` root input from `inputs`, or a `json` export of an
-    /// earlier `workflow` step retained by the last attempt, read through its carrier.
+    /// earlier `workflow` step retained by the source attempt, read through its carrier.
     /// `None` when `step` is not a `forEach` step, or its list is absent or not an array.
     /// Nothing is written.
     pub fn inherited_items_length(
@@ -2248,13 +2253,15 @@ impl PendingLocalContinuation {
                 _ => None,
             },
             super::validated::ResolvedValueSource::Output(source) => {
-                let output = self.state.attempts.last().and_then(|prior| {
-                    prior
+                let output = self.inheritance_attempt().and_then(|attempt| {
+                    attempt
                         .progress
                         .steps
                         .iter()
                         .find(|producer| producer.id == source.node.id)
-                        .and_then(|producer| completed_step_output(prior, producer, &source.output))
+                        .and_then(|producer| {
+                            completed_step_output(attempt, producer, &source.output)
+                        })
                         .filter(|output| matches!(output, RetainedOutputV1::Json { .. }))
                 });
                 match output {
@@ -2697,7 +2704,7 @@ impl PendingLocalContinuation {
         workflow: &ResolvedWorkflow,
         from: &[String],
     ) -> bool {
-        self.edge_stage_start.is_some()
+        self.edge_replay_entry.is_some()
             || self
                 .graph_partition(workflow, from, &BTreeSet::new())
                 .is_ok_and(|plan| plan.shared_root_displaced)
@@ -2733,7 +2740,7 @@ impl PendingLocalContinuation {
     /// The mapped inputs this run's continuation, admitted as `admitted`, would give the
     /// child of its `workflow` step `step` for element `item` under `controls`, read before
     /// the continuation begins: the same mapper the step runs, with every referenced output
-    /// read from the prior attempt's retained carrier as the continuation would inherit it.
+    /// read from the source attempt's retained carrier as the continuation would inherit it.
     /// `None` when the step forms no request for that element.
     pub fn child_request_inputs(
         &self,
@@ -2750,7 +2757,7 @@ impl PendingLocalContinuation {
         })
     }
 
-    /// The `text` or `json` value of `producer`'s output `output` the prior attempt
+    /// The `text` or `json` value of `producer`'s output `output` the source attempt
     /// succeeded or inherited, read through its carrier and checked against it; `None` for
     /// any other output.
     fn retained_output_value(
@@ -2758,15 +2765,15 @@ impl PendingLocalContinuation {
         producer: &str,
         output: &str,
     ) -> Result<Option<super::value::CapturedValue>, LocalRunDirectoryError> {
-        let Some(prior) = self.state.attempts.last() else {
+        let Some(source) = self.inheritance_attempt() else {
             return Ok(None);
         };
-        let Some(retained) = prior
+        let Some(retained) = source
             .progress
             .steps
             .iter()
             .find(|step| step.id == producer)
-            .and_then(|step| completed_step_output(prior, step, output))
+            .and_then(|step| completed_step_output(source, step, output))
         else {
             return Ok(None);
         };
@@ -2900,24 +2907,33 @@ impl PendingLocalContinuation {
             .collect()
     }
 
-    /// The steps the prior attempt left neither succeeded nor inherited, together with
+    fn inheritance_attempt(&self) -> Option<&LocalAttemptV1> {
+        self.replay_inheritance()
+            .map(|(attempt, _)| attempt)
+            .or_else(|| self.state.attempts.last())
+    }
+
+    /// The steps the source attempt left neither succeeded nor inherited, together with
     /// started edge stages that the selected entry needs to rerun.
     fn unfinished_steps(&self) -> BTreeSet<String> {
-        self.state
-            .attempts
-            .last()
+        let mut unfinished: BTreeSet<_> = self
+            .inheritance_attempt()
             .into_iter()
-            .flat_map(|prior| &prior.progress.steps)
+            .flat_map(|attempt| &attempt.progress.steps)
             .filter(|step| {
                 !matches!(
                     step.state,
                     AttemptStepStateV1::Succeeded | AttemptStepStateV1::Inherited
                 )
             })
-            .map(|step| &step.id)
-            .chain(&self.restarted_stages)
-            .cloned()
-            .collect()
+            .map(|step| step.id.clone())
+            .collect();
+        if let Some((_, replayed)) = self.replay_inheritance() {
+            unfinished.extend(replayed.cloned());
+        } else {
+            unfinished.extend(self.restarted_stages.iter().cloned());
+        }
+        unfinished
     }
 
     /// Prepare the effective selection before admission. An invalid request still
@@ -2958,8 +2974,13 @@ impl PendingLocalContinuation {
         })
         .await
         .map_err(|_| LocalRunDirectoryError::StateWriteUnavailable)??;
-        self.edge_stage_start = Some(selection.start);
-        let fresh_child = selection.requested_uses_execution_root || selection.entry != *requested;
+        let moved = selection.entry != *requested;
+        self.edge_replay_entry = Some(StageReplayEntry {
+            start: selection.start,
+            boundary,
+            moved,
+        });
+        let fresh_child = selection.requested_uses_execution_root || moved;
         self.workspace_entry = WorkspaceEntry::Stages(vec![selection.entry]);
         self.restarted_stages = selection.restarted;
         Ok(fresh_child)
@@ -3011,11 +3032,18 @@ impl PendingLocalContinuation {
             .filter(|(_, id)| workflow.steps.contains_key(*id));
         let from = match contributing.next() {
             Some((index, first)) => {
-                self.edge_stage_start = Some(index);
+                let from = vec![first.to_owned()];
+                self.edge_replay_entry = Some(StageReplayEntry {
+                    start: index,
+                    boundary: self
+                        .visit_range(&from)
+                        .map_or(index, |range| range.boundary),
+                    moved: false,
+                });
                 self.restarted_stages.insert(first.to_owned());
                 self.restarted_stages
                     .extend(contributing.map(|(_, id)| id.to_owned()));
-                vec![first.to_owned()]
+                from
             }
             None if self.completed_attempt_has_workspace_finalizers()
                 || stage_walk::own_workspace_exit(workflow, &self.state)?.is_some() =>
@@ -3227,7 +3255,7 @@ impl PendingLocalContinuation {
         workflow: &ResolvedWorkflow,
         from: &[String],
     ) -> Result<super::continuation::Partition, Vec<super::continuation::AdmissionViolation>> {
-        let Some(prior) = self.state.attempts.last() else {
+        let Some(inheritance_attempt) = self.inheritance_attempt() else {
             return Err(vec![super::continuation::AdmissionViolation::InvalidFrom {
                 id: String::new(),
             }]);
@@ -3242,7 +3270,7 @@ impl PendingLocalContinuation {
                     .steps
                     .keys()
                     .filter(|id| {
-                        index.disposition(prior.attempt_number, id)
+                        index.disposition(inheritance_attempt.attempt_number, id)
                             == Some(InheritedDisposition::Succeeded)
                             && !super::continuation::definition_changed(
                                 workflow,
@@ -3268,7 +3296,7 @@ impl PendingLocalContinuation {
                 violations.dedup();
                 violations
             })?;
-        let states: BTreeMap<String, super::continuation::PriorState> = prior
+        let states: BTreeMap<String, super::continuation::PriorState> = inheritance_attempt
             .progress
             .steps
             .iter()
@@ -3284,7 +3312,7 @@ impl PendingLocalContinuation {
             .collect();
         let (effectively_skipped, disposition_failures) = effective_skipped_sources(
             &self.state,
-            prior.attempt_number,
+            inheritance_attempt.attempt_number,
             &partition.inherited,
             &states,
         );
@@ -3310,7 +3338,7 @@ impl PendingLocalContinuation {
             {
                 continue;
             }
-            let retained = prior
+            let retained = inheritance_attempt
                 .progress
                 .steps
                 .iter()
@@ -3431,6 +3459,9 @@ impl PendingLocalContinuation {
             .attempts
             .last()
             .ok_or(LocalRunDirectoryError::StateInvalid)?;
+        let inheritance_attempt = self
+            .inheritance_attempt()
+            .ok_or(LocalRunDirectoryError::StateInvalid)?;
         // The next attempt clears run.json's outcome before it binds the seed.
         let completed_edge_exit = if self.completed_child_replay
             && from.is_empty()
@@ -3531,7 +3562,7 @@ impl PendingLocalContinuation {
         let inherited_steps = inherited
             .iter()
             .map(|id| {
-                let step = prior
+                let step = inheritance_attempt
                     .progress
                     .steps
                     .iter()
@@ -3641,6 +3672,8 @@ impl PendingLocalContinuation {
             },
             reason: Some(reason),
             edge: edge.clone(),
+            inherited_from_attempt: (inheritance_attempt.attempt_number != prior.attempt_number)
+                .then_some(inheritance_attempt.attempt_number),
             rebuilt_workspaces: rebuilt,
             revalidated_steps: revalidated,
         };
@@ -3665,8 +3698,8 @@ impl PendingLocalContinuation {
                 .ok_or(LocalRunDirectoryError::StateInvalid)?;
             step.state = AttemptStepStateV1::Inherited;
             step.detail = Some(NodeDetail::Inherited(super::evidence::InheritedDetail {
-                prior_attempt_id: prior.attempt_id.clone(),
-                prior_attempt_number: prior.attempt_number,
+                prior_attempt_id: inheritance_attempt.attempt_id.clone(),
+                prior_attempt_number: inheritance_attempt.attempt_number,
                 prior_state: entry.prior_state,
                 definition_changed: entry.definition_changed,
             }));
@@ -3676,7 +3709,11 @@ impl PendingLocalContinuation {
                 .ok_or(LocalRunDirectoryError::StateInvalid)?;
             if original.state == AttemptStepStateV1::Succeeded {
                 for output in &mut outputs {
-                    output.set_producer(own_output_producer(prior, &step.id, output.name()));
+                    output.set_producer(own_output_producer(
+                        inheritance_attempt,
+                        &step.id,
+                        output.name(),
+                    ));
                 }
             }
             step.outputs = Some(outputs);
@@ -8428,18 +8465,27 @@ fn read_withdrawal_pending(
     ))
 }
 
+/// An earlier visit that supplies the restarted stage's control inputs during replay.
+#[derive(Clone, Debug)]
+pub struct ReplayControlSource {
+    attempt_number: u64,
+    step: String,
+}
+
 /// The control values an attempt of the run at `requested` starts with, read from the wait
 /// copies of the attempts before `attempt_number` and the run's controls. An imported attempt's
 /// copy is resolved by a control naming any run of the lineage: the run it was recorded under,
 /// copied with it, a successor that carried the wait and recorded the control, or this run. A
 /// `host` wait copy no control resolves was resolved by the host condition when the attempt
 /// after it records continuation reason `host`; `reason` is the continuation reason of attempt
-/// `attempt_number` while `state.json` does not record it yet.
+/// `attempt_number` while `state.json` does not record it yet. `pending_replay` names the
+/// original visit when that unrecorded attempt restarts an earlier stage.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AttemptControls {
     /// `wait` and `resume_item` from the attempt immediately before, when it entered a wait
     /// a control or recorded event resolved, so only the attempt that continues the wait reads its
     /// fields; `answers` from every resolved `answer` wait, the latest per `then` step.
+    /// A restarted stage reads its original visit's answers and wait fields.
     pub controls: super::step_runtime::ControlContext,
     /// The step a `control.retry` continues at and its `payload.agentProfiles`, the
     /// agent-profile replacement that step's child resolves with, from the latest earlier
@@ -8453,6 +8499,7 @@ pub fn attempt_controls(
     requested: &Path,
     attempt_number: u64,
     reason: Option<super::publication::ContinuationReasonV1>,
+    pending_replay: Option<&ReplayControlSource>,
 ) -> Result<AttemptControls, LocalRunDirectoryError> {
     let (normalized, root) = open_run_root(requested)?;
     let mut resolved = AttemptControls::default();
@@ -8473,24 +8520,35 @@ pub fn attempt_controls(
     for (_, wait, resolution) in &waits {
         resolved.record_answers(&wait.then, wait, resolution.as_ref());
     }
-    let changed_entry = state
+    let recorded = state
         .as_ref()
-        .and_then(|state| {
-            state
-                .attempts
-                .iter()
-                .find(|attempt| attempt.attempt_number == attempt_number)
-        })
-        .is_some_and(continuation_changed_entry);
-    resolved.continue_latest(&waits, attempt_number, changed_entry);
+        .and_then(|state| state.recorded_attempt(attempt_number));
+    let source_controls = |source| attempt_controls(requested, source, None, None);
+    resolved.continue_latest(
+        &waits,
+        attempt_number,
+        recorded.is_some_and(continuation_changed_entry),
+        state.as_ref(),
+        &source_controls,
+    )?;
+    resolved.replay_stage_controls(recorded, pending_replay, &source_controls)?;
     Ok(resolved)
+}
+
+/// The earlier attempt and the stage whose visit there the recorded `attempt` restarted.
+fn replayed_stage_source(attempt: &LocalAttemptV1) -> Option<(u64, &str)> {
+    attempt
+        .continuation
+        .as_ref()?
+        .control_replay_source(attempt.attempt_number.checked_sub(1)?)
+        .filter(|(source, _)| *source < attempt.attempt_number)
 }
 
 fn continuation_changed_entry(attempt: &LocalAttemptV1) -> bool {
     attempt
         .continuation
         .as_ref()
-        .is_some_and(|record| record.from_steps != record.request.from_steps)
+        .is_some_and(super::publication::ContinuationRecordV1::changed_entry)
 }
 
 /// Whether the latest attempt of `nested` entered a wait that replays a resolution from
@@ -8505,7 +8563,14 @@ pub fn replayed_nested_wait(
         return Ok(None);
     };
     let carried = read_carried_attempt_waits(root, None)?;
-    let (_, replay) = pair_nested_waits(&carried, &nested_handle, nested_record.attempts, prefix)?;
+    let state = read_optional_state(&nested_handle)?;
+    let (_, replay) = pair_nested_waits(
+        &carried,
+        &nested_handle,
+        state.as_ref(),
+        nested_record.attempts,
+        prefix,
+    )?;
     Ok(replay)
 }
 
@@ -8521,13 +8586,15 @@ impl AttemptControls {
     /// step is the latest the run itself was given. `reason` is the continuation reason of
     /// the root's attempt after its last recorded one, read for a carried copy that attempt
     /// continues while the root's `state.json` does not record it yet, as `attempt_controls`
-    /// reads it.
+    /// reads it. `pending_replay` describes the nested attempt's selected replay entry while
+    /// its own `state.json` does not record that attempt.
     pub fn nested(
         root: &Path,
         nested: &Path,
         attempt_number: u64,
         prefix: &[Value],
         reason: Option<super::publication::ContinuationReasonV1>,
+        pending_replay: Option<&ReplayControlSource>,
     ) -> Result<Self, LocalRunDirectoryError> {
         let carried = read_carried_attempt_waits(root, reason)?;
         let mut resolved = Self::default();
@@ -8539,9 +8606,11 @@ impl AttemptControls {
             }
         }
         let (_, nested_handle) = open_run_root(nested)?;
+        let state = read_optional_state(&nested_handle)?;
         let (waits, _) = pair_nested_waits(
             &carried,
             &nested_handle,
+            state.as_ref(),
             attempt_number.saturating_sub(1),
             prefix,
         )?;
@@ -8550,8 +8619,43 @@ impl AttemptControls {
         for (_, wait, resolution) in &waits {
             resolved.record_answers(&wait.then, wait, resolution.as_ref());
         }
-        resolved.continue_latest(&waits, attempt_number, false);
+        let source_controls = |source| Self::nested(root, nested, source, prefix, None, None);
+        resolved.continue_latest(
+            &waits,
+            attempt_number,
+            false,
+            state.as_ref(),
+            &source_controls,
+        )?;
+        let recorded = state
+            .as_ref()
+            .and_then(|state| state.recorded_attempt(attempt_number));
+        resolved.replay_stage_controls(recorded, pending_replay, &source_controls)?;
         Ok(resolved)
+    }
+
+    /// Replace just the restarted stage's mapped controls. A recorded continuation names
+    /// the visit it used, and a continuation about to begin supplies its selection.
+    fn replay_stage_controls(
+        &mut self,
+        recorded: Option<&LocalAttemptV1>,
+        pending_replay: Option<&ReplayControlSource>,
+        source_controls: &impl Fn(u64) -> Result<Self, LocalRunDirectoryError>,
+    ) -> Result<(), LocalRunDirectoryError> {
+        let replay = match recorded {
+            Some(attempt) => replayed_stage_source(attempt),
+            None => pending_replay.map(|replay| (replay.attempt_number, replay.step.as_str())),
+        };
+        if let Some((attempt_number, step)) = replay {
+            let mut source = source_controls(attempt_number)?.controls;
+            self.controls.answers.remove(step);
+            self.controls
+                .answers
+                .extend(source.answers.remove_entry(step));
+            self.controls.wait.remove(step);
+            self.controls.wait.extend(source.wait.remove_entry(step));
+        }
+        Ok(())
     }
 
     /// Keeps the answers of `wait` for `step` when `resolution` is the `control.answer` that
@@ -8580,14 +8684,18 @@ impl AttemptControls {
     /// it, if anything: the agent-profile replacement of a `control.retry`, of which the host
     /// condition carries none, and, for the attempt `attempt_number` immediately after it, the
     /// `wait.<field>` values `continued_wait_fields` derives and the element it resumes at.
+    /// `state` records which attempts restarted a stage from an earlier visit, and
+    /// `source_controls` gives the control values of the attempt that ran such a visit.
     fn continue_latest(
         &mut self,
         waits: &[ResolvedAttemptWait],
         attempt_number: u64,
         changed_entry: bool,
-    ) {
+        state: Option<&LocalRunStateV2>,
+        source_controls: &impl Fn(u64) -> Result<Self, LocalRunDirectoryError>,
+    ) -> Result<(), LocalRunDirectoryError> {
         let Some((number, wait, Some(resolution))) = waits.last() else {
-            return;
+            return Ok(());
         };
         let target = continued_step(wait, resolution).to_owned();
         if let WaitResolution::Control(control) = resolution
@@ -8605,7 +8713,7 @@ impl AttemptControls {
         let replays_retry = matches!(resolution, WaitResolution::Control(_))
             && retried_in_place(wait, resolution, &target);
         if number + 1 != attempt_number || (changed_entry && !replays_retry) {
-            return;
+            return Ok(());
         }
         if wait.kind == WaitKind::Credential && replays_retry {
             self.retried_credential_step = Some(target.clone());
@@ -8616,7 +8724,22 @@ impl AttemptControls {
         {
             self.controls.resume_item = Some((target.clone(), item));
         }
-        self.controls.wait = Some((target, continued_wait_fields(waits)));
+        let (restarted_from, retried) = continued_wait_fields(waits, |entered, step| {
+            replayed_stage_source(state?.recorded_attempt(entered)?)
+                .filter(|(_, restarted)| *restarted == step)
+                .map(|(source, _)| source)
+        });
+        let mut fields = match restarted_from {
+            Some(source) => source_controls(source)?
+                .controls
+                .wait
+                .remove(&target)
+                .unwrap_or_default(),
+            None => BTreeMap::new(),
+        };
+        fields.extend(retried);
+        self.controls.wait.insert(target, fields);
+        Ok(())
     }
 }
 
@@ -8714,6 +8837,7 @@ fn read_carried_attempt_waits(
 fn pair_nested_waits(
     carried: &CarriedAttemptWaits,
     nested: &OwnedFd,
+    state: Option<&LocalRunStateV2>,
     through_attempt: u64,
     prefix: &[Value],
 ) -> Result<(Vec<ResolvedAttemptWait>, Option<ContinuationReasonV1>), LocalRunDirectoryError> {
@@ -8743,11 +8867,7 @@ fn pair_nested_waits(
         },
         Replay,
     }
-    let state = read_optional_state(nested)?;
-    let recorded = |number: u64| {
-        let index = usize::try_from(number.checked_sub(1)?).ok()?;
-        state.as_ref()?.attempts.get(index)
-    };
+    let recorded = |number| state?.recorded_attempt(number);
     let mut paired = BTreeMap::new();
     let mut waits = Vec::new();
     let mut replay = None;
@@ -8874,11 +8994,18 @@ fn retried_in_place(wait: &WaitRecord, resolution: &WaitResolution, step: &str) 
 /// attempt immediately before it, resolved and continuing at the same step, and so on back; a
 /// retried step thus keeps the fields of the control that first started it, under each retry's
 /// own, through successive retries. Any other wait or control keeps nothing
-/// earlier.
-fn continued_wait_fields(waits: &[ResolvedAttemptWait]) -> BTreeMap<String, String> {
+/// earlier. An attempt that entered a retried wait at the stage it restarted from an earlier
+/// visit started that stage with the visit's fields, which no wait copy before it holds:
+/// `replay_source` names the attempt that ran the visit, the search ends there, and the caller
+/// lays the returned fields over the ones that attempt gave the step.
+fn continued_wait_fields(
+    waits: &[ResolvedAttemptWait],
+    replay_source: impl Fn(u64, &str) -> Option<u64>,
+) -> (Option<u64>, BTreeMap<String, String>) {
     let mut layers = Vec::new();
     let mut entries = waits.iter().rev().peekable();
     let mut target = None;
+    let mut restarted_from = None;
     while let Some((number, wait, Some(resolution))) = entries.next() {
         let step = continued_step(wait, resolution);
         if target.is_some_and(|target| target != step) {
@@ -8886,7 +9013,11 @@ fn continued_wait_fields(waits: &[ResolvedAttemptWait]) -> BTreeMap<String, Stri
         }
         target = Some(step);
         layers.push(resolution);
-        if !retried_in_place(wait, resolution, step)
+        if !retried_in_place(wait, resolution, step) {
+            break;
+        }
+        restarted_from = replay_source(*number, step);
+        if restarted_from.is_some()
             || entries
                 .peek()
                 .is_none_or(|(previous, _, _)| previous.checked_add(1) != Some(*number))
@@ -8898,7 +9029,7 @@ fn continued_wait_fields(waits: &[ResolvedAttemptWait]) -> BTreeMap<String, Stri
     for resolution in layers.into_iter().rev() {
         fields.extend(resolution.fields());
     }
-    fields
+    (restarted_from, fields)
 }
 
 /// The resolutions a handover can replay for an equivalent root wait.
@@ -8958,10 +9089,7 @@ fn resolved_attempt_waits(
 ) -> Result<ResolvedRootWaits, LocalRunDirectoryError> {
     let controls = super::wait::read_controls(normalized)?;
     let deliveries = super::wait::read_run_events(normalized)?;
-    let recorded = |number: u64| {
-        let index = usize::try_from(number.checked_sub(1)?).ok()?;
-        state?.attempts.get(index)
-    };
+    let recorded = |number: u64| state?.recorded_attempt(number);
     let imported = |number: u64| recorded(number).is_some_and(|attempt| attempt.imported.is_some());
     // The continuation reason of attempt `number`: recorded, or the caller's for the attempt
     // not yet begun.
@@ -10307,7 +10435,7 @@ fn acquire_local_continuation_inner(
             source_revision,
             workspace_entry: WorkspaceEntry::Retained(available),
             supplied_workspace: false,
-            edge_stage_start: None,
+            edge_replay_entry: None,
             restarted_stages: BTreeSet::new(),
             completed_child_replay,
             visit_entry: VisitEntry::default(),
@@ -13856,6 +13984,10 @@ fn validate_attempt_continuation(
     {
         return Err(LocalRunDirectoryError::AttemptContinuationInvalid);
     }
+    let inheritance_source = continuation
+        .inheritance_source_attempt_number(prior.attempt_number)
+        .and_then(|number| state_index.attempt(number))
+        .ok_or(LocalRunDirectoryError::AttemptContinuationInvalid)?;
     for step in inherited {
         let Some(NodeDetail::Inherited(detail)) = &step.detail else {
             return Err(LocalRunDirectoryError::AttemptInheritedStepInvalid);
@@ -13863,10 +13995,10 @@ fn validate_attempt_continuation(
         let disposition = state_index
             .disposition(attempt.attempt_number, &step.id)
             .ok_or(LocalRunDirectoryError::AttemptInheritedStepInvalid)?;
-        let prior_step = state_index
-            .step(prior.attempt_number, &step.id)
+        let source_step = state_index
+            .step(inheritance_source.attempt_number, &step.id)
             .ok_or(LocalRunDirectoryError::AttemptInheritedStepInvalid)?;
-        let prior_state = match prior_step.state {
+        let source_state = match source_step.state {
             AttemptStepStateV1::Succeeded => super::evidence::InheritedPriorState::Succeeded,
             AttemptStepStateV1::Skipped => super::evidence::InheritedPriorState::Skipped,
             AttemptStepStateV1::Inherited => super::evidence::InheritedPriorState::Inherited,
@@ -13886,13 +14018,13 @@ fn validate_attempt_continuation(
             .outputs
             .as_deref()
             .ok_or(LocalRunDirectoryError::AttemptInheritedStepInvalid)?;
-        let prior_outputs = prior_step
+        let source_outputs = source_step
             .outputs
             .as_deref()
             .ok_or(LocalRunDirectoryError::AttemptInheritedStepInvalid)?;
-        if detail.prior_attempt_id != prior.attempt_id
-            || detail.prior_attempt_number != prior.attempt_number
-            || detail.prior_state != prior_state
+        if detail.prior_attempt_id != inheritance_source.attempt_id
+            || detail.prior_attempt_number != inheritance_source.attempt_number
+            || detail.prior_state != source_state
             || !super::result_metadata::matches_partition_inheritance(
                 continuation,
                 &step.id,
@@ -13900,21 +14032,21 @@ fn validate_attempt_continuation(
             )
             || (continuation.revalidated_steps.contains(&step.id)
                 && disposition != InheritedDisposition::Succeeded)
-            || outputs.len() != prior_outputs.len()
+            || outputs.len() != source_outputs.len()
             || (disposition == InheritedDisposition::Skipped && !outputs.is_empty())
         {
             return Err(LocalRunDirectoryError::AttemptInheritedStepInvalid);
         }
         for output in outputs {
-            let prior_output = prior_outputs
+            let source_output = source_outputs
                 .iter()
                 .find(|candidate| candidate.name() == output.name())
                 .ok_or(LocalRunDirectoryError::AttemptInheritedOutputInvalid)?;
-            let expected_producer = match prior_step.state {
+            let expected_producer = match source_step.state {
                 AttemptStepStateV1::Succeeded => {
-                    own_output_producer(prior, &step.id, output.name())
+                    own_output_producer(inheritance_source, &step.id, output.name())
                 }
-                AttemptStepStateV1::Inherited => prior_output
+                AttemptStepStateV1::Inherited => source_output
                     .producer()
                     .cloned()
                     .ok_or(LocalRunDirectoryError::AttemptInheritedOutputInvalid)?,
@@ -13932,7 +14064,7 @@ fn validate_attempt_continuation(
                 }
             };
             if output.producer() != Some(&expected_producer)
-                || !retained_output_payload_matches(prior_output, output, &expected_producer)
+                || !retained_output_payload_matches(source_output, output, &expected_producer)
             {
                 return Err(LocalRunDirectoryError::AttemptInheritedOutputInvalid);
             }

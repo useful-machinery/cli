@@ -2120,6 +2120,10 @@
           "edge": {
             "$ref": "#/$defs/ContinuationEdge"
           },
+          "inheritedFromAttempt": {
+            "type": "integer",
+            "minimum": 1
+          },
           "rebuiltWorkspaces": {
             "type": "array",
             "minItems": 1,

@@ -4830,6 +4830,418 @@ steps:
     }
 }
 
+// SC-HANDOVER-17
+#[test]
+fn handover_replays_a_reopening_from_the_visit_it_followed() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, OBSERVATIONS]
+outcomes: [landed, failed]
+steps:
+  work:
+    kind: workflow
+    workflow: work.yaml
+    on:
+      blocked: {wait: answer, then: capture}
+      ready: exit.landed
+      failed: {wait: repair, then: work}
+  capture:
+    kind: workflow
+    workflow: capture.yaml
+    inputs: {answers: {ref: controls.answers}}
+    on: {succeeded: open, failed: exit.failed}
+  open:
+    kind: workflow
+    workflow: open.yaml
+    inputs:
+      checkpoint: {ref: outputs.work.checkpoint}
+      answers: {ref: outputs.capture.answers}
+    on: {succeeded: work, failed: exit.failed}
+"#,
+    );
+    write_reopening_work(&bundle);
+    bundle.write_source(
+        "capture.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+inputs: {answers: {kind: json, optional: true}}
+steps:
+  save:
+    kind: cmd
+    workspace: none
+    inputs: {answers: {ref: inputs.answers}}
+    command: {argv: [sh, -ec, 'echo capture >> "$COUNTER"; cp "$USEFUL_STEP_INPUTS/values/answers" answers']}
+    outputs: {answers: {kind: json, from: path, path: answers, schema: answers.schema.json}}
+exports:
+  answers: {ref: outputs.save.answers}
+"#,
+    );
+    bundle.write_source(
+        "answers.schema.json",
+        r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"#,
+    );
+    bundle.write_source(
+        "open.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [COUNTER, OBSERVATIONS]
+inputs:
+  checkpoint: {kind: text}
+  answers: {kind: json}
+steps:
+  reopen:
+    kind: cmd
+    workspace: new
+    inputs:
+      checkpoint: {ref: inputs.checkpoint}
+      answers: {ref: inputs.answers}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo open >> "$COUNTER"
+          cp "$USEFUL_STEP_INPUTS/values/checkpoint" "$OBSERVATIONS/seen-checkpoint"
+          cp "$USEFUL_STEP_INPUTS/values/answers" "$OBSERVATIONS/seen-answers"
+          touch workspace-ready
+"#,
+    );
+
+    let root = bundle.execution_root().parent().unwrap();
+    let counter = root.join("calls");
+    let checkpoint = root.join("seen-checkpoint");
+    let answers = root.join("seen-answers");
+    let (output, other, id) =
+        retry_reopening(&bundle, &["seen-checkpoint", "seen-answers"], "retry");
+    let replayed = chained(&output);
+    assert_eq!(replayed[0]["attemptNumber"], 4);
+    assert!(
+        step_states(&replayed[0]["result"])
+            .iter()
+            .any(|(step, state)| step == "open" && state == "succeeded"),
+        "{}",
+        replayed[0]
+    );
+    assert_eq!(
+        fs::read_to_string(checkpoint).unwrap(),
+        "initial-checkpoint"
+    );
+    assert_eq!(read_json(&answers), serde_json::json!({"1": "keep it"}));
+    assert_eq!(
+        fs::read_to_string(counter).unwrap(),
+        "capture\nopen\nopen\n"
+    );
+    let partition = &partition_event(&output)["continuation"];
+    assert_eq!(partition["fromSteps"], serde_json::json!(["open"]));
+    let inherited = partition["inheritedSteps"].as_array().unwrap();
+    for step in ["work", "capture"] {
+        assert!(
+            inherited.iter().any(|entry| entry["id"] == step),
+            "{partition}"
+        );
+    }
+    assert_eq!(partition["inheritedFromAttempt"], 2);
+    let shown = success(run(&other, &["show", &id]));
+    assert_eq!(shown["record"]["outcome"], "landed");
+}
+
+/// `open` maps the checkpoint, `controls.answers` and `wait.text`, and fails while `PHASE` is
+/// `reopen-fails`, before it records what it read.
+fn reopening_with_controls() -> TreeBundle {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, OBSERVATIONS]
+outcomes: [landed, failed]
+steps:
+  work:
+    kind: workflow
+    workflow: work.yaml
+    on:
+      blocked: {wait: answer, then: open}
+      ready: exit.landed
+      failed: {wait: repair, then: work}
+  open:
+    kind: workflow
+    workflow: open.yaml
+    inputs:
+      checkpoint: {ref: outputs.work.checkpoint}
+      answers: {ref: controls.answers}
+      note: {ref: wait.text}
+    on:
+      succeeded: work
+      failed: {wait: repair, then: open}
+"#,
+    );
+    write_reopening_work(&bundle);
+    write_reopening_with_controls_child(&bundle);
+    bundle
+}
+
+fn write_reopening_with_controls_child(bundle: &TreeBundle) {
+    bundle.write_source(
+        "open.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, OBSERVATIONS]
+inputs:
+  checkpoint: {kind: text}
+  answers: {kind: json, optional: true}
+  note: {kind: text, optional: true}
+steps:
+  reopen:
+    kind: cmd
+    workspace: new
+    inputs:
+      checkpoint: {ref: inputs.checkpoint}
+      answers: {ref: inputs.answers}
+      note: {ref: inputs.note}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$PHASE" != reopen-fails
+          echo open >> "$COUNTER"
+          cp "$USEFUL_STEP_INPUTS/values/checkpoint" "$OBSERVATIONS/seen-checkpoint"
+          cp "$USEFUL_STEP_INPUTS/values/answers" "$OBSERVATIONS/seen-answers"
+          cp "$USEFUL_STEP_INPUTS/values/note" "$OBSERVATIONS/seen-note"
+          touch workspace-ready
+"#,
+    );
+}
+
+/// The run of `reopening_with_controls` at `home` landed, and the latest `open`, its second
+/// to finish, read the first checkpoint and the answer and text recorded before its first visit.
+fn assert_reopened_with_recorded_controls(bundle: &TreeBundle, home: &Path, id: &str) {
+    let root = bundle.execution_root().parent().unwrap();
+    let shown = success(run(home, &["show", id]));
+    assert_eq!(shown["record"]["outcome"], "landed");
+    assert_eq!(
+        fs::read_to_string(root.join("seen-checkpoint")).unwrap(),
+        "initial-checkpoint"
+    );
+    assert_eq!(
+        read_json(&root.join("seen-answers")),
+        serde_json::json!({"1": "keep it"})
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("seen-note")).unwrap(),
+        "keep it"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "open\nopen\n"
+    );
+}
+
+const REOPENING_CONTROL_OBSERVATIONS: [&str; 3] = ["seen-checkpoint", "seen-answers", "seen-note"];
+
+// SC-HANDOVER-18
+#[test]
+fn handover_replays_a_reopening_with_the_controls_it_read() {
+    let bundle = reopening_with_controls();
+    let (output, other, id) = retry_reopening(&bundle, &REOPENING_CONTROL_OBSERVATIONS, "retry");
+    chained(&output);
+    assert_reopened_with_recorded_controls(&bundle, &other, &id);
+    let partition = &partition_event(&output)["continuation"];
+    assert_eq!(partition["fromSteps"], serde_json::json!(["open"]));
+    assert_eq!(partition["inheritedFromAttempt"], 2);
+}
+
+/// A replayed stage that fails and is retried in place keeps the `wait.<field>` values the
+/// replay gave it, as any retried step keeps the ones it started with.
+#[test]
+fn retry_keeps_the_controls_a_replayed_reopening_read() {
+    let bundle = reopening_with_controls();
+    let root = bundle.execution_root().parent().unwrap();
+    let (output, other, id) =
+        retry_reopening(&bundle, &REOPENING_CONTROL_OBSERVATIONS, "reopen-fails");
+    let replayed = chained(&output);
+    assert_eq!(replayed[0]["attemptNumber"], 4);
+    assert_eq!(replayed[0]["wait"]["kind"], "repair");
+    assert_eq!(replayed[0]["wait"]["step"], serde_json::json!(["open"]));
+
+    let mut retry = run_command(&other, &["retry", &id]);
+    retry
+        .env("PHASE", "retry")
+        .env("COUNTER", root.join("calls"))
+        .env("OBSERVATIONS", root);
+    chained(&signed_out(retry));
+    assert_reopened_with_recorded_controls(&bundle, &other, &id);
+}
+
+/// The stage a handover restarts keeps the `wait.<field>` values and answers its visit
+/// received when that visit and the stage that then failed ran in the same attempt, so no
+/// earlier attempt supplies them.
+#[test]
+fn handover_replays_a_reopening_of_the_failed_attempt_with_its_controls() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, OBSERVATIONS]
+outcomes: [landed, failed]
+steps:
+  work:
+    kind: workflow
+    workflow: work.yaml
+    on:
+      blocked: {wait: answer, then: open}
+      ready: exit.landed
+      failed: exit.failed
+  open:
+    kind: workflow
+    workflow: open.yaml
+    inputs:
+      checkpoint: {ref: outputs.work.checkpoint}
+      answers: {ref: controls.answers}
+      note: {ref: wait.text}
+    on:
+      succeeded: finish
+      failed: exit.failed
+  finish:
+    kind: workflow
+    workflow: finish.yaml
+    on:
+      ready: exit.landed
+      failed: {wait: repair, then: finish}
+"#,
+    );
+    write_reopening_work(&bundle);
+    write_reopening_with_controls_child(&bundle);
+    bundle.write_source(
+        "finish.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [ready, failed]
+outcome: {from: outputs.decide.verdict, onFailure: failed}
+steps:
+  decide:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test "$PHASE" = retry; test -f workspace-ready; printf ready > verdict']}
+    outputs: {verdict: {kind: text, from: path, path: verdict}}
+"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let execute = |mut command: Command, phase: &str| {
+        command
+            .env("PHASE", phase)
+            .env("COUNTER", root.join("calls"))
+            .env("OBSERVATIONS", root);
+        signed_out(command)
+    };
+    let waiting = completed(&execute(path_command(&bundle, &home), "initial"));
+    assert_eq!(waiting["wait"]["kind"], "answer");
+    let id = id(&waiting);
+    success(run(
+        &home,
+        &["answer", id, "--text", "keep it", "--record-only"],
+    ));
+    let resumed = chained(&execute(run_command(&home, &["resume", id]), "fail"));
+    assert_eq!(resumed[0]["attemptNumber"], 2);
+    assert_eq!(resumed[0]["wait"]["kind"], "repair");
+    assert_eq!(resumed[0]["wait"]["step"], serde_json::json!(["finish"]));
+    for observation in REOPENING_CONTROL_OBSERVATIONS {
+        fs::remove_file(root.join(observation)).unwrap();
+    }
+
+    let (other, new) = move_run(&bundle, &home, id);
+    let retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    let output = execute(retry, "retry");
+    chained(&output);
+    assert_reopened_with_recorded_controls(&bundle, &other, id);
+    let partition = &partition_event(&output)["continuation"];
+    assert_eq!(partition["fromSteps"], serde_json::json!(["open"]));
+    assert!(partition.get("inheritedFromAttempt").is_none());
+}
+
+/// Runs the reopening tree until `work` waits for repair after `open` ran once, removes what
+/// `open` left in `observations`, moves the run and retries it as a handover with `PHASE` set
+/// to `phase`.
+fn retry_reopening(
+    bundle: &TreeBundle,
+    observations: &[&str],
+    phase: &str,
+) -> (Output, PathBuf, String) {
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let counter = root.join("calls");
+    let execute = |mut command: Command, phase: &str| {
+        command
+            .env("PHASE", phase)
+            .env("COUNTER", &counter)
+            .env("OBSERVATIONS", root);
+        signed_out(command)
+    };
+    let waiting = completed(&execute(path_command(bundle, &home), "initial"));
+    assert_eq!(waiting["wait"]["kind"], "answer");
+    let id = id(&waiting);
+    success(run(
+        &home,
+        &["answer", id, "--text", "keep it", "--record-only"],
+    ));
+    let resumed = chained(&execute(run_command(&home, &["resume", id]), "fail"));
+    assert_eq!(resumed[0]["attemptNumber"], 2);
+    assert_eq!(resumed[1]["attemptNumber"], 3);
+    assert_eq!(resumed[1]["wait"]["kind"], "repair");
+    assert_eq!(resumed[1]["wait"]["step"], serde_json::json!(["work"]));
+    for observation in observations {
+        fs::remove_file(root.join(observation)).unwrap();
+    }
+
+    let (other, new) = move_run(bundle, &home, id);
+    let retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    (execute(retry, phase), other, id.to_owned())
+}
+
+fn write_reopening_work(bundle: &TreeBundle) {
+    bundle.write_source(
+        "work.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+outcomes: [blocked, ready, failed]
+outcome: {from: outputs.decide.verdict, onFailure: failed}
+steps:
+  decide:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          case "$PHASE" in
+            initial) printf blocked > verdict ;;
+            fail) exit 1 ;;
+            retry) test -f workspace-ready; printf ready > verdict ;;
+          esac
+          printf '%s-checkpoint' "$PHASE" > checkpoint
+          printf '1. keep the cache?' > questions
+    outputs:
+      verdict: {kind: text, from: path, path: verdict}
+      checkpoint: {kind: text, from: path, path: checkpoint}
+      questions: {kind: text, from: path, path: questions}
+exports:
+  checkpoint: {ref: outputs.decide.checkpoint}
+  questions: {ref: outputs.decide.questions}
+"#,
+    );
+}
+
 // SC-HANDOVER-15
 #[test]
 fn continuation_counts_actual_finalizer_writes() {

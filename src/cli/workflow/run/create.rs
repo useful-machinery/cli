@@ -1904,8 +1904,15 @@ async fn execute_attempt_phases(
                     run_directory: root,
                     path,
                     ..
-                }) => AttemptControls::nested(&root, &run_directory, attempt_number, &path, reason),
-                None => attempt_controls(&run_directory, attempt_number, reason),
+                }) => AttemptControls::nested(
+                    &root,
+                    &run_directory,
+                    attempt_number,
+                    &path,
+                    reason,
+                    None,
+                ),
+                None => attempt_controls(&run_directory, attempt_number, reason, None),
             }
             .map_err(anyhow::Error::new)
         })

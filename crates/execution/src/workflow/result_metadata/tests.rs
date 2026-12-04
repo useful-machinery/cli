@@ -352,6 +352,35 @@ fn inherited_result_metadata_validates_producers_and_workspace_comparison() {
 }
 
 #[test]
+fn continuation_result_binds_inheritance_to_the_named_earlier_attempt() {
+    let mut result: WorkflowResultV1 =
+        serde_json::from_value(continuation_result_fixture()).unwrap();
+    result.attempt_number = 3;
+    result.continuation.as_mut().unwrap().inherited_from_attempt = Some(1);
+    assert_eq!(validate_with_invariant(&result), Ok(()));
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["continuation"]["inheritedFromAttempt"],
+        1
+    );
+
+    let Some(NodeDetail::Inherited(detail)) = &mut result.steps[0].detail else {
+        panic!("fixture must contain inherited detail");
+    };
+    detail.prior_attempt_number = 2;
+    result
+        .output_producers
+        .get_mut("produce")
+        .unwrap()
+        .get_mut("message")
+        .unwrap()
+        .attempt_number = 2;
+    assert_eq!(
+        validate_with_invariant(&result),
+        Err(RunResultInvariant::Continuation)
+    );
+}
+
+#[test]
 fn revalidated_steps_have_unique_identifiers_disjoint_from_the_other_lists() {
     let mut record = continuation_result_fixture()["continuation"].clone();
     for (ids, valid) in [

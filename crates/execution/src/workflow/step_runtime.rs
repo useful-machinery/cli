@@ -747,12 +747,11 @@ impl ChildRunDispatcher for NoChildRunDispatcher {
 
 const CHILD_RUNS_DISABLED: &str = "workflow_step_unsupported";
 
-/// The control values a `workflow` step's inputs may map: `wait`, the step the resolved
-/// wait continues at and the string fields of the resolving control's payload, and
-/// `answers`, each step's latest recorded answers.
+/// The control values a `workflow` step's inputs may map, by step: the string fields of a
+/// wait's resolution and the recorded answers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ControlContext {
-    pub wait: Option<(String, BTreeMap<String, String>)>,
+    pub wait: BTreeMap<String, BTreeMap<String, String>>,
     pub answers: BTreeMap<String, Arc<serde_json::Value>>,
     /// The step and one-based element a continuation at the waiting step resumes a fan-out
     /// at: the element the resolved wait recorded in its `step`.
@@ -5189,9 +5188,8 @@ fn resolve_child_inputs(
         let value = match (&input.reference.source, &action_inputs[name]) {
             (ResolvedValueSource::Item { .. }, _) => continue,
             (ResolvedValueSource::Wait(field), ActionInput::Unavailable) => controls
-                .and_then(|controls| controls.wait.as_ref())
-                .filter(|(waiting, _)| waiting == step)
-                .and_then(|(_, payload)| payload.get(field))
+                .and_then(|controls| controls.wait.get(step))
+                .and_then(|payload| payload.get(field))
                 .map(|text| ChildInputValue::Text(Arc::from(text.as_str()))),
             (ResolvedValueSource::ControlsAnswers, ActionInput::Unavailable) => controls
                 .and_then(|controls| controls.answers.get(step))

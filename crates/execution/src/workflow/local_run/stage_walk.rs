@@ -41,6 +41,14 @@ pub(super) struct VisitRange {
     keep: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StageReplayEntry {
+    pub(super) start: usize,
+    pub(super) boundary: usize,
+    /// The entry is a recorded visit of a stage other than the requested one.
+    pub(super) moved: bool,
+}
+
 impl StageWalk {
     pub(super) fn for_workflow(workflow: &ResolvedWorkflow) -> Option<Self> {
         matches!(
@@ -476,7 +484,7 @@ impl PendingLocalContinuation {
     ) -> Result<Option<PathBuf>, LocalRunDirectoryError> {
         let tree = self.tree_copy().map(|(path, _)| path);
         if (incoming != self.prior_execution_root() && !retain_workspace)
-            || self.edge_stage_start.is_some()
+            || self.edge_replay_entry.is_some()
         {
             return Ok(Some(incoming.to_owned()));
         }
@@ -639,8 +647,7 @@ impl StageVisit {
     }
 
     fn attempt_in<'a>(&self, state: &'a LocalRunStateV2) -> Option<&'a LocalAttemptV1> {
-        let index = usize::try_from(self.attempt.checked_sub(1)?).ok()?;
-        state.attempts.get(index)
+        state.recorded_attempt(self.attempt)
     }
 
     fn children(
@@ -807,7 +814,11 @@ impl PendingLocalContinuation {
                     .writer_changed_at(workflow, visit.attempt, &visit.step)
                 && visit.used_execution_root(&self.normalized, &mut budget, false, Some(root))?
             {
-                self.edge_stage_start = Some(index);
+                self.edge_replay_entry = Some(StageReplayEntry {
+                    start: index,
+                    boundary: range.boundary,
+                    moved: visit.step != *requested,
+                });
                 // A removed contributor identifies the invalid historical entry, but
                 // cannot be scheduled. The shared entry check sends it through handover.
                 if !workflow.definition.steps.contains_key(&visit.step) {
@@ -845,10 +856,48 @@ impl PendingLocalContinuation {
         };
         Some(walk.range(
             requested,
-            self.edge_stage_start,
+            self.edge_replay_entry.map(|entry| entry.start),
             self.visit_entry,
             self.completed_child_replay,
         ))
+    }
+
+    /// The recorded visit the replay entry restarts, and the attempt that ran it.
+    fn restarted_visit(&self) -> Option<(StageReplayEntry, &StageVisit, &LocalAttemptV1)> {
+        let entry = self.edge_replay_entry?;
+        let walk = self.state.stage_walk.as_ref()?;
+        let visit = walk.visits.get(entry.start..entry.boundary)?.first()?;
+        Some((entry, visit, visit.attempt_in(&self.state)?))
+    }
+
+    /// A replay can move into an earlier attempt. That visit's attempt supplies the
+    /// inherited results, and its visits from the replay entry onward must run again.
+    pub(super) fn replay_inheritance(
+        &self,
+    ) -> Option<(&LocalAttemptV1, impl Iterator<Item = &String>)> {
+        let (entry, _, attempt) = self.restarted_visit()?;
+        if attempt.attempt_number >= self.state.current_attempt_number {
+            return None;
+        }
+        let replayed = self.state.stage_walk.as_ref()?.visits[entry.start..]
+            .iter()
+            .filter(move |visit| visit.attempt == attempt.attempt_number)
+            .map(|visit| &visit.step);
+        Some((attempt, replayed))
+    }
+
+    /// The recorded visit supplying the restarted stage's control inputs: one an earlier
+    /// attempt ran, or one the latest attempt ran when the entry moved back to it from the
+    /// requested stage. The attempt's continuation record then says the same, by
+    /// `ContinuationRecordV1::control_replay_source`.
+    pub fn replay_control_source(&self) -> Option<ReplayControlSource> {
+        let (entry, visit, attempt) = self.restarted_visit()?;
+        (entry.moved || attempt.attempt_number < self.state.current_attempt_number).then(|| {
+            ReplayControlSource {
+                attempt_number: attempt.attempt_number,
+                step: visit.step.clone(),
+            }
+        })
     }
 
     pub(super) fn continued_walk(
@@ -860,7 +909,7 @@ impl PendingLocalContinuation {
         if let Some(recorded) = &self.state.stage_walk {
             walk.clone_from(recorded);
         }
-        if (self.visit_entry != VisitEntry::Chained || self.edge_stage_start.is_some())
+        if (self.visit_entry != VisitEntry::Chained || self.edge_replay_entry.is_some())
             && let Some(range) = self.visit_range(from)
         {
             walk.cursor = range.start;

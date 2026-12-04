@@ -19,11 +19,11 @@ use useful_execution::{
     AdmittedWorkflow, AttemptControls, CancellationSource, ChildRunDirectory, ChildRunRequest,
     ContinuationDefinitionMode, ContinuationEdgeV1, ContinuationReasonV1, ControlContext,
     FailedAttemptRestart, LocalAttemptOwner, LocalContinuationOpen, LocalRetryRejection,
-    LocalRunDirectoryError, PendingLocalContinuation, ResolutionFailure, ResolvedWorkflow,
-    RunState, TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild, WaitKind, WaitRecord,
-    WorkflowRunPresentationResult, acquire_local_continuation, attempt_controls,
-    completed_inputs_match, dispatched_child_run, latest_attempt_failed, resolve_workflow_file,
-    resolve_workflow_file_with_agent_profiles, wait_child,
+    LocalRunDirectoryError, PendingLocalContinuation, ReplayControlSource, ResolutionFailure,
+    ResolvedWorkflow, RunState, TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild,
+    WaitKind, WaitRecord, WorkflowRunPresentationResult, acquire_local_continuation,
+    attempt_controls, completed_inputs_match, dispatched_child_run, latest_attempt_failed,
+    resolve_workflow_file, resolve_workflow_file_with_agent_profiles, wait_child,
 };
 
 use super::create::{
@@ -134,6 +134,7 @@ impl AdoptedWorkspace {
             parent.run_directory(),
             parent.prior_attempt_number().saturating_add(1),
             Some(self.reason),
+            parent.replay_control_source().as_ref(),
         )
         .map_err(Unprepared::Diagnosed)?
         .controls;
@@ -227,6 +228,7 @@ pub(super) async fn prepare_adopted_workspace(
         parent_directory: parent.run_directory().to_owned(),
         root: None,
         next_attempt: parent.prior_attempt_number().saturating_add(1),
+        replay_control_source: parent.replay_control_source(),
         reason,
         parent_run: record.id,
         step: step.clone(),
@@ -287,6 +289,7 @@ struct Expected {
     /// For a nested parent, the root whose controls it reads.
     root: Option<NestedRoot>,
     next_attempt: u64,
+    replay_control_source: Option<ReplayControlSource>,
     /// The continuation reason of the parent's next attempt, or for a nested parent its
     /// root's, which no `state.json` records yet.
     reason: ContinuationReasonV1,
@@ -434,6 +437,7 @@ async fn prepare_stage(
         parent_directory: parent.run_directory().to_owned(),
         root,
         next_attempt: parent.prior_attempt_number().saturating_add(1),
+        replay_control_source: parent.replay_control_source(),
         reason,
         parent_run: record.id,
         step: target.to_owned(),
@@ -626,6 +630,7 @@ pub(super) async fn prepare_replay(
         parent_directory: parent.run_directory().to_owned(),
         root: None,
         next_attempt: parent.prior_attempt_number().saturating_add(1),
+        replay_control_source: parent.replay_control_source(),
         reason: ContinuationReasonV1::Resume,
         parent_run: record.id,
         step: child.step.clone(),
@@ -877,6 +882,7 @@ async fn prepare_nested(
         parent_directory: parent.run_directory().to_owned(),
         root: None,
         next_attempt: parent.prior_attempt_number().saturating_add(1),
+        replay_control_source: parent.replay_control_source(),
         reason,
         parent_run: record.id,
         step: target.to_owned(),
@@ -1575,13 +1581,19 @@ fn owned_child(
 fn parent_controls(expected: &Expected) -> Result<AttemptControls, LocalRunDirectoryError> {
     let reason = Some(expected.reason);
     match &expected.root {
-        None => attempt_controls(&expected.parent_directory, expected.next_attempt, reason),
+        None => attempt_controls(
+            &expected.parent_directory,
+            expected.next_attempt,
+            reason,
+            expected.replay_control_source.as_ref(),
+        ),
         Some(root) => AttemptControls::nested(
             &root.directory,
             &expected.parent_directory,
             expected.next_attempt,
             &root.prefix,
             reason,
+            expected.replay_control_source.as_ref(),
         ),
     }
 }

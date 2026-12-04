@@ -503,7 +503,7 @@ fn a_failed_invocation_with_the_same_or_no_verifiable_credential_holds_before_re
 
         let run = resolved_run(&wait, CONTROL_RETRY, json!({}));
         assert_eq!(
-            crate::workflow::local_run::attempt_controls(run.path(), 2, None)
+            crate::workflow::local_run::attempt_controls(run.path(), 2, None, None)
                 .unwrap()
                 .retried_credential_step
                 .as_deref(),
@@ -808,24 +808,24 @@ fn attempt_controls_supply_wait_fields_only_to_the_attempt_continuing_the_wait()
     let wait = record(WaitKind::Answer, "review", "build", None);
     let run = answered_run(&wait);
     // The attempt that continues the resolved wait reads the control payload's string fields.
-    let controls = crate::workflow::local_run::attempt_controls(run.path(), 2, None)
+    let controls = crate::workflow::local_run::attempt_controls(run.path(), 2, None, None)
         .unwrap()
         .controls;
     assert_eq!(
         controls.wait,
-        Some((
+        BTreeMap::from([(
             "build".to_owned(),
             BTreeMap::from([("summary".to_owned(), "ship it".to_owned())])
-        ))
+        )])
     );
     // An attempt after one that ended without a wait (a backward or limited edge ending
     // `continued`, an abandoned attempt) does not continue from that wait: `build` reached
     // again has no `wait.<field>`, while `controls.answers` still carries the latest answer.
     fs::create_dir_all(run.path().join("attempts/000002")).unwrap();
-    let controls = crate::workflow::local_run::attempt_controls(run.path(), 3, None)
+    let controls = crate::workflow::local_run::attempt_controls(run.path(), 3, None, None)
         .unwrap()
         .controls;
-    assert_eq!(controls.wait, None);
+    assert!(controls.wait.is_empty());
     assert_eq!(
         controls
             .answers
@@ -843,8 +843,8 @@ fn attempt_controls_supply_wait_fields_only_to_the_attempt_continuing_the_wait()
         json!({"agentProfiles": profiles, "note": "again"}),
     );
     fs::create_dir_all(run.path().join("attempts/000002")).unwrap();
-    let resolved = crate::workflow::local_run::attempt_controls(run.path(), 3, None).unwrap();
-    assert_eq!(resolved.controls.wait, None);
+    let resolved = crate::workflow::local_run::attempt_controls(run.path(), 3, None, None).unwrap();
+    assert!(resolved.controls.wait.is_empty());
     assert_eq!(resolved.replacement, Some(("build".to_owned(), profiles)));
 }
 
@@ -861,7 +861,7 @@ fn only_a_credential_retry_control_flags_the_attempt_continuing_the_wait() {
     );
     let run = resolved_run(&wait, CONTROL_RETRY, json!({}));
     assert_eq!(
-        attempt_controls(run.path(), 2, None)
+        attempt_controls(run.path(), 2, None, None)
             .unwrap()
             .retried_credential_step
             .as_deref(),
@@ -869,14 +869,15 @@ fn only_a_credential_retry_control_flags_the_attempt_continuing_the_wait() {
     );
     fs::create_dir_all(run.path().join("attempts/000002")).unwrap();
     assert_eq!(
-        attempt_controls(run.path(), 3, None)
+        attempt_controls(run.path(), 3, None, None)
             .unwrap()
             .retried_credential_step,
         None
     );
     let run = waiting_run(&wait);
-    let condition = attempt_controls(run.path(), 2, Some(ContinuationReasonV1::Resume)).unwrap();
-    assert!(condition.controls.wait.is_some());
+    let condition =
+        attempt_controls(run.path(), 2, Some(ContinuationReasonV1::Resume), None).unwrap();
+    assert!(!condition.controls.wait.is_empty());
     assert_eq!(condition.retried_credential_step, None);
 }
 
@@ -897,13 +898,13 @@ fn attempt_controls_resume_the_element_of_a_wait_continuing_at_the_waiting_step(
         )
         .unwrap();
         let run = answered_run(&wait);
-        let controls = crate::workflow::local_run::attempt_controls(run.path(), 2, None)
+        let controls = crate::workflow::local_run::attempt_controls(run.path(), 2, None, None)
             .unwrap()
             .controls;
         assert_eq!(controls.resume_item, expected, "{then} {item:?}");
         assert_eq!(
-            controls.wait.map(|(target, _)| target).as_deref(),
-            Some(then)
+            controls.wait.keys().map(String::as_str).collect::<Vec<_>>(),
+            [then]
         );
     }
     // Only the attempt that continues the wait resumes at its element: an attempt that
@@ -920,7 +921,7 @@ fn attempt_controls_resume_the_element_of_a_wait_continuing_at_the_waiting_step(
     .unwrap();
     let run = answered_run(&wait);
     fs::create_dir_all(run.path().join("attempts/000002")).unwrap();
-    let controls = crate::workflow::local_run::attempt_controls(run.path(), 3, None)
+    let controls = crate::workflow::local_run::attempt_controls(run.path(), 3, None, None)
         .unwrap()
         .controls;
     assert_eq!(controls.resume_item, None);
@@ -948,15 +949,16 @@ fn attempt_controls_carry_a_kept_wait_to_the_attempt_it_starts_next() {
     )
     .unwrap();
     for attempt in [2, 3] {
-        let controls = crate::workflow::local_run::attempt_controls(run.path(), attempt, None)
-            .unwrap()
-            .controls;
+        let controls =
+            crate::workflow::local_run::attempt_controls(run.path(), attempt, None, None)
+                .unwrap()
+                .controls;
         assert_eq!(
             controls.wait,
-            Some((
+            BTreeMap::from([(
                 "build".to_owned(),
                 BTreeMap::from([("summary".to_owned(), "ship it".to_owned())])
-            )),
+            )]),
             "attempt {attempt}"
         );
         assert_eq!(
@@ -1059,13 +1061,14 @@ fn nested_attempt_controls_replay_the_root_answer_at_the_continuation_step() {
         replayed_nested_wait(root.path(), nested.path(), &prefix).unwrap(),
         Some(ContinuationReasonV1::Resume)
     );
-    let resolved = AttemptControls::nested(root.path(), nested.path(), 2, &prefix, None).unwrap();
+    let resolved =
+        AttemptControls::nested(root.path(), nested.path(), 2, &prefix, None, None).unwrap();
     assert_eq!(
         resolved.controls.wait,
-        Some((
+        BTreeMap::from([(
             "applyDecision".to_owned(),
             BTreeMap::from([("summary".to_owned(), "ship it".to_owned())]),
-        ))
+        )])
     );
     assert_eq!(
         resolved
@@ -1130,7 +1133,7 @@ fn nested_wait_replay_requires_the_same_answer_questions() {
             changed.payload["questions"]
         );
         let resolved =
-            AttemptControls::nested(root.path(), nested.path(), 2, &prefix, None).unwrap();
+            AttemptControls::nested(root.path(), nested.path(), 2, &prefix, None, None).unwrap();
         assert!(!resolved.controls.answers.contains_key("applyDecision"));
     }
 }
@@ -1159,7 +1162,8 @@ fn nested_attempt_controls_keep_the_later_answer_of_a_step_that_asks_after_recei
     let nested = waiting_run(&asked);
     write_attempt_wait(nested.path(), 2, Some(&asked_again));
 
-    let resolved = AttemptControls::nested(root.path(), nested.path(), 3, &prefix, None).unwrap();
+    let resolved =
+        AttemptControls::nested(root.path(), nested.path(), 3, &prefix, None, None).unwrap();
     assert_eq!(
         resolved
             .controls
@@ -1245,13 +1249,14 @@ fn nested_wait_replay_only_looks_at_the_unbroken_chain_and_uses_its_latest_match
         replayed_nested_wait(root.path(), nested.path(), &prefix).unwrap(),
         Some(ContinuationReasonV1::Resume)
     );
-    let resolved = AttemptControls::nested(root.path(), nested.path(), 2, &prefix, None).unwrap();
+    let resolved =
+        AttemptControls::nested(root.path(), nested.path(), 2, &prefix, None, None).unwrap();
     assert_eq!(
         resolved.controls.wait,
-        Some((
+        BTreeMap::from([(
             "applyDecision".to_owned(),
             BTreeMap::from([("summary".to_owned(), "latest".to_owned())]),
-        ))
+        )])
     );
     assert_eq!(
         resolved
@@ -1322,9 +1327,9 @@ fn attempt_controls_keep_a_hand_back_field_across_repair_retries_at_its_step() {
             .map(|notes| BTreeMap::from([("notes".to_owned(), notes.to_owned())]))
             .unwrap_or_default()
     };
-    let at_fix = |notes| Some(("fix".to_owned(), fields(notes)));
+    let at_fix = |notes| BTreeMap::from([("fix".to_owned(), fields(notes))]);
     let wait_of = |run: &tempfile::TempDir, attempt| {
-        crate::workflow::local_run::attempt_controls(run.path(), attempt, None)
+        crate::workflow::local_run::attempt_controls(run.path(), attempt, None, None)
             .unwrap()
             .controls
             .wait
@@ -1393,6 +1398,7 @@ fn attempt_controls_keep_a_hand_back_field_across_repair_retries_at_its_step() {
         3,
         &prefix,
         None,
+        None,
     )
     .unwrap()
     .controls;
@@ -1410,6 +1416,7 @@ fn attempt_controls_keep_a_hand_back_field_across_repair_retries_at_its_step() {
         1,
         &prefix,
         None,
+        None,
     )
     .unwrap()
     .controls;
@@ -1418,7 +1425,7 @@ fn attempt_controls_keep_a_hand_back_field_across_repair_retries_at_its_step() {
 
     let at_own_step = WaitRecord::carried(&answer, &prefix, "part", None).unwrap();
     let root = answered_run(&at_own_step);
-    let controls = AttemptControls::nested(root.path(), fresh.path(), 1, &prefix, None)
+    let controls = AttemptControls::nested(root.path(), fresh.path(), 1, &prefix, None, None)
         .unwrap()
         .controls;
     assert_eq!(

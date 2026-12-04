@@ -388,6 +388,9 @@ fn validate_continuation(result: &WorkflowResultV1) -> Result<(), ResultMetadata
     {
         return Err(ResultMetadataError);
     }
+    let inheritance_source = continuation
+        .inheritance_source_attempt_number(result.attempt_number - 1)
+        .ok_or(ResultMetadataError)?;
     let local_request = match &continuation.request.definition {
         ContinuationRequestedDefinitionV1::Inherited(_) => None,
         ContinuationRequestedDefinitionV1::Replaced { replaced } => Some(matches!(
@@ -418,7 +421,7 @@ fn validate_continuation(result: &WorkflowResultV1) -> Result<(), ResultMetadata
             let Some(NodeDetail::Inherited(detail)) = &step.detail else {
                 return true;
             };
-            detail.prior_attempt_number.checked_add(1) != Some(result.attempt_number)
+            detail.prior_attempt_number != inheritance_source
                 || !matches_partition_inheritance(continuation, &step.id, detail)
         })
     {
