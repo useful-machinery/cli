@@ -8811,6 +8811,7 @@ fn a_credential_wait_does_not_stop_a_running_sibling() {
             provider: IntegrationProvider::ClaudeCode,
             reason: CredentialWaitReason::Exhausted,
             resets_at: Some(4_102_444_800),
+            no_member: false,
         },
     );
     assert!(reduction.occurrence_accepted);
@@ -8843,6 +8844,7 @@ fn a_credential_wait_does_not_stop_a_running_sibling() {
                 resets_at: Some(4_102_444_800)
             },
             origin: CredentialWaitOrigin::Unstarted,
+            no_member: false,
         })
     ));
 }

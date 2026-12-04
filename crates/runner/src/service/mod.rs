@@ -46,6 +46,7 @@ pub(crate) use config::BuildCache;
 pub(crate) use config::KeptRunBounds;
 pub(crate) use config::LOG_DIRECTORY;
 pub use config::{Config, ConfigError, DrainExit};
+pub(crate) use control::control_timeout;
 pub use retirement::{Retirement, RetirementCause};
 #[cfg(test)]
 pub(crate) use test_support::{
@@ -57,6 +58,7 @@ pub(crate) use test_support::{
 
 use crate::agent_login::check::ProgramLoginCheck;
 use crate::agent_login::setup::{AgentLoginSetup, SetupCaller, SetupDependencies};
+use crate::agent_login::sign_in::SignInProgram;
 use crate::control_protocol::{ConnectionFailure, ControlError, PruneScope};
 use crate::runner_http::{ServingTarget, Target};
 use crate::telemetry::{self, Event, Outcome, Recorder};
@@ -463,10 +465,12 @@ impl HeldRunGate {
 /// written, then one every
 /// `AGENT_LOGIN_SETUP_INTERVAL` on the service's sleeper, each checking a
 /// login it installed and publishing the readiness it
-/// recorded in the live status. Releasing the last step lease for a deferred
-/// login requests another pass. Dropping the schedule stops it.
+/// recorded in the live status. A Cloud sign-in notification or the release
+/// of the last step lease for a deferred login requests another pass.
+/// Dropping the schedule stops it.
 struct AgentLoginSchedule {
     task: tokio::task::JoinHandle<()>,
+    sign_in_task: tokio::task::JoinHandle<()>,
 }
 
 impl AgentLoginSchedule {
@@ -475,7 +479,9 @@ impl AgentLoginSchedule {
         status: Arc<LiveStatus>,
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
+        let sign_in_task = tokio::spawn(Arc::clone(&setup).drive_sign_ins(Arc::clone(&sleeper)));
         Self {
+            sign_in_task,
             task: tokio::spawn(async move {
                 status.credential_mode().wait_until_learned().await;
                 loop {
@@ -494,6 +500,7 @@ impl AgentLoginSchedule {
 impl Drop for AgentLoginSchedule {
     fn drop(&mut self) {
         self.task.abort();
+        self.sign_in_task.abort();
     }
 }
 
@@ -1092,6 +1099,11 @@ async fn run_until_cancelled(
             state.path(),
             Arc::clone(&recorder),
         )
+        .with_sign_ins(
+            config
+                .claude_code_installation()
+                .map(|installation| SignInProgram::new(installation.executable())),
+        )
     });
     let disk = Some(disk::DiskMonitorDependencies {
         reader: Arc::new(disk::SystemDiskReader),
@@ -1647,7 +1659,8 @@ async fn connection_loop_with_work_root(
             )
             .with_live_status(&live_status)
             .with_credential_mode(live_status.credential_mode())
-            .with_registration_mode(&live_status.registration_mode);
+            .with_registration_mode(&live_status.registration_mode)
+            .with_agent_login_setup(agent_login_setup.as_deref());
             let opening_frame = OpeningHello {
                 boot_id: &boot_id,
                 encoded: &opening,
@@ -6731,7 +6744,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(first_hello["payload"]["credentialRoutes"], 4);
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 5);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -6784,7 +6797,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(second_hello["payload"]["credentialRoutes"], 4);
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 5);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();
@@ -8608,6 +8621,29 @@ mod tests {
                 Some(fake_agent_login_material(1))
             );
             drop(waiting);
+            service.stop().await;
+        }
+
+        #[tokio::test]
+        async fn sign_in_waiting_requests_a_setup_pass_before_the_interval() {
+            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+            let (connector, mut attempts) = scripted_connector(Default::default());
+            let mut service = SetupService::spawn(
+                "ws://127.0.0.1:1/v1/runner/connect",
+                connector,
+                Arc::clone(&cloud),
+            );
+            let connection = welcomed(&mut attempts, None).await;
+            service.pass_ended().await;
+            let requests = cloud.status_requests();
+
+            let waiting = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/runner-protocol/v1/valid/cloud-sign-in-waiting.json"
+            ));
+            connection.inbound.send(Message::Text(waiting.into()));
+            service.pass_ended().await;
+            assert!(cloud.status_requests() > requests);
             service.stop().await;
         }
 

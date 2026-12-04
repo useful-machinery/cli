@@ -1,28 +1,24 @@
-//! The grants read of `useful workflow doctor`: the signed-in member's own unrevoked grants,
-//! each requirement shown beside what the member holds of its provider, with the runner state
-//! and next action of the member's projection on each runner a grant is authorized for, or on
-//! the one `--runner` names. It lives in the command because `useful-runner` reaches neither the
-//! API nor the human session. Without `--runner` it changes no requirement's state or code; with
-//! it, it says whether that runner's host or a grant meets a requirement, and why no grant does.
+//! The signed-in member's grants and sign-ins beside each requirement of `useful workflow doctor`.
+//! With `--runner`, the doctor judges whether the runner's host or the member's credentials meet
+//! each requirement.
 
 use std::io::{self, Write};
 
 use serde::Serialize;
 
-use useful_api::{MemberGrant, MemberGrantKind};
+use useful_api::{CredentialState, MemberGrant, MemberGrantKind, RunnerSignIn};
 use useful_runner::CredentialKind;
 use useful_support::{NextAction, RunnerCredentialState};
 
 use super::super::super::account::grant;
 use super::super::super::account::grant::projection::{
     Access, MemberStatus, Provider, grant_authorization_status, grant_runners, grant_subject,
+    project_sign_in,
 };
-use crate::cli::context::Organization;
 
-/// The member's unrevoked grants, as read for one invocation, and the runner `--runner` named.
+/// The member's credentials as read for one invocation and the runner `--runner` named.
 pub(super) struct Held<'a> {
-    grants: Vec<MemberGrant>,
-    github_organization: Option<Organization>,
+    credentials: grant::HeldCredentials,
     runner: Option<&'a str>,
 }
 
@@ -30,17 +26,16 @@ pub(super) struct Held<'a> {
 pub(super) enum OnRunner {
     /// The runner's host supplies the coding agent itself.
     Host,
-    /// A grant of the member's is usable there.
+    /// A credential of the member's is usable there.
     Grant,
-    /// No grant is usable there, for the reason given.
+    /// No credential is usable there, for the reason given.
     Shortfall(Shortfall),
 }
 
 impl<'a> Held<'a> {
-    pub(super) fn new(read: grant::DoctorGrants, runner: Option<&'a str>) -> Self {
+    pub(super) const fn new(credentials: grant::HeldCredentials, runner: Option<&'a str>) -> Self {
         Self {
-            grants: read.grants,
-            github_organization: read.github_organization,
+            credentials,
             runner,
         }
     }
@@ -51,15 +46,19 @@ impl<'a> Held<'a> {
     }
 
     pub(super) const fn uses_organization_github(&self) -> bool {
-        self.github_organization.is_some()
+        self.credentials.github_organization.is_some()
     }
 }
 
 impl Held<'_> {
     /// The member's grants of `provider`.
     fn of_provider(&self, provider: Provider<'static>) -> impl Iterator<Item = &MemberGrant> {
-        let row = self.github_organization.as_ref().map(|org| org.id.as_str());
-        self.grants.iter().filter(move |grant| {
+        let row = self
+            .credentials
+            .github_organization
+            .as_ref()
+            .map(|org| org.id.as_str());
+        self.credentials.grants.iter().filter(move |grant| {
             if provider.name() == "github" {
                 Provider::Grant("github", row).has_grant(grant)
             } else {
@@ -70,22 +69,47 @@ impl Held<'_> {
 
     fn not_connected(&self, provider: Provider<'_>) -> MemberStatus {
         if provider.name() == "github"
-            && let Some(organization) = &self.github_organization
+            && let Some(organization) = &self.credentials.github_organization
         {
             return provider.not_connected_with_organization(Some(
                 organization.slug.as_deref().unwrap_or(&organization.id),
             ));
         }
-        provider.not_connected()
+        provider.not_connected(self.runner)
+    }
+
+    fn not_connected_on_runner(&self, provider: Provider<'_>) -> OnRunner {
+        OnRunner::Shortfall(Shortfall::new(
+            "credential_not_connected",
+            Failing::Missing,
+            &self.not_connected(provider),
+        ))
+    }
+
+    fn sign_ins(&self) -> impl Iterator<Item = &RunnerSignIn> {
+        self.credentials
+            .sign_ins
+            .iter()
+            .filter(|sign_in| sign_in.ended_at.is_none())
     }
 
     /// What the member holds of the provider `kind` names.
     pub(super) fn of(&self, kind: CredentialKind) -> ProviderView<'_> {
         let provider = Provider::of_kind(kind);
-        let credentials: Vec<_> = self
-            .of_provider(provider)
-            .map(|grant| GrantView::new(grant, self.runner))
-            .collect();
+        let credentials: Vec<_> = if kind == CredentialKind::ClaudeCode {
+            self.sign_ins()
+                .map(|record| {
+                    CredentialView::SignIn(SignInView {
+                        record,
+                        status: project_sign_in(record),
+                    })
+                })
+                .collect()
+        } else {
+            self.of_provider(provider)
+                .map(|grant| CredentialView::Grant(GrantView::new(grant, self.runner)))
+                .collect()
+        };
         ProviderView {
             provider: provider.name(),
             status: credentials.is_empty().then(|| self.not_connected(provider)),
@@ -94,20 +118,35 @@ impl Held<'_> {
     }
 
     /// What the runner `--runner` names makes of the requirement of `kind`, or `None` when no
-    /// runner is named. A coding agent the runner's host supplies itself, as `useful account
-    /// credential connect --workflow --runner` reads it, is the host's; this is tested first,
-    /// since a host's own login projects as `not_delivered`. Otherwise a grant is usable there
-    /// when its runner state is `ready`, `unverified` or `pending`: a runner sets a login up
-    /// for each assignment it admits before offering anything. Of several grants the one nearest
-    /// to usable is reported, one authorized for the runner before one that is not.
+    /// runner is named. Claude Code uses the member's sign-in on the runner. Codex can use a
+    /// login the host supplies. A grant is usable there when its runner state is `ready`,
+    /// `unverified` or `pending`. Of several grants, prefer a usable one, then one authorized
+    /// for the runner.
     pub(super) fn on_runner(&self, kind: CredentialKind) -> Option<OnRunner> {
         let runner = self.runner?;
-        if matches!(kind, CredentialKind::ClaudeCode | CredentialKind::Codex)
-            && grant::host_supplies(&self.grants, kind, runner)
+        let provider = Provider::of_kind(kind);
+        if kind == CredentialKind::ClaudeCode {
+            return Some(
+                match self.sign_ins().find(|sign_in| sign_in.runner_id == runner) {
+                    Some(sign_in)
+                        if sign_in.state == CredentialState::CredentialStateNeedsAttention =>
+                    {
+                        OnRunner::Shortfall(Shortfall::new(
+                            "credential_needs_attention",
+                            Failing::NeedsAttention,
+                            &project_sign_in(sign_in),
+                        ))
+                    }
+                    Some(_) => OnRunner::Grant,
+                    None => self.not_connected_on_runner(provider),
+                },
+            );
+        }
+        if kind == CredentialKind::Codex
+            && grant::host_supplies(&self.credentials.grants, kind, runner)
         {
             return Some(OnRunner::Host);
         }
-        let provider = Provider::of_kind(kind);
         let nearest = self
             .of_provider(provider)
             .map(|grant| {
@@ -126,11 +165,7 @@ impl Held<'_> {
             })
             .min_by_key(|(_, authorized, status, _)| (!usable(status.runner_state), !authorized));
         let Some((grant, _, status, resets_at)) = nearest else {
-            return Some(OnRunner::Shortfall(Shortfall::new(
-                "credential_not_connected",
-                Failing::Missing,
-                &self.not_connected(provider),
-            )));
+            return Some(self.not_connected_on_runner(provider));
         };
         let (code, failing) = match status.runner_state {
             RunnerCredentialState::Ready
@@ -203,14 +238,28 @@ impl Shortfall {
     }
 }
 
-/// What the member holds of one provider: each unrevoked grant, or, holding none, the status
-/// that names how to make one.
+/// What the member holds of one provider, with a connect action when they hold nothing.
 #[derive(Serialize)]
 pub(super) struct ProviderView<'a> {
     provider: &'static str,
-    credentials: Vec<GrantView<'a>>,
+    credentials: Vec<CredentialView<'a>>,
     #[serde(flatten)]
     status: Option<MemberStatus>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CredentialView<'a> {
+    Grant(GrantView<'a>),
+    SignIn(SignInView<'a>),
+}
+
+#[derive(Serialize)]
+struct SignInView<'a> {
+    #[serde(flatten)]
+    record: &'a RunnerSignIn,
+    #[serde(flatten)]
+    status: MemberStatus,
 }
 
 /// A grant as the doctor shows it: the fields of `useful account credential list`'s view that say
@@ -281,32 +330,57 @@ impl ProviderView<'_> {
             writeln!(output, "    none held")?;
             status.write_human(output, "    ")?;
         }
-        for grant in &self.credentials {
-            write!(
-                output,
-                "    credential {} · {} · generation {}",
-                grant.id, grant.state, grant.generation
-            )?;
-            if let Some(id) = grant.identity_id {
-                write!(output, " · identity {id}")?;
-            }
-            if let Some(id) = grant.organization_id {
-                write!(output, " · organization {id}")?;
-            }
-            writeln!(output)?;
-            for authorization in &grant.authorizations {
-                writeln!(
-                    output,
-                    "      runner {} ({})",
-                    authorization.runner_id,
-                    authorization.access.as_str()
-                )?;
-                authorization.status.write_human(output, "        ")?;
-            }
-            if let Some(status) = &grant.status {
-                status.write_human(output, "      ")?;
+        for credential in &self.credentials {
+            match credential {
+                CredentialView::Grant(grant) => grant.write_human(output)?,
+                CredentialView::SignIn(sign_in) => sign_in.write_human(output)?,
             }
         }
         Ok(())
+    }
+}
+
+impl GrantView<'_> {
+    fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
+        write!(
+            output,
+            "    credential {} · {} · generation {}",
+            self.id, self.state, self.generation
+        )?;
+        if let Some(id) = self.identity_id {
+            write!(output, " · identity {id}")?;
+        }
+        if let Some(id) = self.organization_id {
+            write!(output, " · organization {id}")?;
+        }
+        writeln!(output)?;
+        for authorization in &self.authorizations {
+            writeln!(
+                output,
+                "      runner {} ({})",
+                authorization.runner_id,
+                authorization.access.as_str()
+            )?;
+            authorization.status.write_human(output, "        ")?;
+        }
+        if let Some(status) = &self.status {
+            status.write_human(output, "      ")?;
+        }
+        Ok(())
+    }
+}
+
+impl SignInView<'_> {
+    fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
+        let record = self.record;
+        writeln!(
+            output,
+            "    sign-in {} · {} · generation {} · runner {} ({})",
+            record.id, record.state, record.generation, record.runner_name, record.runner_id,
+        )?;
+        if let Some(reason) = record.reason {
+            writeln!(output, "      reason: {reason}")?;
+        }
+        self.status.write_human(output, "      ")
     }
 }

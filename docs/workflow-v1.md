@@ -93,12 +93,12 @@ Flat bindings sharing an integration's ID or binding name fail with
 Each file gives steps, finalizers, and recovery handlers its integration variables.
 Dropped providers' names stay unset in that subtree despite `environmentPassthrough`.
 Missing values stay unset. Names are `GH_TOKEN`, `GITLAB_TOKEN`,
-`USEFUL_LINEAR_ACCESS_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CODE_OAUTH_TOKEN`,
-`ANTHROPIC_API_KEY`, and `CODEX_HOME`. By default Cloud credentials take precedence over
-host values and logins.
-Mode `host` uses only host credentials. Mode `cloud` offers only Cloud credentials.
-Cloud issues tokens by `as`, trying the member
-first and then the org if refused for `any`.
+`USEFUL_LINEAR_ACCESS_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CONFIG_DIR` (a
+runner sign-in), `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and `CODEX_HOME`. By
+default, admitted Cloud credentials and sign-ins override the runner's own. Mode `host`
+uses host credentials; `cloud` offers admitted Cloud credentials, sign-ins and declared
+cloud provider credentials. Cloud issues tokens by `as`: member, then org if refused for
+`any`.
 `useful workflow doctor` lists integration and secret requirements. `useful workflow run show`
 lists their sources.
 

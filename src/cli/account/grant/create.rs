@@ -10,11 +10,12 @@ use zeroize::Zeroizing;
 use crate::cli::context::{self, InEffect, OrgArgs};
 use crate::cli::integration_token;
 use crate::cli::workflow::doctor::roots::Roots;
-use crate::cli::{ApiFailureReport, CommandFailure, HttpOptions, NoAuthenticationArgs};
-use crate::exit_code::{ExitCode, OutcomeClass};
+use crate::cli::{CommandFailure, HttpOptions, NoAuthenticationArgs};
+use crate::exit_code::ExitCode;
 use useful_api::{
     AgentLoginReportState, IntegrationTokenOwner, MemberGrant, MemberGrantApi, MemberGrantFailure,
-    MemberGrantKind, MemberGrantProvider, ServedGrantProvider, ServedTokenService,
+    MemberGrantKind, MemberGrantProvider, MemberGrantState, RunnerSignInMethod,
+    ServedGrantProvider, ServedTokenService,
 };
 use useful_human_auth::Deployment;
 use useful_runner::{CredentialKind, DerivedCredentials};
@@ -26,7 +27,7 @@ use super::program::Stop;
 use super::projection::{self, Provider};
 use super::{
     browser, codex_login, material, organization, output, replacement, replayed, runner_choice,
-    runner_supply,
+    runner_supply, sign_in,
 };
 
 pub(super) const ABOUT: &str = "Connect a service through the provider's own sign-in or with a token credential, or store a secret";
@@ -36,7 +37,6 @@ pub(super) const LOGIN_HELP: &str = "Run Codex's sign-in, as when no other sourc
 pub(super) const DEVICE_HELP: &str =
     "Sign in to Codex with a device code, which any browser can complete";
 pub(super) const FROM_FILE_HELP: &str = "Read a Codex auth.json, a token service's token or a secret value from an owned mode-0600 file, or - for standard input";
-pub(super) const TOKEN_FILE_HELP: &str = "Read the token claude setup-token printed from an owned mode-0600 file, or - for standard input";
 pub(super) const NO_WAIT_HELP: &str =
     "Return after starting a consent instead of waiting for the callback; OAuth providers only";
 
@@ -99,12 +99,11 @@ pub(super) struct Command {
     )]
     source_root: Option<PathBuf>,
 
-    // The runner to check for credentials that already serve the workflow's agents.
+    // Where Claude Code signs in or where credentials already serve the workflow's agents.
     #[arg(
         long,
         value_name = "RUNNER",
-        requires = "workflows",
-        conflicts_with_all = ["provider", "all", "secret"],
+        conflicts_with = "secret",
         help = super::RUNNER_HELP
     )]
     runner: Option<String>,
@@ -130,13 +129,17 @@ pub(super) struct Command {
 
     #[arg(
         long,
-        value_name = "PATH",
-        group = "source",
-        requires = "provider",
-        conflicts_with_all = ["all", "workflows"],
-        help = TOKEN_FILE_HELP
+        conflicts_with = "secret",
+        help = "Sign in to Claude Code with an Anthropic Console account"
     )]
-    token_file: Option<PathBuf>,
+    console: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "secret",
+        help = "Request single sign-on for Claude Code"
+    )]
+    sso: bool,
 
     #[command(flatten)]
     wait: super::super::super::WaitTimeoutArgs,
@@ -167,8 +170,11 @@ pub(in crate::cli) struct Flow<'a> {
     pub(in crate::cli) no_wait: bool,
     /// How long a consent is waited for, when not its default.
     pub(in crate::cli) timeout: Option<Duration>,
-    /// The `rnr_` ID of the runner to check for credentials that serve the workflow's agents.
+    /// Where Claude Code signs in or where existing credentials can serve the workflow's agents.
+    /// The command resolves a runner name before starting a session.
     pub(in crate::cli) runner: Option<&'a str>,
+    pub(super) sign_in_method: RunnerSignInMethod,
+    pub(super) sso: bool,
 }
 
 /// A provider `useful account credential connect` has a built-in name for.
@@ -424,15 +430,16 @@ enum SignIn {
     Consent(ConsentProvider<'static>),
     /// A coding agent's login, imported for one organization.
     Native(ProviderArg, Login),
+    /// Claude Code signs in on the named runner.
+    Runner,
 }
 
-/// The source of a coding agent's login, or a missing Claude Code token file.
+/// The source of a Codex login.
 pub(super) enum Login {
     /// A file or stream the member named, read before any network use.
     Read(Zeroizing<Vec<u8>>),
     /// `codex` with these arguments, run in a private home after settling where to store the login.
     Codex(&'static [&'static str]),
-    ClaudeTokenFileRequired,
 }
 
 /// The providers one invocation handles, in [`order`]: the OAuth providers' consents, then
@@ -454,6 +461,8 @@ struct Selection {
     host: Vec<ProviderArg>,
     /// The coding agents an API key or declaration serves on that runner, which get no step.
     served: Vec<ProviderArg>,
+    runner: Option<String>,
+    holds_claude: bool,
 }
 
 /// The coding agents a [`Selection`] takes, in [`order`].
@@ -489,6 +498,8 @@ impl Selection {
         reconnects: Vec::new(),
         host: Vec::new(),
         served: Vec::new(),
+        runner: None,
+        holds_claude: false,
     };
 
     /// The step that signs in to or passes over `provider`, or none when it is held.
@@ -511,6 +522,17 @@ impl Selection {
                 .then_some(Step::Consent(consent));
         }
         let provider = built_in?;
+        if provider == ProviderArg::ClaudeCode {
+            if self.holds_claude || self.host.contains(&provider) || self.served.contains(&provider)
+            {
+                return None;
+            }
+            return Some(
+                self.runner
+                    .as_deref()
+                    .map_or(Step::RunnerRequired, Step::RunnerSignIn),
+            );
+        }
         if self.unavailable.contains(&provider) {
             return Some(Step::Unavailable(provider));
         }
@@ -540,6 +562,7 @@ impl Selection {
         match step {
             None => workflow::State::Held,
             Some(Step::Kept(..)) => workflow::State::Reconnect,
+            Some(Step::RunnerRequired) => workflow::State::RunnerRequired,
             Some(_) => workflow::State::SignIn,
         }
     }
@@ -554,6 +577,10 @@ enum Step<'a> {
     PassedOver(ProviderArg, &'a str),
     /// A coding agent passed over because the deployment does not serve it.
     Unavailable(ProviderArg),
+    /// Claude Code needs a runner to sign in.
+    RunnerRequired,
+    /// Claude Code signs in on this runner.
+    RunnerSignIn(&'a str),
     /// A provider whose grants, these, need reconnecting, passed over.
     Kept(ProviderArg, &'a [String]),
 }
@@ -562,6 +589,7 @@ impl<'a> Step<'a> {
     const fn provider(self) -> &'a str {
         match self {
             Self::Consent(consent) => consent.name,
+            Self::RunnerRequired | Self::RunnerSignIn(_) => "claude_code",
             Self::Native(provider, _)
             | Self::PassedOver(provider, _)
             | Self::Unavailable(provider)
@@ -580,6 +608,7 @@ enum Outcome {
     Unavailable,
     /// A coding agent passed over because no organization was resolved for its grant.
     OrganizationRequired,
+    RunnerRequired,
     /// A provider passed over because its grants need reconnecting.
     NeedsAttention,
     Failed,
@@ -637,6 +666,7 @@ impl Outcome {
             Self::Started => "started",
             Self::Unavailable => "provider_unavailable",
             Self::OrganizationRequired => output::ORGANIZATION_REQUIRED,
+            Self::RunnerRequired => output::RUNNER_REQUIRED,
             Self::NeedsAttention => output::NEEDS_ATTENTION,
             Self::Failed => "failed",
             Self::Stopped(ExitCode::Terminated) => "terminated",
@@ -650,15 +680,6 @@ fn unsuited(option: &str, name: &str, remedy: &str) -> CommandFailure {
     CommandFailure::with_exit_code(
         anyhow!("{option} does not apply to {name}\n\n{remedy}"),
         ExitCode::UsageError,
-    )
-}
-
-pub(super) fn claude_token_file_required() -> ApiFailureReport {
-    ApiFailureReport::new(
-        "provider_login_failed",
-        "error: Claude Code credentials require --token-file",
-        output::CLAUDE_TOKEN_FILE_REMEDY,
-        OutcomeClass::GeneralFailure,
     )
 }
 
@@ -696,8 +717,7 @@ pub(super) fn first_given<const N: usize>(
 }
 
 /// The exit status of several sign-ins: a signal's when one stopped them, 1 when any failed or
-/// when every one was passed over, as unavailable, for want of an organization or as needing
-/// reconnecting, and otherwise 0, as when there were none.
+/// when every one was passed over, and otherwise 0, as when there were none.
 fn summary_code(outcomes: impl Iterator<Item = Outcome> + Clone) -> ExitCode {
     if let Some(code) = outcomes.clone().find_map(|outcome| match outcome {
         Outcome::Stopped(code) => Some(code),
@@ -710,9 +730,10 @@ fn summary_code(outcomes: impl Iterator<Item = Outcome> + Clone) -> ExitCode {
     for outcome in outcomes {
         match outcome {
             Outcome::Failed => return ExitCode::GeneralFailure,
-            Outcome::Unavailable | Outcome::OrganizationRequired | Outcome::NeedsAttention => {
-                passed_over = true
-            }
+            Outcome::Unavailable
+            | Outcome::OrganizationRequired
+            | Outcome::RunnerRequired
+            | Outcome::NeedsAttention => passed_over = true,
             _ => made = true,
         }
     }
@@ -765,15 +786,27 @@ impl Command {
         let Some(provider) = &self.provider else {
             let named = self.org.named_in_process()?;
             let flow = self.flow(named.as_ref());
-            if !self.all {
-                return self.run_workflows(deployment, &flow);
+            if self.all {
+                return self.run_selection(deployment, &flow, None);
             }
-            let scope = output::Scope::Every;
-            return match flow.select(deployment, Wanted::Every, scope, false)? {
-                Ok(selection) => flow.run_selection(deployment, selection, scope),
-                Err(refused) => Ok(refused),
-            };
+            return self.run_workflows(deployment, &flow);
         };
+        if !matches!(provider, ProviderName::BuiltIn(ProviderArg::ClaudeCode))
+            && let Some(option) = first_given([
+                (self.runner.is_some(), "--runner"),
+                (self.console, "--console"),
+                (self.sso, "--sso"),
+            ])
+        {
+            return Err(unsuited(
+                option,
+                match provider {
+                    ProviderName::BuiltIn(provider) => provider.grant().as_str(),
+                    ProviderName::Other(name) => name,
+                },
+                "These options apply to Claude Code sign-ins.",
+            ));
+        }
         let provider = match provider {
             ProviderName::BuiltIn(provider) => *provider,
             ProviderName::Other(name) => return self.connect_served(deployment, name),
@@ -783,17 +816,10 @@ impl Command {
                 self.connect_github(deployment, consent)
             }
             SignIn::Consent(consent) => self.flow(None).consent_unheld(deployment, consent),
+            SignIn::Runner => self.connect_claude_code(deployment),
             SignIn::Native(provider, login) => {
                 let named = self.org.named_in_process()?;
                 let flow = self.flow(named.as_ref());
-                // A missing Claude Code token is refused before the first request.
-                if matches!(login, Login::ClaudeTokenFileRequired) {
-                    return Ok(output::write_import_refusal(
-                        deployment.fingerprint().api_url(),
-                        &claude_token_file_required(),
-                        self.options.json,
-                    )?);
-                }
                 let signs_in = !matches!(login, Login::Read(_));
                 let organization = match flow.settle(deployment, provider, signs_in)? {
                     Ok(organization) => organization,
@@ -803,6 +829,27 @@ impl Command {
                     .map(|imported| imported.ended.code)
             }
         }
+    }
+
+    fn connect_claude_code(&self, deployment: &Deployment) -> super::super::super::CommandResult {
+        if let Some(option) = first_given([
+            (self.no_wait, "--no-wait"),
+            (self.wait.timeout.is_some(), "--timeout"),
+            (self.from_file.is_some(), "--from-file"),
+            (self.login, "--login"),
+            (self.device, "--device"),
+        ]) {
+            return Err(unsuited(option, "claude_code", sign_in::CONNECT));
+        }
+        let named = self.org.named_in_process()?;
+        let flow = self.flow(named.as_ref());
+        let runner = flow.runner.ok_or_else(|| {
+            CommandFailure::with_exit_code(
+                anyhow!("claude_code requires --runner\n\n  {}", sign_in::CONNECT),
+                ExitCode::UsageError,
+            )
+        })?;
+        sign_in::connect(deployment, &flow, runner, flow.sign_in_method, flow.sso)
     }
 
     /// What the flow reads of this invocation's options, with the organization `named` by
@@ -815,7 +862,9 @@ impl Command {
             device: self.device,
             no_wait: self.no_wait,
             timeout: self.wait.timeout,
-            runner: None,
+            runner: self.runner.as_deref(),
+            sign_in_method: sign_in::method(self.console),
+            sso: self.sso,
         }
     }
 
@@ -826,15 +875,12 @@ impl Command {
     fn sign_in(&self, provider: ProviderArg) -> Result<SignIn, CommandFailure> {
         let name = provider.grant().as_str();
         let unsuited = |option: &str, remedy: &str| unsuited(option, name, remedy);
-        if provider.native()
+        if provider == ProviderArg::Codex
             && let Some(option) = first_given([
                 (self.no_wait, "--no-wait"),
                 (self.wait.timeout.is_some(), "--timeout"),
             ])
         {
-            if matches!(provider, ProviderArg::ClaudeCode) {
-                return Err(unsuited(option, output::CLAUDE_TOKEN_FILE_REMEDY));
-            }
             return Err(unsuited(
                 option,
                 &format!(
@@ -848,12 +894,6 @@ impl Command {
             ProviderArg::GitlabCom => ConsentProvider::GITLAB_COM,
             ProviderArg::Linear => ConsentProvider::LINEAR,
             ProviderArg::Codex => {
-                if self.token_file.is_some() {
-                    return Err(unsuited(
-                        "--token-file",
-                        "Import a Codex auth.json with --from-file PATH, or sign in with --login or --device.",
-                    ));
-                }
                 return Ok(SignIn::Native(
                     ProviderArg::Codex,
                     match &self.from_file {
@@ -866,24 +906,7 @@ impl Command {
                     },
                 ));
             }
-            ProviderArg::ClaudeCode => {
-                if let Some(option) = first_given([
-                    (self.from_file.is_some(), "--from-file"),
-                    (self.login, "--login"),
-                    (self.device, "--device"),
-                ]) {
-                    return Err(unsuited(option, output::CLAUDE_TOKEN_FILE_REMEDY));
-                }
-                return Ok(SignIn::Native(
-                    ProviderArg::ClaudeCode,
-                    match &self.token_file {
-                        Some(path) => Login::Read(material::read_claude_code_token(path).map_err(
-                            |error| CommandFailure::with_exit_code(error, ExitCode::UsageError),
-                        )?),
-                        None => Login::ClaudeTokenFileRequired,
-                    },
-                ));
-            }
+            ProviderArg::ClaudeCode => return Ok(SignIn::Runner),
         };
         let org = if provider == ProviderArg::Github {
             OrgOption::Unsettled
@@ -936,7 +959,6 @@ impl Command {
             (self.login, "--login"),
             (self.device, "--device"),
             (self.from_file.is_some(), "--from-file"),
-            (self.token_file.is_some(), "--token-file"),
         ]) {
             Some(option) => Err(unsuited(
                 option,
@@ -1048,7 +1070,6 @@ impl Command {
         if let Some(option) = first_given([
             (self.login, "--login"),
             (self.device, "--device"),
-            (self.token_file.is_some(), "--token-file"),
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
             (self.org.given(), "--org"),
@@ -1104,7 +1125,6 @@ impl Command {
         if let Some(option) = first_given([
             (self.login, "--login"),
             (self.device, "--device"),
-            (self.token_file.is_some(), "--token-file"),
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
             (self.org.given(), "--org"),
@@ -1146,10 +1166,7 @@ impl Command {
 
     /// Signs in to what the `--workflow` files call for through the flow over their derivation.
     /// The files are derived before any request, so a file that does not resolve, or one in no
-    /// Git repository without `--source-root`, ends the command before any sign-in. The runner
-    /// `--runner` names is resolved next, before the plan: an ID as given, a name among the
-    /// runners of every organization the member is an active member of, its refusals printed as
-    /// the summary event that ends the stream.
+    /// Git repository without `--source-root`, ends the command before any sign-in.
     fn run_workflows(
         &self,
         deployment: &Deployment,
@@ -1162,6 +1179,22 @@ impl Command {
         )?;
         let Some(derived) = roots.derive(&roots.origin_remote(), self.options.json)? else {
             return Ok(ExitCode::GeneralFailure);
+        };
+        self.run_selection(deployment, flow, Some(&derived))
+    }
+
+    /// Resolves the runner before selecting providers, for both `--workflow` and `--all`.
+    /// Runner IDs are taken as given and names are looked up among active organizations.
+    fn run_selection(
+        &self,
+        deployment: &Deployment,
+        flow: &Flow<'_>,
+        derived: Option<&DerivedCredentials>,
+    ) -> super::super::super::CommandResult {
+        let selector = if derived.is_some() {
+            "--workflow FILE"
+        } else {
+            "--all"
         };
         let runner = match &self.runner {
             Some(runner) => match runner_choice::resolve(
@@ -1176,7 +1209,7 @@ impl Command {
                         self.options.http.transport_policy(),
                     )
                 },
-                |id| format!("useful account credential connect --workflow FILE --runner {id}"),
+                |id| format!("useful account credential connect {selector} --runner {id}"),
             )? {
                 Ok(acting) => Some(acting.id),
                 Err(code) => return Ok(code),
@@ -1187,9 +1220,14 @@ impl Command {
             runner: runner.as_deref(),
             ..*flow
         };
-        // The sign-ins select by the inference, not by a declared block, which says only where
-        // a key or a declaration can serve.
-        flow.run_workflows(deployment, &derived, output::Scope::Workflows)
+        if let Some(derived) = derived {
+            return flow.run_workflows(deployment, derived, output::Scope::Workflows);
+        }
+        let scope = output::Scope::Every;
+        match flow.select(deployment, Wanted::Every, scope, false)? {
+            Ok(selection) => flow.run_selection(deployment, selection, scope),
+            Err(refused) => Ok(refused),
+        }
     }
 }
 
@@ -1297,6 +1335,7 @@ impl Flow<'_> {
             .filter(|provider| wanted.wants(provider))
             .filter_map(Ordered::built_in)
             .filter(|provider| provider.native())
+            .filter(|provider| *provider != ProviderArg::ClaudeCode || self.runner.is_some())
             .collect();
         let api_url = deployment.fingerprint().api_url();
         let refused = |failure: MemberGrantFailure| {
@@ -1304,24 +1343,41 @@ impl Flow<'_> {
                 .map(Err)
                 .map_err(CommandFailure::from)
         };
+        let claude = ProviderArg::ClaudeCode;
         let workflow_github = wanted.replaces_github();
         let read = self.with_api(deployment, |api| {
             let grants = super::every_grant(api)?;
+            let runner_sign_in = match self.runner {
+                Some(runner) if natives.contains(&claude) => sign_in::every_sign_in(api)?
+                    .into_iter()
+                    .find(|sign_in| sign_in.runner_id == runner && sign_in.ended_at.is_none()),
+                _ => None,
+            };
             let served = if matches!(wanted, Wanted::Every) || workflow_github {
                 Some(api.served_providers()?)
             } else {
                 None
             };
-            Ok((grants, served))
+            Ok((grants, runner_sign_in, served))
         })?;
-        let (grants, served) = match read {
+        let (grants, runner_sign_in, served) = match read {
             Ok(read) => read,
             Err(failure) => return refused(failure),
         };
         let (host, natives): (Vec<_>, Vec<_>) = natives.into_iter().partition(|provider| {
-            self.runner
-                .is_some_and(|runner| supplied_on(&grants, *provider, runner))
+            (*provider != claude || runner_sign_in.is_none())
+                && self
+                    .runner
+                    .is_some_and(|runner| supplied_on(&grants, *provider, runner))
         });
+        // Claude Code needs an organization lookup only to check the supply a workflow declares.
+        // The sign-in itself belongs to the runner and is independent of the native import API.
+        let natives: Vec<_> = natives
+            .into_iter()
+            .filter(|provider| {
+                *provider != claude || (runner_sign_in.is_none() && wanted.declares(claude))
+            })
+            .collect();
         let held_by_name = |name: &str, organization_id: Option<&str>| {
             grants
                 .iter()
@@ -1329,7 +1385,11 @@ impl Flow<'_> {
                 .collect::<Vec<_>>()
         };
         let held_of = |provider: ProviderArg, organization_id: Option<&str>| {
-            held_by_name(provider.grant().as_str(), organization_id)
+            if provider == claude {
+                Vec::new()
+            } else {
+                held_by_name(provider.grant().as_str(), organization_id)
+            }
         };
         let held = |provider: ProviderArg, organization_id: Option<&str>| {
             !held_of(provider, organization_id).is_empty()
@@ -1353,8 +1413,15 @@ impl Flow<'_> {
         };
         let served = match served {
             Some(served) => served,
-            None if signs_in(&natives, &unheld)
-                || natives.iter().any(|provider| reconnects(*provider, None)) =>
+            None if natives
+                .iter()
+                .copied()
+                .filter(|provider| *provider != claude)
+                .any(|provider| {
+                    self.organization.is_some()
+                        || !held(provider, None)
+                        || reconnects(provider, None)
+                }) =>
             {
                 match self.with_api(deployment, MemberGrantApi::served_providers)? {
                     Ok(served) => served,
@@ -1364,11 +1431,12 @@ impl Flow<'_> {
             None => None,
         };
         let serves = |provider: &ProviderArg| {
-            served.as_ref().is_none_or(|served| {
-                served
-                    .iter()
-                    .any(|served| served.name == provider.grant().as_str())
-            })
+            *provider == claude
+                || served.as_ref().is_none_or(|served| {
+                    served
+                        .iter()
+                        .any(|served| served.name == provider.grant().as_str())
+                })
         };
         let (natives, unserved): (Vec<_>, Vec<_>) = natives.iter().copied().partition(serves);
         let unheld: Vec<_> = unheld.into_iter().filter(serves).collect();
@@ -1443,11 +1511,15 @@ impl Flow<'_> {
                         }
                     });
                 }
+                lacked.retain(|provider| *provider != claude);
                 (!lacked.is_empty()).then_some(Natives::For(organization, lacked))
             }
             Some(Err(organizations)) => Some(Natives::Unresolved(
                 context::unresolved_message(&organizations, Some(scope.organization())),
-                unheld,
+                unheld
+                    .into_iter()
+                    .filter(|provider| *provider != claude)
+                    .collect(),
             )),
             None => None,
         };
@@ -1467,7 +1539,7 @@ impl Flow<'_> {
                 )
             })
             .collect();
-        let selected = ordered
+        let mut selected: Vec<_> = ordered
             .iter()
             .filter_map(|entry| {
                 let provider = entry.built_in()?;
@@ -1485,6 +1557,14 @@ impl Flow<'_> {
                 })
             })
             .collect();
+        if let Some(sign_in) = &runner_sign_in
+            && sign_in.state == MemberGrantState::CredentialStateNeedsAttention
+        {
+            selected.push(Reconnect {
+                provider: claude,
+                grants: vec![sign_in.id.clone()],
+            });
+        }
         Ok(Ok(Selection {
             order: ordered,
             consents,
@@ -1493,6 +1573,8 @@ impl Flow<'_> {
             reconnects: selected,
             host,
             served: runner_served,
+            runner: self.runner.map(str::to_owned),
+            holds_claude: runner_sign_in.is_some(),
         }))
     }
 
@@ -1500,7 +1582,7 @@ impl Flow<'_> {
     /// before its prompts, then prints one outcome per provider. A held provider is never selected,
     /// and one whose grants need reconnecting is passed over as `needs_attention`, the summary
     /// naming `useful account credential reconnect` with each of those grants' IDs. A sign-in that
-    /// fails does not stop the ones after it, and neither does a missing Claude Code token file.
+    /// fails does not stop the ones after it.
     /// A signal stops the command whether `useful` received it or it ended the Codex sign-in.
     /// A coding agent the deployment does not serve, or one no organization was resolved for,
     /// is reported and passed over. The exit status follows [`summary_code`].
@@ -1518,7 +1600,7 @@ impl Flow<'_> {
             .filter_map(|provider| selection.step(provider))
         {
             let name = step.provider();
-            if !matches!(step, Step::Kept(..)) {
+            if !matches!(step, Step::Kept(..) | Step::RunnerRequired) {
                 let after = outcomes
                     .iter()
                     .any(|(_, outcome)| !matches!(outcome, Outcome::NeedsAttention));
@@ -1548,6 +1630,18 @@ impl Flow<'_> {
                     )?;
                     Outcome::Unavailable
                 }
+                Step::RunnerRequired => Outcome::RunnerRequired,
+                Step::RunnerSignIn(runner) => match sign_in::run(
+                    deployment,
+                    self,
+                    runner.to_owned(),
+                    self.sign_in_method,
+                    self.sso,
+                )? {
+                    ExitCode::Success => Outcome::Created,
+                    code @ (ExitCode::Interrupted | ExitCode::Terminated) => Outcome::Stopped(code),
+                    _ => Outcome::Failed,
+                },
                 Step::Kept(_, grants) => {
                     reconnect.extend(grants.iter().map(String::as_str));
                     Outcome::NeedsAttention
@@ -1583,21 +1677,13 @@ impl Flow<'_> {
     ) -> Result<Outcome, CommandFailure> {
         let imported = self.import(
             deployment,
-            self.sign_in_of(provider),
+            self.codex_sign_in(),
             Store::New(provider, organization),
         )?;
         Ok(match imported.stopped {
             Some(stop) => Outcome::Stopped(stop.exit_code()),
             None => Outcome::of(&imported.ended, true),
         })
-    }
-
-    /// What the command can use when the member named no file or stream.
-    pub(super) fn sign_in_of(&self, provider: ProviderArg) -> Login {
-        match provider {
-            ProviderArg::Codex => self.codex_sign_in(),
-            _ => Login::ClaudeTokenFileRequired,
-        }
     }
 
     /// Runs the consent once the member's grants of the provider are read in the member's
@@ -1703,7 +1789,6 @@ impl Flow<'_> {
             Login::Read(material) => Ok(material),
             Login::Codex(arguments) => codex_login::sign_in(arguments, material::read_codex_login)?
                 .map_err(|failure| (failure.report(&store.codex_import()), failure.stop())),
-            Login::ClaudeTokenFileRequired => Err((claude_token_file_required(), None)),
         };
         let material = match signed_in {
             Ok(material) => material,

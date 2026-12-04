@@ -76,6 +76,9 @@
       "$ref": "#/$defs/CloudRegistrationMode"
     },
     {
+      "$ref": "#/$defs/CloudSignInWaiting"
+    },
+    {
       "$ref": "#/$defs/CloudAuthorityWithdrawn"
     },
     {
@@ -1153,7 +1156,7 @@
                 "cloudWaits": {"const": 1},
                 "holdsWaitingRuns": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 4},
+                "credentialRoutes": {"const": 5},
                 "heldAssignments": {
                   "type": "array",
                   "maxItems": 1024,
@@ -1874,6 +1877,21 @@
                 "mode": {"$ref": "#/$defs/RunnerRegistrationMode"}
               },
               "required": ["mode"]
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "CloudSignInWaiting": {
+      "allOf": [
+        {"$ref": "#/$defs/CloudEnvelope"},
+        {
+          "properties": {
+            "type": {"const": "sign_in_waiting"},
+            "payload": {
+              "type": "object",
+              "additionalProperties": false
             }
           }
         }
@@ -7126,7 +7144,8 @@
                 "command_launch_permission_denied",
                 "command_launch_invalid_input",
                 "command_launch_failed",
-                "child_admission_rejected"
+                "child_admission_rejected",
+                "credential_unavailable"
               ]
             }
           },

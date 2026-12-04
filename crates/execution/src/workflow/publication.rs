@@ -1742,6 +1742,7 @@ pub(crate) enum FailureCodeV1 {
     CommandLaunchInvalidInput,
     CommandLaunchFailed,
     ChildAdmissionRejected,
+    CredentialUnavailable,
     CommandExit,
     CommandWaitFailed,
     ExecutionTaskUnavailable,
@@ -3880,6 +3881,9 @@ pub(super) fn start_failure_cause(failure: &StepStartFailure) -> FailureCauseV1 
         }),
         StepStartFailure::ChildAdmission { .. } => {
             FailureCauseV1::code(FailureCodeV1::ChildAdmissionRejected)
+        }
+        StepStartFailure::CredentialUnavailable => {
+            FailureCauseV1::code(FailureCodeV1::CredentialUnavailable)
         }
     }
 }

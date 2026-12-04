@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "signIns": [
+    {
+      "id": "rsi_00000000000000000000000001",
+      "provider": "claude_code",
+      "generation": 3
+    }
+  ],
+  "sessions": [
+    {
+      "id": "rss_00000000000000000000000002",
+      "signInId": "rsi_00000000000000000000000001",
+      "provider": "claude_code",
+      "method": "claudeai",
+      "sso": true,
+      "state": "code_submitted",
+      "sealedCode": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
+    }
+  ]
+}

@@ -12,7 +12,9 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use useful_api::{Publication, Run, RunFailure, RunRead, RunSlackMessage, RunTriggerDelivery};
-use useful_execution::CredentialFacts;
+use useful_execution::{
+    CredentialFacts, CredentialRepairer, CredentialWaitReason, IntegrationProvider,
+};
 
 use super::super::cloud::{failure_diagnostic, wire};
 use super::super::cloud_api::observation::{self, ObservationContext};
@@ -630,6 +632,37 @@ fn write_claim(out: &mut impl Write, report: &Report, run: &Value) -> io::Result
     Ok(())
 }
 
+/// The Cloud read adds identities to the credential facts in the runner's report.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialWait {
+    provider: IntegrationProvider,
+    reason: CredentialWaitReason,
+    repairers: Vec<CredentialRepairer>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    resets_at: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    member: Option<CredentialWaitMember>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    runner: Option<CredentialWaitRunner>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialWaitMember {
+    principal_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialWaitRunner {
+    id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    name: Option<String>,
+}
+
 fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
     let progress = &run["workflowProgress"];
     if !progress.is_object() {
@@ -665,12 +698,37 @@ fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
         write_questions(out, &wait["questions"])?;
     }
     if wait["kind"] == "credential"
-        && let Ok(facts) = CredentialFacts::deserialize(&wait["credential"])
+        && let Ok(CredentialWait {
+            provider,
+            reason,
+            repairers,
+            resets_at,
+            member,
+            runner,
+        }) = CredentialWait::deserialize(&wait["credential"])
     {
+        let member = member
+            .as_ref()
+            .map(|member| {
+                member
+                    .display_name
+                    .as_deref()
+                    .unwrap_or(&member.principal_id)
+            })
+            .or_else(|| run["actor"]["requesterPrincipalId"].as_str());
+        let runner = runner
+            .as_ref()
+            .map(|runner| runner.name.as_deref().unwrap_or(&runner.id));
         cloud_api::write_credential_wait(
             out,
-            &facts,
-            run["actor"]["requesterPrincipalId"].as_str(),
+            &CredentialFacts {
+                provider,
+                reason,
+                repairers,
+                resets_at,
+            },
+            member,
+            runner,
             run["id"].as_str().unwrap_or("RUN"),
             false,
         )?;

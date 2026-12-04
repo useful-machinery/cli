@@ -176,6 +176,7 @@ fn recovery_handler_launch_failure(failure: StepStartFailure) -> RecoveryHandler
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepStartFailure {
     StepUnavailable,
+    CredentialUnavailable,
     PreparationTaskUnavailable,
     InputsUnavailable,
     InputPreparation(InputPreparationFailure),
@@ -1538,17 +1539,32 @@ where
                     return Ok(None);
                 }
             };
+            if outcomes
+                .values()
+                .any(|outcome| *outcome == StepCredentialOutcome::Unavailable)
+            {
+                environment.leases.release(None).await;
+                self.settle_start_failure(
+                    step.to_owned(),
+                    action,
+                    StepStartFailure::CredentialUnavailable,
+                )
+                .await?;
+                return Ok(None);
+            }
             let unmet = outcomes
                 .iter()
                 .find_map(|(&provider, &outcome)| match outcome {
-                    StepCredentialOutcome::Unmet { reason, resets_at } => {
-                        Some((provider, CredentialFailure { reason, resets_at }))
-                    }
+                    StepCredentialOutcome::Unmet {
+                        reason,
+                        resets_at,
+                        no_member,
+                    } => Some((provider, CredentialFailure { reason, resets_at }, no_member)),
                     _ => None,
                 });
-            if let Some((provider, failure)) = unmet {
+            if let Some((provider, failure, no_member)) = unmet {
                 let stopped = self
-                    .settle_credential_wait(step, action, provider, failure)
+                    .settle_credential_wait(step, action, provider, failure, no_member)
                     .await;
                 if matches!(&stopped, Ok(false)) {
                     return Ok(Some(environment));
@@ -1595,6 +1611,7 @@ where
         action: ActionId,
         provider: IntegrationProvider,
         failure: CredentialFailure,
+        no_member: bool,
     ) -> Result<bool, StepRuntimeError> {
         match self.with_work(|work| work.completion_status(action)) {
             CompletionClaim::Lifecycle => {}
@@ -1610,6 +1627,7 @@ where
             provider,
             failure.reason,
             failure.resets_at,
+            no_member,
         );
         match self.occurrences.send_acknowledged(occurrence).await {
             Ok(DriverOccurrenceAcceptance::Accepted(finalization)) => {

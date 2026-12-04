@@ -30,20 +30,11 @@ pub(crate) mod attribute {
     /// every provider a pass changed.
     pub(crate) const AGENT_LOGIN_CODEX_STATE: &str = "um.agent_login.codex.state";
     pub(crate) const AGENT_LOGIN_CODEX_GENERATION: &str = "um.agent_login.codex.generation";
-    pub(crate) const AGENT_LOGIN_CLAUDE_CODE_STATE: &str = "um.agent_login.claude_code.state";
-    pub(crate) const AGENT_LOGIN_CLAUDE_CODE_GENERATION: &str =
-        "um.agent_login.claude_code.generation";
     /// Beside a provider's state when a step of its setup failed: the stage,
     /// the closed cause, and Cloud's HTTP status when the cause is one.
     pub(crate) const AGENT_LOGIN_CODEX_FAILURE_STAGE: &str = "um.agent_login.codex.failure_stage";
     pub(crate) const AGENT_LOGIN_CODEX_FAILURE_CAUSE: &str = "um.agent_login.codex.failure_cause";
     pub(crate) const AGENT_LOGIN_CODEX_HTTP_STATUS: &str = "um.agent_login.codex.http_status";
-    pub(crate) const AGENT_LOGIN_CLAUDE_CODE_FAILURE_STAGE: &str =
-        "um.agent_login.claude_code.failure_stage";
-    pub(crate) const AGENT_LOGIN_CLAUDE_CODE_FAILURE_CAUSE: &str =
-        "um.agent_login.claude_code.failure_cause";
-    pub(crate) const AGENT_LOGIN_CLAUDE_CODE_HTTP_STATUS: &str =
-        "um.agent_login.claude_code.http_status";
     /// A `runner.grant_token` record names one OAuth provider, the phase the
     /// runner asked in (`admission` or `refresh`), the provider's new state
     /// and the generation of the token it keeps, and for a failure its

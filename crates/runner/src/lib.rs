@@ -17,6 +17,7 @@ mod credential;
 mod doctor;
 mod enrollment;
 mod service;
+mod sign_in_seal;
 mod telemetry;
 mod validation;
 
@@ -44,6 +45,7 @@ pub use control_protocol::{
     StatusSnapshot, StepPathPart,
 };
 pub use control_protocol::{DeclarationReadiness, DeclarationState};
+pub use control_protocol::{SignInReadiness, SignInState};
 pub use doctor::{
     CheckDescriptor, CheckResult, CredentialKind, CredentialOrigin, CredentialRequirement,
     Declaration, DeclarationKind, DerivedCredentials, Difference, IntegrationDifference, Node,
@@ -67,6 +69,7 @@ pub use enrollment::{
 pub use service::{Config, ConfigError, DrainExit};
 pub use service::{JoinKeyMode, Rejoin, RejoinAnswer, ServiceEnd};
 pub use service::{Retirement, RetirementCause};
+pub use sign_in_seal::{OpenFailure, RunnerKey, SealFailure, seal as seal_sign_in_code};
 
 #[derive(Debug)]
 pub struct ServiceError(service::ServiceError);

@@ -2,9 +2,9 @@
 //! meets each need. It derives the requirements, then, when a workflow calls for a kind, reads
 //! the organization and the project in effect, the organization's connections, with `--runner`
 //! the GitHub integration authorizations in force for it and, with a human
-//! session, the member's grants. When those grants leave a coding agent the workflows declare
-//! unserved on the runner, it also reads API keys and host declarations before judging the
-//! requirements. The grant flow is `useful account credential connect --workflow`'s.
+//! session, the member's grants and any required Claude Code sign-ins. When those credentials
+//! leave a coding agent the workflows declare unserved on the runner, it also reads API keys
+//! and host declarations before judging the requirements.
 
 mod authorizations;
 mod grants;
@@ -274,10 +274,22 @@ impl Command {
         };
         let slack = read_slack(&session, &organization, &reported, bindings);
         // The member's grants, scoped to the organization in effect for coding agents and
-        // organization-managed GitHub grants. A service principal holds none.
+        // organization-managed GitHub grants, and any Claude Code sign-ins. A service principal
+        // holds no member credentials.
         let held = if human {
-            match grant::held(deployment, policy, Some(&organization), needs_github)? {
-                Ok(grants) => Some(Held::new(grants, runner.as_deref())),
+            let read_sign_ins = reported
+                .reported
+                .requirements
+                .iter()
+                .any(|requirement| requirement.kind == CredentialKind::ClaudeCode);
+            match grant::held(
+                deployment,
+                policy,
+                Some(&organization),
+                read_sign_ins,
+                needs_github,
+            )? {
+                Ok(credentials) => Some(Held::new(credentials, runner.as_deref())),
                 Err(MemberGrantFailure::Unauthenticated) => {
                     return signed_out.end(derived, bindings).map_err(Into::into);
                 }

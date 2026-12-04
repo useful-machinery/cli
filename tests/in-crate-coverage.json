@@ -179,6 +179,15 @@
       "uncovered": "The download fixture uses --allow-insecure-http, leaving refusal of an HTTP capability URL in process."
     },
     {
+      "path": "crates/api/src/runner_sign_ins",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/grant.rs"
+      ],
+      "uncovered": "The API client's rejection of inconsistent session and sign-in responses and the exhaustive refusal mapping are covered in process."
+    },
+    {
       "path": "crates/api/src/runners",
       "area": "other",
       "status": "settled",
@@ -1589,6 +1598,15 @@
         "tests/cli/runner_work_root.rs"
       ],
       "uncovered": "Direct and inherited work-root locks, the extended-attribute case at boot-root release, cross-filesystem boundaries and injected partial cleanup stay in crate tests."
+    },
+    {
+      "path": "crates/runner/src/sign_in_seal.rs",
+      "area": "other",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_sign_in.rs"
+      ],
+      "uncovered": "Direct envelope size bounds, byte-by-byte tampering, key and session mismatches, and fresh sender keys stay in crate tests."
     },
     {
       "path": "crates/runner/src/telemetry",

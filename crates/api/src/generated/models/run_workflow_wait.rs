@@ -57,7 +57,7 @@ pub struct RunWorkflowWait {
         skip_serializing_if = "Option::is_none"
     )]
     pub release: Option<Option<Box<models::RunWorkflowWaitRelease>>>,
-    /// The facts the runner reported for a credential wait, or null for any other kind. Cloud sends the member on every wait. The facts are task data.
+    /// The facts of a credential wait, or null for any other kind. Cloud sends the member on every wait. The facts are task data.
     #[serde(
         rename = "credential",
         default,

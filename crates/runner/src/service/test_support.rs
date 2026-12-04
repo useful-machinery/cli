@@ -30,16 +30,17 @@ use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, WatchdogExpired, host_sca
 use crate::agent_login::ServiceEnvironment;
 use crate::agent_login::check::{LoginCheck, LoginCheckOutcome};
 use crate::agent_login::cloud::{
-    AgentLoginCloud, CloudFailure, CredentialPicksFailure, CredentialPicksRequest, Delivery,
-    DeliveryFailure, DeliveryRefusal, DeliveryRequest, GrantAccessToken, GrantProvider,
-    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
-    GrantTokenRequest, HostDeclaration, HostDeclarationReport, IssuedSecret, IssuedToken,
-    IssuedTokenSide, Issuer, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin,
-    SecretFailure, SecretRefusal, SecretRequest, StatusRequest, TokenFailureReportFailure,
-    TokenFailureRequest,
+    AgentLoginCloud, AssignmentSignIn, AssignmentSignInAnswer, CloudFailure,
+    CredentialPicksFailure, CredentialPicksRequest, Delivery, DeliveryFailure, DeliveryRefusal,
+    DeliveryRequest, GrantAccessToken, GrantProvider, GrantProvidersFailure, GrantProvidersRequest,
+    GrantTokenFailure, GrantTokenRefusal, GrantTokenRequest, HostDeclaration,
+    HostDeclarationReport, IssuedSecret, IssuedToken, IssuedTokenSide, Issuer, ListedProvider,
+    LoginMaterial, LoginStatus, ProviderLogin, SecretFailure, SecretRefusal, SecretRequest,
+    StatusRequest, TokenFailureReportFailure, TokenFailureRequest,
 };
 use crate::agent_login::readiness::Installation;
 use crate::agent_login::setup::SetupDependencies;
+use crate::agent_login::sign_in::FAKE_SIGN_IN_ID;
 use crate::control_protocol::{AgentLoginCheckCause, AgentLoginProvider, CredentialMode};
 use crate::credential::Credential;
 use crate::service::config::{AssignmentConfig, Config, ConfigError, RepositoryUrlPolicy};
@@ -1297,6 +1298,7 @@ pub(crate) struct FakeAgentLoginCloud {
     token_failure_reports: Mutex<Vec<TokenFailureRequest>>,
     declaration_answer: Mutex<Result<Vec<HostDeclaration>, CloudFailure>>,
     declaration_reports: Mutex<Vec<HostDeclarationReport>>,
+    assignment_sign_in: Mutex<Result<AssignmentSignInAnswer, CloudFailure>>,
 }
 
 impl FakeAgentLoginCloud {
@@ -1326,6 +1328,7 @@ impl FakeAgentLoginCloud {
             token_failure_reports: Mutex::new(Vec::new()),
             declaration_answer: Mutex::new(Ok(Vec::new())),
             declaration_reports: Mutex::default(),
+            assignment_sign_in: Mutex::new(Ok(AssignmentSignInAnswer::NotSignedIn)),
         })
     }
 
@@ -1653,6 +1656,14 @@ impl FakeAgentLoginCloud {
 }
 
 impl AgentLoginCloud for FakeAgentLoginCloud {
+    fn assignment_sign_in(
+        &self,
+        _boot_id: &str,
+        _assignment_id: &str,
+    ) -> Result<AssignmentSignInAnswer, CloudFailure> {
+        self.assignment_sign_in.lock().unwrap().clone()
+    }
+
     fn status(&self, request: &StatusRequest) -> Result<Vec<ProviderLogin>, CloudFailure> {
         let held = self.held.lock().expect("fake Cloud mutex poisoned").take();
         if let Some(held) = held {
@@ -1859,6 +1870,18 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .lock()
             .expect("fake Cloud mutex poisoned")
             .clone()
+    }
+}
+
+impl FakeAgentLoginCloud {
+    pub(crate) fn answer_assignment_sign_in(&self, generation: u64) {
+        *self.assignment_sign_in.lock().unwrap() = Ok(AssignmentSignInAnswer::SignedIn(
+            AssignmentSignIn::fixture(FAKE_SIGN_IN_ID, generation),
+        ));
+    }
+
+    pub(crate) fn answer_assignment_has_no_member(&self) {
+        *self.assignment_sign_in.lock().unwrap() = Ok(AssignmentSignInAnswer::NoMember);
     }
 }
 
@@ -2106,6 +2129,7 @@ mod tests {
 /// The tree-run fixture the tree-run job's tests and the connection's share: a manager whose
 /// offers run a published tree with an injected `useful` against a fake capability server.
 pub(in crate::service) mod tree_fixture {
+    use crate::agent_login::sign_in::{FAKE_SIGN_IN_ID, fake_sign_in_program};
     use std::fs;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
@@ -3372,6 +3396,12 @@ esac
                 .unwrap()
                 .0
         }
+
+        pub(in crate::service) fn install_sign_in(&self, generation: u64) -> PathBuf {
+            self.cloud.answer_assignment_sign_in(generation);
+            self._setup
+                .install_sign_in_for_test(FAKE_SIGN_IN_ID, generation)
+        }
     }
 
     /// The agent-login directory of the runner whose state lies in `state`.
@@ -3385,6 +3415,20 @@ esac
     pub(in crate::service) fn issue_github_token(
         fixture: &mut Fixture,
         service: &[(&str, &str)],
+    ) -> IssuedGithubToken {
+        issue_github_token_inner(fixture, service, false)
+    }
+
+    pub(in crate::service) fn issue_github_token_with_sign_in(
+        fixture: &mut Fixture,
+    ) -> IssuedGithubToken {
+        issue_github_token_inner(fixture, &[], true)
+    }
+
+    fn issue_github_token_inner(
+        fixture: &mut Fixture,
+        service: &[(&str, &str)],
+        sign_in: bool,
     ) -> IssuedGithubToken {
         let state = tempfile::tempdir().unwrap();
         let home = state.path().join("service-home");
@@ -3403,16 +3447,21 @@ esac
             )),
         );
         let (recorder, capture) = crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
-        let setup = Arc::new(AgentLoginSetup::new(
-            fake_agent_login_setup_serving(
-                Arc::clone(&cloud),
-                &home,
-                service,
-                state.path(),
-                recorder,
-            ),
-            || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
-        ));
+        let setup = fake_agent_login_setup_serving(
+            Arc::clone(&cloud),
+            &home,
+            service,
+            state.path(),
+            recorder,
+        );
+        let setup = if sign_in {
+            setup.with_sign_ins(Some(fake_sign_in_program(state.path())))
+        } else {
+            setup
+        };
+        let setup = Arc::new(AgentLoginSetup::new(setup, || {
+            time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap()
+        }));
         let status = Arc::new(LiveStatus::new(
             "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
             "rrc_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),

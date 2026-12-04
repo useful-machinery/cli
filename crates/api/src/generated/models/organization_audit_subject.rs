@@ -64,6 +64,8 @@ pub enum Kind {
     IntegrationToken,
     #[serde(rename = "host_credential")]
     HostCredential,
+    #[serde(rename = "runner_sign_in")]
+    RunnerSignIn,
     #[serde(rename = "github_installation")]
     GithubInstallation,
     #[serde(rename = "gitlab_connection")]

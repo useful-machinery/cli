@@ -57,11 +57,11 @@ fn show_refuses_invalid_status_answers() {
 }
 
 #[test]
-fn show_refuses_status_above_65536_bytes() {
+fn show_refuses_status_above_131072_bytes() {
     let path = "valid/status-idle-response.json";
     let at_limit = ask(
         "show",
-        padded_fixture(path, 65_536),
+        padded_fixture(path, 131_072),
         &[],
         "valid/status-request.json",
     );
@@ -73,7 +73,7 @@ fn show_refuses_status_above_65536_bytes() {
     assert_refused(
         ask(
             "show",
-            padded_fixture(path, 65_537),
+            padded_fixture(path, 131_073),
             &[],
             "valid/status-request.json",
         ),

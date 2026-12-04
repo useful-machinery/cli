@@ -319,6 +319,7 @@
         "command_launch_invalid_input",
         "command_launch_failed",
         "child_admission_rejected",
+        "credential_unavailable",
         "command_exit",
         "command_wait_failed",
         "child_run_interrupted",
@@ -3039,7 +3040,8 @@
                 "command_launch_permission_denied",
                 "command_launch_invalid_input",
                 "command_launch_failed",
-                "child_admission_rejected"
+                "child_admission_rejected",
+                "credential_unavailable"
               ]
             }
           },

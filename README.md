@@ -457,16 +457,20 @@ deployment refuses, such as one that is suspended or already erased, reports `fo
 
 `useful account credential` manages your credentials at other providers. An OAuth credential
 records your consent at the provider and has an ID beginning `pgr_`. A native credential
-(`claude_code`, `codex`) holds a coding agent's imported login for one organization and
-has an ID beginning `agl_`. The built-in OAuth providers are `github`, `gitlab.com` and
-`linear`; use the ID for any other OAuth provider your deployment serves. Useful Machinery uses
-each credential only on the runners you authorize for it. `useful account credential` also stores a
+holds an imported Codex login for one organization and has an ID beginning `agl_`.
+A Claude Code sign-in has an ID beginning `rsi_`. Its login stays on the runner and
+serves your runs there. The built-in OAuth providers are `github`, `gitlab.com` and
+`linear`. Use the ID for any other OAuth provider your deployment serves. For OAuth and
+imported Codex credentials, choose the runners that can use them with `authorize`.
+`useful account credential` also stores a
 secret under a key you choose, the environment variable a workflow requires it by, such as
 `DEPLOY_KEY`. Its ID begins `itk_`, and it serves only the runners you authorize. It also
 stores a coding agent's API key as a token credential for a key service, `anthropic` for Claude
 Code or `openai` for Codex, which is a provider credential and not a secret. `CREDENTIAL`
 names an OAuth or native credential by provider (or by ID where you hold several for one
-provider), a token credential by its service, or a secret by its ID. `--secret KEY` names a
+provider), a token credential by its service, or a secret by its ID. For a Claude Code
+sign-in, `show`, `reconnect` and `disconnect` accept the sign-in ID or `claude_code`
+with a runner selection. `--secret KEY` names a
 secret by its key and takes the place of `CREDENTIAL`; a provider or service name never names a
 secret. Manage the organization's integrations, token credentials and secrets with
 [`useful org credential`](#organization-integrations).
@@ -495,16 +499,21 @@ useful account credential connect example
 # is for the organization in effect: the one --org names, then USEFUL_ORG, then the project of
 # this checkout, then your only organization. When none names one the command exits 2 and lists
 # your organizations. --org does not apply to an OAuth provider, whose credential is yours alone. A
-# coding agent's sign-in has no consent to wait for, so --no-wait and --timeout are refused for
-# codex and claude_code.
+# Codex sign-in does not take --no-wait or --timeout.
 useful account credential connect codex
 useful account credential connect codex --device --org acme
 useful account credential connect codex --from-file ~/backup/auth.json
 
-# For claude_code, run `claude setup-token` and import the token it prints. --token-file PATH
-# reads a file you own with mode 0600. --token-file - reads standard input.
-useful account credential connect claude_code --token-file PATH
-useful account credential connect claude_code --token-file - --org acme < token.txt
+# For Claude Code, name the runner by ID or name. The command prints the authorization
+# address and opens it in the browser when the host is Claude's or Anthropic's.
+# Paste the code Anthropic shows you at the prompt, or supply one line on standard input.
+# --console chooses an Anthropic Console account and --sso requests single sign-on.
+# --no-wait and --timeout do not apply. --org narrows the lookup for a runner name.
+useful account credential connect claude_code --runner build-1
+useful account credential connect claude_code --runner build-1 --org acme --console --sso
+useful account credential show claude_code --runner build-1
+useful account credential reconnect claude_code --runner build-1
+useful account credential disconnect claude_code --runner build-1 --yes
 
 # Store a secret under a key with --secret KEY. The key is 1 to 64 ASCII letters, digits or
 # underscores and starts with a letter or underscore. The command first checks whether you
@@ -519,7 +528,7 @@ useful account credential connect claude_code --token-file - --org acme < token.
 # expiry, and its runners) with outcome connected, never the value. Where you already hold a
 # secret under the key the command exits 2 before reading any value and names
 # useful account credential reconnect --secret KEY. A provider name, --all, --workflow and
-# the sign-in options --login, --device, --token-file, --no-wait and --timeout are refused
+# the sign-in options --login, --device, --no-wait and --timeout are refused
 # with --secret, exit 2, and --all and --workflow select no secret. list shows your secrets
 # after your OAuth and native credentials. Name the secret with --secret KEY or by its itk_ ID
 # when using show, authorize, deauthorize or disconnect. Disconnecting erases the secret from
@@ -538,7 +547,7 @@ useful account credential reconnect --secret DEPLOY_KEY --from-file ~/secrets/de
 # as a token credential. connect SERVICE and reconnect SERVICE read the key as a secret's value
 # is read and print the record with its service in place of a key. Where you already hold the
 # service's key, connect exits 2 before reading one and names reconnect. --expires-at, --login,
-# --device, --token-file, --no-wait and --timeout are refused, exit 2. A key the provider
+# --device, --no-wait and --timeout are refused, exit 2. A key the provider
 # refused or that reached a usage limit shows state needs_attention with reason refused or
 # exhausted and next action reconnect. Name the token credential by its service when using
 # show, authorize, deauthorize or disconnect. Disconnecting erases the key from Cloud. It stays
@@ -549,14 +558,13 @@ useful account credential reconnect anthropic --from-file ~/secrets/anthropic-ke
 # Sign in again to renew a credential. Name it by ID, or by provider when you hold one
 # credential for that provider. It keeps its ID and runner authorizations, and the command asks
 # nothing. For Codex it runs the same sign-in as connect or imports the login named by
-# --from-file. For Claude Code, run `claude setup-token` and pass the new token with --token-file.
-# The command stores the new login as the credential's next generation. For an OAuth credential it
-# runs the provider's consent: approve it as the account the credential is linked to. Approved as
+# --from-file. The command stores the new login as the credential's next generation.
+# To move from a stored Claude Code token, sign in on a runner as shown above.
+# For an OAuth credential it runs the provider's consent: approve it as the account the credential is linked to. Approved as
 # another account, the consent makes or renews that account's own
 # credential and leaves the named one as it was; the command then names the credential the consent made
 # and exits 1. An option that does not suit the credential's provider exits 2 before any sign-in.
 useful account credential reconnect codex
-useful account credential reconnect agl_01k0z6r1w8f4jy2m7q9v3x5abc --token-file - < token.txt
 useful account credential reconnect linear --no-wait --json
 
 # With --all, visit each provider you hold no active or needs_attention credential for, one after
@@ -564,16 +572,14 @@ useful account credential reconnect linear --no-wait --json
 # serves in the order it names them, claude_code, codex. Each
 # provider's name is printed on standard error before its prompts. A sign-in that
 # fails does not stop the ones after it; a provider this deployment does not serve is reported
-# provider_unavailable and passed over. The coding agents' credentials are for the organization in
-# effect, as above; when no source names one, a coding agent you hold nowhere is reported
-# organization_required and passed over, and the consents still run. When the command reaches
-# Claude Code, it reports provider_login_failed and continues. Import its token separately with
-# useful account credential connect claude_code --token-file PATH. The command ends with one
+# provider_unavailable and passed over. A selection without --runner reports Claude Code as
+# runner_required. Codex credentials are for the organization in effect, as above; when no
+# source names one, a Codex credential you hold nowhere is reported
+# organization_required and passed over, and the consents still run. The command ends with one
 # outcome per provider and exits 1 when any provider failed or every provider selected was passed
 # over. An interrupt or a termination signal during a sign-in ends it there with status 130
 # or 143. --device applies to
-# the Codex sign-in; --no-wait and --timeout apply to the consents. --from-file and --token-file
-# need a provider. With --json each provider's events are followed by a summary event. Given
+# the Codex sign-in; --no-wait and --timeout apply to the consents. --from-file needs a provider. With --json each provider's events are followed by a summary event. Given
 # no provider, --all or --workflow, the command signs in to nothing and exits 2.
 useful account credential connect --all
 useful account credential connect --all --org acme --json
@@ -586,7 +592,8 @@ useful account credential connect --all --org acme --json
 # run. Without --source-root each file is bounded by the root of the Git repository that holds
 # it, and a file in no repository is refused with exit 2. A file that does not resolve is
 # reported as useful workflow validate reports it, with exit 1. --workflow does not take a provider.
-# Claude Code is reported provider_login_failed as with --all, with the command to import its token.
+# As with --all, use --runner to sign in to Claude Code. Without a runner, Claude Code is
+# passed over as runner_required.
 # A provider whose credentials all need reconnecting (consent lapsed or a runner reported
 # a refused credential) is passed over without a sign-in or a question. The plan names it
 # as needing reconnecting, and it is reported needs_attention, naming useful account credential
@@ -610,7 +617,8 @@ useful account credential connect --workflow workflow.yaml --runner build-1
 # you hold nothing for, in the order
 # useful account credential connect signs in to them: github, gitlab.com, linear, each other OAuth
 # provider this deployment serves, claude_code and codex. It reads every page; there is no --limit
-# or --cursor. It then lists your token credentials, each with its ID, service, state, version,
+# or --cursor. It also lists each of your Claude Code sign-ins that is active, needs attention
+# or has removal pending. It lists your token credentials, each with its ID, service, state, version,
 # who stored it and when, and its authorized runners and pools with their current runners, and
 # your secrets, each with its ID, key, state, version, who stored it and when, any expiry, and
 # its runners. It shows nothing of an organization's: useful org credential list shows the
@@ -652,8 +660,8 @@ useful account credential authorize codex --runner build-1
 useful account credential authorize anthropic --pool builders --org acme --yes
 useful account credential authorize anthropic --personal-pool --org acme --yes
 
-# OAuth and native credentials also accept either pool option. For a native credential,
-# select a pool of the organization where you imported it. Codex requires an individual runner.
+# OAuth credentials also accept either pool option. Authorize a Codex credential for an
+# individual runner. Sign in to Claude Code on each runner where your runs need it.
 useful account credential authorize github --pool builders --org acme --yes
 
 # With no runner or pool selected, the command lists eligible runners that still need an
@@ -699,7 +707,7 @@ and, where it is known, `name`,
 `runnerId`, `organizationId`, `runnerState` and `nextAction` and, for a native credential whose
 runner reported a last use, `lastUse` (`accepted` or `refused`) and, where Cloud holds it,
 `lastUseAt`, or the credential's own `runnerState` and `nextAction` when no runner is authorized),
-`secrets` and `notConnected`. `show CREDENTIAL --json` prints outcome `shown` with `credential`.
+`runnerSignIns`, `secrets` and `notConnected`. `show CREDENTIAL --json` prints outcome `shown` with `credential`.
 Each credential reports its `state`, `owner` (`member`), `custody`, and `audience`,
 with `reason` when the state is `needs_attention`.
 A provider name you hold no credential for reports `credential_not_found` and exits 1. A
@@ -1800,13 +1808,11 @@ A runner's credential mode is where the credentials of the runs it serves come f
 owner sets it with `useful runner credentials RUNNER MODE [--org ORG]`. The mode can
 switch between `cloud` and `host` once set. `useful runner list` and `useful runner show` print it, with `cloud first`
 where none is set, and `show` says when the runner's release does not apply the mode. While
-none is set, Runner Serve offers the tokens and the native credential Cloud issued in place of
-the host's values of their names, and a run keeps the host's value of a name Cloud issued
-nothing for. While
-the mode is `cloud`, Runner Serve removes the host's values of the provider credential names
-from each run and offers under them only the tokens and the native credential Cloud issued, and
-while it is `host` it asks Cloud for none; [Runner serve](#runner-serve) lists the names and
-says what each mode does. In `cloud` it checks no home: a program that reads a login from
+none is set, Runner Serve prefers Cloud credentials or the run actor's Claude Code sign-in
+on the runner where the requirement admits them. The host provides remaining values.
+In `cloud` mode, Runner Serve removes the host's values for provider credential names.
+In `host` mode, it uses the host's credentials. [Runner serve](#runner-serve) lists the names and
+says what each mode does. In `cloud` it checks no home. A program that reads a login from
 the service's home (`gh`, Claude Code, Codex) still acts as the host.
 `useful runner credential`, one letter shorter, is a different command: it manages the
 credentials the runner itself authenticates to Cloud with.
@@ -2353,24 +2359,20 @@ old Cloud credential active until local status shows the replacement current and
 one-hour grace, or revoke it at once without `--after` if compromise is suspected. Never
 print a single-runner key or runner state while transferring or verifying it.
 
-Runner Serve installs the native credentials members have authorized for the runner once it has
+Runner Serve sets up the imported Codex login authorized for the runner once it has
 first connected to Cloud after it starts, every five minutes, and for each assignment it admits.
 A running step keeps the login it was given. Once no running step holds a login, Runner Serve
 can install its replacement or remove it if Cloud no longer authorizes it. Later steps use
 what Runner Serve holds when they start. For Codex, removal deletes the runner's whole Codex home.
-Runner Serve keeps native credentials in its own
-`.runner-agent-login/` directory beside `runnerStatePath`, never in the service's `~/.codex`
-or Claude Code configuration, and offers them to each assignment as `CODEX_HOME` and
-`CLAUDE_CODE_OAUTH_TOKEN`. A workflow's steps use a delivered native credential only when the workflow's
-`environmentPassthrough` names that variable or the workflow declares that coding agent,
-`codex` or `claude_code`, under `requires.integrations`. Steps given the runner's `CODEX_HOME` read
-only its configuration there, not the service's own Codex configuration. A delivered native
-credential comes before the service's own login unless the runner's credential mode is `host`:
-while the service sets `CODEX_HOME` or `CLAUDE_CODE_OAUTH_TOKEN`, Runner Serve still installs
-the credential in its own directory and offers it under that name in place of the service's
-value, and steps run on the service's login only where the runner holds no credential for that
-agent. Runner Serve
-checks a native credential by running the coding agent's program with the credential outside any run,
+Runner Serve keeps a delivered Codex login in its own `.runner-agent-login/` directory
+beside `runnerStatePath` and offers it as `CODEX_HOME`. It offers a member's Claude Code
+sign-in on this runner as `CLAUDE_CONFIG_DIR`, which names that sign-in's directory.
+The login must be eligible for the run. A workflow declares the coding agent under
+`requires.integrations` or passes the variable under `environmentPassthrough`.
+With the credential mode unset, an eligible login takes precedence over the service's
+own login. In `host` mode, the service's login supplies the credential.
+
+Runner Serve checks a delivered Codex login by running Codex with the credential outside any run,
 using a fixed prompt that asks for a one-word answer. It checks a credential installed at first setup
 or on the five-minute schedule, and every `delivered` native credential when you ask it to set up now.
 A check spends one model turn on the credential owner's account at the provider, is skipped for a login
@@ -2933,9 +2935,10 @@ a requirement's JSON `credential` object holds the provider and its `credentials
 
 Without `--runner`, credentials do not affect the verdict and coding agents stay
 `unverified`. With `--runner RUNNER`, by ID or exact name, the doctor judges each requirement
-on that runner. A coding agent the runner's host supplies reads `met` by `host`. A requirement
-reads `met` by `credential` when one of your credentials is `ready`, `unverified` or
-`pending` on that runner. An unmet coding agent reads `missing` or, when its credential needs
+on that runner. A Codex login the runner's host supplies reads `met` by `host`. A requirement
+reads `met` by `credential` when your Claude Code sign-in is active there or one of your
+authorized Codex credentials is `ready`, `unverified` or `pending` there.
+An unmet coding agent reads `missing` or, when its credential needs
 reconnecting, `needs_attention` with code `credential_needs_attention`. The doctor names the
 `useful account credential` command or `useful runner sync` that would meet it and exits 1.
 The JSON summary counts requirements in `needsAttention`. `--runner` requires your own sign-in.
@@ -2949,9 +2952,9 @@ authorizations gives an empty array. If Cloud refuses the read, the field is omi
 If you are not signed in and name no runner, the doctor still prints the report, every
 requirement `unverified`, and says on standard error that Useful Machinery was not asked; with
 `--runner` it exits 3. It runs no step of the workflow, signs in to nothing and changes nothing.
-Use `useful account credential connect --workflow` to start the sign-ins the workflows need
-and identify any Claude Code token to import. `useful account credential authorize` authorizes
-a runner for a credential.
+Use `useful account credential connect --workflow PATH --runner RUNNER` to start the sign-ins
+the workflows need, including Claude Code on that runner. `useful account credential authorize`
+authorizes a runner for an imported Codex login or another credential that requires authorization.
 
 ```sh
 # List what a workflow tree needs and what the organization's integrations meet.

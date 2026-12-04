@@ -151,6 +151,10 @@ fn execute_rebuild(
             StepCredentialOutcome::Met => continue,
             StepCredentialOutcome::Unmet { reason, .. } => Some(reason),
             StepCredentialOutcome::Unanswered => None,
+            // No side can supply or repair it, so the rebuild fails as a step's start would.
+            StepCredentialOutcome::Unavailable => {
+                return start_failure(StepStartFailure::CredentialUnavailable);
+            }
         };
         return WorkspaceRebuildOutcome::Refused(WorkspaceRebuildRefusal::CredentialUnmet {
             provider,

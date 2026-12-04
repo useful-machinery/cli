@@ -23,6 +23,7 @@ const RUNNER_NAME: &str = "build-1";
 const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/token-credentials?limit=200 HTTP/1.1";
 /// The member's secrets, which `list` and `authorize --all` read after the tokens.
 const LIST_MEMBER_SECRETS: &str = "GET /api/v1/me/secrets?limit=200 HTTP/1.1";
+pub(super) const LIST_RUNNER_SIGN_INS: &str = "GET /api/v2/me/runner-sign-ins?limit=200 HTTP/1.1";
 const STORE_MEMBER_TOKEN: &str = "POST /api/v1/me/token-credentials HTTP/1.1";
 const REVOKE_MEMBER_TOKEN: &str =
     "DELETE /api/v1/me/token-credentials/itk_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
@@ -355,14 +356,26 @@ fn connect_refuses_a_token_service_it_cannot_take_before_anything_is_read_or_sto
         assert_eq!(sent(server), [READ_SERVED, LIST_MEMBER_TOKENS], "{args:?}");
     }
 
-    // The options of a sign-in are refused once the deployment is found to serve a token
-    // service, before its tokens or the token are read.
+    // The removed --token-file option is refused before the provider lookup.
     let token_file = private_file(directory.path(), "token", KNOWN_TOKEN.as_bytes());
     let token_file = token_file.to_str().unwrap();
+    let (server, _credentials, credential) = prepared(vec![]);
+    let output = run_with_input(
+        &server,
+        &credential,
+        &["connect", "openai", "--token-file", token_file],
+        KNOWN_TOKEN.as_bytes(),
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert!(sent(server).is_empty());
+
+    // The options of a sign-in are refused once the deployment is found to serve a token
+    // service, before its tokens or the token are read.
     for option in [
         &["--login"][..],
         &["--device"],
-        &["--token-file", token_file],
         &["--no-wait"],
         &["--timeout", "30s"],
         &["--org", "acme"],
@@ -382,8 +395,13 @@ fn connect_refuses_a_token_service_it_cannot_take_before_anything_is_read_or_sto
         serving_with(true),
     ]);
     let output = run(&server, &credential, &["connect", "--all", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert_eq!(sent(server), [LIST_EVERY_KIND, READ_SERVED]);
+    let summary = one_document(&output);
+    assert_eq!(
+        summary["providers"],
+        serde_json::json!([{"provider": "claude_code", "outcome": "runner_required"}])
+    );
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!text.contains("openai"), "{text}");
 }
@@ -653,6 +671,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
             serving_with(true),
             tokens(&[authorized_openai()]),
             tokens(&[]),
+            page(&[], None),
             identities(ada()),
         ]
     };
@@ -664,6 +683,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
         READ_SERVED,
         LIST_MEMBER_TOKENS,
         LIST_MEMBER_SECRETS,
+        LIST_RUNNER_SIGN_INS,
         READ_IDENTITIES,
     ];
     assert_eq!(sent(server), [expected, expected].concat());
@@ -713,6 +733,7 @@ fn list_reads_no_token_unless_the_deployment_serves_a_token_service() {
             page(&[oauth_grant(OAUTH_GRANT_ID, "github", "active")], None),
             served,
             tokens(&[]),
+            page(&[], None),
             identities(ada()),
         ]);
         let listed = run(&server, &credential, &["list", "--json"]);
@@ -723,6 +744,7 @@ fn list_reads_no_token_unless_the_deployment_serves_a_token_service() {
                 LIST_FIRST_PAGE,
                 READ_SERVED,
                 LIST_MEMBER_SECRETS,
+                LIST_RUNNER_SIGN_INS,
                 READ_IDENTITIES
             ]
         );

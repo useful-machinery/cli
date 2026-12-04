@@ -1754,9 +1754,9 @@ async fn read_request(stream: &mut UnixStream, io_timeout: Duration) -> Result<V
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "this is the production boundary for bounded local-control I/O and work"
+    reason = "this is the production boundary for bounded local-control work and subprocess I/O"
 )]
-async fn control_timeout<F: Future>(
+pub(crate) async fn control_timeout<F: Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
@@ -1968,6 +1968,7 @@ mod tests {
             }]
         );
         let readiness = synced.readiness;
+        assert!(readiness.sign_ins.is_empty());
         assert_eq!(cloud.status_requests(), 2);
         assert_eq!(cloud.deliveries(), 1);
         let states = readiness
@@ -1979,11 +1980,6 @@ mod tests {
             states,
             [
                 (AgentLoginProvider::Codex, AgentLoginState::Ready, Some(2)),
-                (
-                    AgentLoginProvider::ClaudeCode,
-                    AgentLoginState::NotAuthorized,
-                    None
-                ),
                 (
                     AgentLoginProvider::Github,
                     AgentLoginState::NotDelivered,
@@ -2154,19 +2150,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             coding_agents,
-            [
-                (
-                    AgentLoginProvider::Codex,
-                    AgentLoginState::ForeignLogin,
-                    None
-                ),
-                (
-                    AgentLoginProvider::ClaudeCode,
-                    AgentLoginState::ForeignLogin,
-                    None
-                ),
-            ]
+            [(
+                AgentLoginProvider::Codex,
+                AgentLoginState::ForeignLogin,
+                None
+            )]
         );
+        assert!(synced.readiness.sign_ins.is_empty());
         assert_eq!(
             (clouds[1].status_requests(), clouds[1].deliveries()),
             (0, 0)

@@ -26,7 +26,7 @@ impl Planned<'_> {
     fn alternative(&self) -> Option<&'static str> {
         match self.state {
             State::SignIn | State::Reconnect => super::super::github_app_alternative(self.provider),
-            State::Held | State::Host | State::Served => None,
+            State::Held | State::Host | State::Served | State::RunnerRequired => None,
         }
     }
 }
@@ -36,8 +36,7 @@ impl Planned<'_> {
 pub(super) enum State {
     /// Selected for a sign-in, since the member lacks it.
     SignIn,
-    /// Passed over without a sign-in, since every grant held of it needs reconnecting, which
-    /// `useful account credential reconnect` does and this run does not.
+    /// A sign-in on the selected runner or every grant held for this provider needs reconnecting.
     Reconnect,
     /// Passed over as held.
     Held,
@@ -47,6 +46,8 @@ pub(super) enum State {
     Host,
     /// Passed over because an API key or a declaration serves it on the named runner.
     Served,
+    /// Passed over because the sign-in needs a runner.
+    RunnerRequired,
 }
 
 impl State {
@@ -57,6 +58,7 @@ impl State {
             Self::Held => "held",
             Self::Host => "host",
             Self::Served => "served",
+            Self::RunnerRequired => "runner required",
         }
     }
 }
@@ -99,6 +101,7 @@ pub(super) fn write_plan(
             held: providers(State::Held),
             host: providers(State::Host),
             served: providers(State::Served),
+            runner_required: providers(State::RunnerRequired),
             unknown: credentials
                 .unknown
                 .iter()
@@ -177,6 +180,8 @@ struct JsonPlan<'a> {
     held: Vec<JsonProvider<'a>>,
     host: Vec<JsonProvider<'a>>,
     served: Vec<JsonProvider<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runner_required: Vec<JsonProvider<'a>>,
     unknown: Vec<JsonDeclaration<'a>>,
 }
 

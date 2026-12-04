@@ -953,15 +953,16 @@ impl Deployment {
         requests
     }
 
-    /// The requests the deployment saw before the member's grants read and any served-provider
-    /// read in `acme`.
+    /// The requests before the member's credential reads and any served-provider read in `acme`.
     fn connection_requests(self) -> Vec<String> {
         let mut requests = self.requests();
-        if requests
-            .last()
-            .is_some_and(|request| request.starts_with(READ_SERVED))
-        {
-            requests.pop();
+        for read in [READ_SERVED, SIGN_INS_READ] {
+            if requests
+                .last()
+                .is_some_and(|request| request.starts_with(read))
+            {
+                requests.pop();
+            }
         }
         let grants = requests.split_off(
             requests
@@ -1003,11 +1004,25 @@ fn with_no_grants(mut responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     responses
 }
 
+/// The responses followed by empty grant and sign-in lists.
+fn with_no_member_credentials(responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut responses = with_no_grants(responses);
+    responses.push(connection_page(&[], None));
+    responses
+}
+
 fn with_no_grants_for_github(mut responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     responses.extend(github_grants_read(page(&[], None)));
     responses
 }
 
+/// The same reads for a workflow that also requires GitHub, on a deployment that predates the
+/// served read.
+fn with_no_member_credentials_for_github(responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut responses = with_no_member_credentials(responses);
+    responses.push(predating_served());
+    responses
+}
 /// The request lines of the organization's connection lists, up to the query or the version.
 pub(super) const LINEAR_LIST: &str = "GET /api/v1/organizations/acme/integrations/linear?limit=100";
 const GITLAB_LIST: &str = "GET /api/v1/organizations/acme/integrations/gitlab?limit=100";
@@ -1036,7 +1051,7 @@ fn next_action(requirement: &Value) -> &str {
 #[test]
 fn workflow_doctor_reports_a_ready_linear_connection_as_met() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
-    let deployment = Deployment::signed_in(with_no_grants(vec![connection_page(
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![connection_page(
         &[linear_connection("active", &["read"])],
         None,
     )]));
@@ -1063,7 +1078,7 @@ fn workflow_doctor_reports_a_ready_linear_connection_as_met() {
         report["summary"],
         json!({"met": 1, "missing": 0, "needsAttention": 0, "unverified": 1, "unknown": 2})
     );
-    // The Linear list, and none for GitLab or GitHub, then the member's grants.
+    // The Linear list, and none for GitLab or GitHub, then the member's grants and sign-ins.
     assert_eq!(deployment.linear_list_requests().len(), 1);
 }
 
@@ -1088,8 +1103,10 @@ fn workflow_doctor_reports_a_linear_connection_that_is_not_ready() {
         ),
     ] {
         let tree = single_file_tree(LINEAR_WORKFLOW);
-        let deployment =
-            Deployment::signed_in(with_no_grants(vec![connection_page(&connections, None)]));
+        let deployment = Deployment::signed_in(with_no_member_credentials(vec![connection_page(
+            &connections,
+            None,
+        )]));
 
         let output = deployment.doctor(&tree, true);
 
@@ -1116,7 +1133,8 @@ fn workflow_doctor_reports_a_linear_connection_that_is_not_ready() {
 #[test]
 fn workflow_doctor_human_report_marks_a_failing_requirement() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
-    let deployment = Deployment::signed_in(with_no_grants(vec![connection_page(&[], None)]));
+    let deployment =
+        Deployment::signed_in(with_no_member_credentials(vec![connection_page(&[], None)]));
 
     let output = deployment.doctor(&tree, false);
 
@@ -1149,7 +1167,7 @@ fn workflow_doctor_human_report_marks_a_failing_requirement() {
 #[test]
 fn workflow_doctor_reads_every_page_of_linear_connections() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![
         connection_page(
             &[linear_connection("disconnected", &["read"])],
             Some("opaque-second-page"),
@@ -1176,7 +1194,7 @@ fn workflow_doctor_reads_every_page_of_linear_connections() {
 #[test]
 fn workflow_doctor_reports_a_refused_read_as_not_permitted() {
     let tree = single_file_tree(LINEAR_WORKFLOW);
-    let deployment = Deployment::signed_in(with_no_grants(vec![forbidden()]));
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![forbidden()]));
 
     let output = deployment.doctor(&tree, true);
 
@@ -1419,8 +1437,10 @@ fn workflow_doctor_reports_a_gitlab_connection_that_is_not_ready() {
         ),
     ] {
         let tree = gitlab_tree();
-        let deployment =
-            Deployment::signed_in(with_no_grants(vec![connection_page(&connections, None)]));
+        let deployment = Deployment::signed_in(with_no_member_credentials(vec![connection_page(
+            &connections,
+            None,
+        )]));
 
         let output = deployment.doctor(&tree, true);
 
@@ -1434,7 +1454,7 @@ fn workflow_doctor_reports_a_gitlab_connection_that_is_not_ready() {
 #[test]
 fn workflow_doctor_reports_an_active_gitlab_connection_as_met() {
     let tree = gitlab_tree();
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![
         connection_page(
             &[gitlab_connection("disconnected", None)],
             Some("opaque-second-page"),
@@ -1483,10 +1503,9 @@ fn workflow_doctor_reports_github_installations() {
         ),
     ] {
         let tree = github_tree();
-        let deployment = Deployment::signed_in(with_no_grants_for_github(vec![connection_page(
-            &installations,
-            None,
-        )]));
+        let deployment = Deployment::signed_in(with_no_member_credentials_for_github(vec![
+            connection_page(&installations, None),
+        ]));
 
         let output = deployment.doctor(&tree, true);
 
@@ -1521,7 +1540,8 @@ fn workflow_doctor_reports_github_installations() {
 #[test]
 fn workflow_doctor_reports_a_refused_github_read_as_not_permitted() {
     let tree = github_tree();
-    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![forbidden()]));
+    let deployment =
+        Deployment::signed_in(with_no_member_credentials_for_github(vec![forbidden()]));
 
     let output = deployment.doctor(&tree, true);
 
@@ -1558,8 +1578,11 @@ fn workflow_doctor_matches_github_grants_to_the_organizations_row() {
         let deployment = Deployment::signed_in(
             [
                 vec![connection_page(&[], None), connection_page(&[], None)],
-                grants_read(page(&[github, claude_code_grant(None)], None)).to_vec(),
-                vec![served],
+                grants_read(page(&[github], None)).to_vec(),
+                vec![
+                    connection_page(&[claude_sign_in(RUNNER_ID, "build-1")], None),
+                    served,
+                ],
             ]
             .concat(),
         );
@@ -1605,6 +1628,7 @@ fn workflow_doctor_matches_github_grants_to_the_organizations_row() {
                 AUTHORIZATIONS_READ,
                 READ_ACME,
                 LIST_FIRST_PAGE,
+                SIGN_INS_READ,
                 READ_SERVED,
             ],
         );
@@ -1618,7 +1642,7 @@ fn workflow_doctor_finds_an_expired_gitlab_credential_beside_a_ready_linear() {
         &LINEAR_WORKFLOW.replace("[LINEAR_API_KEY]", "[LINEAR_API_KEY, GITLAB_TOKEN]"),
     );
     // The reads are made in kind order: GitLab, then Linear.
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![
         connection_page(
             &[gitlab_connection("needs_attention", Some("expired"))],
             None,
@@ -1661,6 +1685,126 @@ const PROJECT_READ: &str =
 /// A tree of one agent step on Claude Code, which needs no provider of its own.
 fn claude_code_tree() -> WorkflowTree {
     single_file_tree(&LINEAR_WORKFLOW.replace("environmentPassthrough: [LINEAR_API_KEY]\n", ""))
+}
+
+const CLAUDE_SIGN_IN_ID: &str = "rsi_00000000000000000000000001";
+const SIGN_INS_READ: &str = "GET /api/v2/me/runner-sign-ins?limit=200 HTTP/1.1";
+
+fn claude_sign_in(runner: &str, name: &str) -> Value {
+    json!({
+        "id": CLAUDE_SIGN_IN_ID,
+        "runnerId": runner,
+        "runnerName": name,
+        "organizationId": ORGANIZATION_ID,
+        "provider": "claude_code",
+        "generation": 1,
+        "state": "active",
+        "owner": "member",
+        "custody": "facilitated",
+        "audience": "owner_runs",
+        "signedInAt": "2026-12-04T01:00:30Z"
+    })
+}
+
+// SC-CREDREADY-4
+#[test]
+fn workflow_doctor_judges_claude_code_by_the_members_sign_in_on_the_named_runner() {
+    let tree = claude_code_tree();
+    let active = claude_sign_in(RUNNER_ID, "build-1");
+    let mut expired = active.clone();
+    expired["state"] = json!("needs_attention");
+    expired["reason"] = json!("expired");
+    expired["report"] = json!({
+        "state": "signed_out",
+        "reportedAt": "2026-12-04T02:00:00Z"
+    });
+    let elsewhere = claude_sign_in(ENDED_RUNNER_ID, "build-2");
+    let runner =
+        super::grant::registration((RUNNER_ID, ORGANIZATION_ID, "build-1"), "online", "enabled");
+    for (sign_ins, state, code, met_by, step) in [
+        (
+            vec![active.clone()],
+            "met",
+            "credential_usable",
+            Some("credential"),
+            None,
+        ),
+        (
+            vec![expired],
+            "needs_attention",
+            "credential_needs_attention",
+            None,
+            Some("useful account credential reconnect claude_code --runner build-1"),
+        ),
+        (
+            vec![],
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect claude_code --runner"),
+        ),
+        (
+            vec![elsewhere],
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect claude_code --runner"),
+        ),
+    ] {
+        let mut responses = with_no_grants(vec![
+            super::grant::memberships(&[(ORGANIZATION_ID, ORGANIZATION)]),
+            super::grant::registrations(std::slice::from_ref(&runner)),
+        ]);
+        responses.push(connection_page(&sign_ins, None));
+        let deployment = Deployment::signed_in(responses);
+        let output = deployment.doctor_on(&tree, true, "build-1");
+        let report = json_report(&output);
+        assert_judged(&report, "claude_code", state, code, met_by);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(met_by.is_none())),
+            "{output:?}"
+        );
+        if let Some(step) = step {
+            let action = next_action(requirement(&report, "claude_code"));
+            assert!(action.contains(step), "{action}");
+        } else {
+            let credential = held(&report, "claude_code");
+            assert_eq!(credential["id"], CLAUDE_SIGN_IN_ID);
+            assert_eq!(credential["runnerId"], RUNNER_ID);
+            assert_eq!(credential["runnerState"], "pending");
+        }
+        let requests = deployment.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(requests[4].starts_with(SIGN_INS_READ), "{requests:?}");
+    }
+
+    let mut responses = with_no_grants(Vec::new());
+    responses.extend([
+        connection_page(&[], Some("next-sign-ins")),
+        connection_page(&[active], None),
+    ]);
+    let deployment = Deployment::signed_in(responses);
+    let output = deployment.doctor(&tree, true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_report(&output);
+    assert_judged(
+        &report,
+        "claude_code",
+        "unverified",
+        "runner_unverified",
+        None,
+    );
+    assert_eq!(held(&report, "claude_code")["id"], CLAUDE_SIGN_IN_ID);
+    assert_read_paths(
+        deployment,
+        &[
+            READ_ACME,
+            LIST_FIRST_PAGE,
+            SIGN_INS_READ,
+            "GET /api/v2/me/runner-sign-ins?limit=200&cursor=next-sign-ins HTTP/1.1",
+        ],
+    );
 }
 
 /// A Git whose `origin` remote is at `gitlab.com` and which leaves a file named `invoked`
@@ -1769,7 +1913,7 @@ fn workflow_doctor_takes_the_repository_provider_from_the_project() {
         git.path().join("invoked").exists(),
         "the fake Git should have run"
     );
-    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
+    let deployment = Deployment::signed_in(with_no_member_credentials_for_github(vec![
         project(Some(github_repository("active"))),
         connection_page(&[github_installation("active")], None),
     ]));
@@ -1820,7 +1964,7 @@ fn workflow_doctor_reports_an_unavailable_project_repository() {
     ] {
         let tree = claude_code_tree();
         let git = recording_gitlab_git();
-        let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
+        let deployment = Deployment::signed_in(with_no_member_credentials_for_github(vec![
             project(Some(github_repository("unavailable"))),
             installations,
         ]));
@@ -1845,7 +1989,7 @@ fn workflow_doctor_reports_an_unavailable_project_repository() {
     // A closed GitLab admission is the deployment's, which no reconnection fixes.
     let tree = claude_code_tree();
     let git = recording_gitlab_git();
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![
         project(Some(gitlab_repository(
             "unavailable",
             Some("gitlab_admission_closed"),
@@ -1874,7 +2018,7 @@ fn workflow_doctor_reports_an_unavailable_project_repository() {
 fn workflow_doctor_lists_a_project_without_a_repository_as_unknown() {
     let tree = claude_code_tree();
     let git = recording_gitlab_git();
-    let deployment = Deployment::signed_in(with_no_grants(vec![project(None)]));
+    let deployment = Deployment::signed_in(with_no_member_credentials(vec![project(None)]));
 
     let output = deployment.doctor_for_project(&tree, &git);
 
@@ -1966,15 +2110,16 @@ fn workflow_doctor_ends_as_project_show_does_for_an_unknown_project() {
 /// A tree that needs GitHub, by a required tool, Linear, by a forwarded key, and Codex, by an
 /// agent step.
 fn grants_tree() -> WorkflowTree {
-    single_file_tree(
-        &LINEAR_WORKFLOW
-            .replace(
-                "environmentPassthrough: [LINEAR_API_KEY]",
-                "environmentPassthrough: [LINEAR_API_KEY]\nrequires: {tools: [gh]}",
-            )
-            .replace("kind: claude_code", "kind: codex")
-            .replace("model: claude-opus-4-1", "model: gpt-5.4"),
-    )
+    single_file_tree(&codex_workflow(LINEAR_WORKFLOW).replace(
+        "environmentPassthrough: [LINEAR_API_KEY]",
+        "environmentPassthrough: [LINEAR_API_KEY]\nrequires: {tools: [gh]}",
+    ))
+}
+
+fn codex_workflow(workflow: &str) -> String {
+    workflow
+        .replace("kind: claude_code", "kind: codex")
+        .replace("model: claude-opus-4-1", "model: gpt-5.4")
 }
 
 /// The member's grants list: an active GitHub grant authorized for `RUNNER_ID`, a Codex grant
@@ -2276,7 +2421,6 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
 }
 
 const LINEAR_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abe";
-const CLAUDE_CODE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abe";
 
 /// An active Linear grant authorized for `runner` alone.
 fn linear_grant_for(runner: &str) -> Value {
@@ -2285,11 +2429,9 @@ fn linear_grant_for(runner: &str) -> Value {
     linear
 }
 
-/// A Claude Code grant authorized for `RUNNER_ID`, whose runner made `report`, or none.
-fn claude_code_grant(report: Option<Value>) -> Value {
+/// A Codex grant authorized for `RUNNER_ID`, whose runner made `report`, or none.
+fn codex_grant_with_report(report: Option<Value>) -> Value {
     let mut grant = native_grant_in_use();
-    grant["id"] = CLAUDE_CODE_GRANT_ID.into();
-    grant["provider"] = "claude_code".into();
     let authorization = grant["authorizations"][0]
         .as_object_mut()
         .expect("authorization should be an object");
@@ -2300,9 +2442,9 @@ fn claude_code_grant(report: Option<Value>) -> Value {
     grant
 }
 
-/// A second Claude Code grant, authorized for no runner.
-fn unauthorized_claude_code_grant() -> Value {
-    let mut grant = claude_code_grant(None);
+/// A second Codex grant, authorized for no runner.
+fn unauthorized_codex_grant() -> Value {
+    let mut grant = codex_grant_with_report(None);
     grant["id"] = "agl_01k0z6r1w8f4jy2m7q9v3x5abd".into();
     grant["authorizations"] = json!([]);
     grant
@@ -2328,6 +2470,12 @@ fn ready_linear_reads(grants: &[Value]) -> Vec<Vec<u8>> {
         grants_read(page(grants, None)).to_vec(),
     ]
     .concat()
+}
+
+fn ready_linear_and_sign_in_reads(grants: &[Value], sign_ins: &[Value]) -> Vec<Vec<u8>> {
+    let mut reads = ready_linear_reads(grants);
+    reads.push(connection_page(sign_ins, None));
+    reads
 }
 
 /// Asserts that the requirement of `kind` reads `state` with `code` and that its next action
@@ -2446,6 +2594,16 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
     refused_declaration["runnerReport"]["lastUse"] = "refused".into();
     let empty = || page(&[], None);
     let cases = [
+        (
+            [empty(), empty(), empty()],
+            (
+                "missing",
+                "credential_not_connected",
+                None,
+                1,
+                Some("useful account credential connect claude_code --runner"),
+            ),
+        ),
         (
             [
                 empty(),
@@ -2569,7 +2727,7 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
     ];
 
     for (reads, (state, code, met_by, exit, command)) in cases {
-        let mut responses = with_no_grants(Vec::new());
+        let mut responses = with_no_member_credentials(Vec::new());
         responses.extend(reads);
         let deployment = Deployment::signed_in(responses);
 
@@ -2581,12 +2739,19 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
         if let Some(command) = command {
             let action = next_action(requirement(&report, "claude_code"));
             assert!(action.contains(command), "{code}: {action}");
+            if code == "credential_not_connected" {
+                assert!(
+                    action.contains("useful account credential connect anthropic"),
+                    "{action}"
+                );
+            }
         }
         assert_read_paths(
             deployment,
             &[
                 READ_ACME,
                 LIST_FIRST_PAGE,
+                SIGN_INS_READ,
                 KEY_READS[0],
                 KEY_READS[1],
                 DECLARATION_READ,
@@ -2594,8 +2759,12 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
         );
     }
 
-    let deployment =
-        Deployment::signed_in(grants_read(page(&[claude_code_grant(None)], None)).to_vec());
+    let mut responses = with_no_grants(Vec::new());
+    responses.push(connection_page(
+        &[claude_sign_in(RUNNER_ID, "build-1")],
+        None,
+    ));
+    let deployment = Deployment::signed_in(responses);
 
     let output = deployment.doctor_on(&tree, true, RUNNER_ID);
 
@@ -2607,11 +2776,11 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
         "credential_usable",
         Some("credential"),
     );
-    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE]);
+    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE, SIGN_INS_READ]);
 
     // A runner asks for a key only where the workflow declares the coding agent, so the same
     // steps without the declaration read no key or declaration, whatever Acme holds.
-    let deployment = Deployment::signed_in(with_no_grants(Vec::new()));
+    let deployment = Deployment::signed_in(with_no_member_credentials(Vec::new()));
 
     let output = deployment.doctor_on(&single_file_tree(&inferring), true, RUNNER_ID);
 
@@ -2631,7 +2800,7 @@ fn workflow_doctor_judges_keys_and_declarations_on_the_runner() {
     ] {
         assert!(action.contains(named), "{named}: {action}");
     }
-    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE]);
+    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE, SIGN_INS_READ]);
 }
 
 #[test]
@@ -2673,7 +2842,7 @@ fn workflow_doctor_requires_a_declaration_in_every_workflow_that_calls_for_an_ag
     let inferring = LINEAR_WORKFLOW.replace("environmentPassthrough: [LINEAR_API_KEY]\n", "");
     let tree = single_file_tree(&declaring(&inferring, &["claude_code"]));
     fs::write(tree.root.join("other.yaml"), &inferring).expect("second named workflow");
-    let deployment = Deployment::signed_in(with_no_grants(Vec::new()));
+    let deployment = Deployment::signed_in(with_no_member_credentials(Vec::new()));
 
     let output = deployment.doctor_with(
         &deployment.server.api_url,
@@ -2706,7 +2875,7 @@ fn workflow_doctor_requires_a_declaration_in_every_workflow_that_calls_for_an_ag
         action.contains("`useful account credential connect anthropic`"),
         "{action}"
     );
-    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE]);
+    assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE, SIGN_INS_READ]);
 }
 
 #[test]
@@ -2715,9 +2884,8 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     let tree = WorkflowTree::new();
     let mut codex = native_grant_in_use();
     codex["authorizations"][0]["report"] = runner_report("foreign_login", None);
-    let grants = [codex, claude_code_grant(None)];
-    let deployment =
-        Deployment::signed_in([ready_linear_reads(&grants), ready_linear_reads(&grants)].concat());
+    let reads = ready_linear_and_sign_in_reads(&[codex], &[claude_sign_in(RUNNER_ID, "build-1")]);
+    let deployment = Deployment::signed_in([reads.clone(), reads].concat());
 
     let output = deployment.doctor_on(&tree, true, RUNNER_ID);
 
@@ -2732,7 +2900,7 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     );
     // The host's own Codex login, which the runner reported on the grant's authorization.
     assert_judged(&report, "codex", "met", "host_login", Some("host"));
-    // A Claude Code grant pending on the runner.
+    // A Claude Code sign-in pending on the runner.
     assert_judged(
         &report,
         "claude_code",
@@ -2762,13 +2930,14 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
 }
 
 #[test]
-fn workflow_doctor_on_a_runner_fails_a_grant_not_authorized_for_it() {
+fn workflow_doctor_ignores_a_legacy_claude_code_grant() {
     let tree = WorkflowTree::new();
     let mut codex = native_grant_in_use();
     codex["authorizations"][0]["report"] = runner_report("foreign_login", None);
-    let mut claude_code = claude_code_grant(None);
-    claude_code["authorizations"] = json!([]);
-    let deployment = Deployment::signed_in(ready_linear_reads(&[codex, claude_code]));
+    let mut legacy = codex_grant_with_report(Some(runner_report("foreign_login", None)));
+    legacy["provider"] = json!("claude_code");
+    legacy["id"] = json!("agl_01k0z6r1w8f4jy2m7q9v3x5abe");
+    let deployment = Deployment::signed_in(ready_linear_and_sign_in_reads(&[codex, legacy], &[]));
 
     let output = deployment.doctor_on(&tree, true, RUNNER_ID);
 
@@ -2778,9 +2947,9 @@ fn workflow_doctor_on_a_runner_fails_a_grant_not_authorized_for_it() {
         &report,
         "claude_code",
         "missing",
-        "credential_not_authorized",
-        "authorize_runner",
-        &format!("useful account credential authorize {CLAUDE_CODE_GRANT_ID} --runner"),
+        "credential_not_connected",
+        "connect",
+        "useful account credential connect claude_code --runner",
     );
     assert_judged(&report, "codex", "met", "host_login", Some("host"));
     assert_eq!(report["summary"]["missing"], 1);
@@ -2789,17 +2958,17 @@ fn workflow_doctor_on_a_runner_fails_a_grant_not_authorized_for_it() {
 
 #[test]
 fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
-    let tree = single_file_tree(LINEAR_WORKFLOW);
+    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
     let cases = [
         (
             vec![],
             "missing",
             "credential_not_connected",
             "connect",
-            "useful account credential connect claude_code",
+            "useful account credential connect codex",
         ),
         (
-            vec![claude_code_grant(Some(runner_report(
+            vec![codex_grant_with_report(Some(runner_report(
                 "delivered",
                 Some("refused"),
             )))],
@@ -2809,7 +2978,7 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
             "useful account credential reconnect",
         ),
         (
-            vec![claude_code_grant(Some(runner_report(
+            vec![codex_grant_with_report(Some(runner_report(
                 "install_failed",
                 None,
             )))],
@@ -2821,8 +2990,8 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
         // A grant authorized for the runner is reported before one that is not.
         (
             vec![
-                unauthorized_claude_code_grant(),
-                claude_code_grant(Some(runner_report("install_failed", None))),
+                unauthorized_codex_grant(),
+                codex_grant_with_report(Some(runner_report("install_failed", None))),
             ],
             "missing",
             "credential_not_ready",
@@ -2837,7 +3006,7 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
 
         assert_eq!(output.status.code(), Some(1), "{code}: {output:?}");
         let report = json_report(&output);
-        assert_grant_fails(&report, "claude_code", state, code, next_action, command);
+        assert_grant_fails(&report, "codex", state, code, next_action, command);
         assert_judged(
             &report,
             "linear",
@@ -2854,11 +3023,7 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
     assert_eq!(human.status.code(), Some(1), "{human:?}");
     let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
     let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
-    for field in [
-        "✗ Claude Code",
-        "code: credential_not_connected",
-        "missing: 1",
-    ] {
+    for field in ["✗ Codex", "code: credential_not_connected", "missing: 1"] {
         assert!(lines.contains(&field), "{field} missing from:\n{stdout}");
     }
     deployment.linear_list_requests();
@@ -2866,18 +3031,18 @@ fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
 
 #[test]
 fn workflow_doctor_on_a_runner_meets_a_need_with_a_grant_it_can_use() {
-    let tree = single_file_tree(LINEAR_WORKFLOW);
+    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
     // Available, unverified at its generation and pending the runner's report.
-    for claude_code in [
-        claude_code_grant(Some(runner_report("delivered", Some("accepted")))),
-        claude_code_grant(Some(runner_report("delivered", None))),
-        claude_code_grant(None),
+    for codex in [
+        codex_grant_with_report(Some(runner_report("delivered", Some("accepted")))),
+        codex_grant_with_report(Some(runner_report("delivered", None))),
+        codex_grant_with_report(None),
     ] {
         let grants = [
             linear_grant_for(ENDED_RUNNER_ID),
             oauth_grant(OAUTH_GRANT_ID, "github", "active"),
             linear_grant_for(RUNNER_ID),
-            claude_code,
+            codex,
         ];
         // No Linear connection: the grant meets the need before the connection would.
         let deployment = Deployment::signed_in(
@@ -2892,7 +3057,7 @@ fn workflow_doctor_on_a_runner_meets_a_need_with_a_grant_it_can_use() {
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json_report(&output);
-        for kind in ["linear", "claude_code"] {
+        for kind in ["linear", "codex"] {
             assert_judged(
                 &report,
                 kind,
@@ -2905,10 +3070,9 @@ fn workflow_doctor_on_a_runner_meets_a_need_with_a_grant_it_can_use() {
     }
 }
 
-// SC-CREDAUTH-3
 #[test]
 fn workflow_doctor_judges_a_pool_runners_login_and_conflict() {
-    let tree = single_file_tree(LINEAR_WORKFLOW);
+    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
     for (conflict, report, expected) in [
         (
             false,
@@ -2918,7 +3082,7 @@ fn workflow_doctor_judges_a_pool_runners_login_and_conflict() {
         (true, None, "conflict"),
         (false, Some(runner_report("foreign_login", None)), "host"),
     ] {
-        let mut grant = claude_code_grant(None);
+        let mut grant = codex_grant_with_report(None);
         let mut pool =
             super::grant::pool_authorization("aga_01k0z6r1w8f4jy2m7q9v3x5abf", ORGANIZATION_ID);
         let mut runner = json!({"runnerId": RUNNER_ID, "conflict": conflict});
@@ -2931,22 +3095,22 @@ fn workflow_doctor_judges_a_pool_runners_login_and_conflict() {
         let output = deployment.doctor_on(&tree, true, RUNNER_ID);
         let report = json_report(&output);
         assert_eq!(
-            held(&report, "claude_code")["authorizations"][0]["access"],
+            held(&report, "codex")["authorizations"][0]["access"],
             "pool"
         );
         match expected {
             "conflict" => assert_grant_fails(
                 &report,
-                "claude_code",
+                "codex",
                 "missing",
                 "credential_not_ready",
                 "resolve_runner_conflict",
                 "useful account credential deauthorize",
             ),
-            "host" => assert_judged(&report, "claude_code", "met", "host_login", Some("host")),
+            "host" => assert_judged(&report, "codex", "met", "host_login", Some("host")),
             _ => assert_judged(
                 &report,
-                "claude_code",
+                "codex",
                 "met",
                 "credential_usable",
                 Some("credential"),
@@ -2963,6 +3127,7 @@ fn workflow_doctor_on_a_runner_keeps_a_failing_connection_code() {
         [
             vec![connection_page(&[], None)],
             grants_read(page(&[linear_grant_for(ENDED_RUNNER_ID)], None)).to_vec(),
+            vec![connection_page(&[], None)],
         ]
         .concat(),
     );
@@ -3165,18 +3330,24 @@ fn workflow_doctor_loads_nothing_when_no_kind_is_needed() {
 #[test]
 fn workflow_doctor_names_the_grant_commands_for_each_coding_agent() {
     let report = json_report(&doctor(&WorkflowTree::new(), true));
-
-    for kind in ["claude_code", "codex"] {
-        let next_action = next_action(requirement(&report, kind));
-        assert!(
-            next_action.contains(&format!("useful account credential connect {kind}")),
-            "{kind}: {next_action}"
-        );
-        assert!(
-            next_action.contains("useful account credential authorize"),
-            "{kind}: {next_action}"
-        );
-    }
+    let claude = next_action(requirement(&report, "claude_code"));
+    assert!(
+        claude.contains("useful account credential connect claude_code --runner RUNNER"),
+        "{claude}"
+    );
+    assert!(
+        !claude.contains("useful account credential authorize CREDENTIAL"),
+        "{claude}"
+    );
+    let codex = next_action(requirement(&report, "codex"));
+    assert!(
+        codex.contains("useful account credential connect codex"),
+        "{codex}"
+    );
+    assert!(
+        codex.contains("useful account credential authorize CREDENTIAL"),
+        "{codex}"
+    );
 }
 
 /// `workflow` declaring `integrations` under `requires`, which is the one root block it adds.
@@ -3527,7 +3698,7 @@ fn workflow_doctor_reports_a_required_secret_beside_providers_without_another_cl
 
     for runner in [None, Some(RUNNER_ID)] {
         let read = |tree: &WorkflowTree| {
-            let deployment = Deployment::signed_in(ready_linear_reads(&[]));
+            let deployment = Deployment::signed_in(ready_linear_and_sign_in_reads(&[], &[]));
             let output = match runner {
                 Some(runner) => deployment.doctor_on(tree, true, runner),
                 None => deployment.doctor(tree, true),
@@ -3586,7 +3757,7 @@ fn github_authorization(runs: &str) -> Value {
 /// The reads of one doctor of `claude_code_tree()` in the project `PROJECT_ID` on `RUNNER_ID`:
 /// the project, on an active GitHub repository, the organization's active GitHub App
 /// installation, the connection authorization read answered with `authorizations`, then the
-/// member's Claude Code grant pending on the runner.
+/// member's grants and a Claude Code sign-in pending on the runner.
 fn authorization_reads(authorizations: Vec<u8>) -> Vec<Vec<u8>> {
     [
         vec![
@@ -3594,7 +3765,11 @@ fn authorization_reads(authorizations: Vec<u8>) -> Vec<Vec<u8>> {
             connection_page(&[github_installation("active")], None),
             authorizations,
         ],
-        github_grants_read(page(&[claude_code_grant(None)], None)).to_vec(),
+        grants_read(page(&[], None)).to_vec(),
+        vec![
+            connection_page(&[claude_sign_in(RUNNER_ID, "build-1")], None),
+            predating_served(),
+        ],
     ]
     .concat()
 }
@@ -3617,15 +3792,17 @@ impl Deployment {
 }
 
 /// Asserts that the requests of one doctor of `claude_code_tree()` read the project, the GitHub
-/// installations, the connection authorizations, the member's grants and the served providers.
+/// installations, connection authorizations, the member's grants and sign-ins and the served
+/// providers, in that order.
 fn assert_authorization_requests(requests: &[String]) {
-    assert_eq!(requests.len(), 6, "{requests:?}");
+    assert_eq!(requests.len(), 7, "{requests:?}");
     for (request, expected) in requests.iter().zip([
         PROJECT_READ,
         GITHUB_LIST,
         AUTHORIZATIONS_READ,
         READ_ACME,
         LIST_FIRST_PAGE,
+        SIGN_INS_READ,
         READ_SERVED,
     ]) {
         assert!(request.starts_with(expected), "{request}");
@@ -3812,7 +3989,11 @@ fn workflow_doctor_reads_no_authorization_without_a_github_requirement() {
                 project(Some(gitlab_repository("active", None))),
                 connection_page(&[gitlab_connection("active", None)], None),
             ],
-            grants_read(page(&[claude_code_grant(None)], None)).to_vec(),
+            grants_read(page(&[], None)).to_vec(),
+            vec![connection_page(
+                &[claude_sign_in(RUNNER_ID, "build-1")],
+                None,
+            )],
         ]
         .concat(),
     );
@@ -4190,7 +4371,7 @@ fn workflow_doctor_classifies_mixed_connection_lists_by_precedence() {
     disconnected["id"] = "lcn_01k0z6r1w8f4jy2m7q9v3x5abd".into();
     let mut deleted = linear_connection("deleted", &["read"]);
     deleted["id"] = "lcn_01k0z6r1w8f4jy2m7q9v3x5abe".into();
-    let linear = Deployment::signed_in(with_no_grants(vec![connection_page(
+    let linear = Deployment::signed_in(with_no_member_credentials(vec![connection_page(
         &[disconnected, linear_connection("active", &[]), deleted],
         None,
     )]));
@@ -4208,7 +4389,7 @@ fn workflow_doctor_classifies_mixed_connection_lists_by_precedence() {
     disconnected["id"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abe".into();
     let mut unverified = gitlab_connection("needs_attention", Some("unverified_authority"));
     unverified["id"] = "glc_01k0z6r1w8f4jy2m7q9v3x5abf".into();
-    let gitlab = Deployment::signed_in(with_no_grants(vec![connection_page(
+    let gitlab = Deployment::signed_in(with_no_member_credentials(vec![connection_page(
         &[
             refused,
             disconnected,
@@ -4232,7 +4413,7 @@ fn workflow_doctor_classifies_mixed_connection_lists_by_precedence() {
 fn workflow_doctor_classifies_a_missing_connection_with_an_unavailable_repository() {
     let tree = claude_code_tree();
     let git = recording_gitlab_git();
-    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
+    let deployment = Deployment::signed_in(with_no_member_credentials_for_github(vec![
         project(Some(github_repository("unavailable"))),
         connection_page(&[], None),
     ]));

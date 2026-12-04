@@ -1,7 +1,7 @@
 //! The report of `useful workflow doctor`: the credentials a workflow tree declares, each judged
 //! met, failing or unverified on what Cloud showed of the organization's connections and, with
-//! `--runner`, of grants, keys and host declarations on that runner, with what the member holds
-//! of each provider beside it and where a declaring file's integrations and the inference differ,
+//! `--runner`, of grants, sign-ins, keys and host declarations on that runner, with what the
+//! member holds beside each provider and any differences between declared and inferred needs,
 //! printed as a checklist or a JSON document.
 
 use std::collections::BTreeMap;
@@ -223,7 +223,7 @@ impl<'a> Report<'a> {
         Some(self.grants.as_ref()?.of(requirement.provider()?.kind))
     }
 
-    /// With a runner named, the host's login and usable sign-in grants take precedence.
+    /// With a runner named, the host's Codex login and the member's usable credentials take precedence.
     /// A coding agent may also be served by an API key or a host declaration; an integration
     /// takes the state of its Cloud read before falling back to the member's grant status.
     fn verdict(&self, requirement: &CredentialRequirement) -> Verdict {

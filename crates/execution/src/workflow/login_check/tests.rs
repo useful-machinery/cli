@@ -23,7 +23,7 @@ use crate::workflow::test_support::{ControlledClock, host_scaled_watchdog};
 
 /// The bound each case gives; the controlled clock turns it into a registered deadline.
 const BOUND: Duration = Duration::from_millis(4_321);
-const CLAUDE_CODE_TOKEN: &str = "login-check-oauth-token";
+const BEDROCK_SELECTOR: &str = "CLAUDE_CODE_USE_BEDROCK";
 const WATCHDOG_BASE: Duration = Duration::from_secs(20);
 
 /// Records the program's process, working directory, its entries and environment, then
@@ -240,7 +240,7 @@ fn claude_stand_in(frames: &[Value], hang: bool) -> (StandIn, ValidatedClaudeCod
     std::fs::write(&frames_path, transcript).unwrap();
     stand_in.set("CLAUDE_CONFIG_DIR", config);
     stand_in.set("LOGIN_CHECK_FRAMES", frames_path);
-    stand_in.set(CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_TOKEN);
+    stand_in.set(BEDROCK_SELECTOR, "1");
     if hang {
         stand_in.set("LOGIN_CHECK_HANG", "1");
     }
@@ -296,7 +296,14 @@ async fn check_claude_code(
     installation: &ValidatedClaudeCodeInstallation,
 ) -> HarnessLoginCheck {
     let (clock, _control) = ControlledClock::new();
-    check_claude_code_login(installation, stand_in.snapshot(), None, BOUND, clock).await
+    check_claude_code_login(
+        installation,
+        stand_in.snapshot(),
+        ClaudeCodeCloudProvider::Bedrock,
+        BOUND,
+        clock,
+    )
+    .await
 }
 
 async fn check_codex(
@@ -320,7 +327,7 @@ async fn a_claude_code_turn_that_completes_is_accepted() {
         let (stand_in, installation) = claude_stand_in(&claude_completed_turn(), false);
         let check = check_claude_code(&stand_in, &installation).await;
         assert_eq!(check, HarnessLoginCheck::Accepted);
-        stand_in.assert_contained_launch(CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_TOKEN.as_ref());
+        stand_in.assert_contained_launch(BEDROCK_SELECTOR, "1".as_ref());
         // The check leaves the service's Claude Code configuration directory
         // as it found it.
         let config = stand_in.root().join("claude-config");
@@ -336,7 +343,7 @@ async fn a_claude_code_authentication_failure_is_refused() {
             claude_stand_in(&claude_api_error("authentication_failed", 401), false);
         let check = check_claude_code(&stand_in, &installation).await;
         assert_eq!(check, HarnessLoginCheck::Refused);
-        stand_in.assert_contained_launch(CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_TOKEN.as_ref());
+        stand_in.assert_contained_launch(BEDROCK_SELECTOR, "1".as_ref());
     })
     .await;
 }
@@ -352,7 +359,7 @@ async fn a_claude_code_overload_gives_no_answer_with_its_harness_error() {
                 class: "overloaded"
             })
         );
-        stand_in.assert_contained_launch(CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_TOKEN.as_ref());
+        stand_in.assert_contained_launch(BEDROCK_SELECTOR, "1".as_ref());
     })
     .await;
 }
@@ -362,13 +369,19 @@ async fn a_claude_code_turn_that_never_ends_times_out_at_the_bound_and_is_stoppe
     with_watchdog("claude code timed out", async {
         let (stand_in, installation) = claude_stand_in(&[claude_init()], true);
         let (clock, control) = ControlledClock::new();
-        let check = check_claude_code_login(&installation, stand_in.snapshot(), None, BOUND, clock);
+        let check = check_claude_code_login(
+            &installation,
+            stand_in.snapshot(),
+            ClaudeCodeCloudProvider::Bedrock,
+            BOUND,
+            clock,
+        );
         let check = assert_times_out_at_the_bound(&stand_in, check, control).await;
         assert_eq!(
             check,
             HarnessLoginCheck::NoAnswer(HarnessLoginCheckCause::TimedOut)
         );
-        stand_in.assert_contained_launch(CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_TOKEN.as_ref());
+        stand_in.assert_contained_launch(BEDROCK_SELECTOR, "1".as_ref());
     })
     .await;
 }
@@ -395,9 +408,7 @@ async fn a_claude_code_program_that_cannot_start_gives_no_answer_as_a_start_fail
 async fn a_check_without_the_login_variable_starts_nothing() {
     with_watchdog("claude code without its login", async {
         let (mut stand_in, installation) = claude_stand_in(&claude_completed_turn(), false);
-        stand_in
-            .environment
-            .remove(OsStr::new(CLAUDE_CODE_LOGIN_VARIABLE));
+        stand_in.environment.remove(OsStr::new(BEDROCK_SELECTOR));
         let check = check_claude_code(&stand_in, &installation).await;
         assert_eq!(
             check,

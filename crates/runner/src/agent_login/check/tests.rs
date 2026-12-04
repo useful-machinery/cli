@@ -1,9 +1,10 @@
+use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
+
+use useful_execution::CLAUDE_CODE_OAUTH_TOKEN_VARIABLE;
 
 use super::*;
-
-const RUNNERS_TOKEN: &str = "sk-ant-oat01-the-runners-claude-code-token";
 
 /// A process snapshot that carries the host's own Claude Code key, its
 /// configuration directory and token, a GitHub token, `HOME` and one other
@@ -14,7 +15,7 @@ fn process() -> EnvironmentSnapshot {
             ("ANTHROPIC_API_KEY", "service-anthropic-key"),
             ("CLAUDE_CONFIG_DIR", "/service/claude"),
             (
-                CLAUDE_CODE_LOGIN_VARIABLE,
+                CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
                 "sk-ant-oat01-the-services-own-token",
             ),
             ("GH_TOKEN", "service-gh-token"),
@@ -28,79 +29,30 @@ fn process() -> EnvironmentSnapshot {
     )
 }
 
-/// The runner's agent-login directory in a fresh private state directory,
-/// keeping `RUNNERS_TOKEN` as its Claude Code token, as setup leaves it.
-fn keeping_the_runners_token() -> (tempfile::TempDir, LoginDirectory) {
+#[test]
+fn codex_checks_use_the_runners_home_and_apply_the_mode_to_other_names() {
     let state = tempfile::tempdir().unwrap();
     let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(directory.path())
-        .unwrap();
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.claude_code_token())
-        .unwrap();
-    std::io::Write::write_all(&mut file, RUNNERS_TOKEN.as_bytes()).unwrap();
-    (state, directory)
-}
-
-fn value<'a>(environment: &'a EnvironmentSnapshot, name: &str) -> Option<&'a OsStr> {
-    environment.variable(OsStr::new(name))
-}
-
-#[test]
-fn a_check_made_under_cloud_runs_with_the_runners_login_and_without_the_blocked_names() {
-    let (_state, directory) = keeping_the_runners_token();
-
-    let environment = checked_environment(
-        &process(),
-        Some(CredentialMode::Cloud),
-        &directory,
-        CLAUDE_CODE_LOGIN_VARIABLE,
-        claude_code::offered_token,
-    );
-
-    assert_eq!(
-        value(&environment, CLAUDE_CODE_LOGIN_VARIABLE),
-        Some(OsStr::new(RUNNERS_TOKEN))
-    );
-    for name in ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "GH_TOKEN"] {
-        assert_eq!(value(&environment, name), None, "{name}");
+    fs::create_dir_all(directory.codex_home()).unwrap();
+    fs::write(codex::auth_path(&directory), b"{}").unwrap();
+    let mut variables = process().variables().clone();
+    variables.insert(CODEX_LOGIN_VARIABLE.into(), "/service/codex".into());
+    let process = EnvironmentSnapshot::new(variables);
+    for mode in [None, Some(CredentialMode::Cloud)] {
+        let environment = checked_environment(&process, mode, &directory);
+        assert_eq!(
+            environment.variable(OsStr::new(CODEX_LOGIN_VARIABLE)),
+            Some(directory.codex_home().as_os_str())
+        );
+        assert_eq!(
+            environment.variable(OsStr::new("GH_TOKEN")),
+            mode.is_none().then_some(OsStr::new("service-gh-token"))
+        );
+        assert_eq!(
+            environment.variable(OsStr::new("SERVICE_OTHER")),
+            Some(OsStr::new("kept"))
+        );
     }
-    assert_eq!(
-        value(&environment, "HOME"),
-        Some(OsStr::new("/service/home"))
-    );
-    assert_eq!(
-        value(&environment, "SERVICE_OTHER"),
-        Some(OsStr::new("kept"))
-    );
-    assert_eq!(value(&environment, "CLAUDE_CODE_USE_BEDROCK"), None);
-    assert_eq!(value(&environment, "CLAUDE_CODE_USE_VERTEX"), None);
-    assert_eq!(environment.variables().len(), 4);
-}
-
-#[test]
-fn a_check_made_under_no_mode_uses_the_runners_login_and_keeps_other_names() {
-    let (_state, directory) = keeping_the_runners_token();
-    let process = process();
-
-    let environment = checked_environment(
-        &process,
-        None,
-        &directory,
-        CLAUDE_CODE_LOGIN_VARIABLE,
-        claude_code::offered_token,
-    );
-
-    let mut expected = process.variables().clone();
-    expected.insert(CLAUDE_CODE_LOGIN_VARIABLE.into(), RUNNERS_TOKEN.into());
-    expected.remove(OsStr::new("CLAUDE_CODE_USE_BEDROCK"));
-    expected.remove(OsStr::new("CLAUDE_CODE_USE_VERTEX"));
-    assert_eq!(environment.variables(), &expected);
 }
 
 #[test]
@@ -124,8 +76,8 @@ fn a_declared_bedrock_check_uses_its_host_configuration_without_another_login() 
         }
     }
 
-    let (_state, directory) = keeping_the_runners_token();
     let fixture = tempfile::tempdir().unwrap();
+    let directory = LoginDirectory::beside(&fixture.path().join("runner-state.json"));
     let script = fixture.path().join("claude");
     let capture = fixture.path().join("environment");
     fs::write(

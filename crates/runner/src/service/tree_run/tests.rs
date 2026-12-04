@@ -975,7 +975,7 @@ fn write_claude_code_token(directory: &crate::agent_login::directory::LoginDirec
         .mode(0o700)
         .create(directory.path())
         .unwrap();
-    let token = directory.claude_code_token();
+    let token = directory.path().join("claude-code.token");
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -985,19 +985,6 @@ fn write_claude_code_token(directory: &crate::agent_login::directory::LoginDirec
         .write_all(KEPT_CLAUDE_CODE_TOKEN.as_bytes())
         .unwrap();
     token
-}
-
-#[tokio::test]
-async fn kept_agent_login_reaches_the_runtime_that_creates_the_run() {
-    let mut fixture = fixture_with(TREE_DIGEST, "exited", "\"planned\"", &[]);
-    let _state = keep_claude_code_token(&mut fixture);
-
-    execute(&mut fixture).await;
-
-    assert!(
-        logged_lines(&fixture.log, "create.env")
-            .contains(&format!("CLAUDE_CODE_OAUTH_TOKEN={KEPT_CLAUDE_CODE_TOKEN}"))
-    );
 }
 
 /// Starts the fixture's run, lets `change` act on the agent-login directory while the run
@@ -1019,42 +1006,23 @@ async fn answer_after(fixture: &mut Fixture, change: impl FnOnce()) {
     assert_eq!(resumes(&fixture.log), 1);
 }
 
-// The `resume` that continues a run from a wait is offered the Claude Code login the
-// runner holds when it starts, not the one the run was admitted with.
 #[tokio::test]
-async fn a_run_that_waited_through_a_replaced_login_resumes_with_the_new_one() {
-    const REPLACED: &str = "sk-ant-oat01-replaced-claude-code-token";
+async fn a_stored_claude_code_token_is_absent_from_the_workflow_runtime() {
     let mut fixture = control_wait_fixture("answer", &[]);
     let (_state, token) = keep_claude_code_token(&mut fixture);
 
-    answer_after(&mut fixture, || fs::write(&token, REPLACED).unwrap()).await;
+    answer_after(&mut fixture, || {
+        fs::write(&token, "synthetic-replacement-token").unwrap()
+    })
+    .await;
 
-    assert!(
-        logged_lines(&fixture.log, "create.env")
-            .contains(&format!("CLAUDE_CODE_OAUTH_TOKEN={KEPT_CLAUDE_CODE_TOKEN}"))
-    );
-    let resumed = logged_lines(&fixture.log, "resume.env");
-    assert!(resumed.contains(&format!("CLAUDE_CODE_OAUTH_TOKEN={REPLACED}")));
-    assert!(!resumed.contains(&format!("CLAUDE_CODE_OAUTH_TOKEN={KEPT_CLAUDE_CODE_TOKEN}")));
-}
-
-// A run that waited through the removal of the Claude Code login resumes offered none.
-#[tokio::test]
-async fn a_run_that_waited_through_a_removed_login_resumes_with_none() {
-    let mut fixture = control_wait_fixture("answer", &[]);
-    let (_state, token) = keep_claude_code_token(&mut fixture);
-
-    answer_after(&mut fixture, || fs::remove_file(&token).unwrap()).await;
-
-    assert!(
-        logged_lines(&fixture.log, "create.env")
-            .contains(&format!("CLAUDE_CODE_OAUTH_TOKEN={KEPT_CLAUDE_CODE_TOKEN}"))
-    );
-    assert!(
-        logged_lines(&fixture.log, "resume.env")
-            .iter()
-            .all(|line| !line.starts_with("CLAUDE_CODE_OAUTH_TOKEN="))
-    );
+    for log in ["create.env", "resume.env"] {
+        assert!(
+            logged_lines(&fixture.log, log)
+                .iter()
+                .all(|line| !line.starts_with("CLAUDE_CODE_OAUTH_TOKEN="))
+        );
+    }
 }
 
 // a run admitted in `host` is offered no agent login at any of
@@ -1314,7 +1282,7 @@ steps:
         - -ec
         - |
           printf '%s\n' "${ANTHROPIC_API_KEY-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" \
-            "${ANTHROPIC_API_KEY_FILE-unset}" > picked-credentials
+            "${CLAUDE_CONFIG_DIR-unset}" > picked-credentials
           while test -f hold-for-pick; do sleep 0.05; done
 "#,
     executable: false,
@@ -1428,8 +1396,9 @@ async fn a_tree_uses_the_claude_code_sign_in_without_asking_for_a_key() {
     use useful_execution::IntegrationAs;
 
     let mut fixture = claude_code_credential_tree();
-    let issued = issue_github_token(&mut fixture, &[]);
-    let _state = keep_claude_code_token(&mut fixture);
+    let issued =
+        crate::service::test_support::tree_fixture::issue_github_token_with_sign_in(&mut fixture);
+    let sign_in = issued.install_sign_in(1);
     let anthropic = GrantProvider::token_service("anthropic").unwrap();
     issued.cloud.answer_grant_token_at(
         anthropic.clone(),
@@ -1443,7 +1412,7 @@ async fn a_tree_uses_the_claude_code_sign_in_without_asking_for_a_key() {
     let credentials = read_claude_code_step_credentials(&mut fixture, &workspace).await;
     assert_eq!(
         credentials,
-        format!("unset\n{KEPT_CLAUDE_CODE_TOKEN}\nunset\n")
+        format!("unset\nunset\n{}\n", sign_in.display())
     );
     assert!(
         issued
@@ -1875,15 +1844,12 @@ async fn a_cloud_run_waits_at_the_first_command_for_its_members_linear_credentia
     );
 }
 
-// a run admitted in `cloud` on a service that has
-// a Claude Code login of its own is started with the login Cloud authorizes the runner, which
-// the admission's pass installs, and the `resume` that continues it from a wait, whose
-// environment is built again from the process environment, is offered no service value of a
-// blocked name either.
+// A Cloud-mode run gets no legacy or host token on its first command or
+// when it resumes with a freshly built environment.
 #[tokio::test]
-async fn a_cloud_run_is_offered_the_runners_login_at_each_command_and_never_the_services() {
+async fn a_cloud_run_receives_no_legacy_token_at_any_runtime_command() {
     use crate::control_protocol::CredentialMode;
-    use crate::service::test_support::{fake_agent_login_material, fake_claude_code_authorized};
+    use crate::service::test_support::fake_claude_code_authorized;
 
     let service = [
         (
@@ -1897,15 +1863,16 @@ async fn a_cloud_run_is_offered_the_runners_login_at_each_command_and_never_the_
     let issued = issue_github_token(&mut fixture, &service);
     issued.cloud.answer_credential_providers(Ok(Vec::new()));
     issued.cloud.answer(fake_claude_code_authorized(1));
-    let delivered = String::from_utf8(fake_agent_login_material(1)).unwrap();
 
     answer_after(&mut fixture, || {}).await;
 
-    assert_eq!(issued.cloud.deliveries(), 1);
+    assert_eq!(issued.cloud.deliveries(), 0);
     for log in ["create.env", "resume.env"] {
         let environment = logged_lines(&fixture.log, log);
         assert!(
-            environment.contains(&format!("CLAUDE_CODE_OAUTH_TOKEN={delivered}")),
+            !environment
+                .iter()
+                .any(|line| line.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")),
             "{log}"
         );
         assert!(!holds_a_service_blocked_value(&environment), "{log}");
@@ -11715,7 +11682,9 @@ HELP
     exit 0
     ;;
 esac
-test "$CLAUDE_CODE_OAUTH_TOKEN" = "$(cat "${0%/*}/expected-token")"
+generation=$(cat "$CLAUDE_CONFIG_DIR/generation")
+test "$generation" = "$(cat "${0%/*}/expected-generation")"
+test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}"
 printf 'called\n' >> "${0%/*}/claude-calls"
 model=
 session=
@@ -11727,9 +11696,9 @@ for argument in "$@"; do
 done
 IFS= read -r _ || :
 printf '{"type":"system","subtype":"init","cwd":"%s","session_id":"%s","model":"%s","permissionMode":"auto","claude_code_version":"2.1.321"}\n' "$PWD" "$session" "$model"
-if test -f "${0%/*}/limit-token" && test "$CLAUDE_CODE_OAUTH_TOKEN" = "$(cat "${0%/*}/limit-token")"; then
+if test -f "${0%/*}/limit-first-generation" && test "$generation" = 1; then
   printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":4102444800},"session_id":"%s"}\n' "$session"
-  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"rate_limit","session_id":"%s"}\n' "$session"
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"usage_limit_exceeded","session_id":"%s"}\n' "$session"
   exit 0
 fi
 printf '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-login","type":"message","role":"assistant","content":[],"model":"%s","usage":{"input_tokens":1,"output_tokens":0}}},"session_id":"%s","parent_tool_use_id":null}\n' "$model" "$session"
@@ -11764,31 +11733,24 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
     use crate::agent_login::directory::LoginDirectory;
     use crate::agent_login::readiness::{ReadinessDocument, UseOutcome, readiness_path};
     use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
-    use crate::control_protocol::{AgentLoginProvider, CredentialMode};
+    use crate::agent_login::sign_in::{FAKE_SIGN_IN_ID, fake_sign_in_program};
+    use crate::control_protocol::CredentialMode;
     use crate::service::control::{AdmissionAgentLogins, LiveStatus};
-    use crate::service::test_support::{
-        FakeAgentLoginCloud, fake_agent_login_material, fake_agent_login_setup,
-        fake_claude_code_authorized,
-    };
+    use crate::service::test_support::{FakeAgentLoginCloud, fake_agent_login_setup};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum LoginChange {
         None,
         BeforeStart,
         ReplaceWhileWaiting,
-        RetryWhileWaiting,
     }
 
     for change in [
         LoginChange::None,
         LoginChange::BeforeStart,
         LoginChange::ReplaceWhileWaiting,
-        LoginChange::RetryWhileWaiting,
     ] {
-        let waits = matches!(
-            change,
-            LoginChange::ReplaceWhileWaiting | LoginChange::RetryWhileWaiting
-        );
+        let waits = change == LoginChange::ReplaceWhileWaiting;
         let generation = if matches!(
             change,
             LoginChange::BeforeStart | LoginChange::ReplaceWhileWaiting
@@ -11813,15 +11775,19 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
                 useful: useful_with_claude_login_fixture,
             },
         );
-        let expected_token = fixture._temporary.path().join("expected-token");
-        let limit_token = fixture._temporary.path().join("limit-token");
+        let expected_generation = fixture._temporary.path().join("expected-generation");
+        let limit_first_generation = fixture._temporary.path().join("limit-first-generation");
         fs::write(
-            &expected_token,
-            fake_agent_login_material(if waits { 1 } else { generation }),
+            &expected_generation,
+            if waits {
+                "1".to_owned()
+            } else {
+                generation.to_string()
+            },
         )
         .unwrap();
         if waits {
-            fs::write(&limit_token, fake_agent_login_material(1)).unwrap();
+            fs::write(&limit_first_generation, []).unwrap();
         }
         let tree = fixture.offer.execution_spec.workflow_tree.as_mut().unwrap();
         tree.digest = validated_digest(&built_useful(), CLAUDE_LOGIN_TREE);
@@ -11831,14 +11797,17 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
         fixture.offer.credential_mode = Some(CredentialMode::Cloud);
         let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
         keep_agent_logins_in(&mut fixture.manager, directory.clone());
-        let cloud = FakeAgentLoginCloud::new(fake_claude_code_authorized(1));
+        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
         cloud.answer_credential_providers(Ok(Vec::new()));
         let (recorder, _capture) =
             crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
         let setup = Arc::new(AgentLoginSetup::new(
-            fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder),
+            fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder)
+                .with_sign_ins(Some(fake_sign_in_program(state.path()))),
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ));
+        setup.install_sign_in_for_test(FAKE_SIGN_IN_ID, 1);
+        cloud.answer_assignment_sign_in(1);
         let status = Arc::new(LiveStatus::new(
             "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
             "rrc_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
@@ -11858,11 +11827,16 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
                 .unwrap()
         };
         let admitted = readiness();
-        let login = admitted.login(AgentLoginProvider::ClaudeCode).unwrap();
-        assert_eq!(login.installation().unwrap().generation, 1);
+        let login = admitted
+            .sign_ins
+            .iter()
+            .find(|sign_in| sign_in.id == FAKE_SIGN_IN_ID)
+            .unwrap();
+        assert_eq!(login.generation, 1);
         assert_eq!(login.last_use, None);
         if change == LoginChange::BeforeStart {
-            cloud.answer(fake_claude_code_authorized(2));
+            setup.install_sign_in_for_test(FAKE_SIGN_IN_ID, 2);
+            cloud.answer_assignment_sign_in(2);
             assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
         }
         start_offered(&mut fixture.manager, &fixture.offer).spawn();
@@ -11891,21 +11865,10 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
             assert_eq!(wait.kind, "credential", "{change:?}");
             assert_eq!(wait.step, [json!("check")], "{change:?}");
             assert_eq!(wait.credential, Some(expected), "{change:?}");
-            if change == LoginChange::ReplaceWhileWaiting {
-                fs::write(expected_token, fake_agent_login_material(2)).unwrap();
-                cloud.answer(fake_claude_code_authorized(2));
-                assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
-            } else {
-                fs::remove_file(limit_token).unwrap();
-                send_control(
-                    &mut fixture,
-                    CONTROL_ID,
-                    json!({
-                        "kind": "retry",
-                        "wait": {"kind": "credential", "since": wait.since},
-                    }),
-                );
-            }
+            fs::write(expected_generation, "2").unwrap();
+            setup.install_sign_in_for_test(FAKE_SIGN_IN_ID, 2);
+            cloud.answer_assignment_sign_in(2);
+            assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
         }
         let reports = finished_reports(&mut fixture.manager).await;
         assert!(
@@ -11921,12 +11884,7 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
             "{change:?}"
         );
         if waits {
-            let expected = if change == LoginChange::RetryWhileWaiting {
-                vec![applied(CONTROL_ID, "succeeded")]
-            } else {
-                Vec::new()
-            };
-            assert_eq!(control_applications(&reports), expected, "{change:?}");
+            assert!(control_applications(&reports).is_empty(), "{change:?}");
             // A progress report of the continuing attempt can still carry the wait it
             // continues, so the reports count as one wait while they name the same one.
             let mut waited = reported_waits(&reports, &fixture.offer)
@@ -11939,12 +11897,13 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
         assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
 
         let recorded = readiness();
-        let login = recorded.login(AgentLoginProvider::ClaudeCode).unwrap();
-        assert_eq!(login.installation().unwrap().generation, generation);
-        assert_eq!(
-            login.last_use.map(|last_use| last_use.outcome),
-            Some(UseOutcome::Accepted)
-        );
+        let login = recorded
+            .sign_ins
+            .iter()
+            .find(|sign_in| sign_in.id == FAKE_SIGN_IN_ID)
+            .unwrap();
+        assert_eq!(login.generation, generation);
+        assert_eq!(login.last_use, Some(UseOutcome::Accepted));
     }
 }
 

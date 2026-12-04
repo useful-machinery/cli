@@ -24,7 +24,9 @@ use useful_human_auth::Deployment;
 use super::super::super::secret_file::FileMode;
 use super::consent::{ConsentProvider, Options, write_not_reconnected, write_refusal};
 use super::create::{self, Flow, Login, ProviderArg, Store, first_given};
-use super::{CredentialSelection, GRANT_HELP, GrantArg, Resolved, material, output};
+use super::{
+    CredentialSelection, GRANT_HELP, GrantArg, RUNNER_HELP, Resolved, material, output, sign_in,
+};
 
 pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential or secret, keeping its ID and the runners it is authorized for";
 
@@ -50,6 +52,9 @@ pub(super) struct Command {
     #[arg(long, value_name = "KEY", value_parser = integration_token::parse_key, conflicts_with = "grant", help = integration_token::SECRET_HELP)]
     secret: Option<String>,
 
+    #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
+    runner: Option<String>,
+
     #[arg(long, value_name = "TIME", value_parser = integration_token::parse_expiry, help = integration_token::EXPIRES_HELP)]
     expires_at: Option<String>,
 
@@ -62,8 +67,19 @@ pub(super) struct Command {
     #[arg(long, value_name = "PATH", group = "source", help = create::FROM_FILE_HELP)]
     from_file: Option<PathBuf>,
 
-    #[arg(long, value_name = "PATH", group = "source", help = create::TOKEN_FILE_HELP)]
-    token_file: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "secret",
+        help = "Sign in to Claude Code with an Anthropic Console account"
+    )]
+    console: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "secret",
+        help = "Request single sign-on for Claude Code"
+    )]
+    sso: bool,
 
     #[command(flatten)]
     wait: super::super::super::WaitTimeoutArgs,
@@ -87,6 +103,14 @@ impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
         let target = super::selected(self.grant.clone(), self.secret.clone())
             .ok_or_else(|| anyhow!("choose a credential or --secret KEY"))?;
+        super::check_sign_in_runner(&target, self.runner.as_deref())?;
+        if !target.runner_sign_in() {
+            Self::refuse_unsuited(
+                "provider",
+                [(self.console, "--console"), (self.sso, "--sso")],
+                || "These options apply to Claude Code sign-ins.".to_owned(),
+            )?;
+        }
         if let GrantArg::Secret(secret) = &target {
             return self.replace_secret(deployment, secret);
         }
@@ -95,6 +119,9 @@ impl Command {
             [(self.expires_at.is_some(), "--expires-at")],
             || "Use --expires-at when storing a secret.".to_owned(),
         )?;
+        if target.runner_sign_in() {
+            return self.renew_runner_sign_in(deployment, &target);
+        }
         // A provider name that is no coding agent's names an OAuth grant, which takes no source,
         // or a token, whose `--from-file` is read as a token once it is found.
         let read = match &target {
@@ -126,18 +153,51 @@ impl Command {
             no_wait: self.no_wait,
             timeout: self.wait.timeout,
             runner: None,
+            sign_in_method: sign_in::method(self.console),
+            sso: self.sso,
         }
     }
 
-    /// The login `--from-file` or `--token-file` names, read and checked by the reader of that
-    /// option's coding agent.
-    fn read_login(&self) -> Result<Option<Zeroizing<Vec<u8>>>, CommandFailure> {
-        let read = match (&self.from_file, &self.token_file) {
-            (Some(path), _) => material::read_codex_login(path, FileMode::Private),
-            (None, Some(path)) => material::read_claude_code_token(path),
-            (None, None) => return Ok(None),
+    fn renew_runner_sign_in(&self, deployment: &Deployment, target: &GrantArg) -> CommandResult {
+        Self::refuse_unsuited_to(
+            "sign-in",
+            "Claude Code",
+            [
+                (self.from_file.is_some(), "--from-file"),
+                (self.login, "--login"),
+                (self.device, "--device"),
+                (self.no_wait, "--no-wait"),
+                (self.wait.timeout.is_some(), "--timeout"),
+            ],
+            || match target {
+                GrantArg::RunnerSignIn(id) => format!("  useful account credential reconnect {id}"),
+                _ => format!(
+                    "  useful account credential reconnect claude_code --runner {}",
+                    self.runner.as_deref().unwrap_or("RUNNER")
+                ),
+            },
+        )?;
+        let flow = self.flow();
+        let sign_in = match super::read_sign_in(
+            deployment,
+            &self.options,
+            target,
+            self.runner.as_deref(),
+            output::Family::Events,
+        )? {
+            Ok(sign_in) => sign_in,
+            Err(exit) => return Ok(exit),
         };
-        read.map(Some)
+        sign_in::reconnect(deployment, &flow, sign_in)
+    }
+
+    /// The Codex login `--from-file` names, read and checked before any request.
+    fn read_login(&self) -> Result<Option<Zeroizing<Vec<u8>>>, CommandFailure> {
+        let Some(path) = &self.from_file else {
+            return Ok(None);
+        };
+        material::read_codex_login(path, FileMode::Private)
+            .map(Some)
             .map_err(|error| CommandFailure::with_exit_code(error, ExitCode::UsageError))
     }
 
@@ -275,7 +335,6 @@ impl Command {
             [
                 (self.login, "--login"),
                 (self.device, "--device"),
-                (self.token_file.is_some(), "--token-file"),
                 (self.no_wait, "--no-wait"),
                 (self.wait.timeout.is_some(), "--timeout"),
             ],
@@ -307,7 +366,6 @@ impl Command {
         if let Some(option) = first_given([
             (self.login, "--login"),
             (self.device, "--device"),
-            (self.token_file.is_some(), "--token-file"),
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
         ]) {
@@ -378,7 +436,6 @@ impl Command {
                 (self.login, "--login"),
                 (self.device, "--device"),
                 (self.from_file.is_some(), "--from-file"),
-                (self.token_file.is_some(), "--token-file"),
             ],
             || {
                 format!(
@@ -437,12 +494,15 @@ impl Command {
             return Ok(output::write_import_refusal(api_url, &report, json)?);
         };
         let again = || format!("useful account credential reconnect {}", grant.id);
-        let claude_token_remedy = || {
-            format!(
-                "Run claude setup-token and import the token it prints:\n  {} --token-file -",
-                again()
-            )
-        };
+        if provider == ProviderArg::ClaudeCode {
+            return Err(CommandFailure::with_exit_code(
+                anyhow!(
+                    "Cloud takes no Claude Code token. Sign in on a runner:\n  {}",
+                    sign_in::CONNECT
+                ),
+                ExitCode::UsageError,
+            ));
+        }
         Self::refuse_unsuited(
             name,
             [
@@ -450,9 +510,6 @@ impl Command {
                 (self.wait.timeout.is_some(), "--timeout"),
             ],
             || {
-                if matches!(provider, ProviderArg::ClaudeCode) {
-                    return claude_token_remedy();
-                }
                 format!(
                     "A {name} credential is signed in to again by the coding agent's own sign-in, \
                      which has no consent to wait for:\n  {}",
@@ -460,36 +517,11 @@ impl Command {
                 )
             },
         )?;
-        match provider {
-            ProviderArg::Codex => {
-                Self::refuse_unsuited(name, [(self.token_file.is_some(), "--token-file")], || {
-                    format!(
-                        "Import a Codex auth.json with --from-file PATH, or sign in with --login \
-                         or --device:\n  {} --from-file PATH",
-                        again()
-                    )
-                })?
-            }
-            _ => Self::refuse_unsuited(
-                name,
-                [
-                    (self.from_file.is_some(), "--from-file"),
-                    (self.login, "--login"),
-                    (self.device, "--device"),
-                ],
-                claude_token_remedy,
-            )?,
-        }
         let flow = self.flow();
         let login = match read {
             Some(material) => Login::Read(material),
-            None => flow.sign_in_of(provider),
+            None => flow.codex_sign_in(),
         };
-        if matches!(login, Login::ClaudeTokenFileRequired) {
-            let mut report = create::claude_token_file_required();
-            report.remedy = claude_token_remedy();
-            return Ok(output::write_import_refusal(api_url, &report, json)?);
-        }
         if !matches!(login, Login::Read(_))
             && let Err(failure) = flow.with_api(deployment, |api| Flow::check_served(api, name))?
         {

@@ -77,6 +77,19 @@ pub enum CancelCurrentPrincipalDeletionError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`cancel_runner_sign_in_session`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CancelRunnerSignInSessionError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`complete_credential_o_auth_callback`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -101,6 +114,21 @@ pub enum CreateProviderCredentialSessionError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`create_runner_sign_in_session`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CreateRunnerSignInSessionError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status413(models::Problem),
+    Status415(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`create_service_principal`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -111,6 +139,19 @@ pub enum CreateServicePrincipalError {
     Status409(models::Problem),
     Status413(models::Problem),
     Status429(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`end_runner_sign_in`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EndRunnerSignInError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -156,6 +197,30 @@ pub enum GetProviderCredentialSessionError {
     Status404(models::Problem),
     Status500(models::Problem),
     Status503(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`get_runner_sign_in`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GetRunnerSignInError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`get_runner_sign_in_session`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GetRunnerSignInSessionError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
 
@@ -288,6 +353,17 @@ pub enum ListProviderCredentialsError {
     Status403(models::Problem),
     Status500(models::Problem),
     Status503(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`list_runner_sign_ins`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ListRunnerSignInsError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
 
@@ -511,6 +587,21 @@ pub enum StoreTokenCredentialError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`submit_runner_sign_in_code`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SubmitRunnerSignInCodeError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status413(models::Problem),
+    Status415(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`update_current_principal`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -525,7 +616,7 @@ pub enum UpdateCurrentPrincipalError {
     UnknownValue(serde_json::Value),
 }
 
-/// Authorizes one runner registration or pool to use one of the active human's own credentials and answers the authorization. Only the credential's owner may authorize it; a credential that is unknown, revoked or another member's is `credential-not-found`.  For an OAuth credential (`pgr_`) the runner is any runner of an organization the owner is an active member of, and the authorization's ID begins `pga_`. A runner that is unknown, deleted or in another organization is `credential-runner-not-found`, and a credential already authorized for the runner is `credential-already-authorized`. The owner may also authorize any active pool in an organization they are an active member of, including a member's personal pool. Any other pool is `credential-runner-pool-not-found`. A duplicate pool authorization is `credential-already-authorized`. The pool covers its current registrations.  A native credential's authorization ID begins `aga_`. Its owner may authorize a runner or any active pool in the credential's organization, including an empty pool. Other runners and pools are refused with `credential-runner-not-found` and `credential-runner-pool-not-found` respectively. A `codex` credential already authorized for a runner is `credential-already-authorized`. Authorizing a pool for a `codex` credential is `credential-runner-pool-unavailable`. A duplicate pool authorization is `credential-already-authorized`. A pool already authorized for a different login of the coding agent is `credential-runner-conflict`, as is a runner that already has an authorization of its own for a login of the coding agent, this credential's included, or whose pool is authorized for a different login. Authorizing a runner that holds this credential's login only through its pool answers that runner's authorization. The pool's login reaches its current runners except those already holding another login for the coding agent. A provider the deployment lists no operating system for is refused with `provider-unavailable`.  A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and the chosen target ID. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`, `credential-runner-pool-not-found`; 409 `credential-runner-conflict`, `credential-already-authorized`, `credential-runner-pool-unavailable`; 503 `provider-unavailable`.
+/// Authorizes one runner registration or pool to use one of the active human's own credentials and answers the authorization. Only the credential's owner may authorize it; a credential that is unknown, revoked or another member's is `credential-not-found`.  For an OAuth credential (`pgr_`) the runner is any runner of an organization the owner is an active member of, and the authorization's ID begins `pga_`. A runner that is unknown, deleted or in another organization is `credential-runner-not-found`, and a credential already authorized for the runner is `credential-already-authorized`. The owner may also authorize any active pool in an organization they are an active member of, including a member's personal pool. Any other pool is `credential-runner-pool-not-found`. A duplicate pool authorization is `credential-already-authorized`. The pool covers its current registrations.  A native credential's authorization ID begins `aga_`. Its owner may authorize one runner of the credential's organization at a time. Any other runner is `credential-runner-not-found`. A native credential that already has an authorization in force is `credential-already-authorized`. A pool target is `credential-runner-pool-unavailable`. A runner that is already authorized for another login of the coding agent is `credential-runner-conflict`. A provider the deployment lists no operating system for is refused with `provider-unavailable`.  A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and the chosen target ID. Exact replay of a supported request returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`, `credential-runner-pool-not-found`; 409 `credential-runner-conflict`, `credential-already-authorized`, `credential-runner-pool-unavailable`; 503 `provider-unavailable`.
 pub fn authorize_provider_credential_runner(
     configuration: &configuration::Configuration,
     credential_id: &str,
@@ -790,6 +881,70 @@ pub fn cancel_current_principal_deletion(
     }
 }
 
+/// Cancels a pending session. A terminal session is returned in its final state. The request accepts no body. An unknown session or one belonging to another member is not found.  Idempotency-Key is scoped to the acting OIDC identity and the session ID.  Problem types: 404 `credential-session-not-found`.
+pub fn cancel_runner_sign_in_session(
+    configuration: &configuration::Configuration,
+    session_id: &str,
+    idempotency_key: &str,
+) -> Result<models::RunnerSignInSession, Error<CancelRunnerSignInSessionError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_session_id = session_id;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v2/me/runner-sign-in-sessions/{sessionId}",
+        configuration.base_path,
+        sessionId = crate::generated::apis::urlencode(p_path_session_id)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::DELETE, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignInSession`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignInSession`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<CancelRunnerSignInSessionError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
 /// The provider redirects the member's browser here after an OAuth credential consent. The page never echoes the callback's query; the member reads the outcome through the consent session. A state that names a GitHub setup session's verification answers that verification's page instead: a confirmation whose form posts to this path, or the outcome of a verification that settled.
 pub fn complete_credential_o_auth_callback(
     configuration: &configuration::Configuration,
@@ -925,6 +1080,67 @@ pub fn create_provider_credential_session(
     }
 }
 
+/// An active human member opens a sign-in session on an active runner in an organization they belong to. The runner needs a live connection and a credential mode other than `host`. The member can have one open session for this runner and provider, and the runner can have at most four open sessions at once. The session expires ten minutes after creation.  Idempotency-Key is scoped to the acting OIDC identity and the runner, provider, method and SSO choice. Exact replay returns the same session in its current state.  Problem types: 404 `credential-runner-not-found`; 409 `credential-session-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`.
+pub fn create_runner_sign_in_session(
+    configuration: &configuration::Configuration,
+    idempotency_key: &str,
+    create_runner_sign_in_session_request: models::CreateRunnerSignInSessionRequest,
+) -> Result<models::RunnerSignInSession, Error<CreateRunnerSignInSessionError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_header_idempotency_key = idempotency_key;
+    let p_body_create_runner_sign_in_session_request = create_runner_sign_in_session_request;
+
+    let uri_str = format!("{}/v2/me/runner-sign-in-sessions", configuration.base_path);
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_create_runner_sign_in_session_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignInSession`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignInSession`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<CreateRunnerSignInSessionError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
 /// An active human principal creates a named service principal. The initial API key is returned only on the first completed response; an exact replay returns the same principal and credential metadata without apiKey.  Problem types: 409 `quantity-limit-reached`; 429 `rate-limit-exceeded`.
 pub fn create_service_principal(
     configuration: &configuration::Configuration,
@@ -978,6 +1194,51 @@ pub fn create_service_principal(
     } else {
         let content = resp.text()?;
         let entity: Option<CreateServicePrincipalError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Ends the sign-in and asks the runner to remove it. An already ended sign-in also succeeds. The request accepts no body. An unknown sign-in or one belonging to another member is not found.  Idempotency-Key is scoped to the acting OIDC identity and the sign-in ID.  Problem types: 404 `credential-not-found`.
+pub fn end_runner_sign_in(
+    configuration: &configuration::Configuration,
+    sign_in_id: &str,
+    idempotency_key: &str,
+) -> Result<(), Error<EndRunnerSignInError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_sign_in_id = sign_in_id;
+    let p_header_idempotency_key = idempotency_key;
+
+    let uri_str = format!(
+        "{}/v2/me/runner-sign-ins/{signInId}",
+        configuration.base_path,
+        signInId = crate::generated::apis::urlencode(p_path_sign_in_id)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::DELETE, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+
+    if !status.is_client_error() && !status.is_server_error() {
+        Ok(())
+    } else {
+        let content = resp.text()?;
+        let entity: Option<EndRunnerSignInError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1222,7 +1483,125 @@ pub fn get_provider_credential_session(
     }
 }
 
-/// Stores a coding agent's own sign-in as a native credential for one organization the active human is an active member of, sealed in Cloud custody and answers the credential at generation 1. The body names the organization by ID or slug, the provider, the record schema version and the material as base64 of at most 32 KiB: for `codex` the text of a Codex `auth.json`, for `claude_code` the token `claude setup-token` prints. Material in any other form, or of a record schema version the provider does not accept, is refused `credential-material-invalid`, and no answer repeats it. An organization that is unknown or that the caller is not an active member of is not found. A member holds at most 16 unrevoked native credentials in one organization. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material. An OAuth credential is made by a consent, at `POST /v2/me/provider-credentials`, not here.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing organization, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `quantity-limit-reached`; 503 `provider-unavailable`.
+/// Returns the sign-in and the most recent report received from its runner. An unknown sign-in or one belonging to another member is not found.  Problem types: 404 `credential-not-found`.
+pub fn get_runner_sign_in(
+    configuration: &configuration::Configuration,
+    sign_in_id: &str,
+) -> Result<models::RunnerSignIn, Error<GetRunnerSignInError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_sign_in_id = sign_in_id;
+
+    let uri_str = format!(
+        "{}/v2/me/runner-sign-ins/{signInId}",
+        configuration.base_path,
+        signInId = crate::generated::apis::urlencode(p_path_sign_in_id)
+    );
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignIn`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignIn`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<GetRunnerSignInError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Returns the session's current state, including the runner's authorization address and ephemeral public key while the session accepts or holds a code. An unknown session or one belonging to another member is not found.  Problem types: 404 `credential-session-not-found`.
+pub fn get_runner_sign_in_session(
+    configuration: &configuration::Configuration,
+    session_id: &str,
+) -> Result<models::RunnerSignInSession, Error<GetRunnerSignInSessionError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_session_id = session_id;
+
+    let uri_str = format!(
+        "{}/v2/me/runner-sign-in-sessions/{sessionId}",
+        configuration.base_path,
+        sessionId = crate::generated::apis::urlencode(p_path_session_id)
+    );
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignInSession`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignInSession`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<GetRunnerSignInSessionError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Stores a Codex sign-in as a native credential for one organization the active human is an active member of, sealed in Cloud custody and answers the credential at generation 1. The body names the organization by ID or slug, the provider, the record schema version and the text of a Codex `auth.json` as base64 of at most 32 KiB decoded. Only `codex` is accepted as the provider. Material in any other form, or of an unsupported record schema version, is refused `credential-material-invalid`, and no answer repeats it. An organization that is unknown or that the caller is not an active member of is not found. A member holds at most 16 unrevoked native credentials in one organization. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material. An OAuth credential is made by a consent, at `POST /v2/me/provider-credentials`, not here.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing organization, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `quantity-limit-reached`; 503 `provider-unavailable`.
 pub fn import_provider_credential(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
@@ -1406,7 +1785,7 @@ pub fn link_current_principal_identity(
     }
 }
 
-/// Returns the providers for which this deployment makes credentials, each with its kind and its display name: every `oauth` provider of the deployment's provider table for which it holds an OAuth application, in table order, then the OAuth providers of the member's active organizations that have an enabled row and a usable application, grouped by organization ID and ordered by row creation, then a `native` provider (Claude Code or Codex) for which it lists a target, then, where the deployment is configured with the integration credential key, each `token` service of its table in table order. No other provider is named, and a deployment that serves none of the three kinds answers an empty list. The answer names no credential and carries no material. A client reads it before a coding agent's sign-in, so that a provider the deployment does not serve is passed over before any provider token is minted.  The list is not paged and has no fixed length: it names as many providers as the deployment serves, and a client passes over a provider or a kind it does not know.
+/// Returns the providers for which this deployment makes credentials, each with its kind and its display name: every `oauth` provider of the deployment's provider table for which it holds an OAuth application, in table order, then the OAuth providers of the member's active organizations that have an enabled row and a usable application, grouped by organization ID and ordered by row creation, then the `native` provider (Codex) where it lists a target, then, where the deployment is configured with the integration credential key, each `token` service of its table in table order. No other provider is named, and a deployment that serves none of the three kinds answers an empty list. The answer names no credential and carries no material. A client reads it before a coding agent's sign-in, so that a provider the deployment does not serve is passed over before any provider token is minted.  The list is not paged and has no fixed length: it names as many providers as the deployment serves, and a client passes over a provider or a kind it does not know.
 pub fn list_credential_providers(
     configuration: &configuration::Configuration,
 ) -> Result<models::CredentialProviderList, Error<ListCredentialProvidersError>> {
@@ -1924,6 +2303,69 @@ pub fn list_provider_credentials(
     } else {
         let content = resp.text()?;
         let entity: Option<ListProviderCredentialsError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Returns one page of the member's own sign-ins, including ended sign-ins, oldest first by creation time and opaque sign-in ID. The cursor is opaque and may be used only with this operation.
+pub fn list_runner_sign_ins(
+    configuration: &configuration::Configuration,
+    limit: Option<i32>,
+    cursor: Option<&str>,
+) -> Result<models::RunnerSignInList, Error<ListRunnerSignInsError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_query_limit = limit;
+    let p_query_cursor = cursor;
+
+    let uri_str = format!("{}/v2/me/runner-sign-ins", configuration.base_path);
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    if let Some(ref param_value) = p_query_limit {
+        req_builder = req_builder.query(&[("limit", &param_value.to_string())]);
+    }
+    if let Some(ref param_value) = p_query_cursor {
+        req_builder = req_builder.query(&[("cursor", &param_value.to_string())]);
+    }
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignInList`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignInList`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<ListRunnerSignInsError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -2798,6 +3240,73 @@ pub fn store_token_credential(
     } else {
         let content = resp.text()?;
         let entity: Option<StoreTokenCredentialError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Stores an opaque sealed code for the runner when the session is awaiting a code. The session never returns the sealed code. An unknown session or one belonging to another member is not found.  Idempotency-Key is scoped to the acting OIDC identity, the session ID and the sealed bytes. Exact replay returns the same session in its current state.  Problem types: 404 `credential-session-not-found`; 409 `credential-session-conflict`.
+pub fn submit_runner_sign_in_code(
+    configuration: &configuration::Configuration,
+    session_id: &str,
+    idempotency_key: &str,
+    submit_runner_sign_in_code_request: models::SubmitRunnerSignInCodeRequest,
+) -> Result<models::RunnerSignInSession, Error<SubmitRunnerSignInCodeError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_session_id = session_id;
+    let p_header_idempotency_key = idempotency_key;
+    let p_body_submit_runner_sign_in_code_request = submit_runner_sign_in_code_request;
+
+    let uri_str = format!(
+        "{}/v2/me/runner-sign-in-sessions/{sessionId}/code",
+        configuration.base_path,
+        sessionId = crate::generated::apis::urlencode(p_path_session_id)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_submit_runner_sign_in_code_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignInSession`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignInSession`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<SubmitRunnerSignInCodeError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,

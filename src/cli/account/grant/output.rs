@@ -14,14 +14,16 @@ use super::authorization::{
 use super::authorize::{MOVE_CODEX_GRANT, Outcome};
 use super::projection::{
     MemberStatus, Provider, grant_authorization_status, grant_runners, grant_subject,
+    project_sign_in,
 };
 use super::runner_choice::{Nothing, Runner};
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
     CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
     GrantUse, IntegrationTokenName, MemberGrant, MemberGrantFailure, MemberGrantKind,
-    RunnerFailure,
+    RunnerFailure, RunnerSignIn, RunnerSignInRefusal,
 };
+use useful_human_auth::Deployment;
 
 /// The names the member's other reads give a grant's account: each linked identity's, and
 /// each organization's slug, by ID.
@@ -409,27 +411,48 @@ struct ListResult<'a> {
     #[serde(rename = "tokenCredentials")]
     tokens: &'a Tokens,
     secrets: &'a Tokens,
+    runner_sign_ins: &'a [SignInView<'a>],
     not_connected: &'a [NotConnectedView<'a>],
 }
 
-/// Writes the member's unrevoked grants, then the member's `tokens` and `secrets`, then each of `providers`,
-/// in its order, they hold no grant of; it exits 0 whatever they report.
+pub(super) struct Listed<'a> {
+    pub(super) grants: &'a [MemberGrant],
+    pub(super) tokens: &'a Tokens,
+    pub(super) secrets: &'a Tokens,
+    pub(super) sign_ins: &'a [RunnerSignIn],
+    pub(super) providers: &'a [Provider<'a>],
+    pub(super) accounts: &'a Accounts,
+}
+
+/// Writes the member's unrevoked grants, tokens, secrets and visible sign-ins, then the
+/// providers for which the member holds no credential.
 pub(super) fn write_list(
     deployment: &str,
-    grants: &[MemberGrant],
-    tokens: &Tokens,
-    secrets: &Tokens,
-    providers: &[Provider<'_>],
-    accounts: &Accounts,
+    listed: Listed<'_>,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
+    let Listed {
+        grants,
+        tokens,
+        secrets,
+        sign_ins,
+        providers,
+        accounts,
+    } = listed;
     let views: Vec<_> = grants
         .iter()
         .map(|grant| GrantView::new(grant, accounts, false))
         .collect();
+    let runner_sign_ins: Vec<_> = sign_ins.iter().map(SignInView::new).collect();
     let not_connected: Vec<_> = providers
         .iter()
-        .filter(|provider| !grants.iter().any(|grant| provider.has_grant(grant)))
+        .filter(|provider| {
+            if provider.name() == "claude_code" {
+                runner_sign_ins.is_empty()
+            } else {
+                !grants.iter().any(|grant| provider.has_grant(grant))
+            }
+        })
         .map(|provider| {
             let organization_id = provider.organization_id();
             let slug = organization_id
@@ -450,6 +473,7 @@ pub(super) fn write_list(
             grants: &views,
             tokens,
             secrets,
+            runner_sign_ins: &runner_sign_ins,
             not_connected: &not_connected,
         })?;
         return Ok(ExitCode::Success);
@@ -464,6 +488,10 @@ pub(super) fn write_list(
     }
     tokens.write_human(&mut stdout)?;
     secrets.write_human(&mut stdout)?;
+    for view in &runner_sign_ins {
+        writeln!(stdout, "\n── runner sign-in ──")?;
+        view.write_human(&mut stdout)?;
+    }
     if !not_connected.is_empty() {
         writeln!(stdout, "\n── not connected ──")?;
     }
@@ -473,6 +501,146 @@ pub(super) fn write_list(
     }
     stdout.flush()?;
     Ok(ExitCode::Success)
+}
+
+#[derive(Serialize)]
+struct SignInView<'a> {
+    #[serde(flatten)]
+    record: &'a RunnerSignIn,
+    #[serde(flatten)]
+    status: MemberStatus,
+}
+
+impl<'a> SignInView<'a> {
+    fn new(record: &'a RunnerSignIn) -> Self {
+        Self {
+            record,
+            status: project_sign_in(record),
+        }
+    }
+
+    fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
+        let sign_in = self.record;
+        writeln!(output, "sign-in: {}", sign_in.id)?;
+        writeln!(output, "provider: {}", sign_in.provider)?;
+        writeln!(
+            output,
+            "runner: {} ({})",
+            sign_in.runner_name, sign_in.runner_id
+        )?;
+        writeln!(output, "owner: {}", sign_in.owner)?;
+        writeln!(output, "custody: {}", sign_in.custody)?;
+        writeln!(output, "audience: {}", sign_in.audience)?;
+        writeln!(output, "state: {}", sign_in.state)?;
+        if let Some(reason) = sign_in.reason {
+            writeln!(output, "reason: {reason}")?;
+        }
+        if let Some(removal) = &sign_in.removal {
+            writeln!(output, "removal: {}", removal.state.as_str())?;
+        }
+        self.status.write_human(output, "")
+    }
+}
+
+pub(super) fn write_sign_in(
+    deployment: &str,
+    record: &RunnerSignIn,
+    outcome: &str,
+    heading: &str,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    let view = SignInView::new(record);
+    if json {
+        write_json(&serde_json::json!({
+            "schemaVersion": 1, "deployment": deployment, "outcome": outcome, "signIn": view,
+        }))?;
+    } else {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "✓ {heading}")?;
+        view.write_human(&mut stdout)?;
+        writeln!(stdout, "deployment: {deployment}")?;
+        stdout.flush()?;
+    }
+    Ok(ExitCode::Success)
+}
+
+pub(super) fn write_ambiguous_sign_ins(
+    deployment: &str,
+    sign_ins: &[RunnerSignIn],
+    family: Family,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    if json {
+        let sign_ins: Vec<_> = sign_ins
+            .iter()
+            .map(|record| {
+                serde_json::json!({
+                    "id": record.id, "runnerId": record.runner_id, "runnerName": record.runner_name,
+                })
+            })
+            .collect();
+        let result = serde_json::json!({
+            "schemaVersion": 1, "deployment": deployment, "outcome": "credential_ambiguous",
+            "provider": "claude_code", "runnerSignIns": sign_ins,
+        });
+        match family {
+            Family::Document => write_json(&result)?,
+            Family::Events => write_json_line(&result)?,
+        }
+    } else {
+        let mut stderr = io::stderr().lock();
+        writeln!(stderr, "error: claude_code names several sign-ins:")?;
+        for record in sign_ins {
+            writeln!(
+                stderr,
+                "  {} on {} ({})",
+                record.id, record.runner_name, record.runner_id
+            )?;
+        }
+        writeln!(
+            stderr,
+            "\nName a sign-in by its ID or select its runner with --runner RUNNER."
+        )?;
+    }
+    Ok(ExitCode::UsageError)
+}
+
+pub(super) fn write_missing_sign_in(
+    deployment: &str,
+    runner: Option<&str>,
+    family: Family,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    let chosen = runner.map(|name| format!(" on {name}")).unwrap_or_default();
+    let runner = runner.unwrap_or("RUNNER");
+    let report = ApiFailureReport::new(
+        "credential_not_found",
+        format!("error: you have no matching Claude Code sign-in{chosen}"),
+        format!(
+            "Start a sign-in:\n  useful account credential connect claude_code --runner {runner}"
+        ),
+        OutcomeClass::GeneralFailure,
+    );
+    family.write(deployment, &report, json)
+}
+
+pub(super) fn refuse_sign_in_authorization(
+    deployment: &Deployment,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    if json {
+        write_json(&serde_json::json!({
+            "schemaVersion": 1,
+            "deployment": deployment.fingerprint().api_url(),
+            "outcome": "runner_sign_in_bound",
+        }))?;
+    } else {
+        writeln!(
+            io::stderr().lock(),
+            "error: a Claude Code sign-in belongs to its runner and has no runner authorizations"
+        )?;
+    }
+    Ok(ExitCode::UsageError)
 }
 
 #[derive(Serialize)]
@@ -639,7 +807,7 @@ pub(super) fn write_runner_required(
     Ok(ExitCode::UsageError)
 }
 
-const RUNNER_REQUIRED: &str = "runner_required";
+pub(super) const RUNNER_REQUIRED: &str = "runner_required";
 
 /// Refuses `useful account credential connect --workflow --runner NAME` for a name several runners
 /// have, as [`write_runner_required`] refuses it, but under `--json` as the summary event that ends
@@ -1094,7 +1262,7 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         MemberGrantFailure::MaterialInvalid => refused(
             "material_invalid",
             "error: the deployment did not accept the login",
-            "Import a Codex auth.json, or the token claude setup-token printed, unchanged.",
+            "Import a Codex auth.json unchanged.",
         ),
         MemberGrantFailure::LimitReached => refused(
             "limit_reached",
@@ -1186,6 +1354,23 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
             "error: that runner holds no authorization of this token credential",
             "Show the token credential's authorizations:\n  useful account credential show CREDENTIAL",
         ),
+        MemberGrantFailure::RunnerSignInRefused(refusal) => match refusal {
+            RunnerSignInRefusal::RunnerUnavailable => refused(
+                "runner_unavailable",
+                "error: the runner is disconnected or uses host credential mode",
+                "Check the runner's connection and credential mode:\n  useful runner show RUNNER",
+            ),
+            RunnerSignInRefusal::SessionConflict => refused(
+                "sign_in_in_progress",
+                "error: the runner sign-in session conflicts with the request",
+                "An open session ends when finished or ten minutes after it started.",
+            ),
+            RunnerSignInRefusal::SessionNotFound => refused(
+                "session_not_found",
+                "error: runner sign-in session not found",
+                "Start a new sign-in on the runner.",
+            ),
+        },
         MemberGrantFailure::RateLimited { retry_after } => {
             ApiFailureReport::rate_limited(SUBJECT, *retry_after)
         }
@@ -1517,15 +1702,12 @@ impl Scope {
     }
 }
 
-pub(super) const CLAUDE_TOKEN_FILE_REMEDY: &str = "Run claude setup-token and import the token it prints:\n  useful account credential connect claude_code --token-file -";
-
 /// What the member can do to connect a coding agent after a failed attempt.
 fn native_remedy(provider: &str) -> Option<&'static str> {
     match provider {
         "codex" => Some(
             "When codex is not on your PATH, install Codex so that it is, or import an auth.json:\n  useful account credential connect codex --from-file PATH",
         ),
-        "claude_code" => Some(CLAUDE_TOKEN_FILE_REMEDY),
         _ => None,
     }
 }
@@ -1576,6 +1758,7 @@ pub(super) fn write_create_summary(
     let started = with("started");
     let unavailable = with("provider_unavailable");
     let organization = with(ORGANIZATION_REQUIRED);
+    let runner_required = with(RUNNER_REQUIRED);
     let reconnect = with(NEEDS_ATTENTION);
     let failed = with("failed");
     let made = |kinds: &[&str]| outcomes.iter().all(|(_, outcome)| kinds.contains(outcome));
@@ -1611,6 +1794,13 @@ pub(super) fn write_create_summary(
             "\nNo organization was resolved for the credentials of {}. Name the organization:\n  {}",
             organization.join(", "),
             scope.organization()
+        )?;
+    }
+    if !runner_required.is_empty() {
+        writeln!(
+            stdout,
+            "\nName the runner where Claude Code should sign in:\n  {}",
+            super::sign_in::CONNECT
         )?;
     }
     if !reconnect.is_empty() {

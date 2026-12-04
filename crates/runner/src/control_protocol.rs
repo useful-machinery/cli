@@ -9,7 +9,7 @@ use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_ide
 use super::enrollment::{parse_rfc3339, present};
 
 pub(crate) const REQUEST_LIMIT: usize = 4_096;
-pub(crate) const RESPONSE_LIMIT: usize = 65_536;
+pub(crate) const RESPONSE_LIMIT: usize = 131_072;
 /// The bound of the four large answers, the open `overview` and `assignment` and the closed
 /// `kept` and `pruned`, including the LF; every other answer keeps `RESPONSE_LIMIT`.
 pub(crate) const OVERVIEW_RESPONSE_LIMIT: usize = 1_048_576;
@@ -607,6 +607,99 @@ pub struct AgentLoginReadiness {
     pub providers: Vec<ProviderReadiness>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declarations: Vec<DeclarationReadiness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_ins: Vec<SignInReadiness>,
+}
+
+/// What the runner reports about a sign-in without its directory or credentials.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SignInReadiness {
+    pub id: String,
+    pub generation: u64,
+    pub state: SignInState,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub login_expires_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use: Option<AgentLoginUse>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resets_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInState {
+    SignedIn,
+    SignedOut,
+}
+
+impl SignInState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SignedIn => "signed_in",
+            Self::SignedOut => "signed_out",
+        }
+    }
+}
+
+impl SignInReadiness {
+    pub fn failure_code_at(&self, now: OffsetDateTime) -> Option<&'static str> {
+        if self.state == SignInState::SignedOut {
+            return Some("signed_out");
+        }
+        match self.last_use {
+            Some(AgentLoginUse::Refused) => Some("refused"),
+            Some(AgentLoginUse::Exhausted)
+                if self
+                    .resets_at
+                    .as_deref()
+                    .and_then(parse_rfc3339)
+                    .is_none_or(|at| at > now) =>
+            {
+                Some("exhausted")
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) const MAXIMUM_SIGN_INS: usize = 256;
+
+pub(crate) fn valid_sign_in_readiness(entries: &[SignInReadiness]) -> bool {
+    let mut ids = BTreeSet::new();
+    entries.len() <= MAXIMUM_SIGN_INS
+        && entries.iter().all(|entry| {
+            useful_support::valid_typed_id(&entry.id, "rsi_")
+                && ids.insert(entry.id.as_str())
+                && entry.generation > 0
+                && i64::try_from(entry.generation).is_ok()
+                && entry.login_expires_at.as_deref().is_none_or(|expires_at| {
+                    entry.state == SignInState::SignedIn && valid_timestamp(expires_at)
+                })
+                && entry.last_use.is_some() == entry.last_use_at.is_some()
+                && entry.last_use_at.as_deref().is_none_or(valid_timestamp)
+                && entry.resets_at.as_deref().is_none_or(|resets_at| {
+                    entry.last_use == Some(AgentLoginUse::Exhausted) && valid_timestamp(resets_at)
+                })
+        })
 }
 
 /// Whether the runner's service environment selects the declared provider.
@@ -1079,7 +1172,7 @@ fn valid_held_runs(held_runs: &[HeldRun]) -> bool {
         })
 }
 
-/// The most providers a readiness may list, as in `runner-credentials-v2`.
+/// The most providers a readiness may list, as in `runner-credentials-v3`.
 const MAXIMUM_PROVIDERS: usize = 16;
 
 fn valid_readiness(readiness: &AgentLoginReadiness) -> bool {
@@ -1091,6 +1184,7 @@ fn valid_readiness(readiness: &AgentLoginReadiness) -> bool {
             .iter()
             .all(|entry| providers.insert(entry.provider) && valid_provider_readiness(entry))
         && valid_declaration_readiness(&readiness.declarations)
+        && valid_sign_in_readiness(&readiness.sign_ins)
 }
 
 fn valid_provider_readiness(entry: &ProviderReadiness) -> bool {
@@ -2865,6 +2959,7 @@ mod tests {
             source: None,
         };
         AgentLoginReadiness {
+            sign_ins: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
             declarations: Vec::new(),
             providers: vec![
@@ -2947,6 +3042,40 @@ mod tests {
         let mut with_path = serde_json::to_vec(&value).unwrap();
         with_path.push(b'\n');
         assert_eq!(decode_response(&with_path), Err(ProtocolFailure::Invalid));
+    }
+
+    #[test]
+    fn synced_readiness_fits_the_closed_answer_at_sign_in_capacity() {
+        let timestamp = "2026-11-12T01:00:00.123456789+00:00";
+        let sign_in = |index| SignInReadiness {
+            id: format!("rsi_{index:026x}"),
+            generation: i64::MAX as u64,
+            state: SignInState::SignedIn,
+            login_expires_at: Some(timestamp.to_owned()),
+            last_use: Some(AgentLoginUse::Exhausted),
+            last_use_at: Some(timestamp.to_owned()),
+            resets_at: Some(timestamp.to_owned()),
+        };
+        let mut readiness = readiness();
+        readiness.sign_ins = (0..MAXIMUM_SIGN_INS).map(sign_in).collect();
+        let response = synced(readiness.clone());
+        let encoded = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&encoded), Ok(response));
+
+        let validator = control_validator();
+        let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert!(validator.is_valid(&value));
+        value["credentials"]["signIns"][0]["installedPath"] = "/private/sign-in".into();
+        assert!(!validator.is_valid(&value));
+        assert_eq!(
+            decode_response(&encoded_value(&value)),
+            Err(ProtocolFailure::Invalid)
+        );
+
+        readiness.sign_ins.push(sign_in(MAXIMUM_SIGN_INS));
+        let encoded = encode_response(&synced(readiness)).unwrap();
+        assert!(!validator.is_valid(&serde_json::from_slice(&encoded).unwrap()));
+        assert_eq!(decode_response(&encoded), Err(ProtocolFailure::Invalid));
     }
 
     #[test]
@@ -4369,10 +4498,9 @@ mod tests {
         );
     }
 
-    // The overview answer's bound is 1048576 bytes including its LF, while every other
-    // answer keeps 65536.
+    // Overview answers allow 1 MiB including the LF. Status answers use the 128 KiB bound.
     #[test]
-    fn the_overview_bound_is_its_own_and_the_status_bound_is_unchanged() {
+    fn overview_and_status_answers_have_distinct_bounds() {
         let mut encoded = overview_fixture("valid/overview-response.json");
         encoded.splice(
             encoded.len() - 1..encoded.len() - 1,
@@ -4389,9 +4517,9 @@ mod tests {
         let mut status = overview_fixture("valid/status-idle-response.json");
         status.splice(
             status.len() - 1..status.len() - 1,
-            std::iter::repeat_n(b' ', 65_537 - status.len()),
+            std::iter::repeat_n(b' ', 131_073 - status.len()),
         );
-        assert_eq!(status.len(), 65_537);
+        assert_eq!(status.len(), 131_073);
         assert_eq!(decode_response(&status), Err(ProtocolFailure::Invalid));
     }
 

@@ -199,6 +199,10 @@ pub enum OrganizationAuditAction {
     HostCredentialDeclared,
     #[serde(rename = "host_credential.ended")]
     HostCredentialEnded,
+    #[serde(rename = "runner_sign_in.signed_in")]
+    RunnerSignInSignedIn,
+    #[serde(rename = "runner_sign_in.ended")]
+    RunnerSignInEnded,
     #[serde(rename = "connection_authorization.authorized")]
     ConnectionAuthorizationAuthorized,
     #[serde(rename = "connection_authorization.revoked")]
@@ -486,6 +490,8 @@ impl std::fmt::Display for OrganizationAuditAction {
             Self::IntegrationTokenNeedsAttention => write!(f, "integration_token.needs_attention"),
             Self::HostCredentialDeclared => write!(f, "host_credential.declared"),
             Self::HostCredentialEnded => write!(f, "host_credential.ended"),
+            Self::RunnerSignInSignedIn => write!(f, "runner_sign_in.signed_in"),
+            Self::RunnerSignInEnded => write!(f, "runner_sign_in.ended"),
             Self::ConnectionAuthorizationAuthorized => {
                 write!(f, "connection_authorization.authorized")
             }

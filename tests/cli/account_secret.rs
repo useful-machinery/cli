@@ -3,8 +3,9 @@
 use super::*;
 
 use super::account_integration::{
-    AUTHORIZE_GITHUB, HIDDEN, KNOWN_TOKEN, NEW_AUTHORIZATION_ID, REVOKE_GITHUB, TOKEN_ID, asked,
-    lines, on_a_terminal, one_document, reports, run, run_with_input, sent,
+    AUTHORIZE_GITHUB, HIDDEN, KNOWN_TOKEN, LIST_RUNNER_SIGN_INS, NEW_AUTHORIZATION_ID,
+    REVOKE_GITHUB, TOKEN_ID, asked, lines, on_a_terminal, one_document, reports, run,
+    run_with_input, sent,
 };
 
 use super::grant::{
@@ -301,8 +302,13 @@ fn connect_refuses_invalid_secret_input_and_sign_in_options() {
         serving(),
     ]);
     let output = run(&server, &credential, &["connect", "--all", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert_eq!(sent(server), [LIST_EVERY_KIND, READ_SERVED]);
+    let summary = one_document(&output);
+    assert_eq!(
+        summary["providers"],
+        serde_json::json!([{"provider": "claude_code", "outcome": "runner_required"}])
+    );
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!text.contains("DEPLOY_KEY"), "{text}");
 }
@@ -485,6 +491,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
             page(&[oauth_grant(OAUTH_GRANT_ID, "github", "active")], None),
             serving(),
             tokens(&[authorized_secret()]),
+            page(&[], None),
             identities(ada()),
         ]
     };
@@ -495,6 +502,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
         LIST_FIRST_PAGE,
         READ_SERVED,
         LIST_MEMBER_TOKENS,
+        LIST_RUNNER_SIGN_INS,
         READ_IDENTITIES,
     ];
     assert_eq!(sent(server), [expected, expected].concat());
@@ -543,6 +551,7 @@ fn list_reads_secrets_independently_of_the_provider_directory() {
             page(&[oauth_grant(OAUTH_GRANT_ID, "github", "active")], None),
             served,
             tokens(&[]),
+            page(&[], None),
             identities(ada()),
         ]);
         let listed = run(&server, &credential, &["list", "--json"]);
@@ -552,6 +561,7 @@ fn list_reads_secrets_independently_of_the_provider_directory() {
                 LIST_FIRST_PAGE,
                 READ_SERVED,
                 LIST_MEMBER_TOKENS,
+                LIST_RUNNER_SIGN_INS,
                 READ_IDENTITIES
             ]
         );

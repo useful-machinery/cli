@@ -21,6 +21,7 @@ use useful_execution::{ClaudeCodeCloudProvider, IntegrationAs};
 use zeroize::Zeroizing;
 
 use super::readiness::{LastUse, UseOutcome};
+use super::sign_in::{SignInAnswer, SignInReport};
 use super::{FailureCause, OperatingSystem};
 use crate::control_protocol::{AgentLoginProvider, AgentLoginState};
 use crate::runner_http::{self, SensitiveString, ServingTarget};
@@ -34,6 +35,8 @@ const CREDENTIAL_PROVIDERS_PATH: &str = "/v1/runner/credentials/providers";
 const CREDENTIAL_SOURCES_PATH: &str = "/v1/runner/credential-sources";
 const TOKEN_FAILURE_PATH: &str = "/v1/runner/credentials/token-failure";
 const HOST_DECLARATIONS_PATH: &str = "/v1/runner/credentials/host-declarations";
+const SIGN_INS_PATH: &str = "/v1/runner/credentials/sign-ins";
+const ASSIGNMENT_SIGN_IN_PATH: &str = "/v1/runner/credentials/sign-in";
 /// Cloud accepts no larger material for any provider.
 const MAXIMUM_MATERIAL_BYTES: usize = 32 * 1024;
 /// Cloud lists no more providers for an assignment.
@@ -99,6 +102,71 @@ pub(crate) trait AgentLoginCloud: Send + Sync {
         &self,
         report: &HostDeclarationReport,
     ) -> Result<Vec<HostDeclaration>, CloudFailure>;
+
+    /// Reports the runner's held sign-ins and the progress of its login processes.
+    fn sign_ins(&self, _report: &SignInReport<'_>) -> Result<SignInAnswer, CloudFailure> {
+        Err(CloudFailure::Status(404))
+    }
+
+    /// Resolves the run actor's Claude Code sign-in on the runner that holds this assignment.
+    fn assignment_sign_in(
+        &self,
+        _boot_id: &str,
+        _assignment_id: &str,
+    ) -> Result<AssignmentSignInAnswer, CloudFailure> {
+        Ok(AssignmentSignInAnswer::NotSignedIn)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum AssignmentSignInAnswer {
+    SignedIn(AssignmentSignIn),
+    NotSignedIn,
+    NoMember,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AssignmentSignIn {
+    schema_version: u32,
+    pub(crate) sign_in_id: String,
+    pub(crate) generation: u64,
+}
+
+#[cfg(test)]
+impl AssignmentSignIn {
+    pub(crate) fn fixture(sign_in_id: &str, generation: u64) -> Self {
+        Self {
+            schema_version: 1,
+            sign_in_id: sign_in_id.to_owned(),
+            generation,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignmentSignInRequest<'a> {
+    schema_version: u32,
+    boot_id: &'a str,
+    assignment_id: &'a str,
+    provider: AgentLoginProvider,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssignmentSignInRefusal {
+    schema_version: u32,
+    reason: SignInRefusalReason,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SignInRefusalReason {
+    AssignmentNotCurrent,
+    NoMember,
+    Unauthorized,
+    NotSignedIn,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1361,6 +1429,60 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
             });
         }
         Ok(declarations)
+    }
+
+    fn sign_ins(&self, report: &SignInReport<'_>) -> Result<SignInAnswer, CloudFailure> {
+        let response = self.post(SIGN_INS_PATH, report, &[StatusCode::OK])?;
+        if response.status != StatusCode::OK {
+            return Err(CloudFailure::Status(response.status.as_u16()));
+        }
+        SignInAnswer::decode(&response.body)
+    }
+
+    fn assignment_sign_in(
+        &self,
+        boot_id: &str,
+        assignment_id: &str,
+    ) -> Result<AssignmentSignInAnswer, CloudFailure> {
+        let request = AssignmentSignInRequest {
+            schema_version: 1,
+            boot_id,
+            assignment_id,
+            provider: AgentLoginProvider::ClaudeCode,
+        };
+        let response = self.post(
+            ASSIGNMENT_SIGN_IN_PATH,
+            &request,
+            &[StatusCode::OK, StatusCode::CONFLICT],
+        )?;
+        match response.status {
+            StatusCode::OK => {
+                let answer: AssignmentSignIn = serde_json::from_slice(&response.body)
+                    .map_err(|_| CloudFailure::InvalidResponse)?;
+                if answer.schema_version != 1
+                    || !useful_support::valid_typed_id(&answer.sign_in_id, "rsi_")
+                    || !super::sign_in::valid_generation(answer.generation)
+                {
+                    return Err(CloudFailure::InvalidResponse);
+                }
+                Ok(AssignmentSignInAnswer::SignedIn(answer))
+            }
+            StatusCode::CONFLICT => {
+                let refusal: AssignmentSignInRefusal = serde_json::from_slice(&response.body)
+                    .map_err(|_| CloudFailure::InvalidResponse)?;
+                if refusal.schema_version != 1 {
+                    return Err(CloudFailure::InvalidResponse);
+                }
+                match refusal.reason {
+                    SignInRefusalReason::AssignmentNotCurrent => Err(CloudFailure::Status(409)),
+                    SignInRefusalReason::NoMember => Ok(AssignmentSignInAnswer::NoMember),
+                    SignInRefusalReason::Unauthorized | SignInRefusalReason::NotSignedIn => {
+                        Ok(AssignmentSignInAnswer::NotSignedIn)
+                    }
+                }
+            }
+            status => Err(CloudFailure::Status(status.as_u16())),
+        }
     }
 }
 

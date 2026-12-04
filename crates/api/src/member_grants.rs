@@ -23,6 +23,7 @@ use super::resource::{
     mutation_request, organization, organization_id, receive_raw, resource_configuration,
     serialize_body, validate_json_media_type, validate_mutation_key,
 };
+use super::runner_sign_ins::RunnerSignInRefusal;
 use super::{HttpTransportPolicy, UnreachableCategory, problem};
 
 pub type MemberGrant = models::ProviderCredential;
@@ -145,6 +146,7 @@ pub enum MemberGrantFailure {
     // caller that reads none of them names one.
     ConnectionAuthorizationRefused(ConnectionAuthorizationRefusal),
     ProviderRowRefused(ProviderRowRefusal),
+    RunnerSignInRefused(RunnerSignInRefusal),
     RateLimited { retry_after: Option<u64> },
     Unreachable { category: UnreachableCategory },
     InvalidResponse { credential_rejected: bool },
@@ -367,7 +369,7 @@ impl MemberGrantApi {
         self.route_with_version("v1", segments)
     }
 
-    fn route_with_version<'a>(
+    pub(crate) fn route_with_version<'a>(
         &self,
         version: &str,
         segments: impl IntoIterator<Item = &'a str>,
@@ -588,9 +590,8 @@ impl MemberGrantApi {
         )
     }
 
-    /// Imports a coding agent's login as a native grant of `provider` at generation 1 for the
-    /// organization `organization` names by ID or slug. An OAuth provider's grant is made by
-    /// its consent, so one is refused here before anything is sent.
+    /// Imports a Codex sign-in as a native grant at generation 1 for the organization
+    /// `organization` names by ID or slug.
     pub fn import(
         &self,
         organization: &str,
@@ -600,9 +601,6 @@ impl MemberGrantApi {
     ) -> Result<MemberGrant, MemberGrantFailure> {
         use models::import_provider_credential_request::Provider;
         let wire = match provider {
-            MemberGrantProvider::GrantProviderClaudeCode => {
-                Provider::ImportProviderCredentialRequestProviderClaudeCode
-            }
             MemberGrantProvider::GrantProviderCodex => {
                 Provider::ImportProviderCredentialRequestProviderCodex
             }

@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ImportProviderCredentialRequest : A member's import of one coding agent's login as a native credential for one organization.
+/// ImportProviderCredentialRequest : A member's import of a Codex sign-in as a native credential for one organization.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportProviderCredentialRequest {
     /// The organization the credential is for, by opaque ID or slug.
@@ -24,16 +24,16 @@ pub struct ImportProviderCredentialRequest {
     /// The coding agent the login signs in.
     #[serde(rename = "provider")]
     pub provider: Provider,
-    /// The schema version of the material's form; 1 for both providers.
+    /// The schema version of the material's form, currently 1.
     #[serde(rename = "recordSchemaVersion")]
     pub record_schema_version: i32,
-    /// Write-only standard base64 of the material, at most 32 KiB decoded: for `codex` the text of a Codex `auth.json`, a JSON object; for `claude_code` the token `claude setup-token` prints. Never echoed.
+    /// Write-only standard base64 of the text of a Codex `auth.json`, a JSON object of at most 32 KiB decoded. Never echoed.
     #[serde(rename = "material")]
     pub material: String,
 }
 
 impl ImportProviderCredentialRequest {
-    /// A member's import of one coding agent's login as a native credential for one organization.
+    /// A member's import of a Codex sign-in as a native credential for one organization.
     pub fn new(
         organization: String,
         provider: Provider,
@@ -51,14 +51,12 @@ impl ImportProviderCredentialRequest {
 /// The coding agent the login signs in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Provider {
-    #[serde(rename = "claude_code")]
-    ImportProviderCredentialRequestProviderClaudeCode,
     #[serde(rename = "codex")]
     ImportProviderCredentialRequestProviderCodex,
 }
 
 impl Default for Provider {
     fn default() -> Provider {
-        Self::ImportProviderCredentialRequestProviderClaudeCode
+        Self::ImportProviderCredentialRequestProviderCodex
     }
 }

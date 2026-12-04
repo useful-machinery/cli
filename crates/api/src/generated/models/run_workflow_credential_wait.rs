@@ -28,6 +28,12 @@ pub struct RunWorkflowCredentialWait {
     /// When an exhausted credential resets, or null when the runner reported no reset.
     #[serde(rename = "resetsAt", deserialize_with = "Option::deserialize")]
     pub resets_at: Option<String>,
+    /// The run's member actor, or null when the recorded wait has no member.
+    #[serde(rename = "member", deserialize_with = "Option::deserialize")]
+    pub member: Option<Box<models::RunWorkflowCredentialWaitMember>>,
+    /// The runner that reported the wait, or null when the wait has no recorded runner.
+    #[serde(rename = "runner", deserialize_with = "Option::deserialize")]
+    pub runner: Option<Box<models::RunWorkflowCredentialWaitRunner>>,
 }
 
 impl RunWorkflowCredentialWait {
@@ -36,12 +42,16 @@ impl RunWorkflowCredentialWait {
         reason: Reason,
         repairers: Vec<models::RunWorkflowCredentialRepairer>,
         resets_at: Option<String>,
+        member: Option<models::RunWorkflowCredentialWaitMember>,
+        runner: Option<models::RunWorkflowCredentialWaitRunner>,
     ) -> RunWorkflowCredentialWait {
         RunWorkflowCredentialWait {
             provider,
             reason,
             repairers,
             resets_at,
+            member: member.map(Box::new),
+            runner: runner.map(Box::new),
         }
     }
 }

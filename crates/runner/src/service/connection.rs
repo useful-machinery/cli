@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::agent_login::mode::CredentialModeCell;
+use crate::agent_login::setup::AgentLoginSetup;
 use crate::service::artifact_delivery::ArtifactCloudResponse;
 use crate::service::assignment::{
     ArtifactRequestKind, AssignmentCancel, AssignmentManager, AssignmentManagerFailure,
@@ -416,6 +417,7 @@ impl<'a> ProtocolLog<'a> {
             CloudFrame::RegistrationMode { envelope, .. } => {
                 (envelope, "registration_mode", Vec::new())
             }
+            CloudFrame::SignInWaiting { envelope } => (envelope, "sign_in_waiting", Vec::new()),
             CloudFrame::AuthorityWithdrawn { envelope, reason } => (
                 envelope,
                 "authority_withdrawn",
@@ -1935,6 +1937,7 @@ pub(super) struct ConnectionDependencies<'a> {
     /// The cell every welcome and offer frame writes its credential mode to.
     credential_mode: Option<&'a CredentialModeCell>,
     registration_mode: Option<&'a RegistrationModeCell>,
+    agent_login_setup: Option<&'a AgentLoginSetup>,
 }
 
 impl<'a> ConnectionDependencies<'a> {
@@ -1964,6 +1967,7 @@ impl<'a> ConnectionDependencies<'a> {
             live_status: None,
             credential_mode: None,
             registration_mode: None,
+            agent_login_setup: None,
         }
     }
 
@@ -1981,6 +1985,11 @@ impl<'a> ConnectionDependencies<'a> {
 
     pub(super) fn with_registration_mode(mut self, cell: &'a RegistrationModeCell) -> Self {
         self.registration_mode = Some(cell);
+        self
+    }
+
+    pub(super) fn with_agent_login_setup(mut self, setup: Option<&'a AgentLoginSetup>) -> Self {
+        self.agent_login_setup = setup;
         self
     }
 
@@ -2439,6 +2448,11 @@ where
             }
             CloudFrame::RegistrationMode { mode, .. } if inbound_silence_timeout.is_some() => {
                 dependencies.learn_registration_mode(Some(mode));
+            }
+            CloudFrame::SignInWaiting { .. } if inbound_silence_timeout.is_some() => {
+                if let Some(setup) = dependencies.agent_login_setup {
+                    setup.request_pass();
+                }
             }
             CloudFrame::AuthorityWithdrawn { .. } if inbound_silence_timeout.is_some() => {
                 assignment_manager

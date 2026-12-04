@@ -14,9 +14,9 @@ use super::authorization::{MadeView, TokenAuthorizationView, write_authorized};
 use super::confirmation::{self, Confirmation, Kind, NATIVE_AUTHORIZE, Stated, Statement};
 use super::runner_choice::{self, Acting};
 use super::{
-    CredentialSelection, GRANT_HELP, GrantArg, Options, POOL_HELP, PoolTarget, RUNNER_HELP,
-    RunnerArgs, Subject, every_grant, output, replayed, state_then_act, subject_and_runner,
-    unrevoked,
+    CLAUDE_CODE, CredentialSelection, GRANT_HELP, GrantArg, Options, POOL_HELP, PoolTarget,
+    RUNNER_HELP, RunnerArgs, Subject, every_grant, output, replayed, state_then_act,
+    subject_and_runner, unrevoked,
 };
 
 pub(super) const ABOUT: &str =
@@ -178,6 +178,7 @@ impl Command {
         let runner = RunnerArgs {
             named: self.runner.as_deref(),
             yes: self.confirmation.yes,
+            action: confirmation::AuthorizationAction::Authorize,
         };
         if self.all {
             return self.run_all(deployment, &runner).map_err(Into::into);
@@ -221,7 +222,7 @@ impl Command {
         deployment: &Deployment,
         target: PoolTarget<'_>,
     ) -> crate::cli::CommandResult {
-        let action = confirmation::PoolAction::Authorize;
+        let action = confirmation::AuthorizationAction::Authorize;
         let name = self
             .grant
             .as_ref()
@@ -342,6 +343,7 @@ impl Command {
             let mut subjects: Vec<_> = every_grant(api)?
                 .into_iter()
                 .filter(unrevoked)
+                .filter(|grant| grant.provider != CLAUDE_CODE)
                 .map(|grant| Subject::Grant(Box::new(grant)))
                 .collect();
             if !integration_token::served(api)?.is_empty() {

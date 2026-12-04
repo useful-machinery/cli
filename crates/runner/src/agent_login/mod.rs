@@ -22,6 +22,7 @@ mod hold;
 pub(crate) mod mode;
 pub(crate) mod readiness;
 pub(crate) mod setup;
+pub(crate) mod sign_in;
 pub(crate) mod step;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,8 +33,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use useful_execution::{
-    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, ClaudeCodeCloudProvider, EnvironmentSnapshot,
-    USEFUL_RUNNER_CREDENTIAL_MODE, USEFUL_RUNNER_MANAGED_WORKFLOW,
+    CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, CODEX_LOGIN_VARIABLE, ClaudeCodeCloudProvider,
+    EnvironmentSnapshot, USEFUL_RUNNER_CREDENTIAL_MODE, USEFUL_RUNNER_MANAGED_WORKFLOW,
 };
 
 use crate::control_protocol::{
@@ -107,7 +108,7 @@ impl ServiceEnvironment {
             }
             environment.names.insert(name);
         }
-        environment.claude_code_oauth_token = environment.carries(CLAUDE_CODE_LOGIN_VARIABLE);
+        environment.claude_code_oauth_token = environment.carries(CLAUDE_CODE_OAUTH_TOKEN_VARIABLE);
         environment.codex_home = environment.carries(CODEX_LOGIN_VARIABLE);
         environment
     }
@@ -311,9 +312,7 @@ pub(crate) fn credential_source(
         AgentLoginProvider::Codex => directory
             .filter(|directory| codex::offered_home(cloud_service, directory).is_some())
             .map(|_| CredentialSource::Credential),
-        AgentLoginProvider::ClaudeCode => directory
-            .filter(|directory| claude_code::offered_token(cloud_service, directory).is_some())
-            .map(|_| CredentialSource::Credential),
+        AgentLoginProvider::ClaudeCode => None,
         AgentLoginProvider::Github | AgentLoginProvider::Gitlab | AgentLoginProvider::Linear => {
             grant_tokens
                 .filter(|tokens| tokens.holds(provider))
@@ -569,10 +568,8 @@ pub(crate) fn offer_with_grant_tokens(
     }
 }
 
-/// `process` with each login the runner offers added under its agent's
-/// variable (`CODEX_HOME`, `CLAUDE_CODE_OAUTH_TOKEN`), and each offered
-/// login that readiness records as installed. A variable stays as it was in
-/// `process` where the runner offers no login under it. In `cloud` the
+/// `process` with the Codex login the runner offers added under `CODEX_HOME`,
+/// and its installed credential if recorded in readiness. In `cloud` the
 /// caller has already removed the blocked names from `process`. In both
 /// `cloud` and no mode, `service` provides nothing for the offer. A missing or unreadable readiness
 /// document records no install of what is added. Which steps receive a
@@ -629,11 +626,8 @@ fn agent_logins(service: &ServiceEnvironment, directory: &LoginDirectory) -> Vec
                     CODEX_LOGIN_VARIABLE,
                     codex::offered_home(service, directory)?,
                 ),
-                AgentLoginProvider::ClaudeCode => (
-                    CLAUDE_CODE_LOGIN_VARIABLE,
-                    claude_code::offered_token(service, directory)?,
-                ),
-                AgentLoginProvider::Github
+                AgentLoginProvider::ClaudeCode
+                | AgentLoginProvider::Github
                 | AgentLoginProvider::Gitlab
                 | AgentLoginProvider::Linear => return None,
             };
@@ -723,20 +717,20 @@ fn recorded_readiness(directory: &LoginDirectory) -> Option<readiness::Readiness
 /// this build of the runner can install, and in what form.
 impl AgentLoginProvider {
     /// Every provider this build can install, in a stable order.
-    pub(crate) const INSTALLABLE: [Self; 2] = [Self::Codex, Self::ClaudeCode];
+    pub(crate) const INSTALLABLE: [Self; 1] = [Self::Codex];
 
     /// The installable provider `name` names on the wire; `None` for a
-    /// brokered provider or one this build does not know.
+    /// provider this build does not install.
     pub(crate) fn installable(name: &str) -> Option<Self> {
-        Self::named(name).filter(|provider| !provider.is_brokered())
+        Self::named(name).filter(|provider| Self::INSTALLABLE.contains(provider))
     }
 
     /// The record schema versions of the provider's material this build can
-    /// install; none for a brokered provider.
+    /// install.
     pub(crate) const fn record_schema_versions(self) -> &'static [u32] {
         match self {
-            Self::Codex | Self::ClaudeCode => &[1],
-            Self::Github | Self::Gitlab | Self::Linear => &[],
+            Self::Codex => &[1],
+            Self::ClaudeCode | Self::Github | Self::Gitlab | Self::Linear => &[],
         }
     }
 }

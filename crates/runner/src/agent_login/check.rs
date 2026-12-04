@@ -4,24 +4,23 @@
 //! writes nothing; setup notes what it found as the login's last use and a
 //! pass records it.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use useful_execution::{
-    CLAUDE_CODE_CLOUD_SELECTORS, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
-    ClaudeCodeCloudProvider, CoordinatorClock, EnvironmentSnapshot, HarnessLoginCheck,
-    HarnessLoginCheckCause, HarnessLoginOutcome, MINIMUM_CANCELLATION_GRACE,
-    ValidatedClaudeCodeInstallation, ValidatedCodexInstallation, check_claude_code_login,
-    check_codex_login,
+    CLAUDE_CODE_CLOUD_SELECTORS, CODEX_LOGIN_VARIABLE, ClaudeCodeCloudProvider, CoordinatorClock,
+    EnvironmentSnapshot, HarnessLoginCheck, HarnessLoginCheckCause, HarnessLoginOutcome,
+    MINIMUM_CANCELLATION_GRACE, ValidatedClaudeCodeInstallation, ValidatedCodexInstallation,
+    check_claude_code_login, check_codex_login,
 };
 
 use super::blocked::BlockedNames;
 use super::directory::LoginDirectory;
 use super::readiness::Installation;
-use super::{ServiceEnvironment, claude_code, codex};
+use super::{ServiceEnvironment, codex};
 use crate::control_protocol::{AgentLoginCheckCause, AgentLoginProvider, CredentialMode};
 
 /// How long a check waits for the program to end its turn.
@@ -89,43 +88,17 @@ impl<Clock: CoordinatorClock> ProgramLoginCheck<Clock> {
             clock,
         }
     }
-
-    /// The environment a check of the login the offer sets as `variable`
-    /// runs with under `mode` (`checked_environment`).
-    fn offered(
-        &self,
-        mode: Option<CredentialMode>,
-        variable: &str,
-        offered: OfferedLogin,
-    ) -> EnvironmentSnapshot {
-        checked_environment(&self.process, mode, &self.directory, variable, offered)
-    }
 }
 
-/// How an offer reads the variable of a coding agent's login from the
-/// service environment and the runner's directory:
-/// `claude_code::offered_token` or `codex::offered_home`.
-type OfferedLogin = fn(&ServiceEnvironment, &LoginDirectory) -> Option<(OsString, OsString)>;
-
-/// The environment a check runs with under `mode`, the credential mode of
-/// the setup that asks, from the process snapshot `process`: `variable` as
-/// `offered` sets it from the runner's `directory`, or unset where it sets
-/// none, so the check never falls back to a login of the host's own, and
-/// every other name as the process has it except Claude Code's cloud provider selectors.
-/// With no mode or in `cloud`,
-/// `offered` is asked of a service environment that provides nothing.
-/// Under `cloud` the fixed blocked names are removed first, so no key or
-/// configuration directory of the host's reaches the check. A standing setup has no assignment and so no list of
-/// Cloud's: the fixed names are the whole set.
+/// A Codex check uses the runner's Codex home and under Cloud mode drops the
+/// blocked names, just as an admission would.
 fn checked_environment(
     process: &EnvironmentSnapshot,
     mode: Option<CredentialMode>,
     directory: &LoginDirectory,
-    variable: &str,
-    offered: OfferedLogin,
 ) -> EnvironmentSnapshot {
     let service = ServiceEnvironment::of(process);
-    let login = offered(service.under(mode), directory);
+    let login = codex::offered_home(service.under(mode), directory);
     let process = match mode {
         Some(CredentialMode::Cloud) => BlockedNames::fixed().remove_from(process),
         None | Some(CredentialMode::Host) => process.clone(),
@@ -134,13 +107,7 @@ fn checked_environment(
         process
             .variables()
             .iter()
-            .filter(|(name, _)| {
-                name.as_os_str() != OsStr::new(variable)
-                    && !(variable == CLAUDE_CODE_LOGIN_VARIABLE
-                        && name
-                            .to_str()
-                            .is_some_and(|name| CLAUDE_CODE_CLOUD_SELECTORS.contains(&name)))
-            })
+            .filter(|(name, _)| name.as_os_str() != OsStr::new(CODEX_LOGIN_VARIABLE))
             .map(|(name, value)| (name.clone(), value.clone()))
             .chain(login),
     )
@@ -187,46 +154,25 @@ impl<Clock: CoordinatorClock> LoginCheck for ProgramLoginCheck<Clock> {
         _login: &Installation,
         mode: Option<CredentialMode>,
     ) -> LoginCheckOutcome {
+        let Some(installation) = self
+            .codex
+            .as_ref()
+            .filter(|_| provider == AgentLoginProvider::Codex)
+        else {
+            return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::ProgramUnavailable);
+        };
         let Ok(runtime) = check_runtime() else {
             return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::StartFailed);
         };
-        let found = match provider {
-            AgentLoginProvider::ClaudeCode => {
-                let Some(installation) = &self.claude_code else {
-                    return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::ProgramUnavailable);
-                };
-                let environment =
-                    self.offered(mode, CLAUDE_CODE_LOGIN_VARIABLE, claude_code::offered_token);
-                runtime.block_on(check_claude_code_login(
-                    installation,
-                    environment,
-                    None,
-                    CHECK_BOUND,
-                    self.clock.clone(),
-                ))
-            }
-            // The runner's Codex home itself, so a login Codex refreshes
-            // during the check is kept.
-            AgentLoginProvider::Codex => {
-                let Some(installation) = &self.codex else {
-                    return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::ProgramUnavailable);
-                };
-                let environment = self.offered(mode, CODEX_LOGIN_VARIABLE, codex::offered_home);
-                runtime.block_on(check_codex_login(
-                    installation,
-                    environment,
-                    CHECK_BOUND,
-                    self.clock.clone(),
-                    &self.client_version,
-                ))
-            }
-            AgentLoginProvider::Github
-            | AgentLoginProvider::Gitlab
-            | AgentLoginProvider::Linear => {
-                return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::ProgramUnavailable);
-            }
-        };
-        outcome(found)
+        // Use the runner's Codex home so Codex keeps any login refresh it makes.
+        let environment = checked_environment(&self.process, mode, &self.directory);
+        outcome(runtime.block_on(check_codex_login(
+            installation,
+            environment,
+            CHECK_BOUND,
+            self.clock.clone(),
+            &self.client_version,
+        )))
     }
 
     fn check_declaration(&self, provider: ClaudeCodeCloudProvider) -> LoginCheckOutcome {
@@ -239,7 +185,7 @@ impl<Clock: CoordinatorClock> LoginCheck for ProgramLoginCheck<Clock> {
         outcome(runtime.block_on(check_claude_code_login(
             installation,
             declaration_environment(&self.process, provider),
-            Some(provider),
+            provider,
             CHECK_BOUND,
             self.clock.clone(),
         )))

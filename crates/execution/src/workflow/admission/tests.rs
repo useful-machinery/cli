@@ -2015,7 +2015,7 @@ fn node_narrowing_drops_only_root_names_the_node_omits() {
 }
 
 /// The launching environment includes provider names and ordinary token variables.
-const INTEGRATION_ENVIRONMENT: [(&str, &str); 13] = [
+const INTEGRATION_ENVIRONMENT: [(&str, &str); 14] = [
     ("GH_TOKEN", "launching-gh-token"),
     ("GH_TOKEN_FILE", "/launching/gh-token"),
     ("GITLAB_TOKEN", "launching-gitlab-token"),
@@ -2023,6 +2023,7 @@ const INTEGRATION_ENVIRONMENT: [(&str, &str); 13] = [
     ("USEFUL_LINEAR_ACCESS_TOKEN", "launching-linear-token"),
     ("USEFUL_LINEAR_ACCESS_TOKEN_FILE", "/launching/linear-token"),
     ("CLAUDE_CODE_OAUTH_TOKEN", "launching-claude-token"),
+    ("CLAUDE_CONFIG_DIR", "/launching/claude-config"),
     ("ANTHROPIC_API_KEY", "launching-anthropic-key"),
     ("CODEX_HOME", "/launching/codex"),
     ("MERGIFY_TOKEN", "launching-mergify-token"),
@@ -2138,7 +2139,11 @@ fn admission_keeps_the_environment_names_of_each_declared_integration() {
         ),
         (
             "claude_code",
-            &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"][..],
+            &[
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+            ][..],
         ),
         ("codex", &["CODEX_HOME"][..]),
     ] {
@@ -2833,7 +2838,7 @@ fn a_declared_claude_code_step_replaces_the_launching_key_with_the_resolved_sign
     );
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("CLAUDE_CODE_OAUTH_TOKEN", "claude-1"), ("PATH", "/bin")]
+        [("CLAUDE_CONFIG_DIR", "claude-1"), ("PATH", "/bin")]
     );
     let requests = resolver.requests.lock().unwrap();
     let [request] = requests.as_slice() else {

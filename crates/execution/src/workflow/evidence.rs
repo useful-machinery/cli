@@ -99,6 +99,7 @@ pub(crate) enum FailureCode {
     CommandLaunchInvalidInput,
     CommandLaunchFailed,
     ChildAdmissionRejected,
+    CredentialUnavailable,
     JsonPointerMissing,
     CommandExit,
     CommandWaitFailed,
@@ -1241,6 +1242,9 @@ fn start_failure_detail(source: &StepStartFailure) -> Result<FailureDetail, Evid
         StepStartFailure::CommandLaunch(source) => command_launch_detail(source),
         StepStartFailure::ChildAdmission { .. } => {
             code(FailurePhase::Start, FailureCode::ChildAdmissionRejected)
+        }
+        StepStartFailure::CredentialUnavailable => {
+            code(FailurePhase::Start, FailureCode::CredentialUnavailable)
         }
     };
     detail.validate()?;

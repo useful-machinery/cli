@@ -631,7 +631,7 @@ pub fn list_organization_membership_history(
 /// The audit vocabulary this release decodes: its subject and change tables hold every
 /// action, subject kind and change field the contract lists. A listing that named none would
 /// be shown in the vocabulary of releases before the parameter existed.
-const AUDIT_VOCABULARY: &str = "15";
+const AUDIT_VOCABULARY: &str = "16";
 
 pub fn list_organization_audit_records(
     client: &HttpClient,

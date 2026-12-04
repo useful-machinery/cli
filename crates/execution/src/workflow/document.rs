@@ -5,7 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::admission::{
-    CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
+    CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
+    CODEX_LOGIN_VARIABLE,
 };
 use super::condition::TerminalDisposition;
 use super::mirror::MirrorBlock;
@@ -139,7 +140,7 @@ impl IntegrationProvider {
     /// strips as runner-private.
     pub fn environment_names(self) -> &'static [&'static str] {
         match self {
-            Self::ClaudeCode => CLAUDE_CODE_CREDENTIAL_NAMES.split_at(2).0,
+            Self::ClaudeCode => CLAUDE_CODE_CREDENTIAL_NAMES.split_at(3).0,
             Self::Codex => &[CODEX_LOGIN_VARIABLE],
             Self::Github => &["GH_TOKEN", "GH_TOKEN_FILE"],
             Self::GitlabCom => &["GITLAB_TOKEN", "GITLAB_TOKEN_FILE"],
@@ -169,6 +170,7 @@ const FOUNDRY_SELECTOR: &str = "CLAUDE_CODE_USE_FOUNDRY";
 
 const CLAUDE_CODE_CREDENTIAL_NAMES: &[&str] = &[
     CLAUDE_CODE_LOGIN_VARIABLE,
+    CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
     CLAUDE_CODE_API_KEY_VARIABLE,
     BEDROCK_SELECTOR,
     MANTLE_SELECTOR,
@@ -179,7 +181,7 @@ const CLAUDE_CODE_CREDENTIAL_NAMES: &[&str] = &[
 ];
 
 /// All the environment names that can select a Claude Code cloud provider.
-pub const CLAUDE_CODE_CLOUD_SELECTORS: &[&str] = CLAUDE_CODE_CREDENTIAL_NAMES.split_at(2).1;
+pub const CLAUDE_CODE_CLOUD_SELECTORS: &[&str] = CLAUDE_CODE_CREDENTIAL_NAMES.split_at(3).1;
 
 /// A Claude Code cloud provider an organization can declare on a runner.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

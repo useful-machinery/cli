@@ -35,6 +35,7 @@ mod publications;
 mod resource;
 mod run_inputs;
 mod run_records;
+mod runner_sign_ins;
 mod runners;
 mod runs;
 mod service_principals;
@@ -219,6 +220,11 @@ pub use run_inputs::{
     input_set_state_name, retained_manifest, transfer_capability_batch,
 };
 pub use run_records::{RecordDownloadCapability, RunRecordFacts, RunRecordRead};
+pub use runner_sign_ins::{
+    RunnerSignIn, RunnerSignInLastUse, RunnerSignInList, RunnerSignInMethod, RunnerSignInRefusal,
+    RunnerSignInReport, RunnerSignInReportState, RunnerSignInSession,
+    RunnerSignInSessionFailureReason, RunnerSignInSessionState,
+};
 pub use runners::{
     RunnerActivation, RunnerActivationIssuance, RunnerActivationState, RunnerApi, RunnerCredential,
     RunnerCredentialEffectiveState, RunnerCredentialMode, RunnerCredentialStoredState,

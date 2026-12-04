@@ -166,6 +166,8 @@ mod runner_run_inputs;
 mod runner_serve_loop;
 #[path = "cli/runner_session.rs"]
 mod runner_session;
+#[path = "cli/runner_sign_in.rs"]
+mod runner_sign_in;
 #[path = "cli/runner_source.rs"]
 mod runner_source;
 #[path = "cli/runner_status.rs"]
@@ -278,6 +280,8 @@ mod gateway;
 mod harness;
 #[path = "support/run_records.rs"]
 mod run_records;
+#[path = "support/sign_in.rs"]
+mod sign_in;
 #[cfg(target_os = "linux")]
 #[path = "support/terminal.rs"]
 mod terminal;

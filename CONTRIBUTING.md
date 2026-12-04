@@ -223,7 +223,7 @@ The driver checks candidate behavior beyond command output.
   the state, including tokens for an explicit side under
   `assignments/<assignmentId>/step-credentials/<required side>/<provider>-<issued side>.token`.
   The sibling readiness record `.runner-agent-logins.json` validates against
-  `schemas/runner-credentials-v2.schema.json`. The driver uses version 2 access token
+  `schemas/runner-credentials-v3.schema.json`. The driver uses version 2 access token
   messages with `side` and version 2 credential reports with `picks`.
 - The driver answers `POST /v1/runner/credentials/host-declarations` with the Bedrock fixture.
   It checks the bearer, selected provider names and model-check reports, and checks readiness

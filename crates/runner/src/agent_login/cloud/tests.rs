@@ -25,6 +25,21 @@ fn agent_login_requests_follow_the_serving_target() {
     });
 }
 
+#[test]
+fn an_unauthorized_assignment_sign_in_is_treated_as_a_missing_sign_in() {
+    let refusal = include_str!(
+        "../../../../../tests/fixtures/runner-credential-sign-in/v1/refusal-unauthorized.json"
+    );
+    let (endpoint, _request, server) = test_server::respond_once(
+        "409 Conflict",
+        &test_server::broker_headers("", refusal),
+        refusal,
+    );
+    let answer = client(&endpoint).assignment_sign_in("boot", "assignment");
+    server.join().unwrap();
+    assert!(matches!(answer, Ok(AssignmentSignInAnswer::NotSignedIn)));
+}
+
 /// What `ask` answers of a client whose Cloud reads its one request and
 /// never answers it.
 fn never_answered<T>(ask: impl FnOnce(&HttpAgentLoginCloud) -> T) -> T {
@@ -189,35 +204,6 @@ fn status_omits_what_the_runner_has_not_got_and_derives_the_https_base() {
 }
 
 #[test]
-fn status_names_claude_code_with_the_record_schema_versions_this_build_installs() {
-    let (endpoint, request, server) = test_server::respond_once(
-        "200 OK",
-        &test_server::broker_headers("", "{}"),
-        r#"{"schemaVersion":1,"credentials":[]}"#,
-    );
-    let mut report = status_request();
-    report.providers.push(ProviderReport {
-        provider: AgentLoginProvider::ClaudeCode,
-        installed: None,
-        state: Some(AgentLoginState::ForeignLogin),
-        last_use: None,
-    });
-
-    assert_eq!(client(&endpoint).status(&report), Ok(Vec::new()));
-    let request = request.recv().unwrap();
-    server.join().unwrap();
-    let body = serde_json::from_str::<serde_json::Value>(&request.body).unwrap();
-    assert_eq!(
-        body["providers"][1],
-        serde_json::json!({
-            "provider": "claude_code",
-            "recordSchemaVersions": [1],
-            "state": "foreign_login",
-        })
-    );
-}
-
-#[test]
 fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
     let installed = || {
         Some(InstalledLogin {
@@ -350,27 +336,17 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
 }
 
 #[test]
-fn status_drops_a_provider_this_build_does_not_know_and_reads_each_refusal_state() {
+fn status_ignores_unknown_and_legacy_providers_and_reads_each_refusal_state() {
     let answer = format!(
         r#"{{"schemaVersion":1,"credentials":[{{"provider":"future_agent","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":1,"recordSchemaVersion":1}},{{"provider":"claude_code","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":2,"recordSchemaVersion":1}},{{"provider":"codex","state":"revoked","credentialId":"{AGENT_LOGIN}"}}]}}"#
     );
     assert_eq!(
         answer_status("200 OK", &test_server::broker_headers("", &answer), &answer),
-        Ok(vec![
-            ProviderLogin {
-                provider: AgentLoginProvider::ClaudeCode,
-                agent_login_id: AGENT_LOGIN.to_owned(),
-                status: LoginStatus::Authorized {
-                    generation: 2,
-                    record_schema_version: 1,
-                },
-            },
-            ProviderLogin {
-                provider: AgentLoginProvider::Codex,
-                agent_login_id: AGENT_LOGIN.to_owned(),
-                status: LoginStatus::Revoked,
-            },
-        ])
+        Ok(vec![ProviderLogin {
+            provider: AgentLoginProvider::Codex,
+            agent_login_id: AGENT_LOGIN.to_owned(),
+            status: LoginStatus::Revoked,
+        },])
     );
     for (state, status) in [
         ("unauthorized", LoginStatus::Unauthorized),

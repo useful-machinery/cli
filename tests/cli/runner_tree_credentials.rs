@@ -19,18 +19,17 @@ use super::assignment::{
 use super::claude_code_harness::{ClaudeCodeScript, ClaudeCodeStandIn};
 use super::gateway::{RunnerHttpReply, RunnerWelcome};
 use super::harness::{RecordedLaunch, only_recorded_launch};
+use super::pi_installation::quote;
 use super::poll_until;
 use super::poll_until_with_timeout;
 use super::run;
 use super::run_records::{RunRecordStore, TreeFile};
-use super::runner_agent_login::{
-    AGENT_LOGIN_ID, CLAUDE_CODE_LOGIN_ID, CLAUDE_CODE_TOKEN, clear_service_credentials,
-    private_json_answer,
-};
+use super::runner_agent_login::{AGENT_LOGIN_ID, clear_service_credentials, private_json_answer};
 use super::runner_agent_login_setup::authorized;
 use super::runner_grant_tokens::{issued, wait_for_token};
 use super::runner_tree_handover::{continuation_offer, released_run};
 use super::runner_tree_wait::wait_for_wait;
+use super::sign_in::{CODE, GENERATION, SIGN_IN_ID, SignInCloud, SignInProgram};
 use super::workflow_run::fixture_path_with_host_tools;
 
 const ROOT: &str = "workflow.yaml";
@@ -46,6 +45,7 @@ const SECRET: &str = "/v1/runner/credentials/secret";
 const PROVIDERS: &str = "/v1/runner/credentials/providers";
 const HOST_DECLARATIONS: &str = "/v1/runner/credentials/host-declarations";
 const SOURCES: &str = "/v1/runner/credential-sources";
+const SIGN_IN: &str = "/v1/runner/credentials/sign-in";
 
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 const AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
@@ -83,7 +83,8 @@ struct Cloud(Arc<Mutex<CloudState>>);
 struct CloudState {
     requests: BTreeMap<String, Vec<Value>>,
     codex: Option<Codex>,
-    claude_code_sign_in: bool,
+    sign_ins: Option<SignInCloud>,
+    step_sign_ins: BTreeMap<String, StepSignIn>,
     bedrock: bool,
     coding_agent_keys: BTreeMap<(&'static str, &'static str), (&'static str, u64)>,
     token_failure_reply: TokenFailureReply,
@@ -97,6 +98,13 @@ struct CloudState {
 enum Codex {
     Authorized(u64),
     Revoked,
+}
+
+#[derive(Clone, Copy)]
+enum StepSignIn {
+    Ada(u64),
+    NoMember,
+    AssignmentNotCurrent,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -121,6 +129,16 @@ enum GithubReply {
 }
 
 impl Cloud {
+    fn step_sign_in(&self, offer: &Value, answer: StepSignIn) {
+        self.0.lock().unwrap().step_sign_ins.insert(
+            offer["payload"]["assignmentId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            answer,
+        );
+    }
+
     fn requests(&self, route: &str) -> Vec<Value> {
         self.0
             .lock()
@@ -137,10 +155,6 @@ impl Cloud {
 
     fn revoke_codex(&self) {
         self.0.lock().unwrap().codex = Some(Codex::Revoked);
-    }
-
-    fn claude_code_sign_in(&self) {
-        self.0.lock().unwrap().claude_code_sign_in = true;
     }
 
     fn declare_bedrock(&self) {
@@ -180,6 +194,9 @@ impl Cloud {
     }
 
     fn answer(&self, route: &[u8], request: &[u8]) -> Option<RunnerHttpReply> {
+        if route == b"/v1/runner/credentials/sign-ins" {
+            return self.0.lock().unwrap().sign_ins.as_ref()?.answer(request);
+        }
         let route = std::str::from_utf8(route).unwrap();
         if !matches!(
             route,
@@ -192,6 +209,7 @@ impl Cloud {
                 | PROVIDERS
                 | HOST_DECLARATIONS
                 | SOURCES
+                | SIGN_IN
         ) {
             return None;
         }
@@ -205,15 +223,12 @@ impl Cloud {
             .push(body.clone());
         Some(match route {
             STATUS => {
-                let mut credentials: Vec<_> = state.codex.iter()
+                let credentials: Vec<_> = state.codex.iter()
                     .map(|codex| match *codex {
                         Codex::Authorized(generation) => authorized("codex", AGENT_LOGIN_ID, generation),
                         Codex::Revoked => json!({"provider": "codex", "credentialId": AGENT_LOGIN_ID, "state": "revoked"}),
                     })
                     .collect();
-                if state.claude_code_sign_in {
-                    credentials.push(authorized("claude_code", CLAUDE_CODE_LOGIN_ID, 1));
-                }
                 ok(&json!({"schemaVersion": 1, "credentials": credentials}))
             }
             DELIVERY => {
@@ -221,9 +236,6 @@ impl Cloud {
                 let (id, generation, material) = match (provider, &state.codex) {
                     ("codex", Some(Codex::Authorized(generation))) => {
                         (AGENT_LOGIN_ID, *generation, codex_material(*generation))
-                    }
-                    ("claude_code", _) if state.claude_code_sign_in => {
-                        (CLAUDE_CODE_LOGIN_ID, 1, CLAUDE_CODE_TOKEN.to_owned())
                     }
                     _ => panic!("unexpected native delivery: {body}"),
                 };
@@ -332,9 +344,39 @@ impl Cloud {
                 .into()
             }
             SOURCES => source_response("204 No Content", Value::Null).into(),
+            SIGN_IN => step_sign_in_answer(&state, &body),
             _ => return None,
         })
     }
+}
+
+fn step_sign_in_answer(state: &CloudState, request: &Value) -> RunnerHttpReply {
+    let mut expected: Value = serde_json::from_str(include_str!(
+        "../fixtures/runner-credential-sign-in/v1/request.json"
+    ))
+    .unwrap();
+    expected["bootId"] = request["bootId"].clone();
+    expected["assignmentId"] = request["assignmentId"].clone();
+    assert_eq!(request, &expected);
+    let assignment = request["assignmentId"].as_str().unwrap();
+    let refusal = match state.step_sign_ins.get(assignment) {
+        Some(StepSignIn::Ada(generation)) => {
+            let mut response: Value = serde_json::from_str(include_str!(
+                "../fixtures/runner-credential-sign-in/v1/response.json"
+            ))
+            .unwrap();
+            response["generation"] = (*generation).into();
+            return ok(&response);
+        }
+        Some(StepSignIn::NoMember) => {
+            include_str!("../fixtures/runner-credential-sign-in/v1/refusal-no_member.json")
+        }
+        Some(StepSignIn::AssignmentNotCurrent) => include_str!(
+            "../fixtures/runner-credential-sign-in/v1/refusal-assignment_not_current.json"
+        ),
+        None => include_str!("../fixtures/runner-credential-sign-in/v1/refusal-not_signed_in.json"),
+    };
+    source_response("409 Conflict", serde_json::from_str(refusal).unwrap()).into()
 }
 
 fn coding_agent_key_answer(state: &CloudState, provider: &str, side: &str) -> RunnerHttpReply {
@@ -519,7 +561,23 @@ async fn connect(
     welcome_mode: Option<&'static str>,
     environment: &[(&str, &str)],
 ) -> AssignmentSession {
-    let routes = records.routes();
+    connect_with_routes(
+        records.routes(),
+        cloud,
+        witnesses,
+        welcome_mode,
+        environment,
+    )
+    .await
+}
+
+async fn connect_with_routes(
+    routes: impl Fn(&[u8], &[u8]) -> Option<RunnerHttpReply> + Send + Sync + 'static,
+    cloud: &Cloud,
+    witnesses: &Witnesses,
+    welcome_mode: Option<&'static str>,
+    environment: &[(&str, &str)],
+) -> AssignmentSession {
     let cloud = cloud.clone();
     AssignmentSession::connect_welcoming(
         None,
@@ -1057,10 +1115,7 @@ impl CodingAgentStep {
     ) -> (Self, Value) {
         let mut step = Self::connect(cloud, requirement, names, mode, service).await;
         step.accept().await;
-        step.session.authorize_start(&step.offer, 2).await;
-        let wait = wait_for_wait(&mut step.session, &step.offer, "credential").await;
-        assert!(!step.witnesses.path("before").exists(), "{wait}");
-        let credential = wait["credential"].clone();
+        let credential = step.wait_for_credential().await;
         (step, credential)
     }
 
@@ -1081,14 +1136,6 @@ impl CodingAgentStep {
         make_gate(&witnesses.path("gate"));
         let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
         let session = connect(&records, cloud, &witnesses, mode, service).await;
-        let with_sign_in = cloud.0.lock().unwrap().claude_code_sign_in;
-        if with_sign_in {
-            assert_synced(&session).await;
-            let token = session
-                .state_directory()
-                .join(".runner-agent-login/claude-code.token");
-            assert_eq!(fs::read_to_string(token).unwrap(), CLAUDE_CODE_TOKEN);
-        }
         let boot_id = session.hello["bootId"].clone();
         Self {
             session,
@@ -1113,6 +1160,13 @@ impl CodingAgentStep {
     async fn run(&mut self) {
         self.session.authorize_start(&self.offer, 2).await;
         wait_for_credential_step(&self.witnesses).await;
+    }
+
+    async fn wait_for_credential(&mut self) -> Value {
+        self.session.authorize_start(&self.offer, 2).await;
+        let wait = wait_for_wait(&mut self.session, &self.offer, "credential").await;
+        assert!(!self.witnesses.path("before").exists(), "{wait}");
+        wait["credential"].clone()
     }
 
     fn environment(&self) -> BTreeMap<String, String> {
@@ -1197,6 +1251,265 @@ const CLAUDE_VARIABLES: &[&str] = &[
     "AWS_BEARER_TOKEN_BEDROCK",
     "ANTHROPIC_FOUNDRY_API_KEY",
 ];
+
+#[tokio::test]
+async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
+    let sign_ins = SignInCloud::starting();
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+    cloud.coding_agent_key("anthropic", "member", MEMBER_AGENT_KEY, 1);
+    cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
+    let witnesses = Witnesses::new();
+    let observation = witnesses.path("before");
+    let refuse = witnesses.path("refuse");
+    let success = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+    let refused = ClaudeKeyFailure::Unauthorized.stand_in();
+    let program = SignInProgram::with_step(
+        false,
+        &format!(
+            "case \" $* \" in\n\
+             *' --model fixture/claude '*)\n\
+                 env > {observation};\n\
+                 if [ -n \"${{CLAUDE_CONFIG_DIR-}}\" ] && [ -f \"$CLAUDE_CONFIG_DIR/signed-in\" ]; then\n\
+                     printf 'LOGIN_MARKER=present\\n' >> {observation};\n\
+                 fi;\n\
+                 if [ -f {refuse} ]; then rm {refuse}; exec {refused} \"$@\"; fi;\n\
+                 ;;\n\
+             esac;\n\
+             exec {success} \"$@\"",
+            observation = quote(observation.to_str().unwrap()),
+            refuse = quote(refuse.to_str().unwrap()),
+            refused = quote(refused.path_directory().join("claude").to_str().unwrap()),
+            success = quote(success.path_directory().join("claude").to_str().unwrap()),
+        ),
+    );
+    fs::copy(
+        program.path_directory().join("claude"),
+        witnesses.path("claude"),
+    )
+    .unwrap();
+    let mut any = json!({
+        "schemaVersion": 1,
+        "name": "observeActorSignIn",
+        "requires": {"integrations": {"claude_code": {"as": "any"}}},
+        "agentProfiles": {"claude": {"harness": {
+            "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
+        }}},
+        "steps": {"invoke": {"kind": "agent", "agent": {
+            "profile": "claude", "systemPrompt": "system.md", "message": {
+                "text": [{"file": "system.md"}]
+            }
+        }}}
+    });
+    let any_document = any.to_string();
+    any["name"] = "observeMemberSignIn".into();
+    any["requires"]["integrations"]["claude_code"]["as"] = "member".into();
+    let member_document = any.to_string();
+    let records = sign_in_agent_records(&any_document).await;
+    let member_records = sign_in_agent_records(&member_document).await;
+    let forwards_token = sign_in_forward_records("CLAUDE_CODE_OAUTH_TOKEN").await;
+    let forwards_dir = sign_in_forward_records("CLAUDE_CONFIG_DIR").await;
+    let alternatives = [&member_records, &forwards_token, &forwards_dir].map(|store| {
+        let offer = store.offer_without_source(ROOT);
+        (
+            offer["payload"]["executionSpec"]["workflowTree"]["digest"].clone(),
+            store.routes(),
+        )
+    });
+    let routes = records.routes();
+    let select = move |route: &[u8], request: &[u8]| {
+        if route == b"/v1/runner/workflow-trees/download-capabilities" {
+            let (_, body) = split_request(request).unwrap();
+            let body: Value = serde_json::from_slice(body).unwrap();
+            if let Some((_, alternative)) = alternatives
+                .iter()
+                .find(|(digest, _)| *digest == body["digest"])
+            {
+                return alternative(route, request);
+            }
+        }
+        routes(route, request)
+    };
+    let mode = Some("cloud");
+    let service: Vec<_> = SERVICE_BLOCKED
+        .iter()
+        .copied()
+        .chain([(BEDROCK_SELECTOR, "1")])
+        .collect();
+    cloud.declare_bedrock();
+    let mut session = connect_with_routes(select, &cloud, &witnesses, mode, &service).await;
+    // The sync that starts the sign-in reports the participant's status while it awaits code.
+    complete_sign_in(&session, &sign_ins, GENERATION).await;
+    let (stage, _, _) = program.environment();
+    let directory = stage.with_file_name(SIGN_IN_ID);
+    let actor_path = directory.to_str().unwrap();
+    let member_key = coding_agent_key_material("anthropic", 1);
+    let org_key = coding_agent_key_material("anthropic", 2);
+
+    for (number, who, expected) in [
+        (100, Some(StepSignIn::Ada(GENERATION)), None),
+        (200, None, Some(member_key.as_str())),
+        (300, None, Some(org_key.as_str())),
+        (400, Some(StepSignIn::NoMember), Some(org_key.as_str())),
+    ] {
+        if number == 300 {
+            cloud
+                .0
+                .lock()
+                .unwrap()
+                .coding_agent_keys
+                .remove(&("anthropic", "member"));
+        }
+        let offer = offer_in_mode(records.numbered_offer_without_source(ROOT, number), mode);
+        if number == 100 {
+            cloud.step_sign_in(&offer, StepSignIn::AssignmentNotCurrent);
+        } else if let Some(who) = who {
+            cloud.step_sign_in(&offer, who);
+        }
+        session.start_numbered(&offer, number + 1).await;
+        if number == 100 {
+            let pending = cloud.clone();
+            tokio::task::spawn_blocking(move || {
+                poll_until(
+                    "the runner to ask Cloud again about Ada's assignment",
+                    || pending.requests(SIGN_IN).len(),
+                    |attempts| *attempts >= 2,
+                );
+            })
+            .await
+            .unwrap();
+            assert!(!observation.exists());
+            assert!(cloud.requests(SECRET).is_empty());
+            cloud.step_sign_in(&offer, who.unwrap());
+        }
+        session.finish_tree(&offer, "succeeded").await;
+        assert_step_sign_in(&observation, actor_path, expected);
+        if number == 100 {
+            let expected: Value = serde_json::from_str(include_str!(
+                "../fixtures/runner-credential-sources/v3/sign-in-request.json"
+            ))
+            .unwrap();
+            let report = wait_for_picks(&cloud, &offer, 1).await;
+            assert_eq!(report["picks"], expected["picks"]);
+        }
+    }
+
+    let offer = offer_in_mode(
+        member_records.numbered_offer_without_source(ROOT, 500),
+        mode,
+    );
+    session.start_numbered(&offer, 501).await;
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(wait["credential"]["provider"], "claude_code");
+    session.cancel_forcibly(&offer, 510).await;
+
+    fs::write(&refuse, []).unwrap();
+    let offer = offer_in_mode(records.numbered_offer_without_source(ROOT, 600), mode);
+    cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));
+    session.start_numbered(&offer, 601).await;
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(wait["credential"]["reason"], "refused");
+    assert_step_sign_in(&observation, actor_path, None);
+    session.cancel_forcibly(&offer, 610).await;
+
+    let offer = offer_in_mode(records.numbered_offer_without_source(ROOT, 700), mode);
+    cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));
+    session.start_numbered(&offer, 701).await;
+    session.finish_tree(&offer, "succeeded").await;
+    assert_step_sign_in(&observation, actor_path, Some(&org_key));
+
+    sign_ins.renew();
+    complete_sign_in(&session, &sign_ins, GENERATION + 1).await;
+    for (number, records) in [
+        (800, &records),
+        (900, &forwards_token),
+        (1000, &forwards_dir),
+    ] {
+        let offer = offer_in_mode(records.numbered_offer_without_source(ROOT, number), mode);
+        cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION + 1));
+        session.start_numbered(&offer, number + 1).await;
+        session.finish_tree(&offer, "succeeded").await;
+        let expected = [("CLAUDE_CONFIG_DIR", actor_path)];
+        assert_step_variables(
+            &environment(&observation),
+            &[
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+            ],
+            if number == 900 { &[] } else { &expected },
+        );
+    }
+    let asked: Vec<_> = cloud
+        .requests(SIGN_IN)
+        .into_iter()
+        .map(|request| {
+            assert_eq!(request["bootId"], session.hello["bootId"]);
+            request["assignmentId"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert!(!asked.contains(&format!("asn_{:026}", 900)));
+    assert!(asked.contains(&format!("asn_{:026}", 1000)));
+}
+
+async fn sign_in_agent_records(document: &str) -> RunRecordStore {
+    RunRecordStore::start(&[
+        TreeFile {
+            path: ROOT,
+            bytes: document.as_bytes(),
+            executable: false,
+        },
+        TreeFile {
+            path: "system.md",
+            bytes: b"Exercise the fixture harness.",
+            executable: false,
+        },
+    ])
+    .await
+}
+
+async fn sign_in_forward_records(variable: &str) -> RunRecordStore {
+    let mut workflow = observer("TREE_CREDENTIAL_BEFORE", &[variable], false);
+    workflow["name"] = "observeForwardedSignIn".into();
+    records(&[(ROOT, workflow)]).await
+}
+
+async fn complete_sign_in(session: &AssignmentSession, cloud: &SignInCloud, generation: u64) {
+    let _ = sync(session).await;
+    let cloud = cloud.clone();
+    tokio::task::spawn_blocking(move || {
+        cloud.submit(CODE);
+        cloud.wait_for_matching("signIns", |report| {
+            report["state"] == "signed_in" && report["generation"] == generation
+        });
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_step_sign_in(observation: &Path, actor_path: &str, key: Option<&str>) {
+    let env = environment(observation);
+    let names = &[
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "LOGIN_MARKER",
+        BEDROCK_SELECTOR,
+    ];
+    if let Some(key) = key {
+        assert_step_variables(&env, names, &[("ANTHROPIC_API_KEY", key)]);
+        assert!(env.values().all(|value| !value.contains(actor_path)));
+    } else {
+        assert_step_variables(
+            &env,
+            names,
+            &[
+                ("CLAUDE_CONFIG_DIR", actor_path),
+                ("LOGIN_MARKER", "present"),
+            ],
+        );
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ClaudeKeyFailure {
@@ -1460,55 +1773,6 @@ async fn coding_agent_token_failure_unrecorded_reports_keep_the_member_key() {
 }
 
 #[tokio::test]
-async fn coding_agent_credentials_member_sign_in_wins_over_the_forwarded_bedrock_declaration_selector()
- {
-    for side in ["any", "member", "org"] {
-        let cloud = Cloud::default();
-        cloud.claude_code_sign_in();
-        cloud.declare_bedrock();
-        cloud.coding_agent_key("anthropic", "member", MEMBER_AGENT_KEY, 1);
-        cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
-        let step = CodingAgentStep::start(
-            &cloud,
-            Some(("claude_code", side)),
-            &[BEDROCK_SELECTOR, "AWS_REGION"],
-            None,
-            &[
-                ("ANTHROPIC_API_KEY", "launching-anthropic-key"),
-                (BEDROCK_SELECTOR, "1"),
-                ("AWS_REGION", "us-west-2"),
-            ],
-        )
-        .await;
-        let org_key = coding_agent_key_material("anthropic", 2);
-        let (credential, source, id, sides) = if side == "org" {
-            (
-                ("ANTHROPIC_API_KEY", org_key.as_str()),
-                "token",
-                ORG_AGENT_KEY,
-                ["org"].as_slice(),
-            )
-        } else {
-            (
-                ("CLAUDE_CODE_OAUTH_TOKEN", CLAUDE_CODE_TOKEN),
-                "credential",
-                CLAUDE_CODE_LOGIN_ID,
-                [].as_slice(),
-            )
-        };
-        assert_step_variables(
-            &step.environment(),
-            CLAUDE_VARIABLES,
-            &[credential, ("AWS_REGION", "us-west-2")],
-        );
-        step.assert_pick(&cloud, "claude_code", side, source, Some(id))
-            .await;
-        step.assert_requests(&cloud, "anthropic", sides);
-        step.finish().await;
-    }
-}
-
-#[tokio::test]
 async fn coding_agent_credentials_any_prefers_the_member_key_then_uses_the_org_key() {
     for (member_available, expected_id, generation) in
         [(true, MEMBER_AGENT_KEY, 1), (false, ORG_AGENT_KEY, 2)]
@@ -1537,6 +1801,99 @@ async fn coding_agent_credentials_any_prefers_the_member_key_then_uses_the_org_k
         step.assert_pick(&cloud, "claude_code", "any", "token", Some(expected_id))
             .await;
         step.assert_requests(&cloud, "anthropic", &["any"]);
+        step.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn claude_code_member_requirement_fails_when_the_run_has_no_member() {
+    // SC-SIGNIN-6
+    let cloud = Cloud::default();
+    let mut step = CodingAgentStep::connect(
+        &cloud,
+        Some(("claude_code", "member")),
+        &[],
+        Some("cloud"),
+        &[],
+    )
+    .await;
+    cloud.step_sign_in(&step.offer, StepSignIn::NoMember);
+    step.accept().await;
+    step.session.authorize_start(&step.offer, 2).await;
+    let assignment = &step.offer["payload"]["assignmentId"];
+    let terminal = step
+        .session
+        .until("the assignment's failure or credential wait", |frame| {
+            frame["payload"]["assignmentId"] == *assignment
+                && (frame["type"] == "execution_finished"
+                    || (frame["type"] == "tree_progress"
+                        && frame["payload"]["wait"]["kind"] == "credential"))
+        })
+        .await;
+    assert_eq!(terminal["type"], "execution_finished", "{terminal}");
+    let outcome = &terminal["payload"]["outcome"];
+    assert_eq!(outcome["outcome"], "failed", "{terminal}");
+    assert_eq!(
+        outcome["primaryIssue"]["node"]["id"], "observe",
+        "{terminal}"
+    );
+    assert_eq!(
+        outcome["primaryIssue"]["detail"]["code"], "credential_unavailable",
+        "{terminal}"
+    );
+    assert!(!step.witnesses.path("before").exists(), "{terminal}");
+}
+
+#[tokio::test]
+async fn claude_code_credential_wait_names_the_sides_that_can_repair_it() {
+    for (side, sign_in, repairers) in [
+        ("member", None, &["member"][..]),
+        ("any", None, &["member", "org"][..]),
+        ("any", Some(StepSignIn::NoMember), &["org"][..]),
+    ] {
+        let cloud = Cloud::default();
+        let mut step =
+            CodingAgentStep::connect(&cloud, Some(("claude_code", side)), &[], Some("cloud"), &[])
+                .await;
+        if let Some(sign_in) = sign_in {
+            cloud.step_sign_in(&step.offer, sign_in);
+        }
+        step.accept().await;
+        assert_eq!(
+            step.wait_for_credential().await,
+            json!({"provider": "claude_code", "reason": "missing", "repairers": repairers})
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_code_any_uses_the_organization_key_when_no_sign_in_is_available() {
+    for sign_in in [None, Some(StepSignIn::NoMember)] {
+        let cloud = Cloud::default();
+        cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
+        let mut step = CodingAgentStep::connect(
+            &cloud,
+            Some(("claude_code", "any")),
+            &[],
+            Some("cloud"),
+            &[],
+        )
+        .await;
+        if let Some(sign_in) = sign_in {
+            cloud.step_sign_in(&step.offer, sign_in);
+        }
+        step.accept().await;
+        step.run().await;
+        assert_step_variables(
+            &step.environment(),
+            CLAUDE_VARIABLES,
+            &[(
+                "ANTHROPIC_API_KEY",
+                &coding_agent_key_material("anthropic", 2),
+            )],
+        );
+        step.assert_pick(&cloud, "claude_code", "any", "token", Some(ORG_AGENT_KEY))
+            .await;
         step.finish().await;
     }
 }
@@ -1605,7 +1962,6 @@ async fn coding_agent_credentials_unnamed_falls_back_to_host_and_cloud_waits_wit
 async fn coding_agent_credentials_forwarding_only_the_anthropic_key_never_offers_a_sign_in() {
     for host_key in [None, Some(("ANTHROPIC_API_KEY", "host-key"))] {
         let cloud = Cloud::default();
-        cloud.claude_code_sign_in();
         cloud.coding_agent_key("anthropic", "member", MEMBER_AGENT_KEY, 1);
         let step = CodingAgentStep::start(
             &cloud,

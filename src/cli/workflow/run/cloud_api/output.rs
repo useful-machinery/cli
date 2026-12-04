@@ -701,6 +701,7 @@ pub(crate) fn write_credential_wait(
     out: &mut impl Write,
     facts: &CredentialFacts,
     member: Option<&str>,
+    runner: Option<&str>,
     run: &str,
     local: bool,
 ) -> io::Result<()> {
@@ -713,15 +714,25 @@ pub(crate) fn write_credential_wait(
         .strip_suffix(" Run `useful workflow run retry RUN` to retry now.")
         .unwrap_or(&summary);
     writeln!(out, "  credential: {}", visible_text(summary))?;
+    let runner = runner.map(visible_text);
+    if let Some(runner) = &runner {
+        writeln!(out, "    reported by runner: {runner}")?;
+    }
 
     let provider = visible_text(facts.provider.as_str());
+    let runner = runner.as_deref().unwrap_or("RUNNER");
+    let sign_in = facts.provider.as_str() == "claude_code";
     for repairer in &facts.repairers {
         match (repairer, facts.reason) {
+            (Member, Missing) if sign_in => writeln!(
+                out,
+                "    useful account credential connect {provider} --runner {runner}"
+            )?,
             (Member, Missing) => {
                 writeln!(out, "    useful account credential connect {provider}")?;
                 writeln!(
                     out,
-                    "    useful account credential authorize {provider} --runner RUNNER --yes"
+                    "    useful account credential authorize {provider} --runner {runner} --yes"
                 )?;
             }
             // The organization connects GitLab as `gitlab`, and nothing it connects is a
@@ -739,6 +750,10 @@ pub(crate) fn write_credential_wait(
             },
             (Host, _) => writeln!(out, "    Sign in to {provider} on the runner's host.")?,
             (Member | Org, Exhausted) => {}
+            (Member, _) if sign_in => writeln!(
+                out,
+                "    useful account credential reconnect {provider} --runner {runner}"
+            )?,
             (Member, _) => writeln!(out, "    useful account credential reconnect {provider}")?,
             (Org, _) => writeln!(
                 out,

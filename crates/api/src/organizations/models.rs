@@ -206,6 +206,7 @@ pub enum OrganizationAuditSubjectKind {
     RunnerJoinKey,
     IntegrationToken,
     HostCredential,
+    RunnerSignIn,
     ConnectionAuthorization,
     GithubInstallation,
     GitlabConnection,
@@ -1209,6 +1210,7 @@ impl TryFrom<models::OrganizationAuditSubject> for OrganizationAuditSubject {
             Kind::RunnerJoinKey => (OrganizationAuditSubjectKind::RunnerJoinKey, "rjk_"),
             Kind::IntegrationToken => (OrganizationAuditSubjectKind::IntegrationToken, "itk_"),
             Kind::HostCredential => (OrganizationAuditSubjectKind::HostCredential, "hcd_"),
+            Kind::RunnerSignIn => (OrganizationAuditSubjectKind::RunnerSignIn, "rsi_"),
             Kind::ConnectionAuthorization => (
                 OrganizationAuditSubjectKind::ConnectionAuthorization,
                 "cna_",

@@ -10,7 +10,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use useful_api::{
     AgentLoginReportState, Grant, GrantReport, MemberGrant, MemberGrantAuthorization,
-    MemberGrantKind, MemberGrantState, ServedGrantProvider,
+    MemberGrantKind, MemberGrantState, RunnerSignIn, RunnerSignInLastUse, RunnerSignInReportState,
+    ServedGrantProvider,
 };
 use useful_runner::CredentialKind;
 use useful_support::{CredentialStatus, NextAction, RunnerCredentialState};
@@ -217,6 +218,69 @@ fn native_status(
     }
 }
 
+fn removal_pending(sign_in: &RunnerSignIn) -> bool {
+    sign_in
+        .removal
+        .as_deref()
+        .is_some_and(|removal| removal.state.as_str() == "pending")
+}
+
+pub(super) fn listed_sign_in(sign_in: &RunnerSignIn) -> bool {
+    sign_in.ended_at.is_none() || removal_pending(sign_in)
+}
+
+fn sign_in_status(sign_in: &RunnerSignIn) -> CredentialStatus {
+    use NextAction as Action;
+    use RunnerCredentialState as State;
+    use RunnerSignInLastUse as Use;
+
+    let (runner_state, next_action) = match sign_in.report.as_deref() {
+        _ if sign_in.ended_at.is_some() => (
+            State::NotDelivered,
+            if removal_pending(sign_in) {
+                Action::WaitForRunner
+            } else {
+                Action::None
+            },
+        ),
+        None => (State::Pending, Action::WaitForRunner),
+        Some(report) if report.state == RunnerSignInReportState::SignedOut => {
+            (State::Refused, Action::Reconnect)
+        }
+        Some(report) => match report.last_use {
+            Some(Use::Accepted) => (State::Ready, Action::None),
+            Some(Use::Refused) => (State::Refused, Action::Reconnect),
+            Some(Use::Exhausted)
+                if report
+                    .resets_at
+                    .as_deref()
+                    .and_then(reset_time)
+                    .is_none_or(|reset| reset > useful_support::utc_now()) =>
+            {
+                (State::Exhausted, Action::WaitForReset)
+            }
+            None | Some(Use::Exhausted) => (State::Unverified, Action::None),
+        },
+    };
+    CredentialStatus {
+        runner_state,
+        next_action,
+    }
+}
+
+pub(in crate::cli) fn project_sign_in(sign_in: &RunnerSignIn) -> MemberStatus {
+    MemberStatus::with_reset(
+        sign_in_status(sign_in),
+        Subject::RunnerSignIn {
+            runner: &sign_in.runner_name,
+        },
+        sign_in
+            .report
+            .as_deref()
+            .and_then(|report| report.resets_at.as_deref()),
+    )
+}
+
 /// The status of a provider the member has nothing unrevoked for.
 const NOT_CONNECTED: CredentialStatus = CredentialStatus {
     runner_state: RunnerCredentialState::NotDelivered,
@@ -297,8 +361,8 @@ impl<'a> Provider<'a> {
     }
 
     /// The status of this provider when the member has nothing unrevoked for it.
-    pub(in crate::cli) fn not_connected(self) -> MemberStatus {
-        self.not_connected_with_organization(None)
+    pub(in crate::cli) fn not_connected(self, runner: Option<&str>) -> MemberStatus {
+        self.not_connected_as(None, runner)
     }
 
     /// Where the organization was read, use its slug in the connect command.
@@ -306,12 +370,16 @@ impl<'a> Provider<'a> {
         self,
         slug: Option<&str>,
     ) -> MemberStatus {
+        self.not_connected_as(slug, None)
+    }
+
+    fn not_connected_as(self, slug: Option<&str>, runner: Option<&str>) -> MemberStatus {
         let subject = match self {
             Self::Grant(provider, organization_id) => Subject::Grant {
                 provider,
                 organization: slug.or(organization_id),
             },
-            Self::CodingAgent(provider) => Subject::CodingAgent { provider },
+            Self::CodingAgent(provider) => Subject::CodingAgent { provider, runner },
         };
         MemberStatus::new(NOT_CONNECTED, subject)
     }
@@ -331,7 +399,12 @@ pub(in crate::cli) enum Subject<'a> {
     /// An agent login, a native grant, by its ID and its coding agent.
     AgentLogin { id: &'a str, provider: &'a str },
     /// A coding agent the member has no agent login for.
-    CodingAgent { provider: &'a str },
+    CodingAgent {
+        provider: &'a str,
+        runner: Option<&'a str>,
+    },
+    /// Claude Code on this runner.
+    RunnerSignIn { runner: &'a str },
 }
 
 /// A grant provider's name on the wire: any provider id `GrantApi` admits.
@@ -403,6 +476,9 @@ fn member_step(
         (NextAction::Reconnect, Subject::AgentLogin { provider, .. }) => Some(format!(
             "sign in again with `useful account credential reconnect {provider}`"
         )),
+        (NextAction::Reconnect, Subject::RunnerSignIn { runner }) => Some(format!(
+            "sign in again with `useful account credential reconnect claude_code --runner {runner}`"
+        )),
         (
             NextAction::Reconnect,
             Subject::Grant { provider, .. } | Subject::OAuthGrant { provider, .. },
@@ -423,7 +499,11 @@ fn member_step(
             }
             Some(naming_the_app(provider, format!("consent with `{command}`")))
         }
-        (NextAction::Connect, Subject::CodingAgent { provider }) => {
+        (NextAction::Connect, Subject::CodingAgent { provider: "claude_code", runner }) => {
+            let runner = runner.unwrap_or("RUNNER");
+            Some(format!("sign in on a runner with `useful account credential connect claude_code --runner {runner}`"))
+        }
+        (NextAction::Connect, Subject::CodingAgent { provider, .. }) => {
             Some(format!("sign in with `useful account credential connect {provider}`"))
         }
         (
@@ -550,6 +630,86 @@ mod tests {
                 ))
                 .unwrap(),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn runner_sign_in_status_tracks_the_current_report_and_removal() {
+        use NextAction::{None as NoAction, Reconnect, WaitForReset, WaitForRunner};
+        use useful_api::{
+            RunnerSignIn, RunnerSignInLastUse as Use, RunnerSignInReport,
+            RunnerSignInReportState as State,
+        };
+
+        let mut sign_in = RunnerSignIn::default();
+        assert_eq!(
+            serde_json::to_value(super::sign_in_status(&sign_in)).unwrap(),
+            status("pending", WaitForRunner)
+        );
+
+        for (report_state, last_use, reset, runner_state, action) in [
+            (State::SignedIn, None, None, "unverified", NoAction),
+            (
+                State::SignedIn,
+                Some(Use::Accepted),
+                None,
+                "ready",
+                NoAction,
+            ),
+            (
+                State::SignedOut,
+                Some(Use::Accepted),
+                None,
+                "refused",
+                Reconnect,
+            ),
+            (
+                State::SignedIn,
+                Some(Use::Refused),
+                None,
+                "refused",
+                Reconnect,
+            ),
+            (
+                State::SignedIn,
+                Some(Use::Exhausted),
+                None,
+                "exhausted",
+                WaitForReset,
+            ),
+            (
+                State::SignedIn,
+                Some(Use::Exhausted),
+                Some("2099-12-01T12:00:00Z"),
+                "exhausted",
+                WaitForReset,
+            ),
+            (
+                State::SignedIn,
+                Some(Use::Exhausted),
+                Some("2000-12-01T12:00:00Z"),
+                "unverified",
+                NoAction,
+            ),
+        ] {
+            let mut report =
+                RunnerSignInReport::new(report_state, "2026-11-02T10:02:00Z".to_owned());
+            report.last_use = last_use;
+            report.resets_at = reset.map(str::to_owned);
+            sign_in.report = Some(Box::new(report));
+            assert_eq!(
+                serde_json::to_value(super::sign_in_status(&sign_in)).unwrap(),
+                status(runner_state, action)
+            );
+        }
+
+        sign_in.ended_at = Some("2026-11-02T10:03:00Z".to_owned());
+        for (removal, action) in [("pending", WaitForRunner), ("confirmed", NoAction)] {
+            sign_in.removal = Some(serde_json::from_value(json!({"state": removal})).unwrap());
+            assert_eq!(
+                serde_json::to_value(super::sign_in_status(&sign_in)).unwrap(),
+                status("not_delivered", action)
             );
         }
     }

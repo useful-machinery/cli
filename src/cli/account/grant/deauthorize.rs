@@ -10,8 +10,8 @@ use useful_human_auth::Deployment;
 
 use super::authorization::{EndedTarget, ended_authorization_views, write_deauthorized};
 use super::confirmation::{
-    Confirmation, Kind, NATIVE_DEAUTHORIZE, PoolAction, SECRET_DEAUTHORIZE, Stated, Statement,
-    TOKEN_DEAUTHORIZE,
+    AuthorizationAction, Confirmation, Kind, NATIVE_DEAUTHORIZE, SECRET_DEAUTHORIZE, Stated,
+    Statement, TOKEN_DEAUTHORIZE,
 };
 use super::{
     CredentialSelection, GRANT_HELP, GrantArg, Options, POOL_HELP, PoolSelection, PoolTarget,
@@ -97,7 +97,7 @@ impl Command {
             .context("choose a credential or --secret KEY")?;
         let options = &self.options;
         let selection = match PoolSelection::read::<Self>(
-            PoolAction::Deauthorize,
+            AuthorizationAction::Deauthorize,
             deployment,
             options,
             &grant,
@@ -238,6 +238,7 @@ impl Command {
         let runner = RunnerArgs {
             named: self.runner.as_deref(),
             yes: self.confirmation.yes,
+            action: AuthorizationAction::Deauthorize,
         };
         let target = match subject_and_runner::<Self>(
             deployment,
@@ -286,7 +287,7 @@ fn confirm_pool_end(
     pool: &str,
 ) -> anyhow::Result<Result<(), ExitCode>> {
     selection.confirm::<Command>(
-        PoolAction::Deauthorize,
+        AuthorizationAction::Deauthorize,
         format_args!(
             "Ending {} {pool}'s authorization for {}:",
             selection.target.description(),

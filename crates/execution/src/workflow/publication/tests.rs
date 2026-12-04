@@ -2995,6 +2995,7 @@ fn a_credential_wait_names_a_failed_step_only_in_result_metadata() {
                     resets_at: None,
                 },
                 origin: CredentialWaitOrigin::Failed(None),
+                no_member: false,
             })),
             kept: None,
             counted: false,

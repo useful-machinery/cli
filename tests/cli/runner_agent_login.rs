@@ -755,10 +755,6 @@ pub(super) const AGENT_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
 pub(super) const CODEX_MATERIAL: &str =
     r#"{"auth_mode":"chatgpt","tokens":{"access_token":"agent-login-sentinel-5d1f7b"}}"#;
 const SENTINEL: &str = "agent-login-sentinel-5d1f7b";
-pub(super) const CLAUDE_CODE_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
-/// The Claude Code token Cloud delivers, which no output may carry either.
-pub(super) const CLAUDE_CODE_TOKEN: &str = "sk-ant-oat01-claude-code-sentinel-8e2a4c";
-
 pub(super) fn private_json_answer(body: &serde_json::Value) -> Vec<u8> {
     http_response_with_headers(
         "200 OK",
@@ -790,17 +786,13 @@ fn cloud_with_agent_logins(request: &[u8]) -> Vec<u8> {
             "material": base64::engine::general_purpose::STANDARD.encode(material)
         }))
     };
-    let for_claude_code = String::from_utf8_lossy(request).contains(r#""provider":"claude_code""#);
     if request.starts_with(b"POST /v1/runner/credentials/status ") {
         private_json_answer(&serde_json::json!({
             "schemaVersion": 1,
             "credentials": [
-                authorized("codex", AGENT_LOGIN_ID),
-                authorized("claude_code", CLAUDE_CODE_LOGIN_ID)
+                authorized("codex", AGENT_LOGIN_ID)
             ]
         }))
-    } else if request.starts_with(b"POST /v1/runner/credentials/delivery ") && for_claude_code {
-        delivered("claude_code", CLAUDE_CODE_LOGIN_ID, CLAUDE_CODE_TOKEN)
     } else if request.starts_with(b"POST /v1/runner/credentials/delivery ") {
         delivered("codex", AGENT_LOGIN_ID, CODEX_MATERIAL)
     } else {
@@ -1105,31 +1097,26 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
     let synced: serde_json::Value = serde_json::from_slice(&sync.stdout).unwrap();
     assert_eq!(synced["credentials"]["providers"][0]["state"], "delivered");
     assert_eq!(synced["credentials"]["providers"][0]["generation"], 1);
-    assert_eq!(
-        synced["credentials"]["providers"][1]["provider"],
-        "claude_code"
+    assert!(
+        synced["credentials"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["provider"] != "claude_code")
     );
-    assert_eq!(synced["credentials"]["providers"][1]["state"], "delivered");
-    assert_eq!(synced["credentials"]["providers"][1]["generation"], 1);
-    // The sync checked both logins; without their programs neither check
-    // answered, which changes neither readiness nor the exit status.
+    // With no program available the check changes neither readiness nor the exit status.
     assert_eq!(
         synced["unansweredChecks"],
         serde_json::json!([
-            {"provider": "codex", "cause": "program_unavailable"},
-            {"provider": "claude_code", "cause": "program_unavailable"}
+            {"provider": "codex", "cause": "program_unavailable"}
         ]),
         "{synced}"
     );
-    // Both logins are in the runner's own directory beside its state, and
-    // nothing is written under the service's home.
+    // The Codex login is in the runner's own directory beside its state.
     let mode =
         |path: &std::path::Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
     let directory = fixture.state_directory().join(".runner-agent-login");
     assert_eq!(mode(&directory), 0o700);
-    let token = directory.join("claude-code.token");
-    assert_eq!(fs::read_to_string(&token).unwrap(), CLAUDE_CODE_TOKEN);
-    assert_eq!(mode(&token), 0o600);
     let codex_home = directory.join("codex");
     assert_eq!(mode(&codex_home), 0o700);
     assert_eq!(
@@ -1144,8 +1131,11 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
     assert!(status.status.success());
     let status_text = String::from_utf8_lossy(&status.stdout);
-    assert!(status_text.contains("codex credential:       delivered"));
-    assert!(status_text.contains("claude_code credential: delivered (generation 1)"));
+    assert!(
+        status_text
+            .lines()
+            .any(|line| line.starts_with("codex credential:") && line.contains("delivered"))
+    );
     assert!(
         doctor.status.success(),
         "{}",
@@ -1154,7 +1144,6 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
     assert!(serve_stderr.contains("runner.agent_login_setup"));
 
     let encoded = base64::engine::general_purpose::STANDARD.encode(CODEX_MATERIAL);
-    let encoded_token = base64::engine::general_purpose::STANDARD.encode(CLAUDE_CODE_TOKEN);
     let readiness =
         fs::read_to_string(fixture.state_directory().join(".runner-agent-logins.json")).unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -1170,14 +1159,6 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
     ] {
         assert!(!output.contains(SENTINEL), "{name} carries the agent login");
         assert!(!output.contains(&encoded), "{name} carries the agent login");
-        assert!(
-            !output.contains(CLAUDE_CODE_TOKEN),
-            "{name} carries the Claude Code token"
-        );
-        assert!(
-            !output.contains(&encoded_token),
-            "{name} carries the Claude Code token"
-        );
     }
 }
 

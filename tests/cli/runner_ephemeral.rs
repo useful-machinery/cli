@@ -101,11 +101,13 @@ fn serving_ephemerally_preserves_the_hosts_enrolled_identity() {
     let login = directory.join(".runner-agent-login");
     fs::create_dir(&login).unwrap();
     fs::set_permissions(&login, Permissions::from_mode(0o700)).unwrap();
-    let token = login.join("claude-code.token");
-    write_private_json(&token, &serde_json::json!("host-credential-fixture"));
+    let codex = login.join("codex");
+    fs::create_dir(&codex).unwrap();
+    let auth = codex.join("auth.json");
+    write_private_json(&auth, &serde_json::json!({"host": "credential-fixture"}));
     record_codex_readiness(directory, "delivered");
     let readiness = directory.join(".runner-agent-logins.json");
-    let login_files = [&token, &readiness];
+    let login_files = [&auth, &readiness];
     let login_bytes = login_files.map(|path| fs::read(path).unwrap());
     let files = host_files(&host);
 
@@ -171,7 +173,8 @@ fn an_ephemeral_start_after_sigkill_discards_the_leftovers_and_joins_afresh() {
     fs::write(&journal, b"leftover journal").unwrap();
     fs::write(&registration, b"leftover registration").unwrap();
     fs::create_dir(&login).unwrap();
-    fs::write(login.join("claude-code.token"), b"leftover login").unwrap();
+    fs::create_dir(login.join("codex")).unwrap();
+    fs::write(login.join("codex/auth.json"), b"leftover login").unwrap();
     let logs = ephemeral.join("logs");
     fs::create_dir_all(&logs).unwrap();
     let log = logs.join("earlier-runner.log");

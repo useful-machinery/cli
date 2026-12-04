@@ -12,11 +12,12 @@ use useful_api::{
 use useful_human_auth::Deployment;
 
 use super::{
-    CredentialSelection, Found, GRANT_HELP, GrantArg, Options, Resolved, accounts, lookup, output,
+    CredentialSelection, Found, GRANT_HELP, GrantArg, Options, RUNNER_HELP, Resolved, accounts,
+    lookup, output,
 };
 
 pub(super) const ABOUT: &str =
-    "Show one of your credentials with its runners and uses, a token credential or a secret";
+    "Show one of your credentials, including a token credential, secret or runner sign-in";
 
 // The tokens issued from an OAuth grant that its detail shows unless `--uses` names another
 // number.
@@ -29,6 +30,9 @@ pub(super) struct Command {
 
     #[arg(long, value_name = "KEY", value_parser = crate::cli::integration_token::parse_key, conflicts_with = "grant", help = crate::cli::integration_token::SECRET_HELP)]
     secret: Option<String>,
+
+    #[arg(long, value_name = "RUNNER", help = RUNNER_HELP)]
+    runner: Option<String>,
 
     #[arg(
         long = "uses",
@@ -53,8 +57,32 @@ impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
         let grant = super::selected(self.grant.clone(), self.secret.clone())
             .context("choose a credential or --secret KEY")?;
-        let selection = CredentialSelection::new(&grant, &self.org)?;
+        super::check_sign_in_runner(&grant, self.runner.as_deref())?;
         let json = self.options.json;
+        let api_url = deployment.fingerprint().api_url();
+        if grant.runner_sign_in() {
+            if self.uses.is_some() {
+                return Err(CommandFailure::with_exit_code(
+                    anyhow!("--uses does not apply to a runner sign-in"),
+                    ExitCode::UsageError,
+                ));
+            }
+            return Ok(
+                match super::read_sign_in(
+                    deployment,
+                    &self.options,
+                    &grant,
+                    self.runner.as_deref(),
+                    output::Family::Document,
+                )? {
+                    Ok(sign_in) => {
+                        output::write_sign_in(api_url, &sign_in, "shown", "Sign-in shown.", json)?
+                    }
+                    Err(exit) => exit,
+                },
+            );
+        }
+        let selection = CredentialSelection::new(&grant, &self.org)?;
         let read = super::with_api(deployment, &self.options, |api| {
             let found = lookup(api, selection.name, selection.organization.as_deref())?;
             let organizations = match &found {
@@ -65,7 +93,6 @@ impl Command {
             };
             Ok((found, organizations))
         })?;
-        let api_url = deployment.fingerprint().api_url();
         let (grant, organizations) = match read {
             Ok((Found::Grant(Resolved::Grant(grant)), organizations)) => (grant, organizations),
             Ok((Found::Grant(Resolved::Ambiguous { provider, ids }), _)) => {

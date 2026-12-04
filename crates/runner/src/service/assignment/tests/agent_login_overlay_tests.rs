@@ -2,7 +2,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
 use super::*;
 use useful_execution::{
-    CLAUDE_CODE_LOGIN_VARIABLE as TOKEN_VARIABLE, CODEX_LOGIN_VARIABLE as CODEX_HOME,
+    CLAUDE_CODE_OAUTH_TOKEN_VARIABLE as TOKEN_VARIABLE, CODEX_LOGIN_VARIABLE as CODEX_HOME,
 };
 
 use crate::agent_login::blocked::AdmittedMode;
@@ -30,7 +30,7 @@ use crate::telemetry::test_recorder;
 
 const DELIVERED: &str = "sk-ant-oat01-delivered-claude-code-token";
 
-/// A workflow that passes `CLAUDE_CODE_OAUTH_TOKEN`: `kept` must see the
+/// A workflow that passes `CLAUDE_CODE_OAUTH_TOKEN`: `kept` checks the
 /// delivered token, and `narrowed`, whose own list omits the name, nothing.
 const PASSING_WORKFLOW: &str = r#"schemaVersion: 1
 environmentPassthrough: [CLAUDE_CODE_OAUTH_TOKEN]
@@ -114,10 +114,10 @@ fn write_private(path: &Path, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
-/// Keeps `DELIVERED` as the runner's Claude Code token, as setup leaves it.
+/// Keeps `DELIVERED` as the runner's Claude Code token, as an earlier release left it.
 fn keep_token(directory: &LoginDirectory) -> PathBuf {
     create_private_directory(directory.path());
-    let path = directory.claude_code_token();
+    let path = directory.path().join("claude-code.token");
     write_private(&path, DELIVERED.as_bytes());
     path
 }
@@ -157,14 +157,17 @@ async fn release_unrun(manager: &mut AssignmentManager, offered: &AssignmentOffe
 }
 
 #[tokio::test]
-async fn a_kept_token_reaches_only_the_steps_of_a_workflow_that_passes_it() {
-    let (_temporary, mut manager) = manager_without_agent_logins(PASSING_WORKFLOW);
+async fn a_legacy_token_does_not_reach_a_workflow_that_passes_it() {
+    let (_temporary, mut manager) = manager_without_agent_logins(&PASSING_WORKFLOW.replace(
+        &format!(r#"test "$CLAUDE_CODE_OAUTH_TOKEN" = {DELIVERED}"#),
+        r#"test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}""#,
+    ));
     keep_token(login_directory(&manager));
     let offered = offer("bg");
 
     offer_then_prepare(&mut manager, &offered).await;
 
-    assert_eq!(accepted_token(&manager), Some(OsString::from(DELIVERED)));
+    assert_eq!(accepted_token(&manager), None);
     assert_eq!(
         manager.environment.variable(OsStr::new(TOKEN_VARIABLE)),
         None
@@ -211,22 +214,6 @@ async fn a_host_token_passes_through_when_the_runner_holds_no_claude_code_login(
         Some(OsString::from("service-token"))
     );
     assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
-}
-
-#[tokio::test]
-async fn each_admission_reads_the_token_the_runner_keeps_then() {
-    let (_temporary, mut manager) = manager_without_agent_logins(PASSING_WORKFLOW);
-    let path = keep_token(login_directory(&manager));
-    let first = offer("bg");
-    offer_then_prepare(&mut manager, &first).await;
-    assert_eq!(accepted_token(&manager), Some(OsString::from(DELIVERED)));
-    release_unrun(&mut manager, &first).await;
-
-    fs::remove_file(&path).unwrap();
-    let next = offer("bh");
-    offer_then_prepare(&mut manager, &next).await;
-
-    assert_eq!(accepted_token(&manager), None);
 }
 
 #[tokio::test]
@@ -447,6 +434,7 @@ impl SettingUp {
     fn record_host_codex(&self) {
         let checked_at = time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap();
         ReadinessDocument {
+            sign_ins: Vec::new(),
             updated_at: checked_at,
             logins: vec![LoginReadiness {
                 provider: AgentLoginProvider::Codex,
@@ -1536,17 +1524,17 @@ async fn a_declared_providers_token_and_its_file_reach_every_step() {
 }
 
 #[tokio::test]
-async fn a_kept_token_reaches_every_step_of_a_workflow_that_declares_claude_code() {
+async fn a_legacy_token_does_not_reach_a_workflow_that_declares_claude_code() {
     let (_temporary, mut manager) = manager_without_agent_logins(&workflow_declaring(
         "claude_code",
-        &format!(r#"test "${TOKEN_VARIABLE}" = {DELIVERED}"#),
+        r#"test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}""#,
     ));
     keep_token(login_directory(&manager));
     let offered = offer("bg");
 
     offer_then_prepare(&mut manager, &offered).await;
 
-    assert_eq!(accepted_token(&manager), Some(OsString::from(DELIVERED)));
+    assert_eq!(accepted_token(&manager), None);
     assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
 }
 

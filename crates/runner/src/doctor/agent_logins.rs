@@ -171,6 +171,28 @@ fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Ou
             details.insert(format!("{provider}_resets_at"), resets_at.clone());
         }
     }
+    for sign_in in &readiness.sign_ins {
+        let id = &sign_in.id;
+        details.insert(id.clone(), sign_in.state.as_str().to_owned());
+        details.insert(format!("{id}_generation"), sign_in.generation.to_string());
+        if let Some(last_use) = sign_in.last_use {
+            let last_use = match last_use {
+                crate::AgentLoginUse::Accepted => "accepted",
+                crate::AgentLoginUse::Refused => "refused",
+                crate::AgentLoginUse::Exhausted => "exhausted",
+            };
+            details.insert(format!("{id}_last_use"), last_use.to_owned());
+        }
+        for (name, value) in [
+            ("login_expires_at", &sign_in.login_expires_at),
+            ("last_use_at", &sign_in.last_use_at),
+            ("resets_at", &sign_in.resets_at),
+        ] {
+            if let Some(value) = value {
+                details.insert(format!("{id}_{name}"), value.clone());
+            }
+        }
+    }
     if let Some((entry, code)) = readiness
         .providers
         .iter()
@@ -199,13 +221,29 @@ fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Ou
             details,
         };
     }
+    if let Some((sign_in, code)) = readiness
+        .sign_ins
+        .iter()
+        .find_map(|entry| Some((entry, entry.failure_code_at(now)?)))
+    {
+        details.insert("sign_in".to_owned(), sign_in.id.clone());
+        return Outcome {
+            status: Status::Fail,
+            code,
+            message: format!(
+                "Claude Code sign-in {} needs attention ({code}).",
+                sign_in.id
+            ),
+            details,
+        };
+    }
     let any_login = |state| {
         readiness
             .providers
             .iter()
             .any(|entry| !entry.provider.is_brokered() && entry.state == state)
     };
-    let message = if any_login(AgentLoginState::Ready) {
+    let message = if any_login(AgentLoginState::Ready) || !readiness.sign_ins.is_empty() {
         "Every login Cloud authorized for the runner is ready."
     } else if any_login(AgentLoginState::ForeignLogin) {
         "The runner's service uses its own login, and no login Cloud authorized for the runner fails."
@@ -252,6 +290,7 @@ mod tests {
     #[test]
     fn the_check_passes_with_an_oauth_entry_cloud_did_not_answer() {
         let readiness = AgentLoginReadiness {
+            sign_ins: Vec::new(),
             declarations: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
             providers: vec![
@@ -309,6 +348,7 @@ mod tests {
         let at = "2026-11-12T02:00:00Z";
         let reset = crate::enrollment::parse_rfc3339(at).unwrap();
         let readiness = AgentLoginReadiness {
+            sign_ins: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
             providers: vec![ProviderReadiness {
                 last_use: Some(AgentLoginUse::Exhausted),
@@ -332,6 +372,7 @@ mod tests {
         let run_id = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
         let ended_at = "2026-11-12T02:00:00Z";
         let readiness = AgentLoginReadiness {
+            sign_ins: Vec::new(),
             declarations: Vec::new(),
             updated_at: ended_at.to_owned(),
             providers: vec![

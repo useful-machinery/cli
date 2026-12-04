@@ -63,6 +63,7 @@ pub(in crate::cli) const SECRET_REVOKE: &[&str] =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::cli) enum Kind {
     Grant(MemberGrantKind),
+    RunnerSignIn,
     Token,
     OrgToken,
     OrgOAuth(CredentialAudience),
@@ -77,6 +78,7 @@ impl Kind {
         match self {
             Self::Grant(MemberGrantKind::ProviderCredentialKindOAuth) => "an OAuth credential",
             Self::Grant(MemberGrantKind::ProviderCredentialKindNative) => "a native credential",
+            Self::RunnerSignIn => "a runner sign-in",
             Self::Token => "your token credential",
             Self::OrgToken => "the organization's token credential",
             Self::OrgOAuth(_) => "the organization's OAuth credential",
@@ -115,14 +117,14 @@ impl Statement {
     }
 }
 
-/// What selecting a pool changes about a grant command's statement.
+/// The change to a credential's runner or pool authorization.
 #[derive(Clone, Copy)]
-pub(super) enum PoolAction {
+pub(super) enum AuthorizationAction {
     Authorize,
     Deauthorize,
 }
 
-impl PoolAction {
+impl AuthorizationAction {
     pub(super) const fn action(self, personal: bool) -> &'static str {
         match (self, personal) {
             (Self::Authorize, true) => "to authorize the personal pool",

@@ -11,15 +11,14 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use useful_test_support::watchdog::{host_scaled_timeout, host_scaled_watchdog};
 
-use super::assignment::{AssignmentFixture, AssignmentSession, Source, WATCHDOG, runner_status};
+use super::assignment::{AssignmentFixture, Source, WATCHDOG, runner_status};
 use super::claude_code_harness::{ClaudeCodeScript, ClaudeCodeStandIn};
 use super::gateway::{
-    RunnerHttpReply, RunnerWelcome, accept_runner_connection_answering, accept_runner_socket,
-    cloud_welcome, serve_runner_http, welcome_runner,
+    RunnerHttpReply, accept_runner_connection_answering, accept_runner_socket, cloud_welcome,
+    serve_runner_http, welcome_runner,
 };
 use super::runner_agent_login::{
-    AGENT_LOGIN_ID, CLAUDE_CODE_LOGIN_ID, CLAUDE_CODE_TOKEN, CODEX_MATERIAL, ServedRunner,
-    clear_service_credentials, private_json_answer,
+    AGENT_LOGIN_ID, CODEX_MATERIAL, ServedRunner, clear_service_credentials, private_json_answer,
 };
 use super::runner_enrollment::{
     JOIN_KEY_ID, ServeProcess, StandardInput, future_expiry, join_base, join_key_artifact,
@@ -40,7 +39,8 @@ const BEDROCK_TOKEN: &str = "service-bedrock-token";
 const OTHER_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abe";
 const NEW_CODEX_MATERIAL: &str =
     r#"{"auth_mode":"chatgpt","tokens":{"access_token":"new-codex-login"}}"#;
-const NEW_CLAUDE_CODE_TOKEN: &str = "sk-ant-oat01-new-claude-code-login";
+const LEGACY_CLAUDE_CODE_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
+const LEGACY_CLAUDE_CODE_TOKEN: &str = "sk-ant-oat01-legacy-claude-code-login";
 
 #[derive(Debug)]
 struct Request {
@@ -89,7 +89,6 @@ impl Cloud {
         })));
         cloud.status(credentials);
         cloud.delivery("codex", AGENT_LOGIN_ID, 1, CODEX_MATERIAL);
-        cloud.delivery("claude_code", CLAUDE_CODE_LOGIN_ID, 1, CLAUDE_CODE_TOKEN);
         cloud
     }
 
@@ -306,14 +305,14 @@ fn written_readiness(path: &Path) -> Value {
     static SCHEMA: OnceLock<jsonschema::Validator> = OnceLock::new();
     let schema = SCHEMA.get_or_init(|| {
         let bytes =
-            fs::read(crate::fixture_root().join("schemas/runner-credentials-v2.schema.json"))
+            fs::read(crate::fixture_root().join("schemas/runner-credentials-v3.schema.json"))
                 .unwrap();
         let schema: Value = serde_json::from_slice(&bytes).unwrap();
         jsonschema::draft202012::new(&schema).unwrap()
     });
     let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     schema.validate(&document).unwrap();
-    assert_eq!(document["schemaVersion"], 2);
+    assert_eq!(document["schemaVersion"], 3);
     document
 }
 
@@ -321,7 +320,7 @@ fn written_readiness(path: &Path) -> Value {
 fn doctor_accepts_exactly_the_valid_readiness_fixtures_and_requires_private_permissions() {
     let fixture = ServeStatusFixture::new("ws://127.0.0.1:1/v1/runner/connect");
     let path = readiness_path(&fixture.state_directory());
-    let fixtures = crate::fixture_root().join("tests/fixtures/runner-credentials/v2");
+    let fixtures = crate::fixture_root().join("tests/fixtures/runner-credentials/v3");
     for (directory, valid) in [("valid", true), ("invalid", false)] {
         let mut documents: Vec<_> = fs::read_dir(fixtures.join(directory))
             .unwrap()
@@ -409,7 +408,8 @@ fn serving_replaces_an_invalid_readiness_document() {
     let runner = cloud.serve(None);
     let path = readiness_path(&runner.fixture.state_directory());
     let invalid = json!({
-        "schemaVersion": 2,
+        "schemaVersion": 3,
+        "signIns": [],
         "updatedAt": "2026-11-12T01:00:00Z",
         "providers": [{"provider": "codex", "state": "awaiting_consent"}]
     });
@@ -452,6 +452,77 @@ fn wait_for_startup_setup(config: &str) {
     wait_for_status(config, "the startup agent-login setup", |report| {
         report["status"]["credentials"].is_object()
     });
+}
+
+#[test]
+fn startup_removes_the_legacy_claude_token_and_ignores_cloud_delivery() {
+    let cloud = Cloud::new(vec![authorized(
+        "claude_code",
+        LEGACY_CLAUDE_CODE_LOGIN_ID,
+        1,
+    )]);
+    cloud.delivery(
+        "claude_code",
+        LEGACY_CLAUDE_CODE_LOGIN_ID,
+        1,
+        LEGACY_CLAUDE_CODE_TOKEN,
+    );
+    let runner = cloud.serve_with(None, |_, command| {
+        let config = command.get_args().last().unwrap();
+        let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        let state = Path::new(config["runnerStatePath"].as_str().unwrap());
+        let directory = state.with_file_name(".runner-agent-login");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+        for name in ["claude-code.token", ".useful-claude-code.token.tmp.4242.0"] {
+            let path = directory.join(name);
+            fs::write(&path, LEGACY_CLAUDE_CODE_TOKEN).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        }
+        write_private_json(
+            &readiness_path(state.parent().unwrap()),
+            &json!({
+                "schemaVersion": 3,
+                "updatedAt": "2026-11-12T01:00:00Z",
+                "signIns": [],
+                "providers": [{
+                    "provider": "claude_code", "state": "delivered",
+                    "credentialId": LEGACY_CLAUDE_CODE_LOGIN_ID, "generation": 1,
+                    "installedAt": "2026-11-12T01:00:00Z",
+                    "installedPath": directory.join("claude-code.token"),
+                    "lastUse": "refused", "lastUseAt": "2026-11-12T01:00:00Z"
+                }]
+            }),
+        );
+    });
+    let directory = login_directory(&runner);
+    assert!(!directory.join("claude-code.token").exists());
+    assert!(
+        !directory
+            .join(".useful-claude-code.token.tmp.4242.0")
+            .exists()
+    );
+    let assert_no_claude_code = |providers: &Value| {
+        assert!(
+            providers
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["provider"] != "claude_code"),
+            "{providers}"
+        );
+    };
+    let written = written_readiness(&readiness_path(&runner.fixture.state_directory()));
+    assert_no_claude_code(&written["providers"]);
+    assert_no_claude_code(&sync(&runner, 0)["credentials"]["providers"]);
+    let requests = cloud.take_requests();
+    assert!(requests.iter().any(|request| request.route == STATUS));
+    for request in requests {
+        if request.route == STATUS {
+            assert_no_claude_code(&request.body["providers"]);
+        }
+        assert!(request.route != DELIVERY || request.body["provider"] != "claude_code");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -749,8 +820,7 @@ fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bear
             "schemaVersion": 1,
             "os": os,
             "providers": [
-                {"provider": "codex", "recordSchemaVersions": [1]},
-                {"provider": "claude_code", "recordSchemaVersions": [1]}
+                {"provider": "codex", "recordSchemaVersions": [1]}
             ]
         })
     );
@@ -952,16 +1022,11 @@ fn revocation_and_refusal_remove_a_held_login() {
 
 #[test]
 fn a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home() {
-    let cloud = Cloud::new(vec![
-        codex(1),
-        authorized("claude_code", CLAUDE_CODE_LOGIN_ID, 1),
-    ]);
+    let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(None);
     let directory = login_directory(&runner);
     let codex_home = directory.join("codex");
     let auth = codex_home.join("auth.json");
-    let token = directory.join("claude-code.token");
-    let mut previous_token = fs::File::open(&token).unwrap();
     let session = codex_home.join("sessions/rollout.jsonl");
     let database = codex_home.join("state_5.sqlite");
     fs::create_dir(codex_home.join("sessions")).unwrap();
@@ -970,50 +1035,27 @@ fn a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home(
     cloud.take_requests();
 
     cloud.delivery("codex", AGENT_LOGIN_ID, 2, NEW_CODEX_MATERIAL);
-    cloud.delivery(
-        "claude_code",
-        CLAUDE_CODE_LOGIN_ID,
-        2,
-        NEW_CLAUDE_CODE_TOKEN,
-    );
-    cloud.status(vec![
-        codex(2),
-        authorized("claude_code", CLAUDE_CODE_LOGIN_ID, 2),
-    ]);
+    cloud.status(vec![codex(2)]);
     let refreshed = sync(&runner, 0);
     assert_eq!(readiness(&refreshed, "codex")["generation"], 2);
-    assert_eq!(readiness(&refreshed, "claude_code")["generation"], 2);
-    let deliveries = cloud.take_requests();
-    for (provider, id) in [
-        ("codex", AGENT_LOGIN_ID),
-        ("claude_code", CLAUDE_CODE_LOGIN_ID),
-    ] {
-        let delivery = deliveries
-            .iter()
-            .find(|request| request.route == DELIVERY && request.body["provider"] == provider)
-            .unwrap();
-        assert_eq!(delivery.body["credentialId"], id);
-        assert_eq!(delivery.body["generation"], 2);
-    }
+    let delivery = cloud
+        .take_requests()
+        .into_iter()
+        .find(|request| request.route == DELIVERY && request.body["provider"] == "codex")
+        .unwrap();
+    assert_eq!(delivery.body["credentialId"], AGENT_LOGIN_ID);
+    assert_eq!(delivery.body["generation"], 2);
     assert_eq!(fs::read_to_string(&auth).unwrap(), NEW_CODEX_MATERIAL);
     assert_eq!(fs::read_to_string(&session).unwrap(), "kept session");
     assert_eq!(fs::read_to_string(&database).unwrap(), "kept database");
-    assert_eq!(fs::read_to_string(&token).unwrap(), NEW_CLAUDE_CODE_TOKEN);
-    let mut previous = String::new();
-    previous_token.read_to_string(&mut previous).unwrap();
-    assert_eq!(previous, CLAUDE_CODE_TOKEN);
 
     cloud.delivery("codex", OTHER_LOGIN_ID, 1, CODEX_MATERIAL);
-    cloud.status(vec![
-        authorized("codex", OTHER_LOGIN_ID, 1),
-        authorized("claude_code", CLAUDE_CODE_LOGIN_ID, 2),
-    ]);
+    cloud.status(vec![authorized("codex", OTHER_LOGIN_ID, 1)]);
     let other = sync(&runner, 0);
     assert_eq!(readiness(&other, "codex")["credentialId"], OTHER_LOGIN_ID);
     assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
     assert!(!session.exists());
     assert!(!database.exists());
-    assert_eq!(fs::read_to_string(&token).unwrap(), NEW_CLAUDE_CODE_TOKEN);
 }
 
 #[test]
@@ -1127,7 +1169,6 @@ fn a_file_in_place_of_the_runner_login_directory_is_left_when_nothing_is_authori
 
     let reply = sync(&runner, 0);
     assert_eq!(readiness(&reply, "codex")["state"], "not_authorized");
-    assert_eq!(readiness(&reply, "claude_code")["state"], "not_authorized");
     assert_eq!(fs::read(directory).unwrap(), file);
 }
 
@@ -1168,23 +1209,14 @@ fn a_failed_codex_removal_reports_its_cause_and_the_next_pass_finishes_it() {
 
 #[test]
 fn cloud_delivery_leaves_service_logins_untouched_without_a_mode() {
-    for (provider, case) in [
-        ("codex", "CODEX_HOME"),
-        ("codex", "HOME/.codex/auth.json"),
-        ("claude_code", "CLAUDE_CODE_OAUTH_TOKEN"),
-        ("claude_code", "CLAUDE_CONFIG_DIR"),
-    ] {
+    for case in ["CODEX_HOME", "HOME/.codex/auth.json"] {
         let external = tempfile::tempdir().unwrap();
         let directory = external.path();
         let file = directory.join("existing");
         let dangling = directory.join("absent");
         let mut service_link = None;
         fs::write(&file, "service credential").unwrap();
-        let cloud = Cloud::new(vec![if provider == "codex" {
-            codex(1)
-        } else {
-            authorized("claude_code", CLAUDE_CODE_LOGIN_ID, 1)
-        }]);
+        let cloud = Cloud::new(vec![codex(1)]);
         let runner = cloud.serve_with(None, |home, serve| match case {
             "CODEX_HOME" => {
                 serve.env("CODEX_HOME", directory);
@@ -1195,33 +1227,21 @@ fn cloud_delivery_leaves_service_logins_untouched_without_a_mode() {
                 symlink(&dangling, &path).unwrap();
                 service_link = Some(path);
             }
-            "CLAUDE_CODE_OAUTH_TOKEN" => {
-                serve.env("CLAUDE_CODE_OAUTH_TOKEN", "service-token");
-            }
-            "CLAUDE_CONFIG_DIR" => {
-                fs::write(directory.join(".credentials.json"), "service config").unwrap();
-                serve.env("CLAUDE_CONFIG_DIR", directory);
-            }
             _ => panic!("unknown service login fixture {case}"),
         });
 
         let reply = sync(&runner, 0);
-        assert_eq!(readiness(&reply, provider)["state"], "delivered", "{case}");
+        assert_eq!(readiness(&reply, "codex")["state"], "delivered", "{case}");
         assert!(
             cloud
                 .take_requests()
                 .iter()
-                .any(|request| request.route == DELIVERY && request.body["provider"] == provider),
+                .any(|request| request.route == DELIVERY && request.body["provider"] == "codex"),
             "{case}"
         );
-        let (installed, material) = if provider == "codex" {
-            ("codex/auth.json", CODEX_MATERIAL)
-        } else {
-            ("claude-code.token", CLAUDE_CODE_TOKEN)
-        };
         assert_eq!(
-            fs::read_to_string(login_directory(&runner).join(installed)).unwrap(),
-            material,
+            fs::read_to_string(login_directory(&runner).join("codex/auth.json")).unwrap(),
+            CODEX_MATERIAL,
             "{case}"
         );
         if let Some(path) = service_link {
@@ -1231,16 +1251,7 @@ fn cloud_delivery_leaves_service_logins_untouched_without_a_mode() {
         }
 
         assert_eq!(fs::read_to_string(&file).unwrap(), "service credential");
-        let expected_paths = if case == "CLAUDE_CONFIG_DIR" {
-            assert_eq!(
-                fs::read_to_string(directory.join(".credentials.json")).unwrap(),
-                "service config"
-            );
-            2
-        } else {
-            1
-        };
-        assert_eq!(fs::read_dir(directory).unwrap().count(), expected_paths);
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
     }
 }
 
@@ -1491,96 +1502,6 @@ fn bedrock_declaration_checks_use_only_its_credentials_on_the_startup_schedule_a
             assert_eq!(observed, expected, "{name}");
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_readiness_tracks_the_login_across_host_and_unset_welcomes() {
-    let cloud = Cloud::new(Vec::new());
-    let routes = cloud.clone();
-    let home = tempfile::tempdir().unwrap();
-    let service_config = home.path().join(".claude");
-    fs::create_dir(&service_config).unwrap();
-    let service_login = service_config.join(".credentials.json");
-    fs::write(&service_login, b"{}").unwrap();
-    let mut session = AssignmentSession::connect_configuring_runner(
-        None,
-        None,
-        move |route, request| match route {
-            b"/v1/runner/credentials/status" | b"/v1/runner/credentials/delivery" => {
-                Some(routes.answer(request))
-            }
-            _ => None,
-        },
-        |command| {
-            clear_service_credentials(command);
-            command.env("HOME", home.path()).env("PATH", home.path());
-        },
-    )
-    .await;
-    session.flush_observations().await;
-    let config = session.config_path().to_owned();
-    let sync_ready = || {
-        let output = sync_command(&config);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let token = session
-        .state_directory()
-        .join(".runner-agent-login/claude-code.token");
-
-    let fallback = sync_ready();
-    assert!(fallback.get("credentialMode").is_none(), "{fallback}");
-    let claude = readiness(&fallback, "claude_code");
-    assert_eq!(claude["state"], "not_authorized", "{claude}");
-    assert_eq!(claude["source"], "host", "{claude}");
-    assert!(!token.exists());
-
-    cloud.status(vec![authorized("claude_code", CLAUDE_CODE_LOGIN_ID, 1)]);
-    let delivered = sync_ready();
-    let claude = readiness(&delivered, "claude_code");
-    assert_eq!(claude["state"], "delivered", "{claude}");
-    assert_eq!(claude["source"], "credential", "{claude}");
-    assert_eq!(fs::read_to_string(&token).unwrap(), CLAUDE_CODE_TOKEN);
-
-    session.stop_serving_http().await;
-    session.socket.send(Message::Close(None)).await.unwrap();
-    let stream = session.accept_upgrade().await;
-    session.resume_serving_http();
-    (session.socket, session.hello) = host_scaled_watchdog(
-        "runner hello in host mode",
-        WATCHDOG,
-        welcome_runner(
-            stream,
-            RunnerWelcome {
-                credential_mode: Some("host"),
-                ..RunnerWelcome::default()
-            },
-        ),
-    )
-    .await;
-    session.flush_observations().await;
-    let host = sync_ready();
-    assert_eq!(host["credentialMode"], "host", "{host}");
-    let claude = readiness(&host, "claude_code");
-    assert_eq!(claude["state"], "foreign_login", "{claude}");
-    assert_eq!(claude["source"], "host", "{claude}");
-    assert!(!token.exists());
-    cloud.take_requests();
-
-    session.reconnect().await;
-    session.flush_observations().await;
-    let restored = sync_ready();
-    assert!(restored.get("credentialMode").is_none(), "{restored}");
-    let claude = readiness(&restored, "claude_code");
-    assert_eq!(claude["state"], "delivered", "{claude}");
-    assert_eq!(claude["source"], "credential", "{claude}");
-    assert_eq!(fs::read_to_string(&token).unwrap(), CLAUDE_CODE_TOKEN);
-    assert_eq!(fs::read(&service_login).unwrap(), b"{}");
-    assert!(
-        cloud.take_requests().iter().any(|request| {
-            request.route == DELIVERY && request.body["provider"] == "claude_code"
-        })
-    );
 }
 
 #[test]

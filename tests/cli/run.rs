@@ -2295,6 +2295,7 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
     wait["kind"] = serde_json::json!("credential");
     wait["credential"] = serde_json::json!({
         "provider": "linear", "reason": "missing", "repairers": ["member"], "resetsAt": null,
+        "member": null, "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
     });
     let mut exhausted = body.clone();
     exhausted["workflowProgress"]["wait"]["credential"]["reason"] = serde_json::json!("exhausted");
@@ -2332,7 +2333,7 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
         "missing",
         principal,
         "useful account credential connect linear",
-        "useful account credential authorize linear --runner RUNNER --yes",
+        "useful account credential authorize linear --runner build-1 --yes",
         &format!("useful workflow run retry {RUN_ID}"),
     ] {
         assert!(
@@ -2356,6 +2357,63 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
     }
     assert!(
         !report.contains("useful account credential connect"),
+        "{report}"
+    );
+}
+
+// SC-SIGNIN-5
+#[test]
+fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
+    let principal_id = "prn_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let runner_id = "rnr_00000000000000000000000001";
+    let mut body = waiting_for_repair(run_body(), serde_json::json!(["build"]));
+    let wait = &mut body["workflowProgress"]["wait"];
+    wait["kind"] = serde_json::json!("credential");
+    wait["credential"] = serde_json::json!({
+        "provider": "claude_code", "reason": "missing", "repairers": ["member"], "resetsAt": null,
+        "member": {"principalId": principal_id, "displayName": "Bob"},
+        "runner": {"id": runner_id, "name": "build-1"},
+    });
+
+    let report = run_show_plain(body.clone());
+    let progress = report.split_once("progress: attempt").unwrap().1;
+    assert!(
+        progress.contains("Bob") && progress.contains("build-1"),
+        "{report}"
+    );
+    assert!(
+        progress.contains("useful account credential connect claude_code --runner build-1"),
+        "{report}"
+    );
+    assert!(!progress.contains("authorize"), "{report}");
+
+    for reason in ["expired", "refused"] {
+        body["workflowProgress"]["wait"]["credential"]["reason"] = serde_json::json!(reason);
+        let report = run_show_plain(body.clone());
+        assert!(
+            report.contains("useful account credential reconnect claude_code --runner build-1"),
+            "{report}"
+        );
+    }
+
+    let credential = &mut body["workflowProgress"]["wait"]["credential"];
+    credential["reason"] = serde_json::json!("missing");
+    credential["member"]["displayName"] = serde_json::Value::Null;
+    credential["runner"]["name"] = serde_json::Value::Null;
+    let report = run_show_plain(body.clone());
+    let progress = report.split_once("progress: attempt").unwrap().1;
+    assert!(progress.contains(principal_id), "{report}");
+    assert!(
+        progress.contains(&format!(
+            "useful account credential connect claude_code --runner {runner_id}"
+        )),
+        "{report}"
+    );
+
+    body["workflowProgress"]["wait"]["credential"]["runner"] = serde_json::Value::Null;
+    let report = run_show_plain(body);
+    assert!(
+        report.contains("useful account credential connect claude_code --runner RUNNER"),
         "{report}"
     );
 }

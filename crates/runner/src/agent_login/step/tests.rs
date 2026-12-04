@@ -19,6 +19,7 @@ use crate::agent_login::grant_token::CloudWaits;
 use crate::agent_login::grant_token::tests::{ASSIGNMENT, CONNECTION_AUTHORIZATION_ID, Fixture};
 use crate::agent_login::offer_with_grant_tokens;
 use crate::agent_login::readiness::readiness_path;
+use crate::agent_login::sign_in::FAKE_SIGN_IN_ID;
 use crate::control_protocol::{AgentLoginProvider, CredentialMode, OverviewCloudWaitStep};
 use crate::service::FAKE_GRANT_ID;
 use crate::service::{
@@ -490,30 +491,25 @@ fn a_missing_passthrough_credential_is_only_unmet_in_cloud_mode() {
     }
 }
 
-fn authorize_claude_code(fixture: &Fixture, generation: u64) {
-    use crate::agent_login::cloud::{LoginStatus, ProviderLogin};
-    use crate::service::FAKE_AGENT_LOGIN_ID;
-
-    fixture.cloud.answer(Ok(vec![ProviderLogin {
-        provider: AgentLoginProvider::ClaudeCode,
-        agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
-        status: LoginStatus::Authorized {
-            generation,
-            record_schema_version: 1,
-        },
-    }]));
+fn admit_sign_in_fixture(
+    fixture: &Fixture,
+    mode: Option<CredentialMode>,
+) -> crate::agent_login::setup::AdmissionSetup {
+    // Serving performs admission on a blocking thread, including the Claude
+    // Code status probe which drives its child process on the runner runtime.
+    tokio::task::block_in_place(|| fixture.admit_in(mode, ASSIGNMENT))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_login_lease_holds_the_install_and_notes_exactly_one_use() {
     use crate::agent_login::readiness::UseOutcome;
     use crate::agent_login::setup::SetupOutcome;
     use useful_execution::CLAUDE_CODE_LOGIN_VARIABLE;
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_sign_ins(&[]);
     fixture.list(&[]);
-    authorize_claude_code(&fixture, 2);
-    let admission = fixture.admit_in(Some(CredentialMode::Cloud), ASSIGNMENT);
+    fixture.install_sign_in(2);
+    let admission = admit_sign_in_fixture(&fixture, Some(CredentialMode::Cloud));
     let directory = LoginDirectory::beside(&fixture.state_path());
     let offer = offer_with_grant_tokens(
         &EnvironmentSnapshot::default(),
@@ -532,7 +528,7 @@ async fn a_native_login_lease_holds_the_install_and_notes_exactly_one_use() {
             .probe(&declared_requirement(provider, IntegrationAs::Any))
             .unwrap()
     );
-    assert!(setup.holds.lock().entries.is_empty());
+    assert!(!setup.holds.lock().holds_sign_in(FAKE_SIGN_IN_ID));
     let mut answer = resolver
         .resolve(request("agent", provider, IntegrationAs::Any))
         .unwrap();
@@ -545,13 +541,14 @@ async fn a_native_login_lease_holds_the_install_and_notes_exactly_one_use() {
     assert_eq!(answer.leases.len(), 1);
     let lease = answer.leases.remove(0);
     assert_eq!(lease.variable, CLAUDE_CODE_LOGIN_VARIABLE);
-    {
-        let holds = &setup.holds.lock().entries;
-        let hold = &holds[&lease.id];
-        assert_eq!(hold.assignment_id, ASSIGNMENT);
-        assert_eq!(hold.provider, AgentLoginProvider::ClaudeCode);
-        assert_eq!(hold.generation, 2);
-    }
+    assert!(setup.holds.lock().holds_sign_in(FAKE_SIGN_IN_ID));
+    assert_eq!(
+        answer.identities[&provider],
+        StepCredentialIdentity::NativeLogin {
+            id: FAKE_SIGN_IN_ID.into(),
+            generation: 2,
+        }
+    );
     resolver
         .release(
             StepCredentialLease {
@@ -561,34 +558,35 @@ async fn a_native_login_lease_holds_the_install_and_notes_exactly_one_use() {
             Some(HarnessLoginOutcome::Refused),
         )
         .unwrap();
-    assert_eq!(setup.holds.lock().entries.len(), 1);
+    assert!(setup.holds.lock().holds_sign_in(FAKE_SIGN_IN_ID));
     resolver
         .release(lease.clone(), Some(HarnessLoginOutcome::Accepted))
         .unwrap();
     resolver
         .release(lease, Some(HarnessLoginOutcome::Refused))
         .unwrap();
-    assert!(setup.holds.lock().entries.is_empty());
+    assert!(!setup.holds.lock().holds_sign_in(FAKE_SIGN_IN_ID));
     let SetupOutcome::Recorded(readiness) = setup.run_pass().await else {
         panic!("the readiness pass did not record");
     };
-    let login = readiness.login(AgentLoginProvider::ClaudeCode).unwrap();
-    assert_eq!(login.installation().unwrap().generation, 2);
-    assert_eq!(
-        login.last_use.map(|last_use| last_use.outcome),
-        Some(UseOutcome::Accepted)
-    );
+    let login = readiness
+        .sign_ins
+        .iter()
+        .find(|sign_in| sign_in.id == FAKE_SIGN_IN_ID)
+        .unwrap();
+    assert_eq!(login.generation, 2);
+    assert_eq!(login.last_use, Some(UseOutcome::Accepted));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_exhausted_native_login_waits_for_reset_replacement_or_retry() {
     use crate::agent_login::setup::SetupOutcome;
     use useful_execution::CLAUDE_CODE_LOGIN_VARIABLE;
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_sign_ins(&[]);
     fixture.list(&[]);
-    authorize_claude_code(&fixture, 1);
-    let admission = fixture.admit_in(Some(CredentialMode::Cloud), ASSIGNMENT);
+    fixture.install_sign_in(1);
+    let admission = admit_sign_in_fixture(&fixture, Some(CredentialMode::Cloud));
     let directory = LoginDirectory::beside(&fixture.state_path());
     let offer = offer_with_grant_tokens(
         &EnvironmentSnapshot::default(),
@@ -635,6 +633,7 @@ async fn an_exhausted_native_login_waits_for_reset_replacement_or_retry() {
             StepCredentialOutcome::Unmet {
                 reason: CredentialWaitReason::Exhausted,
                 resets_at: Some(future),
+                no_member: false,
             }
         );
         assert!(blocked.environment.is_empty());
@@ -654,7 +653,7 @@ async fn an_exhausted_native_login_waits_for_reset_replacement_or_retry() {
         None,
     );
     assert_exhausted();
-    authorize_claude_code(&fixture, 2);
+    fixture.install_sign_in(2);
     assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
     assert!(resolver.probe(requirement).unwrap());
     assert!(resolver.probe_repair(requirement, &failed).unwrap());
@@ -681,34 +680,34 @@ async fn an_exhausted_native_login_waits_for_reset_replacement_or_retry() {
     );
     assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
     assert!(!resolver.probe(requirement).unwrap());
-    authorize_claude_code(&fixture, 3);
+    fixture.install_sign_in(3);
     assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
     assert!(resolver.probe(requirement).unwrap());
 }
 
-#[test]
-fn an_exhausted_sign_in_gives_way_to_the_organizations_key() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exhausted_sign_in_gives_way_to_the_organizations_key() {
     assert_sign_in_gives_way_to_the_organizations_key(HarnessLoginOutcome::Exhausted {
         resets_at: None,
     });
 }
 
-#[test]
-fn a_refused_sign_in_gives_way_to_the_organizations_key() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_sign_in_gives_way_to_the_organizations_key() {
     assert_sign_in_gives_way_to_the_organizations_key(HarnessLoginOutcome::Refused);
 }
 
 fn assert_sign_in_gives_way_to_the_organizations_key(outcome: HarnessLoginOutcome) {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_sign_ins(&[]);
     fixture.list(&[]);
-    authorize_claude_code(&fixture, 1);
+    fixture.install_sign_in(1);
     let anthropic = GrantProvider::token_service("anthropic").unwrap();
     for side in [IntegrationAs::Member, IntegrationAs::Org] {
         fixture
             .cloud
             .answer_grant_token_at(anthropic.clone(), side, UNAUTHORIZED);
     }
-    let admission = fixture.admit_in(Some(CredentialMode::Cloud), ASSIGNMENT);
+    let admission = admit_sign_in_fixture(&fixture, Some(CredentialMode::Cloud));
     let offer = offer_with_grant_tokens(
         &EnvironmentSnapshot::default(),
         Some(&LoginDirectory::beside(&fixture.state_path())),
@@ -779,6 +778,45 @@ fn assert_sign_in_gives_way_to_the_organizations_key(outcome: HarnessLoginOutcom
             GrantTokenRefusal::NeedsAttention
         ))
     );
+}
+
+#[test]
+fn claude_code_without_a_member_can_wait_only_for_other_sides() {
+    let missing = StepCredentialOutcome::Unmet {
+        reason: CredentialWaitReason::Missing,
+        resets_at: None,
+        no_member: true,
+    };
+    for (mode, side, expected) in [
+        (
+            Some(CredentialMode::Cloud),
+            IntegrationAs::Member,
+            StepCredentialOutcome::Unavailable,
+        ),
+        (Some(CredentialMode::Cloud), IntegrationAs::Any, missing),
+        (None, IntegrationAs::Any, missing),
+    ] {
+        let fixture = Fixture::new();
+        fixture.list(&[]);
+        fixture.cloud.answer_assignment_has_no_member();
+        let admission = fixture.admit_in(mode, ASSIGNMENT);
+        let directory = LoginDirectory::beside(&fixture.state_path());
+        let offer = offer_with_grant_tokens(
+            &EnvironmentSnapshot::default(),
+            Some(&directory),
+            Some(&admission.tokens),
+            Vec::new(),
+            mode,
+        );
+        let answer = offer
+            .commands
+            .step_resolver()
+            .unwrap()
+            .resolve(request("agent", CLAUDE_CODE, side))
+            .unwrap();
+        assert_eq!(answer.outcomes, [(CLAUDE_CODE, expected)].into());
+        assert!(answer.environment.is_empty());
+    }
 }
 
 #[test]
@@ -1082,12 +1120,12 @@ fn forwarding_only_the_claude_code_key_does_not_offer_the_runners_sign_in() {
         ("ANTHROPIC_API_KEY", "service-anthropic-key"),
         ("CLAUDE_CODE_OAUTH_TOKEN", "service-claude-sign-in"),
     ]);
-    let token = "sk-ant-oat01-runners-test-token";
+    let legacy_token = "sk-ant-oat01-runners-test-token";
     let directory = LoginDirectory::beside(&fixture.state_path());
     directory::ensure_private_directory(directory.path()).unwrap();
     directory::write_file(
-        &directory.claude_code_token(),
-        token.as_bytes(),
+        &directory.path().join("claude-code.token"),
+        legacy_token.as_bytes(),
         ".test-token",
     )
     .unwrap();
@@ -1102,7 +1140,7 @@ fn forwarding_only_the_claude_code_key_does_not_offer_the_runners_sign_in() {
         offer
             .environment
             .variable(OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")),
-        Some(OsStr::new(token)),
+        Some(OsStr::new("service-claude-sign-in")),
     );
     let resolver = offer.commands.step_resolver().unwrap();
 
@@ -1128,9 +1166,9 @@ fn forwarding_only_the_claude_code_key_does_not_offer_the_runners_sign_in() {
     assert!(fixture.cloud.grant_requests().is_empty());
 }
 
-#[test]
-fn claude_code_any_and_member_prefer_the_sign_in_but_org_uses_its_key() {
-    let fixture = Fixture::new();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_code_any_and_member_prefer_the_sign_in_but_org_uses_its_key() {
+    let fixture = Fixture::with_sign_ins(&[]);
     fixture.list(&[]);
     let anthropic = GrantProvider::token_service("anthropic").unwrap();
     for (side, version) in [(IntegrationAs::Member, 1), (IntegrationAs::Org, 2)] {
@@ -1142,15 +1180,8 @@ fn claude_code_any_and_member_prefer_the_sign_in_but_org_uses_its_key() {
     }
     let admitted = fixture.admit(ASSIGNMENT);
     let process = EnvironmentSnapshot::new([("ANTHROPIC_API_KEY", "host-key")]);
-    let token = "sk-ant-oat01-runners-test-token";
+    let sign_in = fixture.install_sign_in(1);
     let directory = LoginDirectory::beside(&fixture.state_path());
-    directory::ensure_private_directory(directory.path()).unwrap();
-    directory::write_file(
-        &directory.claude_code_token(),
-        token.as_bytes(),
-        ".test-token",
-    )
-    .unwrap();
     let offer = offer_with_grant_tokens(
         &process,
         Some(&directory),
@@ -1166,7 +1197,11 @@ fn claude_code_any_and_member_prefer_the_sign_in_but_org_uses_its_key() {
                 .resolve(request("native", CLAUDE_CODE, side))
                 .unwrap()
                 .environment,
-            [(CLAUDE_CODE_LOGIN_VARIABLE.into(), token.into())].into()
+            [(
+                CLAUDE_CODE_LOGIN_VARIABLE.into(),
+                sign_in.as_os_str().to_owned()
+            )]
+            .into()
         );
     }
     assert!(fixture.cloud.grant_requests().is_empty());
@@ -1221,7 +1256,7 @@ fn claude_code_any_uses_the_member_key_before_the_org_key_and_records_the_source
         assert!(fixture.cloud.grant_requests().is_empty());
         let process = EnvironmentSnapshot::new([
             ("ANTHROPIC_API_KEY", "host-key"),
-            (CLAUDE_CODE_LOGIN_VARIABLE, "host-sign-in"),
+            (CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, "host-sign-in"),
         ]);
         let offer =
             offer_with_grant_tokens(&process, None, Some(&admitted.tokens), Vec::new(), None);
@@ -1448,13 +1483,13 @@ fn claude_code_falls_back_to_the_hosts_key_or_sign_in_only_with_no_mode() {
             None,
             Some(""),
             Some("host-sign-in"),
-            Some((CLAUDE_CODE_LOGIN_VARIABLE, "host-sign-in")),
+            Some((CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, "host-sign-in")),
         ),
         (
             None,
             None,
             Some("host-sign-in"),
-            Some((CLAUDE_CODE_LOGIN_VARIABLE, "host-sign-in")),
+            Some((CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, "host-sign-in")),
         ),
         (None, None, None, Some((BEDROCK_SELECTOR, "1"))),
         (Some(CredentialMode::Cloud), Some("host-key"), None, None),
@@ -1472,7 +1507,7 @@ fn claude_code_falls_back_to_the_hosts_key_or_sign_in_only_with_no_mode() {
         let process = EnvironmentSnapshot::new(
             [(BEDROCK_SELECTOR, "1")]
                 .into_iter()
-                .chain(host_token.map(|token| (CLAUDE_CODE_LOGIN_VARIABLE, token)))
+                .chain(host_token.map(|token| (CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, token)))
                 .chain(host_key.map(|key| ("ANTHROPIC_API_KEY", key))),
         );
         let offer =
@@ -1625,21 +1660,21 @@ fn a_rate_limited_key_holds_until_the_resolver_would_pick_another_key() {
     );
 }
 
-#[test]
-fn cloud_claude_passthrough_can_wait_only_for_the_forwarded_sign_in() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_claude_passthrough_can_wait_only_for_the_forwarded_sign_in() {
     let variables = [
         (BEDROCK_SELECTOR, "1"),
         (CLAUDE_CODE_API_KEY_VARIABLE, "host-key"),
     ];
     for installed in [false, true] {
-        let fixture = Fixture::serving(&variables);
+        let fixture = Fixture::with_sign_ins(&variables);
         fixture.list(&[]);
         declare_bedrock(&fixture);
         if installed {
-            authorize_claude_code(&fixture, 1);
+            fixture.install_sign_in(1);
         }
         let mode = Some(CredentialMode::Cloud);
-        let admitted = fixture.admit_in(mode, ASSIGNMENT);
+        let admitted = admit_sign_in_fixture(&fixture, mode);
         let directory = LoginDirectory::beside(&fixture.state_path());
         let process = EnvironmentSnapshot::new(variables);
         let offer = offer_with_grant_tokens(
@@ -1651,7 +1686,11 @@ fn cloud_claude_passthrough_can_wait_only_for_the_forwarded_sign_in() {
         );
         let resolver = offer.commands.step_resolver().unwrap();
 
-        for name in [CLAUDE_CODE_API_KEY_VARIABLE, BEDROCK_SELECTOR] {
+        for name in [
+            CLAUDE_CODE_API_KEY_VARIABLE,
+            CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
+            BEDROCK_SELECTOR,
+        ] {
             let mut forwarded = request("forwarded", CLAUDE_CODE, IntegrationAs::Any);
             forwarded.requirements[0].declared = false;
             forwarded.requirements[0].names = vec![name.to_owned()];
@@ -1772,10 +1811,10 @@ fn sc_agentcred_4_an_app_run_uses_the_organizations_declared_bedrock_credential(
     }
 }
 
-#[test]
-fn sc_agentcred_5_a_members_sign_in_takes_precedence_over_a_forwarded_provider_selector() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_members_sign_in_takes_precedence_over_a_forwarded_provider_selector() {
     let variables = [(BEDROCK_SELECTOR, "1"), ("AWS_REGION", "us-west-2")];
-    let fixture = Fixture::serving(&variables);
+    let fixture = Fixture::with_sign_ins(&variables);
     fixture.list(&[]);
     declare_bedrock(&fixture);
     let anthropic = GrantProvider::token_service("anthropic").unwrap();
@@ -1786,15 +1825,8 @@ fn sc_agentcred_5_a_members_sign_in_takes_precedence_over_a_forwarded_provider_s
     );
     let admitted = fixture.admit(ASSIGNMENT);
     let process = EnvironmentSnapshot::new(variables);
-    let token = "sk-ant-oat01-runners-test-token";
+    let sign_in = fixture.install_sign_in(1);
     let directory = LoginDirectory::beside(&fixture.state_path());
-    directory::ensure_private_directory(directory.path()).unwrap();
-    directory::write_file(
-        &directory.claude_code_token(),
-        token.as_bytes(),
-        ".test-token",
-    )
-    .unwrap();
     let offer = offer_with_grant_tokens(
         &process,
         Some(&directory),
@@ -1809,7 +1841,7 @@ fn sc_agentcred_5_a_members_sign_in_takes_precedence_over_a_forwarded_provider_s
             .resolve(request("native", CLAUDE_CODE, IntegrationAs::Any))
             .unwrap()
             .environment,
-        [(CLAUDE_CODE_LOGIN_VARIABLE.into(), token.into())].into()
+        [(CLAUDE_CODE_LOGIN_VARIABLE.into(), sign_in.into_os_string())].into()
     );
     assert!(fixture.cloud.grant_requests().is_empty());
     assert_eq!(

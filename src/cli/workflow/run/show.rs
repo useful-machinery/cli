@@ -1080,7 +1080,7 @@ fn write_wait(
     {
         let member = record.map(|record| text(&record.owner));
         let run = record.map_or_else(|| "RUN".to_owned(), |record| text(&record.id));
-        write_credential_wait(stdout, &facts, member.as_deref(), &run, true)?;
+        write_credential_wait(stdout, &facts, member.as_deref(), None, &run, true)?;
     }
     if let Some(failed_child) = wait.failed_child() {
         writeln!(

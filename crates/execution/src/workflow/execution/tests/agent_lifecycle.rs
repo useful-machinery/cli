@@ -756,7 +756,7 @@ async fn observed_harness_outcome(
 const LOGIN_ENVIRONMENT: &[(&str, &str)] = &[
     ("PATH", "/bin:/usr/bin"),
     ("CODEX_HOME", "/logins/codex"),
-    ("CLAUDE_CODE_OAUTH_TOKEN", "claude-login"),
+    ("CLAUDE_CONFIG_DIR", "/logins/claude"),
 ];
 
 #[tokio::test]
@@ -941,6 +941,7 @@ async fn a_codex_step_that_received_its_login_reports_only_acceptance_or_refusal
                         ..
                     },
                     origin: CredentialWaitOrigin::Failed(None),
+                    ..
                 })
             )
         ));
@@ -997,7 +998,7 @@ async fn a_claude_code_step_reports_its_own_login_variable_only() {
     with_watchdog(async {
         let source = agent_login_source(
             "claude_code",
-            "environmentPassthrough: [CODEX_HOME, CLAUDE_CODE_OAUTH_TOKEN]\n",
+            "environmentPassthrough: [CODEX_HOME, CLAUDE_CONFIG_DIR]\n",
             "",
         );
         let (_, accepted) =
@@ -1006,7 +1007,7 @@ async fn a_claude_code_step_reports_its_own_login_variable_only() {
             accepted,
             [
                 (
-                    "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                    "CLAUDE_CONFIG_DIR".to_owned(),
                     Some(HarnessLoginOutcome::Accepted)
                 ),
                 ("CODEX_HOME".to_owned(), None),
@@ -1022,7 +1023,7 @@ async fn a_claude_code_step_reports_its_own_login_variable_only() {
             refused,
             [
                 (
-                    "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                    "CLAUDE_CONFIG_DIR".to_owned(),
                     Some(HarnessLoginOutcome::Refused)
                 ),
                 ("CODEX_HOME".to_owned(), None),
@@ -1037,7 +1038,7 @@ async fn a_claude_code_limit_reports_exhaustion_with_the_reset_if_known() {
     with_watchdog(async {
         let source = agent_login_source(
             "claude_code",
-            "environmentPassthrough: [CLAUDE_CODE_OAUTH_TOKEN]\n",
+            "environmentPassthrough: [CLAUDE_CONFIG_DIR]\n",
             "",
         );
         for (class, resets_at, exhausted) in [
@@ -1052,7 +1053,7 @@ async fn a_claude_code_limit_reports_exhaustion_with_the_reset_if_known() {
             )
             .await;
             assert_eq!(observed.len(), 1);
-            assert_eq!(observed[0].0, "CLAUDE_CODE_OAUTH_TOKEN");
+            assert_eq!(observed[0].0, "CLAUDE_CONFIG_DIR");
             assert_eq!(
                 observed[0].1,
                 exhausted.then_some(HarnessLoginOutcome::Exhausted { resets_at }),

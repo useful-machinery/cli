@@ -222,6 +222,33 @@ fn an_unmet_credential_refuses_the_rebuild_before_the_command_starts() {
     ));
 }
 
+struct UnavailableGithubCredential;
+
+impl StepCredentialResolver for UnavailableGithubCredential {
+    fn resolve(&self, _request: StepCredentialRequest) -> io::Result<StepCredentialAnswer> {
+        Ok(StepCredentialAnswer {
+            outcomes: BTreeMap::from([(
+                IntegrationProvider::Github,
+                StepCredentialOutcome::Unavailable,
+            )]),
+            ..StepCredentialAnswer::default()
+        })
+    }
+}
+
+#[test]
+fn an_unavailable_credential_fails_the_rebuild_before_the_command_starts() {
+    let fixture = RebuildFixture::with_credentials(
+        &["sh", "-ec", "touch ../../rebuild-started"],
+        Some(Arc::new(UnavailableGithubCredential)),
+    );
+    let failure = fixture.rebuild_failure();
+    assert!(!fixture.run.join("rebuild-started").exists());
+    assert!(!fixture.workspace().exists());
+    assert_eq!(failure.cause.code, FailureCodeV1::CredentialUnavailable);
+    assert!(failure.diagnostic.is_none());
+}
+
 #[test]
 fn a_rebuild_sees_its_own_passthrough_and_bound_inputs() {
     let fixture = RebuildFixture::new(&[

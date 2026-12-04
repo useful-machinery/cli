@@ -7784,7 +7784,11 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
                 provider,
                 [credential_answer(
                     provider,
-                    StepCredentialOutcome::Unmet { reason, resets_at },
+                    StepCredentialOutcome::Unmet {
+                        reason,
+                        resets_at,
+                        no_member: false,
+                    },
                     &[],
                 )],
                 false,
@@ -7846,6 +7850,116 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
             assert_eq!(requests.try_recv().unwrap().step, "task");
             assert!(requests.try_recv().is_err());
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unavailable_requirement_fails_start_under_the_steps_failure_policy() {
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::evidence::FailurePhase;
+
+    with_watchdog(async {
+        let provider = IntegrationProvider::Github;
+        let advisory = CREDENTIAL_COMMAND_WORKFLOW.replace(
+            "    kind: cmd\n",
+            "    kind: cmd\n    failurePolicy: advisory\n",
+        );
+        for (source, workflow_fails) in [(CREDENTIAL_COMMAND_WORKFLOW, true), (&advisory, false)] {
+            let temporary = tempfile::tempdir().unwrap();
+            let lease = StepCredentialLease {
+                id: "start-lease".to_owned(),
+                variable: "GH_TOKEN".to_owned(),
+            };
+            let mut answer = credential_answer(provider, StepCredentialOutcome::Unavailable, &[]);
+            answer.leases.push(lease.clone());
+            let (admitted, mut requests, releases) =
+                admit_credential_fixture(temporary.path(), source, provider, [answer], false);
+            let marker = admitted.execution().root().join("marker");
+            let result = execute_with_children(admitted, ChildRuns::Disabled).await;
+
+            let StepState::Failed { detail } = &result.state.steps["task"].state else {
+                panic!(
+                    "the step did not fail: {:?}",
+                    result.state.steps["task"].state
+                );
+            };
+            assert_eq!(detail.phase, FailurePhase::Start);
+            assert_eq!(detail.code, FailureCode::CredentialUnavailable);
+            if workflow_fails {
+                assert!(matches!(
+                    result.state.workflow,
+                    WorkflowState::Failed { .. }
+                ));
+            } else {
+                assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+            }
+            assert!(!marker.exists());
+            assert_eq!(*releases.lock().unwrap(), [(lease, None)]);
+            assert_eq!(requests.try_recv().unwrap().step, "task");
+            assert!(requests.try_recv().is_err());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unmet_requirement_without_a_member_lists_the_remaining_repairers() {
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::wait::{
+        CredentialRepairer, CredentialWaitContext, CredentialWaitReason, wait_credential,
+        wait_payload,
+    };
+
+    with_watchdog(async {
+        let provider = IntegrationProvider::Github;
+        let temporary = tempfile::tempdir().unwrap();
+        let (admitted, _, _) = admit_credential_fixture(
+            temporary.path(),
+            CREDENTIAL_COMMAND_WORKFLOW,
+            provider,
+            [credential_answer(
+                provider,
+                StepCredentialOutcome::Unmet {
+                    reason: CredentialWaitReason::Missing,
+                    resets_at: None,
+                    no_member: true,
+                },
+                &[],
+            )],
+            false,
+        );
+        let requirement = admitted
+            .node_credential_requirement("task", provider)
+            .unwrap();
+        let result = execute_with_children(admitted, ChildRuns::Disabled).await;
+        let WorkflowState::Waiting { wait } = &result.state.workflow else {
+            panic!("the run did not wait: {:?}", result.state.workflow);
+        };
+        assert_eq!(wait.kind_name(), "credential");
+        for (cloud_credential_mode, repairers) in [
+            (true, vec![CredentialRepairer::Org]),
+            (
+                false,
+                vec![CredentialRepairer::Org, CredentialRepairer::Host],
+            ),
+        ] {
+            let facts = wait_credential(&wait_payload(
+                wait,
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+                CredentialWaitContext {
+                    requirement: Some(requirement.clone()),
+                    has_step_credential_resolver: true,
+                    cloud_credential_mode,
+                },
+            ))
+            .unwrap();
+            assert_eq!(facts.repairers, repairers);
+        }
+        assert!(not_reached_step(&result, "task"));
     })
     .await;
 }
@@ -8020,7 +8134,7 @@ steps:
 }
 
 #[tokio::test]
-async fn finalizers_recovery_targets_and_embedded_steps_fail_open_on_unmet_credentials() {
+async fn finalizers_recovery_targets_and_embedded_steps_fail_open_on_missing_credentials() {
     use crate::workflow::admission::StepCredentialOutcome;
     use crate::workflow::document::IntegrationProvider;
     use crate::workflow::wait::CredentialWaitReason;
@@ -8042,27 +8156,31 @@ async fn finalizers_recovery_targets_and_embedded_steps_fail_open_on_unmet_crede
             (recover.as_str(), false, 2, "marker", "unset"),
             (with_finalizer.as_str(), false, 2, "finalized", ""),
         ] {
-            let temporary = tempfile::tempdir().unwrap();
-            let mut replies = Vec::new();
-            if calls == 2 {
-                replies.push(credential_answer(provider, StepCredentialOutcome::Met, &[("GH_TOKEN", "first")]));
+            for outcome in [
+                StepCredentialOutcome::unmet(CredentialWaitReason::Missing),
+                StepCredentialOutcome::Unavailable,
+            ] {
+                let temporary = tempfile::tempdir().unwrap();
+                let mut replies = Vec::new();
+                if calls == 2 {
+                    replies.push(credential_answer(
+                        provider,
+                        StepCredentialOutcome::Met,
+                        &[("GH_TOKEN", "first")],
+                    ));
+                }
+                replies.push(credential_answer(provider, outcome, &[]));
+                let (admitted, mut requests, _releases) =
+                    admit_credential_fixture(temporary.path(), source, provider, replies, embedded);
+                let marker = admitted.execution().root().join(evidence);
+                let result = execute_with_children(admitted, ChildRuns::Disabled).await;
+                assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+                assert_eq!(fs::read_to_string(marker).unwrap(), expected);
+                for _ in 0..calls {
+                    requests.try_recv().unwrap();
+                }
+                assert!(requests.try_recv().is_err());
             }
-            replies.push(credential_answer(provider, StepCredentialOutcome::unmet(CredentialWaitReason::Missing), &[]));
-            let (admitted, mut requests, _releases) = admit_credential_fixture(temporary.path(), source, provider, replies, embedded);
-            let marker = admitted.execution().root().join(evidence);
-            let artifacts = test_artifacts(&admitted);
-            let (commits, _committed) = mpsc::unbounded_channel();
-            let result = execute_workflow_observed(
-                admitted, &artifacts.staging, &artifacts.inputs, &StepDiagnosticLog::default(),
-                TestClock, RecordingCommitPort { commits }, NoopExecutionObserver,
-                AgentExecution::disabled(), WorkflowExecutionStart::initial(ProcessGuardRegistry::default()),
-            ).await.unwrap();
-            assert_eq!(result.state.workflow, WorkflowState::Succeeded);
-            assert_eq!(fs::read_to_string(marker).unwrap(), expected);
-            for _ in 0..calls {
-                requests.try_recv().unwrap();
-            }
-            assert!(requests.try_recv().is_err());
         }
     }).await;
 }
@@ -8127,12 +8245,12 @@ fn leased_claude_credential() -> (
 ) {
     let lease = StepCredentialLease {
         id: "lease".to_owned(),
-        variable: "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+        variable: "CLAUDE_CONFIG_DIR".to_owned(),
     };
     let mut answer = credential_answer(
         crate::workflow::document::IntegrationProvider::ClaudeCode,
         StepCredentialOutcome::Met,
-        &[("CLAUDE_CODE_OAUTH_TOKEN", "fixture")],
+        &[("CLAUDE_CONFIG_DIR", "/runner/sign-ins/fixture")],
     );
     answer.leases.push(lease.clone());
     (answer, lease)
@@ -8145,7 +8263,7 @@ async fn a_command_releases_its_lease_on_every_end() {
 
     with_watchdog(async {
         for (case, argv) in [
-            ("succeeded", r#"["/bin/sh", "-c", "test -n \"$CLAUDE_CODE_OAUTH_TOKEN\""]"#),
+            ("succeeded", r#"["/bin/sh", "-c", "test -n \"$CLAUDE_CONFIG_DIR\""]"#),
             ("failed", r#"["/bin/sh", "-c", "exit 23"]"#),
             ("cancelled", r#"["/bin/sh", "-c", "read -r hold < gate"]"#),
             ("start_failed", r#"["/missing-fixture-command"]"#),

@@ -37,17 +37,17 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use useful_execution::{
-    CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
-    EnvironmentSnapshot, IntegrationAs, IntegrationProvider, is_declared_only_environment_name,
-    is_environment_passthrough_name,
+    CLAUDE_CODE_API_KEY_VARIABLE, CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
+    CODEX_LOGIN_VARIABLE, EnvironmentSnapshot, IntegrationAs, IntegrationProvider,
+    is_declared_only_environment_name, is_environment_passthrough_name,
 };
 
 use super::cloud::{
-    AgentLoginCloud, CloudFailure, CredentialPicksRequest, CredentialReason, GrantAccessToken,
-    GrantProvider, GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure,
-    GrantTokenRefusal, GrantTokenRequest, IssuedSecret, IssuedToken, IssuedTokenSide, Issuer,
-    ListedProvider, SecretFailure, SecretRefusal, SecretRequest, TokenFailureOutcome,
-    TokenFailureRequest,
+    AgentLoginCloud, AssignmentSignInAnswer, CloudFailure, CredentialPicksRequest,
+    CredentialReason, GrantAccessToken, GrantProvider, GrantProvidersFailure,
+    GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal, GrantTokenRequest, IssuedSecret,
+    IssuedToken, IssuedTokenSide, Issuer, ListedProvider, SecretFailure, SecretRefusal,
+    SecretRequest, TokenFailureOutcome, TokenFailureRequest,
 };
 use super::codex;
 use super::directory::{self, LoginDirectory};
@@ -278,6 +278,7 @@ fn usable_names(variable: &str, file_variable: &str, earlier: &[&str]) -> bool {
             is_declared_only_environment_name(name)
                 && name != CODEX_LOGIN_VARIABLE
                 && name != CLAUDE_CODE_LOGIN_VARIABLE
+                && name != CLAUDE_CODE_OAUTH_TOKEN_VARIABLE
                 && !OFFERED_VARIABLES
                     .iter()
                     .any(|&(_, own, own_file)| name == own || name == own_file)
@@ -916,10 +917,30 @@ impl StepTokens {
                 failure: None,
             });
         };
+        self.wait_for_answer(step, || self.resolve_once(provider, side, wait_for_cloud))
+    }
+
+    pub(super) fn ask_sign_in(&self) -> io::Result<Result<AssignmentSignInAnswer, CloudFailure>> {
+        self.ensure_active()?;
+        let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
+        let answer = setup.assignment_sign_in(&self.boot_id, &self.assignment_id);
+        self.ensure_active()?;
+        Ok(answer)
+    }
+
+    pub(super) fn resolve_sign_in(&self, step: (&str, &str)) -> io::Result<AssignmentSignInAnswer> {
+        self.wait_for_answer(step, || Ok(self.ask_sign_in()?.ok()))
+    }
+
+    fn wait_for_answer<T>(
+        &self,
+        step: (&str, &str),
+        mut ask: impl FnMut() -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
         let mut backoff = Backoff::new();
         let mut wait = None;
         loop {
-            if let Some(answer) = self.resolve_once(provider, side, wait_for_cloud)? {
+            if let Some(answer) = ask()? {
                 return Ok(answer);
             }
             let (runtime, sleeper) = self

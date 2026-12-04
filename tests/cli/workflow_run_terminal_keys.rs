@@ -68,6 +68,11 @@ fn has_help(screen: &Screen) -> bool {
     screen.contains("? — all commands")
 }
 
+fn has_complete_help(screen: &Screen) -> bool {
+    // The RUN group comes last in both layouts. Its command is distinct from the footer.
+    has_help(screen) && screen.contains("→ cancel run")
+}
+
 fn assert_offers(screen: &Screen, controls: &[&str]) {
     let footer = footer(screen);
     for control in controls {
@@ -326,9 +331,6 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
         terminal.wait_for("return from the boundary check", |screen| !has_help(screen));
     }
 
-    // The terminal can deliver the heading before the last help group is drawn.
-    let running_help_is_drawn =
-        |screen: &Screen| has_help(screen) && screen.contains("→ cancel run");
     for (rows, cols) in [WIDE, MINIMUM] {
         if (rows, cols) != WIDE {
             terminal.resize(rows, cols);
@@ -344,7 +346,7 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
             &["↑/k up", "↓/j down", "↵ open", "^C cancel run", "? help"],
         );
         terminal.press(b"?");
-        let help = checkpoint(&mut terminal, "split help groups", running_help_is_drawn);
+        let help = checkpoint(&mut terminal, "split help groups", has_complete_help);
         assert_help(&help, false);
         assert_eq!(footer(&help), footer(&split));
         // The final j would also move the selection if ? dismissed the overlay.
@@ -360,8 +362,16 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
         assert!(!split.contains("hidden"), "{split:?}");
 
         terminal.press(b"\r");
+        let full_log_footer_end = if cols == WIDE.1 {
+            "F follow  ^C cancel run  ? help"
+        } else {
+            "F  ^C  ? help"
+        };
         let full_log = checkpoint(&mut terminal, "full-log footer", |screen| {
-            footer(screen).contains("LOG") && screen.row(0).contains("held")
+            let footer = footer(screen);
+            footer.contains("LOG")
+                && footer.ends_with(full_log_footer_end)
+                && screen.row(0).contains("held")
         });
         assert_offers(&full_log, &["Esc", "↑/k", "↓/j", "F", "^C", "? help"]);
         if cols == WIDE.1 {
@@ -382,7 +392,7 @@ fn contextual_help_and_footers_keep_their_keys_at_wide_and_minimum_sizes() {
             screen.contains("paused · 1 line behind") || screen.contains("● 1 behind")
         });
         terminal.press(b"?");
-        let help = checkpoint(&mut terminal, "full-log help groups", running_help_is_drawn);
+        let help = checkpoint(&mut terminal, "full-log help groups", has_complete_help);
         assert_help(&help, true);
         assert_eq!(footer(&help), footer(&full_log));
         terminal.press(b"j\r12gbfllxF?F");

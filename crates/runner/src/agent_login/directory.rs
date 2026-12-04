@@ -1,6 +1,6 @@
 //! The runner's own agent-login directory, `.runner-agent-login/` in the
 //! directory of `runnerStatePath`, mode `0700`: the runner's Codex home
-//! `codex/`, the Claude Code token `claude-code.token`, and, in
+//! `codex/` and, in
 //! `assignments/<assignment id>/`, mode `0700`, the grant tokens of each
 //! assignment the runner holds, `github.token`, `gitlab.token` and
 //! `linear.token`, and, for any other provider Cloud lists,
@@ -25,7 +25,8 @@ use crate::enrollment::{
 /// The directory's name in the directory of `runnerStatePath`.
 pub(crate) const DIRECTORY: &str = ".runner-agent-login";
 const CODEX_HOME: &str = "codex";
-const CLAUDE_CODE_TOKEN: &str = "claude-code.token";
+const LEGACY_CLAUDE_CODE_TOKEN: &str = "claude-code.token";
+pub(super) const LEGACY_CLAUDE_CODE_TEMPORARY_PREFIX: &str = ".useful-claude-code.token.tmp";
 const GITHUB_TOKEN: &str = "github.token";
 const GITLAB_TOKEN: &str = "gitlab.token";
 const LINEAR_TOKEN: &str = "linear.token";
@@ -87,10 +88,12 @@ impl LoginDirectory {
         self.0.join(CODEX_HOME)
     }
 
-    /// The file the runner keeps a `claude_code` agent login
-    /// in.
-    pub(crate) fn claude_code_token(&self) -> PathBuf {
-        self.0.join(CLAUDE_CODE_TOKEN)
+    /// Removes the Claude Code token a previous runner release may have left.
+    pub(super) fn remove_legacy_claude_code_token(&self) -> io::Result<()> {
+        if real_directory(self.path()) {
+            remove_file(&self.0.join(LEGACY_CLAUDE_CODE_TOKEN))?;
+        }
+        Ok(())
     }
 
     /// The directory of the directories of each assignment's grant

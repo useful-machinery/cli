@@ -33,32 +33,34 @@ use time::OffsetDateTime;
 use useful_execution::{ClaudeCodeCloudProvider, HarnessLoginOutcome};
 
 use super::check::{CHECK_ALLOWANCE, LoginCheck, LoginCheckOutcome};
-use super::claude_code;
 use super::cloud::{
-    AgentLoginCloud, CredentialPicksFailure, CredentialPicksRequest, Delivery, DeliveryFailure,
-    DeliveryRefusal, DeliveryRequest, HostDeclaration, HostDeclarationCheck, HostDeclarationReport,
-    HttpAgentLoginCloud, InstalledLogin, LoginStatus, ProviderLogin, ProviderReport, StatusRequest,
+    AgentLoginCloud, AssignmentSignInAnswer, CloudFailure, CredentialPicksFailure,
+    CredentialPicksRequest, Delivery, DeliveryFailure, DeliveryRefusal, DeliveryRequest,
+    HostDeclaration, HostDeclarationCheck, HostDeclarationReport, HttpAgentLoginCloud,
+    InstalledLogin, LoginStatus, ProviderLogin, ProviderReport, StatusRequest,
     TokenFailureReportFailure, TokenFailureRequest,
 };
 use super::codex;
 use super::directory::{self, LoginDirectory};
 use super::grant_token::{self, AssignmentGrantTokens, TokenFiles};
-use super::hold::{LoginHoldState, LoginHolds};
+use super::hold::{LoginHold, LoginHoldState, LoginHolds};
 use super::mode::CredentialModeCell;
 use super::readiness::{
     self, HostDeclarationReadiness, Installation, LastUse, LoginReadiness, ReadinessDocument,
     ReadinessError, RecordedLogin, UseOutcome,
 };
+use super::sign_in::{ExchangeFailure, SignInProgram, SignInSelection, SignIns};
 use super::{
-    FailureCause, FailureStage, InstallRefusal, OperatingSystem, ServiceEnvironment, StepFailure,
-    credential_source,
+    FailureCause, FailureStage, OperatingSystem, ServiceEnvironment, StepFailure, credential_source,
 };
 use crate::control_protocol::{
-    AgentLoginProvider, AgentLoginState, CredentialMode, DeclarationState, UnansweredCheck,
+    AgentLoginProvider, AgentLoginState, CredentialMode, DeclarationState, SignInReadiness,
+    UnansweredCheck,
 };
 use crate::enrollment::remove_leftover_temporary_files;
 use crate::runner_http;
 use crate::runner_http::ServingTarget;
+use crate::service::Sleeper;
 use crate::telemetry::{self, Outcome, Recorder, attribute};
 
 /// The record a pass writes when it changes a provider's readiness or fails.
@@ -72,12 +74,14 @@ pub(crate) const CREDENTIAL_SOURCES_EVENT: &str = "runner.credential_sources";
 const TOKEN_FAILURE_REPORT_EVENT: &str = "runner.credential_token_failure";
 
 /// The longest one pass's requests take: at most a status request, a declaration
-/// report, one delivery per installable provider and a closing status request, each
+/// report, a sign-in exchange, one delivery per installable provider and a closing status request, each
 /// bounded by the request timeout. A pass whose closing answer ends a login
 /// it installed reports once more, a request this bound does not count.
 const PASS_BOUND: Duration = Duration::from_secs(
-    runner_http::REQUEST_TIMEOUT.as_secs() * (3 + AgentLoginProvider::INSTALLABLE.len() as u64),
+    runner_http::REQUEST_TIMEOUT.as_secs() * (4 + AgentLoginProvider::INSTALLABLE.len() as u64),
 );
+const SIGN_IN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const SIGN_IN_EXCHANGE_EVENT: &str = "runner.sign_in_exchange";
 
 /// How long `sync_credentials` waits for its setup: a pass already
 /// running, the setup's pass, a check per installable provider and declaration, and the
@@ -98,6 +102,8 @@ enum PassStage {
     Write,
     /// Starting the pass's thread.
     Spawn,
+    /// Removing a legacy Claude Code token.
+    Cleanup,
 }
 
 impl PassStage {
@@ -106,6 +112,7 @@ impl PassStage {
             Self::Load => "agent_login_readiness_load_failed",
             Self::Write => "agent_login_readiness_write_failed",
             Self::Spawn => "agent_login_setup_spawn_failed",
+            Self::Cleanup => "agent_login_legacy_cleanup_failed",
         }
     }
 }
@@ -226,6 +233,7 @@ pub(crate) struct SetupDependencies {
     environment: ServiceEnvironment,
     readiness_path: PathBuf,
     directory: LoginDirectory,
+    sign_ins: Option<SignIns>,
     os: OperatingSystem,
     recorder: Arc<Recorder>,
     /// The credential mode the runner goes by, which a periodic or `sync`
@@ -269,10 +277,21 @@ impl SetupDependencies {
             environment,
             readiness_path: readiness::readiness_path(runner_state_path),
             directory: LoginDirectory::beside(runner_state_path),
+            sign_ins: None,
             os: OperatingSystem::current(),
             recorder,
             credential_mode: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_sign_ins(mut self, program: Option<SignInProgram>) -> Self {
+        self.sign_ins = Some(SignIns::new(
+            tokio::runtime::Handle::current(),
+            self.directory.clone(),
+            program,
+            Arc::clone(&self.recorder),
+        ));
+        self
     }
 
     /// The same setup, going by the mode `cell` holds rather than by a cell
@@ -304,6 +323,7 @@ pub(crate) struct AgentLoginSetup {
     pub(super) holds: LoginHolds,
     /// The latest answered check per cloud provider, tied to the declaration that was checked.
     declaration_checks: Mutex<Vec<(HostDeclaration, LastUse)>>,
+    sign_in_failure: Mutex<Option<ExchangeFailure>>,
     /// The grant token files of each assignment the runner holds.
     grant_files: Arc<TokenFiles>,
 }
@@ -359,6 +379,7 @@ impl AgentLoginSetup {
             uses: NotedUses::default(),
             holds: LoginHolds::default(),
             declaration_checks: Mutex::default(),
+            sign_in_failure: Mutex::default(),
             grant_files,
         }
     }
@@ -370,6 +391,13 @@ impl AgentLoginSetup {
         lease_id: &str,
         outcome: Option<HarnessLoginOutcome>,
     ) {
+        let last_use = outcome.map(|outcome| noted_last_use(outcome, (self.clock)()));
+        if self
+            .holds
+            .release_sign_in(assignment_id, lease_id, last_use)
+        {
+            return;
+        }
         let mut holds = self.holds.lock();
         let std::collections::btree_map::Entry::Occupied(entry) =
             holds.entries.entry(lease_id.to_owned())
@@ -380,19 +408,139 @@ impl AgentLoginSetup {
             return;
         }
         let hold = entry.remove();
-        if let Some(outcome) = outcome {
+        if let Some(last_use) = last_use {
             self.uses.note(NotedUse {
                 provider: hold.provider,
                 agent_login_id: hold.agent_login_id,
                 generation: hold.generation,
-                last_use: noted_last_use(outcome, (self.clock)()),
+                last_use,
             });
         }
         self.holds.released(&holds, hold.provider);
     }
 
+    pub(super) fn assignment_sign_in(
+        &self,
+        boot_id: &str,
+        assignment_id: &str,
+    ) -> Result<AssignmentSignInAnswer, CloudFailure> {
+        self.dependencies
+            .cloud
+            .assignment_sign_in(boot_id, assignment_id)
+    }
+
+    pub(super) fn hold_sign_in(
+        &self,
+        lease_id: &str,
+        hold: LoginHold,
+        retrying: bool,
+    ) -> Option<SignInSelection> {
+        self.dependencies.sign_ins.as_ref()?.hold(
+            &self.holds,
+            lease_id,
+            hold,
+            retrying,
+            (self.clock)(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_sign_in_for_test(&self, id: &str, generation: u64) -> PathBuf {
+        self.dependencies
+            .sign_ins
+            .as_ref()
+            .unwrap()
+            .install_for_test(id, generation)
+    }
+
     pub(crate) async fn next_pass_requested(&self) {
         self.holds.next_pass_requested().await;
+    }
+
+    pub(crate) fn request_pass(&self) {
+        self.holds.request_pass();
+    }
+
+    /// While a login process is open, send its progress and pick up the
+    /// member's sealed code without repeating the rest of agent-login setup.
+    pub(crate) async fn drive_sign_ins(self: Arc<Self>, sleeper: Arc<dyn Sleeper>) {
+        let Some(sign_ins) = &self.dependencies.sign_ins else {
+            return;
+        };
+        let mut polling = sign_ins.polling();
+        while polling.wait_for(|active| *active).await.is_ok() {
+            sleeper.sleep(SIGN_IN_POLL_INTERVAL).await;
+            let Some(thread) = self.gate.threads.start() else {
+                return;
+            };
+            let setup = Arc::clone(&self);
+            if tokio::task::spawn_blocking(move || {
+                if !setup.gate.threads.ended() {
+                    setup.exchange_sign_ins(setup.dependencies.credential_mode.mode(), None);
+                }
+                drop(setup);
+                drop(thread);
+            })
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    fn exchange_sign_ins(
+        &self,
+        mode: Option<CredentialMode>,
+        previous: Option<&[SignInReadiness]>,
+    ) -> (Vec<SignInReadiness>, bool) {
+        let Some(sign_ins) = &self.dependencies.sign_ins else {
+            return (Vec::new(), false);
+        };
+        let exchange = sign_ins.exchange(
+            self.dependencies.cloud.as_ref(),
+            mode,
+            previous,
+            &self.holds,
+        );
+        if previous.is_none() && exchange.changed {
+            self.request_pass();
+        }
+        self.record_sign_in_failure(exchange.result.err());
+        (exchange.held, exchange.busy)
+    }
+
+    fn record_sign_in_failure(&self, failure: Option<ExchangeFailure>) {
+        // The fast poll can see the same outage every second. Keep the first
+        // occurrence and any change in the cause.
+        let mut previous = self
+            .sign_in_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if std::mem::replace(&mut *previous, failure) == failure {
+            return;
+        }
+        let Some(failure) = failure else {
+            return;
+        };
+        let cause = match failure {
+            ExchangeFailure::Cloud(failure) => failure.cause(),
+            ExchangeFailure::Directory(kind) => FailureCause::Io(kind),
+        };
+        let mut attributes = vec![
+            KeyValue::new(attribute::ERROR_TYPE, "runner_sign_in_exchange_failed"),
+            KeyValue::new(attribute::FAILURE_CAUSE_TYPE, cause.as_str()),
+        ];
+        if let FailureCause::HttpStatus(status) = cause {
+            attributes.push(KeyValue::new(
+                "http.response.status_code",
+                i64::from(status),
+            ));
+        }
+        self.dependencies
+            .recorder
+            .start(SIGN_IN_EXCHANGE_EVENT, attributes)
+            .finish(Outcome::Failure);
     }
 
     #[cfg(test)]
@@ -956,6 +1104,7 @@ impl AgentLoginSetup {
                 logins: Vec::new(),
                 unknown: Vec::new(),
                 declarations: Vec::new(),
+                sign_ins: Vec::new(),
             },
         };
         document.updated_at = now;
@@ -1024,6 +1173,14 @@ impl AgentLoginSetup {
         // caller holds, so no write is in flight and none needs the
         // assignment manager's lock.
         self.remove_leftover_temporary_files();
+        if let Err(error) = self
+            .dependencies
+            .directory
+            .remove_legacy_claude_code_token()
+        {
+            self.record_failure(PassStage::Cleanup, error.kind());
+            return (SetupOutcome::Failed, None);
+        }
         self.grant_files.remove_leftovers();
         let now = (self.clock)();
         let path = &self.dependencies.readiness_path;
@@ -1045,6 +1202,10 @@ impl AgentLoginSetup {
             }
         };
         let previous = previous.as_ref();
+        let (sign_ins, sign_ins_busy) = self.exchange_sign_ins(
+            mode,
+            Some(previous.map_or(&[], |document| document.sign_ins.as_slice())),
+        );
         let recorded =
             |provider: AgentLoginProvider| previous.and_then(|document| document.login(provider));
         // The uses noted so far, which this pass folds into the entry of
@@ -1095,6 +1256,7 @@ impl AgentLoginSetup {
                     .collect(),
                 unknown: carried.clone(),
                 declarations: declarations.clone(),
+                sign_ins: sign_ins.clone(),
             };
             self.record_sources(&mut document, mode);
             document
@@ -1111,7 +1273,7 @@ impl AgentLoginSetup {
         }
         let mut settled = Vec::with_capacity(AgentLoginProvider::INSTALLABLE.len());
         let mut failures = Vec::new();
-        let mut busy = false;
+        let mut busy = sign_ins_busy;
         for provider in AgentLoginProvider::INSTALLABLE {
             let entry = recorded(provider);
             // Unable to ask, the runner keeps what it last knew of a provider
@@ -1355,8 +1517,8 @@ impl AgentLoginSetup {
 
     /// Removes the temporary files a write of the pass's own left when its
     /// process was killed before the rename, which may hold login material:
-    /// the readiness document's beside the state; the Claude Code token's,
-    /// and the token files' an earlier release wrote there, in the runner's
+    /// the readiness document's beside the state; the token files an
+    /// earlier release wrote there, in the runner's
     /// directory; the Codex home's; and the token files' in each held
     /// assignment's directory and its `grant-tokens`, each while it is a real
     /// directory. Only the serving runner writes with these prefixes, and
@@ -1376,7 +1538,12 @@ impl AgentLoginSetup {
         let [github, gitlab, linear] = directory::GRANT_TOKEN_TEMPORARY_PREFIXES;
         remove_leftover_temporary_files(
             logins.path(),
-            &[claude_code::TEMPORARY_PREFIX, github, gitlab, linear],
+            &[
+                directory::LEGACY_CLAUDE_CODE_TEMPORARY_PREFIX,
+                github,
+                gitlab,
+                linear,
+            ],
         );
         let codex_home = logins.codex_home();
         if directory::real_directory(&codex_home) {
@@ -1609,7 +1776,7 @@ impl AgentLoginSetup {
             && installation.agent_login_id == answer.agent_login_id
             && installation.generation == generation
             && self.location(provider).as_ref() == Some(&installation.installed_path)
-            && Self::held(provider, &installation.installed_path)
+            && directory::holds_file(&installation.installed_path)
         {
             return Some(Settled::new(AgentLoginState::Ready, Some(kept())));
         }
@@ -1664,18 +1831,9 @@ impl AgentLoginSetup {
         {
             return Some(Settled::new(AgentLoginState::UnsupportedTarget, Some(kept)));
         }
-        let install: Installer = match delivery.provider {
-            AgentLoginProvider::Codex => codex::install_codex,
-            AgentLoginProvider::ClaudeCode => claude_code::install_claude_code,
-            AgentLoginProvider::Github
-            | AgentLoginProvider::Gitlab
-            | AgentLoginProvider::Linear => {
-                return Some(Settled::new(AgentLoginState::UnsupportedTarget, Some(kept)));
-            }
-        };
         let directory = &self.dependencies.directory;
         let change = self.holds.change(delivery.provider)?;
-        let settled = match install(directory, installed, delivery, now) {
+        let settled = match codex::install_codex(directory, installed, delivery, now) {
             Ok(installation) => Settled::new(
                 AgentLoginState::Ready,
                 Some(RecordedLogin::Installed(installation)),
@@ -1766,26 +1924,12 @@ impl AgentLoginSetup {
 
     /// Where this build keeps the provider's login; `None` for a brokered
     /// provider, whose login it never keeps.
-    /// Whether the install recorded at `path` is still what the runner
-    /// offers an assignment (`agent_login::offer`): a Codex `auth.json` that
-    /// is there, which Codex itself rewrites, or a token file the runner
-    /// reads a token from.
-    fn held(provider: AgentLoginProvider, path: &Path) -> bool {
-        match provider {
-            AgentLoginProvider::ClaudeCode => claude_code::read_token(path).is_some(),
-            AgentLoginProvider::Codex
-            | AgentLoginProvider::Github
-            | AgentLoginProvider::Gitlab
-            | AgentLoginProvider::Linear => directory::holds_file(path),
-        }
-    }
-
     fn location(&self, provider: AgentLoginProvider) -> Option<PathBuf> {
         let directory = &self.dependencies.directory;
         match provider {
             AgentLoginProvider::Codex => Some(codex::auth_path(directory)),
-            AgentLoginProvider::ClaudeCode => Some(directory.claude_code_token()),
-            AgentLoginProvider::Github
+            AgentLoginProvider::ClaudeCode
+            | AgentLoginProvider::Github
             | AgentLoginProvider::Gitlab
             | AgentLoginProvider::Linear => None,
         }
@@ -2028,14 +2172,6 @@ impl Settled<'_> {
     }
 }
 
-/// How this build installs a provider's login.
-type Installer = fn(
-    &LoginDirectory,
-    Option<&Installation>,
-    &Delivery,
-    OffsetDateTime,
-) -> Result<Installation, InstallRefusal>;
-
 /// The keys a provider's attributes have in the record.
 struct ProviderKeys {
     state: &'static str,
@@ -2056,14 +2192,8 @@ impl ProviderKeys {
                 failure_cause: attribute::AGENT_LOGIN_CODEX_FAILURE_CAUSE,
                 http_status: attribute::AGENT_LOGIN_CODEX_HTTP_STATUS,
             },
-            AgentLoginProvider::ClaudeCode => Self {
-                state: attribute::AGENT_LOGIN_CLAUDE_CODE_STATE,
-                generation: attribute::AGENT_LOGIN_CLAUDE_CODE_GENERATION,
-                failure_stage: attribute::AGENT_LOGIN_CLAUDE_CODE_FAILURE_STAGE,
-                failure_cause: attribute::AGENT_LOGIN_CLAUDE_CODE_FAILURE_CAUSE,
-                http_status: attribute::AGENT_LOGIN_CLAUDE_CODE_HTTP_STATUS,
-            },
-            AgentLoginProvider::Github
+            AgentLoginProvider::ClaudeCode
+            | AgentLoginProvider::Github
             | AgentLoginProvider::Gitlab
             | AgentLoginProvider::Linear => {
                 return None;

@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_runner::{
     AgentLoginProvider, AgentLoginReadiness, ControlError, CredentialMode, CredentialSource,
-    DeclarationReadiness, Operation, ProviderReadiness, RequestFailure, Response,
+    DeclarationReadiness, Operation, ProviderReadiness, RequestFailure, Response, SignInReadiness,
 };
 use useful_support::{CredentialStatus, NextAction, utc_now};
 
@@ -53,6 +53,8 @@ struct ReadinessView<'a> {
     providers: Vec<ProviderView<'a>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     declarations: &'a [DeclarationReadiness],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    sign_ins: &'a [SignInReadiness],
 }
 
 #[derive(Serialize)]
@@ -76,6 +78,7 @@ impl<'a> ReadinessView<'a> {
                 })
                 .collect(),
             declarations: &readiness.declarations,
+            sign_ins: &readiness.sign_ins,
         }
     }
 }
@@ -144,6 +147,10 @@ impl Command {
                     .declarations
                     .iter()
                     .any(DeclarationReadiness::fails_readiness)
+                || readiness
+                    .sign_ins
+                    .iter()
+                    .any(|entry| entry.failure_code_at(now).is_some())
             {
                 ExitCode::GeneralFailure
             } else {
@@ -258,6 +265,29 @@ pub(super) fn write_readiness(
         } else {
             writeln!(output)?;
         }
+    }
+    for entry in &readiness.sign_ins {
+        let id = &entry.id;
+        let state = entry.state.as_str();
+        let generation = entry.generation;
+        write!(
+            output,
+            "Claude Code sign-in:    {id} {state} (generation {generation})"
+        )?;
+        if let Some(at) = &entry.login_expires_at {
+            write!(output, " · login expires at {at}")?;
+        }
+        if let (Some(last_use), Some(at)) = (entry.last_use, &entry.last_use_at) {
+            write!(
+                output,
+                " · last use: {} at {at}",
+                super::show::enum_json(last_use)?
+            )?;
+        }
+        if let Some(at) = &entry.resets_at {
+            write!(output, " · resets at {at}")?;
+        }
+        writeln!(output)?;
     }
     Ok(())
 }

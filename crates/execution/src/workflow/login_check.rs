@@ -14,8 +14,8 @@ use rustix::fs::{AtFlags, Mode, fchmod, mkdirat, unlinkat};
 use rustix::io::Errno;
 
 use super::admission::{
-    CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE, CancellationReason, EnvironmentSnapshot,
-    HarnessLoginOutcome, claude_code_stream_json_v1_limits, codex_app_server_v1_limits,
+    CODEX_LOGIN_VARIABLE, CancellationReason, EnvironmentSnapshot, HarnessLoginOutcome,
+    claude_code_stream_json_v1_limits, codex_app_server_v1_limits,
 };
 use super::agent::dispatch::production_agent_dispatcher;
 use super::agent::{
@@ -26,10 +26,7 @@ use super::agent::{
 };
 use super::agent_diagnostics::AgentDiagnosticSessionStore;
 use super::cancellation::MINIMUM_CANCELLATION_GRACE;
-use super::claude_code::{
-    ClaudeCodeConfig, LOGIN_CHECK_EFFORT as CLAUDE_CODE_LOGIN_CHECK_EFFORT,
-    LOGIN_CHECK_MODEL as CLAUDE_CODE_LOGIN_CHECK_MODEL,
-};
+use super::claude_code::{ClaudeCodeConfig, LOGIN_CHECK_EFFORT as CLAUDE_CODE_LOGIN_CHECK_EFFORT};
 use super::codex::{
     CodexConfig, LOGIN_CHECK_EFFORT as CODEX_LOGIN_CHECK_EFFORT,
     LOGIN_CHECK_MODEL as CODEX_LOGIN_CHECK_MODEL,
@@ -110,8 +107,7 @@ pub enum HarnessLoginCheckStage {
     Adapter,
 }
 
-/// Checks the Claude Code login that `environment` carries in
-/// `CLAUDE_CODE_OAUTH_TOKEN`, or the declared provider when `cloud_provider` is set.
+/// Checks a declared Claude Code cloud provider with the credential in `environment`.
 /// It runs the installation once through its adapter with a
 /// fixed prompt, in an empty directory of its own that it removes. At `bound` after the
 /// invocation begins it stops the program, allowing it the shortest step cancellation
@@ -119,34 +115,27 @@ pub enum HarnessLoginCheckStage {
 pub async fn check_claude_code_login<Clock>(
     installation: &ValidatedClaudeCodeInstallation,
     environment: EnvironmentSnapshot,
-    cloud_provider: Option<ClaudeCodeCloudProvider>,
+    cloud_provider: ClaudeCodeCloudProvider,
     bound: Duration,
     clock: Clock,
 ) -> HarnessLoginCheck
 where
     Clock: CoordinatorClock,
 {
-    let (login_variables, model) = match cloud_provider {
-        // The provider maps the Sonnet alias to its model, including a host's model pin.
-        Some(provider) => (provider.selectors(), "sonnet"),
-        None => (
-            &[CLAUDE_CODE_LOGIN_VARIABLE][..],
-            CLAUDE_CODE_LOGIN_CHECK_MODEL,
-        ),
-    };
     let adapter = AdmittedAgentAdapter::new(
         AgentCompatibilityProfile::ClaudeCodeStreamJsonV1,
         installation.executable().to_owned(),
         Arc::from(installation.version().as_str()),
         ClaudeCodeConfig {
-            model: model.to_owned(),
+            // The provider maps the Sonnet alias to its model or host model pin.
+            model: "sonnet".to_owned(),
             effort: CLAUDE_CODE_LOGIN_CHECK_EFFORT,
         },
     );
     let launch = CheckLaunch {
         adapter,
         limits: claude_code_stream_json_v1_limits(),
-        login_variables,
+        login_variables: cloud_provider.selectors(),
         environment,
     };
     check_login(launch, bound, clock, "").await

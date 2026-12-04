@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 3,
+  "signIns": [],
+  "updatedAt": "2026-11-12T01:00:00Z",
+  "providers": [
+    {
+      "provider": "codex",
+      "state": "not_authorized",
+      "checkedAt": "2026-11-12T01:00:00Z",
+      "source": "org_integration"
+    }
+  ]
+}

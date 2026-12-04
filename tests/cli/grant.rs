@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 use super::workflow_doctor::{connection_page, held as held_grant, requirement};
 
@@ -309,6 +310,7 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
         responses.extend(two_pages());
         responses.push(predating_served());
         responses.push(nothing_held());
+        responses.push(sign_in_page(&[]));
         responses.push(organization());
         responses.push(identities(ada()));
     }
@@ -371,6 +373,7 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
             // list is read.
             "tokenCredentials": [],
             "secrets": [],
+            "runnerSignIns": [],
             "notConnected": [
                 not_connected("gitlab.com"),
                 not_connected("linear"),
@@ -423,11 +426,12 @@ fn list_prints_every_grant_with_its_account_runners_and_status_and_names_the_res
         LIST_SECOND_PAGE,
         READ_SERVED,
         LIST_SECRETS,
+        LIST_SIGN_INS,
         READ_ORGANIZATION,
         READ_IDENTITIES,
     ];
-    assert_eq!(request_lines(&requests[..6]), expected);
-    assert_eq!(request_lines(&requests[6..]), expected);
+    assert_eq!(request_lines(&requests[..7]), expected);
+    assert_eq!(request_lines(&requests[7..]), expected);
 }
 
 #[test]
@@ -442,6 +446,7 @@ fn an_account_the_member_cannot_name_is_printed_by_its_id() {
         ),
         predating_served(),
         nothing_held(),
+        sign_in_page(&[]),
         problem("404 Not Found", 404, "not-found"),
         identities(serde_json::json!([])),
     ]);
@@ -465,6 +470,7 @@ fn an_account_the_member_cannot_name_is_printed_by_its_id() {
             LIST_FIRST_PAGE,
             READ_SERVED,
             LIST_SECRETS,
+            LIST_SIGN_INS,
             READ_ORGANIZATION,
             READ_IDENTITIES
         ]
@@ -491,6 +497,7 @@ fn list_shows_empty_pool_and_each_runners_direct_or_pool_access() {
         grants,
         predating_served(),
         nothing_held(),
+        sign_in_page(&[]),
         identities(ada()),
     ];
     let (server, _directory, credential) = prepared([responses.clone(), responses].concat());
@@ -518,7 +525,6 @@ fn list_shows_empty_pool_and_each_runners_direct_or_pool_access() {
     server.finish();
 }
 
-// SC-CREDAUTH-2, SC-CREDAUTH-3
 #[test]
 fn show_reports_pool_runners_delivery_conflict_and_ended_removal() {
     let mut grant = native_grant_in_use();
@@ -560,10 +566,12 @@ fn list_names_the_command_that_authorizes_a_runner_for_an_oauth_grant_with_none(
         page(&[oauth_grant_unauthorized(OAUTH_GRANT_ID)], None),
         predating_served(),
         nothing_held(),
+        sign_in_page(&[]),
         identities(ada()),
         page(&[oauth_grant_unauthorized(OAUTH_GRANT_ID)], None),
         predating_served(),
         nothing_held(),
+        sign_in_page(&[]),
         identities(ada()),
     ];
     let (server, _directory, credential) = prepared(responses);
@@ -654,6 +662,7 @@ fn list_maps_native_runner_reports_to_states_and_actions() {
             page(&[grant], None),
             predating_served(),
             nothing_held(),
+            sign_in_page(&[]),
             organization(),
         ]);
 
@@ -677,6 +686,7 @@ fn list_maps_native_runner_reports_to_states_and_actions() {
                 LIST_FIRST_PAGE,
                 READ_SERVED,
                 LIST_SECRETS,
+                LIST_SIGN_INS,
                 READ_ORGANIZATION
             ]
         );
@@ -883,10 +893,12 @@ fn list_and_show_print_a_native_authorizations_last_use_and_when() {
             page(std::slice::from_ref(grant), None),
             predating_served(),
             nothing_held(),
+            sign_in_page(&[]),
             organization(),
             page(std::slice::from_ref(grant), None),
             predating_served(),
             nothing_held(),
+            sign_in_page(&[]),
             organization(),
         ]);
         let detail_json = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
@@ -1478,7 +1490,7 @@ fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_na
         None,
     );
     let (server, _directory, credential) = prepared(vec![
-        page(&[native_grant(NATIVE_GRANT_ID, "active")], None),
+        sign_in_page(&[]),
         several_grants.clone(),
         several_grants,
         problem("404 Not Found", 404, "credential-not-found"),
@@ -1492,7 +1504,7 @@ fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_na
     assert_eq!(json_output(&none)["outcome"], "credential_not_found");
     // An unknown ID is refused by Cloud with the same outcome.
     assert_eq!(unknown.status.code(), Some(1));
-    assert_eq!(json_output(&unknown), json_output(&none));
+    assert_eq!(json_output(&unknown)["outcome"], "credential_not_found");
 
     assert_eq!(several.status.code(), Some(2));
     assert!(several.stdout.is_empty());
@@ -1573,6 +1585,7 @@ fn a_grant_of_any_provider_is_listed_shown_and_revoked_by_its_provider() {
         grants(),
         predating_served(),
         nothing_held(),
+        sign_in_page(&[]),
         identities(ada()),
         grants(),
         uses(&[example_use]),
@@ -1627,6 +1640,7 @@ fn a_grant_of_any_provider_is_listed_shown_and_revoked_by_its_provider() {
             "GET /api/v2/me/provider-credentials?kind=all&limit=200&vocabulary=2 HTTP/1.1",
             READ_SERVED,
             LIST_SECRETS,
+            LIST_SIGN_INS,
             "GET /api/v1/me/identities?limit=200&vocabulary=2 HTTP/1.1",
             LIST_FIRST_PAGE,
             "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abg/uses?limit=20&vocabulary=2 HTTP/1.1",
@@ -1644,8 +1658,12 @@ pub(super) const ACTING_AS_THE_APP: &str =
 
 #[test]
 fn list_names_acting_as_the_github_app_in_the_step_that_connects_github() {
-    let (server, _directory, credential) =
-        prepared(vec![nothing_held(), predating_served(), nothing_held()]);
+    let (server, _directory, credential) = prepared(vec![
+        nothing_held(),
+        predating_served(),
+        nothing_held(),
+        sign_in_page(&[]),
+    ]);
     let output = run_grant(&server, &credential, &["list"]);
     server.finish();
 
@@ -1683,10 +1701,12 @@ fn list_names_each_other_oauth_provider_served_that_the_member_holds_nothing_of(
         github(),
         serving_example_early(),
         nothing_held(),
+        sign_in_page(&[]),
         identities(ada()),
         github(),
         serving_example_early(),
         nothing_held(),
+        sign_in_page(&[]),
         identities(ada()),
         github(),
         uses(&[]),
@@ -1731,10 +1751,12 @@ fn list_names_each_other_oauth_provider_served_that_the_member_holds_nothing_of(
             LIST_FIRST_PAGE,
             READ_SERVED,
             LIST_SECRETS,
+            LIST_SIGN_INS,
             READ_IDENTITIES,
             LIST_FIRST_PAGE,
             READ_SERVED,
             LIST_SECRETS,
+            LIST_SIGN_INS,
             READ_IDENTITIES,
             LIST_FIRST_PAGE,
             READ_USES,
@@ -1987,7 +2009,13 @@ fn deauthorize_a_members_token_pool_and_show_its_current_runners() {
     other_pool["runnerPoolName"] = "other".into();
     let held = || holding_member_pool_token(&[other_pool.clone(), authorization.clone()]);
     // `list` reads the member's secrets after their token credentials.
-    let mut responses = [held(), vec![nothing_held()], held(), held()].concat();
+    let mut responses = [
+        held(),
+        vec![nothing_held(), sign_in_page(&[])],
+        held(),
+        held(),
+    ]
+    .concat();
     responses.extend([
         json_http_response("200 OK", super::runner_administration::pool_list_body()),
         deleted(),
@@ -2026,7 +2054,7 @@ fn deauthorize_a_members_token_pool_and_show_its_current_runners() {
         "DELETE /api/v1/me/token-credentials/{MEMBER_POOL_TOKEN_ID}/authorizations/{MEMBER_TOKEN_POOL_AUTHORIZATION} HTTP/1.1"
     );
     let read = [LIST_FIRST_PAGE, READ_SERVED, LIST_MEMBER_TOKENS];
-    let mut expected = [&read[..], &[LIST_SECRETS], &read, &read].concat();
+    let mut expected = [&read[..], &[LIST_SECRETS, LIST_SIGN_INS], &read, &read].concat();
     expected.extend([pools.as_str(), delete.as_str()]);
     assert_eq!(request_lines(&requests), expected);
 }
@@ -2075,8 +2103,7 @@ fn authorize_oauth_credential_for_a_named_pool() {
 
 #[test]
 fn authorize_native_credential_by_id_in_its_own_organization_and_scope_provider_names() {
-    let mut native = native_grant(NATIVE_GRANT_ID, "active");
-    native["provider"] = "claude_code".into();
+    let native = native_grant(NATIVE_GRANT_ID, "active");
     let authorization = pool_authorization("aga_01k0z6r1w8f4jy2m7q9v3x5abf", ORGANIZATION_ID);
     let (server, _directory, credential) = prepared(vec![
         page(std::slice::from_ref(&native), None),
@@ -2097,7 +2124,7 @@ fn authorize_native_credential_by_id_in_its_own_organization_and_scope_provider_
             &[("USEFUL_ORG", OTHER_ORGANIZATION_ID)],
         )
     };
-    let other = run("claude_code");
+    let other = run("codex");
     assert_eq!(other.status.code(), Some(1), "{}", stderr(&other));
     assert_eq!(json_output(&other)["outcome"], "credential_not_found");
     let output = run(NATIVE_GRANT_ID);
@@ -2137,11 +2164,10 @@ fn named_pool_conflicts_with_the_other_authorization_targets() {
     assert!(server.finish().is_empty());
 }
 
-// SC-CREDAUTH-1, SC-CREDAUTH-2
+// SC-CREDAUTH-1
 #[test]
 fn authorize_personal_pool_binds_the_grants_organization_and_replays_the_same_key() {
-    let mut native = native_grant(NATIVE_GRANT_ID, "active");
-    native["provider"] = "claude_code".into();
+    let native = native_grant(NATIVE_GRANT_ID, "active");
     for (grant, id, org, requested_org, read, post) in [
         (
             native,
@@ -2519,12 +2545,10 @@ fn a_missing_confirmation_or_a_malformed_target_exits_2_before_anything_is_sent(
     assert!(server.finish().is_empty());
 }
 
-// Four unrevoked grants of the member and a revoked one: a GitHub grant already authorized
-// for the runner, a Linear grant, a Codex grant of the runner's organization and a Claude Code
-// grant of another organization.
+// The member holds GitHub and Linear, two Codex grants in different organizations, and a
+// stored Claude Code credential that authorization skips. GitLab has been revoked.
 fn every_kind() -> Vec<u8> {
     let mut other_organization = native_grant(OTHER_NATIVE_GRANT_ID, "active");
-    other_organization["provider"] = "claude_code".into();
     other_organization["organizationId"] = OTHER_ORGANIZATION_ID.into();
     let mut linear = oauth_grant(LINEAR_GRANT_ID, "linear", "active");
     linear["authorizations"] = serde_json::json!([]);
@@ -2535,6 +2559,7 @@ fn every_kind() -> Vec<u8> {
             oauth_grant(REVOKED_OAUTH_GRANT_ID, "gitlab.com", "revoked"),
             native_grant(NATIVE_GRANT_ID, "active"),
             other_organization,
+            claude_grant("agl_01k0z6r1w8f4jy2m7q9v3x5abf", "active"),
         ],
         None,
     )
@@ -2544,7 +2569,7 @@ const AUTHORIZE_LINEAR: &str =
     "POST /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abe/authorizations HTTP/1.1";
 const AUTHORIZE_CODEX: &str =
     "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
-const AUTHORIZE_CLAUDE_CODE: &str =
+const AUTHORIZE_OTHER_CODEX: &str =
     "POST /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abd/authorizations HTTP/1.1";
 
 fn grant_outcomes(document: &serde_json::Value) -> Vec<(String, String)> {
@@ -2637,7 +2662,7 @@ fn authorize_all_authorizes_every_grant_that_can_serve_the_runner() {
         LIST_SECRETS,
         AUTHORIZE_LINEAR,
         AUTHORIZE_CODEX,
-        AUTHORIZE_CLAUDE_CODE,
+        AUTHORIZE_OTHER_CODEX,
     ];
     assert_eq!(request_lines(&requests[..6]), expected);
     assert_eq!(request_lines(&requests[6..]), expected);
@@ -2867,16 +2892,15 @@ fn rate_limited() -> Vec<u8> {
 fn authorize_all_reports_the_authorizations_made_before_a_failure_that_ends_it() {
     let mut linear = oauth_grant(LINEAR_GRANT_ID, "linear", "active");
     linear["authorizations"] = serde_json::json!([]);
-    let mut claude_code = native_grant(OTHER_NATIVE_GRANT_ID, "active");
-    claude_code["provider"] = "claude_code".into();
-    // Linear and Codex are authorized, Claude Code is rate limited, and the GitHub grant
+    let other_codex = codex_grant(OTHER_NATIVE_GRANT_ID, OTHER_ORGANIZATION_ID, "active");
+    // Linear and Codex are authorized, the other Codex is rate limited, and the GitHub grant
     // after it is never tried.
     let grants = || {
         page(
             &[
                 linear.clone(),
                 native_grant(NATIVE_GRANT_ID, "active"),
-                claude_code.clone(),
+                other_codex.clone(),
                 oauth_grant_unauthorized(OAUTH_GRANT_ID),
             ],
             None,
@@ -2959,7 +2983,7 @@ fn authorize_all_reports_the_authorizations_made_before_a_failure_that_ends_it()
         LIST_SECRETS,
         AUTHORIZE_LINEAR,
         AUTHORIZE_CODEX,
-        AUTHORIZE_CLAUDE_CODE,
+        AUTHORIZE_OTHER_CODEX,
     ];
     assert_eq!(request_lines(&requests[..6]), expected);
     assert_eq!(request_lines(&requests[6..]), expected);
@@ -5474,11 +5498,13 @@ fn list_and_show_name_an_organization_providers_credential() {
             page(std::slice::from_ref(&grant), None),
             serving_organization_providers(&[("jira", ORGANIZATION_ID)]),
             nothing_held(),
+            sign_in_page(&[]),
             answer.clone(),
             identities(ada()),
             page(std::slice::from_ref(&grant), None),
             serving_organization_providers(&[("jira", ORGANIZATION_ID)]),
             nothing_held(),
+            sign_in_page(&[]),
             answer.clone(),
             identities(ada()),
             one(&grant),
@@ -5539,6 +5565,7 @@ fn list_shows_the_unconnected_organization_provider_beside_a_held_one() {
                 ("jira", GLOBEX_ORGANIZATION_ID),
             ]),
             nothing_held(),
+            sign_in_page(&[]),
             organization(),
             named_organization(GLOBEX_ORGANIZATION_ID, "globex", "Globex"),
             identities(ada()),
@@ -5582,6 +5609,7 @@ fn list_accepts_an_organization_provider_id_served_by_two_organizations() {
             ("jira", GLOBEX_ORGANIZATION_ID),
         ]),
         nothing_held(),
+        sign_in_page(&[]),
         organization(),
         named_organization(GLOBEX_ORGANIZATION_ID, "globex", "Globex"),
         identities(ada()),
@@ -5941,8 +5969,12 @@ fn reconnect_refuses_a_revoked_grant_and_an_option_its_provider_does_not_take() 
         );
         assert!(output.stdout.is_empty(), "{args:?}");
         if args[1] == OTHER_NATIVE_GRANT_ID {
-            let remedy = format!("{} --token-file -", reconnect_line(OTHER_NATIVE_GRANT_ID));
-            assert!(stderr(&output).contains(&remedy), "{}", stderr(&output));
+            assert!(
+                stderr(&output)
+                    .contains("useful account credential connect claude_code --runner RUNNER"),
+                "{}",
+                stderr(&output)
+            );
         }
     }
     let read_claude = format!(
@@ -6036,7 +6068,6 @@ fn codex_grant(id: &str, organization_id: &str, state: &str) -> serde_json::Valu
 // A coding agent's provider and the material the import of its login sends.
 type Login = (&'static str, &'static str);
 const CODEX: Login = ("codex", CODEX_MATERIAL);
-const CLAUDE_CODE: Login = ("claude_code", CLAUDE_TOKEN);
 
 // The grant of the provider an import or a replacement answers with, echoing the request's key.
 fn stored(login: Login, status: &str, generation: i64) -> Vec<u8> {
@@ -6172,7 +6203,7 @@ struct Checkout<'a> {
 enum Input<'a> {
     /// Nothing: standard input is null, so it is no terminal.
     Null,
-    /// These bytes on a pipe, as `--token-file -` and `--from-file -` read them.
+    /// These bytes on a pipe, such as a Claude Code sign-in code or a Codex login.
     Piped(&'a [u8]),
     /// A terminal these bytes are typed on.
     Typed(&'a [u8]),
@@ -6247,8 +6278,6 @@ fn run_programs(
             CODEX_SENTINEL,
             AMBIENT_MARKER,
             &encoded(CODEX_MATERIAL.as_bytes()),
-            CLAUDE_TOKEN_SENTINEL,
-            &encoded(CLAUDE_TOKEN.as_bytes()),
         ],
     );
     home.assert_untouched_and_clean();
@@ -6604,16 +6633,11 @@ fn reconnect_whose_codex_sign_in_fails_names_reconnect_with_a_file_as_the_remedy
 }
 
 #[test]
-fn reconnect_checks_a_named_file_before_any_request_and_its_provider_before_any_sign_in() {
+fn reconnect_checks_a_named_file_before_any_request() {
     let directory = tempfile::tempdir().unwrap();
-    let login = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    let login = login.to_str().unwrap();
-    let token = private_file(directory.path(), "token", CLAUDE_TOKEN.as_bytes());
-    let token = token.to_str().unwrap();
-    let malformed = private_file(directory.path(), "malformed", b"not a token\n");
+    let malformed = private_file(directory.path(), "malformed", b"not a Codex login\n");
     let malformed = malformed.to_str().unwrap();
     let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let claude = FakeProgram::claude();
     let home = AmbientHome::new();
 
     // A malformed file is refused before anything is sent.
@@ -6622,44 +6646,13 @@ fn reconnect_checks_a_named_file_before_any_request_and_its_provider_before_any_
         &server,
         &credential,
         &home,
-        Some(&claude),
-        &["claude_code", "--token-file", malformed],
+        Some(&codex),
+        &["codex", "--from-file", malformed],
         Input::Null,
     );
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert_eq!(claude.recorded("arguments"), None);
+    assert_eq!(codex.recorded("arguments"), None);
     assert!(server.finish().is_empty());
-
-    // A Codex login is no Claude Code grant's, nor a Claude Code token a Codex grant's.
-    let (server, _directory, credential) = prepared(vec![
-        page(&[claude_grant(NATIVE_GRANT_ID, "active")], None),
-        one(&codex_grant(NATIVE_GRANT_ID, ORGANIZATION_ID, "active")),
-    ]);
-    for (program, args) in [
-        (&claude, &["claude_code", "--from-file", login][..]),
-        (&codex, &[NATIVE_GRANT_ID, "--token-file", token]),
-    ] {
-        let output = run_reconnect(
-            &server,
-            &credential,
-            &home,
-            Some(program),
-            args,
-            Input::Null,
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        assert!(output.stdout.is_empty(), "{args:?}");
-        assert_eq!(program.recorded("arguments"), None, "{args:?}");
-    }
-    assert_eq!(
-        request_lines(&server.finish()),
-        [LIST_EVERY_KIND, READ_NATIVE]
-    );
 }
 
 #[test]
@@ -6756,21 +6749,13 @@ fn create_refuses_an_unsafe_file_or_an_option_the_provider_does_not_take_before_
     let alias = directory.path().join("alias.json");
     symlink(&login, &alias).unwrap();
     let alias = alias.to_str().unwrap().to_owned();
-    // A token that is not one line of 1 to 4096 printable characters without spaces.
-    let spaced = path("spaced", format!("{CLAUDE_TOKEN} more\n").as_bytes(), 0o600);
-    let empty = path("empty", b"", 0o600);
-    let wide = path("wide", "x".repeat(4097).as_bytes(), 0o600);
-    let cases: [&[&str]; 21] = [
+    let cases: [&[&str]; 16] = [
         &["codex", "--from-file", &readable],
         &["codex", "--from-file", &read_only],
         &["codex", "--from-file", &alias],
         &["codex", "--from-file", &oversized],
         &["codex", "--from-file", &array],
         &["codex", "--from-file", &string],
-        &["claude_code", "--token-file", &spaced],
-        &["claude_code", "--token-file", &empty],
-        &["claude_code", "--token-file", &wide],
-        &["codex", "--token-file", &login],
         &["codex", "--login", "--device"],
         &["codex", "--from-file", &login, "--login"],
         &["github", "--login"],
@@ -6778,7 +6763,6 @@ fn create_refuses_an_unsafe_file_or_an_option_the_provider_does_not_take_before_
         &["github", "--from-file", &login],
         &["linear", "--from-file", &login],
         &["gitlab.com", "--device"],
-        &["github", "--token-file", &login],
         &["claude_code", "--from-file", &login],
         &["claude_code", "--login"],
         &["claude_code", "--device"],
@@ -7228,8 +7212,7 @@ fn create_codex_starts_no_sign_in_without_a_session() {
     assert!(server.finish().is_empty());
 }
 
-// `useful account credential connect claude_code`: a token the member names, imported for one
-// organization.
+// `useful account credential connect claude_code`: sign in on the named runner.
 
 fn claude_grant(id: &str, state: &str) -> serde_json::Value {
     let mut grant = codex_grant(id, ORGANIZATION_ID, state);
@@ -7237,156 +7220,892 @@ fn claude_grant(id: &str, state: &str) -> serde_json::Value {
     grant
 }
 
-#[test]
-fn create_claude_code_without_a_token_file_starts_no_sign_in_and_names_it() {
-    let claude = FakeProgram::claude();
-    for (terminal, input) in [(false, Input::Null), (true, Input::Typed(b""))] {
-        for json in [false, true] {
-            let (server, _directory, credential) = prepared(vec![]);
-            let home = AmbientHome::new();
-            let args: &[&str] = if json {
-                &["claude_code", "--json"]
-            } else {
-                &["claude_code"]
-            };
-            let output = run_native(
-                &server,
-                &credential,
-                &home,
-                Some(&claude),
-                Place::Desktop,
-                args,
-                input,
-            );
+fn sign_in_session(state: &str, method: &str, sso: bool) -> serde_json::Value {
+    json!({
+        "id": sign_in::SESSION_ID,
+        "runnerId": RUNNER_ID,
+        "provider": "claude_code",
+        "method": method,
+        "sso": sso,
+        "state": state,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "expiresAt": "2026-12-04T01:10:00Z"
+    })
+}
 
-            assert_eq!(
-                output.status.code(),
-                Some(1),
-                "terminal={terminal}, json={json}: {}",
-                stderr(&output)
-            );
-            if json {
-                let events = events(&output);
-                assert_eq!(events.len(), 1, "{events:?}");
-                assert_eq!(events[0]["outcome"], "provider_login_failed");
-            } else {
-                assert!(output.stdout.is_empty());
-                assert!(
-                    stderr(&output).contains("--token-file -"),
-                    "{}",
-                    stderr(&output)
-                );
-            }
-            assert!(
-                server.finish().is_empty(),
-                "terminal={terminal}, json={json}"
-            );
-            assert_eq!(claude.recorded("arguments"), None);
-        }
+fn sign_in_record() -> serde_json::Value {
+    json!({
+        "id": sign_in::SIGN_IN_ID,
+        "runnerId": RUNNER_ID,
+        "runnerName": "build-1",
+        "organizationId": ORGANIZATION_ID,
+        "provider": "claude_code",
+        "generation": 1,
+        "state": "active",
+        "owner": "member",
+        "custody": "facilitated",
+        "audience": "owner_runs",
+        "signedInAt": "2026-12-04T01:00:30Z"
+    })
+}
+
+fn sign_in_page(items: &[serde_json::Value]) -> Vec<u8> {
+    polled(json!({ "items": items }))
+}
+
+fn sign_in_mutation(status: &str, body: serde_json::Value) -> Vec<u8> {
+    http_response_with_headers(
+        status,
+        Some("application/json"),
+        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+        &serde_json::to_vec(&body).unwrap(),
+    )
+}
+
+fn completed_sign_in(method: &str, sso: bool, sign_in: serde_json::Value) -> [Vec<u8>; 4] {
+    let mut awaiting = sign_in_session("awaiting_code", method, sso);
+    awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+    awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+    let mut submitted = awaiting.clone();
+    submitted["state"] = json!("code_submitted");
+    let mut completed = sign_in_session("completed", method, sso);
+    completed["signInId"] = sign_in["id"].clone();
+    [
+        sign_in_mutation("201 Created", awaiting),
+        sign_in_mutation("200 OK", submitted),
+        polled(completed),
+        polled(sign_in),
+    ]
+}
+
+const LIST_SIGN_INS: &str = "GET /api/v2/me/runner-sign-ins?limit=200 HTTP/1.1";
+const START_SIGN_IN: &str = "POST /api/v2/me/runner-sign-in-sessions HTTP/1.1";
+const SIGN_IN_CODE: &str =
+    "POST /api/v2/me/runner-sign-in-sessions/rss_00000000000000000000000002/code HTTP/1.1";
+const READ_SIGN_IN_SESSION: &str =
+    "GET /api/v2/me/runner-sign-in-sessions/rss_00000000000000000000000002 HTTP/1.1";
+const CANCEL_SIGN_IN: &str =
+    "DELETE /api/v2/me/runner-sign-in-sessions/rss_00000000000000000000000002 HTTP/1.1";
+const READ_SIGN_IN: &str = "GET /api/v2/me/runner-sign-ins/rsi_00000000000000000000000001 HTTP/1.1";
+const END_SIGN_IN: &str =
+    "DELETE /api/v2/me/runner-sign-ins/rsi_00000000000000000000000001 HTTP/1.1";
+const OTHER_SIGN_IN_ID: &str = "rsi_00000000000000000000000002";
+const CONFIRMED_SIGN_IN_ID: &str = "rsi_00000000000000000000000003";
+
+fn ended_sign_in(mut sign_in: serde_json::Value, removal: &str) -> serde_json::Value {
+    sign_in["state"] = json!("revoked");
+    sign_in["endedAt"] = json!("2026-12-04T02:00:00Z");
+    sign_in["removal"] = json!({"state": removal});
+    if removal == "confirmed" {
+        sign_in["removal"]["confirmedAt"] = json!("2026-12-04T02:00:01Z");
     }
+    sign_in
 }
 
 #[test]
-fn create_claude_code_imports_a_named_token_file_or_standard_input_without_running_claude() {
-    let directory = tempfile::tempdir().unwrap();
-    let line = format!("{CLAUDE_TOKEN}\n");
-    let file = private_file(directory.path(), "token", line.as_bytes());
-    // Neither source needs a terminal.
-    for (path, input) in [
-        (file.to_str().unwrap(), Input::Null),
-        ("-", Input::Piped(line.as_bytes())),
-    ] {
-        let (server, _directory, credential) = prepared(vec![
-            only_acme(),
+fn list_reports_runner_sign_ins_and_offers_to_connect_only_when_none_are_listed() {
+    let mut needs_attention = sign_in_record();
+    needs_attention["state"] = json!("needs_attention");
+    needs_attention["reason"] = json!("expired");
+    needs_attention["report"] = json!({
+        "state": "signed_out", "reportedAt": "2026-12-04T01:00:40Z"
+    });
+    let mut other = sign_in_record();
+    other["id"] = json!(OTHER_SIGN_IN_ID);
+    other["runnerId"] = json!(ENDED_RUNNER_ID);
+    other["runnerName"] = json!("build-2");
+    let pending = ended_sign_in(other.clone(), "pending");
+    other["id"] = json!(CONFIRMED_SIGN_IN_ID);
+    let confirmed = ended_sign_in(other, "confirmed");
+    let list = |sign_ins: &[serde_json::Value]| {
+        [
+            page(&[claude_grant(NATIVE_GRANT_ID, "active")], None),
+            predating_served(),
             nothing_held(),
-            stored(CLAUDE_CODE, "201 Created", 1),
-        ]);
-        let claude = FakeProgram::claude();
-        let home = AmbientHome::new();
-        let output = run_native(
+            sign_in_page(sign_ins),
+            organization(),
+        ]
+    };
+    let records = [needs_attention, pending, confirmed.clone()];
+    let (server, _directory, credential) = prepared(
+        [
+            list(&records),
+            list(&records),
+            list(std::slice::from_ref(&confirmed)),
+            list(&[confirmed]),
+        ]
+        .concat(),
+    );
+    let document = json_output(&run_grant(&server, &credential, &["list", "--json"]));
+    let sign_ins = document["runnerSignIns"].as_array().unwrap();
+    assert_eq!(sign_ins.len(), 2);
+    let sign_in = &sign_ins[0];
+    for (field, expected) in [
+        ("id", sign_in::SIGN_IN_ID),
+        ("runnerId", RUNNER_ID),
+        ("runnerName", "build-1"),
+        ("owner", "member"),
+        ("custody", "facilitated"),
+        ("audience", "owner_runs"),
+        ("state", "needs_attention"),
+        ("reason", "expired"),
+        ("runnerState", "refused"),
+        ("nextAction", "reconnect"),
+    ] {
+        assert_eq!(sign_in[field], expected, "{field}");
+    }
+    assert_eq!(sign_ins[1]["id"], OTHER_SIGN_IN_ID);
+    assert_eq!(sign_ins[1]["removal"]["state"], "pending");
+    assert_eq!(sign_ins[1]["runnerState"], "not_delivered");
+    assert_eq!(sign_ins[1]["nextAction"], "wait_for_runner");
+    let human = stdout(&run_grant(&server, &credential, &["list"]));
+    for line in [
+        format!("runner: build-1 ({RUNNER_ID})"),
+        format!("runner: build-2 ({ENDED_RUNNER_ID})"),
+        "owner: member".to_owned(),
+        "custody: facilitated".to_owned(),
+        "audience: owner_runs".to_owned(),
+        "state: needs_attention".to_owned(),
+        "reason: expired".to_owned(),
+        "runner state: refused".to_owned(),
+        "useful account credential reconnect claude_code --runner build-1".to_owned(),
+        "removal: pending".to_owned(),
+    ] {
+        assert!(human.contains(&line), "missing {line} in {human}");
+    }
+    assert!(!human.contains(CONFIRMED_SIGN_IN_ID), "{human}");
+    assert!(
+        !human.contains("connect claude_code --runner RUNNER"),
+        "{human}"
+    );
+    let empty = json_output(&run_grant(&server, &credential, &["list", "--json"]));
+    assert_eq!(empty["runnerSignIns"], json!([]));
+    assert!(
+        empty["notConnected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry["provider"] == "claude_code" && entry["nextAction"] == "connect"
+            })
+    );
+    let human = stdout(&run_grant(&server, &credential, &["list"]));
+    assert!(human.contains("useful account credential connect claude_code --runner RUNNER"));
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            LIST_FIRST_PAGE,
+            READ_SERVED,
+            LIST_SECRETS,
+            LIST_SIGN_INS,
+            READ_ORGANIZATION,
+        ]
+        .repeat(4)
+    );
+}
+
+#[test]
+fn show_resolves_one_sign_in_by_id_or_runner_and_explains_other_selections() {
+    let sign_in = sign_in_record();
+    let mut other = sign_in_record();
+    other["id"] = json!(OTHER_SIGN_IN_ID);
+    other["runnerId"] = json!(ENDED_RUNNER_ID);
+    other["runnerName"] = json!("build-2");
+    let mut historical = ended_sign_in(sign_in.clone(), "confirmed");
+    historical["id"] = json!(CONFIRMED_SIGN_IN_ID);
+    let both = sign_in_page(&[historical.clone(), sign_in.clone(), other.clone()]);
+    let mut elsewhere = ended_sign_in(other, "confirmed");
+    elsewhere["id"] = json!("rsi_00000000000000000000000004");
+    let (server, _directory, credential) = prepared(vec![
+        polled(ended_sign_in(sign_in.clone(), "confirmed")),
+        sign_in_page(&[historical.clone(), sign_in.clone()]),
+        sign_in_page(&[elsewhere, historical, sign_in]),
+        both.clone(),
+        both.clone(),
+        both,
+    ]);
+    let by_id = run_grant(&server, &credential, &["show", sign_in::SIGN_IN_ID]);
+    assert!(by_id.status.success(), "{}", stderr(&by_id));
+    assert!(stdout(&by_id).contains("removal: confirmed"));
+    let named = run_grant(&server, &credential, &["show", "claude_code"]);
+    assert!(named.status.success(), "{}", stderr(&named));
+    assert!(stdout(&named).contains(sign_in::SIGN_IN_ID));
+    // A sign-in ended on another runner is history too, and leaves the name to the current one.
+    let current = run_grant(&server, &credential, &["show", "claude_code", "--json"]);
+    assert!(current.status.success(), "{}", stderr(&current));
+    assert_eq!(json_output(&current)["signIn"]["id"], sign_in::SIGN_IN_ID);
+    let ambiguous = run_grant(&server, &credential, &["show", "claude_code"]);
+    assert_eq!(ambiguous.status.code(), Some(2), "{}", stderr(&ambiguous));
+    for (id, runner) in [
+        (sign_in::SIGN_IN_ID, "build-1"),
+        (OTHER_SIGN_IN_ID, "build-2"),
+    ] {
+        assert!(
+            stderr(&ambiguous)
+                .lines()
+                .any(|line| line.contains(id) && line.contains(runner))
+        );
+    }
+    let selected = run_grant(
+        &server,
+        &credential,
+        &["show", "claude_code", "--runner", "build-1"],
+    );
+    assert!(selected.status.success(), "{}", stderr(&selected));
+    assert!(stdout(&selected).contains(sign_in::SIGN_IN_ID));
+    assert!(!stdout(&selected).contains(OTHER_SIGN_IN_ID));
+    assert!(!stdout(&selected).contains(CONFIRMED_SIGN_IN_ID));
+    let missing = run_grant(
+        &server,
+        &credential,
+        &["show", "claude_code", "--runner", "build-3"],
+    );
+    assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("useful account credential connect claude_code --runner build-3")
+    );
+    for (command, target) in [
+        ("show", sign_in::SIGN_IN_ID),
+        ("reconnect", "codex"),
+        ("disconnect", "github"),
+    ] {
+        let refused = run_grant(
             &server,
             &credential,
-            &home,
-            Some(&claude),
-            Place::Desktop,
-            &["claude_code", "--token-file", path],
-            input,
+            &[command, target, "--runner", "build-1"],
         );
-
-        assert_eq!(output.status.code(), Some(0), "{path}: {}", stderr(&output));
-        assert!(stdout(&output).contains(NATIVE_GRANT_ID));
-        assert_eq!(claude.recorded("arguments"), None, "{path}");
-        let requests = server.finish();
-        assert_eq!(
-            request_lines(&requests),
-            [LIST_MEMBERSHIPS, LIST_NATIVE, IMPORT_GRANT]
-        );
-        assert_imported(&requests[2], ORGANIZATION_ID, CLAUDE_CODE);
+        assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
     }
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            READ_SIGN_IN,
+            LIST_SIGN_INS,
+            LIST_SIGN_INS,
+            LIST_SIGN_INS,
+            LIST_SIGN_INS,
+            LIST_SIGN_INS
+        ]
+    );
 }
 
 #[test]
-fn reconnect_claude_code_takes_a_token_file_and_without_one_starts_no_sign_in() {
-    let directory = tempfile::tempdir().unwrap();
-    let token = private_file(
-        directory.path(),
-        "token",
-        format!("{CLAUDE_TOKEN}\n").as_bytes(),
+fn authorization_refuses_runner_sign_ins_before_any_write() {
+    let (server, _directory, credential) = prepared(vec![]);
+    for (command, target) in [
+        ("authorize", "claude_code"),
+        ("authorize", sign_in::SIGN_IN_ID),
+        ("deauthorize", sign_in::SIGN_IN_ID),
+    ] {
+        let output = run_grant(
+            &server,
+            &credential,
+            &[command, target, "--runner", "build-1", "--yes"],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains("sign-in belongs to its runner"));
+    }
+    assert!(server.finish().is_empty());
+
+    let (server, _directory, credential) =
+        prepared(vec![one(&claude_grant(NATIVE_GRANT_ID, "active"))]);
+    let output = run_grant(
+        &server,
+        &credential,
+        &["authorize", NATIVE_GRANT_ID, "--runner", "build-1", "--yes"],
     );
-    let token = token.to_str().unwrap();
-    let held = || one(&claude_grant(NATIVE_GRANT_ID, "active"));
-    let (server, _directory, credential) = prepared(vec![
-        held(),
-        stored(CLAUDE_CODE, "200 OK", 3),
-        held(),
-        held(),
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("sign-in belongs to its runner"));
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with(&format!(
+        "GET /api/v2/me/provider-credentials/{NATIVE_GRANT_ID}?"
+    )));
+}
+
+#[test]
+fn reconnect_claude_code_by_runner_uses_that_sign_in() {
+    let original = sign_in_record();
+    let mut renewed = original.clone();
+    renewed["generation"] = json!(2);
+    let mut other = original.clone();
+    other["id"] = json!(OTHER_SIGN_IN_ID);
+    other["runnerId"] = json!(ENDED_RUNNER_ID);
+    other["runnerName"] = json!("build-2");
+    let mut responses = vec![sign_in_page(&[other, original])];
+    responses.extend(completed_sign_in("claudeai", false, renewed));
+    let (server, _directory, credential) = prepared(responses);
+    let opener = Opener::new(0);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Desktop,
+        &[
+            "account",
+            "credential",
+            "reconnect",
+            "claude_code",
+            "--runner",
+            "build-1",
+            "--json",
+        ],
+        Input::Piped(sign_in::CODE.as_bytes()),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let events = events(&output);
+    assert_eq!(events.last().unwrap()["signIn"]["generation"], 2);
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_SIGN_INS,
+            START_SIGN_IN,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN
+        ]
+    );
+    assert_eq!(request_body(&requests[1])["runnerId"], RUNNER_ID);
+}
+
+// SC-SIGNIN-4
+#[test]
+fn a_member_connects_lists_and_disconnects_a_sign_in_then_sees_its_confirmed_removal() {
+    let sign_in = sign_in_record();
+    let mut responses = vec![only_acme(), acme_runners_with_build_1(), sign_in_page(&[])];
+    responses.extend(completed_sign_in("claudeai", false, sign_in.clone()));
+    responses.extend([
+        page(&[], None),
+        predating_served(),
+        nothing_held(),
+        sign_in_page(std::slice::from_ref(&sign_in)),
+        sign_in_page(std::slice::from_ref(&sign_in)),
+        deleted(),
+        polled(ended_sign_in(sign_in.clone(), "pending")),
+        polled(ended_sign_in(sign_in, "confirmed")),
     ]);
-    let claude = FakeProgram::claude();
+    let (server, _directory, credential) = prepared(responses);
+    let opener = Opener::new(0);
+    let connected = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Desktop,
+        &[GRANT_CREATE, &["claude_code", "--runner", "build-1"]].concat(),
+        Input::Piped(sign_in::CODE.as_bytes()),
+    );
+    assert!(connected.status.success(), "{}", stderr(&connected));
+    let listed = run_grant(&server, &credential, &["list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert_eq!(
+        json_output(&listed)["runnerSignIns"][0]["id"],
+        sign_in::SIGN_IN_ID
+    );
+    let disconnected = run_grant(
+        &server,
+        &credential,
+        &["disconnect", "claude_code", "--yes"],
+    );
+    assert!(disconnected.status.success(), "{}", stderr(&disconnected));
+    assert!(stdout(&disconnected).contains("removal: pending"));
+    assert!(stderr(&disconnected).contains("runner signs out and removes the sign-in"));
+    let shown = run_grant(
+        &server,
+        &credential,
+        &["show", sign_in::SIGN_IN_ID, "--json"],
+    );
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    assert_eq!(
+        json_output(&shown)["signIn"]["removal"]["state"],
+        "confirmed"
+    );
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests[11..]),
+        [LIST_SIGN_INS, END_SIGN_IN, READ_SIGN_IN, READ_SIGN_IN]
+    );
+    assert!(!header_value(&requests[12], "idempotency-key").is_empty());
+}
+
+#[test]
+fn connect_claude_code_signs_in_on_a_runner_without_running_claude_locally() {
+    use ring::{agreement, rand};
+
+    let private =
+        agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rand::SystemRandom::new())
+            .unwrap();
+    let public = private.compute_public_key().unwrap();
+    let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+    awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+    awaiting["runnerPublicKey"] = json!(encoded(public.as_ref()));
+    let mut submitted = awaiting.clone();
+    submitted["state"] = json!("code_submitted");
+    let mut completed = sign_in_session("completed", "claudeai", false);
+    completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+    let (server, _directory, credential) = prepared(vec![
+        only_acme(),
+        acme_runners_with_build_1(),
+        sign_in_page(&[]),
+        sign_in_mutation(
+            "201 Created",
+            sign_in_session("starting", "claudeai", false),
+        ),
+        polled(awaiting),
+        sign_in_mutation("200 OK", submitted),
+        polled(completed),
+        polled(sign_in_record()),
+    ]);
+
     let home = AmbientHome::new();
-    let stored = run_reconnect(
+    let opener = Opener::new(0);
+    let claude = FakeProgram::claude();
+    let fakes = Fakes {
+        opener: &opener,
+        programs: &[&claude],
+        environment: &[],
+        checkout: None,
+    };
+    let code = format!("{}\n", sign_in::CODE);
+    let output = run_programs(
         &server,
         &credential,
         &home,
-        Some(&claude),
-        &[NATIVE_GRANT_ID, "--token-file", token],
-        Input::Null,
+        fakes,
+        Place::Desktop,
+        &[GRANT_CREATE, &["claude_code", "--runner", "build-1"]].concat(),
+        Input::Piped(code.as_bytes()),
     );
-    assert_eq!(stored.status.code(), Some(0), "{}", stderr(&stored));
-    assert!(stdout(&stored).contains(&format!("credential: {NATIVE_GRANT_ID}")));
 
-    for input in [Input::Null, Input::Typed(b"")] {
-        let refused = run_reconnect(
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_no_secret_output(&output, &[sign_in::CODE]);
+    let shown = stdout(&output);
+    for value in [
+        sign_in::AUTHORIZATION_URL,
+        sign_in::SIGN_IN_ID,
+        "build-1",
+        "facilitated",
+        "owner_runs",
+    ] {
+        assert!(shown.contains(value), "{shown}");
+    }
+    assert_eq!(
+        opener.opened(1),
+        [format!("1 {}", sign_in::AUTHORIZATION_URL)]
+    );
+    assert_eq!(claude.recorded("arguments"), None);
+    let requests = server.finish();
+    let lines = request_lines(&requests);
+    assert_eq!(lines[0], LIST_MEMBERSHIPS);
+    assert_eq!(lines[1], LIST_ACME_RUNNERS);
+    assert_eq!(lines[2], LIST_SIGN_INS);
+    assert_eq!(
+        lines[3..],
+        [
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN
+        ]
+    );
+    assert_eq!(request_body(&requests[3])["runnerId"], RUNNER_ID);
+    assert_eq!(request_body(&requests[3])["provider"], "claude_code");
+    assert_eq!(request_body(&requests[3])["method"], "claudeai");
+    assert!(!header_value(&requests[3], "idempotency-key").is_empty());
+    let body = request_body(&requests[5]);
+    let sealed = body["sealedCode"].as_str().unwrap();
+    assert!(!sealed.contains(sign_in::CODE));
+    let sealed =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sealed).unwrap();
+    let opened = sign_in::open_code(private, public.as_ref(), sign_in::SESSION_ID, sealed);
+    assert_eq!(opened, sign_in::CODE.as_bytes());
+}
+
+#[test]
+fn connect_claude_code_reports_failed_and_expired_sessions() {
+    for (state, outcome) in [("failed", "sign_in_failed"), ("expired", "sign_in_expired")] {
+        let address = "https://anthropic.com.example.test/oauth/authorize";
+        let mut awaiting = sign_in_session("awaiting_code", "console", true);
+        awaiting["authorizationUrl"] = json!(address);
+        awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+        let mut submitted = awaiting.clone();
+        submitted["state"] = json!("code_submitted");
+        let mut terminal = sign_in_session(state, "console", true);
+        if state == "failed" {
+            terminal["failureReason"] = json!("code_rejected");
+        }
+        let (server, _directory, credential) = prepared(vec![
+            sign_in_page(&[]),
+            sign_in_mutation("201 Created", awaiting),
+            sign_in_mutation("200 OK", submitted),
+            polled(terminal),
+        ]);
+
+        let output = run_native(
             &server,
             &credential,
-            &home,
-            Some(&claude),
-            &[NATIVE_GRANT_ID],
-            input,
+            &AmbientHome::new(),
+            None,
+            Place::Desktop,
+            &[
+                "claude_code",
+                "--runner",
+                RUNNER_ID,
+                "--console",
+                "--sso",
+                "--json",
+            ],
+            Input::Piped(sign_in::CODE.as_bytes()),
         );
-        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
-        let text = stderr(&refused);
-        assert!(
-            text.contains(&format!(
-                "{} --token-file -",
-                reconnect_line(NATIVE_GRANT_ID)
-            )),
-            "{text}"
+
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let events = events(&output);
+        assert_eq!(events[0]["authorizationUrl"], address);
+        assert_eq!(events[0]["opened"], false);
+        assert_eq!(events[1]["outcome"], outcome);
+        if state == "failed" {
+            assert_eq!(events[1]["reason"], "code_rejected");
+        }
+        let requests = server.finish();
+        assert_eq!(
+            request_lines(&requests)[1..],
+            [START_SIGN_IN, SIGN_IN_CODE, READ_SIGN_IN_SESSION]
         );
-        assert_eq!(claude.recorded("arguments"), None);
+        assert_eq!(request_body(&requests[1])["method"], "console");
+        assert_eq!(request_body(&requests[1])["sso"], true);
     }
+}
+
+#[test]
+fn connect_claude_code_reports_a_session_that_ended_before_the_code_was_submitted() {
+    for (state, outcome) in [("expired", "sign_in_expired"), ("failed", "sign_in_failed")] {
+        let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+        awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+        awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+        let mut terminal = sign_in_session(state, "claudeai", false);
+        if state == "failed" {
+            terminal["failureReason"] = json!("sign_in_incomplete");
+        }
+        let (server, _directory, credential) = prepared(vec![
+            sign_in_page(&[]),
+            sign_in_mutation("201 Created", awaiting),
+            problem("409 Conflict", 409, "credential-session-conflict"),
+            polled(terminal),
+        ]);
+
+        let output = run_native(
+            &server,
+            &credential,
+            &AmbientHome::new(),
+            None,
+            Place::Headless,
+            &["claude_code", "--runner", RUNNER_ID, "--json"],
+            Input::Piped(sign_in::CODE.as_bytes()),
+        );
+
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let events = events(&output);
+        assert_eq!(events[1]["outcome"], outcome);
+        if state == "failed" {
+            assert_eq!(events[1]["reason"], "sign_in_incomplete");
+        }
+        assert_eq!(
+            request_lines(&server.finish())[1..],
+            [START_SIGN_IN, SIGN_IN_CODE, READ_SIGN_IN_SESSION]
+        );
+    }
+}
+
+#[test]
+fn connect_claude_code_cancels_the_session_if_the_code_is_missing_or_malformed() {
+    for input in [b"".as_slice(), b"malformed code\n"] {
+        let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+        awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+        awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+        let (server, _directory, credential) = prepared(vec![
+            sign_in_page(&[]),
+            sign_in_mutation("201 Created", awaiting),
+            sign_in_mutation("200 OK", sign_in_session("cancelled", "claudeai", false)),
+        ]);
+        let output = run_native(
+            &server,
+            &credential,
+            &AmbientHome::new(),
+            None,
+            Place::Headless,
+            &["claude_code", "--runner", RUNNER_ID, "--json"],
+            Input::Piped(input),
+        );
+
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(events(&output)[1]["outcome"], "code_missing");
+        let requests = server.finish();
+        assert_eq!(
+            request_lines(&requests)[1..],
+            [START_SIGN_IN, CANCEL_SIGN_IN]
+        );
+        assert!(!header_value(&requests[2], "idempotency-key").is_empty());
+    }
+}
+
+#[test]
+fn connect_claude_code_restores_terminal_echo_and_cancels_on_interrupt() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::termios::{LocalModes, tcgetattr};
+
+    let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+    awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+    awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+    let (server, _directory, credential) = prepared(vec![
+        sign_in_page(&[]),
+        sign_in_mutation("201 Created", awaiting),
+        sign_in_mutation("200 OK", sign_in_session("cancelled", "claudeai", false)),
+    ]);
+    let pty = open_test_pty(None).unwrap();
+    let original = tcgetattr(&pty.master).unwrap();
+    let opener = Opener::new(0);
+    let mut child = create_command(
+        &server,
+        &credential,
+        &opener,
+        Place::Headless,
+        &["claude_code", "--runner", RUNNER_ID, "--json"],
+    )
+    .stdin(Stdio::from(pty.slave))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn_buffered()
+    .unwrap();
+    let echoes = || {
+        tcgetattr(&pty.master)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO)
+    };
+    poll_until("the code prompt disabling echo", echoes, |echo| !*echo);
+    kill_process(
+        Pid::from_raw(child.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+    poll_until(
+        "the interrupted sign-in exiting",
+        || child.try_wait().unwrap(),
+        Option::is_some,
+    );
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(130), "{}", stderr(&output));
+    assert_eq!(
+        tcgetattr(&pty.master).unwrap().local_modes,
+        original.local_modes
+    );
+    assert_eq!(events(&output)[1]["outcome"], "interrupted");
+    assert_eq!(
+        request_lines(&server.finish())[1..],
+        [START_SIGN_IN, CANCEL_SIGN_IN]
+    );
+}
+
+#[test]
+fn connect_claude_code_requires_a_runner_and_token_file_is_unknown() {
+    let (server, _directory, credential) = prepared(vec![]);
+    for (args, option) in [
+        (&["connect", "claude_code"][..], "--runner"),
+        (&["connect", "github", "--runner", "build-1"], "--runner"),
+        (&["connect", "github", "--console"], "--console"),
+        (&["connect", "github", "--sso"], "--sso"),
+        (
+            &["connect", "claude_code", "--token-file", "-"],
+            "--token-file",
+        ),
+        (
+            &["reconnect", NATIVE_GRANT_ID, "--token-file", "-"],
+            "--token-file",
+        ),
+    ] {
+        let output = run_grant(&server, &credential, args);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains(option), "{}", stderr(&output));
+    }
+    assert!(server.finish().is_empty());
+}
+
+#[test]
+fn connect_claude_code_refuses_to_replace_a_sign_in() {
+    let (server, _directory, credential) = prepared(vec![
+        acme_runners_with_build_1(),
+        sign_in_page(&[sign_in_record()]),
+    ]);
+    let output = run_grant(
+        &server,
+        &credential,
+        &[
+            "connect",
+            "claude_code",
+            "--runner",
+            "build-1",
+            "--org",
+            ORGANIZATION_ID,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("useful account credential reconnect claude_code --runner build-1")
+    );
+    assert_eq!(
+        request_lines(&server.finish()),
+        [LIST_ACME_RUNNERS, LIST_SIGN_INS]
+    );
+}
+
+#[test]
+fn reconnect_renews_the_named_sign_in_on_its_runner() {
+    let mut before = sign_in_record();
+    before["state"] = json!("needs_attention");
+    before["reason"] = json!("expired");
+    let mut after = sign_in_record();
+    after["generation"] = json!(2);
+    let (server, _directory, credential) = prepared(
+        [
+            vec![polled(before)],
+            completed_sign_in("console", true, after).to_vec(),
+        ]
+        .concat(),
+    );
+    let opener = Opener::new(0);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Headless,
+        &[
+            GRANT_RECONNECT,
+            &[sign_in::SIGN_IN_ID, "--console", "--sso", "--json"],
+        ]
+        .concat(),
+        Input::Piped(sign_in::CODE.as_bytes()),
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let events = events(&output);
+    assert_eq!(events[1]["outcome"], "signed_in");
+    assert_eq!(events[1]["signIn"]["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(events[1]["signIn"]["generation"], 2);
     let requests = server.finish();
-    let replace = replace_line(NATIVE_GRANT_ID);
+    assert_member_requests(&requests);
     assert_eq!(
         request_lines(&requests),
-        [READ_NATIVE, replace.as_str(), READ_NATIVE, READ_NATIVE]
+        [
+            READ_SIGN_IN,
+            START_SIGN_IN,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN
+        ]
     );
     assert_eq!(
         request_body(&requests[1]),
-        serde_json::json!({
-            "recordSchemaVersion": 1,
-            "material": encoded(CLAUDE_TOKEN.as_bytes())
-        })
+        json!({"runnerId": RUNNER_ID, "provider": "claude_code", "method": "console", "sso": true}),
     );
+}
+
+#[test]
+fn reconnect_refuses_an_ended_sign_in_and_names_a_new_connection() {
+    let mut ended = sign_in_record();
+    ended["state"] = json!("revoked");
+    ended["endedAt"] = json!("2026-12-04T01:01:00Z");
+    ended["removal"] = json!({"state": "confirmed", "confirmedAt": "2026-12-04T01:02:00Z"});
+    let (server, _directory, credential) = prepared(vec![polled(ended)]);
+    let output = run_grant(&server, &credential, &["reconnect", sign_in::SIGN_IN_ID]);
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("useful account credential connect claude_code --runner"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(request_lines(&server.finish()), [READ_SIGN_IN]);
+}
+
+#[test]
+fn reconnect_rejects_a_completed_session_with_a_different_sign_in_id() {
+    let mut different = sign_in_record();
+    different["id"] = json!("rsi_00000000000000000000000003");
+    let [started, submitted, completed, _] = completed_sign_in("claudeai", false, different);
+    let (server, _directory, credential) = prepared(vec![
+        polled(sign_in_record()),
+        started,
+        submitted,
+        completed,
+    ]);
+    let opener = Opener::new(0);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Headless,
+        &[GRANT_RECONNECT, &[sign_in::SIGN_IN_ID, "--json"]].concat(),
+        Input::Piped(sign_in::CODE.as_bytes()),
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(events(&output)[1]["outcome"], "invalid_response");
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            READ_SIGN_IN,
+            START_SIGN_IN,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION
+        ],
+    );
+}
+
+#[test]
+fn reconnect_of_a_stored_claude_code_token_names_runner_sign_in() {
+    let (server, _directory, credential) =
+        prepared(vec![one(&claude_grant(NATIVE_GRANT_ID, "active"))]);
+    let output = run_grant(&server, &credential, &["reconnect", NATIVE_GRANT_ID]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("useful account credential connect claude_code --runner RUNNER")
+    );
+    assert_eq!(request_lines(&server.finish()), [READ_NATIVE]);
 }
 
 // `useful account credential connect` with no provider: every provider the member lacks, one after
@@ -7569,7 +8288,7 @@ fn create_all_signs_in_to_each_provider_the_member_lacks_in_order() {
 
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(0),
         "{args:?}: {}",
         stderr(&output)
     );
@@ -7587,7 +8306,7 @@ fn create_all_signs_in_to_each_provider_the_member_lacks_in_order() {
     for fact in [
         "gitlab.com: created",
         "linear: created",
-        "claude_code: failed",
+        "claude_code: runner_required",
         "codex: created",
     ] {
         assert!(text.contains(fact), "{args:?}: {fact}: {text}");
@@ -7657,15 +8376,13 @@ fn a_sign_in_that_fails_is_reported_and_the_ones_after_it_still_run() {
             "consent_required",
             "consent_result",
             "import_result",
-            "import_result",
             "summary"
         ]
     );
     assert_eq!(events[1]["credential"]["provider"], "gitlab.com");
     assert_eq!(events[3]["outcome"], "failed");
     assert_eq!(events[3]["reason"], "consent_denied");
-    assert_eq!(events[4]["outcome"], "provider_login_failed");
-    assert_eq!(events[5]["credential"]["provider"], "codex");
+    assert_eq!(events[4]["credential"]["provider"], "codex");
     assert_eq!(claude.recorded("arguments"), None);
     assert_eq!(
         summary(&events),
@@ -7674,7 +8391,7 @@ fn a_sign_in_that_fails_is_reported_and_the_ones_after_it_still_run() {
             outcomes(&[
                 ("gitlab.com", "created"),
                 ("linear", "failed"),
-                ("claude_code", "failed"),
+                ("claude_code", "runner_required"),
                 ("codex", "created")
             ])
         )
@@ -7750,7 +8467,10 @@ fn a_signal_that_ends_the_codex_sign_in_stops_the_command_with_its_status() {
         );
         assert_eq!(
             summary(&events(&output)),
-            (outcome.to_owned(), outcomes(&[("codex", outcome)])),
+            (
+                outcome.to_owned(),
+                outcomes(&[("claude_code", "runner_required"), ("codex", outcome)])
+            ),
             "{then}"
         );
         assert_eq!(claude.recorded("arguments"), None, "{then}");
@@ -7788,7 +8508,8 @@ fn a_provider_the_deployment_does_not_serve_is_reported_and_passed_over_without_
             "completed".to_owned(),
             outcomes(&[
                 ("gitlab.com", "provider_unavailable"),
-                ("linear", "created")
+                ("linear", "created"),
+                ("claude_code", "runner_required")
             ])
         )
     );
@@ -7878,46 +8599,47 @@ fn a_coding_agent_the_deployment_does_not_serve_is_passed_over_before_its_sign_i
     assert_eq!(codex.recorded("arguments"), None);
     assert_eq!(request_lines(&server.finish()), [READ_SERVED]);
 
-    // Without a provider, it is passed over and the coding agent the deployment serves is
-    // signed in to.
-    let (server, _directory, credential) = prepared(vec![
-        holding(&["github", "gitlab.com", "linear"], false),
-        serving(&["github", "gitlab.com", "linear", "codex"]),
-        only_acme(),
-        stored(CODEX, "201 Created", 1),
-    ]);
+    // The selection passes over Codex when this deployment does not serve it.
+    let (server, _directory, credential) = prepared(
+        [
+            vec![
+                holding(&["github", "linear"], false),
+                serving(&["github", "gitlab.com", "linear", "claude_code"]),
+            ],
+            approved("gitlab.com").to_vec(),
+        ]
+        .concat(),
+    );
     let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let claude = FakeProgram::claude();
     let output = run_every(
         &server,
         &credential,
         &opener,
-        &[&codex, &claude],
+        &[&codex],
         &["--all", "--json"],
     );
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let events = events(&output);
-    assert_eq!(
-        import_outcomes(&events),
-        ["provider_unavailable", "imported"]
-    );
+    assert_eq!(import_outcomes(&events), ["provider_unavailable"]);
     assert_eq!(
         summary(&events).1,
         outcomes(&[
-            ("claude_code", "provider_unavailable"),
-            ("codex", "created")
+            ("gitlab.com", "created"),
+            ("claude_code", "runner_required"),
+            ("codex", "provider_unavailable"),
         ])
     );
-    assert_eq!(claude.recorded("arguments"), None);
-    assert_eq!(codex.recorded("arguments").unwrap(), "login\n");
-    let requests = server.finish();
+    assert_eq!(codex.recorded("arguments"), None);
     assert_eq!(
-        request_lines(&requests),
-        [LIST_EVERY_KIND, READ_SERVED, LIST_MEMBERSHIPS, IMPORT_GRANT]
+        request_lines(&server.finish()),
+        [
+            LIST_EVERY_KIND,
+            READ_SERVED,
+            START_CONSENT,
+            poll_line().as_str()
+        ]
     );
-    assert_imported(&requests[3], ORGANIZATION_ID, CODEX);
 }
 
 #[test]
@@ -7966,14 +8688,14 @@ fn a_deployment_that_predates_the_served_providers_read_is_signed_in_to_as_befor
         &["--all", "--json"],
     );
 
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let events = events(&output);
-    assert_eq!(import_outcomes(&events)[0], "provider_login_failed");
+    assert_eq!(import_outcomes(&events), ["imported"]);
     assert_eq!(
         summary(&events),
         (
-            "failed".to_owned(),
-            outcomes(&[("claude_code", "failed"), ("codex", "created")])
+            "completed".to_owned(),
+            outcomes(&[("claude_code", "runner_required"), ("codex", "created")])
         )
     );
     assert_eq!(claude.recorded("arguments"), None);
@@ -8031,10 +8753,11 @@ fn create_without_a_provider_consents_to_each_other_oauth_provider_served_after_
             "{held:?}: {}",
             stderr(&output)
         );
-        let created: Vec<_> = consents
+        let mut created: Vec<_> = consents
             .iter()
             .map(|provider| (*provider, "created"))
             .collect();
+        created.push(("claude_code", "runner_required"));
         assert_eq!(
             summary(&events(&output)),
             ("completed".to_owned(), outcomes(&created)),
@@ -8179,7 +8902,7 @@ fn a_summary_with_codex_missing_names_installing_it_before_running_the_command_a
     let text = stdout(&output);
     let report = summary_report(&text, "claude_code");
     assert!(report[0].starts_with('✗'), "{text}");
-    assert!(report.contains(&"claude_code: failed"), "{text}");
+    assert!(report.contains(&"claude_code: runner_required"), "{text}");
     assert!(report.contains(&"codex: failed"), "{text}");
     let remedies = remedies(&report);
     assert!(
@@ -8191,7 +8914,7 @@ fn a_summary_with_codex_missing_names_installing_it_before_running_the_command_a
         "{text}"
     );
     for command in [
-        "useful account credential connect claude_code --token-file -",
+        "useful account credential connect claude_code --runner RUNNER",
         "useful account credential connect codex --from-file PATH",
         "useful account credential connect --all",
     ] {
@@ -8207,7 +8930,7 @@ fn a_summary_with_codex_missing_names_installing_it_before_running_the_command_a
 }
 
 #[test]
-fn a_member_who_holds_every_provider_is_told_so_after_the_list_and_the_served_read() {
+fn a_member_with_grants_for_every_provider_still_needs_a_runner_for_claude_code() {
     for json in [false, true] {
         let (server, _directory, credential) = prepared(vec![
             holding(&["github", "gitlab.com", "linear"], true),
@@ -8221,13 +8944,24 @@ fn a_member_who_holds_every_provider_is_told_so_after_the_list_and_the_served_re
         };
         let output = run_every(&server, &credential, &opener, &[], args);
 
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         if json {
             let events = events(&output);
             assert_eq!(events.len(), 1);
-            assert_eq!(summary(&events), ("nothing_to_create".to_owned(), vec![]));
+            assert_eq!(
+                summary(&events),
+                (
+                    "failed".to_owned(),
+                    outcomes(&[("claude_code", "runner_required")])
+                )
+            );
         } else {
-            assert!(!output.stdout.is_empty());
+            let shown = stdout(&output);
+            assert!(shown.contains("claude_code: runner_required"), "{shown}");
+            assert!(
+                shown.contains("useful account credential connect claude_code --runner RUNNER"),
+                "{shown}"
+            );
         }
         assert!(opener.opened(0).is_empty());
         assert_eq!(
@@ -8238,7 +8972,7 @@ fn a_member_who_holds_every_provider_is_told_so_after_the_list_and_the_served_re
 }
 
 #[test]
-fn an_unresolved_organization_passes_over_the_coding_agents_and_the_consents_still_run() {
+fn an_unresolved_organization_passes_over_codex_and_the_consents_still_run() {
     let cases = [
         (
             "several",
@@ -8282,11 +9016,7 @@ fn an_unresolved_organization_passes_over_the_coding_agents_and_the_consents_sti
                     .filter(|event| event["event"] == "import_result")
                     .map(|event| event["outcome"].as_str().unwrap())
                     .collect();
-                assert_eq!(
-                    passed_over,
-                    ["organization_required", "organization_required"],
-                    "{case}"
-                );
+                assert_eq!(passed_over, ["organization_required"], "{case}");
                 assert_eq!(
                     summary(&events),
                     (
@@ -8295,7 +9025,7 @@ fn an_unresolved_organization_passes_over_the_coding_agents_and_the_consents_sti
                             ("github", "created"),
                             ("gitlab.com", "created"),
                             ("linear", "created"),
-                            ("claude_code", "organization_required"),
+                            ("claude_code", "runner_required"),
                             ("codex", "organization_required")
                         ])
                     ),
@@ -8341,7 +9071,7 @@ fn an_unresolved_organization_passes_over_the_coding_agents_and_the_consents_sti
             (
                 "failed".to_owned(),
                 outcomes(&[
-                    ("claude_code", "organization_required"),
+                    ("claude_code", "runner_required"),
                     ("codex", "organization_required")
                 ])
             ),
@@ -8388,7 +9118,10 @@ fn a_coding_agent_held_only_in_another_organization_is_selected_for_the_one_name
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         summary(&events(&output)),
-        ("completed".to_owned(), outcomes(&[("codex", "created")]))
+        (
+            "completed".to_owned(),
+            outcomes(&[("claude_code", "runner_required"), ("codex", "created")])
+        )
     );
     assert_eq!(codex.recorded("arguments").unwrap(), "login\n");
     assert_eq!(claude.recorded("arguments"), None);
@@ -8407,11 +9140,9 @@ fn an_option_that_needs_a_provider_or_all_with_one_exits_2_before_any_request() 
     let login = login.to_str().unwrap();
     // A file is one coding agent's login, so it needs `PROVIDER`; each other selector is refused
     // beside it, since a bare `create` is refused whatever else it is given.
-    let cases: [&[&str]; 6] = [
+    let cases: [&[&str]; 4] = [
         &["--all", "--from-file", login],
-        &["--all", "--token-file", login],
         &["--workflow", "workflow.yaml", "--from-file", login],
-        &["--workflow", "workflow.yaml", "--token-file", login],
         &["--all", "linear"],
         &["codex", "--all"],
     ];
@@ -8458,7 +9189,7 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
         if args[0] == "claude_code" {
             let shown = stderr(&output);
             assert!(
-                shown.contains("useful account credential connect claude_code --token-file -"),
+                shown.contains("useful account credential connect claude_code --runner RUNNER"),
                 "{shown}"
             );
         }
@@ -8484,7 +9215,7 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         summary(&events(&output)).1,
-        outcomes(&[("linear", "started")])
+        outcomes(&[("linear", "started"), ("claude_code", "runner_required")])
     );
     assert_eq!(
         request_lines(&server.finish()),
@@ -8508,7 +9239,7 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         summary(&events(&output)).1,
-        outcomes(&[("linear", "created")])
+        outcomes(&[("linear", "created"), ("claude_code", "runner_required")])
     );
     assert_eq!(codex.recorded("arguments"), None);
     assert_eq!(claude.recorded("arguments"), None);
@@ -8819,13 +9550,8 @@ fn origins(text: &str) -> serde_json::Value {
 fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
     let tree = Tree::linear_and_claude_code(true);
     let git = Git::new();
-    let (server, _directory, credential) = prepared(
-        [
-            vec![nothing_held(), serving_every(), only_acme()],
-            approved("linear").to_vec(),
-        ]
-        .concat(),
-    );
+    let (server, _directory, credential) =
+        prepared([vec![nothing_held()], approved("linear").to_vec()].concat());
     let opener = Opener::new(0);
     let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
     let claude = FakeProgram::claude();
@@ -8838,7 +9564,7 @@ fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
         &["--workflow", "root.yaml"],
     );
 
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(opener.opened(1), [format!("1 {}", consent_url("linear"))]);
     assert_eq!(claude.recorded("arguments"), None);
     assert_eq!(codex.recorded("arguments"), None);
@@ -8849,50 +9575,34 @@ fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
         "LINEAR_API_KEY",
         "BUILDKITE_API_TOKEN",
         "linear: created",
-        "claude_code: failed",
-        "useful account credential connect claude_code --token-file -",
+        "claude_code: runner_required",
+        "useful account credential connect claude_code --runner RUNNER",
     ] {
         assert!(text.contains(fact), "{fact}: {text}");
     }
     for absent in ["github:", "gitlab.com:", "codex:"] {
         assert!(!text.contains(absent), "{absent}: {text}");
     }
-    // Git is asked for the repository's root and its `origin` remote, then, since no option
-    // names the organization of the Claude Code grant, for the checkout's remotes, which name
-    // none here, so the only membership does; nothing else.
+    // Deriving the workflow requirements uses the checkout, without resolving a credential organization.
     assert_eq!(
         git.invocations(),
-        [
-            "rev-parse --show-toplevel",
-            "remote get-url origin",
-            "remote -v"
-        ]
+        ["rev-parse --show-toplevel", "remote get-url origin"]
     );
     let requests = server.finish();
     assert_member_requests(&requests);
     let poll = poll_line();
     assert_eq!(
         request_lines(&requests),
-        [
-            LIST_EVERY_KIND,
-            READ_SERVED,
-            LIST_MEMBERSHIPS,
-            START_CONSENT,
-            poll.as_str()
-        ]
+        [LIST_EVERY_KIND, START_CONSENT, poll.as_str()]
     );
-    assert_eq!(start_body(&requests[3]), "linear");
+    assert_eq!(start_body(&requests[1]), "linear");
 }
 
 #[test]
 fn a_held_provider_is_passed_over_and_json_carries_the_plan_before_the_sign_ins() {
     let tree = Tree::linear_and_claude_code(true);
     let git = Git::new();
-    let (server, _directory, credential) = prepared(vec![
-        holding(&["linear"], false),
-        serving_every(),
-        only_acme(),
-    ]);
+    let (server, _directory, credential) = prepared(vec![holding(&["linear"], false)]);
     let opener = Opener::new(0);
     let claude = FakeProgram::claude();
     let output = run_in(
@@ -8913,7 +9623,7 @@ fn a_held_provider_is_passed_over_and_json_carries_the_plan_before_the_sign_ins(
         serde_json::json!(["child.yaml", "root.yaml"])
     );
     assert_eq!(
-        planned(plan, "selected"),
+        planned(plan, "runnerRequired"),
         [("claude_code".to_owned(), origins(CLAUDE_CODE_ORIGINS))]
     );
     assert_eq!(
@@ -8930,18 +9640,16 @@ fn a_held_provider_is_passed_over_and_json_carries_the_plan_before_the_sign_ins(
             {"declaration": "repository", "name": "origin"}
         ])
     );
-    assert_eq!(events[1]["event"], "import_result");
-    assert_eq!(events[1]["outcome"], "provider_login_failed");
     assert_eq!(
         summary(&events),
-        ("failed".to_owned(), outcomes(&[("claude_code", "failed")]))
+        (
+            "failed".to_owned(),
+            outcomes(&[("claude_code", "runner_required")])
+        )
     );
     assert!(opener.opened(0).is_empty());
     assert_eq!(claude.recorded("arguments"), None);
-    assert_eq!(
-        request_lines(&server.finish()),
-        [LIST_EVERY_KIND, READ_SERVED, LIST_MEMBERSHIPS]
-    );
+    assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
 }
 
 // The Claude Code grant `id` in Acme, authorized for a runner that reported it delivered at its
@@ -8972,12 +9680,7 @@ fn create_workflow_passes_over_each_grant_that_needs_reconnecting_naming_its_rec
     let git = Git::new();
     let opener = Opener::new(0);
     let claude = FakeProgram::claude();
-    let (server, _directory, credential) = prepared(vec![
-        needing_reconnect(),
-        serving_every(),
-        needing_reconnect(),
-        serving_every(),
-    ]);
+    let (server, _directory, credential) = prepared(vec![needing_reconnect(), needing_reconnect()]);
     let json = run_in(
         &server,
         &credential,
@@ -8995,7 +9698,7 @@ fn create_workflow_passes_over_each_grant_that_needs_reconnecting_naming_its_rec
         &["--workflow", "root.yaml"],
     );
 
-    // Both are passed over: the plan names them as needing reconnecting, and no sign-in starts.
+    // Linear needs reconnecting and Claude Code needs a runner, so no sign-in starts.
     assert_eq!(json.status.code(), Some(1), "{}", stderr(&json));
     let events = events(&json);
     let plan = &events[0];
@@ -9004,10 +9707,7 @@ fn create_workflow_passes_over_each_grant_that_needs_reconnecting_naming_its_rec
     assert!(providers_of(plan, "held").is_empty(), "{plan}");
     assert_eq!(
         planned(plan, "reconnect"),
-        [
-            ("linear".to_owned(), origins(LINEAR_ORIGINS)),
-            ("claude_code".to_owned(), origins(CLAUDE_CODE_ORIGINS))
-        ]
+        [("linear".to_owned(), origins(LINEAR_ORIGINS))]
     );
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(
@@ -9016,66 +9716,20 @@ fn create_workflow_passes_over_each_grant_that_needs_reconnecting_naming_its_rec
             "failed".to_owned(),
             outcomes(&[
                 ("linear", "needs_attention"),
-                ("claude_code", "needs_attention")
+                ("claude_code", "runner_required")
             ])
         )
     );
     // The report names the command that signs in to each grant again.
     assert_eq!(human.status.code(), Some(1), "{}", stderr(&human));
     let report = stdout(&human);
-    for grant in [OAUTH_GRANT_ID, NATIVE_GRANT_ID] {
-        assert!(report.contains(&reconnect_line(grant)), "{report}");
-    }
+    assert!(report.contains(&reconnect_line(OAUTH_GRANT_ID)), "{report}");
+    assert!(report.contains("claude_code: runner_required"), "{report}");
     assert_eq!(claude.recorded("arguments"), None);
     assert!(opener.opened(0).is_empty());
     assert_eq!(
         request_lines(&server.finish()),
-        [LIST_EVERY_KIND, READ_SERVED, LIST_EVERY_KIND, READ_SERVED]
-    );
-}
-
-// A login that reaches its runner through the personal pool alone is judged by what that runner
-// reported, as one the runner is authorized for itself is.
-#[test]
-fn create_workflow_passes_over_a_login_refused_on_a_runner_its_pool_reaches() {
-    let tree = Tree::linear_and_claude_code(true);
-    let git = Git::new();
-    let opener = Opener::new(0);
-    let claude = FakeProgram::claude();
-    let mut grant = claude_grant_refused(NATIVE_GRANT_ID);
-    let direct = grant["authorizations"][0].clone();
-    let mut pool = pool_authorization("aga_01k0z6r1w8f4jy2m7q9v3x5abf", ORGANIZATION_ID);
-    pool["runners"] = serde_json::json!([{
-        "runnerId": RUNNER_ID,
-        "conflict": false,
-        "delivery": direct["delivery"],
-        "report": direct["report"]
-    }]);
-    grant["authorizations"] = serde_json::json!([pool]);
-    let grants = page(
-        &[oauth_grant(OAUTH_GRANT_ID, "linear", "active"), grant],
-        None,
-    );
-    let (server, _directory, credential) = prepared(vec![grants, serving_every()]);
-    let output = run_in(
-        &server,
-        &credential,
-        &opener,
-        &[&claude],
-        git.in_tree(&tree),
-        &["--workflow", "root.yaml", "--json"],
-    );
-
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    let events = events(&output);
-    let plan = &events[0];
-    assert_eq!(plan["event"], "workflow_requirements", "{events:?}");
-    assert_eq!(providers_of(plan, "held"), ["linear"]);
-    assert_eq!(providers_of(plan, "reconnect"), ["claude_code"]);
-    assert_eq!(claude.recorded("arguments"), None);
-    assert_eq!(
-        request_lines(&server.finish()),
-        [LIST_EVERY_KIND, READ_SERVED]
+        [LIST_EVERY_KIND, LIST_EVERY_KIND]
     );
 }
 
@@ -9084,7 +9738,7 @@ fn create_workflow_on_a_terminal_asks_nothing_and_passes_over_a_grant_that_needs
     let tree = Tree::linear_and_claude_code(true);
     let git = Git::new();
     for json in [true, false] {
-        // The Claude Code grant is healthy, so it is held.
+        // A healthy stored token still leaves Claude Code needing a runner.
         let (server, _directory, credential) = prepared(vec![page(
             &[
                 oauth_grant(OAUTH_GRANT_ID, "linear", "needs_attention"),
@@ -9114,12 +9768,15 @@ fn create_workflow_on_a_terminal_asks_nothing_and_passes_over_a_grant_that_needs
             let plan = &events[0];
             assert_eq!(plan["event"], "workflow_requirements", "{events:?}");
             assert_eq!(providers_of(plan, "reconnect"), ["linear"]);
-            assert_eq!(providers_of(plan, "held"), ["claude_code"]);
+            assert_eq!(providers_of(plan, "runnerRequired"), ["claude_code"]);
             assert_eq!(
                 summary(&events),
                 (
                     "failed".to_owned(),
-                    outcomes(&[("linear", "needs_attention")])
+                    outcomes(&[
+                        ("linear", "needs_attention"),
+                        ("claude_code", "runner_required")
+                    ])
                 )
             );
         } else {
@@ -9136,20 +9793,16 @@ fn create_workflow_on_a_terminal_asks_nothing_and_passes_over_a_grant_that_needs
 fn create_workflow_holds_a_provider_with_a_healthy_grant_beside_one_that_needs_reconnecting() {
     let tree = Tree::linear_and_claude_code(true);
     let git = Git::new();
-    // Linear is held through one working grant and one whose consent lapsed, so it is held;
-    // Claude Code through two grants in Acme that both need reconnecting, so it is passed over.
-    let (server, _directory, credential) = prepared(vec![
-        page(
-            &[
-                oauth_grant(OAUTH_GRANT_ID, "linear", "active"),
-                oauth_grant(LINEAR_GRANT_ID, "linear", "needs_attention"),
-                claude_grant_refused(NATIVE_GRANT_ID),
-                claude_grant_refused(OTHER_NATIVE_GRANT_ID),
-            ],
-            None,
-        ),
-        serving_every(),
-    ]);
+    // Linear has one working grant and one whose consent lapsed. Claude Code still needs a runner.
+    let (server, _directory, credential) = prepared(vec![page(
+        &[
+            oauth_grant(OAUTH_GRANT_ID, "linear", "active"),
+            oauth_grant(LINEAR_GRANT_ID, "linear", "needs_attention"),
+            claude_grant_refused(NATIVE_GRANT_ID),
+            claude_grant_refused(OTHER_NATIVE_GRANT_ID),
+        ],
+        None,
+    )]);
     let opener = Opener::new(0);
     let claude = FakeProgram::claude();
     let output = run_in(
@@ -9164,30 +9817,37 @@ fn create_workflow_holds_a_provider_with_a_healthy_grant_beside_one_that_needs_r
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let events = events(&output);
     let plan = &events[0];
-    assert_eq!(providers_of(plan, "reconnect"), ["claude_code"]);
+    assert_eq!(providers_of(plan, "runnerRequired"), ["claude_code"]);
     assert_eq!(providers_of(plan, "held"), ["linear"]);
     assert_eq!(
         summary(&events),
         (
             "failed".to_owned(),
-            outcomes(&[("claude_code", "needs_attention")])
+            outcomes(&[("claude_code", "runner_required")])
         )
     );
     assert_eq!(claude.recorded("arguments"), None);
     assert!(opener.opened(0).is_empty());
-    assert_eq!(
-        request_lines(&server.finish()),
-        [LIST_EVERY_KIND, READ_SERVED]
-    );
+    assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
 }
 
+// The selection reads a native login as held or as needing reconnecting only for Codex: a stored
+// Claude Code token never holds Claude Code.
 #[test]
 fn create_workflow_counts_an_exhausted_login_as_held() {
-    let tree = Tree::linear_and_claude_code(true);
+    let tree = Tree::new(
+        &[
+            ("root.yaml", ROOT_WORKFLOW),
+            ("child.yaml", CODEX_CHILD_WORKFLOW),
+            ("prompts/system.md", "System prompt."),
+            ("prompts/message.md", "Message."),
+        ],
+        true,
+    );
     let git = Git::new();
     let opener = Opener::new(0);
-    let claude = FakeProgram::claude();
-    let mut exhausted = claude_grant_refused(NATIVE_GRANT_ID);
+    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
+    let mut exhausted = native_grant_in_use();
     exhausted["state"] = "needs_attention".into();
     exhausted["reason"] = "exhausted".into();
     exhausted["authorizations"][0]["report"]["lastUse"] = "exhausted".into();
@@ -9199,16 +9859,16 @@ fn create_workflow_counts_an_exhausted_login_as_held() {
         &server,
         &credential,
         &opener,
-        &[&claude],
+        &[&codex],
         git.in_tree(&tree),
         &["--workflow", "root.yaml", "--json"],
     );
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let events = events(&output);
-    assert_eq!(providers_of(&events[0], "held"), ["linear", "claude_code"]);
+    assert_eq!(providers_of(&events[0], "held"), ["linear", "codex"]);
     assert!(providers_of(&events[0], "reconnect").is_empty());
-    assert_eq!(claude.recorded("arguments"), None);
+    assert_eq!(codex.recorded("arguments"), None);
     assert!(opener.opened(0).is_empty());
     assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
 }
@@ -9239,44 +9899,61 @@ fn create_workflow_runner_passes_over_a_coding_agent_the_runners_host_supplies()
     let grants = || page(&[claude_grant_on_a_signed_in_host()], None);
     let host = |reads: Vec<Vec<u8>>| [reads, approved("linear").to_vec()].concat();
     let poll = poll_line();
-    // The runner, Cloud's answers in order, the requests made, and whether the host supplies
-    // Claude Code. Without `--runner`, or with a runner the grant is not authorized for, the
-    // grant is passed over as needing reconnecting, as ever.
-    type Case<'a> = (Option<&'a str>, Vec<Vec<u8>>, Vec<&'a str>, bool);
-    let cases: [Case; 4] = [
+    let mut failed = sign_in_session("failed", "claudeai", false);
+    failed["runnerId"] = json!(GLOBEX_RUNNER_ID);
+    failed["failureReason"] = json!("program_unavailable");
+    let mut elsewhere = host(vec![grants(), sign_in_page(&[])]);
+    elsewhere.push(sign_in_mutation("201 Created", failed));
+    let cases = [
         (
             Some(RUNNER_ID),
-            host(vec![grants()]),
-            vec![LIST_EVERY_KIND, START_CONSENT, poll.as_str()],
-            true,
+            host(vec![grants(), sign_in_page(&[])]),
+            vec![LIST_EVERY_KIND, LIST_SIGN_INS, START_CONSENT, poll.as_str()],
+            "host",
+            0,
         ),
         (
             None,
-            host(vec![grants(), serving_every()]),
-            vec![LIST_EVERY_KIND, READ_SERVED, START_CONSENT, poll.as_str()],
-            false,
+            host(vec![grants()]),
+            vec![LIST_EVERY_KIND, START_CONSENT, poll.as_str()],
+            "runnerRequired",
+            0,
         ),
         (
             Some(GLOBEX_RUNNER_ID),
-            host(vec![grants(), serving_every()]),
-            vec![LIST_EVERY_KIND, READ_SERVED, START_CONSENT, poll.as_str()],
-            false,
+            elsewhere,
+            vec![
+                LIST_EVERY_KIND,
+                LIST_SIGN_INS,
+                START_CONSENT,
+                poll.as_str(),
+                START_SIGN_IN,
+            ],
+            "selected",
+            1,
         ),
         // A name is looked up among the runners of the member's organizations first.
         (
             Some("build-1"),
-            host(vec![only_acme(), acme_runners_with_build_1(), grants()]),
+            host(vec![
+                only_acme(),
+                acme_runners_with_build_1(),
+                grants(),
+                sign_in_page(&[]),
+            ]),
             vec![
                 LIST_MEMBERSHIPS,
                 LIST_ACME_RUNNERS,
                 LIST_EVERY_KIND,
+                LIST_SIGN_INS,
                 START_CONSENT,
                 poll.as_str(),
             ],
-            true,
+            "host",
+            0,
         ),
     ];
-    for (runner, responses, expected, supplied) in cases {
+    for (runner, responses, expected, plan_state, status) in cases {
         let (server, _directory, credential) = prepared(responses);
         let opener = Opener::new(0);
         let claude = FakeProgram::claude();
@@ -9293,42 +9970,40 @@ fn create_workflow_runner_passes_over_a_coding_agent_the_runners_host_supplies()
 
         assert_eq!(
             output.status.code(),
-            Some(0),
+            Some(status),
             "{runner:?}: {}",
             stderr(&output)
         );
         let events = events(&output);
         let plan = &events[0];
         assert_eq!(plan["event"], "workflow_requirements", "{events:?}");
-        assert_eq!(providers_of(plan, "selected"), ["linear"], "{runner:?}");
         assert!(providers_of(plan, "held").is_empty(), "{plan}");
-        let (host, reconnect) = if supplied {
-            (
-                vec![("claude_code".to_owned(), origins(CLAUDE_CODE_ORIGINS))],
-                vec![],
-            )
-        } else {
-            (
-                vec![],
-                vec![("claude_code".to_owned(), origins(CLAUDE_CODE_ORIGINS))],
-            )
-        };
-        assert_eq!(planned(plan, "host"), host, "{runner:?}");
-        assert_eq!(planned(plan, "reconnect"), reconnect, "{runner:?}");
+        let claude_plan = ("claude_code".to_owned(), origins(CLAUDE_CODE_ORIGINS));
+        assert!(
+            planned(plan, plan_state).contains(&claude_plan),
+            "{runner:?}: {plan}"
+        );
         let mut ended = vec![("linear", "created")];
-        if !supplied {
-            ended.push(("claude_code", "needs_attention"));
-        }
+        let verdict = match plan_state {
+            "host" => "completed",
+            "runnerRequired" => {
+                ended.push(("claude_code", "runner_required"));
+                "completed"
+            }
+            _ => {
+                ended.push(("claude_code", "failed"));
+                "failed"
+            }
+        };
         assert_eq!(
             summary(&events),
-            ("completed".to_owned(), outcomes(&ended)),
+            (verdict.to_owned(), outcomes(&ended)),
             "{runner:?}"
         );
         assert_eq!(claude.recorded("arguments"), None, "{runner:?}");
         let requests = server.finish();
         assert_member_requests(&requests);
         assert_eq!(request_lines(&requests), expected, "{runner:?}");
-        assert_eq!(start_body(&requests[expected.len() - 2]), "linear");
     }
 }
 
@@ -9426,24 +10101,13 @@ fn create_workflow_runner_passes_over_a_coding_agent_an_authorized_key_serves() 
         "{CHILD_WORKFLOW}requires:\n  integrations:\n    claude_code: {{}}\n"
     ));
     // A runner asks for a key only where the workflow declares the coding agent, so the same
-    // steps without the declaration read no key and still sign in.
+    // steps without the declaration read no key and need a runner sign-in.
     let inferring = tree_of(CHILD_WORKFLOW);
     let git = Git::new();
-    let signs_in = (
-        1,
-        &[][..],
-        &["claude_code"][..],
-        &["provider_login_failed"][..],
-    );
-    for (tree, reads_supply, authorized_runner, (status, served, selected, imports)) in [
-        (
-            &declaring,
-            true,
-            RUNNER_ID,
-            (0, &["claude_code"][..], &[][..], &[][..]),
-        ),
-        (&declaring, true, NEW_RUNNER_ID, signs_in),
-        (&inferring, false, RUNNER_ID, signs_in),
+    for (tree, reads_supply, authorized_runner, plan_state) in [
+        (&declaring, true, RUNNER_ID, "served"),
+        (&declaring, true, NEW_RUNNER_ID, "selected"),
+        (&inferring, false, RUNNER_ID, "selected"),
     ] {
         let key = serde_json::json!({
             "id": "itk_01k0z6r1w8f4jy2m7q9v3x5abc",
@@ -9465,65 +10129,74 @@ fn create_workflow_runner_passes_over_a_coding_agent_an_authorized_key_serves() 
                 "createdAt": "2026-11-18T09:05:00Z"
             }]
         });
-        let mut responses = vec![nothing_held(), serving_every(), only_acme()];
+        let mut responses = vec![nothing_held(), sign_in_page(&[])];
+        let mut expected = vec![LIST_EVERY_KIND, LIST_SIGN_INS];
         if reads_supply {
-            responses.extend([page(&[], None), page(&[key], None), page(&[], None)]);
+            responses.extend([
+                only_acme(),
+                page(&[], None),
+                page(&[key], None),
+                page(&[], None),
+            ]);
+            expected.push(LIST_MEMBERSHIPS);
+            expected.extend(RUNNER_SUPPLY_READS);
+        }
+        if plan_state == "selected" {
+            responses.extend(completed_sign_in("claudeai", false, sign_in_record()));
+            expected.extend([
+                START_SIGN_IN,
+                SIGN_IN_CODE,
+                READ_SIGN_IN_SESSION,
+                READ_SIGN_IN,
+            ]);
         }
         let (server, _directory, credential) = prepared(responses);
         let opener = Opener::new(0);
-        let claude = FakeProgram::claude();
-        let output = run_in(
+        let output = run_programs(
             &server,
             &credential,
-            &opener,
-            &[&claude],
-            git.in_tree(tree),
+            &AmbientHome::new(),
+            Fakes {
+                opener: &opener,
+                programs: &[],
+                environment: &[],
+                checkout: git.in_tree(tree),
+            },
+            Place::Headless,
             &[
-                "--workflow",
-                "workflow.yaml",
-                "--runner",
-                RUNNER_ID,
-                "--json",
-            ],
+                GRANT_CREATE,
+                &[
+                    "--workflow",
+                    "workflow.yaml",
+                    "--runner",
+                    RUNNER_ID,
+                    "--json",
+                ],
+            ]
+            .concat(),
+            Input::Piped(sign_in::CODE.as_bytes()),
         );
 
         let events = events(&output);
-        assert_eq!(output.status.code(), Some(status), "{events:?}");
+        assert_eq!(output.status.code(), Some(0), "{events:?}");
         let plan = &events[0];
         assert_eq!(plan["event"], "workflow_requirements", "{events:?}");
-        assert_eq!(providers_of(plan, "served"), served, "{plan}");
-        assert_eq!(providers_of(plan, "selected"), selected, "{plan}");
-        assert_eq!(import_outcomes(&events), imports, "{events:?}");
-        assert_eq!(claude.recorded("arguments"), None);
+        assert_eq!(providers_of(plan, plan_state), ["claude_code"], "{plan}");
         let requests = server.finish();
         assert_member_requests(&requests);
-        let supply_reads = if reads_supply {
-            &RUNNER_SUPPLY_READS[..]
-        } else {
-            &[]
-        };
-        assert_eq!(
-            request_lines(&requests),
-            [
-                &[LIST_EVERY_KIND, READ_SERVED, LIST_MEMBERSHIPS][..],
-                supply_reads
-            ]
-            .concat()
-        );
+        assert_eq!(request_lines(&requests), expected);
     }
 }
 
 #[test]
-fn create_takes_runner_only_with_workflow() {
+fn create_refuses_runner_with_oauth_and_source_root_without_a_workflow() {
     let (server, _directory, credential) = prepared(vec![]);
     let opener = Opener::new(0);
-    for args in [
-        &["github", "--runner", RUNNER_ID][..],
-        &["--all", "--runner", RUNNER_ID],
-        &["--all", "--runner", RUNNER_ID, "--json"],
+    for (args, option) in [
+        (&["github", "--runner", RUNNER_ID][..], "--runner"),
         // `--source-root` bounds the `--workflow` files alone.
-        &["github", "--source-root", "."],
-        &["--all", "--source-root", "."],
+        (&["github", "--source-root", "."], "--workflow"),
+        (&["--all", "--source-root", "."], "--workflow"),
     ] {
         let output = run_every(&server, &credential, &opener, &[], args);
 
@@ -9534,7 +10207,7 @@ fn create_takes_runner_only_with_workflow() {
             stderr(&output)
         );
         assert!(output.stdout.is_empty(), "{args:?}");
-        assert!(stderr(&output).contains("--workflow"), "{args:?}");
+        assert!(stderr(&output).contains(option), "{args:?}");
     }
     assert!(opener.opened(0).is_empty());
     assert!(server.finish().is_empty());
@@ -9565,10 +10238,13 @@ fn create_all_selects_nothing_for_a_grant_that_needs_reconnecting() {
         &["--all", "--json"],
     );
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert_eq!(
         summary(&events(&output)),
-        ("nothing_to_create".to_owned(), Vec::new())
+        (
+            "failed".to_owned(),
+            outcomes(&[("claude_code", "runner_required")])
+        )
     );
     assert_eq!(claude.recorded("arguments"), None);
     assert_eq!(
@@ -9597,6 +10273,171 @@ fn authorize_line(grant_id: &str) -> String {
     format!("POST /api/v2/me/provider-credentials/{grant_id}/authorizations HTTP/1.1")
 }
 
+#[test]
+fn create_workflow_with_a_runner_passes_over_held_sign_ins_and_names_repairs() {
+    let tree = Tree::new(
+        &[
+            ("workflow.yaml", CHILD_WORKFLOW),
+            ("prompts/system.md", "System prompt."),
+            ("prompts/message.md", "Message."),
+        ],
+        true,
+    );
+    let git = Git::new();
+    let opener = Opener::new(0);
+    for (state, reason, status, plan_state) in [
+        ("active", None, 0, "held"),
+        ("needs_attention", Some("expired"), 1, "reconnect"),
+    ] {
+        let mut sign_in = sign_in_record();
+        sign_in["state"] = json!(state);
+        if let Some(reason) = reason {
+            sign_in["reason"] = json!(reason);
+        }
+        let reads = || {
+            [
+                only_acme(),
+                acme_runners_with_build_1(),
+                nothing_held(),
+                sign_in_page(&[sign_in.clone()]),
+            ]
+        };
+        let (server, _directory, credential) = prepared([reads(), reads()].concat());
+        let args = ["--workflow", "workflow.yaml", "--runner", "build-1"];
+        let json = run_in(
+            &server,
+            &credential,
+            &opener,
+            &[],
+            git.in_tree(&tree),
+            &[&args[..], &["--json"]].concat(),
+        );
+        let human = run_in(
+            &server,
+            &credential,
+            &opener,
+            &[],
+            git.in_tree(&tree),
+            &args,
+        );
+
+        assert_eq!(
+            json.status.code(),
+            Some(status),
+            "{}{}",
+            stdout(&json),
+            stderr(&json)
+        );
+        assert_eq!(
+            human.status.code(),
+            Some(status),
+            "{}{}",
+            stdout(&human),
+            stderr(&human)
+        );
+        assert_eq!(providers_of(&events(&json)[0], plan_state), ["claude_code"]);
+        if reason.is_some() {
+            assert!(stdout(&human).contains("needs reconnecting: claude_code"));
+            assert!(stdout(&human).contains(&reconnect_line(sign_in::SIGN_IN_ID)));
+        }
+        assert_eq!(
+            request_lines(&server.finish()),
+            [
+                LIST_MEMBERSHIPS,
+                LIST_ACME_RUNNERS,
+                LIST_EVERY_KIND,
+                LIST_SIGN_INS
+            ]
+            .repeat(2),
+        );
+    }
+}
+
+#[test]
+fn create_all_with_a_runner_signs_in_to_claude_code() {
+    let mut elsewhere = sign_in_record();
+    elsewhere["runnerId"] = json!(NEW_RUNNER_ID);
+    elsewhere["runnerName"] = json!("build-2");
+    let mut responses = vec![
+        only_acme(),
+        acme_runners_with_build_1(),
+        page(
+            &[
+                oauth_grant(OAUTH_GRANT_ID, "github", "active"),
+                oauth_grant(OAUTH_GRANT_ID, "gitlab.com", "active"),
+                oauth_grant(LINEAR_GRANT_ID, "linear", "active"),
+                native_grant(OTHER_NATIVE_GRANT_ID, "active"),
+            ],
+            None,
+        ),
+        sign_in_page(&[elsewhere]),
+        predating_served(),
+    ];
+    responses.extend(completed_sign_in("console", true, sign_in_record()));
+    let (server, _directory, credential) = prepared(responses);
+    let opener = Opener::new(0);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Headless,
+        &[
+            GRANT_CREATE,
+            &[
+                "--all",
+                "--runner",
+                "build-1",
+                "--console",
+                "--sso",
+                "--json",
+            ],
+        ]
+        .concat(),
+        Input::Piped(sign_in::CODE.as_bytes()),
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert_eq!(
+        summary(&events(&output)),
+        (
+            "completed".to_owned(),
+            outcomes(&[("claude_code", "created")])
+        ),
+    );
+    let requests = server.finish();
+    assert_member_requests(&requests);
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_MEMBERSHIPS,
+            LIST_ACME_RUNNERS,
+            LIST_EVERY_KIND,
+            LIST_SIGN_INS,
+            READ_SERVED,
+            START_SIGN_IN,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN,
+        ],
+    );
+    assert_eq!(
+        request_body(&requests[5]),
+        json!({"runnerId": RUNNER_ID, "provider": "claude_code", "method": "console", "sso": true}),
+    );
+}
+
 // SC-PROVCRED-4
 #[test]
 fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runner_for() {
@@ -9610,27 +10451,20 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
         true,
     );
     let git = Git::new();
-    // Ada, a member of Acme alone, holds a GitHub grant. The Linear consent and a separate
-    // Claude Code token import make the other two.
+    // Ada holds GitHub. The selection obtains Linear consent and signs in to Claude Code.
     let github = oauth_grant_unauthorized(OAUTH_GRANT_ID);
     let mut linear = oauth_grant(LINEAR_GRANT_ID, "linear", "active");
     linear["authorizations"] = serde_json::json!([]);
-    let claude_code = claude_grant_of(NATIVE_GRANT_ID);
     let mut consented = consent_of("linear", "completed");
     consented["resultCredential"]["id"] = LINEAR_GRANT_ID.into();
-    let held = [github.clone(), linear.clone(), claude_code.clone()];
+    let held = [github.clone(), linear.clone()];
     // Each grant as it reads once the runner is authorized for it.
     let after: Vec<_> = held
         .iter()
         .map(|grant| {
             let mut grant = grant.clone();
-            let prefix = if grant["kind"] == "oauth" {
-                "pga"
-            } else {
-                "aga"
-            };
             grant["authorizations"] = serde_json::json!([{
-                "id": format!("{prefix}_01k0z6r1w8f4jy2m7q9v3x5abf"),
+                "id": "pga_01k0z6r1w8f4jy2m7q9v3x5abf",
                 "runnerId": RUNNER_ID,
                 "organizationId": ORGANIZATION_ID,
                 "createdAt": "2026-11-06T09:00:00Z"
@@ -9638,59 +10472,69 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
             grant
         })
         .collect();
-    let (server, _directory, credential) = prepared(vec![
+    let mut responses = vec![
         // useful account credential connect --workflow workflow.yaml --runner build-1
         only_acme(),
         acme_runners_with_build_1(),
         page(&[github], None),
+        sign_in_page(&[]),
         serving_every(),
-        only_acme(),
         json_http_response("201 Created", consent_of("linear", "pending")),
         polled(consented),
-        // useful account credential connect claude_code --token-file -
-        only_acme(),
-        nothing_held(),
-        stored(CLAUDE_CODE, "201 Created", 1),
+    ];
+    responses.extend(completed_sign_in("claudeai", false, sign_in_record()));
+    responses.extend([
         // useful account credential list
         page(&held, None),
         predating_served(),
         nothing_held(),
-        organization(),
+        sign_in_page(&[sign_in_record()]),
         identities(ada()),
-        // useful account credential authorize --all --runner RUNNER --yes
+        // useful account credential authorize --all --runner build-1 --yes
+        only_acme(),
+        acme_runners_with_build_1(),
         page(&held, None),
         predating_served(),
         nothing_held(),
         authorized(OAUTH_GRANT_ID, RUNNER_ID),
         authorized(LINEAR_GRANT_ID, RUNNER_ID),
-        authorized(NATIVE_GRANT_ID, RUNNER_ID),
         // useful account credential list
         page(&after, None),
         predating_served(),
         nothing_held(),
-        organization(),
+        sign_in_page(&[sign_in_record()]),
         identities(ada()),
     ]);
+    let (server, _directory, credential) = prepared(responses);
     let opener = Opener::new(0);
     let claude = FakeProgram::claude();
-    let created = run_in(
+    let created = run_programs(
         &server,
         &credential,
-        &opener,
-        &[&claude],
-        git.in_tree(&tree),
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[&claude],
+            environment: &[],
+            checkout: git.in_tree(&tree),
+        },
+        Place::Desktop,
         &[
-            "--workflow",
-            "workflow.yaml",
-            "--runner",
-            "build-1",
-            "--json",
-        ],
+            GRANT_CREATE,
+            &[
+                "--workflow",
+                "workflow.yaml",
+                "--runner",
+                "build-1",
+                "--json",
+            ],
+        ]
+        .concat(),
+        Input::Piped(sign_in::CODE.as_bytes()),
     );
 
-    // GitHub is passed over as held, Linear consent completes, and the variable of no known
-    // kind is listed as unknown. The selection reports that it could not make a Claude Code grant.
-    assert_eq!(created.status.code(), Some(1), "{}", stderr(&created));
+    // GitHub is held, Linear consent completes and the sign-in runs on build-1.
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
     let selection_events = events(&created);
     let plan = &selection_events[0];
     assert_eq!(
@@ -9713,45 +10557,31 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
     assert_eq!(
         summary(&selection_events),
         (
-            "failed".to_owned(),
-            outcomes(&[("linear", "created"), ("claude_code", "failed")])
+            "completed".to_owned(),
+            outcomes(&[("linear", "created"), ("claude_code", "created")])
         )
     );
     assert_eq!(
-        import_outcomes(&selection_events),
-        ["provider_login_failed"]
-    );
-    assert_eq!(opener.opened(1), [format!("1 {}", consent_url("linear"))]);
-
-    // Ada imports the token she obtained separately from the same checkout.
-    let imported = run_programs(
-        &server,
-        &credential,
-        &AmbientHome::new(),
-        Fakes {
-            opener: &opener,
-            programs: &[&claude],
-            environment: &[],
-            checkout: git.in_tree(&tree),
-        },
-        Place::Desktop,
-        &[
-            GRANT_CREATE,
-            &["claude_code", "--token-file", "-", "--json"],
+        opener.opened(2),
+        [
+            format!("1 {}", sign_in::AUTHORIZATION_URL),
+            format!("1 {}", consent_url("linear"))
         ]
-        .concat(),
-        Input::Piped(CLAUDE_TOKEN.as_bytes()),
     );
-    assert!(imported.status.success(), "{}", stderr(&imported));
-    assert_eq!(events(&imported)[0]["credential"]["id"], NATIVE_GRANT_ID);
+    let signed_in = selection_events
+        .iter()
+        .find(|event| event["outcome"] == "signed_in")
+        .unwrap();
+    assert_eq!(signed_in["signIn"]["id"], sign_in::SIGN_IN_ID);
     assert_eq!(claude.recorded("arguments"), None);
 
-    // Three grants, none with a runner authorized, each naming the authorization as its next
-    // action.
-    let grant_ids = [OAUTH_GRANT_ID, LINEAR_GRANT_ID, NATIVE_GRANT_ID];
+    // Both OAuth grants name runner authorization as their next action.
+    let grant_ids = [OAUTH_GRANT_ID, LINEAR_GRANT_ID];
     let listed = run_grant(&server, &credential, &["list", "--json"]);
     assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
     let document = json_output(&listed);
+    assert_eq!(document["runnerSignIns"][0]["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(document["runnerSignIns"][0]["runnerName"], "build-1");
     let grants = document["providerCredentials"].as_array().unwrap();
     assert_eq!(
         grants.iter().map(|grant| &grant["id"]).collect::<Vec<_>>(),
@@ -9771,7 +10601,7 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
             "authorize",
             "--all",
             "--runner",
-            RUNNER_ID,
+            "build-1",
             "--yes",
             "--json",
         ],
@@ -9796,10 +10626,9 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
         stdout(&listed_after),
         stderr(&listed_after)
     );
-    for grant in json_output(&listed_after)["providerCredentials"]
-        .as_array()
-        .unwrap()
-    {
+    let listed_after = json_output(&listed_after);
+    assert_eq!(listed_after["runnerSignIns"][0]["id"], sign_in::SIGN_IN_ID);
+    for grant in listed_after["providerCredentials"].as_array().unwrap() {
         let runners: Vec<_> = grant["authorizations"]
             .as_array()
             .unwrap()
@@ -9816,7 +10645,7 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
         LIST_FIRST_PAGE,
         READ_SERVED,
         LIST_SECRETS,
-        READ_ORGANIZATION,
+        LIST_SIGN_INS,
         READ_IDENTITIES,
     ];
     let authorizations = grant_ids.map(authorize_line);
@@ -9824,25 +10653,33 @@ fn connecting_what_a_workflow_needs_leaves_grants_one_command_authorizes_a_runne
         LIST_MEMBERSHIPS,
         LIST_ACME_RUNNERS,
         LIST_EVERY_KIND,
+        LIST_SIGN_INS,
         READ_SERVED,
-        LIST_MEMBERSHIPS,
         START_CONSENT,
         poll.as_str(),
-        LIST_MEMBERSHIPS,
-        LIST_NATIVE,
-        IMPORT_GRANT,
+        START_SIGN_IN,
+        SIGN_IN_CODE,
+        READ_SIGN_IN_SESSION,
+        READ_SIGN_IN,
     ]
     .into_iter()
     .chain(list)
-    .chain([LIST_FIRST_PAGE, READ_SERVED, LIST_SECRETS])
+    .chain([
+        LIST_MEMBERSHIPS,
+        LIST_ACME_RUNNERS,
+        LIST_FIRST_PAGE,
+        READ_SERVED,
+        LIST_SECRETS,
+    ])
     .chain(authorizations.iter().map(String::as_str))
     .chain(list)
     .collect();
     assert_eq!(request_lines(&requests), expected);
     assert_eq!(start_body(&requests[5]), "linear");
-    // The Claude Code grant is made for Acme, which Ada did not name.
-    assert_imported(&requests[9], ORGANIZATION_ID, CLAUDE_CODE);
-    for request in &requests[18..21] {
+    for request in requests
+        .iter()
+        .filter(|request| authorizations.iter().any(|line| request.starts_with(line)))
+    {
         assert_eq!(
             request_body(request),
             serde_json::json!({"runnerId": RUNNER_ID})
@@ -10344,7 +11181,8 @@ fn files_in_two_repositories_are_each_derived_under_their_own_root_and_merged() 
         serde_json::json!(["child.yaml", "root.yaml", "gitlab.yaml"])
     );
     assert_eq!(providers_of(plan, "selected"), ["gitlab.com"]);
-    assert_eq!(providers_of(plan, "held"), ["linear", "claude_code"]);
+    assert_eq!(providers_of(plan, "held"), ["linear"]);
+    assert_eq!(providers_of(plan, "runnerRequired"), ["claude_code"]);
     // The two repositories' unknown `origin` remotes are one entry.
     let repositories = plan["unknown"]
         .as_array()
@@ -10370,10 +11208,16 @@ fn files_in_two_repositories_are_each_derived_under_their_own_root_and_merged() 
 }
 
 #[test]
-fn a_named_source_root_is_used_as_given_and_a_tree_calling_for_nothing_lacked_exits_0() {
+fn a_named_source_root_is_used_as_given_when_the_workflow_providers_are_held() {
     for json in [false, true] {
         // No `.git` marker: only `--source-root` bounds the files.
-        let tree = Tree::linear_and_claude_code(false);
+        let tree = Tree::new(
+            &[(
+                "root.yaml",
+                "schemaVersion: 1\nenvironmentPassthrough: [LINEAR_API_KEY]\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [check]\n",
+            )],
+            false,
+        );
         let git = Git::new();
         let (server, _directory, credential) = prepared(vec![holding(&["linear"], true)]);
         let opener = Opener::new(0);
@@ -10396,7 +11240,7 @@ fn a_named_source_root_is_used_as_given_and_a_tree_calling_for_nothing_lacked_ex
             let events = events(&output);
             assert_eq!(events.len(), 2, "{events:?}");
             assert_eq!(providers_of(&events[0], "selected"), Vec::<String>::new());
-            assert_eq!(providers_of(&events[0], "held"), ["linear", "claude_code"]);
+            assert_eq!(providers_of(&events[0], "held"), ["linear"]);
             assert_eq!(summary(&events), ("nothing_to_create".to_owned(), vec![]));
         } else {
             assert!(stdout(&output).contains("root.yaml"));
@@ -10579,11 +11423,6 @@ struct FakeProgram {
 }
 
 const DEVICE_CODE_PROMPT: &str = "codex-device-code-prompt";
-
-// The fixture token in the form `CLAUDE_CODE_OAUTH_TOKEN` takes; the part
-// after `sk-ant-` is a sentinel of its own.
-const CLAUDE_TOKEN: &str = "sk-ant-oat01-private_claude_code_token-sentinel";
-const CLAUDE_TOKEN_SENTINEL: &str = "private_claude_code_token-sentinel";
 
 impl FakeProgram {
     // A fake `codex` that records its arguments, CODEX_HOME, that home's mode and its

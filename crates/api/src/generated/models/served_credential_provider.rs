@@ -27,7 +27,7 @@ pub struct ServedCredentialProvider {
     /// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
     #[serde(rename = "kind")]
     pub kind: Kind,
-    /// The provider's name for people, at most 64 bytes, such as `GitHub` or `Claude Code`.
+    /// The provider's name for people, at most 64 bytes, such as `GitHub` or `Codex`.
     #[serde(rename = "displayName")]
     pub display_name: String,
 }

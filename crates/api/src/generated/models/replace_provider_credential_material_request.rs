@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 /// ReplaceProviderCredentialMaterialRequest : A member's next generation of one native credential's material.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplaceProviderCredentialMaterialRequest {
-    /// The schema version of the material's form; 1 for both providers.
+    /// The schema version of the material's form, currently 1.
     #[serde(rename = "recordSchemaVersion")]
     pub record_schema_version: i32,
-    /// Write-only standard base64 of the material, at most 32 KiB decoded, in the form of the credential's provider. Never echoed.
+    /// Write-only standard base64 of the text of a Codex `auth.json`, a JSON object of at most 32 KiB decoded. Never echoed.
     #[serde(rename = "material")]
     pub material: String,
 }

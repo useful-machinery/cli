@@ -26,7 +26,7 @@ pub const MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAXIMUM_TERMINAL_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PROTOCOL_VERSION: i64 = 1;
 const PAYLOAD_VERSION: i64 = 1;
-const CREDENTIAL_ROUTES_VERSION: i64 = 4;
+const CREDENTIAL_ROUTES_VERSION: i64 = 5;
 const RUNNER_TO_CLOUD: &str = "runner_to_cloud";
 const CLOUD_TO_RUNNER: &str = "cloud_to_runner";
 
@@ -87,7 +87,7 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
-        /// Advertises `credentialRoutes: 4`: this runner waits at steps for credentials and asks
+        /// Advertises `credentialRoutes: 5`: this runner accepts sign-in setup requests and asks
         /// for stored secrets and coding-agent API keys over the secret route.
         credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
@@ -1544,6 +1544,9 @@ pub enum CloudFrame {
         envelope: CloudEnvelope,
         mode: RegistrationMode,
     },
+    SignInWaiting {
+        envelope: CloudEnvelope,
+    },
     AuthorityWithdrawn {
         envelope: CloudEnvelope,
         reason: AuthorityWithdrawnReason,
@@ -2527,6 +2530,10 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
                 mode: frame.payload.mode,
             }))
         }
+        generated::RunnerProtocolVersion1::CloudSignInWaiting(frame) => {
+            let envelope = validated_cloud_envelope!(frame)?;
+            Ok(cloud(CloudFrame::SignInWaiting { envelope }))
+        }
         generated::RunnerProtocolVersion1::CloudAuthorityWithdrawn(frame) => {
             let envelope = validated_cloud_envelope!(frame)?;
             Ok(cloud(CloudFrame::AuthorityWithdrawn {
@@ -2989,6 +2996,7 @@ fn generated_frame(value: Value) -> Result<generated::RunnerProtocolVersion1, De
         "artifact_result_confirm" => variant(value, Frame::RunnerArtifactResultConfirm),
         "welcome" => variant(value, Frame::CloudWelcome),
         "registration_mode" => variant(value, Frame::CloudRegistrationMode),
+        "sign_in_waiting" => variant(value, Frame::CloudSignInWaiting),
         "authority_withdrawn" => variant(value, Frame::CloudAuthorityWithdrawn),
         "observation_ack" => variant(value, Frame::CloudObservationAck),
         "artifact_carrier_registration" => variant(value, Frame::CloudArtifactCarrierRegistration),
@@ -3581,6 +3589,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "reason",
         ],
         "registration_mode" => &["mode"],
+        "sign_in_waiting" => &[],
         "authority_withdrawn" => &["reason"],
         "welcome" => &[
             "sessionId",
@@ -6839,6 +6848,27 @@ mod tests {
                 mode: RegistrationMode::Enabled,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn sign_in_waiting_closes_its_payload() {
+        let valid = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/cloud-sign-in-waiting.json"
+        ));
+        assert!(matches!(
+            decode_cloud_frame(valid).expect("decode sign-in waiting"),
+            CloudFrame::SignInWaiting { .. }
+        ));
+
+        let invalid = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-sign-in-waiting-payload-member.json"
+        ));
+        assert!(matches!(
+            decode_cloud_frame(invalid),
+            Err(DecodeError::InvalidFrame(_))
         ));
     }
 

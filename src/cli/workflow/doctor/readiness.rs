@@ -508,6 +508,7 @@ impl FamilyFailure for MemberGrantFailure {
             | Self::IntegrationTokenAuthorizationNotFound
             | Self::ConnectionAuthorizationRefused(_)
             | Self::ProviderRowRefused(_)
+            | Self::RunnerSignInRefused(_)
             | Self::InvalidResponse { .. } => Ending::InvalidResponse,
         })
     }

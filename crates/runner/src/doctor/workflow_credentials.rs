@@ -350,6 +350,11 @@ impl CredentialRequirement {
             "useful org credential list --provider {}{org_option}",
             self.kind.as_str()
         );
+        let key_action = || {
+            self.kind.key_service().map_or_else(String::new, |service| {
+                format!(" A workflow that declares {} under requires.integrations can also use an API key: connect one with useful account credential connect {service} and authorize it with useful account credential authorize {service} --runner RUNNER --yes.", self.kind.as_str())
+            })
+        };
         let remedy = match self.kind {
             CredentialKind::Github => format!(
                 "Connect the organization's GitHub App installation with useful org credential connect github{org_option}."
@@ -366,13 +371,16 @@ impl CredentialRequirement {
             CredentialKind::Linear => format!(
                 "Reauthorize the Linear integration with useful org credential reconnect CREDENTIAL{org_option}; {list} shows its ID."
             ),
-            CredentialKind::ClaudeCode | CredentialKind::Codex => {
-                let key_action = self.kind.key_service().map_or_else(String::new, |service| {
-                    format!(" A workflow that declares {} under requires.integrations can also use an API key: connect one with useful account credential connect {service} and authorize it with useful account credential authorize {service} --runner RUNNER --yes.", self.kind.as_str())
-                });
+            CredentialKind::ClaudeCode => {
                 return format!(
-                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect {} and useful account credential authorize CREDENTIAL --runner RUNNER --yes.{key_action} Name the runner with --runner RUNNER to check it.",
-                    self.kind.as_str()
+                    "Sign in to Claude Code on the runner with useful account credential connect claude_code --runner RUNNER.{} Name the runner with --runner RUNNER to check it.",
+                    key_action(),
+                );
+            }
+            CredentialKind::Codex => {
+                return format!(
+                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect codex and useful account credential authorize CREDENTIAL --runner RUNNER --yes.{} Name the runner with --runner RUNNER to check it.",
+                    key_action(),
                 );
             }
         };
@@ -1893,15 +1901,17 @@ slack:
                 origins: Vec::new(),
             }
             .next_action(Some("acme"), None);
+            let connection = match kind {
+                CredentialKind::ClaudeCode => "claude_code --runner RUNNER",
+                _ => "codex",
+            };
             assert!(
-                next_action.contains(&format!(
-                    "useful account credential connect {}",
-                    kind.as_str()
-                )),
+                next_action.contains(&format!("useful account credential connect {connection}")),
                 "{next_action}"
             );
-            assert!(
-                next_action.contains("useful account credential authorize"),
+            assert_eq!(
+                next_action.contains("useful account credential authorize CREDENTIAL"),
+                kind == CredentialKind::Codex,
                 "{next_action}"
             );
             assert!(!next_action.contains("useful grant"), "{next_action}");

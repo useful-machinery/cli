@@ -1,5 +1,5 @@
 //! The readiness document, `.runner-agent-logins.json` beside the runner state
-//! (`runner-credentials-v2`): each provider's readiness and the record of what the runner
+//! (`runner-credentials-v3`): each provider's readiness and the record of what the runner
 //! installed. It holds no login material. A missing document means the runner has installed
 //! nothing. An entry for a provider this build does not know, which a newer `useful` may have
 //! written, is kept as it was read. Beside an install, a coding agent's entry records how the
@@ -25,10 +25,10 @@ use useful_execution::ClaudeCodeCloudProvider;
 use super::cloud::Issuer;
 use crate::control_protocol::{
     AgentLoginProvider, AgentLoginReadiness, AgentLoginState, CredentialSource,
-    DeclarationReadiness, DeclarationState, EarlierSelection, ProviderReadiness,
-    valid_declaration_readiness,
+    DeclarationReadiness, DeclarationState, EarlierSelection, ProviderReadiness, SignInReadiness,
+    valid_declaration_readiness, valid_sign_in_readiness,
 };
-use crate::enrollment::{parse_rfc3339, read_private_document, write_private_json};
+use crate::enrollment::{parse_rfc3339, present, read_private_document, write_private_json};
 
 /// The document's file name in the directory of `runnerStatePath`.
 pub(crate) const READINESS_FILE: &str = ".runner-agent-logins.json";
@@ -36,7 +36,7 @@ pub(crate) const READINESS_FILE: &str = ".runner-agent-logins.json";
 /// own so a pass can remove what a killed write left without touching
 /// enrollment's.
 pub(crate) const TEMPORARY_PREFIX: &str = ".runner-agent-logins.json.tmp";
-const READINESS_LIMIT: u64 = 64 * 1024;
+const READINESS_LIMIT: u64 = 128 * 1024;
 /// The most entries the document holds (the schema's `maxItems`).
 const ENTRY_LIMIT: usize = 16;
 
@@ -67,6 +67,7 @@ pub(crate) struct ReadinessDocument {
     /// OAuth provider's, which `grant` reads and `record_grant` replaces.
     pub(crate) unknown: Vec<KeptEntry>,
     pub(crate) declarations: Vec<HostDeclarationReadiness>,
+    pub(crate) sign_ins: Vec<SignInReadiness>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -354,7 +355,7 @@ pub(crate) enum ReadinessError {
     /// is not a private file of the effective user, `InvalidData` when it is
     /// over its size bound.
     Unreadable(io::ErrorKind),
-    /// The document is not a valid `runner-credentials-v2` document.
+    /// The document is not a valid credential readiness document.
     Invalid,
     /// The document could not be replaced durably: `PermissionDenied` when
     /// what is at its path is not a private file of the effective user,
@@ -423,8 +424,8 @@ impl ReadinessDocument {
     }
 
     /// Reads the document; `None` when there is none. An entry for a provider
-    /// this build does not know is kept in `unknown`. A version 1 document is
-    /// migrated in memory so the next write records it as version 2.
+    /// this build does not know is kept in `unknown`. Earlier versions are
+    /// migrated in memory so the next write records them as version 3.
     pub(crate) fn load(path: &Path) -> Result<Option<Self>, ReadinessError> {
         let Some(bytes) = read_private_document(path, READINESS_LIMIT)
             .map_err(|failure| ReadinessError::Unreadable(io::Error::from(failure).kind()))?
@@ -463,6 +464,7 @@ impl ReadinessDocument {
                 .filter_map(WireEntry::reported)
                 .collect(),
             declarations: wire.declarations,
+            sign_ins: wire.sign_ins?,
         })
     }
 
@@ -532,8 +534,11 @@ impl ReadinessDocument {
                 None => WireEntry::bare(provider),
             });
         }
+        if !valid_sign_in_readiness(&self.sign_ins) {
+            return None;
+        }
         Some(WireDocument {
-            schema_version: 2,
+            schema_version: 3,
             updated_at: format_time(self.updated_at).ok()?,
             providers,
             declarations: self
@@ -541,11 +546,17 @@ impl ReadinessDocument {
                 .iter()
                 .map(HostDeclarationReadiness::to_wire)
                 .collect::<Option<_>>()?,
+            sign_ins: Some(self.sign_ins.clone()),
         })
     }
 
     fn from_wire(wire: WireDocument) -> Option<Self> {
-        if wire.schema_version != 2 || !valid_declaration_readiness(&wire.declarations) {
+        let sign_ins = match (wire.schema_version, wire.sign_ins) {
+            (2, None) => Vec::new(),
+            (3, Some(entries)) if valid_sign_in_readiness(&entries) => entries,
+            _ => return None,
+        };
+        if !valid_declaration_readiness(&wire.declarations) {
             return None;
         }
         let mut logins: Vec<LoginReadiness> = Vec::new();
@@ -553,6 +564,11 @@ impl ReadinessDocument {
         let mut brokered: Vec<AgentLoginProvider> = Vec::new();
         let mut grants: Vec<GrantReadiness> = Vec::new();
         for entry in wire.providers {
+            // Older runners recorded a delivered Claude Code token here.
+            // Drop that entry when rewriting readiness.
+            if entry.provider == AgentLoginProvider::ClaudeCode.as_str() {
+                continue;
+            }
             if let Some(provider) =
                 AgentLoginProvider::named(&entry.provider).filter(|provider| provider.is_brokered())
             {
@@ -612,6 +628,7 @@ impl ReadinessDocument {
                 .into_iter()
                 .map(HostDeclarationReadiness::from_wire)
                 .collect::<Option<_>>()?,
+            sign_ins,
         };
         for grant in grants {
             document.record_grant(grant);
@@ -763,6 +780,8 @@ struct WireDocument {
     providers: Vec<WireEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     declarations: Vec<DeclarationReadiness>,
+    #[serde(default, deserialize_with = "present")]
+    sign_ins: Option<Vec<SignInReadiness>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

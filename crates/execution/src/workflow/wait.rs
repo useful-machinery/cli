@@ -1181,6 +1181,9 @@ pub fn wait_payload(
             credential_context.cloud_credential_mode,
         )
         .to_vec();
+        if credential.no_member {
+            repairers.retain(|repairer| *repairer != CredentialRepairer::Member);
+        }
         if matches!(
             &credential.origin,
             CredentialWaitOrigin::Failed(Some(FailedStepCredential {

@@ -126,6 +126,7 @@ fn an_exhausted_credential_wait_summary_names_the_reset_and_next_action() {
             resets_at: Some(u64::try_from(instant.unix_timestamp()).unwrap()),
         },
         origin: CredentialWaitOrigin::Failed(None),
+        no_member: false,
     }));
 
     let payload = wait_payload(
@@ -639,6 +640,7 @@ fn credential_wait_for_requirement(
             resets_at: resets_at.map(|reset| u64::try_from(reset.unix_timestamp()).unwrap()),
         },
         origin,
+        no_member: false,
     }));
     let payload = wait_payload(
         &wait,

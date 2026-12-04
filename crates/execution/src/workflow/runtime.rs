@@ -1571,6 +1571,7 @@ pub(crate) enum Occurrence<Provisional, Cause, Output, Deadline> {
         provider: IntegrationProvider,
         reason: CredentialWaitReason,
         resets_at: Option<u64>,
+        no_member: bool,
     },
 }
 
@@ -2336,6 +2337,7 @@ where
             provider,
             reason,
             resets_at,
+            no_member,
         } => {
             let state = &reduction.state;
             // A step still starting when another step's credential wait ended the attempt
@@ -2362,6 +2364,7 @@ where
                         provider,
                         failure: CredentialFailure { reason, resets_at },
                         origin: CredentialWaitOrigin::Unstarted,
+                        no_member,
                     },
                 )
             });
@@ -2474,6 +2477,7 @@ pub(crate) struct EnteredCredentialWait {
     pub(crate) provider: IntegrationProvider,
     pub(crate) failure: CredentialFailure,
     pub(crate) origin: CredentialWaitOrigin,
+    pub(crate) no_member: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3426,6 +3430,7 @@ where
                 provider,
                 failure: credential_failure,
                 origin: CredentialWaitOrigin::Failed(cause.failed_step_credential().cloned()),
+                no_member: false,
             },
         ) {
             if let Some(runtime) = reduction.state.steps.get_mut(&step) {

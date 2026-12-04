@@ -141,7 +141,7 @@ fn organization_audit_list_preserves_one_privacy_safe_page_as_stable_json() {
     let requests = server.finish();
     assert_eq!(requests.len(), 1, "the CLI must return exactly one page");
     assert!(requests[0].starts_with(
-        "GET /api/v1/organizations/acme-research/audit-records?limit=100&cursor=opaque+%2F%2B%3D%3F%26&vocabulary=15 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/audit-records?limit=100&cursor=opaque+%2F%2B%3D%3F%26&vocabulary=16 HTTP/1.1\r\n"
     ));
     assert_eq!(
         header_value(&requests[0], "authorization"),
@@ -251,6 +251,49 @@ fn organization_audit_list_reads_host_credential_records() {
         "{text}"
     );
     server.finish();
+}
+
+#[test]
+fn organization_audit_list_reads_runner_sign_in_records() {
+    let runner_id = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let mut page = audit_page(None);
+    page["items"][0]["actor"] = serde_json::json!({"kind": "runner", "runnerId": runner_id});
+    page["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("delegatingPrincipalId");
+    page["items"][0]["action"] = "runner_sign_in.signed_in".into();
+    page["items"][0]["subject"] = serde_json::json!({
+        "kind": "runner_sign_in",
+        "id": "rsi_01k0z6r1w8f4jy2m7q9v3x5abc"
+    });
+    page["items"][0]["changes"] = serde_json::json!([
+        {"field": "state", "after": "active"},
+        {"field": "runner_id", "after": runner_id},
+        {"field": "provider", "after": "claude_code"}
+    ]);
+    let (server, _directory, _path, credential_path) =
+        organization::prepared_organization(vec![json_http_response("200 OK", page)], TOKEN);
+    let output = run_with_env(
+        &[
+            "org",
+            "audit",
+            "list",
+            "--org",
+            "acme-research",
+            "--allow-insecure-http",
+        ],
+        &deployment_environment(&server.api_url, &credential_path),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("runner_sign_in.signed_in"), "{text}");
+    assert!(
+        text.contains("runner_sign_in rsi_01k0z6r1w8f4jy2m7q9v3x5abc"),
+        "{text}"
+    );
+    let requests = server.finish();
+    assert!(requests[0].contains("vocabulary=16"), "{}", requests[0]);
 }
 
 #[test]
@@ -425,7 +468,7 @@ fn organization_audit_list_reads_gitlab_connection_and_candidate_records() {
     assert_eq!(document["items"], page["items"]);
     let requests = server.finish();
     assert!(requests[0].starts_with(
-        "GET /api/v1/organizations/acme-research/audit-records?vocabulary=15 HTTP/1.1\r\n"
+        "GET /api/v1/organizations/acme-research/audit-records?vocabulary=16 HTTP/1.1\r\n"
     ));
 
     let (server, _directory, _path, credential_path) =
@@ -692,7 +735,7 @@ fn organization_audit_list_reads_organization_provider_row_records() {
     for request in requests {
         assert_eq!(
             request.lines().next().unwrap(),
-            "GET /api/v1/organizations/acme-research/audit-records?vocabulary=15 HTTP/1.1"
+            "GET /api/v1/organizations/acme-research/audit-records?vocabulary=16 HTTP/1.1"
         );
     }
 
@@ -782,7 +825,7 @@ fn organization_audit_list_reads_organization_oauth_credential_records() {
     for request in requests {
         assert_eq!(
             request.lines().next().unwrap(),
-            "GET /api/v1/organizations/acme-research/audit-records?vocabulary=15 HTTP/1.1"
+            "GET /api/v1/organizations/acme-research/audit-records?vocabulary=16 HTTP/1.1"
         );
     }
 
@@ -861,5 +904,5 @@ fn organization_audit_reads_a_secret_key_change() {
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["items"], page["items"]);
     let request = &server.finish()[0];
-    assert!(request.contains("vocabulary=15"), "{request}");
+    assert!(request.contains("vocabulary=16"), "{request}");
 }

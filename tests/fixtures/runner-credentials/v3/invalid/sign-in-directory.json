@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 3,
+  "updatedAt": "2026-12-01T10:00:00Z",
+  "providers": [],
+  "signIns": [
+    {
+      "id": "rsi_00000000000000000000000001",
+      "generation": 3,
+      "state": "signed_in",
+      "path": "/runner/sign-ins/rsi_00000000000000000000000001"
+    }
+  ]
+}

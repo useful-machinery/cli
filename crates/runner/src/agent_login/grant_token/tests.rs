@@ -66,6 +66,14 @@ impl Fixture {
 
     /// `new`, for a service whose environment also carries `variables`.
     pub(in crate::agent_login) fn serving(variables: &[(&str, &str)]) -> Self {
+        Self::setup(variables, false)
+    }
+
+    pub(in crate::agent_login) fn with_sign_ins(variables: &[(&str, &str)]) -> Self {
+        Self::setup(variables, true)
+    }
+
+    fn setup(variables: &[(&str, &str)], sign_ins: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         for directory in ["home", "state"] {
             fs::create_dir(root.path().join(directory)).unwrap();
@@ -77,21 +85,28 @@ impl Fixture {
         let home = OsString::from(root.path().join("home"));
         let clock = Arc::new(AtomicI64::new(START));
         let reading = Arc::clone(&clock);
-        let setup = Arc::new(AgentLoginSetup::new(
-            SetupDependencies::new(
-                Arc::clone(&cloud) as Arc<dyn AgentLoginCloud>,
-                FakeLoginCheck::new() as Arc<dyn LoginCheck>,
-                ServiceEnvironment::from_variables(
-                    variables
-                        .iter()
-                        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-                        .chain([(OsString::from("HOME"), home)]),
-                ),
-                &state.join("runner-state.json"),
-                recorder,
+        let dependencies = SetupDependencies::new(
+            Arc::clone(&cloud) as Arc<dyn AgentLoginCloud>,
+            FakeLoginCheck::new() as Arc<dyn LoginCheck>,
+            ServiceEnvironment::from_variables(
+                variables
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                    .chain([(OsString::from("HOME"), home)]),
             ),
-            move || OffsetDateTime::from_unix_timestamp(reading.load(Ordering::SeqCst)).unwrap(),
-        ));
+            &state.join("runner-state.json"),
+            recorder,
+        );
+        let dependencies = if sign_ins {
+            dependencies.with_sign_ins(Some(crate::agent_login::sign_in::fake_sign_in_program(
+                &state,
+            )))
+        } else {
+            dependencies
+        };
+        let setup = Arc::new(AgentLoginSetup::new(dependencies, move || {
+            OffsetDateTime::from_unix_timestamp(reading.load(Ordering::SeqCst)).unwrap()
+        }));
         Self {
             root,
             cloud,
@@ -99,6 +114,12 @@ impl Fixture {
             capture,
             clock,
         }
+    }
+
+    pub(in crate::agent_login) fn install_sign_in(&self, generation: u64) -> PathBuf {
+        self.cloud.answer_assignment_sign_in(generation);
+        self.setup
+            .install_sign_in_for_test(crate::agent_login::sign_in::FAKE_SIGN_IN_ID, generation)
     }
 
     /// Moves the setup's clock to `at`.
@@ -408,12 +429,17 @@ fn a_declared_integration_names_exactly_the_variables_the_runner_offers_it_under
     );
     assert_eq!(
         IntegrationProvider::ClaudeCode.environment_names(),
-        [CLAUDE_CODE_LOGIN_VARIABLE, CLAUDE_CODE_API_KEY_VARIABLE]
+        [
+            CLAUDE_CODE_LOGIN_VARIABLE,
+            CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
+            CLAUDE_CODE_API_KEY_VARIABLE
+        ]
     );
     assert_eq!(
         IntegrationProvider::ClaudeCode.step_credential_names(),
         [
             CLAUDE_CODE_LOGIN_VARIABLE,
+            CLAUDE_CODE_OAUTH_TOKEN_VARIABLE,
             CLAUDE_CODE_API_KEY_VARIABLE,
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_MANTLE",
@@ -520,6 +546,7 @@ fn an_admission_asks_for_tokens_even_where_the_host_provides_a_name() {
     fixture.answer_all(FakeGrantToken::Issue(2));
     // An earlier release's admission was issued a `github` token.
     let mut earlier = ReadinessDocument {
+        sign_ins: Vec::new(),
         updated_at: now(),
         logins: Vec::new(),
         unknown: Vec::new(),
@@ -1257,6 +1284,7 @@ fn an_idle_pass_marks_ended_each_entry_an_interrupted_runner_left_and_asks_cloud
     let fixture = Fixture::new();
     // An interrupted runner's entries: each names its run and has no end.
     let mut interrupted = ReadinessDocument {
+        sign_ins: Vec::new(),
         updated_at: now(),
         logins: Vec::new(),
         unknown: Vec::new(),
@@ -1777,7 +1805,8 @@ fn a_listed_entry_whose_names_the_runner_does_not_use_is_asked_for_nothing_and_r
         refused("GITHUB_TOKEN", "EXAMPLE_ACCESS_TOKEN_FILE"),
         refused("EXAMPLE_ACCESS_TOKEN", "GIT_CONFIG_KEY_0"),
         refused("CODEX_HOME", "EXAMPLE_ACCESS_TOKEN_FILE"),
-        refused("EXAMPLE_ACCESS_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
+        refused("EXAMPLE_ACCESS_TOKEN", CLAUDE_CODE_OAUTH_TOKEN_VARIABLE),
+        refused(CLAUDE_CODE_LOGIN_VARIABLE, "EXAMPLE_ACCESS_TOKEN_FILE"),
         refused("", "EXAMPLE_ACCESS_TOKEN_FILE"),
         refused("A-B", "EXAMPLE_ACCESS_TOKEN_FILE"),
         refused("GH_TOKEN", "EXAMPLE_ACCESS_TOKEN_FILE"),

@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 use useful_execution::{
-    CLAUDE_CODE_CLOUD_SELECTORS, CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE,
+    CLAUDE_CODE_CLOUD_SELECTORS, CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, CODEX_LOGIN_VARIABLE,
     EnvironmentSnapshot, is_declared_only_environment_name,
 };
 
@@ -41,7 +41,7 @@ fn fixed_names() -> impl Iterator<Item = &'static str> {
     grant_token::OFFERED_VARIABLES
         .into_iter()
         .flat_map(|(_, variable, file_variable)| [variable, file_variable])
-        .chain([CLAUDE_CODE_LOGIN_VARIABLE, CODEX_LOGIN_VARIABLE])
+        .chain([CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, CODEX_LOGIN_VARIABLE])
         .chain(ALIASES_AND_AGENT_HOST_NAMES)
         .chain(CLAUDE_CODE_CLOUD_SELECTORS.iter().copied())
 }

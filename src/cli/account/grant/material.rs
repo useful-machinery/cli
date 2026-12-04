@@ -1,26 +1,18 @@
-//! Reading a coding agent's login: a Codex `auth.json` or a Claude Code token, from a file or
-//! stream the member names or from the private home of a sign-in `useful` ran, which `useful
-//! account credential connect` reads through.
+//! Reading a Codex `auth.json` from a file or stream the member names, or from the private
+//! home of a sign-in `useful` ran.
 
 use std::path::Path;
 
 use anyhow::bail;
 use zeroize::Zeroizing;
 
-use super::super::super::secret_file::{FileMode, SecretInput, one_line};
+use super::super::super::secret_file::{FileMode, SecretInput};
 
 // The bounds Cloud enforces on material.
 const CODEX_LOGIN: SecretInput = SecretInput {
     name: "Codex login",
     max_bytes: 32 * 1024,
     max_text: "32 KiB",
-};
-pub(super) const MAX_CLAUDE_CODE_TOKEN: usize = 4096;
-const CLAUDE_CODE_TOKEN: SecretInput = SecretInput {
-    name: "Claude Code token",
-    // One trailing LF or CRLF is trimmed after reading.
-    max_bytes: MAX_CLAUDE_CODE_TOKEN as u64 + 2,
-    max_text: "4 KiB",
 };
 
 /// Reads a Codex `auth.json` to send byte for byte. Only its shape is checked: one JSON
@@ -37,14 +29,4 @@ pub(in crate::cli) fn read_codex_login(
         bail!("Codex login must be the JSON object of a Codex auth.json");
     }
     Ok(bytes)
-}
-
-/// Reads the token `claude setup-token` printed: one line of printable characters without
-/// spaces.
-pub(in crate::cli) fn read_claude_code_token(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    one_line(
-        CLAUDE_CODE_TOKEN.name,
-        MAX_CLAUDE_CODE_TOKEN,
-        CLAUDE_CODE_TOKEN.read(path)?,
-    )
 }

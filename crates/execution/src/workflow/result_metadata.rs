@@ -1871,7 +1871,8 @@ fn simple_failure_phase(code: FailureCodeV1, phase: FailurePhaseV1) -> bool {
         | FailureCodeV1::CommandLaunchPermissionDenied
         | FailureCodeV1::CommandLaunchInvalidInput
         | FailureCodeV1::CommandLaunchFailed
-        | FailureCodeV1::ChildAdmissionRejected => phase == FailurePhaseV1::Start,
+        | FailureCodeV1::ChildAdmissionRejected
+        | FailureCodeV1::CredentialUnavailable => phase == FailurePhaseV1::Start,
     }
 }
 

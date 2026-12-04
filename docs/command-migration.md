@@ -338,8 +338,8 @@ Retired, with no option in their place:
   doubled as show.
 - `useful account credential reconnect CREDENTIAL` replaces `integration connect --replace`, keeping the
   credential's ID and runners. It asks nothing and takes the source options of `create` that
-  suit the credential's provider: `--login`, `--device` and `--from-file` for Codex, `--token-file` for
-  Claude Code, and `--no-wait` and `--timeout` for an OAuth provider. `useful account credential
+  suit the credential's provider: `--login`, `--device` and `--from-file` for Codex, `--console` and
+  `--sso` for a Claude Code sign-in, and `--no-wait` and `--timeout` for an OAuth provider. `useful account credential
   connect PROVIDER` no longer replaces a credential you hold: it refuses and names `reconnect`
   with each credential's ID, on a terminal too.
 - `useful account credential connect --workflow` no longer signs in to a provider whose credentials

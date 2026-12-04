@@ -101,7 +101,7 @@ fn fixture_request() -> StepCredentialRequest {
             ),
             requirement(
                 IntegrationProvider::Linear,
-                IntegrationAs::Member,
+                IntegrationAs::Any,
                 true,
                 &[
                     "USEFUL_LINEAR_ACCESS_TOKEN",
@@ -114,6 +114,12 @@ fn fixture_request() -> StepCredentialRequest {
                 false,
                 &["GITLAB_TOKEN"],
             ),
+            requirement(
+                IntegrationProvider::Codex,
+                IntegrationAs::Member,
+                true,
+                &["CODEX_HOME"],
+            ),
         ],
         secrets: vec![("DEPLOY_KEY".to_owned(), IntegrationAs::Org)],
         retrying_credential_wait: true,
@@ -125,7 +131,10 @@ fn fixture_answer() -> StepCredentialAnswer {
         environment: [
             ("GH_TOKEN".into(), "fixture-token".into()),
             ("DEPLOY_KEY".into(), "fixture-secret".into()),
-            ("CLAUDE_CODE_OAUTH_TOKEN".into(), "fixture-login".into()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                "/runner/sign-ins/fixture-login".into(),
+            ),
             (
                 "GH_TOKEN_FILE".into(),
                 OsString::from_vec(b"/private/\xff-token".to_vec()),
@@ -139,17 +148,22 @@ fn fixture_answer() -> StepCredentialAnswer {
                 StepCredentialOutcome::Unmet {
                     reason: CredentialWaitReason::Exhausted,
                     resets_at: Some(4_102_444_800),
+                    no_member: true,
                 },
             ),
             (
                 IntegrationProvider::GitlabCom,
                 StepCredentialOutcome::Unanswered,
             ),
+            (
+                IntegrationProvider::Codex,
+                StepCredentialOutcome::Unavailable,
+            ),
         ]
         .into(),
         leases: vec![StepCredentialLease {
             id: "opaque-lease".into(),
-            variable: "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            variable: "CLAUDE_CONFIG_DIR".into(),
         }],
         identities: BTreeMap::from([(IntegrationProvider::Codex, key_identity())]),
     }

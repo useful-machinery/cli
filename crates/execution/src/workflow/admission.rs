@@ -1240,7 +1240,9 @@ impl SourceRevisionProvenance {
 pub const CODEX_LOGIN_VARIABLE: &str = "CODEX_HOME";
 
 /// The variable that carries a Claude Code login to its harness.
-pub const CLAUDE_CODE_LOGIN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub const CLAUDE_CODE_LOGIN_VARIABLE: &str = "CLAUDE_CONFIG_DIR";
+/// The OAuth token a host or legacy login check can supply to Claude Code.
+pub const CLAUDE_CODE_OAUTH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The variable that carries an Anthropic API key to Claude Code.
 pub const CLAUDE_CODE_API_KEY_VARIABLE: &str = "ANTHROPIC_API_KEY";
@@ -1332,7 +1334,11 @@ pub enum StepCredentialOutcome {
         reason: CredentialWaitReason,
         /// The reported reset of an exhausted credential, in Unix seconds.
         resets_at: Option<u64>,
+        /// There is no member who can repair this requirement.
+        no_member: bool,
     },
+    /// None of the admitted sides can supply or repair the credential.
+    Unavailable,
     Unanswered,
 }
 
@@ -1341,6 +1347,7 @@ impl StepCredentialOutcome {
         Self::Unmet {
             reason,
             resets_at: None,
+            no_member: false,
         }
     }
 }

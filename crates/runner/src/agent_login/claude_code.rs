@@ -1,27 +1,11 @@
-//! Keeping a delivered Claude Code login, the token `claude setup-token`
-//! printed, in a private file in the runner's agent-login directory and
-//! offering it to assignments outside host mode as `CLAUDE_CODE_OAUTH_TOKEN`.
+//! Detecting the Claude Code login the runner service already has.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use time::OffsetDateTime;
-use useful_execution::CLAUDE_CODE_LOGIN_VARIABLE;
-use zeroize::Zeroizing;
-
-use super::cloud::Delivery;
-use super::directory::{self, LoginDirectory};
-use super::readiness::Installation;
-use super::{
-    FailureCause, FailureStage, InstallRefusal, ServiceEnvironment, StepFailure,
-    login_file_present, valid_token,
-};
+use super::{ServiceEnvironment, login_file_present};
 
 /// The file a `/login` keeps in Claude Code's configuration directory.
 const CREDENTIALS_FILE: &str = ".credentials.json";
-/// The prefix of the temporary files the token file is written through.
-pub(crate) const TEMPORARY_PREFIX: &str = ".useful-claude-code.token.tmp";
 
 /// Whether the service already has a Claude Code login of its own: it carries
 /// `CLAUDE_CODE_OAUTH_TOKEN`, or a credentials file is present in Claude
@@ -42,76 +26,6 @@ fn configuration_directory(environment: &ServiceEnvironment) -> Option<PathBuf> 
         Some(directory) => Some(PathBuf::from(directory)).filter(|path| path.is_absolute()),
         None => environment.under_home(".claude"),
     }
-}
-
-/// Keeps `delivery` as the token file in the runner's directory, replacing
-/// any earlier one in one step. `recorded` is what the readiness document
-/// says the runner installed for Claude Code; a delivery older than its
-/// generation is refused.
-pub(crate) fn install_claude_code(
-    directory: &LoginDirectory,
-    recorded: Option<&Installation>,
-    delivery: &Delivery,
-    now: OffsetDateTime,
-) -> Result<Installation, InstallRefusal> {
-    if let Some(installation) = recorded
-        && installation.agent_login_id == delivery.agent_login_id
-        && delivery.generation < installation.generation
-    {
-        return Err(InstallRefusal::StaleGeneration);
-    }
-    if !valid_token(delivery.material.as_bytes()) {
-        return Err(InstallRefusal::InstallFailed(StepFailure {
-            stage: FailureStage::Delivery,
-            cause: FailureCause::InvalidResponse,
-        }));
-    }
-    directory::ensure_private_directory(directory.path())
-        .map_err(|error| InstallRefusal::failed(FailureStage::Directory, &error))?;
-    let path = directory.claude_code_token();
-    directory::write_file(&path, delivery.material.as_bytes(), TEMPORARY_PREFIX)
-        .map_err(|error| InstallRefusal::failed(FailureStage::Write, &error))?;
-    Ok(Installation {
-        agent_login_id: delivery.agent_login_id.clone(),
-        generation: delivery.generation,
-        installed_at: now,
-        installed_path: path,
-    })
-}
-
-/// The token as the runner reads it back: cleared when dropped and never
-/// shown by `Debug`.
-pub(crate) struct ClaudeCodeToken(Zeroizing<Vec<u8>>);
-
-impl std::fmt::Debug for ClaudeCodeToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ClaudeCodeToken([redacted])")
-    }
-}
-
-/// Reads the token file at `path` through the runner's bounded private-file
-/// read; `None` when there is none, or when it is not a private file holding
-/// one valid token.
-pub(crate) fn read_token(path: &Path) -> Option<ClaudeCodeToken> {
-    directory::read_token(path).map(ClaudeCodeToken)
-}
-
-/// `CLAUDE_CODE_OAUTH_TOKEN` with the token the runner keeps in `directory`,
-/// when it keeps one and the service has no Claude Code login of its own.
-/// For an assignment admitted in `cloud` or with no mode, the supplied
-/// service environment provides nothing (`ServiceEnvironment::under`).
-pub(crate) fn offered_token(
-    service: &ServiceEnvironment,
-    directory: &LoginDirectory,
-) -> Option<(OsString, OsString)> {
-    if foreign_login(service) {
-        return None;
-    }
-    let token = read_token(&directory.claude_code_token())?;
-    Some((
-        OsString::from(CLAUDE_CODE_LOGIN_VARIABLE),
-        OsString::from_vec(token.0.to_vec()),
-    ))
 }
 
 #[cfg(test)]

@@ -212,6 +212,7 @@ where
             provider,
             reason,
             resets_at,
+            no_member,
         } => {
             digest.write_tag(12);
             write_step_action(&mut digest, step, *action);
@@ -221,6 +222,7 @@ where
             if let Some(resets_at) = resets_at {
                 digest.write_u64(*resets_at);
             }
+            digest.write_tag(u8::from(*no_member));
         }
         Occurrence::CancellationOperationRequested { deadline, .. }
         | Occurrence::OrdinaryCancellationOperationRequested { deadline, .. }
@@ -402,6 +404,7 @@ where
         provider: IntegrationProvider,
         reason: CredentialWaitReason,
         resets_at: Option<u64>,
+        no_member: bool,
     ) -> Self {
         Self::new(Occurrence::CredentialWaitEntered {
             step,
@@ -409,6 +412,7 @@ where
             provider,
             reason,
             resets_at,
+            no_member,
         })
     }
 }
@@ -524,12 +528,14 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
                 provider,
                 reason,
                 resets_at,
+                no_member,
             } => Occurrence::CredentialWaitEntered {
                 step,
                 action,
                 provider,
                 reason,
                 resets_at,
+                no_member,
             },
             Occurrence::CancellationOperationRequested {
                 operation: _,
