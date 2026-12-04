@@ -19,8 +19,8 @@ use super::force_abort_evidence::{
 };
 use super::publication::{
     CancellationReasonV1, ContinuationDefinitionSourceV1, ContinuationPreparationV1,
-    ContinuationRecordV1, ContinuationRequestedDefinitionV1, DiagnosticStreamV1,
-    ExportProvenanceV1, ExportSourceV1, ExportUnavailableReasonV1, ExportV1,
+    ContinuationRecordV1, ContinuationRequestedDefinitionV1, ContinuationWorkspaceRebuildOutcomeV1,
+    DiagnosticStreamV1, ExportProvenanceV1, ExportSourceV1, ExportUnavailableReasonV1, ExportV1,
     FAILURE_DIAGNOSTIC_HTTP_STATUS, FailureCodeV1, FailureDiagnosticV1, FailurePhaseV1, FailureV1,
     FinalizationTriggerV1, ForceAbortPhaseV1, RecoveryHandlerFailureCodeV1,
     RecoveryHandlerOutcomeV1, RecoveryInvocationRoleV1, RecoveryInvocationStateV1,
@@ -566,6 +566,42 @@ pub(super) fn validate_continuation_record(record: &ContinuationRecordV1) -> boo
             .iter()
             .any(|id| !is_identifier(id) || !partition.insert(id.as_str()))
     {
+        return false;
+    }
+    let mut rebuild_steps = BTreeSet::new();
+    if !record.workspace_rebuilds().iter().all(|entry| {
+        let stage = entry.stage();
+        let step = entry.step();
+        let (creator, replayed) = match stage {
+            Some(stage) if step.is_some_and(is_identifier) => (
+                Some(stage),
+                record.reexecuted_steps.iter().any(|id| id == stage),
+            ),
+            Some(_) => return false,
+            None => (
+                step,
+                step.is_some_and(|step| record.rebuilt_workspaces.iter().any(|id| id == step)),
+            ),
+        };
+        rebuild_steps.insert((stage, step))
+            && match entry.outcome() {
+                ContinuationWorkspaceRebuildOutcomeV1::Rebuilt => {
+                    creator
+                        .is_none_or(|creator| record.inherited_step_ids().any(|id| id == creator))
+                        && !replayed
+                        && entry.failure.is_none()
+                        && entry.diagnostic.is_none()
+                }
+                ContinuationWorkspaceRebuildOutcomeV1::Replayed => {
+                    (creator.is_none() || replayed)
+                        && entry.failure.is_some()
+                        && entry
+                            .diagnostic
+                            .as_ref()
+                            .is_none_or(valid_failure_diagnostic)
+                }
+            }
+    }) {
         return false;
     }
     let definition_valid = match (&record.request.definition, &record.definition_source) {

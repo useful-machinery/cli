@@ -465,9 +465,50 @@
       "default": "required",
       "description": "Controls workflow impact when this node fails or is blocked. Omission resolves to required."
     },
-    "StepWorkspace": {
+    "WorkspaceType": {
+      "type": "string",
       "enum": ["new", "write", "read", "none"],
       "description": "new starts a workspace. Explicit write and read use the inherited workspace. Omitting workspace means write in the inherited workspace for a step and in the execution root for a finalizer. read declares that later nodes rely on no changes left there. none runs from declared inputs in its own empty directory and passes on the workspace of its prerequisites."
+    },
+    "StepWorkspace": {
+      "oneOf": [
+        { "$ref": "#/$defs/WorkspaceType" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": { "$ref": "#/$defs/WorkspaceType" },
+            "rebuild": { "$ref": "#/$defs/WorkspaceRebuild" }
+          },
+          "required": ["type"]
+        }
+      ]
+    },
+    "FinalizerWorkspace": {
+      "oneOf": [
+        { "$ref": "#/$defs/WorkspaceType" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "type": { "$ref": "#/$defs/WorkspaceType" } },
+          "required": ["type"]
+        }
+      ]
+    },
+    "WorkspaceRebuild": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "argv": { "$ref": "#/$defs/CommandArgv" },
+        "inputs": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/Identifier" },
+          "additionalProperties": { "$ref": "#/$defs/InputOrOutputReference" }
+        },
+        "environmentPassthrough": { "$ref": "#/$defs/EnvironmentPassthrough" },
+        "infrastructureExitCodes": { "$ref": "#/$defs/InfrastructureExitCodes" }
+      },
+      "required": ["argv"]
     },
     "Dependencies": {
       "type": "array",
@@ -489,19 +530,18 @@
       "default": ["succeeded", "failed", "cancelled"],
       "description": "Ordinary-phase triggers that select this finalizer. Omission selects all three."
     },
+    "CommandArgv": {
+      "type": "array",
+      "minItems": 1,
+      "prefixItems": [
+        { "type": "string", "minLength": 1, "not": { "pattern": "\u0000" } }
+      ],
+      "items": { "type": "string", "not": { "pattern": "\u0000" } }
+    },
     "Command": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {
-        "argv": {
-          "type": "array",
-          "minItems": 1,
-          "prefixItems": [
-            { "type": "string", "minLength": 1, "not": { "pattern": "\u0000" } }
-          ],
-          "items": { "type": "string", "not": { "pattern": "\u0000" } }
-        }
-      },
+      "properties": { "argv": { "$ref": "#/$defs/CommandArgv" } },
       "required": ["argv"]
     },
     "PiConfig": {
@@ -964,7 +1004,7 @@
         "kind": { "const": "cmd" },
         "failurePolicy": { "$ref": "#/$defs/FailurePolicy" },
         "after": { "$ref": "#/$defs/FinalizerAfter" },
-        "workspace": { "$ref": "#/$defs/StepWorkspace" },
+        "workspace": { "$ref": "#/$defs/FinalizerWorkspace" },
         "when": { "$ref": "#/$defs/FinalizerWhen" },
         "condition": { "$ref": "#/$defs/FinalizerCondition" },
         "cwd": { "$ref": "#/$defs/RuntimeRelativePath" },
@@ -982,7 +1022,7 @@
         "kind": { "const": "agent" },
         "failurePolicy": { "$ref": "#/$defs/FailurePolicy" },
         "after": { "$ref": "#/$defs/FinalizerAfter" },
-        "workspace": { "$ref": "#/$defs/StepWorkspace" },
+        "workspace": { "$ref": "#/$defs/FinalizerWorkspace" },
         "when": { "$ref": "#/$defs/FinalizerWhen" },
         "condition": { "$ref": "#/$defs/FinalizerCondition" },
         "cwd": { "$ref": "#/$defs/RuntimeRelativePath" },
@@ -1528,7 +1568,13 @@
         "triggers": { "$ref": "#/$defs/Triggers" },
         "mirror": { "$ref": "#/$defs/Mirror" },
         "slack": { "$ref": "#/$defs/Slack" },
-        "runnerLoss": { "$ref": "#/$defs/RunnerLoss" }
+        "runnerLoss": { "$ref": "#/$defs/RunnerLoss" },
+        "startingWorkspace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "rebuild": { "$ref": "#/$defs/WorkspaceRebuild" } },
+          "required": ["rebuild"]
+        }
       },
       "required": ["schemaVersion", "steps"]
     }

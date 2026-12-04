@@ -15,7 +15,7 @@ use super::workflow_run::{
     isolated_command, progress_records, result_step, run_record, source_revision_options,
 };
 use super::workflow_run_control::{
-    attempt_result, control_command, failed_stage_line, plain_status, summary_row,
+    attempt_result, control_command, failed_stage_line, plain_status, step_states, summary_row,
     summary_wait_line,
 };
 use super::workflow_status::signed_out;
@@ -1413,8 +1413,8 @@ fn a_plain_steps_nested_run_waits_at_its_two_element_path_and_continues_in_place
     );
 }
 
-fn nested_repair_tree(workspace: Option<&str>, runner: Option<&str>) -> TreeBundle {
-    let bundle = TreeBundle::new(
+fn nested_repair_root() -> TreeBundle {
+    TreeBundle::new(
         "schemaVersion: 1
 environmentPassthrough: [PHASE, COUNTER]
 outcomes: [landed, failed]
@@ -1424,7 +1424,11 @@ steps:
     workflow: part.yaml
     on: {checked: exit.landed, failed: exit.failed}
 ",
-    );
+    )
+}
+
+fn nested_repair_tree(workspace: Option<&str>, runner: Option<&str>) -> TreeBundle {
+    let bundle = nested_repair_root();
     let runner = runner.map_or_else(String::new, |runner| format!("runner: {runner}, "));
     bundle.write_source(
         "part.yaml",
@@ -1477,6 +1481,7 @@ fn nested_repair_wait(
     bundle: &TreeBundle,
     home: &Home,
     counter: &Path,
+    step: &str,
     release: Option<serde_json::Value>,
 ) -> PathBuf {
     let mut create = isolated_command(&["workflow".into(), "run".into(), "create".into()]);
@@ -1493,7 +1498,7 @@ fn nested_repair_wait(
     let wait = &terminal["wait"];
     assert_eq!(terminal["outcome"], "waiting", "{terminal}");
     assert_eq!(wait["kind"], "repair", "{wait}");
-    assert_eq!(wait["step"], serde_json::json!(["outer", "work"]), "{wait}");
+    assert_eq!(wait["step"], serde_json::json!(["outer", step]), "{wait}");
     assert_eq!(wait.get("release"), release.as_ref());
     let run = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
     assert_eq!(
@@ -1524,7 +1529,7 @@ fn a_carried_release_wait_reuses_the_nested_run_in_place_and_on_handover() {
     let release = serde_json::json!({"resumesFrom": "outer"});
 
     let counter = base.join("handover-calls");
-    let run = nested_repair_wait(&bundle, &home, &counter, Some(release.clone()));
+    let run = nested_repair_wait(&bundle, &home, &counter, "work", Some(release.clone()));
     chained(&retry_nested_repair(
         &home,
         &run,
@@ -1537,12 +1542,133 @@ fn a_carried_release_wait_reuses_the_nested_run_in_place_and_on_handover() {
     assert_eq!(fs::read_to_string(&counter).unwrap(), "prepare\n");
 
     let counter = base.join("in-place-calls");
-    let run = nested_repair_wait(&bundle, &home, &counter, Some(release));
+    let run = nested_repair_wait(&bundle, &home, &counter, "work", Some(release));
     chained(&retry_nested_repair(&home, &run, &counter, &[]));
     assert_eq!(run_record(&run)["outcome"], "landed");
     assert_eq!(ordinals_of(&run.join("children/outer")), ["000001"]);
     assert_eq!(attempt_count(&run.join("children/outer/000001")), 2);
     assert_eq!(fs::read_to_string(counter).unwrap(), "prepare\n");
+}
+
+#[test]
+fn retry_rebuilds_the_missing_workspace_of_a_nested_child() {
+    let bundle = nested_repair_tree(None, None);
+    bundle.write_source(
+        "work.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER]
+steps:
+  seed:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'echo rebuild >> "$COUNTER"; printf seeded > base.txt']
+        environmentPassthrough: [COUNTER]
+    command: {argv: [sh, -ec, 'echo seed >> "$COUNTER"; printf seeded > base.txt']}
+  build:
+    kind: cmd
+    workspace: write
+    dependsOn: [seed]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test "$(cat base.txt)" = seeded']}
+"#,
+    );
+    let home = Home::new();
+    let counter = bundle.execution_root().parent().unwrap().join("calls");
+    let run = nested_repair_wait(&bundle, &home, &counter, "work", None);
+    let work = run.join("children/outer/000001/children/work");
+    assert_eq!(ordinals_of(&work), ["000001"]);
+    let child = work.join("000001");
+    fs::remove_dir_all(child.join("workspaces")).unwrap();
+
+    chained(&retry_nested_repair(&home, &run, &counter, &[]));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(
+        fs::read_to_string(counter).unwrap(),
+        "prepare\nseed\nrebuild\n"
+    );
+    assert_eq!(attempt_count(&child), 2);
+    assert_eq!(
+        attempt_result(&child, 2)["continuation"]["workspaceRebuilds"],
+        serde_json::json!([{"step": "seed", "outcome": "rebuilt"}])
+    );
+}
+
+#[test]
+fn retry_rebuilds_a_nested_stage_workspace_and_continues_the_failed_child() {
+    let bundle = nested_repair_root();
+    bundle.write_source(
+        "part.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER]
+outcomes: [checked, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: exit.failed}}
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: exit.checked, failed: {wait: repair, then: design}}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [COUNTER]
+steps:
+  open:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        environmentPassthrough: [COUNTER]
+        argv: [sh, -ec, 'cp "$COUNTER.brief" brief.txt; cp "$COUNTER.draft" draft.txt; echo rebuild >> "$COUNTER"']
+    command: {argv: [sh, -ec, 'printf brief > brief.txt; cp brief.txt "$COUNTER.brief"; echo open >> "$COUNTER"']}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER]
+steps:
+  draft:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test "$(cat brief.txt)" = brief; printf draft > draft.txt; cp draft.txt "$COUNTER.draft"; echo draft >> "$COUNTER"']}
+  test:
+    kind: cmd
+    dependsOn: [draft]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test "$(cat brief.txt)" = brief; test "$(cat draft.txt)" = draft']}
+"#,
+    );
+    let home = Home::new();
+    let counter = bundle.execution_root().parent().unwrap().join("calls");
+    let run = nested_repair_wait(&bundle, &home, &counter, "design", None);
+    let nested = run.join("children/outer/000001");
+    let setup = nested.join("children/setup");
+    fs::remove_dir_all(setup.join("000001/workspaces")).unwrap();
+
+    chained(&retry_nested_repair(&home, &run, &counter, &[]));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(
+        fs::read_to_string(counter).unwrap(),
+        "open\ndraft\nrebuild\n"
+    );
+    assert_eq!(ordinals_of(&setup), ["000001"]);
+    assert_eq!(attempt_count(&setup.join("000001")), 1);
+    let design = nested.join("children/design");
+    assert_eq!(ordinals_of(&design), ["000001"]);
+    let child = design.join("000001");
+    assert_eq!(attempt_count(&child), 2);
+    assert_eq!(
+        step_states(&attempt_result(&child, 2)),
+        [
+            ("draft".to_owned(), "inherited".to_owned()),
+            ("test".to_owned(), "succeeded".to_owned()),
+        ]
+    );
+    let result = attempt_result(&nested, 2);
+    let continuation = &result["continuation"];
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["design"]));
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"stage": "setup", "step": "open", "outcome": "rebuilt"}])
+    );
 }
 
 #[test]
@@ -1557,6 +1683,7 @@ fn handover_reuses_a_carried_release_wait_that_uses_the_execution_root() {
         &bundle,
         &home,
         &counter,
+        "work",
         Some(serde_json::json!({"resumesFrom": "outer"})),
     );
     let output = retry_nested_repair(
@@ -1576,7 +1703,7 @@ fn handover_reuses_a_carried_release_wait_that_uses_the_execution_root() {
 fn a_carried_wait_without_runner_release_has_no_release_judgment() {
     let bundle = nested_repair_tree(Some("new"), None);
     let counter = bundle.execution_root().join("calls");
-    nested_repair_wait(&bundle, &Home::new(), &counter, None);
+    nested_repair_wait(&bundle, &Home::new(), &counter, "work", None);
 }
 
 // SC-WFROUTE-1: the answered carried wait continues the same nested run in a new attempt from

@@ -2356,6 +2356,103 @@ fn status_schema_definition(definition: &str) -> jsonschema::Validator {
 }
 
 #[test]
+fn workspace_rebuild_records_match_the_view_and_status_schemas() {
+    let digest = json!({"algorithm": "sha256", "value": "0".repeat(64)});
+    let record = json!({
+        "request": {"fromSteps": ["rerun"], "definition": "inherited"},
+        "fromSteps": ["rerun"],
+        "reexecutedSteps": ["rerun"],
+        "inheritedSteps": [
+            {"id": "produce", "priorState": "succeeded", "definitionChanged": false},
+            {"id": "open", "priorState": "succeeded", "definitionChanged": false}
+        ],
+        "definitionSource": {"kind": "inherited", "manifestDigest": digest, "priorManifestDigest": digest},
+        "workspace": {
+            "executionRoot": "/tmp/execution",
+            "priorExecutionRoot": "/tmp/execution",
+            "startSnapshot": null,
+            "modified": "unknown",
+            "quiescence": null
+        }
+    });
+    for schema in [
+        view_schema_definition("Continuation"),
+        status_schema_definition("Continuation"),
+    ] {
+        let mut replayed = record.clone();
+        replayed["rebuiltWorkspaces"] = json!(["rerun"]);
+        replayed["workspaceRebuilds"] = json!([
+            {"step": "rerun", "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}}
+        ]);
+        assert!(schema.is_valid(&replayed), "{replayed}");
+
+        let mut starting = record.clone();
+        starting["inheritedSteps"] = json!([]);
+        let starting_rebuilt = json!({"outcome": "rebuilt"});
+        let failure = json!({"code": "command_exit", "exitCode": 1});
+        let starting_replayed = json!({"outcome": "replayed", "failure": failure});
+        for (entries, valid) in [
+            (json!([starting_rebuilt]), true),
+            (json!([starting_replayed]), true),
+            (json!([starting_rebuilt, starting_replayed]), false),
+            (json!([{"outcome": "replayed"}]), false),
+            (json!([{"outcome": "rebuilt", "failure": failure}]), false),
+            (
+                json!([{"outcome": "rebuilt", "diagnostic": {"osError": 2}}]),
+                false,
+            ),
+        ] {
+            starting["workspaceRebuilds"] = entries;
+            assert_eq!(schema.is_valid(&starting), valid, "{starting}");
+        }
+
+        let stage_rebuilt = json!({"stage": "produce", "step": "open", "outcome": "rebuilt"});
+        let stage_replayed =
+            json!({"stage": "rerun", "step": "open", "outcome": "replayed", "failure": failure});
+        for (entries, valid) in [
+            (json!([{"step": "produce", "outcome": "rebuilt"}]), true),
+            (json!([{"step": "produce", "outcome": "ignored"}]), false),
+            (json!([{"step": null, "outcome": "rebuilt"}]), false),
+            (json!([{"step": "", "outcome": "rebuilt"}]), false),
+            (json!([{"step": "rerun", "outcome": "replayed"}]), false),
+            (
+                json!([{"step": "produce", "outcome": "rebuilt", "failure": {"code": "command_exit"}}]),
+                false,
+            ),
+            (
+                json!([{"step": "produce", "outcome": "rebuilt", "extra": true}]),
+                false,
+            ),
+            (json!([stage_rebuilt]), true),
+            (json!([stage_replayed]), true),
+            (json!([stage_rebuilt, stage_replayed]), true),
+            (
+                json!([stage_rebuilt, {"step": "open", "outcome": "rebuilt"}]),
+                true,
+            ),
+            (json!([stage_rebuilt, starting_rebuilt]), true),
+            (json!([{"stage": "produce", "outcome": "rebuilt"}]), false),
+            (
+                json!([{"stage": "rerun", "step": "open", "outcome": "replayed"}]),
+                false,
+            ),
+            (
+                json!([{"stage": "", "step": "open", "outcome": "rebuilt"}]),
+                false,
+            ),
+            (
+                json!([{"stage": null, "step": "open", "outcome": "rebuilt"}]),
+                false,
+            ),
+        ] {
+            let mut candidate = record.clone();
+            candidate["workspaceRebuilds"] = entries;
+            assert_eq!(schema.is_valid(&candidate), valid, "{candidate}");
+        }
+    }
+}
+
+#[test]
 fn recovery_handler_kind_enums_match_the_engine() {
     use crate::workflow::local_run::DurableRecoveryHandlerKindV1;
 

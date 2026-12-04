@@ -642,6 +642,14 @@ fn assert_resolution_invalid_fixtures(directory: &Path) {
         ("undeclared-input-reference", "unknown_input"),
         ("unknown-dependency", "missing_dependency"),
         ("workspace-ambiguous", "workspace_ambiguous"),
+        (
+            "workspace-rebuild-input-unavailable",
+            "workspace_rebuild_input_unavailable",
+        ),
+        (
+            "workspace-rebuild-without-new",
+            "workspace_rebuild_without_new",
+        ),
     ]);
     for path in fixture_entries(directory) {
         assert!(

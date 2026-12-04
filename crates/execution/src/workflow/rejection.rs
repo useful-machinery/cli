@@ -265,6 +265,10 @@ impl<'a> RejectionLocation<'a> {
             ValidationLocation::RecoveryEnvironmentPassthrough { step } => {
                 Self::for_step("recovery_environment_passthrough", step)
             }
+            ValidationLocation::WorkspaceRebuildEnvironmentPassthrough { step } => Self {
+                step: step.as_deref(),
+                ..Self::simple("workspace_rebuild_environment_passthrough")
+            },
             ValidationLocation::FinalizerEnvironmentPassthrough { finalizer } => {
                 Self::for_finalizer("environment_passthrough", finalizer)
             }
@@ -275,6 +279,11 @@ impl<'a> RejectionLocation<'a> {
             ValidationLocation::StepInput { step, input } => Self {
                 input: Some(input),
                 ..Self::for_step("step_input", step)
+            },
+            ValidationLocation::WorkspaceRebuildInput { step, input } => Self {
+                step: step.as_deref(),
+                input: Some(input),
+                ..Self::simple("workspace_rebuild_input")
             },
             ValidationLocation::MessageText { step, index } => Self {
                 index: Some(*index),
@@ -805,6 +814,14 @@ fn validation_classification(kind: ValidationFailureKind) -> (&'static str, &'st
         ValidationFailureKind::NewWorkspaceCwd => (
             "new_workspace_cwd",
             "Remove cwd from a step that declares workspace: new.",
+        ),
+        ValidationFailureKind::WorkspaceRebuildWithoutNew => (
+            "workspace_rebuild_without_new",
+            "Set workspace.type to new or remove workspace.rebuild.",
+        ),
+        ValidationFailureKind::WorkspaceRebuildInputUnavailable => (
+            "workspace_rebuild_input_unavailable",
+            "Use a workflow input or, for a step's rebuild, an output of that step or one of its prerequisites.",
         ),
         ValidationFailureKind::NoneWorkspaceCwd => (
             "none_workspace_cwd",
@@ -1383,6 +1400,7 @@ mod tests {
             ValidationLocation::FinalizerAgentProfileReference { finalizer: text() },
             ValidationLocation::EnvironmentPassthrough { step: text() },
             ValidationLocation::RecoveryEnvironmentPassthrough { step: text() },
+            ValidationLocation::WorkspaceRebuildEnvironmentPassthrough { step: None },
             ValidationLocation::FinalizerEnvironmentPassthrough { finalizer: text() },
             ValidationLocation::StepDependency {
                 step: text(),
@@ -1390,6 +1408,10 @@ mod tests {
             },
             ValidationLocation::StepInput {
                 step: text(),
+                input: text(),
+            },
+            ValidationLocation::WorkspaceRebuildInput {
+                step: Some(text()),
                 input: text(),
             },
             ValidationLocation::MessageText {
@@ -1526,6 +1548,7 @@ mod tests {
             "step",
             "step_dependency",
             "step_input",
+            "workspace_rebuild_input",
             "step_output",
             "step_condition",
             "step_workflow",
@@ -1542,6 +1565,7 @@ mod tests {
             "recovery_prompt",
             "recovery_agent_profile_reference",
             "recovery_environment_passthrough",
+            "workspace_rebuild_environment_passthrough",
             "finalizer_after",
             "finalizer_input",
             "finalizer_message_text",

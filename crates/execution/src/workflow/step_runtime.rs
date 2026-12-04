@@ -5383,7 +5383,7 @@ struct PreparedAgent {
     materialized: MaterializedAgentInvocation,
 }
 
-struct PreparedCommand {
+pub(super) struct PreparedCommand {
     program: PathBuf,
     arguments: Vec<OsString>,
     cwd: AdmittedWorkingDirectory,
@@ -5401,6 +5401,22 @@ struct CommandLaunchParameters<Observer> {
 }
 
 impl PreparedCommand {
+    pub(super) fn into_command(self) -> Result<std::process::Command, StepStartFailure> {
+        if !self.cwd.validate_execution_root() {
+            return Err(StepStartFailure::WorkingDirectory(
+                self.cwd.rebound_failure().into(),
+            ));
+        }
+        let mut command = std::process::Command::new(self.program);
+        command
+            .args(self.arguments)
+            .env_clear()
+            .envs(self.environment.variables())
+            .stdin(Stdio::null());
+        self.cwd.bind_command(&mut command);
+        Ok(command)
+    }
+
     fn launch_registered<Deadline, Observer>(
         self,
         parameters: CommandLaunchParameters<Observer>,
@@ -5828,7 +5844,7 @@ impl From<WorkingDirectorySelectionFailure> for WorkingDirectoryFailure {
     }
 }
 
-fn prepare_command(
+pub(super) fn prepare_command(
     argv: &[String],
     cwd: AdmittedWorkingDirectory,
     environment: EnvironmentSnapshot,

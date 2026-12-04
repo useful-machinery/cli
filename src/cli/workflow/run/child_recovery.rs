@@ -19,11 +19,12 @@ use useful_execution::{
     AdmittedWorkflow, AttemptControls, CancellationSource, ChildRunDirectory, ChildRunRequest,
     ContinuationDefinitionMode, ContinuationEdgeV1, ContinuationReasonV1, ControlContext,
     FailedAttemptRestart, LocalAttemptOwner, LocalContinuationOpen, LocalRetryRejection,
-    LocalRunDirectoryError, PendingLocalContinuation, ReplayControlSource, ResolutionFailure,
-    ResolvedWorkflow, RunState, TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild,
-    WaitKind, WaitRecord, WorkflowRunPresentationResult, acquire_local_continuation,
-    attempt_controls, completed_inputs_match, dispatched_child_run, latest_attempt_failed,
-    resolve_workflow_file, resolve_workflow_file_with_agent_profiles, wait_child,
+    LocalRunDirectoryError, LocalStartingWorkspaceRebuild, LocalWorkspaceRebuild,
+    PendingLocalContinuation, ReplayControlSource, ResolutionFailure, ResolvedWorkflow, RunState,
+    TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild, WaitKind, WaitRecord,
+    WorkflowRunPresentationResult, acquire_local_continuation, attempt_controls,
+    completed_inputs_match, dispatched_child_run, latest_attempt_failed, resolve_workflow_file,
+    resolve_workflow_file_with_agent_profiles, wait_child,
 };
 
 use super::create::{
@@ -32,6 +33,7 @@ use super::create::{
 };
 use super::resume::{
     ContinuationCandidate, Unadmitted, admit_continuation_in, continuation_output,
+    workspace_rebuild_refusal,
 };
 
 /// The code every ownership or selection refusal of a repair continuation reports: automatic
@@ -80,6 +82,96 @@ impl ChildContinuation {
     }
 }
 
+/// Rebuilds the missing files of held children before the root claims its attempt.
+pub(super) fn rebuild_missing_workspaces(
+    recoveries: &mut ChildRecoveries,
+    interrupted: impl Fn() -> bool,
+    failures: &mut Vec<(String, String)>,
+) -> Result<LocalWorkspaceRebuild, LocalRunDirectoryError> {
+    rebuild_held_workspaces(
+        recoveries.primary.as_mut(),
+        &mut recoveries.replayed,
+        "",
+        &interrupted,
+        failures,
+    )
+}
+
+fn rebuild_held_workspaces(
+    primary: Option<&mut ChildRecovery>,
+    replayed: &mut ChildReplayVisits,
+    prefix: &str,
+    interrupted: &impl Fn() -> bool,
+    failures: &mut Vec<(String, String)>,
+) -> Result<LocalWorkspaceRebuild, LocalRunDirectoryError> {
+    for child in primary
+        .into_iter()
+        .chain(replayed.iter_mut().flat_map(|(_, visit)| visit))
+    {
+        let (step, continuation, descendants) = match child {
+            ChildRecovery::Continue {
+                step, continuation, ..
+            } => (step, continuation, None),
+            ChildRecovery::Replay {
+                step,
+                continuation,
+                stages,
+                ..
+            } => (step, continuation, Some((None, stages))),
+            ChildRecovery::Nested {
+                step,
+                continuation,
+                recoveries,
+                ..
+            } => (
+                step,
+                continuation,
+                Some((recoveries.primary.as_mut(), &mut recoveries.replayed)),
+            ),
+            ChildRecovery::Fresh { .. }
+            | ChildRecovery::Adopt { .. }
+            | ChildRecovery::Retry { .. }
+            | ChildRecovery::Waiting { .. } => continue,
+        };
+        let path = format!("{prefix}{step}/");
+        // A root attempt can chain and keep a child it did not dispatch.
+        if continuation.pending.workspace_rebuilds().is_empty() {
+            match continuation.pending.rebuild_missing_workspaces(
+                &continuation.admitted,
+                &continuation.from,
+                interrupted,
+            )? {
+                LocalWorkspaceRebuild::Ready => {}
+                LocalWorkspaceRebuild::Interrupted => {
+                    return Ok(LocalWorkspaceRebuild::Interrupted);
+                }
+                LocalWorkspaceRebuild::Refused { step, cause } => {
+                    return Ok(LocalWorkspaceRebuild::Refused {
+                        step: format!("{path}{step}"),
+                        cause,
+                    });
+                }
+            }
+            failures.extend(
+                continuation
+                    .pending
+                    .workspace_rebuilds()
+                    .iter()
+                    .filter_map(|entry| {
+                        Some((format!("{path}{}", entry.step()?), entry.failure_code()?))
+                    }),
+            );
+        }
+        if let Some((primary, replayed)) = descendants {
+            let outcome = rebuild_held_workspaces(primary, replayed, &path, interrupted, failures)?;
+            if !matches!(outcome, LocalWorkspaceRebuild::Ready) {
+                return Ok(outcome);
+            }
+        }
+    }
+    Ok(LocalWorkspaceRebuild::Ready)
+}
+
 /// A parent's continuation of a repair or host wait at `target`, admitted in `admitted`'s
 /// execution root. Workspace replay can continue a verified leaf in rebuilt files.
 pub(super) struct Repair<'a> {
@@ -88,6 +180,7 @@ pub(super) struct Repair<'a> {
     pub(super) target: &'a str,
     pub(super) explicit_root: bool,
     pub(super) replaying_workspace: bool,
+    pub(super) starting_workspace_rebuilt: bool,
     /// Earlier stages can reproduce different inputs, which dispatch checks as it runs.
     pub(super) deferred_inputs: bool,
 }
@@ -238,7 +331,6 @@ pub(super) async fn prepare_adopted_workspace(
         tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
         definition: record.definition,
         revision: record.revision,
-        execution_root: parent.prior_execution_root().to_owned(),
     };
     let opened = blocking_operation(move || {
         let (child, _) = open_replayed_child(&expected)?;
@@ -301,7 +393,6 @@ struct Expected {
     tree_digest: Option<String>,
     definition: Option<String>,
     revision: Option<u64>,
-    execution_root: PathBuf,
 }
 
 /// The child's continuation as the blocking preflight leaves it: a fresh stage, or the
@@ -380,6 +471,7 @@ async fn prepare_stage(
         target,
         explicit_root,
         replaying_workspace,
+        starting_workspace_rebuilt,
         deferred_inputs,
     } = repair;
     let refuse = |message: &'static str| {
@@ -447,7 +539,6 @@ async fn prepare_stage(
         tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
         definition: record.definition,
         revision: record.revision,
-        execution_root: execution_root.clone(),
     };
     let verified = match blocking_operation(move || open_failed_child(&expected)).await {
         Ok(Opened::Fresh) => return Ok(None),
@@ -481,6 +572,9 @@ async fn prepare_stage(
             || super::create::has_workflow_steps(&workflow)
         {
             return Ok(None);
+        }
+        if starting_workspace_rebuilt {
+            pending.mark_starting_workspace_rebuilt();
         }
         pending
             .select_handover(&workflow, &from)
@@ -606,6 +700,107 @@ pub(super) async fn prepare_replay(
     cancellation: &CancellationSource,
     output: (&useful_execution::PresentationConfig, ExecutionLeaf),
 ) -> Result<Option<ChildRecovery>, Unprepared> {
+    let Some((mut pending, tree)) =
+        open_recorded_replay_child(parent, admitted, &child, output).await?
+    else {
+        return Ok(None);
+    };
+    let workflow = pending.previous_definition().clone();
+    let Some(from) = pending
+        .select_completed_child_replay()
+        .await
+        .map_err(Unprepared::Diagnosed)?
+    else {
+        return Ok(Some(ChildRecovery::Adopt {
+            step: child.step,
+            item: child.item,
+            directory: pending.run_directory().to_owned(),
+            verified: Some(pending),
+            replay: true,
+        }));
+    };
+    let child_admitted =
+        admit_replay_child(&pending, admitted, &from, tree, cancellation, output).await?;
+    let stages = if super::create::has_workflow_steps(&workflow) {
+        prepare_replay_visits(&pending, &child_admitted, &from, None, cancellation, output).await?
+    } else {
+        ChildReplayVisits::new()
+    };
+    if stages.iter().all(|(_, visit)| visit.is_empty())
+        && pending.completed_replay_runs_every_step(&from)
+    {
+        return Ok(None);
+    }
+    Ok(Some(ChildRecovery::Replay {
+        step: child.step,
+        item: child.item,
+        stages,
+        continuation: Box::new(ChildContinuation {
+            pending: *pending,
+            workflow,
+            admitted: child_admitted,
+            from,
+            mode: ContinuationDefinitionMode::Inherited,
+            reason: ContinuationReasonV1::Resume,
+            edge: None,
+        }),
+    }))
+}
+
+pub(super) async fn rebuild_stage_workspace(
+    parent: &mut PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    from: &[String],
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<Option<(String, LocalStartingWorkspaceRebuild)>, Unprepared> {
+    let Some(creator) = parent
+        .stage_workspace_creator(admitted.workflow(), from)
+        .map_err(Unprepared::Diagnosed)?
+    else {
+        return Ok(None);
+    };
+    let Some((mut pending, tree)) =
+        open_recorded_replay_child(parent, admitted, &creator.child, output).await?
+    else {
+        return Ok(None);
+    };
+    let Some(from) = pending
+        .select_completed_child_replay()
+        .await
+        .map_err(Unprepared::Diagnosed)?
+    else {
+        return Ok(None);
+    };
+    let child_admitted =
+        admit_replay_child(&pending, admitted, &from, tree, cancellation, output).await?;
+    let step = creator.step.clone();
+    let cancellation = cancellation.clone();
+    let (pending, rebuild) = blocking_operation(move || {
+        let rebuild = pending.rebuild_stage_workspace(&child_admitted, &step, || {
+            cancellation.interruption_requested()
+        })?;
+        Ok::<_, LocalRunDirectoryError>((pending, rebuild))
+    })
+    .await
+    .map_err(|error| match error {
+        BlockingOperationError::Operation(error) => Unprepared::Diagnosed(error),
+        BlockingOperationError::WorkerUnavailable => {
+            Unprepared::Failed("rebuild the stage workspace")
+        }
+    })?;
+    let workspace = format!("{}/{}", creator.child.step, creator.step);
+    let result = parent.record_stage_workspace_rebuild(creator, rebuild);
+    drop(pending);
+    Ok(Some((workspace, result)))
+}
+
+async fn open_recorded_replay_child(
+    parent: &PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    child: &ChildRunDirectory,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<Option<(Box<PendingLocalContinuation>, ValidatedTree)>, Unprepared> {
     let refuse = |message| {
         Unprepared::Rejected(
             continuation_output(output.0.clone(), output.1, parent.run_directory())
@@ -626,7 +821,7 @@ pub(super) async fn prepare_replay(
         .map_err(Unprepared::Diagnosed)?
         .ok_or_else(|| refuse(REPLAY_UNOWNED))?;
     let expected = Expected {
-        directory: child.directory,
+        directory: child.directory.clone(),
         parent_directory: parent.run_directory().to_owned(),
         root: None,
         next_attempt: parent.prior_attempt_number().saturating_add(1),
@@ -640,43 +835,37 @@ pub(super) async fn prepare_replay(
         tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
         definition: record.definition,
         revision: record.revision,
-        execution_root: admitted.execution().root().to_owned(),
     };
-    let execution_root = expected.execution_root.clone();
-    let verified = blocking_operation(move || open_replayed_child(&expected)).await;
-    let (mut pending, tree) = match verified {
-        Ok(verified) => verified,
+    match blocking_operation(move || open_replayed_child(&expected)).await {
+        Ok(verified) => Ok(Some(verified)),
         Err(BlockingOperationError::Operation(refusal)) => {
-            return Err(rendered_refusal(*refusal, &refuse, output));
+            Err(rendered_refusal(*refusal, &refuse, output))
         }
         Err(BlockingOperationError::WorkerUnavailable) => {
-            return Err(Unprepared::Failed("verify the completed child run"));
+            Err(Unprepared::Failed("verify the completed child run"))
         }
-    };
-    let workflow = pending.previous_definition().clone();
-    let Some(from) = pending
-        .select_completed_child_replay()
-        .await
-        .map_err(Unprepared::Diagnosed)?
-    else {
-        return Ok(Some(ChildRecovery::Adopt {
-            step: child.step,
-            item: child.item,
-            directory: pending.run_directory().to_owned(),
-            verified: Some(pending),
-            replay: true,
-        }));
-    };
+    }
+}
+
+async fn admit_replay_child(
+    pending: &PendingLocalContinuation,
+    parent: &AdmittedWorkflow,
+    from: &[String],
+    tree: ValidatedTree,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<AdmittedWorkflow, Unprepared> {
+    let workflow = pending.previous_definition();
     let candidate = ContinuationCandidate {
-        inputs: pending.candidate_inputs(&workflow),
-        workflow: &workflow,
-        from: &from,
-        execution_root,
+        inputs: pending.candidate_inputs(workflow),
+        workflow,
+        from,
+        execution_root: parent.execution().root().to_owned(),
         tree: Some(tree),
     };
-    let environment = ChildLaunchEnvironment::from_parent(admitted);
+    let environment = ChildLaunchEnvironment::from_parent(parent);
     let (admitted, _) =
-        match admit_continuation_in(&pending, candidate, Some(environment), cancellation, output)
+        match admit_continuation_in(pending, candidate, Some(environment), cancellation, output)
             .await
         {
             Ok(admitted) => admitted,
@@ -686,30 +875,7 @@ pub(super) async fn prepare_replay(
     pending
         .validate_execution_root(&admitted)
         .map_err(Unprepared::Diagnosed)?;
-    let stages = if super::create::has_workflow_steps(&workflow) {
-        prepare_replay_visits(&pending, &admitted, &from, None, cancellation, output).await?
-    } else {
-        ChildReplayVisits::new()
-    };
-    if stages.iter().all(|(_, visit)| visit.is_empty())
-        && pending.completed_replay_runs_every_step(&from)
-    {
-        return Ok(None);
-    }
-    Ok(Some(ChildRecovery::Replay {
-        step: child.step,
-        item: child.item,
-        stages,
-        continuation: Box::new(ChildContinuation {
-            pending: *pending,
-            workflow,
-            admitted,
-            from,
-            mode: ContinuationDefinitionMode::Inherited,
-            reason: ContinuationReasonV1::Resume,
-            edge: None,
-        }),
-    }))
+    Ok(admitted)
 }
 
 pub(super) fn replays_wait(kind: WaitKind, reason: ContinuationReasonV1) -> bool {
@@ -814,6 +980,7 @@ async fn prepare_nested(
         target,
         explicit_root,
         replaying_workspace,
+        starting_workspace_rebuilt,
         deferred_inputs,
     } = repair;
     let refuse = |message: &'static str| {
@@ -892,7 +1059,6 @@ async fn prepare_nested(
         tree_digest: parent.tree_copy().map(|(_, tree)| tree.digest().to_owned()),
         definition: record.definition,
         revision: record.revision,
-        execution_root: parent.prior_execution_root().to_owned(),
     };
     let carried = (wait.clone(), nested_step, child);
     let opened = blocking_operation(move || {
@@ -951,6 +1117,9 @@ async fn prepare_nested(
         return Err(refuse(NESTED_ROOT_CHANGED));
     }
     if replaying_workspace {
+        if starting_workspace_rebuilt {
+            pending.mark_starting_workspace_rebuilt();
+        }
         pending
             .select_handover(&workflow, &from)
             .await
@@ -974,6 +1143,35 @@ async fn prepare_nested(
         };
     if let Err(error) = pending.validate_execution_root(&nested_admitted) {
         return Err(Unprepared::Diagnosed(error));
+    }
+    if replaying_workspace {
+        match rebuild_stage_workspace(&mut pending, &nested_admitted, &from, cancellation, output)
+            .await?
+        {
+            Some((_, LocalStartingWorkspaceRebuild::Rebuilt)) => {
+                pending
+                    .select_handover(&workflow, &from)
+                    .await
+                    .map_err(Unprepared::Diagnosed)?;
+            }
+            Some((_, LocalStartingWorkspaceRebuild::Interrupted)) => return Ok(None),
+            Some((workspace, LocalStartingWorkspaceRebuild::Refused(cause))) => {
+                let (code, message) = workspace_rebuild_refusal(
+                    cause,
+                    &format!("The workspace rebuild for `{workspace}`"),
+                );
+                let result =
+                    continuation_output(output.0.clone(), output.1, parent.run_directory())
+                        .render_continuation_refusal(
+                            parent.run_directory(),
+                            parent.prior_attempt_number(),
+                            code,
+                            &message,
+                        );
+                return Err(Unprepared::Rejected(result));
+            }
+            _ => {}
+        }
     }
     // A repair retry, or a host wait's resolution, treats the nested step's stage as the
     // run's own would, with the nested run as the parent and the control, if any, recorded
@@ -1005,6 +1203,7 @@ async fn prepare_nested(
                     target: &nested_wait.then,
                     explicit_root,
                     replaying_workspace,
+                    starting_workspace_rebuilt: pending.starting_workspace_rebuilt(),
                     deferred_inputs: pending.effective_from_steps(&from) != from,
                 };
                 let root = NestedRoot {

@@ -1,0 +1,6 @@
+schemaVersion: 1
+startingWorkspace: {}
+steps:
+  work:
+    kind: cmd
+    command: {argv: ["true"]}

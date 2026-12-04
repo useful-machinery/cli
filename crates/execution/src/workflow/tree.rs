@@ -613,6 +613,10 @@ fn check_stage_file(
             "runnerLoss",
             blocks.is_some_and(|blocks| blocks.runner_loss.is_some()),
         ),
+        (
+            "startingWorkspace",
+            definition.starting_workspace_rebuild.is_some(),
+        ),
     ];
     for (key, _) in present.into_iter().filter(|(_, present)| *present) {
         diagnostics.push(TreeDiagnostic::new(
@@ -735,24 +739,45 @@ fn check_commands(file: &str, workflow: &ValidatedWorkflow, diagnostics: &mut Ve
         .chain(finalizers)
         .filter_map(|(name, step)| match step {
             ValidatedStep::Command(command) => {
-                Some((name, "command.argv", command.argv.as_slice()))
+                Some((Some(name.as_str()), "command.argv", command.argv.as_slice()))
             }
             ValidatedStep::Agent(_) | ValidatedStep::Workflow(_) => None,
         });
     let handlers = workflow.recoveries.iter().filter_map(|(name, recovery)| {
         match recovery.as_ref()?.handler.as_ref()? {
-            ValidatedRecoveryHandler::Command { argv, .. } => {
-                Some((name, "recovery.handler.command.argv", argv.as_slice()))
-            }
+            ValidatedRecoveryHandler::Command { argv, .. } => Some((
+                Some(name.as_str()),
+                "recovery.handler.command.argv",
+                argv.as_slice(),
+            )),
             ValidatedRecoveryHandler::Agent { .. } => None,
         }
     });
-    for (step, key, argv) in commands.chain(handlers) {
+    let rebuilds = workflow.workspace_rebuilds.iter().map(|(name, rebuild)| {
+        (
+            Some(name.as_str()),
+            "workspace.rebuild.argv",
+            rebuild.argv.as_slice(),
+        )
+    });
+    let starting_rebuild = workflow.starting_workspace_rebuild.iter().map(|rebuild| {
+        (
+            None,
+            "startingWorkspace.rebuild.argv",
+            rebuild.argv.as_slice(),
+        )
+    });
+    for (step, key, argv) in commands
+        .chain(handlers)
+        .chain(rebuilds)
+        .chain(starting_rebuild)
+    {
         if argv.first().is_some_and(|program| program.contains('/')) {
-            diagnostics.push(TreeDiagnostic::new(
-                "command_program_is_path",
-                TreeLocation::new("workflow").path(file).step(step).key(key),
-            ));
+            let mut location = TreeLocation::new("workflow").path(file).key(key);
+            if let Some(step) = step {
+                location = location.step(step);
+            }
+            diagnostics.push(TreeDiagnostic::new("command_program_is_path", location));
         }
     }
 }

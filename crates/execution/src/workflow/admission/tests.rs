@@ -2207,6 +2207,52 @@ fn runner_admission_keeps_the_environment_names_of_a_declared_integration() {
 }
 
 #[test]
+fn workspace_rebuild_environment_uses_its_own_passthrough_or_the_steps() {
+    let source = r#"schemaVersion: 1
+environmentPassthrough: [REBUILD_VAR, STEP_VAR, ROOT_VAR]
+steps:
+  prepare:
+    kind: cmd
+    environmentPassthrough: [STEP_VAR]
+    workspace:
+      type: new
+      rebuild:
+        argv: [true-command]
+        environmentPassthrough: [REBUILD_VAR]
+    command: {argv: [true-command]}
+"#;
+    for (source, expected) in [
+        (source.to_owned(), ("REBUILD_VAR", "rebuild")),
+        (
+            source.replace("        environmentPassthrough: [REBUILD_VAR]\n", ""),
+            ("STEP_VAR", "step"),
+        ),
+    ] {
+        let fixture = WorkflowFixture::new(&source);
+        let admitted = admit_workflow(
+            fixture.resolve(),
+            ResolvedInputs::default(),
+            integration_context(
+                &fixture,
+                EnvironmentSnapshot::new([
+                    ("PATH", "/bin"),
+                    ("REBUILD_VAR", "rebuild"),
+                    ("STEP_VAR", "step"),
+                    ("ROOT_VAR", "root"),
+                ]),
+            ),
+        )
+        .unwrap();
+        let (rebuild, outcomes) = admitted.workspace_rebuild_environment("prepare");
+        assert!(outcomes.is_empty());
+        assert_eq!(
+            named_values(&rebuild.environment),
+            [("PATH", "/bin"), expected]
+        );
+    }
+}
+
+#[test]
 fn no_node_list_removes_the_names_of_a_declared_integration() {
     let fixture = WorkflowFixture::new(
         "schemaVersion: 1

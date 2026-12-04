@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -193,7 +194,10 @@ async fn assignment_reports_steps_that_do_not_fit_in_the_answer() {
             }
             tree_routes(route, request)
         },
-        &[],
+        &[(
+            "USEFUL_TEST_CONTROL_SNAPSHOT_BOUND_MILLISECONDS",
+            OsStr::new("20000"),
+        )],
     )
     .await;
     session.start(&offer).await;

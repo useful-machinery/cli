@@ -587,6 +587,64 @@ steps:
     assert_eq!(fs::read_dir(new).unwrap().count(), 0);
 }
 
+// SC-HANDOVER-19
+#[test]
+fn handover_restores_workspace_and_inherits_its_writers() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER]
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'cp "$COUNTER-saved" base.txt']
+    command: {argv: [sh, -ec, 'printf "base\n" > base.txt; printf x >> "$COUNTER-prepare"']}
+  lead:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command:
+      argv: [sh, -ec, 'printf "lead\n" >> base.txt; cp base.txt "$COUNTER-saved"; printf x >> "$COUNTER-lead"']
+  check:
+    kind: cmd
+    workspace: write
+    dependsOn: [lead]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test "$(cat base.txt)" = "$(printf "base\nlead")"']}
+"#,
+    );
+    let (mut retry, _, new) = restored_retry(&bundle, "check");
+    retry.arg("--handover");
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let event = partition_event(&output);
+    let continuation = &event["continuation"];
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"step": "prepare", "outcome": "rebuilt"}])
+    );
+    assert!(
+        continuation.get("rebuiltWorkspaces").is_none(),
+        "{continuation}"
+    );
+    assert_eq!(
+        step_states(&terminal["result"]),
+        states(&[
+            ("prepare", "inherited"),
+            ("lead", "inherited"),
+            ("check", "succeeded")
+        ])
+    );
+    for step in ["prepare", "lead"] {
+        let counter = new.with_file_name(format!("check-base-calls-{step}"));
+        assert_eq!(fs::read_to_string(&counter).unwrap(), "x", "{counter:?}");
+    }
+    assert_eq!(fs::read_dir(new).unwrap().count(), 0);
+}
+
 // SC-HANDOVER-13
 #[test]
 fn continuation_rebuilds_a_declared_workspace_at_selected_entry() {
@@ -3930,21 +3988,143 @@ steps:
 
 #[test]
 fn repair_wait_retry_uses_the_live_failed_child_or_reconstructs_it_on_handover() {
-    let bundle = TreeBundle::new(
+    let (bundle, id) = fan_out_repair_wait(None);
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let home = root.join("home-a");
+    let other = root.join("home-b");
+    let new = root.join("execution-b");
+    for (mode, home, expected, roots) in [
+        ("local", &home, "plan=approved partial=present\n", vec![]),
+        (
+            "handover",
+            &other,
+            "plan=baseline partial=absent\n",
+            vec!["--execution-root", new.to_str().unwrap(), "--handover"],
+        ),
+    ] {
+        let observation = root.join(format!("{mode}.log"));
+        let mut retry = run_command(home, &["retry", &id]);
+        retry
+            .args(roots)
+            .env("PHASE", mode)
+            .env("OBSERVE", &observation);
+        let output = signed_out(retry);
+        assert_eq!(
+            fs::read_to_string(observation).unwrap(),
+            expected,
+            "{mode}: {output:?}"
+        );
+        let outcome = completed(&output);
+        assert_eq!(outcome["attemptNumber"], 2);
+        assert_eq!(outcome["outcome"], "succeeded");
+        assert_eq!(fs::read(original.join("plan.txt")).unwrap(), b"approved");
+        assert_eq!(
+            fs::read(original.join("partial.txt")).unwrap(),
+            b"interrupted"
+        );
+    }
+}
+
+#[test]
+fn handover_preserves_completed_fan_out_elements_after_starting_workspace_rebuild() {
+    fan_out_repair_handover_with_rebuild(
+        r#"cp "$ORIGINAL/prepared.txt" "$ORIGINAL/plan.txt" "$ORIGINAL/partial.txt" ."#,
+        true,
+    );
+}
+
+#[test]
+fn handover_replays_completed_fan_out_elements_after_failed_starting_workspace_rebuild() {
+    fan_out_repair_handover_with_rebuild("exit 1", false);
+}
+
+fn fan_out_repair_handover_with_rebuild(rebuild: &str, expect_rebuilt: bool) {
+    let (bundle, id) = fan_out_repair_wait(Some(rebuild));
+    let original = bundle.execution_root();
+    let root = original.parent().unwrap();
+    let other = root.join("home-b");
+    let new = root.join("execution-b");
+    let observation = root.join("handover.log");
+    let mut retry = run_command(
+        &other,
+        &[
+            "retry",
+            &id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry
+        .env("PHASE", if expect_rebuilt { "local" } else { "handover" })
+        .env("OBSERVE", &observation)
+        .env("ORIGINAL", original);
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded", "{output:?}");
+    let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+    let continuation = &attempt_result(run, 2)["continuation"];
+    let preparations = root.join("handover.log.preparations");
+    if expect_rebuilt {
+        assert_eq!(
+            fs::read_to_string(observation).unwrap(),
+            "plan=approved partial=present\n"
+        );
+        assert_eq!(
+            continuation["workspaceRebuilds"],
+            serde_json::json!([{"outcome": "rebuilt"}])
+        );
+        let first = run.join("children/build/000001");
+        assert_eq!(ordinals_of(&first), ["000001"]);
+        assert_eq!(attempt_count(&first.join("000001")), 1);
+        let state = read_json(&run.join("state.json"));
+        assert_eq!(
+            state["stageWalk"]["visits"][0]["children"][0],
+            serde_json::json!({"item": 1, "ordinal": 1})
+        );
+        assert!(!preparations.exists());
+    } else {
+        assert_eq!(
+            fs::read_to_string(observation).unwrap(),
+            "plan=baseline partial=absent\n"
+        );
+        assert_eq!(
+            continuation["workspaceRebuilds"],
+            serde_json::json!([{
+                "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}
+            }])
+        );
+        assert_eq!(fs::read_to_string(preparations).unwrap(), "prepare\n");
+    }
+}
+
+fn fan_out_repair_wait(rebuild: Option<&str>) -> (TreeBundle, String) {
+    let starting_workspace = rebuild.map_or_else(String::new, |command| {
+        format!(
+            r#"startingWorkspace:
+  rebuild:
+    environmentPassthrough: [ORIGINAL]
+    argv: [sh, -ec, '{command}']
+"#,
+        )
+    });
+    let bundle = TreeBundle::new(&format!(
         r#"schemaVersion: 1
-environmentPassthrough: [PHASE, OBSERVE]
-outcomes: [landed, failed]
-inputs: {parts: {kind: json}}
+environmentPassthrough: [PHASE, OBSERVE, ORIGINAL]
+{starting_workspace}outcomes: [landed, failed]
+inputs: {{parts: {{kind: json}}}}
 steps:
   build:
     kind: workflow
     workflow: build.yaml
     forEach: inputs.parts
-    inputs: {part: {ref: item.name}}
-    on: {succeeded: merge, failed: {wait: repair, then: build}}
-  merge: {kind: workflow, workflow: merge.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
+    inputs: {{part: {{ref: item.name}}}}
+    on: {{succeeded: merge, failed: {{wait: repair, then: build}}}}
+  merge: {{kind: workflow, workflow: merge.yaml, on: {{succeeded: exit.landed, failed: exit.failed}}}}
 "#,
-    );
+    ));
     bundle.write_source(
         "merge.yaml",
         "schemaVersion: 1\nsteps:\n  merge: {kind: cmd, workspace: none, command: {argv: ['true']}}\n",
@@ -3966,6 +4146,7 @@ steps:
         - |
           if test "$(cat "$USEFUL_STEP_INPUTS/values/part")" = prepare; then
             touch prepared.txt
+            echo prepare >> "$OBSERVE.preparations"
             exit 0
           fi
           partial=absent
@@ -4028,37 +4209,7 @@ finalizers:
     let id = id(&terminal);
     success(create(&home, id, &record));
     success(restore(&other, &record));
-
-    for (mode, home, expected, roots) in [
-        ("local", &home, "plan=approved partial=present\n", vec![]),
-        (
-            "handover",
-            &other,
-            "plan=baseline partial=absent\n",
-            vec!["--execution-root", new.to_str().unwrap(), "--handover"],
-        ),
-    ] {
-        let observation = root.join(format!("{mode}.log"));
-        let mut retry = run_command(home, &["retry", id]);
-        retry
-            .args(roots)
-            .env("PHASE", mode)
-            .env("OBSERVE", &observation);
-        let output = signed_out(retry);
-        assert_eq!(
-            fs::read_to_string(observation).unwrap(),
-            expected,
-            "{mode}: {output:?}"
-        );
-        let outcome = completed(&output);
-        assert_eq!(outcome["attemptNumber"], 2);
-        assert_eq!(outcome["outcome"], "succeeded");
-        assert_eq!(fs::read(original.join("plan.txt")).unwrap(), b"approved");
-        assert_eq!(
-            fs::read(original.join("partial.txt")).unwrap(),
-            b"interrupted"
-        );
-    }
+    (bundle, id.to_owned())
 }
 
 #[test]
@@ -4106,11 +4257,16 @@ fn only_a_local_run_records_its_reproducible_workspace_source() {
 
 #[test]
 fn abandoned_child_resume_reuses_live_files_and_rebuilds_them_on_handover() {
-    abandoned_child_resume(false);
-    abandoned_child_resume(true);
+    abandoned_child_resume(false, false);
+    abandoned_child_resume(true, false);
 }
 
-fn abandoned_child_resume(write_partial: bool) {
+#[test]
+fn handover_rebuilds_the_starting_workspace_for_an_abandoned_child() {
+    abandoned_child_resume(true, true);
+}
+
+fn abandoned_child_resume(write_partial: bool, rebuild_start: bool) {
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
 
@@ -4131,6 +4287,20 @@ steps:
   merge: {kind: workflow, workflow: merge.yaml, on: {succeeded: exit.landed, failed: exit.failed}}
 "#,
     );
+    if rebuild_start {
+        let workflow = fs::read_to_string(bundle.source_root().join("workflow.yaml")).unwrap();
+        bundle.write_source(
+            "workflow.yaml",
+            &format!(
+                "{workflow}{}",
+                r#"startingWorkspace:
+  rebuild:
+    environmentPassthrough: [MARKERS]
+    argv: [sh, -ec, 'cp "$MARKERS"/../lost-checkout/prepared.txt "$MARKERS"/../lost-checkout/partial.txt .']
+"#,
+            ),
+        );
+    }
     bundle.write_source(
         "merge.yaml",
         "schemaVersion: 1\nsteps:\n  merge: {kind: cmd, workspace: none, command: {argv: ['true']}}\n",
@@ -4158,6 +4328,7 @@ steps:
           test "$(cat "$USEFUL_STEP_INPUTS/values/check")" = verified
           if test "$(cat "$USEFUL_STEP_INPUTS/values/part")" = prepare; then
             touch prepared.txt
+            echo prepare >> "$MARKERS/preparations"
             exit 0
           fi
           partial=absent
@@ -4263,16 +4434,579 @@ steps:
             ],
         );
         handover.env("MARKERS", &markers);
-        let terminal = completed(&signed_out(handover));
+        let output = signed_out(handover);
+        let terminal = completed(&output);
         let run_directory = Path::new(terminal["runDirectory"].as_str().unwrap());
         assert_eq!(run_record(run_directory)["outcome"], "landed");
         assert_eq!(
             fs::read_to_string(markers.join("observations")).unwrap(),
-            "plan=baseline partial=absent\n"
+            if rebuild_start {
+                "plan=baseline partial=present\n"
+            } else {
+                "plan=baseline partial=absent\n"
+            }
         );
         assert!(fresh.join("prepared.txt").is_file());
-        assert!(!fresh.join("partial.txt").exists());
+        assert_eq!(fresh.join("partial.txt").exists(), rebuild_start);
+        if rebuild_start {
+            assert_eq!(
+                fs::read_to_string(markers.join("preparations")).unwrap(),
+                "prepare\n"
+            );
+            let second = run_directory.join("children/build/000002");
+            assert_eq!(ordinals_of(&second), ["000001"]);
+            assert_eq!(
+                step_states(&attempt_result(&second.join("000001"), 2)),
+                states(&[("check", "inherited"), ("work", "succeeded")])
+            );
+        }
     }
+}
+
+// SC-HANDOVER-21
+#[test]
+fn handover_rebuilds_the_starting_workspace_and_continues_the_failed_stage_child() {
+    let (bundle, run, continuation, calls) =
+        starting_rebuild_stage_retry(Some(r#"cp "$BACKUP/design.txt" "$BACKUP/prepared" ."#));
+    assert_eq!(calls, "design\nprepare\n");
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["build"]));
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"outcome": "rebuilt"}])
+    );
+    let build = run.join("children/build");
+    assert_eq!(ordinals_of(&build), ["000001"]);
+    let child = build.join("000001");
+    assert_eq!(attempt_count(&child), 2);
+    assert_eq!(
+        step_states(&attempt_result(&child, 2)),
+        states(&[("prepare", "inherited"), ("test", "succeeded")])
+    );
+    let new = bundle.execution_root().with_file_name("execution-b");
+    assert!(new.join("design.txt").is_file());
+    assert!(new.join("prepared").is_file());
+}
+
+#[test]
+fn handover_replays_the_stage_route_when_the_starting_workspace_rebuild_fails() {
+    let (_control_bundle, control, control_continuation, control_calls) =
+        starting_rebuild_stage_retry(None);
+    let (_bundle, run, continuation, calls) = starting_rebuild_stage_retry(Some("exit 1"));
+    assert_eq!(calls, control_calls);
+    assert_eq!(continuation["fromSteps"], control_continuation["fromSteps"]);
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        control_continuation["reexecutedSteps"]
+    );
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{
+            "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}
+        }])
+    );
+    assert_eq!(attempt_count(&run), attempt_count(&control));
+    for stage in ["design", "build"] {
+        let children = run.join("children").join(stage);
+        let control_children = control.join("children").join(stage);
+        let ordinals = ordinals_of(&children);
+        assert_eq!(ordinals, ordinals_of(&control_children));
+        for ordinal in ordinals {
+            assert_eq!(
+                attempt_count(&children.join(&ordinal)),
+                attempt_count(&control_children.join(ordinal))
+            );
+        }
+    }
+}
+
+fn starting_rebuild_stage_retry(rebuild: Option<&str>) -> (TreeBundle, PathBuf, Value, String) {
+    let starting_workspace = rebuild.map_or_else(String::new, |command| {
+        format!(
+            r#"startingWorkspace:
+  rebuild:
+    environmentPassthrough: [BACKUP]
+    argv: [sh, -ec, '{command}']
+"#,
+        )
+    });
+    let bundle = TreeBundle::new(&format!(
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+{starting_workspace}outcomes: [landed, failed]
+steps:
+  design: {{kind: workflow, workflow: design.yaml, on: {{succeeded: build, failed: exit.failed}}}}
+  build: {{kind: workflow, workflow: build.yaml, on: {{succeeded: exit.landed, failed: {{wait: repair, runner: release, then: build}}}}}}
+"#,
+    ));
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP]
+steps:
+  design:
+    kind: cmd
+    command: {argv: [sh, -ec, 'touch design.txt; cp design.txt "$BACKUP"; echo design >> "$BACKUP/calls"']}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+steps:
+  prepare:
+    kind: cmd
+    command: {argv: [sh, -ec, 'touch prepared; cp prepared "$BACKUP"; echo prepare >> "$BACKUP/calls"']}
+  test:
+    kind: cmd
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'test -f design.txt && test -f prepared && test "$PHASE" = retry']}
+"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("BACKUP", &backup).env("PHASE", "initial");
+    let initial = signed_out(initial);
+    let waiting = completed(&initial);
+    assert_eq!(waiting["wait"]["kind"], "repair");
+    assert_eq!(
+        waiting["wait"]["release"]["resumesFrom"],
+        if rebuild.is_some() { "build" } else { "design" }
+    );
+    let id = id(&waiting);
+    let (other, new) = move_run(&bundle, &home, id);
+    let mut retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry.env("BACKUP", &backup).env("PHASE", "retry");
+    let output = signed_out(retry);
+    chained(&output);
+    let run = other.join("runs").join(id);
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    let continuation = attempt_result(&run, 2)["continuation"].clone();
+    let calls = fs::read_to_string(backup.join("calls")).unwrap();
+    (bundle, run, continuation, calls)
+}
+
+#[test]
+fn handover_replays_a_stage_workspace_the_starting_workspace_rebuild_cannot_restore() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+startingWorkspace:
+  rebuild:
+    argv: [sh, -ec, 'cp "$BACKUP/start.txt" .']
+outcomes: [landed, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: exit.failed}}
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: design}}}
+"#,
+    );
+    bundle.write_source(
+        "setup.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP]
+steps:
+  check:
+    kind: cmd
+    command: {argv: [sh, -ec, 'touch start.txt; cp start.txt "$BACKUP"']}
+  open:
+    kind: cmd
+    workspace: new
+    dependsOn: [check]
+    command: {argv: [sh, -ec, 'touch brief.txt; echo open >> "$BACKUP/calls"']}
+"#,
+    );
+    bundle.write_source(
+        "design.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+steps:
+  draft:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test -f brief.txt; touch draft.txt; echo draft >> "$BACKUP/calls"']}
+  test:
+    kind: cmd
+    dependsOn: [draft]
+    command: {argv: [sh, -ec, 'test -f brief.txt && test -f draft.txt && test "$PHASE" = retry']}
+"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("BACKUP", &backup).env("PHASE", "initial");
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], "repair");
+    assert_eq!(waiting["wait"]["release"]["resumesFrom"], "setup");
+    let id = id(&waiting);
+    let (other, new) = move_run(&bundle, &home, id);
+    let mut retry = run_command(
+        &other,
+        &[
+            "retry",
+            id,
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry.env("BACKUP", &backup).env("PHASE", "retry");
+    let output = signed_out(retry);
+    chained(&output);
+    let run = other.join("runs").join(id);
+    assert_eq!(run_record(&run)["outcome"], "landed", "{output:?}");
+    assert_eq!(
+        attempt_result(&run, 2)["continuation"]["fromSteps"],
+        serde_json::json!(["setup"])
+    );
+    assert_eq!(
+        fs::read_to_string(backup.join("calls")).unwrap(),
+        "open\ndraft\nopen\ndraft\n"
+    );
+}
+
+const RESTORE_STAGE_WORKSPACE: &str =
+    r#"cp "$BACKUP/brief.txt" "$BACKUP/draft.txt" .; echo rebuild >> "$BACKUP/calls""#;
+
+// SC-STEPWS-6
+#[test]
+fn handover_rebuilds_a_stage_workspace_and_continues_the_failed_child() {
+    let (_bundle, retry, run, calls) = stage_workspace_retry(Some(RESTORE_STAGE_WORKSPACE), true);
+    chained(&signed_out(retry));
+    assert_stage_workspace_rebuilt(&run, &calls);
+}
+
+#[test]
+fn handover_rebuilds_a_stage_workspace_and_continues_the_abandoned_child() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    let bundle = stage_workspace_tree(
+        Some(RESTORE_STAGE_WORKSPACE),
+        r#"test -f brief.txt; test -f draft.txt; if test ! -e "$BACKUP/ready"; then touch "$BACKUP/ready"; while test ! -e "$BACKUP/release"; do sleep 1; done; fi"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let mut initial = LiveRun {
+        process: path_command(&bundle, &home)
+            .env("BACKUP", &backup)
+            .env("USEFUL_CREDENTIALS_FILE", home.join("empty-credentials"))
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn_buffered()
+            .unwrap(),
+        release: backup.join("release"),
+    };
+    super::poll_until(
+        "the design child to reach the interruption marker",
+        || backup.join("ready").is_file(),
+        |ready| *ready,
+    );
+    let group = Pid::from_raw(i32::try_from(initial.process.id()).unwrap()).unwrap();
+    kill_process_group(group, Signal::KILL).unwrap();
+    assert!(!initial.output().status.success());
+
+    let list = success(run(&home, &["list"]));
+    let id = list["runs"][0]["id"].as_str().unwrap();
+    let (other, new) = move_run(&bundle, &home, id);
+    let mut resume = run_command(
+        &other,
+        &[
+            "resume",
+            id,
+            "--handover",
+            "--execution-root",
+            new.to_str().unwrap(),
+        ],
+    );
+    resume.env("BACKUP", &backup);
+    let terminal = completed(&signed_out(resume));
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_stage_workspace_rebuilt(&other.join("runs").join(id), &backup.join("calls"));
+}
+
+#[test]
+fn handover_replays_the_creating_stage_when_its_workspace_rebuild_fails() {
+    let (_control_bundle, retry, control, control_calls) = stage_workspace_retry(None, true);
+    chained(&signed_out(retry));
+    let (_bundle, retry, run, calls) = stage_workspace_retry(Some("exit 1"), true);
+    chained(&signed_out(retry));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        fs::read_to_string(control_calls).unwrap()
+    );
+    let continuation = &attempt_result(&run, 2)["continuation"];
+    let control_continuation = &attempt_result(&control, 2)["continuation"];
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["setup"]));
+    assert_eq!(continuation["fromSteps"], control_continuation["fromSteps"]);
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        control_continuation["reexecutedSteps"]
+    );
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{
+            "stage": "setup", "step": "open", "outcome": "replayed",
+            "failure": {"code": "command_exit", "exitCode": 1}
+        }])
+    );
+    assert_eq!(attempt_count(&run), attempt_count(&control));
+    for stage in ["setup", "design"] {
+        let children = run.join("children").join(stage);
+        let control_children = control.join("children").join(stage);
+        let ordinals = ordinals_of(&children);
+        assert_eq!(ordinals, ordinals_of(&control_children));
+        for ordinal in ordinals {
+            assert_eq!(
+                attempt_count(&children.join(&ordinal)),
+                attempt_count(&control_children.join(ordinal))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stage_workspace_rebuild_host_failure_refuses_the_handover() {
+    let (_bundle, retry, run, _calls) =
+        stage_workspace_retry(Some("touch partial.txt; exit 75"), true);
+    let output = signed_out(retry);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refusal["outcome"], "rejected");
+    assert_eq!(
+        refusal["diagnostics"][0]["code"],
+        "continuation_workspace_rebuild_host_failed"
+    );
+    assert_eq!(attempt_count(&run), 1);
+    for stage in ["setup", "design"] {
+        let children = run.join("children").join(stage);
+        assert_eq!(ordinals_of(&children), ["000001"]);
+        assert_eq!(attempt_count(&children.join("000001")), 1);
+    }
+    assert_entry_missing(&run.join("children/setup/000001/workspaces/open"));
+}
+
+#[test]
+fn retry_rebuilds_a_removed_stage_workspace_and_continues_the_failed_child() {
+    let (_bundle, retry, run, calls) = stage_workspace_retry(Some(RESTORE_STAGE_WORKSPACE), false);
+    chained(&signed_out(retry));
+    assert_stage_workspace_rebuilt(&run, &calls);
+}
+
+// `review` routes back to `plan`, which reads the workspace `build` created. Entering at
+// `plan` runs `build` again, so its rebuild cannot stand in for it.
+#[test]
+fn retry_replays_a_stage_workspace_whose_creating_stage_runs_again() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+outcomes: [landed, failed]
+steps:
+  plan: {kind: workflow, workflow: plan.yaml, on: {succeeded: build, failed: {wait: repair, runner: release, then: plan}}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: review, failed: exit.failed}}
+  review: {kind: workflow, workflow: review.yaml, on: {succeeded: exit.landed, failed: {then: plan, limit: 2, else: exit.failed}}}
+"#,
+    );
+    bundle.write_source(
+        "plan.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+steps:
+  think:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo plan >> "$BACKUP/calls"; if test -e "$BACKUP/planned"; then test -f built.txt; test "$PHASE" = retry; else touch "$BACKUP/planned"; fi']}
+"#,
+    );
+    bundle.write_source(
+        "build.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP]
+steps:
+  open:
+    kind: cmd
+    workspace: {type: new, rebuild: {environmentPassthrough: [BACKUP], argv: [sh, -ec, 'cp "$BACKUP/built.txt" .; echo rebuild >> "$BACKUP/calls"']}}
+    command: {argv: [sh, -ec, 'touch built.txt; cp built.txt "$BACKUP"; echo open >> "$BACKUP/calls"']}
+"#,
+    );
+    bundle.write_source(
+        "review.yaml",
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+steps:
+  check:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo review >> "$BACKUP/calls"; test -f built.txt; test "$PHASE" = retry']}
+"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("BACKUP", &backup).env("PHASE", "initial");
+    let attempts = chained(&signed_out(initial));
+    let waiting = attempts.last().unwrap();
+    assert_eq!(waiting["wait"]["kind"], "repair");
+    assert_eq!(waiting["wait"]["step"], serde_json::json!(["plan"]));
+    assert_eq!(waiting["wait"]["release"]["resumesFrom"], "build");
+    let id = id(waiting);
+    let run = home.join("runs").join(id);
+    fs::remove_dir_all(run.join("children/build/000001/workspaces")).unwrap();
+
+    let mut retry = run_command(&home, &["retry", id]);
+    retry.env("BACKUP", &backup).env("PHASE", "retry");
+    chained(&signed_out(retry));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    assert_eq!(
+        fs::read_to_string(backup.join("calls")).unwrap(),
+        "plan\nopen\nreview\nplan\nopen\nreview\n"
+    );
+    let continuation = &attempt_result(&run, 3)["continuation"];
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["build"]));
+    assert_eq!(continuation.get("workspaceRebuilds"), None);
+}
+
+fn assert_stage_workspace_rebuilt(run: &Path, calls: &Path) {
+    assert_eq!(run_record(run)["outcome"], "landed");
+    assert_eq!(fs::read_to_string(calls).unwrap(), "open\ndraft\nrebuild\n");
+    let setup = run.join("children/setup");
+    assert_eq!(ordinals_of(&setup), ["000001"]);
+    assert_eq!(attempt_count(&setup.join("000001")), 1);
+    let design = run.join("children/design");
+    assert_eq!(ordinals_of(&design), ["000001"]);
+    let child = design.join("000001");
+    assert_eq!(attempt_count(&child), 2);
+    assert_eq!(
+        step_states(&attempt_result(&child, 2)),
+        states(&[("draft", "inherited"), ("test", "succeeded")])
+    );
+    let result = attempt_result(run, 2);
+    assert_eq!(
+        step_states(&result),
+        states(&[("setup", "inherited"), ("design", "succeeded")])
+    );
+    let continuation = &result["continuation"];
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["design"]));
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        serde_json::json!(["design"])
+    );
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"stage": "setup", "step": "open", "outcome": "rebuilt"}])
+    );
+}
+
+fn stage_workspace_retry(
+    rebuild: Option<&str>,
+    handover: bool,
+) -> (TreeBundle, Command, PathBuf, PathBuf) {
+    let bundle = stage_workspace_tree(
+        rebuild,
+        r#"test -f brief.txt && test -f draft.txt && test "$PHASE" = retry"#,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    initial.env("BACKUP", &backup).env("PHASE", "initial");
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], "repair");
+    assert_eq!(
+        waiting["wait"]["release"]["resumesFrom"],
+        if rebuild.is_some() { "design" } else { "setup" }
+    );
+    let id = id(&waiting);
+    let (mut retry, run) = if handover {
+        let (other, new) = move_run(&bundle, &home, id);
+        (
+            run_command(
+                &other,
+                &[
+                    "retry",
+                    id,
+                    "--execution-root",
+                    new.to_str().unwrap(),
+                    "--handover",
+                ],
+            ),
+            other.join("runs").join(id),
+        )
+    } else {
+        let run = home.join("runs").join(id);
+        fs::remove_dir_all(run.join("children/setup/000001/workspaces")).unwrap();
+        (run_command(&home, &["retry", id]), run)
+    };
+    retry.env("BACKUP", &backup).env("PHASE", "retry");
+    (bundle, retry, run, backup.join("calls"))
+}
+
+fn stage_workspace_tree(rebuild: Option<&str>, design_test: &str) -> TreeBundle {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+outcomes: [landed, failed]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: exit.failed}}
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: design}}}
+"#,
+    );
+    let workspace = rebuild.map_or_else(
+        || "new".to_owned(),
+        |command| {
+            format!(
+                r#"{{type: new, rebuild: {{environmentPassthrough: [BACKUP], argv: [sh, -ec, '{command}'], infrastructureExitCodes: [75]}}}}"#,
+            )
+        },
+    );
+    bundle.write_source(
+        "setup.yaml",
+        &format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [BACKUP]
+steps:
+  open:
+    kind: cmd
+    workspace: {workspace}
+    command: {{argv: [sh, -ec, 'touch brief.txt; cp brief.txt "$BACKUP"; echo open >> "$BACKUP/calls"']}}
+"#,
+        ),
+    );
+    bundle.write_source(
+        "design.yaml",
+        &format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [BACKUP, PHASE]
+steps:
+  draft:
+    kind: cmd
+    command: {{argv: [sh, -ec, 'test -f brief.txt; touch draft.txt; cp draft.txt "$BACKUP"; echo draft >> "$BACKUP/calls"']}}
+  test:
+    kind: cmd
+    dependsOn: [draft]
+    command: {{argv: [sh, -ec, '{design_test}']}}
+"#,
+        ),
+    );
+    bundle
 }
 
 #[test]
@@ -4358,6 +5092,231 @@ steps:
         serde_json::json!(["prepare", "test"])
     );
     assert!(new.join("ran").is_file());
+}
+
+fn starting_workspace_rebuild_tree(rebuild: &str, passthrough: &str) -> TreeBundle {
+    TreeBundle::new(&format!(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, COUNTER, REBUILD_SOURCE]
+startingWorkspace:
+  rebuild:
+    argv: [sh, -ec, '{rebuild}']
+    {passthrough}
+    infrastructureExitCodes: [75]
+steps:
+  prepare:
+    kind: cmd
+    command: {{argv: [sh, -ec, 'echo prepare >> "$COUNTER"; touch prepared; cp prepared "$COUNTER.prepared"']}}
+  test:
+    kind: cmd
+    dependsOn: [prepare]
+    command: {{argv: [sh, -ec, 'test "$PHASE" = continuation && test -f prepared && touch ran']}}
+"#,
+    ))
+}
+
+// SC-HANDOVER-20
+#[test]
+fn handover_rebuilds_the_starting_workspace_and_inherits_its_writer() {
+    let bundle = starting_workspace_rebuild_tree(
+        r#"test -z "${PHASE+x}"; cp "$REBUILD_SOURCE" prepared"#,
+        "environmentPassthrough: [REBUILD_SOURCE]",
+    );
+    let counter = bundle.execution_root().with_file_name("check-base-calls");
+    let (mut retry, run, new) = restored_retry(&bundle, "test");
+    retry
+        .arg("--handover")
+        .env("REBUILD_SOURCE", counter.with_extension("prepared"));
+
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let continuation = &partition_event(&output)["continuation"];
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"outcome": "rebuilt"}])
+    );
+    assert_eq!(continuation["fromSteps"], serde_json::json!(["test"]));
+    assert_eq!(continuation["reexecutedSteps"], serde_json::json!(["test"]));
+    assert_eq!(
+        step_states(&attempt_result(&run, 2)),
+        states(&[("prepare", "inherited"), ("test", "succeeded")])
+    );
+    assert!(new.join("ran").is_file());
+    assert_eq!(fs::read_to_string(counter).unwrap(), "prepare\n");
+}
+
+#[test]
+fn explicit_execution_root_alone_skips_the_starting_workspace_rebuild() {
+    let bundle = starting_workspace_rebuild_tree("touch rebuild-ran; exit 75", "");
+    let (retry, _, new) = restored_retry(&bundle, "test");
+    fs::write(new.join("prepared"), []).unwrap();
+
+    let output = signed_out(retry);
+    assert_eq!(completed(&output)["outcome"], "succeeded");
+    assert!(
+        partition_event(&output)["continuation"]
+            .get("workspaceRebuilds")
+            .is_none()
+    );
+    assert!(new.join("ran").is_file());
+    assert_entry_missing(&new.join("rebuild-ran"));
+}
+
+#[test]
+fn handover_replays_steps_on_files_left_by_a_failed_starting_workspace_rebuild() {
+    let bundle = starting_workspace_rebuild_tree("touch rebuild-ran; exit 1", "");
+    let (mut retry, _, new) = restored_retry(&bundle, "test");
+    retry.arg("--handover");
+
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let continuation = &partition_event(&output)["continuation"];
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{
+            "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}
+        }])
+    );
+    assert_eq!(
+        continuation["request"]["fromSteps"],
+        serde_json::json!(["test"])
+    );
+    assert_eq!(
+        continuation["fromSteps"],
+        serde_json::json!(["prepare", "test"])
+    );
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        serde_json::json!(["prepare", "test"])
+    );
+    assert!(new.join("rebuild-ran").is_file());
+    assert!(new.join("ran").is_file());
+}
+
+#[test]
+fn handover_refuses_a_starting_workspace_rebuild_host_failure_before_an_attempt() {
+    let bundle = starting_workspace_rebuild_tree("exit 75", "");
+    let (mut retry, run, _) = restored_retry(&bundle, "test");
+    retry.arg("--handover");
+
+    let output = signed_out(retry);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refusal["outcome"], "rejected");
+    assert_eq!(
+        refusal["diagnostics"][0]["code"],
+        "continuation_workspace_rebuild_host_failed"
+    );
+    assert_eq!(
+        status_document(&run)["state"]["attempts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+fn retry_with_missing_execution_root(bundle: &TreeBundle) -> (Command, PathBuf, PathBuf) {
+    let execution = bundle.execution_root();
+    let home = execution.with_file_name("home");
+    let counter = execution.with_file_name("check-base-calls");
+    let mut initial = path_command(bundle, &home);
+    initial.env("PHASE", "initial").env("COUNTER", &counter);
+    let failed = signed_out(initial);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let terminal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(
+        terminal["result"]["primaryIssue"]["node"]["id"], "test",
+        "{terminal}"
+    );
+    let run = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
+    fs::remove_dir_all(execution).unwrap();
+
+    let mut retry = run_command(&home, &["retry", id(&terminal), "--from", "test"]);
+    retry
+        .env("PHASE", "continuation")
+        .env("COUNTER", &counter)
+        .env("REBUILD_SOURCE", counter.with_extension("prepared"));
+    (retry, run, counter)
+}
+
+// SC-CONTINUE-28
+#[test]
+fn retry_rebuilds_the_starting_workspace_after_recreating_the_execution_root() {
+    let bundle = starting_workspace_rebuild_tree(r#"cp "$REBUILD_SOURCE" prepared"#, "");
+    let (retry, run, counter) = retry_with_missing_execution_root(&bundle);
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let continuation = &partition_event(&output)["continuation"];
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"outcome": "rebuilt"}])
+    );
+    assert_eq!(
+        step_states(&attempt_result(&run, 2)),
+        states(&[("prepare", "inherited"), ("test", "succeeded")])
+    );
+    let recreated = Path::new(continuation["workspace"]["executionRoot"].as_str().unwrap());
+    assert!(recreated.join("ran").is_file());
+    assert_eq!(fs::read_to_string(counter).unwrap(), "prepare\n");
+}
+
+#[test]
+fn retry_rebuilds_the_starting_workspace_and_keeps_a_retained_named_workspace() {
+    let bundle = starting_workspace_rebuild_tree(r#"cp "$REBUILD_SOURCE" prepared"#, "");
+    let source = fs::read_to_string(bundle.source_root().join("workflow.yaml")).unwrap();
+    bundle.write_source(
+        "workflow.yaml",
+        &source.replace(
+            "steps:\n",
+            r#"steps:
+  named:
+    kind: cmd
+    workspace: new
+    command: {argv: [touch, named-file]}
+  namedCheck:
+    kind: cmd
+    workspace: read
+    dependsOn: [named]
+    command: {argv: [sh, -ec, 'test -f named-file; if test "$PHASE" = continuation; then test -f operator-file; fi']}
+"#,
+        ),
+    );
+    let (mut retry, run, counter) = retry_with_missing_execution_root(&bundle);
+    let named = run.join("workspaces/named");
+    assert!(named.join("named-file").is_file());
+    fs::write(named.join("operator-file"), []).unwrap();
+    retry.args(["--from", "namedCheck"]);
+
+    let output = signed_out(retry);
+    let terminal = completed(&output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let continuation = &partition_event(&output)["continuation"];
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"outcome": "rebuilt"}])
+    );
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        serde_json::json!(["namedCheck", "test"])
+    );
+    assert_eq!(
+        step_states(&attempt_result(&run, 2)),
+        states(&[
+            ("named", "inherited"),
+            ("namedCheck", "succeeded"),
+            ("prepare", "inherited"),
+            ("test", "succeeded"),
+        ])
+    );
+    assert_eq!(fs::read_to_string(counter).unwrap(), "prepare\n");
 }
 
 #[test]
@@ -8620,6 +9579,151 @@ fn a_restored_stage_rebuilds_its_workspace_in_the_same_child() {
         "abc123+checked-continuation"
     );
     assert_eq!(fs::read_dir(new).unwrap().count(), 0);
+}
+
+fn repair_tree_with_declared_rebuild(release: bool) -> TreeBundle {
+    let bundle = repair_tree(BuildWorkspace::AmendedCheckout, release);
+    let build = fs::read_to_string(bundle.source_root().join("build.yaml")).unwrap();
+    bundle.write_source(
+        "build.yaml",
+        &build.replace(
+            "    workspace: new",
+            r#"    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'echo rebuild >> "$COUNTER"; printf abc123 > checkout.txt']
+        environmentPassthrough: [COUNTER]"#,
+        ),
+    );
+    bundle
+}
+
+// SC-CONTINUE-27
+#[test]
+fn a_restored_stage_tries_its_declared_workspace_rebuild() {
+    let bundle = repair_tree_with_declared_rebuild(false);
+    let (run, new, calls) = retry_restored_stage(&bundle);
+    assert_eq!(
+        calls,
+        "design\nprepare\namend\ncheck\npackage\nrebuild\npackage\n"
+    );
+    let build = run.join("children/build");
+    assert_eq!(ordinals_of(&build), ["000001"]);
+    let child = build.join("000001");
+    assert_eq!(attempt_count(&child), 2);
+    let result = attempt_result(&child, 2);
+    let continuation = &result["continuation"];
+    assert_eq!(continuation["reason"], "retry");
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"step": "prepare", "outcome": "rebuilt"}])
+    );
+    assert!(continuation.get("rebuiltWorkspaces").is_none());
+    assert_eq!(
+        continuation["reexecutedSteps"],
+        serde_json::json!(["package"])
+    );
+    assert_eq!(
+        fs::read_to_string(run.join("attempts/000002/result/exports/0001")).unwrap(),
+        "abc123+checked-initial"
+    );
+    assert_eq!(fs::read_dir(new).unwrap().count(), 0);
+}
+
+#[test]
+fn a_restored_stage_replays_its_workspace_after_a_failed_rebuild() {
+    let bundle = repair_tree(BuildWorkspace::AmendedCheckout, false);
+    let build = fs::read_to_string(bundle.source_root().join("build.yaml")).unwrap();
+    bundle.write_source(
+        "build.yaml",
+        &build
+            .replace(
+                "    workspace: new",
+                r#"    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'echo rebuild >> "$COUNTER"; printf junk > junk.txt; exit 1']
+        environmentPassthrough: [COUNTER]"#,
+            )
+            .replace(
+                "          cp \"$USEFUL_STEP_INPUTS/values/commit\" checkout.txt",
+                "          test ! -e junk.txt\n          cp \"$USEFUL_STEP_INPUTS/values/commit\" checkout.txt",
+            ),
+    );
+
+    let (run, _, calls) = retry_restored_stage(&bundle);
+    assert_eq!(
+        calls,
+        "design\nprepare\namend\ncheck\npackage\nrebuild\nprepare\namend\ncheck\npackage\n"
+    );
+    let result = attempt_result(&run.join("children/build/000001"), 2);
+    let continuation = &result["continuation"];
+    assert_eq!(
+        continuation["rebuiltWorkspaces"],
+        serde_json::json!(["prepare"])
+    );
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{
+            "step": "prepare", "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}
+        }])
+    );
+}
+
+#[test]
+fn a_restored_stage_rejects_a_workspace_rebuild_host_failure_before_an_attempt() {
+    let bundle = repair_tree(BuildWorkspace::AmendedCheckout, false);
+    let build = fs::read_to_string(bundle.source_root().join("build.yaml")).unwrap();
+    bundle.write_source(
+        "build.yaml",
+        &build.replace(
+            "    workspace: new",
+            r#"    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'touch junk.txt; exit 75']
+        infrastructureExitCodes: [75]"#,
+        ),
+    );
+
+    let (retry, run, _, _) = restored_stage_retry(&bundle, None);
+    let output = signed_out(retry);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refusal["outcome"], "rejected");
+    assert_eq!(
+        refusal["diagnostics"][0]["code"],
+        "continuation_workspace_rebuild_host_failed"
+    );
+    assert_eq!(attempt_count(&run), 1);
+    let child = run.join("children/build/000001");
+    assert_eq!(attempt_count(&child), 1);
+    assert_entry_missing(&child.join("workspaces/prepare"));
+}
+
+#[test]
+fn a_restored_stage_tries_its_declared_workspace_rebuild_on_handover() {
+    let bundle = repair_tree_with_declared_rebuild(true);
+    let (mut retry, run, _, counter) =
+        restored_stage_retry(&bundle, Some(serde_json::json!({"resumesFrom": "build"})));
+    retry.arg("--handover");
+    chained(&signed_out(retry));
+    assert_eq!(run_record(&run)["outcome"], "landed");
+    let build = run.join("children/build");
+    assert_eq!(ordinals_of(&build), ["000001"]);
+    let child = build.join("000001");
+    assert_eq!(attempt_count(&child), 2);
+    let result = attempt_result(&child, 2);
+    let continuation = &result["continuation"];
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{"step": "prepare", "outcome": "rebuilt"}])
+    );
+    assert!(continuation.get("rebuiltWorkspaces").is_none());
+    assert_eq!(
+        fs::read_to_string(counter).unwrap(),
+        "design\nprepare\namend\ncheck\npackage\nrebuild\npackage\n"
+    );
 }
 
 // SC-CONTINUE-22

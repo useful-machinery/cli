@@ -56,6 +56,7 @@ repository changes.
 | `exports` | no | Stable names selecting declared outputs. |
 | `outcomes`, `outcome` | no | Declared run outcome names and the `text` output that chooses one; declared together. |
 | `programs`, `exclude`, `requires`, `bindings`, `triggers`, `mirror`, `slack`, `runnerLoss` | no | Root only, except the stage `requires` override below. Program directories, digest excludes, host requirements, integrations and secrets, `{kind, default?}` bindings (including `definition` and `slack.channel`), triggers on Linear issue events, GitHub `push` or definition outcomes, Linear writes, Slack step hooks, and runner loss handling. |
+| `startingWorkspace` | no | Root only. See [Workspace rebuilds](#workspace-rebuilds). |
 
 Identifiers match `^[a-z][A-Za-z0-9]*$` and are at most 64 characters. Step and
 finalizer IDs share a namespace. V1 rejects duplicate or non-string keys, anchors,
@@ -153,25 +154,24 @@ even when recovery never activates. An ordinary `cmd` step may also list
 `recovery`: an execution that exits with one fails classified `infrastructure`, the host's
 failure, and starts no recovery round.
 
-`new` and `none` start empty under `workspaces/<step>/`. Only `new` establishes a
-workspace. `write` (default) and `read` inherit. No dependent relies on a read's edits.
-Inherit the workspace shared by dependencies, including body and condition references
-and `firstOf`, or the workflow's starting workspace if it has none. Use `dependsOn` to resolve conflicts, else
-`workspace_ambiguous`. `none` passes on the lineage. A missing workspace fails at
-`start` with `working_directory_unavailable`. Replay rebuilds the selected entry
-from needed writers and starting files, keeping eligible results. Handlers and
-rechecks use the current workspace. A child passes its current workspace to the
-next sequential stage. A `new` step starts empty before its body runs.
+`workspace` accepts a mode string or `{type}`. `new` and `none` start empty under
+`workspaces/<step>/`. `new` establishes a workspace. `none` passes on its lineage.
+`write` (default) and `read` inherit their dependencies' shared workspace or the
+starting workspace. Count body and condition references and `firstOf` as dependencies.
+Resolve `workspace_ambiguous` with `dependsOn`. No dependent relies on a read's edits.
+A missing workspace fails at `start` with `working_directory_unavailable`. Replay uses
+needed writers and starting files, keeping eligible results. Handlers, rechecks and
+the next sequential stage use the current workspace.
 
 `cwd` on `new` gives `new_workspace_cwd`, on `none` gives `none_workspace_cwd`.
 A `git_branch` output on `none` or in an established workspace gives
 `established_workspace_git_branch`. Other values and `workspace` on a `workflow`
 step or handler give `invalid_workflow_structure`.
 
-- `dependsOn` names unique ordinary steps for control ordering.
-- An `outputs.<step>.<output>` reference infers a direct data edge. Naming its producer
-  in `dependsOn` retains both origins.
-- The combined graph must be acyclic. Workflow inputs and exports do not create graph edges.
+- `dependsOn` lists unique ordinary steps for control ordering.
+- A step body's `outputs.<step>.<output>` reference infers a direct data edge.
+  `dependsOn` can also list the producer, keeping both origins.
+- The graph must be acyclic. Inputs and exports create no edges.
 - A required failure stops new ordinary starts and fails the ordinary outcome. An
   advisory failure remains visible, permits control-only dependents, and does not fail
   the workflow by itself.
@@ -187,6 +187,12 @@ step or handler give `invalid_workflow_structure`.
   retry, capture-only retry, rollback, or session continuation.
 - Recovery effects are at-least-once. Authors supply stable domain idempotency keys
   through existing explicit inputs or admitted environment, not Useful Machinery lifecycle IDs.
+
+### Workspace rebuilds
+
+Continuation tries `rebuild` before replay. Give it `argv` in the root's
+`startingWorkspace` or a `cmd` or `agent` workspace with `type: new`.
+See [when it runs, bindings and refusals](https://docs.usefulmachinery.com/reference/workflow-v1.md#workspace-rebuilds).
 
 ## Provider tokens from credentials
 

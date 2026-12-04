@@ -6799,6 +6799,338 @@ steps:
     assert!(file.is_file());
 }
 
+fn workspace_rebuild_bundle(rebuild: &str, settings: &str) -> RunBundle {
+    RunBundle::new(&format!(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, FIXTURE]
+inputs:
+  optional: {{kind: text, optional: true}}
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, '{rebuild}']
+        environmentPassthrough: [FIXTURE]
+{settings}    command:
+      argv: [sh, -ec, 'test ! -e junk.txt; printf "base\n" > base.txt; printf x >> "$FIXTURE/prepare-count"']
+  lead:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command:
+      argv: [sh, -ec, 'printf "lead\n" >> base.txt; cp base.txt "$FIXTURE/saved.txt"; printf x >> "$FIXTURE/lead-count"']
+  check:
+    kind: cmd
+    workspace: write
+    dependsOn: [lead]
+    command: {{argv: [sh, -ec, 'test "$PHASE" = continuation; test "$(cat base.txt)" = "$(printf "base\nlead")"']}}
+"#,
+    ))
+}
+
+fn workspace_rebuild_attempt(
+    bundle: &RunBundle,
+    args: &[String],
+    phase: &str,
+) -> std::process::Output {
+    isolated_command(args)
+        .env("PHASE", phase)
+        .env("FIXTURE", bundle.initial_cwd())
+        .candidate_output()
+        .unwrap()
+}
+
+fn failed_workspace_rebuild_run(bundle: &RunBundle) -> std::path::PathBuf {
+    let run = bundle.result("workspace-rebuild");
+    let initial = workspace_rebuild_attempt(bundle, &bundle.args(&run), "initial");
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
+    assert!(run.join("workspaces/prepare/base.txt").is_file());
+    run
+}
+
+fn retry_workspace_rebuild(bundle: &RunBundle, run: &Path, step: &str) -> std::process::Output {
+    workspace_rebuild_attempt(bundle, &continue_args(run, &[step]), "continuation")
+}
+
+fn assert_workspace_rebuild_counts(bundle: &RunBundle, count: &str) {
+    for file in ["prepare-count", "lead-count"] {
+        assert_eq!(
+            fs::read_to_string(bundle.initial_cwd().join(file)).unwrap(),
+            count
+        );
+    }
+}
+
+// SC-STEPWS-5
+#[test]
+fn a_local_retry_restores_workspace_and_inherits_its_writers() {
+    let bundle = workspace_rebuild_bundle(r#"cp "$FIXTURE/saved.txt" base.txt"#, "");
+    let run = failed_workspace_rebuild_run(&bundle);
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "check");
+    let terminal = completed(&retry);
+    assert_eq!(terminal["outcome"], "succeeded");
+    let event = partition_event(&retry);
+    assert_eq!(event["attemptNumber"], 2);
+    let state = read_json(&run.join("state.json"));
+    let attempt = &state["attempts"][1];
+    let show = status_document(&run);
+    for record in [
+        &event["continuation"],
+        &attempt["continuation"],
+        &terminal["result"]["continuation"],
+        &show["state"]["attempts"][1]["continuation"],
+    ] {
+        assert_eq!(
+            record["workspaceRebuilds"],
+            serde_json::json!([{"step": "prepare", "outcome": "rebuilt"}])
+        );
+        assert!(record.get("rebuiltWorkspaces").is_none(), "{record}");
+    }
+    assert_eq!(attempt["progress"]["steps"][0]["state"], "inherited");
+    assert_eq!(attempt["progress"]["steps"][1]["state"], "inherited");
+    assert_eq!(attempt["progress"]["steps"][2]["state"], "succeeded");
+    assert_workspace_rebuild_counts(&bundle, "x");
+}
+
+// SC-CONTINUE-26
+#[test]
+fn a_local_retry_replays_writers_after_a_workspace_rebuild_fails() {
+    let bundle = workspace_rebuild_bundle("touch junk.txt; exit 1", "");
+    let run = failed_workspace_rebuild_run(&bundle);
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "check");
+    assert_eq!(completed(&retry)["outcome"], "succeeded");
+    let event = partition_event(&retry);
+    assert_eq!(event["attemptNumber"], 2);
+    let continuation = &event["continuation"];
+    assert_eq!(
+        continuation["rebuiltWorkspaces"],
+        serde_json::json!(["prepare"])
+    );
+    assert_eq!(
+        continuation["workspaceRebuilds"],
+        serde_json::json!([{
+            "step": "prepare", "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}
+        }])
+    );
+    let state = read_json(&run.join("state.json"));
+    let steps = state["attempts"][1]["progress"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(steps.len(), 3);
+    assert!(
+        steps.iter().all(|step| step["state"] == "succeeded"),
+        "{steps:?}"
+    );
+    assert_workspace_rebuild_counts(&bundle, "xx");
+}
+
+#[test]
+fn a_local_retry_refuses_a_workspace_rebuild_host_failure_before_an_attempt() {
+    let bundle = workspace_rebuild_bundle(
+        "touch junk.txt; exit 75",
+        "        infrastructureExitCodes: [75]\n",
+    );
+    let run = failed_workspace_rebuild_run(&bundle);
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+    let before = file_tree(&run);
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "check");
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+    let rejection: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert!(workflow_run_schema().is_valid(&rejection), "{rejection}");
+    assert_eq!(rejection["outcome"], "rejected");
+    assert_eq!(rejection["phase"], "continuation");
+    assert_eq!(
+        rejection["diagnostics"][0]["code"],
+        "continuation_workspace_rebuild_host_failed"
+    );
+    assert_eq!(file_tree(&run), before);
+    assert!(!run.join("workspaces").exists());
+}
+
+#[test]
+fn a_local_retry_does_not_rebuild_a_workspace_still_in_place() {
+    let bundle = workspace_rebuild_bundle(r#"touch "$FIXTURE/rebuild-ran""#, "");
+    let run = failed_workspace_rebuild_run(&bundle);
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "check");
+    assert_eq!(completed(&retry)["outcome"], "succeeded");
+    assert!(!bundle.initial_cwd().join("rebuild-ran").exists());
+    assert!(
+        partition_event(&retry)["continuation"]
+            .get("workspaceRebuilds")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_local_retry_does_not_rebuild_a_workspace_no_selected_step_uses() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, FIXTURE]
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'touch "$FIXTURE/rebuild-ran"']
+        environmentPassthrough: [FIXTURE]
+    command: {argv: [touch, base.txt]}
+  notify:
+    kind: cmd
+    workspace: none
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation']}
+"#,
+    );
+    let run = failed_workspace_rebuild_run(&bundle);
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "notify");
+    assert_eq!(completed(&retry)["outcome"], "succeeded");
+    assert!(!bundle.initial_cwd().join("rebuild-ran").exists());
+    assert!(
+        partition_event(&retry)["continuation"]
+            .get("workspaceRebuilds")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_workspace_rebuild_reads_an_omitted_optional_input_as_its_empty_value() {
+    let bundle = workspace_rebuild_bundle(
+        r#"test -f "$USEFUL_STEP_INPUTS/values/bound"; test ! -s "$USEFUL_STEP_INPUTS/values/bound"; cp "$FIXTURE/saved.txt" base.txt"#,
+        "        inputs: {bound: {ref: inputs.optional}}\n",
+    );
+    let run = failed_workspace_rebuild_run(&bundle);
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "check");
+    assert_eq!(completed(&retry)["outcome"], "succeeded");
+    assert_eq!(
+        partition_event(&retry)["continuation"]["workspaceRebuilds"],
+        serde_json::json!([{"step": "prepare", "outcome": "rebuilt"}])
+    );
+}
+
+#[test]
+fn a_local_retry_replays_writers_when_a_workspace_rebuild_input_is_missing() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, FIXTURE]
+steps:
+  gate:
+    kind: cmd
+    command: {argv: [sh, -c, 'printf no > flag.txt']}
+    outputs:
+      flag: {kind: text, from: path, path: flag.txt}
+  probe:
+    kind: cmd
+    condition:
+      equals:
+        - ref: outputs.gate.flag
+        - value: "yes"
+    command: {argv: [sh, -c, 'printf made > made.txt']}
+    outputs:
+      made: {kind: text, from: path, path: made.txt}
+  prepare:
+    kind: cmd
+    dependsOn: [probe]
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'touch "$FIXTURE/rebuild-ran"']
+        inputs: {bound: {ref: outputs.probe.made}}
+        environmentPassthrough: [FIXTURE]
+    command: {argv: [touch, base.txt]}
+  check:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test -e base.txt']}
+"#,
+    );
+    let run = failed_workspace_rebuild_run(&bundle);
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+
+    let retry = retry_workspace_rebuild(&bundle, &run, "check");
+    assert_eq!(completed(&retry)["outcome"], "succeeded");
+    assert_eq!(
+        partition_event(&retry)["continuation"]["workspaceRebuilds"],
+        serde_json::json!([{
+            "step": "prepare", "outcome": "replayed", "failure": {"code": "input_source_unavailable", "input": "bound"}
+        }])
+    );
+    assert!(!bundle.initial_cwd().join("rebuild-ran").exists());
+}
+
+#[test]
+fn a_failed_workspace_rebuild_replays_the_workspaces_built_on_its_creator() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE, FIXTURE]
+steps:
+  source:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild: {argv: [sh, -ec, 'exit 1']}
+    command: {argv: [sh, -ec, 'touch source.txt; printf x >> "$FIXTURE/source-count"']}
+  build:
+    kind: cmd
+    dependsOn: [source]
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'touch "$FIXTURE/build-rebuild-ran" built.txt']
+        environmentPassthrough: [FIXTURE]
+    command: {argv: [sh, -ec, 'touch built.txt; printf x >> "$FIXTURE/build-count"']}
+  lint:
+    kind: cmd
+    workspace: write
+    dependsOn: [source]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test -e source.txt']}
+  package:
+    kind: cmd
+    workspace: write
+    dependsOn: [build]
+    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test -e built.txt']}
+"#,
+    );
+    let run = bundle.result("workspace-rebuild-chain");
+    let initial = workspace_rebuild_attempt(&bundle, &bundle.args(&run), "initial");
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
+    fs::remove_dir_all(run.join("workspaces")).unwrap();
+
+    let retry = workspace_rebuild_attempt(
+        &bundle,
+        &continue_args(&run, &["lint", "package"]),
+        "continuation",
+    );
+    assert_eq!(completed(&retry)["outcome"], "succeeded", "{retry:?}");
+    // `build` depends on `source`, which is replayed, so its own rebuild is never tried.
+    assert_eq!(
+        partition_event(&retry)["continuation"]["workspaceRebuilds"],
+        serde_json::json!([{
+            "step": "source", "outcome": "replayed", "failure": {"code": "command_exit", "exitCode": 1}
+        }])
+    );
+    assert!(!bundle.initial_cwd().join("build-rebuild-ran").exists());
+    for file in ["source-count", "build-count"] {
+        assert_eq!(
+            fs::read_to_string(bundle.initial_cwd().join(file)).unwrap(),
+            "xx"
+        );
+    }
+}
+
 // SC-CONTINUE-17
 #[test]
 fn a_revalidated_step_runs_again_only_when_its_input_changes() {

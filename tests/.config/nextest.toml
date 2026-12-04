@@ -29,9 +29,3 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 # The host check uses its 60 s bound and took 75.4 s with the descendant observation on Linux.
 filter = "test(=workflow_continue::a_host_check_timeout_holds_the_wait_and_stops_its_descendants)"
 slow-timeout = { period = "120s", terminate-after = 2 }
-
-[[profile.default.overrides]]
-# The runner gives an assignment answer one second. Building this one, cut to the response
-# limit, took 0.56 s alone in a debug build on 8-core Linux, so it runs alone and asks again.
-filter = "test(=runner_control_run_view::assignment_reports_steps_that_do_not_fit_in_the_answer)"
-threads-required = "num-test-threads"

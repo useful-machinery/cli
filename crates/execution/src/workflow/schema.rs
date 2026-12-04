@@ -12,7 +12,7 @@ use super::document::{
     OutcomeDeclaration, Output, OutputReference, OwnerDeclaration, OwnerSource, PresentationSource,
     RecoveryHandler, RootBlocks, RootRequires, SourceReference, StartRule, StepDefinition,
     StepRecovery, StopBefore, Trigger, TriggerControlAction, TriggerRule, ValueReference, WaitKind,
-    WaitRule, WaitRunner, WorkflowDocument, WorkflowNode,
+    WaitRule, WaitRunner, WorkflowDocument, WorkflowNode, WorkspaceRebuild,
 };
 use super::mirror::{MirrorBlock, MirrorState};
 use super::runner_loss::{RunnerLoss, RunnerLossAfter, RunnerLossHandling};
@@ -56,6 +56,8 @@ pub(super) struct WorkflowDto {
     slack: Option<SlackDto>,
     #[serde(rename = "runnerLoss")]
     runner_loss: Option<RunnerLossDto>,
+    #[serde(rename = "startingWorkspace")]
+    starting_workspace: Option<StartingWorkspaceDto>,
 }
 
 #[derive(Deserialize)]
@@ -495,22 +497,79 @@ impl InputDeclarationDto {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(untagged)]
 enum WorkspaceDto {
+    Shorthand(WorkspaceTypeDto),
+    Object(WorkspaceObjectDto),
+}
+
+impl WorkspaceDto {
+    fn into_parts(self) -> (DeclaredWorkspace, Option<WorkspaceRebuildDto>) {
+        match self {
+            Self::Shorthand(mode) => (mode.into(), None),
+            Self::Object(object) => (object.mode.into(), object.rebuild),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceObjectDto {
+    #[serde(rename = "type")]
+    mode: WorkspaceTypeDto,
+    rebuild: Option<WorkspaceRebuildDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WorkspaceTypeDto {
     New,
     Write,
     Read,
     None,
 }
 
-impl From<WorkspaceDto> for DeclaredWorkspace {
-    fn from(value: WorkspaceDto) -> Self {
+impl From<WorkspaceTypeDto> for DeclaredWorkspace {
+    fn from(value: WorkspaceTypeDto) -> Self {
         match value {
-            WorkspaceDto::New => Self::New,
-            WorkspaceDto::Write => Self::Write,
-            WorkspaceDto::Read => Self::Read,
-            WorkspaceDto::None => Self::None,
+            WorkspaceTypeDto::New => Self::New,
+            WorkspaceTypeDto::Write => Self::Write,
+            WorkspaceTypeDto::Read => Self::Read,
+            WorkspaceTypeDto::None => Self::None,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartingWorkspaceDto {
+    rebuild: WorkspaceRebuildDto,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceRebuildDto {
+    argv: Vec<String>,
+    #[serde(default)]
+    inputs: BTreeMap<String, ReferenceDto>,
+    #[serde(
+        rename = "environmentPassthrough",
+        default,
+        deserialize_with = "deserialize_node_environment_passthrough"
+    )]
+    environment_passthrough: Option<BTreeSet<String>>,
+    #[serde(rename = "infrastructureExitCodes", default)]
+    infrastructure_exit_codes: Vec<u8>,
+}
+
+impl WorkspaceRebuildDto {
+    fn into_rebuild(self) -> Option<WorkspaceRebuild> {
+        Some(WorkspaceRebuild {
+            argv: self.argv,
+            inputs: parse_references(self.inputs, parse_value_reference)?,
+            environment_passthrough: self.environment_passthrough,
+            infrastructure_exit_codes: self.infrastructure_exit_codes,
+        })
     }
 }
 
@@ -1115,6 +1174,10 @@ impl WorkflowDto {
             Some(block) => Some(block.into_block()?),
             None => None,
         };
+        let starting_workspace = match self.starting_workspace {
+            Some(block) => Some(block.rebuild.into_rebuild()?),
+            None => None,
+        };
         let root = (self.programs.is_some()
             || self.exclude.is_some()
             || self.requires.is_some()
@@ -1122,7 +1185,8 @@ impl WorkflowDto {
             || self.triggers.is_some()
             || self.mirror.is_some()
             || self.slack.is_some()
-            || runner_loss.is_some())
+            || runner_loss.is_some()
+            || starting_workspace.is_some())
         .then(|| RootBlocks {
             programs: self.programs.unwrap_or_default(),
             exclude: self.exclude.unwrap_or_default(),
@@ -1185,6 +1249,7 @@ impl WorkflowDto {
             mirror: self.mirror.map(MirrorDto::into_block),
             slack: self.slack.map(SlackDto::into_block),
             runner_loss,
+            starting_workspace,
         });
         let agent_profiles = AgentProfileDto::into_agent_profiles(self.agent_profiles)?;
         let steps = self
@@ -1331,10 +1396,16 @@ impl StepDto {
                     Vec::new(),
                 ),
             };
+        let (workspace, workspace_rebuild) = match workspace.map(WorkspaceDto::into_parts) {
+            Some((mode, Some(rebuild))) => (Some(mode), Some(rebuild.into_rebuild()?)),
+            Some((mode, None)) => (Some(mode), None),
+            None => (None, None),
+        };
         Some(StepDefinition {
             body,
             control_dependencies,
-            workspace: workspace.map(DeclaredWorkspace::from),
+            workspace,
+            workspace_rebuild,
             recovery: recovery.map(RecoveryDto::into_recovery),
             infrastructure_exit_codes,
         })
@@ -1360,7 +1431,7 @@ impl FinalizerDto {
         Some(FinalizerDefinition {
             body,
             after,
-            workspace: workspace.map(DeclaredWorkspace::from),
+            workspace: workspace.map(|workspace| workspace.into_parts().0),
             when,
         })
     }

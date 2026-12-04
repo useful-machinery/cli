@@ -1,8 +1,8 @@
 mod cloud_retained;
 mod stage_walk;
 pub(super) use stage_walk::current_stage_workspace;
-pub use stage_walk::dispatched_child_run;
 use stage_walk::{StageReplayEntry, StageWalk, stage_history};
+pub use stage_walk::{StageWorkspaceCreator, dispatched_child_run};
 mod workspace_replay;
 pub(crate) use cloud_retained::retain_cloud_completed_steps;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -37,8 +37,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::admission::{
-    AdmittedTree, AdmittedWorkflow, CancellationReason, ResolvedAttachment, ResolvedInput,
-    ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance,
+    AdmittedTree, AdmittedWorkflow, CancellationReason, ResolvedAttachment, ResolvedFile,
+    ResolvedInput, ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance,
 };
 use super::agent::AgentCompatibilityProfile;
 use super::agent_diagnostics::AgentDiagnosticSessionStore;
@@ -66,6 +66,7 @@ use super::force_abort_evidence::{
     finalization_node_cancellation_matches, ordinary_node_cancellation_matches,
 };
 use super::git_capture::{GitCaptureContext, GitWorkspaceAdmissionFailure, LocalGitBaseline};
+use super::input::InputValue;
 use super::invocation_accounting::InvocationAccountingLog;
 use super::private_staging::{
     create_staging_root, directory_entry_names, open_directory_path, remove_staging_root, same_file,
@@ -79,8 +80,9 @@ use super::profile_replacement::{
     AgentProfileReplacementDocument, MAXIMUM_AGENT_PROFILE_REPLACEMENT_BYTES,
 };
 use super::publication::{
-    CancellationReasonV1, ContinuationReasonV1, FailureDiagnosticV1, FinalizationTriggerV1,
-    RunResultInvariant, cancellation_reason, finalization_trigger,
+    CancellationReasonV1, ContinuationReasonV1, ContinuationWorkspaceRebuildOutcomeV1,
+    ContinuationWorkspaceRebuildV1, FailureCauseV1, FailureCodeV1, FailureDiagnosticV1,
+    FinalizationTriggerV1, RunResultInvariant, cancellation_reason, finalization_trigger,
 };
 use super::resolution::{ResolvedWorkflow, resolve_retained};
 use super::run_record::{RunState, WorkflowRunRecord};
@@ -94,13 +96,19 @@ use super::schema_common::{
     utc_timestamp,
 };
 use super::step_runtime::StepFailureCause;
-use super::step_workspace::{StepWorkspaces, WORKSPACES_DIRECTORY};
+use super::step_workspace::{StepWorkspaces, WORKSPACES_DIRECTORY, remove_workspace_parent};
 use super::tree::{ValidatedTree, validate_workflow_tree};
 use super::tree_copy::{self, FileOperationError, TreeCopyError, file_locator, write_tree_copy};
-use super::validated::{StepWorkspace, ValidatedStep};
+use super::validated::{
+    ResolvedValueSource, StepWorkspace, ValidatedStep, ValidatedWorkspaceRebuild,
+};
 use super::value::CapturedValue;
 use super::wait::{
     ControlEvent, ExternalEvent, RuleError, RunEvent, WaitKind, WaitRecord, fan_out_element,
+};
+use super::workspace_rebuild::{
+    WorkspaceRebuildOutcome, WorkspaceRebuildRefusal, run_starting_workspace_rebuild,
+    run_workspace_rebuild,
 };
 use super::workspace_snapshot::{
     WorkspaceSnapshotSettlementV1, WorkspaceSnapshotV1, capture_settlement_snapshot,
@@ -1930,13 +1938,44 @@ pub enum RetainedWorkspace {
     Unavailable,
 }
 
+#[derive(Debug)]
+pub enum LocalWorkspaceRebuild {
+    Ready,
+    Interrupted,
+    Refused {
+        step: String,
+        cause: WorkspaceRebuildRefusal,
+    },
+}
+
+#[derive(Debug)]
+pub enum LocalStartingWorkspaceRebuild {
+    NotRun,
+    Rebuilt,
+    Replay,
+    Interrupted,
+    Refused(WorkspaceRebuildRefusal),
+}
+
+/// A creating child's rebuild result held until the parent records it.
+pub struct StageWorkspaceRebuild {
+    outcome: WorkspaceRebuildOutcome,
+    rollback: Option<WorkspaceRebuildRollback>,
+}
+
 pub struct PendingLocalContinuation {
+    // Remove restored workspaces before releasing the run lock if no attempt begins.
+    workspace_rebuild_rollbacks: Vec<WorkspaceRebuildRollback>,
     normalized: PathBuf,
     root: OwnedFd,
     lock: File,
     run: LocalRunV1,
     state: LocalRunStateV2,
     missing_workspaces: BTreeSet<String>,
+    restored_workspaces: BTreeSet<String>,
+    workspace_rebuilds: Vec<ContinuationWorkspaceRebuildV1>,
+    starting_workspace_rebuilt: bool,
+    stage_workspace_rebuilt: bool,
     step_starts: StepStartHistory,
     prior_execution_root: PathBuf,
     prior_workflow: ResolvedWorkflow,
@@ -1958,6 +1997,64 @@ pub struct PendingLocalContinuation {
     visit_entry: VisitEntry,
     /// Whether `begin` keeps the root wait record it removes (`keep_resolved_wait`).
     keep_resolved_wait: bool,
+}
+
+struct WorkspaceRebuildRollback {
+    root: Arc<OwnedFd>,
+    created_parent: bool,
+    restored: BTreeSet<String>,
+}
+
+impl Drop for WorkspaceRebuildRollback {
+    fn drop(&mut self) {
+        if self.restored.is_empty() {
+            return;
+        }
+        let directory = match open_directory_at(&self.root, WORKSPACES_DIRECTORY) {
+            Ok(directory) => directory,
+            Err(error) => {
+                tracing::warn!(failure = %error, "open workspace rebuild parent for rollback");
+                return;
+            }
+        };
+        for step in &self.restored {
+            if let Err(error) = crate::owned_tree::remove_tree_at(&directory, step) {
+                tracing::warn!(step, failure = ?error, "roll back rebuilt workspace");
+            }
+        }
+        if self.created_parent
+            && let Err(error) = remove_workspace_parent(&self.root)
+        {
+            tracing::warn!(
+                os_error = error.raw_os_error(),
+                "roll back workspace rebuild parent"
+            );
+        }
+    }
+}
+
+enum WorkspaceRebuildInput<'a> {
+    Workflow(&'a ResolvedInput),
+    Text(String),
+    Json(Vec<u8>),
+    File(ResolvedFile),
+}
+
+impl WorkspaceRebuildInput<'_> {
+    fn value(&self) -> InputValue<'_> {
+        match self {
+            Self::Workflow(ResolvedInput::Text(text)) => InputValue::Text(text),
+            Self::Workflow(ResolvedInput::Json(json)) => {
+                InputValue::CanonicalJson(json.canonical())
+            }
+            Self::Workflow(ResolvedInput::File(file)) | Self::File(file) => InputValue::File(file),
+            Self::Workflow(ResolvedInput::Attachments(attachments)) => {
+                InputValue::Attachments(attachments)
+            }
+            Self::Text(text) => InputValue::Text(text),
+            Self::Json(bytes) => InputValue::CanonicalJson(bytes),
+        }
+    }
 }
 
 impl PendingLocalContinuation {
@@ -1990,11 +2087,12 @@ impl PendingLocalContinuation {
         ) && let [entry] = self.effective_from_steps(from)
             && workflow.definition.steps.contains_key(entry)
         {
-            return super::continuation::stage_needs_incoming(
-                &workflow.definition,
-                entry,
-                copy_root.as_deref(),
-            );
+            return !self.starting_workspace_rebuilt
+                && super::continuation::stage_needs_incoming(
+                    &workflow.definition,
+                    entry,
+                    copy_root.as_deref(),
+                );
         }
         let selected = super::continuation::replay_steps(
             &workflow.definition,
@@ -2097,7 +2195,8 @@ impl PendingLocalContinuation {
     /// record changes, the withdrawals later than the waiting attempt's `settledAt` are spent;
     /// the run lock is released before the controls lock. A run that does not wait is
     /// `StateConflict` and left as it is. The caller holds no controls lock.
-    pub fn end_waiting(self, outcome: &str) -> Result<(), LocalRunDirectoryError> {
+    pub fn end_waiting(mut self, outcome: &str) -> Result<(), LocalRunDirectoryError> {
+        self.workspace_rebuild_rollbacks.clear();
         verify_retry_lock_identity(&self.root, &self.lock)?;
         let Some(wait) = read_optional_wait_record(&self.root)? else {
             return Err(LocalRunDirectoryError::StateConflict);
@@ -2134,7 +2233,8 @@ impl PendingLocalContinuation {
     /// `continued`, takes its `settledAt` again when a withdrawal is later than it, so no later
     /// attempt is withdrawn by a withdrawal recorded before; the run lock is released before
     /// the controls lock. The caller holds no controls lock.
-    pub fn end_running(self, outcome: &str) -> Result<(), LocalRunDirectoryError> {
+    pub fn end_running(mut self, outcome: &str) -> Result<(), LocalRunDirectoryError> {
+        self.workspace_rebuild_rollbacks.clear();
         end_running_run(
             &self.normalized,
             &self.root,
@@ -2916,8 +3016,23 @@ impl PendingLocalContinuation {
     /// The steps the source attempt left neither succeeded nor inherited, together with
     /// started edge stages that the selected entry needs to rerun.
     fn unfinished_steps(&self) -> BTreeSet<String> {
-        let mut unfinished: BTreeSet<_> = self
-            .inheritance_attempt()
+        let mut unfinished = Self::attempt_unfinished_steps(self.inheritance_attempt());
+        if let Some((_, replayed)) = self.replay_inheritance() {
+            unfinished.extend(replayed.cloned());
+        } else {
+            unfinished.extend(self.restarted_stages.iter().cloned());
+        }
+        unfinished
+    }
+
+    /// The steps the prior attempt left neither succeeded nor inherited.
+    fn prior_unfinished_steps(&self) -> BTreeSet<String> {
+        Self::attempt_unfinished_steps(self.state.attempts.last())
+    }
+
+    /// The steps `attempt` left neither succeeded nor inherited.
+    fn attempt_unfinished_steps(attempt: Option<&LocalAttemptV1>) -> BTreeSet<String> {
+        attempt
             .into_iter()
             .flat_map(|attempt| &attempt.progress.steps)
             .filter(|step| {
@@ -2927,13 +3042,7 @@ impl PendingLocalContinuation {
                 )
             })
             .map(|step| step.id.clone())
-            .collect();
-        if let Some((_, replayed)) = self.replay_inheritance() {
-            unfinished.extend(replayed.cloned());
-        } else {
-            unfinished.extend(self.restarted_stages.iter().cloned());
-        }
-        unfinished
+            .collect()
     }
 
     /// Prepare the effective selection before admission. An invalid request still
@@ -2947,7 +3056,9 @@ impl PendingLocalContinuation {
             workflow.definition.scheduling,
             super::validated::Scheduling::Dataflow
         ) {
-            self.workspace_entry = WorkspaceEntry::RebuildDataflow;
+            self.workspace_entry = WorkspaceEntry::RebuildDataflow {
+                starting_workspace_supplied: self.starting_workspace_rebuilt,
+            };
             return Ok(false);
         }
         let [requested] = from else {
@@ -2962,6 +3073,8 @@ impl PendingLocalContinuation {
         let definition = workflow.definition.clone();
         let digest = workflow.content_digest.value.clone();
         let step = requested.clone();
+        let starting_workspace_supplied = self.starting_workspace_rebuilt;
+        let creator_workspace_supplied = self.stage_workspace_rebuilt;
         let selection = tokio::task::spawn_blocking(move || {
             let history = stage_history(&run_directory, false, Some(&digest))?;
             Ok(super::continuation::edge_handover(
@@ -2970,6 +3083,8 @@ impl PendingLocalContinuation {
                 &history,
                 boundary,
                 copy_root.as_deref(),
+                starting_workspace_supplied,
+                creator_workspace_supplied,
             ))
         })
         .await
@@ -2981,6 +3096,7 @@ impl PendingLocalContinuation {
             moved,
         });
         let fresh_child = selection.requested_uses_execution_root || moved;
+        self.starting_workspace_rebuilt = selection.workspace_supplied;
         self.workspace_entry = WorkspaceEntry::Stages(vec![selection.entry]);
         self.restarted_stages = selection.restarted;
         Ok(fresh_child)
@@ -3020,7 +3136,9 @@ impl PendingLocalContinuation {
             {
                 return Ok(None);
             }
-            self.workspace_entry = WorkspaceEntry::RebuildDataflow;
+            self.workspace_entry = WorkspaceEntry::RebuildDataflow {
+                starting_workspace_supplied: self.starting_workspace_rebuilt,
+            };
             return Ok(Some(from));
         }
         let directory = self.normalized.clone();
@@ -3084,6 +3202,16 @@ impl PendingLocalContinuation {
         from: &[String],
         reusable: &BTreeSet<String>,
     ) -> Result<super::continuation::Partition, Vec<String>> {
+        self.graph_partition_exempt(workflow, from, reusable, &self.restored_workspaces)
+    }
+
+    fn graph_partition_exempt(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        reusable: &BTreeSet<String>,
+        exempt: &BTreeSet<String>,
+    ) -> Result<super::continuation::Partition, Vec<String>> {
         ReplayGraph {
             prior: self.state.attempts.last(),
             step_starts: &self.step_starts,
@@ -3097,6 +3225,7 @@ impl PendingLocalContinuation {
             &self.workspace_entry,
             &self.missing_workspaces,
             reusable,
+            exempt,
         )
     }
 }
@@ -3131,18 +3260,21 @@ impl ReplayGraph<'_> {
         workspace_entry: &WorkspaceEntry,
         missing: &BTreeSet<String>,
         reusable: &BTreeSet<String>,
+        exempt: &BTreeSet<String>,
     ) -> Result<super::continuation::Partition, Vec<String>> {
         let mut entry = from.to_vec();
-        let mut unavailable = if matches!(workspace_entry, WorkspaceEntry::RebuildDataflow) {
+        let mut unavailable = if matches!(workspace_entry, WorkspaceEntry::RebuildDataflow { .. }) {
             workflow
                 .definition
                 .steps
                 .iter()
-                .filter(|(_, step)| step.common().workspace_use == DeclaredWorkspace::New)
+                .filter(|(id, step)| {
+                    step.common().workspace_use == DeclaredWorkspace::New && !exempt.contains(*id)
+                })
                 .map(|(id, _)| id.clone())
                 .collect()
         } else {
-            missing.clone()
+            missing.difference(exempt).cloned().collect()
         };
         let dataflow = matches!(
             workflow.definition.scheduling,
@@ -3248,6 +3380,380 @@ impl PendingLocalContinuation {
             WorkspaceEntry::Stages(steps) => steps,
             _ => from,
         }
+    }
+
+    pub fn workspace_rebuilds(&self) -> &[ContinuationWorkspaceRebuildV1] {
+        &self.workspace_rebuilds
+    }
+
+    /// Whether a rebuild supplied the starting workspace the selection receives.
+    pub fn starting_workspace_rebuilt(&self) -> bool {
+        self.starting_workspace_rebuilt
+    }
+
+    /// Supplies the starting workspace to this continuation's handover selection.
+    pub fn mark_starting_workspace_rebuilt(&mut self) {
+        self.starting_workspace_rebuilt = true;
+        if let WorkspaceEntry::Retained(available) = &mut self.workspace_entry {
+            available.insert(StepWorkspace::Starting);
+        }
+    }
+
+    /// Runs one declared rebuild in the completed creator's run directory.
+    /// The caller runs this on a blocking thread and transfers the result to the parent.
+    pub fn rebuild_stage_workspace(
+        &self,
+        admitted: &AdmittedWorkflow,
+        step: &str,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<Option<StageWorkspaceRebuild>, LocalRunDirectoryError> {
+        let _controls = self.lock_controls()?;
+        if interrupted() {
+            return Ok(Some(StageWorkspaceRebuild {
+                outcome: WorkspaceRebuildOutcome::Interrupted,
+                rollback: None,
+            }));
+        }
+        if matches!(self.withdrawal_unhonored(), Ok(true)) {
+            return Ok(None);
+        }
+        let prior = current_attempt(&self.state)?;
+        let rebuild = admitted
+            .workflow()
+            .definition
+            .workspace_rebuilds
+            .get(step)
+            .ok_or(LocalRunDirectoryError::StateConflict)?;
+        let root = Arc::new(open_directory_at(&self.root, ".")?);
+        let admitted = admitted
+            .clone()
+            .with_step_workspaces(StepWorkspaces::new(root.clone(), self.normalized.clone()))?;
+        let created_parent = open_optional_directory(&self.root, WORKSPACES_DIRECTORY)?.is_none();
+        let outcome = self.run_bound_workspace_rebuild(&admitted, prior, rebuild, |values| {
+            run_workspace_rebuild(&admitted, step, rebuild, values, interrupted)
+        })?;
+        let rollback =
+            matches!(outcome, WorkspaceRebuildOutcome::Rebuilt).then(|| WorkspaceRebuildRollback {
+                root,
+                created_parent,
+                restored: BTreeSet::from([step.to_owned()]),
+            });
+        Ok(Some(StageWorkspaceRebuild { outcome, rollback }))
+    }
+
+    /// Records a stage workspace rebuild and keeps its cleanup armed until this attempt begins.
+    pub fn record_stage_workspace_rebuild(
+        &mut self,
+        creator: StageWorkspaceCreator,
+        rebuild: Option<StageWorkspaceRebuild>,
+    ) -> LocalStartingWorkspaceRebuild {
+        let Some(StageWorkspaceRebuild { outcome, rollback }) = rebuild else {
+            return LocalStartingWorkspaceRebuild::NotRun;
+        };
+        let (result, outcome, failure, diagnostic) = match outcome {
+            WorkspaceRebuildOutcome::Rebuilt => {
+                self.stage_workspace_rebuilt = true;
+                self.workspace_rebuild_rollbacks.extend(rollback);
+                (
+                    LocalStartingWorkspaceRebuild::Rebuilt,
+                    ContinuationWorkspaceRebuildOutcomeV1::Rebuilt,
+                    None,
+                    None,
+                )
+            }
+            WorkspaceRebuildOutcome::Failed(failure) => (
+                LocalStartingWorkspaceRebuild::Replay,
+                ContinuationWorkspaceRebuildOutcomeV1::Replayed,
+                Some(failure.cause),
+                failure.diagnostic,
+            ),
+            WorkspaceRebuildOutcome::Refused(cause) => {
+                return LocalStartingWorkspaceRebuild::Refused(cause);
+            }
+            WorkspaceRebuildOutcome::Interrupted => {
+                return LocalStartingWorkspaceRebuild::Interrupted;
+            }
+        };
+        self.workspace_rebuilds
+            .push(ContinuationWorkspaceRebuildV1 {
+                stage: Some(creator.child.step),
+                step: Some(creator.step),
+                outcome,
+                failure,
+                diagnostic,
+            });
+        result
+    }
+
+    /// Tries the root's starting workspace rebuild before replay begins.
+    /// The caller runs this on a blocking thread.
+    pub fn rebuild_starting_workspace(
+        &mut self,
+        admitted: &AdmittedWorkflow,
+        from: &[String],
+        interrupted: impl Fn() -> bool,
+    ) -> Result<LocalStartingWorkspaceRebuild, LocalRunDirectoryError> {
+        let workflow = admitted.workflow();
+        let Some(rebuild) = &workflow.definition.starting_workspace_rebuild else {
+            return Ok(LocalStartingWorkspaceRebuild::NotRun);
+        };
+        if self
+            .workspace_rebuilds
+            .iter()
+            .any(|entry| entry.step.is_none())
+            || !self.replay_needs_starting_source(workflow, from)
+        {
+            return Ok(LocalStartingWorkspaceRebuild::NotRun);
+        }
+        let _controls = self.lock_controls()?;
+        if interrupted() {
+            return Ok(LocalStartingWorkspaceRebuild::Interrupted);
+        }
+        if matches!(self.withdrawal_unhonored(), Ok(true)) {
+            return Ok(LocalStartingWorkspaceRebuild::NotRun);
+        }
+        let prior = current_attempt(&self.state)?;
+        let root = Arc::new(open_directory_at(&self.root, ".")?);
+        let private = StepWorkspaces::new(root, self.normalized.clone()).private_directory();
+        let outcome = self.run_bound_workspace_rebuild(admitted, prior, rebuild, |values| {
+            run_starting_workspace_rebuild(admitted, rebuild, values, &private, interrupted)
+        })?;
+        let (result, outcome, failure, diagnostic) = match outcome {
+            WorkspaceRebuildOutcome::Rebuilt => {
+                self.mark_starting_workspace_rebuilt();
+                (
+                    LocalStartingWorkspaceRebuild::Rebuilt,
+                    ContinuationWorkspaceRebuildOutcomeV1::Rebuilt,
+                    None,
+                    None,
+                )
+            }
+            WorkspaceRebuildOutcome::Failed(failure) => (
+                LocalStartingWorkspaceRebuild::Replay,
+                ContinuationWorkspaceRebuildOutcomeV1::Replayed,
+                Some(failure.cause),
+                failure.diagnostic,
+            ),
+            WorkspaceRebuildOutcome::Refused(cause) => {
+                return Ok(LocalStartingWorkspaceRebuild::Refused(cause));
+            }
+            WorkspaceRebuildOutcome::Interrupted => {
+                return Ok(LocalStartingWorkspaceRebuild::Interrupted);
+            }
+        };
+        self.workspace_rebuilds
+            .push(ContinuationWorkspaceRebuildV1 {
+                stage: None,
+                step: None,
+                outcome,
+                failure,
+                diagnostic,
+            });
+        Ok(result)
+    }
+
+    /// Rebuilds eligible workspace directories under the run lock before claiming an
+    /// attempt. The caller runs this on a blocking thread.
+    pub fn rebuild_missing_workspaces(
+        &mut self,
+        admitted: &AdmittedWorkflow,
+        from: &[String],
+        interrupted: impl Fn() -> bool,
+    ) -> Result<LocalWorkspaceRebuild, LocalRunDirectoryError> {
+        let workflow = admitted.workflow();
+        if workflow.definition.workspace_rebuilds.is_empty() {
+            return Ok(LocalWorkspaceRebuild::Ready);
+        }
+        let prior = current_attempt(&self.state)?;
+        let index = LocalRunStateIndex::new(&self.state)?;
+        let reusable = BTreeSet::new();
+        let missing = self
+            .graph_partition(workflow, from, &reusable)
+            .map_err(|_| LocalRunDirectoryError::StateConflict)?;
+        let mut candidates: BTreeSet<_> = missing
+            .rebuilt
+            .into_iter()
+            .filter(|id| {
+                workflow.definition.workspace_rebuilds.contains_key(id)
+                    && index.disposition(prior.attempt_number, id)
+                        == Some(InheritedDisposition::Succeeded)
+                    && !super::continuation::definition_changed(workflow, &self.prior_workflow, id)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(LocalWorkspaceRebuild::Ready);
+        }
+        self.retain_inheritable_rebuilds(workflow, from, &mut candidates)?;
+        if candidates.is_empty() {
+            return Ok(LocalWorkspaceRebuild::Ready);
+        }
+
+        let _controls = self.lock_controls()?;
+        if interrupted() {
+            return Ok(LocalWorkspaceRebuild::Interrupted);
+        }
+        if matches!(self.withdrawal_unhonored(), Ok(true)) {
+            return Ok(LocalWorkspaceRebuild::Ready);
+        }
+        let root = Arc::new(open_directory_at(&self.root, ".")?);
+        let workspaces = StepWorkspaces::new(root.clone(), self.normalized.clone());
+        let admitted = admitted.clone().with_step_workspaces(workspaces)?;
+        let mut rollback = WorkspaceRebuildRollback {
+            root,
+            created_parent: open_optional_directory(&self.root, WORKSPACES_DIRECTORY)?.is_none(),
+            restored: BTreeSet::new(),
+        };
+        for id in &workflow.definition.presentation_order {
+            if !candidates.remove(id) {
+                continue;
+            }
+            let rebuild = &workflow.definition.workspace_rebuilds[id];
+            let outcome =
+                self.run_bound_workspace_rebuild(&admitted, prior, rebuild, |values| {
+                    run_workspace_rebuild(&admitted, id, rebuild, values, &interrupted)
+                })?;
+            let (outcome, failure, diagnostic) = match outcome {
+                WorkspaceRebuildOutcome::Rebuilt => {
+                    rollback.restored.insert(id.clone());
+                    self.restored_workspaces.insert(id.clone());
+                    self.missing_workspaces.remove(id);
+                    if let WorkspaceEntry::Retained(available) = &mut self.workspace_entry {
+                        available.insert(StepWorkspace::Established { by: id.clone() });
+                    }
+                    (ContinuationWorkspaceRebuildOutcomeV1::Rebuilt, None, None)
+                }
+                WorkspaceRebuildOutcome::Failed(failure) => {
+                    // The replayed creator re-executes its dependents, so a later
+                    // workspace built on them is replayed too and its rebuild is not tried.
+                    self.retain_inheritable_rebuilds(workflow, from, &mut candidates)?;
+                    (
+                        ContinuationWorkspaceRebuildOutcomeV1::Replayed,
+                        Some(failure.cause),
+                        failure.diagnostic,
+                    )
+                }
+                WorkspaceRebuildOutcome::Refused(cause) => {
+                    return Ok(LocalWorkspaceRebuild::Refused {
+                        step: id.clone(),
+                        cause,
+                    });
+                }
+                WorkspaceRebuildOutcome::Interrupted => {
+                    return Ok(LocalWorkspaceRebuild::Interrupted);
+                }
+            };
+            self.workspace_rebuilds
+                .push(ContinuationWorkspaceRebuildV1 {
+                    stage: None,
+                    step: Some(id.clone()),
+                    outcome,
+                    failure,
+                    diagnostic,
+                });
+        }
+        self.workspace_rebuild_rollbacks.push(rollback);
+        Ok(LocalWorkspaceRebuild::Ready)
+    }
+
+    /// Keeps the candidates whose creators the partition inherits once every kept
+    /// candidate and every restored workspace counts as present. Dropping one replays its
+    /// creator, which can re-execute another candidate's, so this repeats until none drops.
+    fn retain_inheritable_rebuilds(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        candidates: &mut BTreeSet<String>,
+    ) -> Result<(), LocalRunDirectoryError> {
+        let reusable = BTreeSet::new();
+        loop {
+            let exempt = candidates
+                .union(&self.restored_workspaces)
+                .cloned()
+                .collect();
+            let partition = self
+                .graph_partition_exempt(workflow, from, &reusable, &exempt)
+                .map_err(|_| LocalRunDirectoryError::StateConflict)?;
+            let kept = candidates.len();
+            for id in &partition.reexecuted {
+                candidates.remove(id);
+            }
+            if candidates.len() == kept {
+                return Ok(());
+            }
+        }
+    }
+
+    fn run_bound_workspace_rebuild(
+        &self,
+        admitted: &AdmittedWorkflow,
+        prior: &LocalAttemptV1,
+        rebuild: &ValidatedWorkspaceRebuild,
+        run: impl FnOnce(&BTreeMap<String, InputValue<'_>>) -> WorkspaceRebuildOutcome,
+    ) -> Result<WorkspaceRebuildOutcome, LocalRunDirectoryError> {
+        let mut inputs = BTreeMap::new();
+        for (binding, reference) in &rebuild.inputs {
+            let Some(value) = self.workspace_rebuild_input(admitted, prior, &reference.source)?
+            else {
+                let mut failure = FailureCauseV1::code(FailureCodeV1::InputSourceUnavailable);
+                failure.input = Some(binding.clone());
+                return Ok(WorkspaceRebuildOutcome::failed(failure, None));
+            };
+            inputs.insert(binding.clone(), value);
+        }
+        let values = inputs
+            .iter()
+            .map(|(name, value)| (name.clone(), value.value()))
+            .collect();
+        Ok(run(&values))
+    }
+
+    fn workspace_rebuild_input<'a>(
+        &self,
+        admitted: &'a AdmittedWorkflow,
+        prior: &LocalAttemptV1,
+        source: &ResolvedValueSource,
+    ) -> Result<Option<WorkspaceRebuildInput<'a>>, LocalRunDirectoryError> {
+        let output = match source {
+            ResolvedValueSource::Input(name) => {
+                return Ok(admitted
+                    .inputs()
+                    .get(name)
+                    .map(WorkspaceRebuildInput::Workflow));
+            }
+            ResolvedValueSource::Output(output) => output,
+            _ => return Ok(None),
+        };
+        let Some(retained) = prior
+            .progress
+            .steps
+            .iter()
+            .find(|step| step.id == output.node.id)
+            .and_then(|step| completed_step_output(prior, step, &output.output))
+        else {
+            return Ok(None);
+        };
+        let value = match &retained {
+            RetainedOutputV1::Text { .. } => {
+                let bytes = read_retained_carrier(&self.root, &self.state, &retained)?;
+                WorkspaceRebuildInput::Text(
+                    String::from_utf8(bytes).map_err(|_| LocalRunDirectoryError::StateInvalid)?,
+                )
+            }
+            RetainedOutputV1::Json { .. } => WorkspaceRebuildInput::Json(read_retained_carrier(
+                &self.root,
+                &self.state,
+                &retained,
+            )?),
+            RetainedOutputV1::File { media_type, .. } => {
+                let bytes = read_retained_carrier(&self.root, &self.state, &retained)?;
+                WorkspaceRebuildInput::File(ResolvedFile::new(
+                    Arc::from(media_type.as_str()),
+                    Arc::from(bytes),
+                ))
+            }
+            RetainedOutputV1::GitBranch { .. } => return Ok(None),
+        };
+        Ok(Some(value))
     }
 
     pub fn partition(
@@ -3383,7 +3889,7 @@ impl PendingLocalContinuation {
     /// requires `admitted` to be the run's own and records `definitionSource` `replaced` when
     /// it differs from the prior attempt's.
     pub fn begin(
-        self,
+        mut self,
         admitted: &AdmittedWorkflow,
         from: Vec<String>,
         mode: ContinuationDefinitionMode,
@@ -3433,6 +3939,25 @@ impl PendingLocalContinuation {
         } = self
             .partition(admitted.workflow(), &from)
             .map_err(|_| LocalRunDirectoryError::StateConflict)?;
+        if self.workspace_rebuilds.iter().any(|rebuild| {
+            match (rebuild.stage(), rebuild.step(), rebuild.outcome()) {
+                (Some(stage), _, ContinuationWorkspaceRebuildOutcomeV1::Rebuilt) => {
+                    !inherited.iter().any(|step| step == stage)
+                }
+                (Some(stage), _, ContinuationWorkspaceRebuildOutcomeV1::Replayed) => {
+                    !reexecuted.iter().any(|step| step == stage)
+                }
+                (None, Some(step), ContinuationWorkspaceRebuildOutcomeV1::Rebuilt) => {
+                    !inherited.iter().any(|id| id == step)
+                }
+                (None, Some(step), ContinuationWorkspaceRebuildOutcomeV1::Replayed) => {
+                    !rebuilt.iter().any(|id| id == step)
+                }
+                (None, None, _) => false,
+            }
+        }) {
+            return Err(LocalRunDirectoryError::StateConflict);
+        }
         let workspace_replay_after =
             self.workspace_replay_order(admitted, &reexecuted, &revalidated);
         // Admission completed each optional or defaulted input the run lacks; complete the
@@ -3459,8 +3984,10 @@ impl PendingLocalContinuation {
             .attempts
             .last()
             .ok_or(LocalRunDirectoryError::StateInvalid)?;
+        // Borrow only the state, so the recorded workspace rebuilds can move into the record.
         let inheritance_attempt = self
             .inheritance_attempt()
+            .and_then(|attempt| self.state.recorded_attempt(attempt.attempt_number))
             .ok_or(LocalRunDirectoryError::StateInvalid)?;
         // The next attempt clears run.json's outcome before it binds the seed.
         let completed_edge_exit = if self.completed_child_replay
@@ -3675,6 +4202,7 @@ impl PendingLocalContinuation {
             inherited_from_attempt: (inheritance_attempt.attempt_number != prior.attempt_number)
                 .then_some(inheritance_attempt.attempt_number),
             rebuilt_workspaces: rebuilt,
+            workspace_rebuilds: std::mem::take(&mut self.workspace_rebuilds),
             revalidated_steps: revalidated,
         };
         let mut attempt = fresh_attempt(
@@ -3745,6 +4273,9 @@ impl PendingLocalContinuation {
             state.attempts.push(attempt);
             Ok(())
         })?;
+        for rollback in &mut self.workspace_rebuild_rollbacks {
+            rollback.restored.clear();
+        }
         reset_run_record_edges(&self.root, &reset_edge_counts)?;
         remove_root_wait_record(&self.root)?;
         let name = attempt_directory_name(next).ok_or(LocalRunDirectoryError::StateInvalid)?;
@@ -10418,6 +10949,7 @@ fn acquire_local_continuation_inner(
     )?;
     Ok(LocalContinuationOpen::Acquired(Box::new(
         PendingLocalContinuation {
+            workspace_rebuild_rollbacks: Vec::new(),
             normalized,
             root,
             lock,
@@ -10426,6 +10958,10 @@ fn acquire_local_continuation_inner(
             prior_execution_root,
             prior_workflow,
             missing_workspaces,
+            restored_workspaces: BTreeSet::new(),
+            workspace_rebuilds: Vec::new(),
+            starting_workspace_rebuilt: false,
+            stage_workspace_rebuilt: false,
             step_starts,
             initial_workflow,
             inputs,

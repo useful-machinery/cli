@@ -1,0 +1,6 @@
+schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    workspace: {rebuild: {argv: ["true"]}}
+    command: {argv: ["true"]}

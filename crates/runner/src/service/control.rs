@@ -88,6 +88,26 @@ impl ControlTimeouts {
             agent_login_sync: SYNC_BOUND,
         }
     }
+
+    pub(super) fn for_serving_runner() -> Self {
+        #[cfg(feature = "test-fixtures")]
+        {
+            Self::with_snapshot_bound(
+                std::env::var_os("USEFUL_TEST_CONTROL_SNAPSHOT_BOUND_MILLISECONDS").as_deref(),
+            )
+        }
+        #[cfg(not(feature = "test-fixtures"))]
+        Self::production()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn with_snapshot_bound(value: Option<&std::ffi::OsStr>) -> Self {
+        let mut timeouts = Self::production();
+        if let Some(milliseconds) = value.and_then(|value| value.to_str()?.parse().ok()) {
+            timeouts.snapshot = Duration::from_millis(milliseconds);
+        }
+        timeouts
+    }
 }
 
 /// What the control socket serves from: the live status, the assignment
@@ -1241,10 +1261,60 @@ fn run_log(log: &Path) -> Option<AssignmentLog> {
 /// counted in that text's `omittedBytes`, until every text is empty; then the last step is
 /// left out, counted in `stepsOmitted`; and once none is left the run. The entry is always
 /// kept. `Oversized` when the entry alone passes it.
-fn fit_assignment(mut detail: AssignmentDetail, limit: usize) -> Result<Vec<u8>, ProtocolFailure> {
+fn fit_assignment(detail: AssignmentDetail, limit: usize) -> Result<Vec<u8>, ProtocolFailure> {
+    fit_assignment_reporting(detail, limit, |_| {})
+}
+
+/// `fit_assignment`, telling `serialized` the length of each serialization it makes, a step
+/// measured once and the answer as each cut leaves it.
+fn fit_assignment_reporting(
+    mut detail: AssignmentDetail,
+    limit: usize,
+    mut serialized: impl FnMut(usize),
+) -> Result<Vec<u8>, ProtocolFailure> {
+    let limit = limit.min(OVERVIEW_RESPONSE_LIMIT);
+    let mut steps = detail
+        .run
+        .as_mut()
+        .map_or_else(Vec::new, |run| std::mem::take(&mut run.steps));
+    // The frame includes the empty steps array and the current stepsOmitted field.
+    // Each prefix adds only its steps' JSON and the commas between them.
+    let mut prefix_bytes = Vec::with_capacity(steps.len());
+    let mut total = 0_usize;
+    for step in &steps {
+        let bytes = serde_json::to_vec(step)
+            .map_err(|_| ProtocolFailure::Invalid)?
+            .len();
+        serialized(bytes);
+        total = total
+            .saturating_add(bytes)
+            .saturating_add(usize::from(!prefix_bytes.is_empty()));
+        prefix_bytes.push(total);
+    }
+
     loop {
-        match encode_assignment_response(&detail) {
-            Ok(bytes) if bytes.len() <= limit => return Ok(bytes),
+        let steps_bytes = prefix_bytes.last().copied().unwrap_or(0);
+        let encoded = encode_assignment_response(&detail);
+        serialized(match &encoded {
+            Ok(bytes) => bytes.len(),
+            // The encoder discards an answer past the response limit, having written it.
+            Err(ProtocolFailure::Oversized) => OVERVIEW_RESPONSE_LIMIT.saturating_add(1),
+            Err(_) => 0,
+        });
+        match encoded {
+            Ok(bytes) if bytes.len().saturating_add(steps_bytes) <= limit => {
+                if let Some(run) = detail.run.as_mut()
+                    && !prefix_bytes.is_empty()
+                {
+                    steps.truncate(prefix_bytes.len());
+                    run.steps = std::mem::take(&mut steps);
+                    prefix_bytes.clear();
+                    // Check the assembled answer with the encoder. If the estimate was
+                    // too small, continue cutting with the steps back in the answer.
+                    continue;
+                }
+                return Ok(bytes);
+            }
             Ok(_) | Err(ProtocolFailure::Oversized) => {}
             Err(failure) => return Err(failure),
         }
@@ -1252,11 +1322,13 @@ fn fit_assignment(mut detail: AssignmentDetail, limit: usize) -> Result<Vec<u8>,
             continue;
         }
         match detail.run.as_mut() {
-            Some(run) if !run.steps.is_empty() => {
-                run.steps.pop();
-                run.steps_omitted = run.steps_omitted.saturating_add(1);
+            Some(run) => {
+                if prefix_bytes.pop().is_some() || run.steps.pop().is_some() {
+                    run.steps_omitted = run.steps_omitted.saturating_add(1);
+                } else {
+                    detail.run = None;
+                }
             }
-            Some(_) => detail.run = None,
             None => return Err(ProtocolFailure::Oversized),
         }
     }
@@ -2196,6 +2268,24 @@ mod tests {
     #[test]
     fn production_io_timeout_is_two_seconds() {
         assert_eq!(ControlTimeouts::production().io, Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn serving_runner_can_override_only_the_snapshot_bound() {
+        use std::ffi::OsStr;
+
+        let production = ControlTimeouts::production();
+        assert_eq!(
+            ControlTimeouts::with_snapshot_bound(Some(OsStr::new("20000"))),
+            ControlTimeouts {
+                snapshot: Duration::from_secs(20),
+                ..production
+            }
+        );
+        for value in [None, Some(OsStr::new("invalid"))] {
+            assert_eq!(ControlTimeouts::with_snapshot_bound(value), production);
+        }
     }
 
     #[test]
@@ -3273,6 +3363,51 @@ mod tests {
                 window.len()
             );
         }
+    }
+
+    #[test]
+    fn an_oversized_assignment_keeps_the_longest_step_prefix_with_bounded_encoding() {
+        let mut detail = sized_assignment(1_024, run_log_of(&"l".repeat(1_000), 0));
+        let steps = &mut detail.run.as_mut().unwrap().steps;
+        let argument = "a".repeat(2_000);
+        for (index, step) in steps.iter_mut().enumerate() {
+            step.id = format!("build-{index:04}");
+            step.command.as_mut().unwrap().argv.push(argument.clone());
+        }
+        let unfitted_bytes = serde_json::to_vec(&detail).unwrap().len();
+
+        let mut encoded_bytes = 0_usize;
+        let bytes = fit_assignment_reporting(detail.clone(), OVERVIEW_RESPONSE_LIMIT, |bytes| {
+            encoded_bytes += bytes;
+        })
+        .unwrap();
+        let Ok(AssignmentAnswer::Assignment(answer)) = decode_assignment_response(&bytes) else {
+            panic!("the fitted answer is an assignment");
+        };
+        let mut answer = *answer;
+
+        let log = answer.log.as_ref().unwrap();
+        assert_eq!(
+            (log.text.as_deref(), log.omitted_bytes),
+            (Some(""), Some(1_000))
+        );
+
+        let original_steps = &detail.run.as_ref().unwrap().steps;
+        let run = answer.run.as_mut().unwrap();
+        let kept = run.steps.len();
+        assert_eq!(run.steps, original_steps[..kept]);
+        assert_eq!(u64::try_from(kept).unwrap() + run.steps_omitted, 1_024);
+        run.steps.push(original_steps[kept].clone());
+        run.steps_omitted -= 1;
+        assert_eq!(
+            encode_assignment_response(&answer),
+            Err(ProtocolFailure::Oversized)
+        );
+
+        assert!(
+            encoded_bytes <= 4 * unfitted_bytes,
+            "fitting serialized {encoded_bytes} bytes for an answer of {unfitted_bytes} bytes"
+        );
     }
 
     // An answer past its bound with many records gives up the older half of them at a time,

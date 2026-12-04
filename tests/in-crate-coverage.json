@@ -970,6 +970,16 @@
       "uncovered": "The pure position parser and tolerance of tampered wait payloads stay in process."
     },
     {
+      "path": "crates/execution/src/workflow/workspace_rebuild",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/workflow_continue.rs",
+        "tests/cli/workflow_run_record.rs"
+      ],
+      "uncovered": "Direct replacement of an existing workspace, preservation of sibling workspaces after failure, executable lookup and OS launch errors, signal classification, environment filtering, staged input cleanup, and process-group interruption stay in process."
+    },
+    {
       "path": "crates/execution/src/workflow/workspace_snapshot",
       "area": "engine",
       "status": "settled",

@@ -1313,6 +1313,7 @@ async fn second_handover_uses_the_stored_nested_retry_without_waiting_again() {
         .await;
     assert_eq!(fixture.records.stored_run(&kept.request)["attempts"], 2);
     stop_on_reconnect(&mut session).await;
+    session.wait_for_idle().await;
 
     let last = start_replacement(&fixture, &mut session, &replacement, &kept.request, 60).await;
     // Keep the predecessor's fix held until its process exits.

@@ -49,6 +49,7 @@ pub struct RootBlocks {
     pub mirror: Option<MirrorBlock>,
     pub slack: Option<SlackBlock>,
     pub runner_loss: Option<RunnerLoss>,
+    pub(crate) starting_workspace: Option<WorkspaceRebuild>,
 }
 
 impl RootBlocks {
@@ -685,8 +686,17 @@ pub(crate) struct StepDefinition {
     pub(crate) body: NodeBody,
     pub(crate) control_dependencies: Vec<String>,
     pub(crate) workspace: Option<DeclaredWorkspace>,
+    pub(crate) workspace_rebuild: Option<WorkspaceRebuild>,
     pub(crate) recovery: Option<StepRecovery>,
     /// A `cmd` step's `infrastructureExitCodes`; empty for every other step.
+    pub(crate) infrastructure_exit_codes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WorkspaceRebuild {
+    pub(crate) argv: Vec<String>,
+    pub(crate) inputs: BTreeMap<String, ValueReference>,
+    pub(crate) environment_passthrough: Option<BTreeSet<String>>,
     pub(crate) infrastructure_exit_codes: Vec<u8>,
 }
 

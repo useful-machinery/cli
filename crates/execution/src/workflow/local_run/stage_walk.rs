@@ -1,5 +1,5 @@
 use super::super::continuation::{
-    ReachedStage, StageHistory, VisitEntry, reachable_steps, uses_shared_root,
+    ReachedStage, StageHistory, VisitEntry, entry_inherits, reachable_steps, uses_shared_root,
 };
 use super::super::step_workspace::ChildWorkspace;
 use super::cloud_retained::open_retained_directory;
@@ -185,6 +185,13 @@ impl LocalRunStateV2 {
 pub struct WorkspaceOrigin {
     directory: PathBuf,
     by: String,
+    rebuild: bool,
+}
+
+/// The child and step that created the workspace an edge stage needs.
+pub struct StageWorkspaceCreator {
+    pub child: ChildRunDirectory,
+    pub step: String,
 }
 
 impl WorkspaceOrigin {
@@ -232,7 +239,10 @@ impl WorkspaceOrigin {
         .partition(
             &workflow,
             checkout_replay_entry(&workflow.definition, &self.by),
-            &WorkspaceEntry::RebuildDataflow,
+            &WorkspaceEntry::RebuildDataflow {
+                starting_workspace_supplied: false,
+            },
+            &empty,
             &empty,
             &empty,
         )
@@ -372,6 +382,7 @@ fn child_exit(
         return Ok(Some(WorkspaceOrigin {
             directory: directory.to_owned(),
             by: by.to_owned(),
+            rebuild: workflow.definition.workspace_rebuilds.contains_key(by),
         }));
     }
     match &state.stage_walk {
@@ -388,6 +399,18 @@ impl StageWalk {
         end: usize,
         budget: &mut RetainedReadBudget,
     ) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
+        Ok(self
+            .stage_exit_before(state, directory, end, budget)?
+            .map(|(origin, _)| origin))
+    }
+
+    fn stage_exit_before(
+        &self,
+        state: &LocalRunStateV2,
+        directory: &Path,
+        end: usize,
+        budget: &mut RetainedReadBudget,
+    ) -> Result<Option<(WorkspaceOrigin, ChildRunDirectory)>, LocalRunDirectoryError> {
         let start = state.workspace_source_attempt()?.attempt_number;
         for visit in self.reached()[..end]
             .iter()
@@ -396,8 +419,8 @@ impl StageWalk {
         {
             // Fan-out elements are sibling branches. A private directory of one
             // element cannot become every other element's starting workspace.
-            if let Some(origin) = visit.workspace_exit(directory, budget)? {
-                return Ok(Some(origin));
+            if let Some(exit) = visit.workspace_exit(directory, budget)? {
+                return Ok(Some(exit));
             }
         }
         Ok(None)
@@ -593,7 +616,7 @@ pub(super) fn stage_history(
                 None
             };
             let mut needs_incoming = false;
-            if let Some(origin) = &exit {
+            if let Some((origin, _)) = &exit {
                 for child in visit.children(directory, None)? {
                     let child_root = open_retained_directory(&child.directory)?;
                     let state = read_state(&child_root)?;
@@ -611,6 +634,9 @@ pub(super) fn stage_history(
                 step: visit.step.clone(),
                 used_workspace: wrote,
                 established: exit.is_some(),
+                rebuild: exit.as_ref().is_some_and(|(origin, child)| {
+                    origin.rebuild && origin.directory == child.directory
+                }),
                 needs_incoming,
             });
         }
@@ -623,10 +649,11 @@ impl StageVisit {
         &self,
         directory: &Path,
         budget: &mut RetainedReadBudget,
-    ) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
-        match self.children(directory, None)?.as_slice() {
-            [child] => child_exit(&child.directory, budget),
-            _ => Ok(None),
+    ) -> Result<Option<(WorkspaceOrigin, ChildRunDirectory)>, LocalRunDirectoryError> {
+        if let [child] = self.children(directory, None)?.as_slice() {
+            Ok(child_exit(&child.directory, budget)?.map(|origin| (origin, child.clone())))
+        } else {
+            Ok(None)
         }
     }
 
@@ -862,6 +889,56 @@ impl PendingLocalContinuation {
         ))
     }
 
+    /// Returns the latest reached creator whose rebuild may avoid replaying its stage.
+    /// A creating stage the requested entry runs again is replayed instead.
+    pub fn stage_workspace_creator(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+    ) -> Result<Option<StageWorkspaceCreator>, LocalRunDirectoryError> {
+        let [requested] = from else {
+            return Ok(None);
+        };
+        if !matches!(self.workspace_entry, WorkspaceEntry::Stages(_))
+            || self.restarted_stages.is_empty()
+        {
+            return Ok(None);
+        }
+        let (Some(walk), Some(range)) = (&self.state.stage_walk, self.visit_range(from)) else {
+            return Ok(None);
+        };
+        let Some((origin, child)) = walk.stage_exit_before(
+            &self.state,
+            &self.normalized,
+            range.boundary,
+            &mut RetainedReadBudget::default(),
+        )?
+        else {
+            return Ok(None);
+        };
+        if !origin.rebuild
+            || origin.directory != child.directory
+            || !self.restarted_stages.contains(&child.step)
+            || !entry_inherits(
+                &workflow.definition,
+                requested,
+                &self.prior_unfinished_steps(),
+                &child.step,
+            )
+        {
+            return Ok(None);
+        }
+        let root = open_retained_directory(&child.directory)?;
+        let state = read_state(&root)?;
+        let index = LocalRunStateIndex::new(&state)?;
+        Ok((index.disposition(state.current_attempt_number, &origin.by)
+            == Some(InheritedDisposition::Succeeded))
+        .then_some(StageWorkspaceCreator {
+            child,
+            step: origin.by,
+        }))
+    }
+
     /// The recorded visit the replay entry restarts, and the attempt that ran it.
     fn restarted_visit(&self) -> Option<(StageReplayEntry, &StageVisit, &LocalAttemptV1)> {
         let entry = self.edge_replay_entry?;
@@ -920,7 +997,8 @@ impl PendingLocalContinuation {
     }
 
     /// The ordered child dispatches of the prefix, plus the completed items of a
-    /// matching repair visit. A new route has no child to reuse after the boundary.
+    /// matching repair visit whose workspace still needs replay. A new route has
+    /// no child to reuse after the boundary.
     pub async fn completed_handover_children(
         &self,
         workflow: &ResolvedWorkflow,
@@ -944,7 +1022,8 @@ impl PendingLocalContinuation {
         for visit in &walk.visits[range.start..range.boundary] {
             stages.push((visit.step.clone(), children(visit, None)?));
         }
-        if let Some(target) = repair_target
+        if !self.starting_workspace_rebuilt
+            && let Some(target) = repair_target
             && self.visit_entry == VisitEntry::Repair
             && let Some(visit) = walk
                 .visits

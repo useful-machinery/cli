@@ -140,14 +140,15 @@ pub use workflow::local_run::{
     FailedAttemptRestart, FileTail, InitialLocalRun, ListedRun, LiveRunViewRequest,
     LiveRunningStep, LiveRunningSteps, LocalAttemptOwner, LocalAttemptOwnershipReleased,
     LocalContinuationOpen, LocalRecoveryStatus, LocalRetryBeginError, LocalRetryEligibility,
-    LocalRetryOpen, LocalRetryRejection, LocalRunStatusSnapshot, LocalStatusError,
-    LocalStatusResult, MAXIMUM_DURABLE_RECORD_BYTES, OpenedPortableRecord,
-    PendingLocalContinuation, PortableRecordCapture, PortableRecordError, PortableRecordFiles,
-    PublicationFailurePhaseV1, ReplayControlSource, ResolvedBy, RetainedWorkspace,
-    RetryIneligibilityReason, RunEventDelivery, RunListing, RunView, RunViewChildRun, RunViewError,
-    RunViewObservedOutput, RunViewOutput, RunViewPathElement, RunViewRecord, RunViewRequest,
-    RunViewRetainedOutput, RunViewStage, RunViewStep, RunViewStepOutput, RunViewStream,
-    RunViewWait, RunViewWork, SUPERSEDED_OUTCOME, SuccessorCarry, TreeCopyMismatch,
+    LocalRetryOpen, LocalRetryRejection, LocalRunStatusSnapshot, LocalStartingWorkspaceRebuild,
+    LocalStatusError, LocalStatusResult, LocalWorkspaceRebuild, MAXIMUM_DURABLE_RECORD_BYTES,
+    OpenedPortableRecord, PendingLocalContinuation, PortableRecordCapture, PortableRecordError,
+    PortableRecordFiles, PublicationFailurePhaseV1, ReplayControlSource, ResolvedBy,
+    RetainedWorkspace, RetryIneligibilityReason, RunEventDelivery, RunListing, RunView,
+    RunViewChildRun, RunViewError, RunViewObservedOutput, RunViewOutput, RunViewPathElement,
+    RunViewRecord, RunViewRequest, RunViewRetainedOutput, RunViewStage, RunViewStep,
+    RunViewStepOutput, RunViewStream, RunViewWait, RunViewWork, SUPERSEDED_OUTCOME,
+    StageWorkspaceCreator, StageWorkspaceRebuild, SuccessorCarry, TreeCopyMismatch,
     WITHDRAWN_OUTCOME, WaitChild, WaitInspection, WaitProbe, acquire_local_continuation,
     acquire_local_continuation_bridged, acquire_local_retry, assemble_portable_record,
     attempt_controls, await_begin_gate, await_child_start_gate, await_release_gate,
@@ -268,6 +269,7 @@ pub use workflow::wait::{
     read_run_events, stop_in_force, wait_credential, wait_failed_child, wait_identity,
     wait_payload, wait_questions,
 };
+pub use workflow::workspace_rebuild::WorkspaceRebuildRefusal;
 pub use workflow::workspace_snapshot::{
     CloudContinuationSnapshot, capture_cloud_continuation_snapshot,
     capture_cloud_settlement_snapshot,
@@ -348,7 +350,10 @@ pub use workflow::publication::CommandOutputV1;
 pub use workflow::publication::PreparedResultDestination;
 pub use workflow::publication::StepRecoverySummaryV1;
 pub use workflow::publication::WorkflowStepV1;
-pub use workflow::publication::{ContinuationEdgeV1, ContinuationReasonV1};
+pub use workflow::publication::{
+    ContinuationEdgeV1, ContinuationReasonV1, ContinuationWorkspaceRebuildOutcomeV1,
+    ContinuationWorkspaceRebuildV1,
+};
 pub use workflow::rejection::RejectionLocation;
 pub use workflow::resolution::ContentDigestAlgorithm;
 pub use workflow::resolution::WorkflowContentDigest;

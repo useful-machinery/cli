@@ -55,6 +55,10 @@ pub struct ValidatedWorkflow {
     pub(crate) environment_passthrough: BTreeSet<String>,
     pub steps: BTreeMap<String, ValidatedStep>,
     pub recoveries: BTreeMap<String, Option<ValidatedStepRecovery>>,
+    /// Rebuild commands are kept beside the steps so edits to them do not invalidate
+    /// a step's inherited result.
+    pub(crate) workspace_rebuilds: BTreeMap<String, ValidatedWorkspaceRebuild>,
+    pub(crate) starting_workspace_rebuild: Option<ValidatedWorkspaceRebuild>,
     pub source_order: Vec<String>,
     pub presentation_order: Vec<String>,
     pub finalizers: BTreeMap<String, ValidatedFinalizer>,
@@ -176,6 +180,20 @@ impl ValidatedWorkflow {
             .unwrap_or(&self.environment_passthrough)
     }
 
+    pub(super) fn workspace_rebuild_passthrough(&self, step: &str) -> &BTreeSet<String> {
+        self.workspace_rebuilds
+            .get(step)
+            .and_then(|rebuild| rebuild.environment_passthrough.as_ref())
+            .unwrap_or_else(|| self.node_passthrough(step))
+    }
+
+    pub(super) fn starting_workspace_rebuild_passthrough(&self) -> &BTreeSet<String> {
+        self.starting_workspace_rebuild
+            .as_ref()
+            .and_then(|rebuild| rebuild.environment_passthrough.as_ref())
+            .unwrap_or(&self.environment_passthrough)
+    }
+
     pub(crate) fn recovery_handler_passthrough(&self, step: &str) -> &BTreeSet<String> {
         self.recoveries
             .get(step)
@@ -234,6 +252,14 @@ pub struct ValidatedFinalizer {
 pub struct ValidatedStepRecovery {
     pub(crate) retries: u8,
     pub handler: Option<ValidatedRecoveryHandler>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ValidatedWorkspaceRebuild {
+    pub(crate) argv: Vec<String>,
+    pub(crate) inputs: BTreeMap<String, ResolvedValueReference>,
+    pub(crate) environment_passthrough: Option<BTreeSet<String>>,
+    pub(crate) infrastructure_exit_codes: BTreeSet<u8>,
 }
 
 // Source and validated handlers deliberately remain separate: validation pins an agent

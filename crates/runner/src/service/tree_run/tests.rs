@@ -12436,6 +12436,18 @@ fn handover_fixture(gateway: &RecordGateway, files: &'static [TreeFile], shared:
     fixture
 }
 
+const HANDOVER_ROOT_BUILD: TreeFile = TreeFile {
+    path: "build.yaml",
+    bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  build:
+    kind: cmd
+    command: {argv: [sh, -ec, 'test -f plan; echo build >> calls; while test -f "$SHARED/hold"; do sleep 0.05; done']}
+"#,
+    executable: false,
+};
+
 const HANDOVER_ROOT_STAGES: &[TreeFile] = &[
     TreeFile {
         path: "workflow.yaml",
@@ -12458,18 +12470,21 @@ steps:
 "#,
         executable: false,
     },
-    TreeFile {
-        path: "build.yaml",
-        bytes: br#"schemaVersion: 1
-environmentPassthrough: [SHARED]
-steps:
-  build:
-    kind: cmd
-    command: {argv: [sh, -ec, 'test -f plan; echo build >> calls; while test -f "$SHARED/hold"; do sleep 0.05; done']}
-"#,
-        executable: false,
-    },
+    HANDOVER_ROOT_BUILD,
 ];
+
+async fn wait_for_root_build_checkpoint(gateway: &RecordGateway, workspace: &Path) {
+    wait_for_record_condition(|| {
+        runner_logged(workspace, "build")
+            && gateway
+                .state
+                .lock()
+                .unwrap()
+                .kept_json("run.json")
+                .is_some_and(|record| record["position"] == json!(["build"]))
+    })
+    .await;
+}
 
 // SC-HANDOVER-11
 #[tokio::test]
@@ -12480,16 +12495,7 @@ async fn handover_reruns_root_stages_after_losing_the_runner_during_build() {
     fs::write(&hold, b"").unwrap();
     let mut prior = handover_fixture(&gateway, HANDOVER_ROOT_STAGES, shared.path());
     let workspace = start_record_tree(&mut prior).await;
-    wait_for_record_condition(|| {
-        runner_logged(&workspace, "build")
-            && gateway
-                .state
-                .lock()
-                .unwrap()
-                .kept_json("run.json")
-                .is_some_and(|record| record["position"] == json!(["build"]))
-    })
-    .await;
+    wait_for_root_build_checkpoint(&gateway, &workspace).await;
     wait_for_reports(&mut prior.manager, |reports| {
         progress_resume_steps(reports)
             .iter()
@@ -12520,6 +12526,84 @@ async fn handover_reruns_root_stages_after_losing_the_runner_during_build() {
     for (attempt, from) in resume_steps {
         assert_eq!(from, (attempt >= 2).then(|| vec!["design"]));
     }
+}
+
+const HANDOVER_STARTING_WORKSPACE: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: staged
+environmentPassthrough: [SHARED]
+startingWorkspace:
+  rebuild:
+    environmentPassthrough: [SHARED]
+    argv:
+      - sh
+      - -ec
+      - |
+        test "$(cat README)" = workspace
+        cp "$SHARED/plan" plan
+        echo rebuild >> "$SHARED/calls"
+steps:
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "design.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  plan:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo design >> calls; touch plan; cp plan "$SHARED/plan"']}
+"#,
+        executable: false,
+    },
+    HANDOVER_ROOT_BUILD,
+];
+
+// SC-HANDOVER-23
+#[tokio::test]
+async fn handover_restores_the_starting_workspace_at_the_interrupted_stage() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let hold = shared.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    let environment = [("SHARED", shared.path().to_str().unwrap())];
+    let (mut prior, _) =
+        record_fixture_with_environment(&gateway, HANDOVER_STARTING_WORKSPACE, &environment);
+    let workspace = start_record_tree(&mut prior).await;
+    wait_for_root_build_checkpoint(&gateway, &workspace).await;
+    lose_recovery_runner(&mut prior).await;
+    fs::remove_file(hold).unwrap();
+
+    let (mut replacement, _) =
+        record_fixture_with_environment(&gateway, HANDOVER_STARTING_WORKSPACE, &environment);
+    replacement.offer = handover_of(&prior.offer, &[], "hn2");
+    run_fixture_git(
+        &replacement.source,
+        &["fetch", prior.source.to_str().unwrap(), "HEAD"],
+    );
+    run_fixture_git(&replacement.source, &["reset", "--hard", "FETCH_HEAD"]);
+    let workspace = accept_record_tree(&mut replacement).await;
+    let calls = fs::File::create_new(workspace.join("calls")).unwrap();
+    start_offered(&mut replacement.manager, &replacement.offer).spawn();
+    let reports = finished_reports(&mut replacement.manager).await;
+    let result = finished_payload(&reports, &replacement.offer);
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(std::io::read_to_string(calls).unwrap(), "build\n");
+    assert_eq!(logged_lines(shared.path(), "calls"), ["rebuild"]);
+    let resume_steps = progress_resume_steps(&reports);
+    assert!(
+        resume_steps.contains(&(2, Some(vec!["build"]))),
+        "{resume_steps:?}"
+    );
+    assert_eq!(
+        kept_workspace_rebuilds(&gateway),
+        json!([{ "outcome": "rebuilt" }])
+    );
 }
 
 // SC-HANDOVER-3, SC-HANDOVER-9
@@ -12689,6 +12773,353 @@ async fn handover_rebuilds_the_workspace_before_the_requested_step() {
     assert_eq!(
         gateway.state.lock().unwrap().kept_json("run.json").unwrap()["attempts"],
         2
+    );
+}
+
+const HANDOVER_STEP_WORKSPACE: &[TreeFile] = &[TreeFile {
+    path: "workflow.yaml",
+    bytes: br#"schemaVersion: 1
+name: restoredWorkspace
+environmentPassthrough: [SHARED]
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        environmentPassthrough: [SHARED]
+        infrastructureExitCodes: [71]
+        argv:
+          - sh
+          - -ec
+          - |
+            echo rebuild >> "$SHARED/calls"
+            test -z "$(ls -A)"
+            if test -f "$SHARED/rebuild-exit"; then
+              printf partial > file
+              exit "$(cat "$SHARED/rebuild-exit")"
+            fi
+            cp "$SHARED/saved" file
+    command: {argv: [sh, -ec, 'echo prepare >> "$SHARED/calls"; test -z "$(ls -A)"; printf base > file']}
+  lead:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'echo lead >> "$SHARED/calls"; printf edited >> file; cp file "$SHARED/saved"']}
+  check:
+    kind: cmd
+    workspace: write
+    dependsOn: [lead]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$SHARED/check-started"
+          while test -f "$SHARED/hold"; do sleep 0.05; done
+          echo check >> "$SHARED/calls"
+          test -f "$SHARED/ready"
+          test "$(cat file)" = baseedited
+          printf checked >> file
+"#,
+    executable: false,
+}];
+
+async fn interrupt_step_workspace_handover(gateway: &RecordGateway, shared: &Path) -> Fixture {
+    let mut prior = handover_fixture(gateway, HANDOVER_STEP_WORKSPACE, shared);
+    interrupt_in_step_workspace(gateway, shared, &mut prior).await;
+    prior
+}
+
+async fn interrupt_in_step_workspace(gateway: &RecordGateway, shared: &Path, prior: &mut Fixture) {
+    let hold = shared.join("hold");
+    fs::write(&hold, b"").unwrap();
+    start_record_tree(prior).await;
+    wait_for_record_condition(|| {
+        shared.join("check-started").exists()
+            && gateway.state.lock().unwrap().kept_step_succeeded("lead")
+    })
+    .await;
+    lose_recovery_runner(prior).await;
+    fs::remove_file(hold).unwrap();
+}
+
+async fn perform_step_workspace_handover(
+    gateway: &RecordGateway,
+    prior: &AssignmentOffer,
+    shared: &Path,
+) -> (Vec<ExecutionReport>, Value) {
+    fs::write(shared.join("ready"), b"").unwrap();
+    let mut replacement = handover_fixture(gateway, HANDOVER_STEP_WORKSPACE, shared);
+    replacement.offer = handover_of(prior, &["check"], "hn2");
+    let reports = execute(&mut replacement).await;
+    let result = finished_payload(&reports, &replacement.offer);
+    (reports, result)
+}
+
+fn kept_workspace_rebuilds(gateway: &RecordGateway) -> Value {
+    let state = gateway
+        .state
+        .lock()
+        .unwrap()
+        .kept_json("state.json")
+        .unwrap();
+    state["attempts"].as_array().unwrap().last().unwrap()["continuation"]["workspaceRebuilds"]
+        .clone()
+}
+
+// SC-HANDOVER-22
+#[tokio::test]
+async fn handover_restores_a_declared_step_workspace() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let prior = interrupt_step_workspace_handover(&gateway, shared.path()).await;
+    let (reports, result) =
+        perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(
+        logged_lines(shared.path(), "calls"),
+        ["prepare", "lead", "rebuild", "check"]
+    );
+    let steps = reported_steps(&reports);
+    for step in ["prepare", "lead"] {
+        assert!(
+            steps.contains(&observed(json!([]), 2, step, "inherited")),
+            "{steps:?}"
+        );
+    }
+    assert_eq!(
+        kept_workspace_rebuilds(&gateway),
+        json!([{ "step": "prepare", "outcome": "rebuilt" }])
+    );
+}
+
+#[tokio::test]
+async fn handover_replays_after_a_step_workspace_rebuild_fails() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let prior = interrupt_step_workspace_handover(&gateway, shared.path()).await;
+    fs::write(shared.path().join("rebuild-exit"), b"1").unwrap();
+    let (_, result) = perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(
+        logged_lines(shared.path(), "calls"),
+        ["prepare", "lead", "rebuild", "prepare", "lead", "check"]
+    );
+    let rebuilds = kept_workspace_rebuilds(&gateway);
+    let [rebuild] = rebuilds.as_array().unwrap().as_slice() else {
+        panic!("one workspace rebuild: {rebuilds}");
+    };
+    assert_eq!(rebuild["step"], "prepare");
+    assert_eq!(rebuild["outcome"], "replayed");
+    assert_eq!(rebuild["failure"]["code"], "command_exit");
+    assert_eq!(rebuild["failure"]["exitCode"], 1);
+}
+
+#[tokio::test]
+async fn handover_refuses_a_step_workspace_rebuild_host_failure() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let prior = interrupt_step_workspace_handover(&gateway, shared.path()).await;
+    let attempts = gateway.state.lock().unwrap().kept_json("run.json").unwrap()["attempts"].clone();
+    fs::write(shared.path().join("rebuild-exit"), b"71").unwrap();
+    let (_, result) = perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    assert_eq!(result["outcome"]["outcome"], "failed", "{result}");
+    assert_eq!(
+        result["diagnostic"]["stage"], "tree_run_handover_refused",
+        "{result}"
+    );
+    assert_eq!(
+        result["diagnostic"]["declineCause"], "continuation_workspace_rebuild_host_failed",
+        "{result}"
+    );
+    assert_eq!(
+        logged_lines(shared.path(), "calls"),
+        ["prepare", "lead", "rebuild"]
+    );
+    assert_eq!(
+        gateway.state.lock().unwrap().kept_json("run.json").unwrap()["attempts"],
+        attempts
+    );
+}
+
+const HANDOVER_CREDENTIAL_WORKSPACE: &[TreeFile] = &[TreeFile {
+    path: "workflow.yaml",
+    bytes: br#"schemaVersion: 1
+name: credentialWorkspace
+environmentPassthrough: [SHARED]
+requires:
+  integrations:
+    github: {}
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        environmentPassthrough: [SHARED]
+        argv: [sh, -ec, 'printf "%s" "${GH_TOKEN-}" > "$SHARED/rebuild-token"; cp "$SHARED/saved" file']
+    command: {argv: [sh, -ec, 'echo prepare >> "$SHARED/calls"; printf base > file']}
+  lead:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'echo lead >> "$SHARED/calls"; printf edited >> file; cp file "$SHARED/saved"']}
+  check:
+    kind: cmd
+    workspace: write
+    dependsOn: [lead]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          touch "$SHARED/check-started"
+          while test -f "$SHARED/hold"; do sleep 0.05; done
+          echo check >> "$SHARED/calls"
+          test "$(cat file)" = baseedited
+"#,
+    executable: false,
+}];
+
+fn issue_handover_workspace_github_token(
+    fixture: &mut Fixture,
+    shared: &Path,
+    answer: crate::service::test_support::FakeGrantToken,
+) -> crate::service::test_support::tree_fixture::IssuedGithubToken {
+    let issued = issue_github_token(fixture, &[("SHARED", shared.to_str().unwrap())]);
+    let github = || listed_row("github", "GH_TOKEN", "GH_TOKEN_FILE");
+    issued.cloud.answer_credential_providers(Ok(vec![github()]));
+    issued.cloud.answer_grant_providers(Ok(vec![github()]));
+    issued
+        .cloud
+        .answer_grant_token(crate::control_protocol::AgentLoginProvider::Github, answer);
+    issued
+}
+
+async fn interrupt_credential_workspace_handover(
+    gateway: &RecordGateway,
+    shared: &Path,
+) -> AssignmentOffer {
+    let mut prior = handover_fixture(gateway, HANDOVER_CREDENTIAL_WORKSPACE, shared);
+    prior.offer.credential_mode = Some(crate::control_protocol::CredentialMode::Cloud);
+    let _issued = issue_handover_workspace_github_token(
+        &mut prior,
+        shared,
+        crate::service::test_support::FakeGrantToken::Issue(2),
+    );
+    interrupt_in_step_workspace(gateway, shared, &mut prior).await;
+    prior.offer
+}
+
+#[tokio::test]
+async fn handover_issues_a_github_credential_to_the_workspace_rebuild() {
+    use crate::control_protocol::AgentLoginProvider;
+    use crate::service::test_support::{FakeGrantToken, fake_grant_token};
+
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let prior = interrupt_credential_workspace_handover(&gateway, shared.path()).await;
+    let mut replacement = handover_fixture(&gateway, HANDOVER_CREDENTIAL_WORKSPACE, shared.path());
+    replacement.offer = handover_of(&prior, &["check"], "hn2");
+    let _issued = issue_handover_workspace_github_token(
+        &mut replacement,
+        shared.path(),
+        FakeGrantToken::Issue(3),
+    );
+    let reports = execute(&mut replacement).await;
+    let result = finished_payload(&reports, &replacement.offer);
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(
+        fs::read_to_string(shared.path().join("rebuild-token")).unwrap(),
+        fake_grant_token(AgentLoginProvider::Github, 3)
+    );
+    assert_eq!(
+        logged_lines(shared.path(), "calls"),
+        ["prepare", "lead", "check"]
+    );
+    assert_eq!(
+        kept_workspace_rebuilds(&gateway),
+        json!([{ "step": "prepare", "outcome": "rebuilt" }])
+    );
+}
+
+#[tokio::test]
+async fn handover_refuses_a_workspace_rebuild_with_a_revoked_github_credential() {
+    use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
+    use crate::service::test_support::FakeGrantToken;
+
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let prior = interrupt_credential_workspace_handover(&gateway, shared.path()).await;
+    let attempts = gateway.state.lock().unwrap().kept_json("run.json").unwrap()["attempts"].clone();
+    let mut replacement = handover_fixture(&gateway, HANDOVER_CREDENTIAL_WORKSPACE, shared.path());
+    replacement.offer = handover_of(&prior, &["check"], "hn2");
+    let _issued = issue_handover_workspace_github_token(
+        &mut replacement,
+        shared.path(),
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)),
+    );
+    start_record_tree(&mut replacement).await;
+    let marker = shared.path().join("rebuild-token");
+    wait_for_reports(&mut replacement.manager, |reports| {
+        marker.exists() || terminal_count(reports) != 0
+    })
+    .await;
+    assert!(!marker.exists());
+    let reports = finished_reports(&mut replacement.manager).await;
+    let result = finished_payload(&reports, &replacement.offer);
+    assert_eq!(result["outcome"]["outcome"], "failed", "{result}");
+    assert_eq!(
+        result["diagnostic"]["stage"], "tree_run_handover_refused",
+        "{result}"
+    );
+    assert_eq!(
+        result["diagnostic"]["declineCause"], "continuation_workspace_rebuild_credential_unmet",
+        "{result}"
+    );
+    assert_eq!(
+        gateway.state.lock().unwrap().kept_json("run.json").unwrap()["attempts"],
+        attempts
+    );
+}
+
+#[tokio::test]
+async fn a_missing_retained_step_workspace_is_requeued_and_rebuilt_on_a_replacement() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let mut prior = handover_fixture(&gateway, HANDOVER_STEP_WORKSPACE, shared.path());
+    let workspace = retained_first_attempt(&mut prior).await;
+    let record = gateway.state.lock().unwrap().kept_json("run.json").unwrap();
+    let private = assignment_directory(&workspace, &prior.offer.assignment_id).join("private");
+    let step_workspace = super::tree_home(&private)
+        .join("workflows")
+        .join(record["definition"].as_str().unwrap())
+        .join("runs")
+        .join(record["id"].as_str().unwrap())
+        .join("workspaces/prepare");
+    fs::remove_dir_all(step_workspace).unwrap();
+    let offer = continuation_of(&prior.offer, BOOT, &workspace, &["check"], "cn1");
+    let (decline, ready) =
+        prepare_continued(&mut prior.manager, &offer, "eff_01k0z6r1w8f4jy2m7q9v3x5pc1").await;
+    assert_eq!(
+        decline,
+        Some(
+            AssignmentDecline::RunnerUnable(RunnerUnableReason::RetainedWorkspaceUnavailable)
+                .diagnosed("workflow_tree_adoption", "retained_workspace_unavailable")
+        )
+    );
+    assert!(!ready);
+
+    let (_, result) = perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(
+        logged_lines(shared.path(), "calls"),
+        ["prepare", "lead", "check", "rebuild", "check"]
+    );
+    assert_eq!(
+        kept_workspace_rebuilds(&gateway),
+        json!([{ "step": "prepare", "outcome": "rebuilt" }])
     );
 }
 

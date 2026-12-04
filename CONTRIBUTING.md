@@ -141,6 +141,10 @@ The driver checks candidate behavior beyond command output.
   ignores it reaches the same results at the production cadence, where about fifty cases
   take 5 s or more and two take over half of nextest's two-minute limit. The Rust CLI
   honors it in a build with `test-fixtures`, which `--all-features` enables.
+- `USEFUL_TEST_CONTROL_SNAPSHOT_BOUND_MILLISECONDS` replaces the bound `useful runner serve`
+  gives a control-socket snapshot in a build with `test-fixtures`. The driver sets it on
+  the runner whose assignment answer is cut to the response limit. A build that ignores
+  it answers within its own bound or closes the request, and the driver asks again if it closes.
 - For `account show`, the driver checks a 20 s deadline for the whole HTTP exchange,
   including receipt of headers and reading the body. A response body over 1 MiB is
   refused before its HTTP status is reported. The driver uses a second listener to check

@@ -17,13 +17,19 @@ use super::wait::{Operand, WaitRecord, WaitRelease, parse_where};
 
 pub(super) enum WorkspaceEntry {
     Retained(BTreeSet<StepWorkspace>),
-    RebuildDataflow,
+    RebuildDataflow { starting_workspace_supplied: bool },
     Stages(Vec<String>),
 }
 
 impl WorkspaceEntry {
     pub(super) fn supplies(&self, workspace: &StepWorkspace) -> bool {
-        matches!(self, Self::Retained(supplied) if supplied.contains(workspace))
+        match self {
+            Self::Retained(supplied) => supplied.contains(workspace),
+            Self::RebuildDataflow {
+                starting_workspace_supplied,
+            } => *starting_workspace_supplied && *workspace == StepWorkspace::Starting,
+            Self::Stages(_) => false,
+        }
     }
 }
 
@@ -708,10 +714,15 @@ pub(super) struct ReachedStage {
     pub step: String,
     pub used_workspace: Option<bool>,
     pub established: bool,
+    pub rebuild: bool,
     pub needs_incoming: bool,
 }
 
 impl StageHistory {
+    fn latest_creator(&self, boundary: usize) -> Option<&ReachedStage> {
+        self.0[..boundary].iter().rfind(|visit| visit.established)
+    }
+
     /// Rebuild from the most recent creator that can recreate its workspace
     /// without earlier files. A creator that first reads its incoming checkout
     /// keeps the earlier writes that produced those inputs.
@@ -793,7 +804,19 @@ pub async fn wait_release(
                 .rposition(|visit| visit.step == target)
                 .filter(|_| VisitEntry::for_wait(&wait, target).selects_existing())
                 .unwrap_or(history.0.len());
-            edge_handover(&definition, target, &history, boundary, Some(&copy_root)).entry
+            edge_handover(
+                &definition,
+                target,
+                &history,
+                boundary,
+                Some(&copy_root),
+                definition.starting_workspace_rebuild.is_some(),
+                history.latest_creator(boundary).is_some_and(|visit| {
+                    visit.rebuild
+                        && entry_inherits(&definition, target, &BTreeSet::new(), &visit.step)
+                }),
+            )
+            .entry
         };
         WaitRelease {
             resumes_from: resume_from(&wait.then),
@@ -809,17 +832,35 @@ pub(crate) struct EdgeHandover {
     pub(crate) entry: String,
     pub(crate) restarted: BTreeSet<String>,
     pub(crate) requested_uses_execution_root: bool,
+    /// The requested stage receives the rebuilt workspace files.
+    pub(crate) workspace_supplied: bool,
 }
 
-/// If a reachable stage or a finalizer needs the execution root, start at the earliest
-/// of the request's last start and the prior root writers' first starts.
+/// Keep the requested entry when its incoming workspace was rebuilt. Otherwise, if
+/// a reachable stage or a finalizer needs the workspace, include its prior writers.
 pub(crate) fn edge_handover(
     workflow: &ValidatedWorkflow,
     requested: &str,
     history: &StageHistory,
     boundary: usize,
     copy_root: Option<&Path>,
+    starting_workspace_supplied: bool,
+    creator_workspace_supplied: bool,
 ) -> EdgeHandover {
+    let workspace_supplied = if history.latest_creator(boundary).is_some() {
+        creator_workspace_supplied
+    } else {
+        starting_workspace_supplied
+    };
+    if workspace_supplied {
+        return EdgeHandover {
+            start: boundary,
+            entry: requested.to_owned(),
+            restarted: BTreeSet::new(),
+            requested_uses_execution_root: false,
+            workspace_supplied: true,
+        };
+    }
     let mut children = BTreeMap::new();
     let mut uses_execution_root = |id: &str| {
         WorkspaceFlow::call(&workflow.steps[id], copy_root, &mut children).needs_incoming
@@ -848,6 +889,7 @@ pub(crate) fn edge_handover(
         entry: entry.to_owned(),
         restarted,
         requested_uses_execution_root,
+        workspace_supplied: false,
     }
 }
 
@@ -1022,6 +1064,27 @@ pub(super) fn stage_needs_incoming(
     tree: Option<&Path>,
 ) -> bool {
     WorkspaceFlow::route(workflow, entry, tree, &mut BTreeMap::new()).needs_incoming
+}
+
+/// Whether a walk entering at `entry` inherits `stage` instead of running it again.
+/// A rebuilt workspace stands in only for a creating stage the continuation inherits.
+pub(super) fn entry_inherits(
+    workflow: &ValidatedWorkflow,
+    entry: &str,
+    unfinished: &BTreeSet<String>,
+    stage: &str,
+) -> bool {
+    let none = BTreeSet::new();
+    partition(
+        workflow,
+        &[entry.to_owned()],
+        unfinished,
+        &none,
+        &none,
+        &none,
+        &none,
+    )
+    .is_ok_and(|partition| partition.inherited.iter().any(|id| id == stage))
 }
 
 /// The limited routing edges a walk from this entry can take, including in later
@@ -1542,6 +1605,7 @@ mod tests {
                     step: id.to_owned(),
                     used_workspace: None,
                     established: false,
+                    rebuild: false,
                     needs_incoming: true,
                 })
                 .collect(),
@@ -1674,7 +1738,9 @@ steps:
                         &workflow,
                         &selected,
                         &unavailable,
-                        &WorkspaceEntry::RebuildDataflow,
+                        &WorkspaceEntry::RebuildDataflow {
+                            starting_workspace_supplied: false,
+                        },
                         true,
                     )
                     .roots,
@@ -1839,7 +1905,15 @@ steps:
                 .unwrap_or(history.0.len());
             let EdgeHandover {
                 entry, restarted, ..
-            } = edge_handover(&workflow, requested, &history, boundary, Some(root));
+            } = edge_handover(
+                &workflow,
+                requested,
+                &history,
+                boundary,
+                Some(root),
+                false,
+                false,
+            );
             assert_eq!(entry, expected, "{requested} with {declared_stages:?}");
             assert_eq!(
                 restarted,
@@ -1922,9 +1996,105 @@ steps:
             "design",
             &["build", "design"],
         );
-        let selection = edge_handover(&workflow, "build", &stage_history(design), 1, None);
+        let selection = edge_handover(
+            &workflow,
+            "build",
+            &stage_history(design),
+            1,
+            None,
+            false,
+            false,
+        );
         assert_eq!(selection.entry, "design");
         assert!(selection.requested_uses_execution_root);
+    }
+
+    #[test]
+    fn edge_handover_keeps_the_requested_stage_with_the_starting_workspace_supplied() {
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path();
+        std::fs::write(
+            root.join("root.yaml"),
+            r#"schemaVersion: 1
+startingWorkspace:
+  rebuild: {argv: ["true"]}
+steps:
+  design: {kind: workflow, workflow: child.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: child.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("child.yaml"),
+            r#"schemaVersion: 1
+steps:
+  prepare: {kind: cmd, command: {argv: ["true"]}}
+"#,
+        )
+        .unwrap();
+        let workflow =
+            super::super::resolution::resolve_workflow_file(root, &root.join("root.yaml"))
+                .unwrap()
+                .definition;
+        let history = stage_history([("design", (1, OffsetDateTime::UNIX_EPOCH))]);
+        let selection = edge_handover(&workflow, "build", &history, 1, Some(root), true, false);
+        assert_eq!(selection.entry, "build");
+        assert_eq!(selection.start, 1);
+        assert!(selection.restarted.is_empty());
+        assert!(!selection.requested_uses_execution_root);
+    }
+
+    #[test]
+    fn edge_handover_keeps_the_requested_stage_when_its_workspace_is_supplied() {
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path();
+        std::fs::write(
+            root.join("root.yaml"),
+            r#"schemaVersion: 1
+steps:
+  design: {kind: workflow, workflow: child.yaml, on: {succeeded: review, failed: exit.failed}}
+  review: {kind: workflow, workflow: child.yaml, on: {succeeded: build, failed: exit.failed}}
+  build: {kind: workflow, workflow: child.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("child.yaml"), STARTING_WORKSPACE).unwrap();
+        let workflow = resolve_workflow_file(root, &root.join("root.yaml"))
+            .unwrap()
+            .definition;
+        let time = OffsetDateTime::UNIX_EPOCH;
+        let mut history = stage_history([("design", (1, time))]);
+        history.0[0].established = true;
+        history.0[0].needs_incoming = false;
+        history.0[0].rebuild = true;
+        let supplied = edge_handover(&workflow, "review", &history, 1, Some(root), false, true);
+        assert_eq!(supplied.entry, "review");
+        assert_eq!(supplied.start, 1);
+        assert!(supplied.restarted.is_empty());
+        assert!(!supplied.requested_uses_execution_root);
+        assert!(supplied.workspace_supplied);
+
+        history.0.push(ReachedStage {
+            step: "review".to_owned(),
+            used_workspace: Some(true),
+            established: true,
+            rebuild: false,
+            needs_incoming: false,
+        });
+        let latest_supplied = history.latest_creator(2).is_some_and(|visit| visit.rebuild);
+        let missing = edge_handover(
+            &workflow,
+            "build",
+            &history,
+            2,
+            Some(root),
+            false,
+            latest_supplied,
+        );
+        assert_eq!(missing.entry, "review");
+        assert_eq!(missing.start, 1);
+        assert_eq!(missing.restarted, BTreeSet::from(["review".to_owned()]));
+        assert!(!missing.workspace_supplied);
     }
 
     #[tokio::test]
@@ -2556,6 +2726,33 @@ steps:
         let current = super::super::resolution::resolve(root, Path::new("flow.yaml")).unwrap();
         assert!(definition_changed(&current, &previous, "cached"));
         assert!(!definition_changed(&current, &previous, "independent"));
+    }
+
+    #[test]
+    fn definition_comparison_excludes_workspace_rebuild() {
+        use std::{fs, path::Path};
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let file = Path::new("flow.yaml");
+        let resolve = |workspace: &str| {
+            fs::write(
+                root.join(file),
+                format!(
+                    "schemaVersion: 1\nsteps:\n  cached:\n    kind: cmd\n    command: {{argv: ['true']}}\n    workspace: {workspace}\n"
+                ),
+            )
+            .unwrap();
+            super::super::resolution::resolve(root, file).unwrap()
+        };
+        let previous = resolve("new");
+        let with_rebuild = resolve("{type: new, rebuild: {argv: ['true']}}");
+        let changed_rebuild = resolve("{type: new, rebuild: {argv: ['restore']}}");
+        assert!(!definition_changed(&with_rebuild, &previous, "cached"));
+        assert!(!definition_changed(
+            &changed_rebuild,
+            &with_rebuild,
+            "cached"
+        ));
     }
 
     #[test]

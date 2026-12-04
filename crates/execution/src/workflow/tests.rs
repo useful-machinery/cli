@@ -1271,6 +1271,48 @@ fn workflow_steps_decode_backward_limited_and_external_edges() {
 }
 
 #[test]
+fn workspace_rebuild_declarations_decode() {
+    let fixture = fs::read_to_string(fixture_root().join("valid/workspace-rebuild.yaml")).unwrap();
+    let workflow = decode(fixture.as_bytes()).unwrap();
+    let shorthand = decode(
+        fixture
+            .replace("workspace: {type: read}", "workspace: read")
+            .as_bytes(),
+    )
+    .unwrap();
+
+    assert_eq!(workflow.steps["inspect"], shorthand.steps["inspect"]);
+    let work = &workflow.steps["work"];
+    assert_eq!(work.workspace, Some(document::DeclaredWorkspace::New));
+    let rebuild = work.workspace_rebuild.as_ref().unwrap();
+    assert_eq!(rebuild.argv, ["restore", "--snapshot"]);
+    assert_eq!(
+        rebuild.inputs,
+        BTreeMap::from([(
+            "revision".to_owned(),
+            ValueReference::Input {
+                name: "revision".to_owned(),
+            },
+        )])
+    );
+    assert_eq!(
+        rebuild.environment_passthrough,
+        Some(["REBUILD_TOKEN".to_owned()].into())
+    );
+    assert_eq!(rebuild.infrastructure_exit_codes, [75, 76]);
+    assert_eq!(
+        workflow.finalizers["cleanup"].workspace,
+        Some(document::DeclaredWorkspace::None)
+    );
+
+    let starting_workspace = workflow.root.unwrap().starting_workspace.unwrap();
+    assert_eq!(starting_workspace.argv, ["true"]);
+    assert!(starting_workspace.inputs.is_empty());
+    assert_eq!(starting_workspace.environment_passthrough, None);
+    assert!(starting_workspace.infrastructure_exit_codes.is_empty());
+}
+
+#[test]
 fn every_canonical_invalid_fixture_is_a_structural_failure() {
     let invalid_root = fixture_root().join("invalid");
     let fixtures = fs::read_dir(&invalid_root)

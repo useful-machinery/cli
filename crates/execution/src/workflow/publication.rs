@@ -153,7 +153,67 @@ pub struct ContinuationRecordV1 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) rebuilt_workspaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) workspace_rebuilds: Vec<ContinuationWorkspaceRebuildV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) revalidated_steps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContinuationWorkspaceRebuildV1 {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) stage: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) step: Option<String>,
+    pub(crate) outcome: ContinuationWorkspaceRebuildOutcomeV1,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) failure: Option<FailureCauseV1>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) diagnostic: Option<FailureDiagnosticV1>,
+}
+
+impl ContinuationWorkspaceRebuildV1 {
+    pub fn stage(&self) -> Option<&str> {
+        self.stage.as_deref()
+    }
+
+    pub fn step(&self) -> Option<&str> {
+        self.step.as_deref()
+    }
+
+    pub fn outcome(&self) -> ContinuationWorkspaceRebuildOutcomeV1 {
+        self.outcome
+    }
+
+    pub fn failure_code(&self) -> Option<String> {
+        serde_json::to_value(self.failure.as_ref()?.code)
+            .ok()?
+            .as_str()
+            .map(str::to_owned)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationWorkspaceRebuildOutcomeV1 {
+    Rebuilt,
+    Replayed,
 }
 
 /// A continuation's `reason`: `retry` for a `repair` wait resolved by `control.retry`,
@@ -263,6 +323,7 @@ pub fn cloud_continuation_record(
         edge: None,
         inherited_from_attempt: None,
         rebuilt_workspaces: Vec::new(),
+        workspace_rebuilds: Vec::new(),
         revalidated_steps: Vec::new(),
     };
     if super::result_metadata::validate_continuation_record(&record) {
@@ -311,6 +372,10 @@ impl ContinuationRecordV1 {
 
     pub fn rebuilt_workspaces(&self) -> &[String] {
         &self.rebuilt_workspaces
+    }
+
+    pub fn workspace_rebuilds(&self) -> &[ContinuationWorkspaceRebuildV1] {
+        &self.workspace_rebuilds
     }
 
     pub fn revalidated_steps(&self) -> &[String] {
@@ -1764,7 +1829,7 @@ where
 }
 
 impl FailureCauseV1 {
-    fn code(code: FailureCodeV1) -> Self {
+    pub(super) fn code(code: FailureCodeV1) -> Self {
         Self {
             code,
             input: None,
@@ -3733,7 +3798,7 @@ pub(super) fn failure_v1(
 ) -> Result<FailureV1, LocalPublicationError> {
     let (phase, cause) = match (phase, cause) {
         (FailurePhase::Start, StepFailureCause::Start(cause)) => {
-            (FailurePhaseV1::Start, start_failure_cause(cause)?)
+            (FailurePhaseV1::Start, start_failure_cause(cause))
         }
         (FailurePhase::Execution, StepFailureCause::Execution(cause)) => {
             (FailurePhaseV1::Execution, execution_failure_cause(cause))
@@ -3747,10 +3812,8 @@ pub(super) fn failure_v1(
     Ok(FailureV1 { phase, cause })
 }
 
-fn start_failure_cause(
-    failure: &StepStartFailure,
-) -> Result<FailureCauseV1, LocalPublicationError> {
-    let cause = match failure {
+pub(super) fn start_failure_cause(failure: &StepStartFailure) -> FailureCauseV1 {
+    match failure {
         StepStartFailure::StepUnavailable => FailureCauseV1::code(FailureCodeV1::StepUnavailable),
         StepStartFailure::PreparationTaskUnavailable => {
             FailureCauseV1::code(FailureCodeV1::PreparationTaskUnavailable)
@@ -3818,8 +3881,7 @@ fn start_failure_cause(
         StepStartFailure::ChildAdmission { .. } => {
             FailureCauseV1::code(FailureCodeV1::ChildAdmissionRejected)
         }
-    };
-    Ok(cause)
+    }
 }
 
 fn agent_input_failure_cause(failure: &AgentInputStartFailure) -> FailureCauseV1 {

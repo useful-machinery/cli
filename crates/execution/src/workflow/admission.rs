@@ -2113,6 +2113,35 @@ impl AdmittedWorkflow {
         .0
     }
 
+    pub(super) fn workspace_rebuild_environment(
+        &self,
+        step: &str,
+    ) -> (
+        ResolvedStepEnvironment,
+        BTreeMap<IntegrationProvider, StepCredentialOutcome>,
+    ) {
+        self.environment_for_step(
+            step,
+            self.workflow.definition.workspace_rebuild_passthrough(step),
+            false,
+        )
+    }
+
+    pub(super) fn starting_workspace_rebuild_environment(
+        &self,
+    ) -> (
+        ResolvedStepEnvironment,
+        BTreeMap<IntegrationProvider, StepCredentialOutcome>,
+    ) {
+        self.environment_for_step(
+            "startingWorkspace.rebuild",
+            self.workflow
+                .definition
+                .starting_workspace_rebuild_passthrough(),
+            false,
+        )
+    }
+
     fn step_credential_requirement(
         &self,
         provider: IntegrationProvider,

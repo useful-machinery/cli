@@ -424,9 +424,9 @@ pub(super) fn assignment(socket: &Path, offer: &Value, step: Option<&str>) -> Va
     held_assignment(&answer(socket, &assignment_request(offer, step)), offer)
 }
 
-/// The runner closes an assignment request unanswered when it cannot build the answer
-/// within its bound, which an answer cut to the response limit can exceed on a busy host.
-/// This asks again until the runner answers.
+/// A build that ignores the test snapshot bound keeps its one-second bound and can close
+/// a request unanswered when building an answer cut to the response limit. This asks again
+/// until the runner answers.
 pub(super) fn assignment_once_answered(socket: &Path, offer: &Value) -> Value {
     let request = assignment_request(offer, None);
     let bytes = poll_until(

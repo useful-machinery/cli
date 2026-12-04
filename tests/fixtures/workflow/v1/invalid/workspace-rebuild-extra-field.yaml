@@ -1,0 +1,6 @@
+schemaVersion: 1
+steps:
+  work:
+    kind: cmd
+    workspace: {type: new, rebuild: {argv: ["true"], cwd: nested}}
+    command: {argv: ["true"]}

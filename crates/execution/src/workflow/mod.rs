@@ -78,6 +78,7 @@ pub(crate) mod validated;
 pub(crate) mod validation;
 pub(crate) mod value;
 pub(crate) mod wait;
+pub(crate) mod workspace_rebuild;
 pub(crate) mod workspace_snapshot;
 
 use std::fmt;

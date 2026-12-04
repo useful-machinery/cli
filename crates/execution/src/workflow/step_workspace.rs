@@ -2,14 +2,17 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rustix::fs::{Mode, mkdirat};
+use rustix::fs::{AtFlags, Mode, mkdirat, unlinkat};
+use rustix::io::Errno;
 
 use super::admission::AdmittedWorkflow;
 use super::execution_root::AdmittedExecutionRoot;
-use super::local_run::{LocalRunDirectoryError, create_or_open_directory, open_directory_at};
+use super::local_run::{
+    LocalRunDirectoryError, PRIVATE_DIRECTORY, create_or_open_directory, open_directory_at,
+};
 use super::step_runtime::WorkingDirectoryFailure;
 use super::validated::StepWorkspace;
-use crate::owned_tree::remove_tree_at;
+use crate::owned_tree::{self, RemovalError, remove_tree_at};
 
 pub(super) const WORKSPACES_DIRECTORY: &str = "workspaces";
 
@@ -63,8 +66,34 @@ impl StepWorkspaces {
     pub(super) fn establish(&self, step: &str) -> Result<(), WorkingDirectoryFailure> {
         let workspaces = create_or_open_directory(&self.directory, WORKSPACES_DIRECTORY)
             .map_err(|_| WorkingDirectoryFailure::Unavailable)?;
-        remove_tree_at(&workspaces, step).map_err(|_| WorkingDirectoryFailure::Unavailable)?;
-        mkdirat(&workspaces, step, Mode::RWXU).map_err(|_| WorkingDirectoryFailure::Unavailable)
+        establish_at(&workspaces, step).map_err(|_| WorkingDirectoryFailure::Unavailable)
+    }
+
+    pub(super) fn prepare_rebuild(&self) -> Result<RebuildWorkspaceDirectory<'_>, Errno> {
+        let created_parent = match mkdirat(&self.directory, WORKSPACES_DIRECTORY, Mode::RWXU) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(error) => return Err(error),
+        };
+        let directory = owned_tree::open_directory_at(&self.directory, WORKSPACES_DIRECTORY);
+        if directory.is_err()
+            && created_parent
+            && let Err(error) = remove_workspace_parent(&self.directory)
+        {
+            tracing::warn!(
+                os_error = error.raw_os_error(),
+                "workspace rebuild parent cleanup failed"
+            );
+        }
+        Ok(RebuildWorkspaceDirectory {
+            owner: self,
+            directory: directory?,
+            created_parent,
+        })
+    }
+
+    pub(super) fn private_directory(&self) -> PathBuf {
+        self.path.join(PRIVATE_DIRECTORY)
     }
 
     fn admit(&self, by: &str) -> Result<AdmittedExecutionRoot, WorkingDirectoryFailure> {
@@ -77,6 +106,39 @@ impl StepWorkspaces {
             directory,
         )
         .map_err(|_| WorkingDirectoryFailure::Unavailable)
+    }
+}
+
+fn establish_at(workspaces: &OwnedFd, step: &str) -> Result<(), RemovalError> {
+    remove_tree_at(workspaces, step)?;
+    Ok(mkdirat(workspaces, step, Mode::RWXU)?)
+}
+
+/// Tracks whether this rebuild created the parent directory and may remove it when empty.
+pub(super) struct RebuildWorkspaceDirectory<'a> {
+    owner: &'a StepWorkspaces,
+    directory: OwnedFd,
+    created_parent: bool,
+}
+
+impl RebuildWorkspaceDirectory<'_> {
+    pub(super) fn establish(&self, step: &str) -> Result<(), RemovalError> {
+        establish_at(&self.directory, step)
+    }
+
+    pub(super) fn remove(self, step: &str) -> Result<(), RemovalError> {
+        remove_tree_at(&self.directory, step)?;
+        if self.created_parent {
+            remove_workspace_parent(&self.owner.directory)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn remove_workspace_parent(run: &OwnedFd) -> Result<(), Errno> {
+    match unlinkat(run, WORKSPACES_DIRECTORY, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOENT) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

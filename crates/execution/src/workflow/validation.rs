@@ -12,7 +12,7 @@ use super::document::{
     EdgeTarget, ExportPresentation, FailurePolicy, FinalizerDefinition, ForEach, InputDeclaration,
     JsonDefault, MessageSource, NodeBody, Output, OutputReference, PresentationSource,
     RecoveryHandler, RootBlocks, SourceReference, StepDefinition, StepRecovery, ValueReference,
-    WaitKind, WaitRule, WorkflowDocument,
+    WaitKind, WaitRule, WorkflowDocument, WorkspaceRebuild,
 };
 use super::evidence::{MAXIMUM_PREREQUISITES, Prerequisite};
 use super::export_presentation::{Field, resolve_text};
@@ -23,8 +23,8 @@ use super::validated::{
     ValidatedCommonStep, ValidatedEdgeTarget, ValidatedExportPresentation, ValidatedFinalizer,
     ValidatedForEach, ValidatedHarness, ValidatedInputDefault, ValidatedMessageSource,
     ValidatedOutcome, ValidatedOutput, ValidatedPresentationField, ValidatedRecoveryHandler,
-    ValidatedStep, ValidatedStepRecovery, ValidatedWorkflow, ValidatedWorkflowStep, WorkflowNode,
-    WorkflowNodeRole, WorkflowValueType,
+    ValidatedStep, ValidatedStepRecovery, ValidatedWorkflow, ValidatedWorkflowStep,
+    ValidatedWorkspaceRebuild, WorkflowNode, WorkflowNodeRole, WorkflowValueType,
 };
 use super::wait::{CLOUD_SOURCE, Operand, parse_where};
 
@@ -54,6 +54,8 @@ pub(crate) enum ValidationFailureKind {
     ExcessWorkspaceOutput,
     WorkspaceAmbiguous,
     NewWorkspaceCwd,
+    WorkspaceRebuildWithoutNew,
+    WorkspaceRebuildInputUnavailable,
     NoneWorkspaceCwd,
     EstablishedWorkspaceGitBranch,
     DuplicateOutputPath,
@@ -129,9 +131,11 @@ pub(crate) enum ValidationLocation {
     FinalizerAgentProfileReference { finalizer: String },
     EnvironmentPassthrough { step: String },
     RecoveryEnvironmentPassthrough { step: String },
+    WorkspaceRebuildEnvironmentPassthrough { step: Option<String> },
     FinalizerEnvironmentPassthrough { finalizer: String },
     StepDependency { step: String, index: usize },
     StepInput { step: String, input: String },
+    WorkspaceRebuildInput { step: Option<String>, input: String },
     MessageText { step: String, index: usize },
     MessageAttachment { step: String, index: usize },
     StepOutput { step: String, output: String },
@@ -530,6 +534,27 @@ pub(crate) fn validate_with_children(
     }
 
     let mut workspace_lineage = resolve_step_workspaces(&document, &step_graph, &mut steps)?;
+    let mut workspace_rebuilds = BTreeMap::new();
+    for (name, step) in &document.steps {
+        if let Some(rebuild) = &step.workspace_rebuild {
+            let validated = validate_workspace_rebuild(
+                rebuild,
+                Some(name),
+                &steps,
+                &document,
+                &mut declared_inputs,
+            )?;
+            workspace_rebuilds.insert(name.clone(), validated);
+        }
+    }
+    let starting_workspace_rebuild = document
+        .root
+        .as_ref()
+        .and_then(|root| root.starting_workspace.as_ref())
+        .map(|rebuild| {
+            validate_workspace_rebuild(rebuild, None, &steps, &document, &mut declared_inputs)
+        })
+        .transpose()?;
 
     let mut finalizers = BTreeMap::new();
     for (finalizer_name, finalizer) in &document.finalizers {
@@ -603,6 +628,8 @@ pub(crate) fn validate_with_children(
         environment_passthrough: document.environment_passthrough,
         steps,
         recoveries,
+        workspace_rebuilds,
+        starting_workspace_rebuild,
         source_order: document.step_order,
         presentation_order: step_graph.presentation_order,
         finalizers,
@@ -1269,9 +1296,14 @@ fn resolve_step_workspaces<'a>(
     let mut lineage = WorkspaceLineage::new();
     let role = WorkflowNodeRole::Step;
     for name in &graph.presentation_order {
-        let access = document.steps[name]
-            .workspace
-            .unwrap_or(DeclaredWorkspace::Write);
+        let declaration = &document.steps[name];
+        let access = declaration.workspace.unwrap_or(DeclaredWorkspace::Write);
+        if declaration.workspace_rebuild.is_some() && access != DeclaredWorkspace::New {
+            return Err(ValidationFailure::new(
+                ValidationFailureKind::WorkspaceRebuildWithoutNew,
+                node_location(name, role),
+            ));
+        }
         let workspace = resolve_node_workspace(
             name,
             access,
@@ -2177,6 +2209,78 @@ fn validate_recovery(
             })
         })
         .transpose()
+}
+
+fn validate_workspace_rebuild(
+    rebuild: &WorkspaceRebuild,
+    step: Option<&str>,
+    steps: &BTreeMap<String, ValidatedStep>,
+    document: &WorkflowDocument,
+    declared_inputs: &mut DeclaredInputs,
+) -> Result<ValidatedWorkspaceRebuild, ValidationFailure> {
+    check_environment_passthrough(
+        rebuild.environment_passthrough.as_ref(),
+        &document.environment_passthrough,
+        || ValidationLocation::WorkspaceRebuildEnvironmentPassthrough {
+            step: step.map(str::to_owned),
+        },
+    )?;
+
+    // A rebuild can read from its creator and that step's existing prerequisites. Its
+    // bindings do not add edges to the workflow.
+    let mut available_steps = BTreeSet::new();
+    let mut pending: Vec<_> = step.into_iter().collect();
+    while let Some(name) = pending.pop() {
+        if available_steps.insert(name) {
+            pending.extend(
+                steps[name]
+                    .common()
+                    .prerequisites
+                    .iter()
+                    .map(|prerequisite| prerequisite.producer.as_str()),
+            );
+        }
+    }
+
+    let inputs = rebuild
+        .inputs
+        .iter()
+        .map(|(name, reference)| {
+            let location = ValidationLocation::WorkspaceRebuildInput {
+                step: step.map(str::to_owned),
+                input: name.clone(),
+            };
+            let resolved =
+                resolve_value_reference(reference, document, declared_inputs, location.clone())?;
+            match &resolved.source {
+                ResolvedValueSource::Input(_) => {}
+                ResolvedValueSource::Output(output)
+                    if available_steps.contains(output.node.id.as_str()) =>
+                {
+                    if resolved.value_type == WorkflowValueType::GitBranch {
+                        return Err(ValidationFailure::new(
+                            ValidationFailureKind::TerminalOutputReference,
+                            location,
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ValidationFailure::new(
+                        ValidationFailureKind::WorkspaceRebuildInputUnavailable,
+                        location,
+                    ));
+                }
+            }
+            Ok((name.clone(), resolved))
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(ValidatedWorkspaceRebuild {
+        argv: rebuild.argv.clone(),
+        inputs,
+        environment_passthrough: rebuild.environment_passthrough.clone(),
+        infrastructure_exit_codes: rebuild.infrastructure_exit_codes.iter().copied().collect(),
+    })
 }
 
 /// A node's own `environmentPassthrough` lists only names the root

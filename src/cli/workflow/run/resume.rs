@@ -5,11 +5,12 @@ use clap::Args;
 use serde::Serialize;
 use useful_execution::{
     AdmittedWorkflow, CONTROL_WITHDRAW, CancellationSource, ContinuationDefinitionMode,
-    ContinuationEdgeV1, ContinuationReasonV1, ControlsLock, LocalAttemptOwner,
-    LocalContinuationOpen, LocalRetryBeginError, LocalRunDirectoryError, PendingLocalContinuation,
-    ResolvedBy, ResolvedInputs, ResolvedWorkflow, RetainedWorkspace, RunState,
-    UntestedHarnessAdvisory, ValidatedTree, WITHDRAWN_OUTCOME, WaitInspection, WaitKind, WaitProbe,
-    WaitRecord, WorkflowRunOutput, WorkflowRunPresentationResult,
+    ContinuationEdgeV1, ContinuationReasonV1, ContinuationWorkspaceRebuildOutcomeV1, ControlsLock,
+    LocalAttemptOwner, LocalContinuationOpen, LocalRetryBeginError, LocalRunDirectoryError,
+    LocalStartingWorkspaceRebuild, LocalWorkspaceRebuild, PendingLocalContinuation, ResolvedBy,
+    ResolvedInputs, ResolvedWorkflow, RetainedWorkspace, RunState, UntestedHarnessAdvisory,
+    ValidatedTree, WITHDRAWN_OUTCOME, WaitInspection, WaitKind, WaitProbe, WaitRecord,
+    WorkflowRunOutput, WorkflowRunPresentationResult, WorkspaceRebuildRefusal,
     acquire_local_continuation_bridged, admit_local_continuation_workflow, await_begin_gate,
     dispatched_child_run, inspect_wait, normalize_terminal_path, normalize_terminal_scalar,
     positioned_element, read_local_run_status, resolve_workflow_file_with_agent_profiles,
@@ -38,6 +39,36 @@ const RETRY_COMMAND: &str = "useful workflow run retry";
 const UPGRADE_COMMAND: &str = "useful workflow run upgrade";
 const EXECUTION_ROOT_UNAVAILABLE: &str = "continuation_execution_root_unavailable";
 const EXECUTION_ROOT_REMEDY: &str = "The required workspace is missing. Continue with --execution-root NEW --handover and supply the original starting files in NEW.";
+const WORKSPACE_REBUILD_HOST_FAILED: &str = "continuation_workspace_rebuild_host_failed";
+const WORKSPACE_REBUILD_CREDENTIAL_UNMET: &str = "continuation_workspace_rebuild_credential_unmet";
+
+pub(super) fn workspace_rebuild_refusal(
+    cause: WorkspaceRebuildRefusal,
+    subject: &str,
+) -> (&'static str, String) {
+    match cause {
+        WorkspaceRebuildRefusal::HostFailure { exit_code } => (
+            WORKSPACE_REBUILD_HOST_FAILED,
+            format!(
+                "{subject} reported a host failure (exit {exit_code}). Correct the host problem, then continue the run again."
+            ),
+        ),
+        WorkspaceRebuildRefusal::CredentialUnmet { provider, reason } => {
+            let problem = if reason.is_some() {
+                "could not obtain"
+            } else {
+                "received no answer for"
+            };
+            (
+                WORKSPACE_REBUILD_CREDENTIAL_UNMET,
+                format!(
+                    "{subject} {problem} the required `{provider}` credential. Repair the credential, then continue the run again.",
+                    provider = provider.as_str(),
+                ),
+            )
+        }
+    }
+}
 
 /// The command a continuation's own documents name.
 pub(super) fn command_name(leaf: ExecutionLeaf) -> &'static str {
@@ -717,6 +748,8 @@ pub(super) async fn continue_selected_run(
         }
     }
     let mut reconstructed_root = false;
+    let mut stage_rebuild_ran = false;
+    let mut starting_rebuild_ran = false;
     let (admitted, mut child_recovery, handover_entry, supplied_workspace) = loop {
         let fresh_child = if replaying {
             match pending.select_handover(&workflow, &from).await {
@@ -739,7 +772,10 @@ pub(super) async fn continue_selected_run(
             );
             return reject_continuation(pending, &signal_task, result);
         }
-        if (replaying && !handover) || retained_root_source.is_some() {
+        if !stage_rebuild_ran
+            && !starting_rebuild_ran
+            && ((replaying && !handover) || retained_root_source.is_some())
+        {
             let replay_workflow = workflow.clone();
             let replay_from = from.clone();
             let materialized = tokio::task::spawn_blocking(move || {
@@ -831,6 +867,68 @@ pub(super) async fn continue_selected_run(
         if retained_root && handover && !(runner_managed && operator_retry) {
             return reject_unavailable_root(pending, &signal_task, &config, leaf);
         }
+        if replaying && !stage_rebuild_ran {
+            stage_rebuild_ran = true;
+            match super::child_recovery::rebuild_stage_workspace(
+                &mut pending,
+                &admitted,
+                &from,
+                &cancellation,
+                (&config, leaf),
+            )
+            .await
+            {
+                Ok(Some((_, LocalStartingWorkspaceRebuild::Rebuilt))) => continue,
+                Ok(Some((_, LocalStartingWorkspaceRebuild::Interrupted))) => {
+                    return interrupt_before_attempt(pending, &signal_task, &cancellation).await;
+                }
+                Ok(Some((workspace, LocalStartingWorkspaceRebuild::Refused(cause)))) => {
+                    let (code, message) = workspace_rebuild_refusal(
+                        cause,
+                        &format!("The workspace rebuild for `{workspace}`"),
+                    );
+                    let result = refusal(&config, leaf, &pending, code, &message);
+                    return reject_continuation(pending, &signal_task, result);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return reject_unprepared(pending, &signal_task, &config, leaf, error);
+                }
+            }
+        }
+        if (replaying || reconstructed_root) && !starting_rebuild_ran {
+            let rebuild_admitted = admitted.clone();
+            let rebuild_from = from.clone();
+            let rebuild_cancellation = cancellation.clone();
+            let (locked, outcome) = tokio::task::spawn_blocking(move || {
+                let outcome =
+                    pending.rebuild_starting_workspace(&rebuild_admitted, &rebuild_from, || {
+                        rebuild_cancellation.interruption_requested()
+                    });
+                (pending, outcome)
+            })
+            .await
+            .map_err(anyhow::Error::new)?;
+            pending = locked;
+            match outcome {
+                Ok(LocalStartingWorkspaceRebuild::NotRun) => (),
+                Ok(LocalStartingWorkspaceRebuild::Rebuilt) => {
+                    starting_rebuild_ran = true;
+                    continue;
+                }
+                Ok(LocalStartingWorkspaceRebuild::Replay) => starting_rebuild_ran = true,
+                Ok(LocalStartingWorkspaceRebuild::Interrupted) => {
+                    return interrupt_before_attempt(pending, &signal_task, &cancellation).await;
+                }
+                Ok(LocalStartingWorkspaceRebuild::Refused(cause)) => {
+                    let (code, message) =
+                        workspace_rebuild_refusal(cause, "The starting workspace rebuild");
+                    let result = refusal(&config, leaf, &pending, code, &message);
+                    return reject_continuation(pending, &signal_task, result);
+                }
+                Err(error) => return diagnose_continuation(pending, &signal_task, error),
+            }
+        }
         let recoveries = if let Some(workspace) = adopted_workspace.take() {
             workspace
                 .prepare(&pending, &admitted, (&config, leaf))
@@ -839,12 +937,15 @@ pub(super) async fn continue_selected_run(
                     replayed: ChildReplayVisits::new(),
                 })
         } else {
+            // The selection decides whether the rebuilt files reach the selected stage.
+            let starting_workspace_rebuilt = pending.starting_workspace_rebuilt();
             prepare_child_recoveries(
                 ChildSelection {
                     selection: &selection,
                     from: &from,
-                    fresh_child: fresh_child || reconstructed_root,
+                    fresh_child: fresh_child || (reconstructed_root && !starting_workspace_rebuilt),
                     replaying: replaying || stage_entry_widened,
+                    starting_workspace_rebuilt,
                     explicit_root,
                     changed_child,
                 },
@@ -882,15 +983,53 @@ pub(super) async fn continue_selected_run(
     } else {
         ContinuationDefinitionMode::Inherited
     };
+    let rebuild_admitted = admitted.clone();
+    let rebuild_from = from.clone();
+    let rebuild_cancellation = cancellation.clone();
+    let (mut pending, child_recovery, rebuilt, child_rebuild_failures) =
+        tokio::task::spawn_blocking(move || {
+            let interrupted = || rebuild_cancellation.interruption_requested();
+            let mut child_rebuild_failures = Vec::new();
+            let rebuilt = match pending.rebuild_missing_workspaces(
+                &rebuild_admitted,
+                &rebuild_from,
+                interrupted,
+            ) {
+                Ok(LocalWorkspaceRebuild::Ready) => {
+                    super::child_recovery::rebuild_missing_workspaces(
+                        &mut child_recovery,
+                        interrupted,
+                        &mut child_rebuild_failures,
+                    )
+                }
+                outcome => outcome,
+            };
+            (pending, child_recovery, rebuilt, child_rebuild_failures)
+        })
+        .await
+        .map_err(anyhow::Error::new)?;
+    let rebuild_interrupted = match rebuilt {
+        Ok(LocalWorkspaceRebuild::Ready) => false,
+        Ok(LocalWorkspaceRebuild::Interrupted) => true,
+        Ok(LocalWorkspaceRebuild::Refused { step, cause }) => {
+            drop(child_recovery);
+            let step = normalize_terminal_scalar(step.as_bytes());
+            let (code, message) =
+                workspace_rebuild_refusal(cause, &format!("The rebuild for {step}"));
+            let result = refusal(&config, leaf, &pending, code, &message);
+            return reject_continuation(pending, &signal_task, result);
+        }
+        Err(error) => {
+            drop(child_recovery);
+            return diagnose_continuation(pending, &signal_task, error);
+        }
+    };
     // An interruption held before the attempt begins starts none; the run, its wait and a
     // control the command recorded stay as they are. A signal that carries a recorded
     // `control.cancel` is a cancellation, which begins the attempt and cancels it.
-    if cancellation.interruption_requested() {
+    if rebuild_interrupted || cancellation.interruption_requested() {
         drop(child_recovery);
-        drop_continuation(pending, &signal_task);
-        return Err(super::create::signalled_before_attempt(
-            cancellation.cancellation_reason(),
-        ));
+        return interrupt_before_attempt(pending, &signal_task, &cancellation).await;
     }
     let admitted_for_begin = admitted.clone();
     // An attempt a resolved wait starts, whatever resolved it and a successor's carried wait
@@ -907,7 +1046,8 @@ pub(super) async fn continue_selected_run(
     // withdrawal is unhonored over the run, one recorded since the check above included;
     // otherwise the continuation is handed back to end the run `withdrawn`.
     let begun = tokio::task::spawn_blocking(move || {
-        let retain_source = (handover || supplied_workspace)
+        let retain_source = !starting_rebuild_ran
+            && (handover || supplied_workspace)
             && !runner_managed
             && pending.replay_needs_starting_source(admitted_for_begin.workflow(), &from);
         let controls = if chained {
@@ -978,9 +1118,42 @@ pub(super) async fn continue_selected_run(
             } else {
                 format!(", rebuild [{}]", rebuilt.join(", "))
             };
+            let rebuilt = record.workspace_rebuilds();
+            let label = |entry: &useful_execution::ContinuationWorkspaceRebuildV1| {
+                entry.step().map(|step| match entry.stage() {
+                    Some(stage) => format!("{stage}/{step}"),
+                    None => step.to_owned(),
+                })
+            };
+            let restored = rebuilt
+                .iter()
+                .filter(|entry| entry.outcome() == ContinuationWorkspaceRebuildOutcomeV1::Rebuilt)
+                .map(|entry| label(entry).unwrap_or_else(|| "starting workspace".to_owned()))
+                .collect::<Vec<_>>();
+            let failures = rebuilt
+                .iter()
+                .filter_map(|entry| Some((label(entry), entry.failure_code()?)));
+            let child_failures = child_rebuild_failures
+                .into_iter()
+                .map(|(step, code)| (Some(step), code));
+            for (step, code) in failures.chain(child_failures) {
+                let workspace = match step {
+                    Some(step) => {
+                        format!("Workspace {}", normalize_terminal_scalar(step.as_bytes()))
+                    }
+                    None => "Starting workspace".to_owned(),
+                };
+                writeln!(stderr, "! {workspace} will be replayed · code: {code}")
+                    .map_err(anyhow::Error::new)?;
+            }
+            let restore = if restored.is_empty() {
+                String::new()
+            } else {
+                format!(", restore [{}]", restored.join(", "))
+            };
             writeln!(
                 stderr,
-                "Continuation attempt {attempt_number}: {start}reexecute [{}], inherit [{}]{revalidate}{rebuild}",
+                "Continuation attempt {attempt_number}: {start}reexecute [{}], inherit [{}]{revalidate}{rebuild}{restore}",
                 record.reexecuted_steps().join(", "),
                 record.inherited_step_ids().collect::<Vec<_>>().join(", ")
             )
@@ -1028,6 +1201,20 @@ fn widened_entry(pending: &PendingLocalContinuation, from: &[String]) -> Option<
         [entry] if from != std::slice::from_ref(entry) => Some(entry.clone()),
         _ => None,
     }
+}
+
+async fn interrupt_before_attempt(
+    pending: PendingLocalContinuation,
+    signal_task: &super::create::SignalObservation,
+    cancellation: &CancellationSource,
+) -> super::super::super::CommandResult {
+    signal_task.abort();
+    tokio::task::spawn_blocking(move || drop(pending))
+        .await
+        .map_err(anyhow::Error::new)?;
+    Err(super::create::signalled_before_attempt(
+        cancellation.cancellation_reason(),
+    ))
 }
 
 fn reject_unavailable_root(
@@ -1079,6 +1266,7 @@ struct ChildSelection<'a> {
     from: &'a [String],
     fresh_child: bool,
     replaying: bool,
+    starting_workspace_rebuilt: bool,
     explicit_root: bool,
     changed_child: bool,
 }
@@ -1124,6 +1312,7 @@ async fn prepare_child_recovery(
         from,
         fresh_child,
         replaying,
+        starting_workspace_rebuilt,
         explicit_root,
         changed_child,
     } = child;
@@ -1158,6 +1347,7 @@ async fn prepare_child_recovery(
                         target,
                         explicit_root,
                         replaying_workspace: true,
+                        starting_workspace_rebuilt,
                         deferred_inputs: pending.effective_from_steps(from) != from,
                     };
                     if let Some(recovery) =
@@ -1224,7 +1414,9 @@ async fn prepare_child_recovery(
                 admitted,
                 target,
                 explicit_root,
-                replaying_workspace: replaying && selection.replay_wait_target().is_some(),
+                replaying_workspace: (replaying || starting_workspace_rebuilt)
+                    && selection.replay_wait_target().is_some(),
+                starting_workspace_rebuilt,
                 deferred_inputs: false,
             };
             super::child_recovery::prepare_wait(repair, *reason, cancellation, output).await
@@ -1569,7 +1761,7 @@ fn refusal(
     leaf: ExecutionLeaf,
     pending: &PendingLocalContinuation,
     code: &'static str,
-    message: &'static str,
+    message: &str,
 ) -> WorkflowRunPresentationResult {
     continuation_output(config.clone(), leaf, pending.run_directory()).render_continuation_refusal(
         pending.run_directory(),
@@ -1873,8 +2065,10 @@ pub(super) async fn end_withdrawn<P: Send + 'static>(
             failure.code,
             super::mirror::credentials_refusal(),
         );
-        drop(pending);
         signal_task.abort();
+        tokio::task::spawn_blocking(move || drop(pending))
+            .await
+            .map_err(anyhow::Error::new)?;
         return super::create::rejection_exit(result);
     }
     let withdrawn = tokio::task::spawn_blocking(move || {

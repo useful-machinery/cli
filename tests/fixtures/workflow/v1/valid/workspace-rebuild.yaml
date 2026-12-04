@@ -1,0 +1,28 @@
+schemaVersion: 1
+environmentPassthrough: [REBUILD_TOKEN]
+inputs:
+  revision: {kind: text}
+startingWorkspace:
+  rebuild: {argv: ["true"]}
+steps:
+  work:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        argv: ["restore", "--snapshot"]
+        inputs:
+          revision: {ref: inputs.revision}
+        environmentPassthrough: [REBUILD_TOKEN]
+        infrastructureExitCodes: [75, 76]
+    command: {argv: ["true"]}
+  inspect:
+    kind: cmd
+    dependsOn: [work]
+    workspace: {type: read}
+    command: {argv: ["true"]}
+finalizers:
+  cleanup:
+    kind: cmd
+    workspace: {type: none}
+    command: {argv: ["true"]}

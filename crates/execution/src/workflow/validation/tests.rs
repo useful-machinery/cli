@@ -1515,6 +1515,18 @@ steps:
         },
     );
 
+    let rebuild = format!(
+        "{producer}  consume:\n    kind: cmd\n    dependsOn: [produce]\n    workspace:\n      type: new\n      rebuild:\n        argv: [\"true\"]\n        inputs:\n          changes:\n            ref: outputs.produce.changes\n    command:\n      argv: [\"true\"]\n"
+    );
+    assert_failure(
+        &rebuild,
+        ValidationFailureKind::TerminalOutputReference,
+        ValidationLocation::WorkspaceRebuildInput {
+            step: Some("consume".to_owned()),
+            input: "changes".to_owned(),
+        },
+    );
+
     for (message, location) in [
         (
             "        text: [{ ref: outputs.produce.changes }]",
@@ -4533,6 +4545,157 @@ fn node_environment_passthrough_names_must_be_declared_at_the_root() {
         ValidationFailureKind::EnvironmentPassthroughUndeclared,
         ValidationLocation::EnvironmentPassthrough {
             step: "check".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn workspace_rebuild_requires_new_mode() {
+    for mode in ["write", "read", "none"] {
+        let source = format!(
+            "schemaVersion: 1\nsteps:\n{}",
+            command_step(
+                "build",
+                &format!("    workspace: {{type: {mode}, rebuild: {{argv: ['true']}}}}\n"),
+            )
+        );
+        assert_failure(
+            &source,
+            ValidationFailureKind::WorkspaceRebuildWithoutNew,
+            ValidationLocation::Step {
+                step: "build".to_owned(),
+            },
+        );
+    }
+}
+
+const WORKSPACE_REBUILD_BINDINGS: &str = r#"schemaVersion: 1
+inputs:
+  seed: {kind: text}
+environmentPassthrough: [VISIBLE]
+startingWorkspace:
+  rebuild:
+    argv: ["restoreRoot"]
+    inputs: {seed: {ref: inputs.seed}}
+steps:
+  upstream:
+    kind: cmd
+    command: {argv: ["true"]}
+    outputs: {value: {kind: text, from: path, path: value.txt}}
+  between:
+    kind: cmd
+    dependsOn: [upstream]
+    command: {argv: ["true"]}
+  build:
+    kind: cmd
+    dependsOn: [between]
+    command: {argv: ["true"]}
+    outputs: {value: {kind: text, from: path, path: value.txt}}
+    workspace:
+      type: new
+      rebuild:
+        argv: ["restoreStep"]
+        inputs:
+          own: {ref: outputs.build.value}
+          ancestor: {ref: outputs.upstream.value}
+        environmentPassthrough: [VISIBLE]
+        infrastructureExitCodes: [75]
+  later:
+    kind: cmd
+    dependsOn: [build]
+    command: {argv: ["true"]}
+    outputs: {value: {kind: text, from: path, path: value.txt}}
+  sibling:
+    kind: cmd
+    command: {argv: ["true"]}
+    outputs: {value: {kind: text, from: path, path: value.txt}}
+"#;
+
+#[test]
+fn workspace_rebuild_rejects_outputs_unavailable_to_the_creating_step() {
+    for producer in ["later", "sibling"] {
+        let source = WORKSPACE_REBUILD_BINDINGS.replace(
+            "outputs.upstream.value",
+            &format!("outputs.{producer}.value"),
+        );
+        assert_failure(
+            &source,
+            ValidationFailureKind::WorkspaceRebuildInputUnavailable,
+            ValidationLocation::WorkspaceRebuildInput {
+                step: Some("build".to_owned()),
+                input: "ancestor".to_owned(),
+            },
+        );
+    }
+}
+
+#[test]
+fn starting_workspace_rebuild_rejects_output_inputs() {
+    let source = WORKSPACE_REBUILD_BINDINGS.replace("inputs.seed", "outputs.upstream.value");
+    assert_failure(
+        &source,
+        ValidationFailureKind::WorkspaceRebuildInputUnavailable,
+        ValidationLocation::WorkspaceRebuildInput {
+            step: None,
+            input: "seed".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn workspace_rebuild_resolves_own_and_transitive_prerequisite_outputs() {
+    let workflow = validate_yaml(WORKSPACE_REBUILD_BINDINGS).unwrap();
+    let rebuild = &workflow.workspace_rebuilds["build"];
+    for (input, producer) in [("own", "build"), ("ancestor", "upstream")] {
+        let reference = &rebuild.inputs[input];
+        let ResolvedValueSource::Output(output) = &reference.source else {
+            panic!("expected an output reference for {input}: {reference:?}");
+        };
+        assert_eq!(output.reference(), format!("outputs.{producer}.value"));
+        assert_eq!(reference.value_type, WorkflowValueType::Text);
+    }
+    assert_eq!(rebuild.argv, ["restoreStep"]);
+    assert_eq!(
+        rebuild.environment_passthrough,
+        Some(BTreeSet::from(["VISIBLE".to_owned()]))
+    );
+    assert_eq!(rebuild.infrastructure_exit_codes, BTreeSet::from([75]));
+
+    let starting = workflow.starting_workspace_rebuild.unwrap();
+    assert_eq!(starting.argv, ["restoreRoot"]);
+    assert_eq!(
+        starting.inputs["seed"],
+        ResolvedValueReference {
+            source: ResolvedValueSource::Input("seed".to_owned()),
+            value_type: WorkflowValueType::Text,
+        }
+    );
+}
+
+#[test]
+fn workspace_rebuild_rejects_an_unknown_workflow_input() {
+    let source = WORKSPACE_REBUILD_BINDINGS.replace("outputs.build.value", "inputs.missing");
+    assert_failure(
+        &source,
+        ValidationFailureKind::UnknownInput,
+        ValidationLocation::WorkspaceRebuildInput {
+            step: Some("build".to_owned()),
+            input: "own".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn workspace_rebuild_passthrough_names_must_be_declared_at_the_root() {
+    let source = WORKSPACE_REBUILD_BINDINGS.replace(
+        "environmentPassthrough: [VISIBLE]\n        infrastructureExitCodes",
+        "environmentPassthrough: [OTHER]\n        infrastructureExitCodes",
+    );
+    assert_failure(
+        &source,
+        ValidationFailureKind::EnvironmentPassthroughUndeclared,
+        ValidationLocation::WorkspaceRebuildEnvironmentPassthrough {
+            step: Some("build".to_owned()),
         },
     );
 }

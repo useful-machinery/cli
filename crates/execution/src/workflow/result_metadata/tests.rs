@@ -411,6 +411,118 @@ fn rebuilt_workspaces_are_unique_reexecuted_steps() {
 }
 
 #[test]
+fn workspace_rebuild_records_match_the_continuation_partition() {
+    let mut record = continuation_result_fixture()["continuation"].clone();
+    let historical = serde_json::from_value(record.clone()).unwrap();
+    assert!(validate_continuation_record(&historical));
+    assert!(
+        serde_json::to_value(historical)
+            .unwrap()
+            .get("workspaceRebuilds")
+            .is_none()
+    );
+
+    let rebuilt = json!({"step": "produce", "outcome": "rebuilt"});
+    let failure = json!({"code": "command_exit", "exitCode": 1});
+    let replayed = json!({"step": "rerun", "outcome": "replayed", "failure": failure});
+    let starting_rebuilt = json!({"outcome": "rebuilt"});
+    let starting_replayed = json!({"outcome": "replayed", "failure": failure});
+    let stage_rebuilt = json!({"stage": "produce", "step": "open", "outcome": "rebuilt"});
+    let stage_replayed =
+        json!({"stage": "rerun", "step": "open", "outcome": "replayed", "failure": failure});
+    record["inheritedSteps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "open", "priorState": "succeeded", "definitionChanged": false}));
+    for (entries, valid) in [
+        (json!([starting_rebuilt]), true),
+        (json!([starting_replayed]), true),
+        (json!([starting_rebuilt, starting_replayed]), false),
+        (json!([{"outcome": "replayed"}]), false),
+        (json!([{"outcome": "rebuilt", "failure": failure}]), false),
+        (
+            json!([{"outcome": "rebuilt", "diagnostic": {"osError": 2}}]),
+            false,
+        ),
+        (json!([rebuilt]), true),
+        (json!([replayed]), true),
+        (json!([rebuilt, starting_rebuilt]), true),
+        (json!([{"step": "rerun", "outcome": "rebuilt"}]), false),
+        (
+            json!([{"step": "produce", "outcome": "replayed", "failure": failure}]),
+            false,
+        ),
+        (json!([{"step": "rerun", "outcome": "replayed"}]), false),
+        (
+            json!([{"step": "produce", "outcome": "rebuilt", "failure": failure}]),
+            false,
+        ),
+        (
+            json!([{"step": "produce", "outcome": "rebuilt", "diagnostic": {"osError": 2}}]),
+            false,
+        ),
+        (json!([rebuilt, rebuilt]), false),
+        (json!([stage_rebuilt]), true),
+        (json!([stage_replayed]), true),
+        (json!([stage_rebuilt, stage_replayed]), true),
+        (
+            json!([stage_rebuilt, {"step": "open", "outcome": "rebuilt"}]),
+            true,
+        ),
+        (json!([stage_rebuilt, starting_rebuilt]), true),
+        (json!([{"stage": "produce", "outcome": "rebuilt"}]), false),
+        (
+            json!([{"stage": "rerun", "step": "open", "outcome": "rebuilt"}]),
+            false,
+        ),
+        (
+            json!([{"stage": "absent", "step": "open", "outcome": "rebuilt"}]),
+            false,
+        ),
+        (
+            json!([{"stage": "produce", "step": "open", "outcome": "replayed", "failure": failure}]),
+            false,
+        ),
+        (
+            json!([{"stage": "rerun", "step": "open", "outcome": "replayed"}]),
+            false,
+        ),
+        (
+            json!([
+                stage_replayed,
+                {"stage": "rerun", "step": "open", "outcome": "replayed",
+                    "failure": {"code": "command_exit", "exitCode": 2}}
+            ]),
+            false,
+        ),
+    ] {
+        let mut record = record.clone();
+        if entries[0]["step"] == "rerun" {
+            record["rebuiltWorkspaces"] = json!(["rerun"]);
+        } else if entries[0].get("step").is_none() && entries[0].get("stage").is_none() {
+            record["inheritedSteps"] = json!([]);
+        }
+        record["workspaceRebuilds"] = entries;
+        let parsed: ContinuationRecordV1 = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(validate_continuation_record(&parsed), valid, "{record}");
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["workspaceRebuilds"],
+            record["workspaceRebuilds"]
+        );
+    }
+
+    for entry in [
+        json!({"step": "produce", "outcome": "ignored"}),
+        json!({"step": null, "outcome": "rebuilt"}),
+        json!({"stage": null, "step": "open", "outcome": "rebuilt"}),
+    ] {
+        record["workspaceRebuilds"] = json!([entry]);
+        let error = serde_json::from_value::<ContinuationRecordV1>(record.clone()).unwrap_err();
+        assert!(error.is_data(), "{error}: {record}");
+    }
+}
+
+#[test]
 fn staged_workspace_evidence_does_not_claim_preparation_or_inherited_bytes() {
     let mut document = continuation_result_fixture();
     // Historical local results had no preparation field and remain readable.

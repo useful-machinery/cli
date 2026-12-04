@@ -1492,7 +1492,7 @@ async fn connection_loop_with_work_root(
                     reloads: reload_sender,
                     kept_runs: kept_run_sender,
                     agent_logins: agent_login_setup.clone(),
-                    timeouts: ControlTimeouts::production(),
+                    timeouts: ControlTimeouts::for_serving_runner(),
                     runner_id: config.credential().runner_id().to_owned(),
                     version: recorder.service_version().to_owned(),
                 },
