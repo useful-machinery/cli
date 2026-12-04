@@ -845,8 +845,11 @@ impl ExecutionJob {
         }
         self.run_event.enter(RunPhase::Execution);
         let report = |report| self.enqueue(assignment_id, attempt_id, report).is_some();
-        let execution =
-            mark_engine_terminal(tree.drive(&report), Arc::clone(&self.engine_terminal)).await;
+        let execution = mark_engine_terminal(
+            tree.drive(&self.run_event, &report),
+            Arc::clone(&self.engine_terminal),
+        )
+        .await;
         if let Some(workflow_git) = &self.accepted.workflow_git {
             workflow_git.disable();
         }

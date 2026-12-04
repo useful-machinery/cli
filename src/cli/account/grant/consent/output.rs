@@ -216,6 +216,8 @@ struct ConsentEvent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    organization_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     authorization_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<&'a str>,
@@ -246,6 +248,7 @@ impl<'a> ConsentEvent<'a> {
             outcome,
             session_id: None,
             provider: None,
+            organization_id: None,
             authorization_url: None,
             expires_at: None,
             reason: None,
@@ -316,6 +319,7 @@ impl<'a> SessionView<'a> {
                 event: "consent_required",
                 session_id: Some(self.id),
                 provider: Some(self.provider.name),
+                organization_id: self.provider.organization_id,
                 authorization_url: self.authorization_url,
                 expires_at: Some(self.expires_at),
                 ..ConsentEvent::result(deployment, "pending")
@@ -364,6 +368,7 @@ impl<'a> SessionView<'a> {
         if json {
             write_json_line(&ConsentEvent {
                 session_id: Some(self.id),
+                organization_id: self.provider.organization_id,
                 reason: self.reason.map(reason_code),
                 alternative: verdict.and(github_app_alternative(self.provider.name)),
                 grant: self.grant.as_ref(),
@@ -406,6 +411,9 @@ impl<'a> SessionView<'a> {
     fn write_fields(&self, output: &mut impl Write, deployment: &str) -> io::Result<()> {
         writeln!(output, "session: {}", self.id)?;
         writeln!(output, "provider: {}", self.provider.name)?;
+        if let Some(organization) = self.provider.organization_id {
+            writeln!(output, "organization: {organization}")?;
+        }
         if self.is_pending() {
             writeln!(output, "expires: {}", self.expires_at)?;
         }

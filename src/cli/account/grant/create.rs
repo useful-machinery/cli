@@ -216,16 +216,18 @@ struct NamedProvider {
 }
 
 impl NamedProvider {
-    /// The provider `served` names, when it is an OAuth provider with no built-in name.
+    /// A served OAuth provider, except the deployment rows with built-in names.
     fn of(served: &ServedGrantProvider) -> Option<Self> {
+        let built_in = ProviderArg::from_name(&served.name);
         (served.kind == MemberGrantKind::ProviderCredentialKindOAuth
-            && ProviderArg::from_name(&served.name).is_none())
+            && (served.organization_id.is_some() || built_in.is_none()))
         .then(|| Self {
             name: served.name.clone(),
-            title: served
-                .display_name
-                .clone()
-                .unwrap_or_else(|| served.name.clone()),
+            title: served.display_name.clone().unwrap_or_else(|| {
+                built_in
+                    .and_then(ProviderArg::consent)
+                    .map_or_else(|| served.name.clone(), |consent| consent.title.to_owned())
+            }),
             organization_id: served.organization_id.clone(),
         })
     }
@@ -241,7 +243,7 @@ impl NamedProvider {
     }
 }
 
-/// The OAuth provider with no built-in name by its id and owning organization.
+/// The served OAuth provider by its id and owning organization, outside the deployment's built-ins.
 fn served_oauth(
     served: &[ServedGrantProvider],
     name: &str,
@@ -253,6 +255,14 @@ fn served_oauth(
             provider.name == name && provider.organization_id.as_deref() == organization_id
         })
         .and_then(NamedProvider::of)
+}
+
+fn serves_organization_github(served: &[ServedGrantProvider]) -> bool {
+    served.iter().any(|provider| {
+        provider.name == ConsentProvider::GITHUB.name
+            && provider.kind == MemberGrantKind::ProviderCredentialKindOAuth
+            && provider.organization_id.is_some()
+    })
 }
 
 /// A provider in the order `useful account credential connect` signs in to several in: one of the
@@ -271,11 +281,11 @@ impl Ordered {
         }
     }
 
-    /// The provider when it is one of the five.
-    const fn built_in(&self) -> Option<ProviderArg> {
+    /// The provider when it has one of the five built-in names.
+    fn built_in(&self) -> Option<ProviderArg> {
         match self {
             Self::BuiltIn(provider) => Some(*provider),
-            Self::Served(_) => None,
+            Self::Served(provider) => ProviderArg::from_name(&provider.name),
         }
     }
 }
@@ -290,6 +300,7 @@ fn order(served: &[ServedGrantProvider]) -> Vec<Ordered> {
         .filter_map(|provider| {
             let name = provider.name();
             ProviderArg::from_name(name)
+                .filter(|_| provider.organization_id().is_none())
                 .map(Ordered::BuiltIn)
                 .or_else(|| {
                     served_oauth(served, name, provider.organization_id()).map(Ordered::Served)
@@ -313,6 +324,10 @@ enum Wanted<'a> {
 }
 
 impl Wanted<'_> {
+    fn replaces_github(self) -> bool {
+        matches!(self, Self::Only { providers, .. } if providers.contains(&ProviderArg::Github))
+    }
+
     fn wants(self, provider: &Ordered) -> bool {
         match (self, provider) {
             (Self::Every, _) => true,
@@ -391,6 +406,18 @@ impl ProviderArg {
     }
 }
 
+/// What an OAuth provider's consent makes of `--org`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OrgOption {
+    /// A deployment provider's consent takes none.
+    Refused,
+    /// An organization's provider is connected in its organization.
+    Taken,
+    /// GitHub's is settled once the served providers say whether the organization has its own
+    /// row; until then it is refused nothing and named no organization.
+    Unsettled,
+}
+
 /// How this invocation makes the grant of one of the five.
 enum SignIn {
     /// The consent of `github`, `gitlab.com` or `linear`.
@@ -466,33 +493,24 @@ impl Selection {
 
     /// The step that signs in to or passes over `provider`, or none when it is held.
     fn step<'a>(&'a self, provider: &'a Ordered) -> Option<Step<'a>> {
-        let provider = match provider {
-            Ordered::BuiltIn(provider) => *provider,
-            Ordered::Served(provider) => {
-                let consent = provider.consent();
-                return self
-                    .consents
-                    .iter()
-                    .any(|(name, org)| {
-                        name == consent.name && org.as_deref() == consent.organization_id
-                    })
-                    .then_some(Step::Consent(consent));
-            }
-        };
+        let built_in = provider.built_in();
         if let Some(reconnect) = self
             .reconnects
             .iter()
-            .find(|reconnect| reconnect.provider == provider)
+            .find(|reconnect| Some(reconnect.provider) == built_in)
         {
-            return Some(Step::Kept(provider, &reconnect.grants));
+            return Some(Step::Kept(reconnect.provider, &reconnect.grants));
         }
         if let Some(consent) = provider.consent() {
             return self
                 .consents
                 .iter()
-                .any(|(name, org)| name == consent.name && org.is_none())
+                .any(|(name, org)| {
+                    name == consent.name && org.as_deref() == consent.organization_id
+                })
                 .then_some(Step::Consent(consent));
         }
+        let provider = built_in?;
         if self.unavailable.contains(&provider) {
             return Some(Step::Unavailable(provider));
         }
@@ -514,7 +532,12 @@ impl Selection {
         if self.served.contains(&provider) {
             return workflow::State::Served;
         }
-        match self.step(&Ordered::BuiltIn(provider)) {
+        let step = self
+            .order
+            .iter()
+            .find(|entry| entry.built_in() == Some(provider))
+            .and_then(|entry| self.step(entry));
+        match step {
             None => workflow::State::Held,
             Some(Step::Kept(..)) => workflow::State::Reconnect,
             Some(_) => workflow::State::SignIn,
@@ -756,6 +779,9 @@ impl Command {
             ProviderName::Other(name) => return self.connect_served(deployment, name),
         };
         match self.sign_in(provider)? {
+            SignIn::Consent(consent) if provider == ProviderArg::Github => {
+                self.connect_github(deployment, consent)
+            }
             SignIn::Consent(consent) => self.flow(None).consent_unheld(deployment, consent),
             SignIn::Native(provider, login) => {
                 let named = self.org.named_in_process()?;
@@ -859,19 +885,54 @@ impl Command {
                 ));
             }
         };
-        self.refuse_unsuited_to_consent(name, false)?;
+        let org = if provider == ProviderArg::Github {
+            OrgOption::Unsettled
+        } else {
+            OrgOption::Refused
+        };
+        self.refuse_unsuited_to_consent(name, org)?;
         Ok(SignIn::Consent(consent))
     }
 
-    /// Refuses with exit 2 an option an OAuth provider's consent, `name`'s, does not take: a
-    /// source of a coding agent's login, and `--org` for a deployment provider.
-    fn refuse_unsuited_to_consent(
+    /// Connects GitHub at the organization in effect's replacing row where it has one.
+    /// The deployment row remains the choice when no organization with a row is in effect.
+    fn connect_github(
         &self,
-        name: &str,
-        organization_provider: bool,
-    ) -> Result<(), CommandFailure> {
+        deployment: &Deployment,
+        github: ConsentProvider<'_>,
+    ) -> super::super::super::CommandResult {
+        let flow = self.flow(None);
+        let served = match flow.with_api(deployment, MemberGrantApi::served_providers)? {
+            Ok(served) => served,
+            Err(failure) => return flow.write_read_refusal(deployment, &failure),
+        };
+        // A malformed USEFUL_ORG leaves the deployment row in effect. A flag has already
+        // been parsed as an organization ID or slug.
+        if let Some(served) = served
+            && serves_organization_github(&served)
+            && let Ok(named) = self.org.named_in_process()
+        {
+            let flow = self.flow(named.as_ref());
+            match flow.resolve_organization(deployment)? {
+                Ok(Ok(organization)) => {
+                    if let Some(row) = served_oauth(&served, github.name, Some(&organization.id)) {
+                        return flow.consent_unheld(deployment, row.consent());
+                    }
+                }
+                Ok(Err(_)) | Err(MemberGrantFailure::OrganizationNotFound) => {}
+                Err(failure) => return flow.write_read_refusal(deployment, &failure),
+            }
+        }
+        self.refuse_unsuited_to_consent(github.name, OrgOption::Refused)?;
+        flow.consent_unheld(deployment, github)
+    }
+
+    /// Refuses with exit 2 an option an OAuth provider's consent, `name`'s, does not take: a
+    /// source of a coding agent's login, and `--org` where `org` refuses it.
+    fn refuse_unsuited_to_consent(&self, name: &str, org: OrgOption) -> Result<(), CommandFailure> {
+        let organization_provider = org == OrgOption::Taken;
         match first_given([
-            (self.org.given() && !organization_provider, "--org"),
+            (self.org.given() && org == OrgOption::Refused, "--org"),
             (self.login, "--login"),
             (self.device, "--device"),
             (self.from_file.is_some(), "--from-file"),
@@ -918,7 +979,7 @@ impl Command {
             return self.connect_token(deployment, service);
         }
         if let Some(provider) = served_oauth(&served, name, None) {
-            self.refuse_unsuited_to_consent(name, false)?;
+            self.refuse_unsuited_to_consent(name, OrgOption::Refused)?;
             return flow.consent_unheld(deployment, provider.consent());
         }
         let mut organizations: Vec<_> = served
@@ -934,7 +995,7 @@ impl Command {
         if organizations.is_empty() {
             return Err(not_served(name, &served, &token_services));
         }
-        self.refuse_unsuited_to_consent(name, true)?;
+        self.refuse_unsuited_to_consent(name, OrgOption::Taken)?;
         let named = self.org.named_in_process()?;
         match self.flow(named.as_ref()).resolve_organization(deployment)? {
             Ok(Ok(organization)) => {
@@ -1207,12 +1268,12 @@ impl Flow<'_> {
     /// a new grant would be for. The member's grants of both kinds are read once. With every
     /// provider wanted, the providers the deployment serves are read next, every time, and each
     /// other OAuth provider among them is wanted after the built-in ones; with only some of the
-    /// five wanted, they are read next only where a coding agent might be signed in to. A coding
-    /// agent the deployment does not serve is selected to be passed over without a sign-in; a
-    /// deployment that predates that read is taken to serve each one and no other OAuth provider.
-    /// The organization in effect is resolved once, and only for the native providers it serves,
-    /// when [`Flow::organization`] names it or one of those in `wanted` is held in no organization,
-    /// so a member who holds every provider wanted is asked for nothing more and no `git` runs.
+    /// five wanted, they are read for GitHub or when a coding agent might be signed in to or
+    /// reconnected. A coding agent the deployment does not serve is passed over. A deployment
+    /// that predates that read is taken to serve each built-in provider and no other OAuth provider.
+    /// For a workflow that wants GitHub, the organization in effect replaces the deployment row
+    /// when it serves its own. The organization is resolved once, for that choice or when a served
+    /// coding agent needs it because [`Flow::organization`] names it or the agent is unheld.
     /// When neither the checkout nor an only active membership names one, each native provider held
     /// in no organization is selected to be passed over with the refusal, which names the command
     /// of `scope` with an organization, and the consents are selected as ever. With `reconnect`, a
@@ -1243,17 +1304,17 @@ impl Flow<'_> {
                 .map(Err)
                 .map_err(CommandFailure::from)
         };
+        let workflow_github = wanted.replaces_github();
         let read = self.with_api(deployment, |api| {
             let grants = super::every_grant(api)?;
-            // With every provider wanted, what the deployment serves names the other OAuth
-            // providers too, so it is read every time, right after the grants.
-            let every = match wanted {
-                Wanted::Every => Some(api.served_providers()?),
-                Wanted::Only { .. } => None,
+            let served = if matches!(wanted, Wanted::Every) || workflow_github {
+                Some(api.served_providers()?)
+            } else {
+                None
             };
-            Ok((grants, every))
+            Ok((grants, served))
         })?;
-        let (grants, every) = match read {
+        let (grants, served) = match read {
             Ok(read) => read,
             Err(failure) => return refused(failure),
         };
@@ -1290,7 +1351,7 @@ impl Flow<'_> {
         let signs_in = |natives: &[ProviderArg], unheld: &[ProviderArg]| {
             !natives.is_empty() && (self.organization.is_some() || !unheld.is_empty())
         };
-        let served = match every {
+        let served = match served {
             Some(served) => served,
             None if signs_in(&natives, &unheld)
                 || natives.iter().any(|provider| reconnects(*provider, None)) =>
@@ -1302,10 +1363,6 @@ impl Flow<'_> {
             }
             None => None,
         };
-        let ordered: Vec<_> = order(served.as_deref().unwrap_or_default())
-            .into_iter()
-            .filter(|provider| wanted.wants(provider))
-            .collect();
         let serves = |provider: &ProviderArg| {
             served.as_ref().is_none_or(|served| {
                 served
@@ -1315,62 +1372,84 @@ impl Flow<'_> {
         };
         let (natives, unserved): (Vec<_>, Vec<_>) = natives.iter().copied().partition(serves);
         let unheld: Vec<_> = unheld.into_iter().filter(serves).collect();
-        let mut resolved = None;
-        let mut runner_served = Vec::new();
-        let selected_natives = if signs_in(&natives, &unheld) {
+        let served = served.as_deref().unwrap_or_default();
+        let needs_native_organization = signs_in(&natives, &unheld);
+        let may_replace_github = workflow_github && serves_organization_github(served);
+        let organization = if needs_native_organization || may_replace_github {
             match self.resolve_organization(deployment)? {
-                Ok(Ok(organization)) => {
-                    resolved = Some(organization.id.clone());
-                    let mut lacked = natives
-                        .iter()
-                        .copied()
-                        .filter(|provider| !held(*provider, Some(&organization.id)))
-                        .collect::<Vec<_>>();
-                    let keyed: Vec<_> = lacked
-                        .iter()
-                        .copied()
-                        .filter(|provider| wanted.declares(*provider))
-                        .collect();
-                    if let Some(runner) = self.runner
-                        && !keyed.is_empty()
-                    {
-                        let http = HttpOptions {
-                            allow_insecure_http: self.allow_insecure_http,
-                        };
-                        let reference = organization.slug.as_deref().unwrap_or(&organization.id);
-                        let include_declarations = keyed.contains(&ProviderArg::ClaudeCode);
-                        let supply = match runner_supply::read(
-                            deployment,
-                            http.transport_policy(),
-                            reference,
-                            include_declarations,
-                        )? {
-                            Ok(supply) => supply,
-                            Err(failure) => return refused(failure),
-                        };
-                        lacked.retain(|provider| {
-                            let provision = provider
-                                .coding_agent()
-                                .filter(|_| keyed.contains(provider))
-                                .and_then(|kind| supply.on_runner(kind, runner));
-                            if matches!(provision, Some(runner_supply::Provision::Usable(_))) {
-                                runner_served.push(*provider);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                    }
-                    (!lacked.is_empty()).then_some(Natives::For(organization, lacked))
-                }
-                Ok(Err(organizations)) => Some(Natives::Unresolved(
-                    context::unresolved_message(&organizations, Some(scope.organization())),
-                    unheld,
-                )),
+                Ok(organization) => Some(organization),
+                Err(MemberGrantFailure::OrganizationNotFound) if !needs_native_organization => None,
                 Err(failure) => return refused(failure),
             }
         } else {
             None
+        };
+        let mut ordered: Vec<_> = order(served)
+            .into_iter()
+            .filter(|provider| wanted.wants(provider))
+            .collect();
+        if may_replace_github
+            && let Some(Ok(organization)) = &organization
+            && let Some(row) =
+                served_oauth(served, ConsentProvider::GITHUB.name, Some(&organization.id))
+            && let Some(entry) = ordered
+                .iter_mut()
+                .find(|entry| matches!(entry, Ordered::BuiltIn(ProviderArg::Github)))
+        {
+            *entry = Ordered::Served(row);
+        }
+        let mut resolved = None;
+        let mut runner_served = Vec::new();
+        let selected_natives = match organization.filter(|_| needs_native_organization) {
+            Some(Ok(organization)) => {
+                resolved = Some(organization.id.clone());
+                let mut lacked = natives
+                    .iter()
+                    .copied()
+                    .filter(|provider| !held(*provider, Some(&organization.id)))
+                    .collect::<Vec<_>>();
+                let keyed: Vec<_> = lacked
+                    .iter()
+                    .copied()
+                    .filter(|provider| wanted.declares(*provider))
+                    .collect();
+                if let Some(runner) = self.runner
+                    && !keyed.is_empty()
+                {
+                    let http = HttpOptions {
+                        allow_insecure_http: self.allow_insecure_http,
+                    };
+                    let reference = organization.slug.as_deref().unwrap_or(&organization.id);
+                    let include_declarations = keyed.contains(&ProviderArg::ClaudeCode);
+                    let supply = match runner_supply::read(
+                        deployment,
+                        http.transport_policy(),
+                        reference,
+                        include_declarations,
+                    )? {
+                        Ok(supply) => supply,
+                        Err(failure) => return refused(failure),
+                    };
+                    lacked.retain(|provider| {
+                        let provision = provider
+                            .coding_agent()
+                            .filter(|_| keyed.contains(provider))
+                            .and_then(|kind| supply.on_runner(kind, runner));
+                        if matches!(provision, Some(runner_supply::Provision::Usable(_))) {
+                            runner_served.push(*provider);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                (!lacked.is_empty()).then_some(Natives::For(organization, lacked))
+            }
+            Some(Err(organizations)) => Some(Natives::Unresolved(
+                context::unresolved_message(&organizations, Some(scope.organization())),
+                unheld,
+            )),
+            None => None,
         };
         let organization_id = resolved.as_deref();
         let unavailable = unserved
@@ -1390,10 +1469,10 @@ impl Flow<'_> {
             .collect();
         let selected = ordered
             .iter()
-            .filter_map(Ordered::built_in)
-            .filter_map(|provider| {
-                let organization_id = match provider.consent() {
-                    Some(_) => None,
+            .filter_map(|entry| {
+                let provider = entry.built_in()?;
+                let organization_id = match entry.consent() {
+                    Some(consent) => consent.organization_id,
                     None if natives.contains(&provider) => organization_id,
                     None => return None,
                 };

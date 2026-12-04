@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use opentelemetry::KeyValue;
 use serde_json::Value;
@@ -245,19 +245,26 @@ pub(super) struct RunEvent(Arc<Mutex<RunEventState>>);
 #[derive(Default)]
 struct RunEventState {
     event: Option<TelemetryEvent>,
+    offer: Option<RunOfferTelemetry>,
     result: Option<&'static str>,
     // What the run's end gives beside its result, kept where each is set on `event`, and
     // whether or not `event` was started.
     failure_code: Option<String>,
     interruption_cause: Option<String>,
     chosen_outcome: Option<String>,
-    // The run, assignment and attempt IDs, built once at `start`.
+    // Attributes shared by the run and its phase and step records.
     ids: Vec<KeyValue>,
     // The open phase child of `event`; at most one at a time.
     phase: Option<TelemetryEvent>,
     // The recorder `event` was started with, which starts the run's
     // `runner.step_execution` records.
     recorder: Option<Arc<crate::telemetry::Recorder>>,
+}
+
+#[derive(Clone, Copy)]
+struct RunOfferTelemetry {
+    ordinal: u64,
+    uptime_ms: Option<i64>,
 }
 
 // The phases of a run, each recorded as a child of
@@ -312,6 +319,13 @@ impl PhaseEnd {
 }
 
 impl RunEvent {
+    fn for_offer(ordinal: u64, uptime_ms: Option<i64>) -> Self {
+        Self(Arc::new(Mutex::new(RunEventState {
+            offer: Some(RunOfferTelemetry { ordinal, uptime_ms }),
+            ..RunEventState::default()
+        })))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, RunEventState> {
         self.0
             .lock()
@@ -342,6 +356,18 @@ impl RunEvent {
                     identity.attempt_id.clone(),
                 ),
             ];
+            if let Some(offer) = state.offer {
+                state.ids.push(KeyValue::new(
+                    crate::telemetry::attribute::RUNNER_ASSIGNMENT_ORDINAL,
+                    crate::telemetry::integer(offer.ordinal),
+                ));
+                if let Some(uptime_ms) = offer.uptime_ms {
+                    state.ids.push(KeyValue::new(
+                        crate::telemetry::attribute::HOST_UPTIME_MS,
+                        uptime_ms,
+                    ));
+                }
+            }
             let attributes = state.ids.iter().cloned().chain([
                 KeyValue::new(crate::telemetry::attribute::RUNNER_ID, runner_id.to_owned()),
                 KeyValue::new(
@@ -391,9 +417,46 @@ impl RunEvent {
         ))
     }
 
+    pub(super) fn tree_step(
+        &self,
+        started: SystemTime,
+        settled: SystemTime,
+        attributes: impl IntoIterator<Item = KeyValue>,
+        outcome: TelemetryOutcome,
+    ) {
+        let state = self.state();
+        if let Some(event) = &state.event {
+            event.child_interval(
+                "runner.tree_step",
+                started,
+                settled,
+                state.ids.iter().cloned().chain(attributes),
+                outcome,
+            );
+        }
+    }
+
     pub(super) fn set(&self, attribute: KeyValue) {
         if let Some(event) = &self.state().event {
             event.set(attribute);
+        }
+    }
+
+    pub(super) fn set_shared(&self, attribute: KeyValue) {
+        let mut state = self.state();
+        let Some(event) = &state.event else {
+            return;
+        };
+        event.set(attribute.clone());
+        if let Some(phase) = &state.phase {
+            phase.set(attribute.clone());
+        }
+        state.ids.push(attribute);
+    }
+
+    pub(super) fn set_phase(&self, attribute: KeyValue) {
+        if let Some(phase) = &self.state().phase {
+            phase.set(attribute);
         }
     }
 
@@ -1165,6 +1228,8 @@ pub(super) struct AssignmentManager {
     /// The log of the runner's own events, including accepted continuations and outbox refusals.
     pub(in crate::service) runner_events: Arc<EventLog>,
     runner_id: String,
+    /// Counts offers taken during this runner boot, including later preparation declines.
+    assignment_ordinal: u64,
     /// The disk monitor's published reading, copied by the offer rule and never read from
     /// the filesystem under the manager's lock.
     disk_reading: DiskReadingHandle,
@@ -1826,6 +1891,10 @@ pub(super) mod test_support {
         let mut manager = AssignmentManager::new(config, dependencies);
         manager.environment = environment;
         manager
+    }
+
+    pub(in crate::service) fn use_fixture_sleeper(manager: &mut AssignmentManager) {
+        manager.sleeper = super::super::test_support::fixture_sleeper();
     }
 
     /// Has `manager` keep its agent logins in `directory`, as a runner with

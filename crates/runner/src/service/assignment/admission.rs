@@ -58,6 +58,7 @@ impl AssignmentManager {
             recorder,
             runner_events,
             runner_id: config.credential().runner_id().to_owned(),
+            assignment_ordinal: 0,
             disk_reading,
             run_events: BTreeMap::new(),
             offer_facts: BTreeMap::new(),
@@ -359,7 +360,9 @@ impl AssignmentManager {
 
         let root_offer = offer.clone();
         let root_preparation = Arc::new(AssignmentRootPreparationHandoff::new());
-        let run_event = RunEvent::default();
+        self.assignment_ordinal = self.assignment_ordinal.saturating_add(1);
+        let run_event =
+            RunEvent::for_offer(self.assignment_ordinal, crate::telemetry::host_uptime_ms());
         if let Some(recorder) = &self.recorder {
             run_event.start(
                 recorder,

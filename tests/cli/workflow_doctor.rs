@@ -8,8 +8,9 @@ use tempfile::TempDir;
 
 use super::grant::{
     ENDED_RUNNER_ID, Git, IDENTITY_ID, LIST_FIRST_PAGE, NATIVE_GRANT_ID, OAUTH_GRANT_ID,
-    ORGANIZATION_ID, READ_ACME, REVOKED_OAUTH_GRANT_ID, RUNNER_ID, SENTINEL, native_grant_in_use,
-    oauth_grant, organization, page,
+    ORGANIZATION_ID, READ_ACME, READ_SERVED, REVOKED_OAUTH_GRANT_ID, RUNNER_ID, SENTINEL,
+    native_grant_in_use, oauth_grant, organization, page, predating_served,
+    serving_organization_providers,
 };
 use super::{
     CREDENTIALS_FILE_VARIABLE, ScriptedServer, assert_no_secret_output,
@@ -952,10 +953,16 @@ impl Deployment {
         requests
     }
 
-    /// The requests the deployment saw before the member's grants read in `acme`, which must
-    /// end them.
+    /// The requests the deployment saw before the member's grants read and any served-provider
+    /// read in `acme`.
     fn connection_requests(self) -> Vec<String> {
         let mut requests = self.requests();
+        if requests
+            .last()
+            .is_some_and(|request| request.starts_with(READ_SERVED))
+        {
+            requests.pop();
+        }
         let grants = requests.split_off(
             requests
                 .len()
@@ -984,9 +991,20 @@ fn grants_read(grants: Vec<u8>) -> [Vec<u8>; 2] {
     [organization(), grants]
 }
 
+/// The same read for a GitHub requirement, on a deployment that predates the served read.
+fn github_grants_read(grants: Vec<u8>) -> [Vec<u8>; 3] {
+    let [organization, grants] = grants_read(grants);
+    [organization, grants, predating_served()]
+}
+
 /// `responses`, then the answers to a grants read of a member who holds none.
 fn with_no_grants(mut responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     responses.extend(grants_read(page(&[], None)));
+    responses
+}
+
+fn with_no_grants_for_github(mut responses: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    responses.extend(github_grants_read(page(&[], None)));
     responses
 }
 
@@ -1465,8 +1483,10 @@ fn workflow_doctor_reports_github_installations() {
         ),
     ] {
         let tree = github_tree();
-        let deployment =
-            Deployment::signed_in(with_no_grants(vec![connection_page(&installations, None)]));
+        let deployment = Deployment::signed_in(with_no_grants_for_github(vec![connection_page(
+            &installations,
+            None,
+        )]));
 
         let output = deployment.doctor(&tree, true);
 
@@ -1501,7 +1521,7 @@ fn workflow_doctor_reports_github_installations() {
 #[test]
 fn workflow_doctor_reports_a_refused_github_read_as_not_permitted() {
     let tree = github_tree();
-    let deployment = Deployment::signed_in(with_no_grants(vec![forbidden()]));
+    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![forbidden()]));
 
     let output = deployment.doctor(&tree, true);
 
@@ -1515,6 +1535,80 @@ fn workflow_doctor_reports_a_refused_github_read_as_not_permitted() {
     let requests = deployment.connection_requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(requests[0].starts_with(GITHUB_LIST), "{}", requests[0]);
+}
+
+#[test]
+fn workflow_doctor_matches_github_grants_to_the_organizations_row() {
+    let tree = github_tree();
+    for (replaces, grant_organization) in
+        [(true, None), (true, Some(ORGANIZATION_ID)), (false, None)]
+    {
+        let mut github = oauth_grant(OAUTH_GRANT_ID, "github", "active");
+        if let Some(organization) = grant_organization {
+            github["organizationId"] = json!(organization);
+        }
+        let served = if replaces {
+            serving_organization_providers(&[("github", ORGANIZATION_ID)])
+        } else {
+            json_http_response(
+                "200 OK",
+                json!({"items": [{"provider": "github", "kind": "oauth"}]}),
+            )
+        };
+        let deployment = Deployment::signed_in(
+            [
+                vec![connection_page(&[], None), connection_page(&[], None)],
+                grants_read(page(&[github, claude_code_grant(None)], None)).to_vec(),
+                vec![served],
+            ]
+            .concat(),
+        );
+
+        let output = deployment.doctor_on(&tree, true, RUNNER_ID);
+        let report = json_report(&output);
+        let github = requirement(&report, "github");
+        assert_eq!(github["cloud"], "missing");
+        if replaces && grant_organization.is_none() {
+            assert_eq!(output.status.code(), Some(1), "{report}");
+            assert_judged(
+                &report,
+                "github",
+                "missing",
+                "credential_not_connected",
+                None,
+            );
+            assert_eq!(github["credential"]["credentials"], json!([]));
+            assert!(
+                next_action(github).contains("useful account credential connect github --org acme"),
+                "{github}"
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{report}");
+            assert_judged(
+                &report,
+                "github",
+                "met",
+                "credential_usable",
+                Some("credential"),
+            );
+            assert_eq!(
+                held(&report, "github")
+                    .get("organizationId")
+                    .and_then(Value::as_str),
+                grant_organization
+            );
+        }
+        assert_read_paths(
+            deployment,
+            &[
+                GITHUB_LIST,
+                AUTHORIZATIONS_READ,
+                READ_ACME,
+                LIST_FIRST_PAGE,
+                READ_SERVED,
+            ],
+        );
+    }
 }
 
 // SC-CREDREADY-2
@@ -1675,7 +1769,7 @@ fn workflow_doctor_takes_the_repository_provider_from_the_project() {
         git.path().join("invoked").exists(),
         "the fake Git should have run"
     );
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
         project(Some(github_repository("active"))),
         connection_page(&[github_installation("active")], None),
     ]));
@@ -1726,7 +1820,7 @@ fn workflow_doctor_reports_an_unavailable_project_repository() {
     ] {
         let tree = claude_code_tree();
         let git = recording_gitlab_git();
-        let deployment = Deployment::signed_in(with_no_grants(vec![
+        let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
             project(Some(github_repository("unavailable"))),
             installations,
         ]));
@@ -1911,7 +2005,7 @@ fn grants_tree_reads(grants: Vec<u8>, named_runner: bool) -> Vec<Vec<u8>> {
     if named_runner {
         responses.push(connection_page(&[], None));
     }
-    responses.extend(grants_read(grants));
+    responses.extend(github_grants_read(grants));
     responses
 }
 
@@ -1923,7 +2017,7 @@ fn assert_grants_tree_requests(deployment: Deployment, runners: &[Option<&str>])
         if runner.is_some() {
             expected.push(AUTHORIZATIONS_READ.to_owned());
         }
-        expected.extend([READ_ACME.to_owned(), LIST_FIRST_PAGE.to_owned()]);
+        expected.extend([READ_ACME, LIST_FIRST_PAGE, READ_SERVED].map(str::to_owned));
     }
     assert_eq!(requests.len(), expected.len(), "{requests:?}");
     for (request, expected) in requests.iter().zip(expected) {
@@ -2034,8 +2128,13 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
 #[test]
 fn workflow_doctor_keeps_the_coding_agent_grants_of_the_organization_in_effect() {
     let tree = grants_tree();
-    let deployment =
-        Deployment::signed_in([grants_tree_connections(), vec![held_grants()]].concat());
+    let deployment = Deployment::signed_in(
+        [
+            grants_tree_connections(),
+            vec![held_grants(), predating_served()],
+        ]
+        .concat(),
+    );
 
     let output = deployment.run_doctor(
         &deployment.server.api_url,
@@ -2054,8 +2153,9 @@ fn workflow_doctor_keeps_the_coding_agent_grants_of_the_organization_in_effect()
     );
     // An organization named by ID is not read before the grants.
     let requests = deployment.requests();
-    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests.len(), 4, "{requests:?}");
     assert!(requests[2].starts_with(LIST_FIRST_PAGE), "{}", requests[2]);
+    assert!(requests[3].starts_with(READ_SERVED), "{}", requests[3]);
 }
 
 #[test]
@@ -3494,7 +3594,7 @@ fn authorization_reads(authorizations: Vec<u8>) -> Vec<Vec<u8>> {
             connection_page(&[github_installation("active")], None),
             authorizations,
         ],
-        grants_read(page(&[claude_code_grant(None)], None)).to_vec(),
+        github_grants_read(page(&[claude_code_grant(None)], None)).to_vec(),
     ]
     .concat()
 }
@@ -3517,15 +3617,16 @@ impl Deployment {
 }
 
 /// Asserts that the requests of one doctor of `claude_code_tree()` read the project, the GitHub
-/// installations, the connection authorizations and the member's grants, in that order.
+/// installations, the connection authorizations, the member's grants and the served providers.
 fn assert_authorization_requests(requests: &[String]) {
-    assert_eq!(requests.len(), 5, "{requests:?}");
+    assert_eq!(requests.len(), 6, "{requests:?}");
     for (request, expected) in requests.iter().zip([
         PROJECT_READ,
         GITHUB_LIST,
         AUTHORIZATIONS_READ,
         READ_ACME,
         LIST_FIRST_PAGE,
+        READ_SERVED,
     ]) {
         assert!(request.starts_with(expected), "{request}");
     }
@@ -3602,7 +3703,7 @@ fn workflow_doctor_on_a_runner_shows_github_integration_authorizations() {
     // Without a project, the human report still shows the runner's installation account.
     let mut authorization = github_authorization("all");
     authorization["integrationAccount"] = json!("acme\nother");
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
         connection_page(&[github_installation("active")], None),
         connection_page(&[authorization], None),
     ]));
@@ -4131,7 +4232,7 @@ fn workflow_doctor_classifies_mixed_connection_lists_by_precedence() {
 fn workflow_doctor_classifies_a_missing_connection_with_an_unavailable_repository() {
     let tree = claude_code_tree();
     let git = recording_gitlab_git();
-    let deployment = Deployment::signed_in(with_no_grants(vec![
+    let deployment = Deployment::signed_in(with_no_grants_for_github(vec![
         project(Some(github_repository("unavailable"))),
         connection_page(&[], None),
     ]));

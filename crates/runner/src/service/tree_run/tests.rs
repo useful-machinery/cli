@@ -29,11 +29,13 @@ use crate::service::assignment::test_support::{
     assert_no_runner_git_wiring, cleanup_failed, ended_assignment_reports, enqueue_transitions,
     finished_assignment_reports, finished_reports, keep_agent_logins_in, prepare_continued,
     prepare_offered, queued_assignment_reports, settled_observations, start_offered,
-    start_offered_with, wait_for_assignment_reports, wait_for_assignment_settled, wait_for_reports,
+    start_offered_with, use_fixture_sleeper, wait_for_assignment_reports,
+    wait_for_assignment_settled, wait_for_reports,
 };
 use crate::service::assignment::{
     AssignmentCancel, AssignmentManager, AssignmentObservation, AssignmentOffer,
     AssignmentRunControl, AssignmentRunWaitEvent, AssignmentTriggerDelivery, ExecutionReport,
+    RunEvent,
 };
 use crate::service::source::test_support::{fixture_credential, fixture_source_broker};
 use crate::service::source::{
@@ -7282,6 +7284,232 @@ fn reported_steps(reports: &[ExecutionReport]) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn settled_tree_steps_record_the_engine_intervals_once() {
+    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
+    let mut fixture = fixture_recording(
+        TREE_DIGEST,
+        "running",
+        "null",
+        &[("TREE_TEST_RESUMES", "continue")],
+        Some(recorder),
+    );
+    use_fixture_sleeper(&mut fixture.manager);
+    let started = "2026-07-23T00:00:05Z";
+    let settled = "2026-07-23T00:00:15Z";
+    let timed_step = |id, state, started, settled| json!({ "id": id, "state": state, "startedAt": started, "settledAt": settled });
+    let state = json!({
+        "schemaVersion": 1,
+        "currentAttemptNumber": 1,
+        "attempts": [{
+            "attemptNumber": 1,
+            "progress": {
+                "steps": [
+                    timed_step("design", "succeeded", started, settled),
+                    timed_step("earlier", "succeeded", "2026-07-22T00:00:00Z", "2026-07-22T00:00:10Z"),
+                    timed_step("invalid", "failed", "invalid", settled),
+                    timed_step("badEnd", "failed", started, "invalid"),
+                    { "id": "inherited", "state": "inherited", "settledAt": settled },
+                ],
+                "invocations": [
+                    { "stepId": "design", "nodeRole": "step", "startedAt": started, "finishedAt": "2026-07-23T00:00:07Z" },
+                    { "stepId": "design", "nodeRole": "step", "startedAt": "2026-07-23T00:00:08Z", "finishedAt": "2026-07-23T00:00:11Z" },
+                    { "stepId": "design", "nodeRole": "step", "startedAt": "2026-07-23T00:00:12Z" },
+                    { "stepId": "design", "nodeRole": "finalizer", "startedAt": started, "finishedAt": settled },
+                ],
+            },
+            "finalization": {
+                "finalizers": [timed_step("cleanup", "cancelled", "2026-07-23T00:00:15Z", "2026-07-23T00:00:16Z")],
+            },
+        }],
+    });
+    stage(
+        &fixture.log,
+        "create",
+        "",
+        "state.json",
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    stage_child_run(
+        &fixture.log,
+        "create",
+        "children/design/000002/000001",
+        &[(
+            3,
+            vec![timed_step(
+                "review",
+                "failed",
+                started,
+                "2026-07-23T00:00:07Z",
+            )],
+        )],
+    );
+    fs::write(fixture.log.join("proceed"), b"").unwrap();
+    let reports = execute(&mut fixture).await;
+    assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+
+    let run = capture.event("runner.run");
+    let events = capture
+        .events()
+        .into_iter()
+        .filter(|event| event["event.name"] == "runner.tree_step")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 3, "{events:?}");
+    for event in &events {
+        assert_eq!(event["um.run.id"], fixture.offer.run_id);
+        assert_eq!(event["um.assignment.id"], fixture.offer.assignment_id);
+        assert_eq!(event["um.attempt.id"], fixture.offer.attempt_id);
+        assert_eq!(event["parent_span_id"], run["span_id"]);
+    }
+    let event_for = |step| {
+        events
+            .iter()
+            .find(|event| event["um.step.id"] == step)
+            .unwrap()
+    };
+    let design = event_for("design");
+    assert_eq!(design["um.step.role"], "ordinary");
+    assert_eq!(design["um.tree.run_depth"], 0);
+    assert!(!design.contains_key("um.tree.run_path"));
+    assert_eq!(design["um.tree.run_attempt"], 1);
+    assert_eq!(design["um.outcome"], "success");
+    assert_eq!(design["duration_ms"], 10_000);
+    assert_eq!(design["um.tree_step.invocation_ms"], 5_000);
+    assert_eq!(design["um.tree_step.invocation_count"], 2);
+
+    let review = event_for("review");
+    assert_eq!(review["um.step.role"], "ordinary");
+    assert_eq!(review["um.tree.run_depth"], 1);
+    assert_eq!(review["um.tree.run_path"], "design[2].1");
+    assert_eq!(review["um.tree.run_attempt"], 3);
+    assert_eq!(review["um.outcome"], "failure");
+    assert_eq!(review["error.type"], "tree_step_failed");
+    assert_eq!(review["duration_ms"], 2_000);
+
+    let cleanup = event_for("cleanup");
+    assert_eq!(cleanup["um.step.role"], "finalizer");
+    assert_eq!(cleanup["um.tree.run_depth"], 0);
+    assert!(!cleanup.contains_key("um.tree.run_path"));
+    assert_eq!(cleanup["um.tree.run_attempt"], 1);
+    assert_eq!(cleanup["um.outcome"], "cancelled");
+    assert_eq!(cleanup["duration_ms"], 1_000);
+    assert!(!cleanup.contains_key("um.tree_step.invocation_ms"));
+    assert!(!cleanup.contains_key("um.tree_step.invocation_count"));
+}
+
+#[tokio::test]
+async fn tree_records_carry_the_workflow_name_and_the_first_live_root_step_wait() {
+    const NAMED_TREE: &[TreeFile] = &[TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: latencyFixture
+steps:
+  build: {kind: cmd, command: {argv: ['true']}}
+  review: {kind: cmd, dependsOn: [build], command: {argv: ['true']}}
+"#,
+        executable: false,
+    }];
+    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
+    let mut fixture = fixture_sourced(
+        TREE_DIGEST,
+        "running",
+        "null",
+        &[("TREE_TEST_RESUMES", "continue")],
+        Some(recorder),
+        tuned(super::command::SHORT_COMMAND_BOUND),
+        fixture_source_broker,
+        NAMED_TREE,
+    );
+    use_fixture_sleeper(&mut fixture.manager);
+    stage_state(
+        &fixture.log,
+        "create",
+        "",
+        &[(
+            1,
+            vec![
+                json!({ "id": "design", "state": "running", "startedAt": "2026-07-23T00:00:05Z" }),
+                json!({ "id": "earlier", "state": "succeeded", "startedAt": "2026-07-22T00:00:00Z", "settledAt": "2026-07-22T00:00:01Z" }),
+            ],
+        )],
+    );
+    stage_child_run(
+        &fixture.log,
+        "create",
+        "children/design/000001",
+        &[(
+            1,
+            vec![
+                json!({ "id": "review", "state": "succeeded", "startedAt": "2026-07-23T00:00:02Z", "settledAt": "2026-07-23T00:00:04Z" }),
+            ],
+        )],
+    );
+    stage_state(
+        &fixture.log,
+        "landed",
+        "",
+        &[(
+            2,
+            vec![
+                json!({ "id": "build", "state": "succeeded", "startedAt": "2026-07-23T00:00:08Z", "settledAt": "2026-07-23T00:00:09Z" }),
+            ],
+        )],
+    );
+
+    assert_eq!(
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
+    );
+    let (_, private) = accepted_roots(&fixture.manager);
+    let layout = super::TreeLayout::under(&private);
+    let workflow_name = useful_execution::validate_workflow_tree(&layout.tree)
+        .unwrap()
+        .name
+        .unwrap();
+    let definition = fs::read_dir(layout.home.join("workflows"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("definition.json");
+    fs::write(&definition, json!({ "name": workflow_name }).to_string()).unwrap();
+
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    wait_for_reports(&mut fixture.manager, |reports| {
+        reported_steps(reports).contains(&observed(json!([]), 1, "design", "running"))
+    })
+    .await;
+    fs::write(&definition, b"{\"name\":\"changed\"}").unwrap();
+    fs::write(fixture.log.join("proceed"), b"").unwrap();
+    let reports = finished_reports(&mut fixture.manager).await;
+    assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+
+    let execution = capture.event("runner.run.execution");
+    assert_eq!(execution["um.tree.first_step_wait_ms"], 5_000);
+    assert_eq!(execution["um.workflow.name"], workflow_name);
+    assert_eq!(
+        capture.event("runner.run")["um.workflow.name"],
+        workflow_name
+    );
+    assert_eq!(
+        capture.event("runner.run.teardown")["um.workflow.name"],
+        workflow_name
+    );
+    let mut tree_steps = Vec::new();
+    for event in capture.events() {
+        if event["event.name"] != "runner.run.execution" {
+            assert!(!event.contains_key("um.tree.first_step_wait_ms"));
+        }
+        if event["event.name"] == "runner.tree_step" {
+            assert_eq!(event["um.workflow.name"], workflow_name);
+            tree_steps.push(event["um.step.id"].as_str().unwrap().to_owned());
+        }
+    }
+    tree_steps.sort();
+    assert_eq!(tree_steps, ["build", "review"]);
+}
+
+#[tokio::test]
 async fn first_progress_reports_the_steps_of_the_run_and_its_child_runs() {
     let mut fixture = fixture_with(
         TREE_DIGEST,
@@ -8290,7 +8518,8 @@ async fn refused_steps_only_report_is_offered_again_and_the_run_goes_on() {
         fs::write(adopted.log.join("proceed"), b"").unwrap();
     };
     let offer = |report| sink.offer(report);
-    let driving = run.drive(&offer);
+    let run_event = RunEvent::default();
+    let driving = run.drive(&run_event, &offer);
     tokio::pin!(driving);
     let end = tokio::select! {
         end = &mut driving => panic!("the run ended before its step was queued: {end:#?}"),
@@ -8320,7 +8549,10 @@ async fn refused_flush_leaves_the_result_and_a_refused_root_report_ends_the_atte
     let failed = adopted_failure(&[]);
     let run = adopt_run(&failed, &[], "").unwrap();
     let sink = StepRefusingSink::new();
-    let end = run.drive(&|report| sink.offer(report)).await.unwrap();
+    let end = run
+        .drive(&RunEvent::default(), &|report| sink.offer(report))
+        .await
+        .unwrap();
     assert!(matches!(
         end.conclusion(),
         TreeConclusion::Terminal {
@@ -8335,7 +8567,7 @@ async fn refused_flush_leaves_the_result_and_a_refused_root_report_ends_the_atte
 
     let running = adopted(record("running", None, 1, json!(["build"])), None);
     let run = adopt_run(&running, &[], "continue").unwrap();
-    let end = run.drive(&|_| false).await;
+    let end = run.drive(&RunEvent::default(), &|_| false).await;
     assert_eq!(end.err(), Some(super::DriveFailure::ReportUnqueued));
     assert_eq!(resumes(&running.log), 0);
 }
@@ -8478,7 +8710,7 @@ async fn drive_adopted(
     let run = adopt_run(adopted, steps, resumes).unwrap();
     let reports = Mutex::new(Vec::new());
     let end = run
-        .drive(&|report| {
+        .drive(&RunEvent::default(), &|report| {
             let ExecutionReport::TreeProgress {
                 progress_sequence,
                 progress,
@@ -8666,7 +8898,7 @@ async fn an_adopted_run_publishes_the_earlier_homes_run_directory_and_its_own_lo
         }
     );
 
-    let end = run.drive(&|_| true).await.unwrap();
+    let end = run.drive(&RunEvent::default(), &|_| true).await.unwrap();
     succeeded_with(&end, "landed");
     assert!(adopted.run.starts_with(&adopted.first));
     assert_eq!(
@@ -9344,7 +9576,7 @@ async fn refused_first_resume_reports_the_adopted_steps_before_its_result() {
     .unwrap();
     let reports = Mutex::new(Vec::new());
     let end = run
-        .drive(&|report| {
+        .drive(&RunEvent::default(), &|report| {
             reports.lock().unwrap().push(report);
             true
         })
@@ -9371,7 +9603,7 @@ async fn refused_first_resume_reports_the_adopted_steps_before_its_result() {
 async fn first_resume_that_starts_no_attempt_is_not_reported_as_the_adopted_record_reads() {
     let adopted = adopted(record("exited", Some("landed"), 1, json!([])), None);
     let run = adopt_run(&adopted, &["build"], "held").unwrap();
-    let end = run.drive(&|_| true).await;
+    let end = run.drive(&RunEvent::default(), &|_| true).await;
 
     assert_eq!(resumes(&adopted.log), 1);
     assert_eq!(
@@ -9397,7 +9629,8 @@ async fn cancel_unstarted_resume(adopted: &Adopted, reason: CancellationReason) 
         }
         assert!(run.cancellation().source().request_cancellation(reason));
     };
-    let (end, ()) = tokio::join!(run.drive(&|_| true), cancel);
+    let run_event = RunEvent::default();
+    let (end, ()) = tokio::join!(run.drive(&run_event, &|_| true), cancel);
     end.unwrap()
 }
 
@@ -9488,7 +9721,7 @@ async fn adopted_run_cancelled_before_its_drive_applies_no_delivery_and_resumes_
         assert!(run.cancellation().source().request_cancellation(reason));
         let reports = Mutex::new(Vec::new());
         let end = run
-            .drive(&|report| {
+            .drive(&RunEvent::default(), &|report| {
                 reports.lock().unwrap().push(report);
                 true
             })
@@ -9516,7 +9749,7 @@ async fn adopted_run_cancelled_before_its_drive_applies_no_delivery_and_resumes_
             .source()
             .request_cancellation(CancellationReason::UserRequest)
     );
-    let end = run.drive(&|_| true).await.unwrap();
+    let end = run.drive(&RunEvent::default(), &|_| true).await.unwrap();
 
     assert_eq!(resumes(&waiting.log), 0);
     cancel_arguments(&waiting.log);
@@ -9536,7 +9769,7 @@ async fn adopted_run_cancelled_before_its_drive_applies_no_delivery_and_resumes_
             .source()
             .request_cancellation(CancellationReason::RunnerShutdown)
     );
-    let end = run.drive(&|_| true).await.unwrap();
+    let end = run.drive(&RunEvent::default(), &|_| true).await.unwrap();
 
     assert_eq!(resumes(&left.log), 0);
     assert!(!left.log.join("cancel.args").exists());
@@ -9584,7 +9817,8 @@ async fn adopted_run_cancelled_while_a_pending_delivery_is_applied_resumes_nothi
         hang
     };
     let (end, hang) = crate::service::test_support::with_watchdog(async {
-        tokio::join!(run.drive(&report), cancel)
+        let run_event = RunEvent::default();
+        tokio::join!(run.drive(&run_event, &report), cancel)
     })
     .await
     .expect("the hanging event was not abandoned");
@@ -9779,7 +10013,7 @@ async fn drive_adopted_with(
     let run = adopt_run_with(adopted, steps, "continue", event, pending).unwrap();
     let reports = Mutex::new(Vec::new());
     let end = run
-        .drive(&|report| {
+        .drive(&RunEvent::default(), &|report| {
             reports.lock().unwrap().push(report);
             true
         })
@@ -10687,13 +10921,14 @@ async fn hanging_event_is_abandoned_with_its_group_once_its_bound_passes() {
     )
     .unwrap();
     let reports = Mutex::new(Vec::new());
-    let end = crate::service::test_support::with_watchdog(run.drive(&|report| {
-        reports.lock().unwrap().push(report);
-        true
-    }))
-    .await
-    .expect("the hanging event was not abandoned at its bound")
-    .unwrap();
+    let end =
+        crate::service::test_support::with_watchdog(run.drive(&RunEvent::default(), &|report| {
+            reports.lock().unwrap().push(report);
+            true
+        }))
+        .await
+        .expect("the hanging event was not abandoned at its bound")
+        .unwrap();
 
     assert!(
         ended(hanging_event(&waiting.log).await).await,
@@ -10774,7 +11009,7 @@ async fn run_log_stops_growing_at_its_cap_with_one_truncation_line() {
         &[delivery("wtd_01k0z6r1w8f4jy2m7q9v3x5abt")],
     )
     .unwrap();
-    let end = run.drive(&|_| true).await.unwrap();
+    let end = run.drive(&RunEvent::default(), &|_| true).await.unwrap();
     succeeded_with(&end, "landed");
 
     let log = fs::read(waiting.private.join("tree-run.log")).unwrap();

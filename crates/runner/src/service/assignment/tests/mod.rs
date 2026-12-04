@@ -3589,6 +3589,51 @@ async fn a_declined_offer_writes_one_rejected_run() {
     assert_eq!(run_spans[0].status, opentelemetry::trace::Status::Unset);
 }
 
+#[tokio::test]
+async fn records_assignment_ordinals_and_host_uptime_on_runs_and_phases() {
+    let workflow =
+        "schemaVersion: 1\nsteps:\n  check:\n    kind: cmd\n    command:\n      argv: [\"true\"]\n";
+    let (_temporary, mut manager) = manager_fixture(workflow);
+    let (recorder, capture) = crate::telemetry::test_recorder("rbt_fixture");
+    manager.recorder = Some(recorder);
+
+    let offers = [offer("bg"), offer("bh")];
+    for (offered, release_suffix) in offers.iter().zip(["br", "bs"]) {
+        offer_then_prepare(&mut manager, offered).await;
+        manager
+            .handle_release(release_for(
+                offered,
+                release_suffix,
+                "stale_or_invalid_acceptance",
+            ))
+            .unwrap();
+        settle_cleanup(&mut manager).await;
+    }
+
+    let runs = captured_events(&capture, "runner.run");
+    let phases = captured_events(&capture, "runner.run.checkout");
+    assert_eq!(runs.len(), offers.len());
+    assert_eq!(phases.len(), offers.len());
+    let pairs = runs.iter().zip(&phases).zip(offers);
+    for (ordinal, ((run, phase), offered)) in (1..).zip(pairs) {
+        for event in [run, phase] {
+            assert_eq!(event["um.assignment.id"], offered.assignment_id);
+            assert_eq!(event["um.runner.assignment_ordinal"], ordinal);
+        }
+        assert_eq!(phase["parent_span_id"], run["span_id"]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            phase["um.host.uptime_ms"].as_u64().unwrap(),
+            run["um.host.uptime_ms"].as_u64().unwrap(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        runs[1]["um.host.uptime_ms"].as_u64().unwrap()
+            >= runs[0]["um.host.uptime_ms"].as_u64().unwrap()
+    );
+}
+
 fn captured_events(
     capture: &crate::telemetry::TestCapture,
     name: &str,

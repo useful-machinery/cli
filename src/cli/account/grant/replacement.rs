@@ -16,8 +16,8 @@ use useful_support::RunnerCredentialState;
 use super::projection;
 
 /// The member's grants of the provider `provider` names, of `kind`, that keep `create` from a new
-/// sign-in: those that are `active` or `needs_attention`, and for a native provider those of
-/// the organization `organization_id` names. A revoked grant is not held.
+/// sign-in: those that are `active` or `needs_attention` at the OAuth provider's row, or for a
+/// native provider in the named organization if any. A revoked grant is not held.
 pub(super) fn held(
     api: &MemberGrantApi,
     provider: &str,
@@ -37,12 +37,16 @@ pub(super) fn held(
         .collect())
 }
 
-/// Whether `grant` is one the member holds of the provider `provider` names: `active` or
-/// `needs_attention`, and for `organization_id` when that is named. A revoked grant is not
-/// held.
+/// Whether `grant` is held for the provider `provider` names. An OAuth grant belongs to exactly
+/// one row. A native grant is narrowed by organization only when `organization_id` is given.
 pub(super) fn holds(grant: &MemberGrant, provider: &str, organization_id: Option<&str>) -> bool {
+    let matches_organization = if grant.kind == MemberGrantKind::ProviderCredentialKindOAuth {
+        grant.organization_id.as_deref() == organization_id
+    } else {
+        organization_id.is_none_or(|id| grant.organization_id.as_deref() == Some(id))
+    };
     grant.provider == provider
-        && organization_id.is_none_or(|id| grant.organization_id.as_deref() == Some(id))
+        && matches_organization
         && matches!(
             grant.state,
             MemberGrantState::CredentialStateActive

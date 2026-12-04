@@ -12,9 +12,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use useful_runner_protocol::{TreeStepObservation, TreeStepRunElement, TreeStepState};
 use useful_support::is_identifier;
 
@@ -22,6 +24,7 @@ use super::records::read_json;
 use crate::control_protocol::{
     LiveStepState, MAXIMUM_RUNNING_STEPS, OpenWord, OverviewRunElement, OverviewRunningStep,
 };
+use crate::telemetry::Outcome;
 
 /// The deepest child run reported: the wire's `run` holds at most 16 levels.
 const MAXIMUM_DEPTH: usize = 16;
@@ -61,14 +64,62 @@ pub(super) fn key(observation: &TreeStepObservation) -> StepKey {
     )
 }
 
-/// One run directory's steps as its `state.json` last read: `(attempt, step, state)`.
-type RunSteps = Vec<(u64, String, TreeStepState)>;
+/// An ordinary step as its run directory's `state.json` last read.
+struct ObservedStep {
+    attempt: u64,
+    id: String,
+    state: TreeStepState,
+    started: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum StepRole {
+    Ordinary,
+    Finalizer,
+}
+
+impl StepRole {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::Finalizer => "finalizer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct InvocationTotals {
+    pub(super) elapsed: Duration,
+    pub(super) count: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct SettledStep {
+    pub(super) attempt: u64,
+    pub(super) id: String,
+    pub(super) role: StepRole,
+    pub(super) outcome: Outcome,
+    pub(super) started: SystemTime,
+    pub(super) settled: SystemTime,
+    pub(super) invocations: InvocationTotals,
+}
+
+pub(super) struct SettledRun {
+    pub(super) path: Vec<TreeStepRunElement>,
+    pub(super) steps: Vec<SettledStep>,
+}
+
+#[derive(Default)]
+struct ParsedSteps {
+    observations: Vec<ObservedStep>,
+    settled: Vec<SettledStep>,
+}
 
 /// A parsed `state.json`, kept while its size and modification time are unchanged.
 struct Parsed {
     length: u64,
     modified: SystemTime,
-    steps: RunSteps,
+    steps: ParsedSteps,
 }
 
 /// Scans a run directory tree, re-parsing a run's `state.json` only when its size or
@@ -76,6 +127,7 @@ struct Parsed {
 #[derive(Default)]
 pub(super) struct StepReader {
     parsed: HashMap<PathBuf, Parsed>,
+    settled: Vec<SettledRun>,
 }
 
 impl StepReader {
@@ -84,8 +136,25 @@ impl StepReader {
     pub(super) fn scan(&mut self, directory: &Path) -> Vec<TreeStepObservation> {
         let mut previous = std::mem::take(&mut self.parsed);
         let mut observations = Vec::new();
+        self.settled.clear();
         self.walk(&mut previous, directory, &[], &mut observations);
         observations
+    }
+
+    /// Steps with complete intervals from the latest scan, including finalizers.
+    pub(super) fn take_settled(&mut self) -> Vec<SettledRun> {
+        std::mem::take(&mut self.settled)
+    }
+
+    /// The time to the earliest ordinary root step starting at or after `drive_start`.
+    pub(super) fn first_step_wait(&self, root: &Path, drive_start: SystemTime) -> Option<Duration> {
+        self.parsed
+            .get(root)?
+            .steps
+            .observations
+            .iter()
+            .filter_map(|step| step.started?.duration_since(drive_start).ok())
+            .min()
     }
 
     fn walk(
@@ -95,14 +164,20 @@ impl StepReader {
         run: &[TreeStepRunElement],
         observations: &mut Vec<TreeStepObservation>,
     ) {
-        observations.extend(self.read(previous, directory).into_iter().map(
-            |(run_attempt, step, state)| TreeStepObservation {
+        if let Some(parsed) = Self::read(&mut self.parsed, previous, directory) {
+            observations.extend(parsed.observations.iter().map(|step| TreeStepObservation {
                 run: run.to_vec(),
-                run_attempt,
-                step,
-                state,
-            },
-        ));
+                run_attempt: step.attempt,
+                step: step.id.clone(),
+                state: step.state,
+            }));
+            if !parsed.settled.is_empty() {
+                self.settled.push(SettledRun {
+                    path: run.to_vec(),
+                    steps: parsed.settled.clone(),
+                });
+            }
+        }
         if run.len() == MAXIMUM_DEPTH {
             return;
         }
@@ -126,41 +201,36 @@ impl StepReader {
     /// run can replace the file, so a symbolic link is not followed, a FIFO is not waited
     /// on and a record over the engine's bound is not read. One that could not be read is
     /// not kept, so the next scan reads it again.
-    fn read(&mut self, previous: &mut HashMap<PathBuf, Parsed>, directory: &Path) -> RunSteps {
+    fn read<'a>(
+        current: &'a mut HashMap<PathBuf, Parsed>,
+        previous: &mut HashMap<PathBuf, Parsed>,
+        directory: &Path,
+    ) -> Option<&'a ParsedSteps> {
         let path = directory.join(STATE_FILE);
-        let Some((length, modified)) = fs::symlink_metadata(&path)
+        let (length, modified) = fs::symlink_metadata(&path)
             .ok()
             .filter(fs::Metadata::is_file)
-            .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)))
-        else {
-            return Vec::new();
-        };
-        let steps = match previous.remove(directory) {
-            Some(parsed) if parsed.length == length && parsed.modified == modified => parsed.steps,
-            _ => match useful_execution::read_durable_record(directory, STATE_FILE) {
-                Ok(bytes) => parse(&bytes),
-                Err(_) => return Vec::new(),
-            },
-        };
-        self.parsed.insert(
-            directory.to_owned(),
-            Parsed {
+            .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)))?;
+        let parsed = match previous.remove(directory) {
+            Some(parsed) if parsed.length == length && parsed.modified == modified => parsed,
+            _ => Parsed {
                 length,
                 modified,
-                steps: steps.clone(),
+                steps: parse(&useful_execution::read_durable_record(directory, STATE_FILE).ok()?),
             },
-        );
-        steps
+        };
+        let entry = current.entry(directory.to_owned()).insert_entry(parsed);
+        Some(&entry.into_mut().steps)
     }
 }
 
-/// The steps of each attempt in `bytes`, each `(attempt, step)` once.
-fn parse(bytes: &[u8]) -> RunSteps {
+/// The steps of each attempt in `bytes`, each `(attempt, role, step)` once.
+fn parse(bytes: &[u8]) -> ParsedSteps {
     let Ok(state) = serde_json::from_slice::<Value>(bytes) else {
-        return Vec::new();
+        return ParsedSteps::default();
     };
     let mut seen = HashSet::new();
-    let mut steps = Vec::new();
+    let mut parsed = ParsedSteps::default();
     for attempt in state["attempts"].as_array().into_iter().flatten() {
         let Some(number) = attempt["attemptNumber"]
             .as_u64()
@@ -168,26 +238,89 @@ fn parse(bytes: &[u8]) -> RunSteps {
         else {
             continue;
         };
-        for step in attempt["progress"]["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let Some(id) = step["id"].as_str().filter(|id| is_identifier(id)) else {
-                continue;
-            };
-            let Some(state) = step["state"]
-                .as_str()
-                .and_then(|name| STATES.into_iter().find(|state| state.as_str() == name))
-            else {
-                continue;
-            };
-            if seen.insert((number, id)) {
-                steps.push((number, id.to_owned(), state));
+        let invocations = invocation_totals(&attempt["progress"]["invocations"]);
+        for (role, nodes) in [
+            (StepRole::Ordinary, &attempt["progress"]["steps"]),
+            (StepRole::Finalizer, &attempt["finalization"]["finalizers"]),
+        ] {
+            for node in nodes.as_array().into_iter().flatten() {
+                let Some(id) = node["id"].as_str().filter(|id| is_identifier(id)) else {
+                    continue;
+                };
+                let Some(state) = node["state"]
+                    .as_str()
+                    .and_then(|name| STATES.into_iter().find(|state| state.as_str() == name))
+                else {
+                    continue;
+                };
+                if !seen.insert((number, role, id)) {
+                    continue;
+                }
+                let started = parse_timestamp(&node["startedAt"]);
+                if role == StepRole::Ordinary {
+                    parsed.observations.push(ObservedStep {
+                        attempt: number,
+                        id: id.to_owned(),
+                        state,
+                        started,
+                    });
+                }
+                let outcome = match state {
+                    TreeStepState::Succeeded => Outcome::Success,
+                    TreeStepState::Failed => Outcome::Failure,
+                    TreeStepState::Cancelled => Outcome::Cancelled,
+                    _ => continue,
+                };
+                if let (Some(started), Some(settled)) =
+                    (started, parse_timestamp(&node["settledAt"]))
+                {
+                    parsed.settled.push(SettledStep {
+                        attempt: number,
+                        id: id.to_owned(),
+                        role,
+                        outcome,
+                        started,
+                        settled,
+                        invocations: invocations.get(&(role, id)).copied().unwrap_or_default(),
+                    });
+                }
             }
         }
     }
-    steps
+    parsed
+}
+
+fn parse_timestamp(value: &Value) -> Option<SystemTime> {
+    let timestamp = value
+        .as_str()
+        .filter(|timestamp| timestamp.ends_with('Z'))?;
+    OffsetDateTime::parse(timestamp, &Rfc3339)
+        .ok()
+        .map(Into::into)
+}
+
+fn invocation_totals(invocations: &Value) -> HashMap<(StepRole, &str), InvocationTotals> {
+    let mut totals = HashMap::<_, InvocationTotals>::new();
+    for invocation in invocations.as_array().into_iter().flatten() {
+        let role = match invocation["nodeRole"].as_str() {
+            Some("step") => StepRole::Ordinary,
+            Some("finalizer") => StepRole::Finalizer,
+            _ => continue,
+        };
+        let (Some(id), Some(started), Some(finished)) = (
+            invocation["stepId"].as_str(),
+            parse_timestamp(&invocation["startedAt"]),
+            parse_timestamp(&invocation["finishedAt"]),
+        ) else {
+            continue;
+        };
+        let total = totals.entry((role, id)).or_default();
+        total.elapsed = total
+            .elapsed
+            .saturating_add(finished.duration_since(started).unwrap_or_default());
+        total.count += 1;
+    }
+    totals
 }
 
 /// Whether the newest attempt has recorded a cancellation or begun finalization.

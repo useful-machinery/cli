@@ -38,7 +38,7 @@ enum ProviderCommand {
     Add(AddCommand),
     #[command(about = "Disable an OAuth provider")]
     Disable(ProviderTarget),
-    #[command(about = "Discover an OAuth issuer and propose a provider row")]
+    #[command(about = "Discover an OAuth issuer's provider row or proposal")]
     Discover(DiscoverCommand),
     #[command(about = "List the organization's OAuth providers")]
     List(ProviderOptions),

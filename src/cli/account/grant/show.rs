@@ -11,7 +11,9 @@ use useful_api::{
 };
 use useful_human_auth::Deployment;
 
-use super::{Found, GRANT_HELP, GrantArg, Options, Resolved, accounts, lookup, output};
+use super::{
+    CredentialSelection, Found, GRANT_HELP, GrantArg, Options, Resolved, accounts, lookup, output,
+};
 
 pub(super) const ABOUT: &str =
     "Show one of your credentials with its runners and uses, a token credential or a secret";
@@ -37,20 +39,24 @@ pub(super) struct Command {
     uses: Option<u16>,
 
     #[command(flatten)]
+    org: crate::cli::context::OrgArgs,
+
+    #[command(flatten)]
     options: Options,
 }
 
 impl Command {
     /// Reads the one grant `CREDENTIAL` names, and for an OAuth grant the newest tokens issued
-    /// from it, with no read of the providers the deployment serves; or, where a provider name
+    /// from it, scoped to the provider's row when an organization is named; or, where a provider name
     /// names no grant, the member's token of the token service it names, read once the served
     /// read names a token service. `--uses` is refused for a token credential, exit 2, once it is found.
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
         let grant = super::selected(self.grant.clone(), self.secret.clone())
             .context("choose a credential or --secret KEY")?;
+        let selection = CredentialSelection::new(&grant, &self.org)?;
         let json = self.options.json;
         let read = super::with_api(deployment, &self.options, |api| {
-            let found = lookup(api, &grant)?;
+            let found = lookup(api, selection.name, selection.organization.as_deref())?;
             let organizations = match &found {
                 Found::Grant(Resolved::Grant(grant)) => {
                     accounts::organization_slugs(api, grant.organization_id.as_deref())

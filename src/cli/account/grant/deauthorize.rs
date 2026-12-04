@@ -14,8 +14,9 @@ use super::confirmation::{
     TOKEN_DEAUTHORIZE,
 };
 use super::{
-    GRANT_HELP, GrantArg, Options, POOL_HELP, PoolSelection, PoolTarget, RUNNER_HELP, RunnerArgs,
-    Subject, output, replayed, runner_choice, state_then_act, subject_and_runner,
+    CredentialSelection, GRANT_HELP, GrantArg, Options, POOL_HELP, PoolSelection, PoolTarget,
+    RUNNER_HELP, RunnerArgs, Subject, output, replayed, runner_choice, state_then_act,
+    subject_and_runner,
 };
 
 pub(super) const ABOUT: &str = "End a runner or pool authorization for a credential";
@@ -80,11 +81,11 @@ impl Stated for Command {
 impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> crate::cli::CommandResult {
         let pool = PoolTarget::from_args(self.pool.as_ref(), self.personal_pool);
-        super::check_pool_org(&self.org, pool)?;
+        super::check_pool_org(&self.org, pool, self.grant.as_ref())?;
         if let Some(pool) = pool {
             return self.run_pool(deployment, pool);
         }
-        self.run_runner(deployment).map_err(Into::into)
+        self.run_runner(deployment)
     }
 
     fn run_pool(
@@ -229,9 +230,10 @@ impl Command {
         .map_err(Into::into)
     }
 
-    fn run_runner(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
+    fn run_runner(self, deployment: &Deployment) -> crate::cli::CommandResult {
         let grant = super::selected(self.grant.clone(), self.secret.clone())
             .context("choose a credential or --secret KEY")?;
+        let selection = CredentialSelection::new(&grant, &self.org)?;
         let options = &self.options;
         let runner = RunnerArgs {
             named: self.runner.as_deref(),
@@ -240,7 +242,7 @@ impl Command {
         let target = match subject_and_runner::<Self>(
             deployment,
             options,
-            &grant,
+            &selection,
             &runner,
             |subject| {
                 runner_choice::to_deauthorize(runner_choice::authorized(
@@ -275,6 +277,7 @@ impl Command {
             },
             |api_url, subject, ended, json| write(api_url, subject, runner_id, ended, json),
         )
+        .map_err(Into::into)
     }
 }
 

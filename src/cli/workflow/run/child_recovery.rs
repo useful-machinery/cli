@@ -760,20 +760,23 @@ pub(super) async fn rebuild_stage_workspace(
     else {
         return Ok(None);
     };
-    let Some((mut pending, tree)) =
-        open_recorded_replay_child(parent, admitted, &creator.child, output).await?
+    let Some((mut pending, mut child_admitted)) =
+        prepare_stage_workspace_rebuild(parent, admitted, &creator.child, cancellation, output)
+            .await?
     else {
         return Ok(None);
     };
-    let Some(from) = pending
-        .select_completed_child_replay()
-        .await
-        .map_err(Unprepared::Diagnosed)?
-    else {
-        return Ok(None);
-    };
-    let child_admitted =
-        admit_replay_child(&pending, admitted, &from, tree, cancellation, output).await?;
+    let mut ancestors = Vec::new();
+    for child in &creator.nested {
+        let Some((next, next_admitted)) =
+            prepare_stage_workspace_rebuild(&pending, &child_admitted, child, cancellation, output)
+                .await?
+        else {
+            return Ok(None);
+        };
+        ancestors.push(std::mem::replace(&mut pending, next));
+        child_admitted = next_admitted;
+    }
     let step = creator.step.clone();
     let cancellation = cancellation.clone();
     let (pending, rebuild) = blocking_operation(move || {
@@ -791,8 +794,34 @@ pub(super) async fn rebuild_stage_workspace(
     })?;
     let workspace = format!("{}/{}", creator.child.step, creator.step);
     let result = parent.record_stage_workspace_rebuild(creator, rebuild);
+    // A fallback replay can reopen these runs as soon as the result is recorded.
     drop(pending);
+    drop(ancestors);
     Ok(Some((workspace, result)))
+}
+
+async fn prepare_stage_workspace_rebuild(
+    parent: &PendingLocalContinuation,
+    admitted: &AdmittedWorkflow,
+    child: &ChildRunDirectory,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<Option<(Box<PendingLocalContinuation>, AdmittedWorkflow)>, Unprepared> {
+    let Some((mut pending, tree)) =
+        open_recorded_replay_child(parent, admitted, child, output).await?
+    else {
+        return Ok(None);
+    };
+    let Some(from) = pending
+        .select_completed_child_replay()
+        .await
+        .map_err(Unprepared::Diagnosed)?
+    else {
+        return Ok(None);
+    };
+    let child_admitted =
+        admit_replay_child(&pending, admitted, &from, tree, cancellation, output).await?;
+    Ok(Some((pending, child_admitted)))
 }
 
 async fn open_recorded_replay_child(

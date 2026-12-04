@@ -2,14 +2,16 @@ use anyhow::Context;
 use clap::Args;
 
 use super::super::super::integration_token;
-use crate::exit_code::ExitCode;
+use crate::cli::CommandResult;
 use useful_api::{IntegrationTokenOwner, MemberGrantKind};
 use useful_human_auth::Deployment;
 
 use super::confirmation::{
     Confirmation, Kind, NATIVE_REVOKE, SECRET_REVOKE, Stated, Statement, TOKEN_REVOKE,
 };
-use super::{GRANT_HELP, GrantArg, Options, Subject, act_on, output, replayed};
+use super::{
+    CredentialSelection, GRANT_HELP, GrantArg, Options, Subject, act_on, output, replayed,
+};
 
 pub(super) const ABOUT: &str = "Revoke one of your credentials everywhere";
 
@@ -20,6 +22,9 @@ pub(in crate::cli) struct Command {
 
     #[arg(long, value_name = "KEY", value_parser = crate::cli::integration_token::parse_key, conflicts_with = "grant", help = crate::cli::integration_token::SECRET_HELP)]
     secret: Option<String>,
+
+    #[command(flatten)]
+    org: crate::cli::context::OrgArgs,
 
     #[command(flatten)]
     confirmation: Confirmation<Self>,
@@ -53,15 +58,16 @@ impl Stated for Command {
 impl Command {
     /// Revokes what `CREDENTIAL` names: a grant, or the member's token of a token
     /// service.
-    pub(super) fn run(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
+    pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
         let grant = super::selected(self.grant.clone(), self.secret.clone())
             .context("choose a credential or --secret KEY")?;
+        let selection = CredentialSelection::new(&grant, &self.org)?;
         let key = useful_support::generate_idempotency_key()
             .context("generate credential revocation request key")?;
         act_on::<Self, _>(
             deployment,
             &self.options,
-            &grant,
+            &selection,
             |subject| format!("Revoking {}:", subject.named()),
             |api, subject| match subject {
                 Subject::Grant(grant) => {
@@ -97,5 +103,6 @@ impl Command {
             },
             |id| format!("useful account credential disconnect {id} --yes"),
         )
+        .map_err(Into::into)
     }
 }

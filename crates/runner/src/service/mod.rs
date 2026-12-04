@@ -1239,6 +1239,11 @@ where
         }
     }
     record_startup_retention(&dependencies.recorder, work_root.startup_retained());
+    record_runner_started(
+        &dependencies.recorder,
+        dependencies.config.runner_id(),
+        &dependencies.boot_id,
+    );
     let result = Box::pin(run_connection_loop_in_mode(
         dependencies,
         connector,
@@ -2843,6 +2848,22 @@ fn record_untested_harnesses(recorder: &Recorder, config: &Config) {
             ],
         );
     }
+}
+
+fn record_runner_started(recorder: &Recorder, runner_id: &str, boot_id: &str) {
+    let mut attributes = vec![
+        KeyValue::new(telemetry::attribute::RUNNER_ID, runner_id.to_owned()),
+        KeyValue::new(telemetry::attribute::RUNNER_BOOT_ID, boot_id.to_owned()),
+    ];
+    if let Some(uptime_ms) = telemetry::host_uptime_ms() {
+        attributes.push(KeyValue::new(
+            telemetry::attribute::HOST_UPTIME_MS,
+            uptime_ms,
+        ));
+    }
+    recorder
+        .start("runner.started", attributes)
+        .finish(Outcome::Success);
 }
 
 fn record_non_admitting_failure(recorder: &Recorder, error_type: &'static str) {
@@ -6786,6 +6807,23 @@ mod tests {
             .filter(|event| event["event.name"] == "runner.gateway_connection")
             .collect();
         assert_eq!(connection_events.len(), 1);
+        let start_index = events
+            .iter()
+            .position(|event| event["event.name"] == "runner.started")
+            .expect("runner startup record");
+        let connection_index = events
+            .iter()
+            .position(|event| event["event.name"] == "runner.gateway_connection")
+            .unwrap();
+        assert!(start_index < connection_index);
+        let started = &events[start_index];
+        assert_eq!(started["um.runner.id"], test_credential().runner_id());
+        assert_eq!(
+            started["um.runner.boot_id"],
+            "rbt_00000000000000000000000001"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(started["um.host.uptime_ms"].is_u64());
         let event = connection_events[0];
         assert_eq!(event["um.connection.failure_kind"], "retryable");
         assert_eq!(
@@ -6815,6 +6853,15 @@ mod tests {
         release_sleep.release();
         let server_result = with_watchdog(server).await;
         abort_service(service).await;
+        assert_eq!(
+            capture
+                .events()
+                .iter()
+                .filter(|event| event["event.name"] == "runner.started")
+                .count(),
+            1
+        );
+        assert_eq!(capture.span_count("runner.started"), 1);
         server_result
             .expect("runner did not reconnect")
             .expect("fixture server failed");
@@ -6945,7 +6992,7 @@ mod tests {
             .expect("the aborted service did not record its offered run");
 
         let connection =
-            assert_attempt_event_pair(&capture, "timeout", Some("gateway_liveness_timeout"), 1, 3);
+            assert_attempt_event_pair(&capture, "timeout", Some("gateway_liveness_timeout"), 1, 4);
         // Aborting the service drops the offered run unprepared.
         assert_eq!(capture.event("runner.run")["um.run.result"], "aborted");
         assert_eq!(connection["um.outcome"], "timeout");
@@ -8268,7 +8315,7 @@ mod tests {
             .expect("fixture server did not observe shutdown")
             .expect("fixture server failed");
 
-        let connection = assert_attempt_event_pair(&capture, "cancelled", None, 2, 6);
+        let connection = assert_attempt_event_pair(&capture, "cancelled", None, 2, 7);
         assert_eq!(capture.event("runner.run")["um.run.result"], "rejected");
         let checkout = capture.event("runner.run.checkout");
         assert_eq!(checkout["um.outcome"], "failure");

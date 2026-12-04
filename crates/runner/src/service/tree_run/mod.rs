@@ -37,7 +37,7 @@ use useful_runner_protocol::{
 };
 
 use super::Sleeper;
-use super::assignment::materialization_failure_name;
+use super::assignment::{RunEvent, materialization_failure_name};
 use super::command_fence::CommandFence;
 use super::run_inputs::PreparationDeadline;
 use super::source::{self, MaterializationRequest, SourceCredentialBroker};
@@ -655,9 +655,13 @@ impl TreeRun {
     /// boxed so it does not enlarge the job's stack frame, which in a debug build holds the tree
     /// job's future before boxing it. The run is working again once the loop returns or is
     /// dropped, whatever ended it, so its release and report count as work.
-    pub(super) async fn drive(&self, reports: ReportSink<'_>) -> Result<TreeEnd, DriveFailure> {
+    pub(super) async fn drive(
+        &self,
+        run_event: &RunEvent,
+        reports: ReportSink<'_>,
+    ) -> Result<TreeEnd, DriveFailure> {
         let _working = self.activity().working_at_end();
-        Box::pin(resume_loop::drive(self, reports)).await
+        Box::pin(resume_loop::drive(self, run_event, reports)).await
     }
 }
 

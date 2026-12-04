@@ -14,8 +14,9 @@ use super::authorization::{MadeView, TokenAuthorizationView, write_authorized};
 use super::confirmation::{self, Confirmation, Kind, NATIVE_AUTHORIZE, Stated, Statement};
 use super::runner_choice::{self, Acting};
 use super::{
-    GRANT_HELP, GrantArg, Options, POOL_HELP, PoolTarget, RUNNER_HELP, RunnerArgs, Subject,
-    every_grant, output, replayed, state_then_act, subject_and_runner, unrevoked,
+    CredentialSelection, GRANT_HELP, GrantArg, Options, POOL_HELP, PoolTarget, RUNNER_HELP,
+    RunnerArgs, Subject, every_grant, output, replayed, state_then_act, subject_and_runner,
+    unrevoked,
 };
 
 pub(super) const ABOUT: &str =
@@ -164,14 +165,14 @@ const fn refuses_one_subject(failure: &MemberGrantFailure) -> bool {
 impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> crate::cli::CommandResult {
         let pool = PoolTarget::from_args(self.pool.as_ref(), self.personal_pool);
-        super::check_pool_org(&self.org, pool)?;
+        super::check_pool_org(&self.org, pool, self.grant.as_ref())?;
         if let Some(pool) = pool {
             return self.run_pool(deployment, pool);
         }
-        self.run_runner(deployment).map_err(Into::into)
+        self.run_runner(deployment)
     }
 
-    fn run_runner(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
+    fn run_runner(self, deployment: &Deployment) -> crate::cli::CommandResult {
         let options = &self.options;
         let policy = options.http.transport_policy();
         let runner = RunnerArgs {
@@ -179,15 +180,15 @@ impl Command {
             yes: self.confirmation.yes,
         };
         if self.all {
-            return self.run_all(deployment, &runner);
+            return self.run_all(deployment, &runner).map_err(Into::into);
         }
         let grant = super::selected(self.grant.clone(), self.secret.clone())
             .context("choose a credential or --secret KEY")?;
-        let grant = &grant;
+        let selection = CredentialSelection::new(&grant, &self.org)?;
         let target = match subject_and_runner::<Self>(
             deployment,
             options,
-            grant,
+            &selection,
             &runner,
             |subject| runner_choice::to_authorize(deployment, policy, subject),
             |subject| runner_choice::authorizable(deployment, policy, subject),
@@ -212,6 +213,7 @@ impl Command {
             |api, subject| authorize(api, IntegrationTokenOwner::Member, subject, runner_id, &key),
             |api_url, subject, made, json| write(api_url, subject, &made, json),
         )
+        .map_err(Into::into)
     }
 
     fn run_pool(

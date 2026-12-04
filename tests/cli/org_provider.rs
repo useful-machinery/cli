@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 const TOKEN: &str = "unique-organization-provider-session";
 const ISSUER: &str = "https://issuer.example";
+const GITHUB_ISSUER: &str = "https://github.com";
 const ROWS: &str = "/api/v1/organizations/acme/provider-rows";
 const DISCOVERIES: &str = "/api/v1/organizations/acme/provider-discoveries";
 const TEST_AUTHORIZATION_URL: &str = "https://issuer.example/authorize-test";
@@ -99,6 +100,20 @@ fn discovery_response() -> Vec<u8> {
             }
         }),
     )
+}
+
+fn github_discovery() -> Value {
+    json!({
+        "issuer": GITHUB_ISSUER,
+        "row": {
+            "provider": "github",
+            "issuer": GITHUB_ISSUER,
+            "authorizationUrl": "https://github.com/login/oauth/authorize",
+            "tokenUrl": "https://github.com/login/oauth/access_token",
+            "scopes": [],
+            "clientSetup": ["configured"]
+        }
+    })
 }
 
 fn disabled_row() -> Value {
@@ -286,6 +301,23 @@ fn discover_posts_the_issuer_and_prints_the_proposal_or_reason() {
 }
 
 #[test]
+fn discover_prints_the_github_row_as_a_success() {
+    let answer = github_discovery();
+    let response = json_http_response("200 OK", answer.clone());
+    let (output, _) = run(&["discover", GITHUB_ISSUER], vec![response.clone()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("/login/oauth/authorize"), "{stdout}");
+
+    let (output, _) = run(&["discover", GITHUB_ISSUER, "--json"], vec![response]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        answer
+    );
+}
+
+#[test]
 fn all_provider_reads_explain_that_a_forbidden_operation_requires_an_owner() {
     for args in [&["list"][..], &["show", "jira-acme"], &["discover", ISSUER]] {
         let response = organization::organization_problem(
@@ -396,6 +428,71 @@ fn add_reads_a_configured_client_secret_from_stdin_without_printing_it() {
     for stream in [&output.stdout, &output.stderr] {
         assert!(!String::from_utf8_lossy(stream).contains(SECRET));
     }
+}
+
+#[test]
+fn add_uses_the_discovered_github_row_with_optional_scope_overrides() {
+    // SC-ORGPROVIDER-4
+    let directory = tempfile::tempdir().unwrap();
+    let overrides = json!({ "scopes": ["repo"] });
+    write_row_file(&directory, &overrides);
+    let path = directory.path().join("row.json");
+    let discovery = github_discovery();
+    let mut created = disabled_row();
+    created["provider"] = "github".into();
+    created["row"] = discovery["row"].clone();
+
+    for use_overrides in [false, true] {
+        let mut args = vec![
+            "add",
+            GITHUB_ISSUER,
+            "--client-id",
+            "github-client",
+            "--client-secret-file",
+            "-",
+        ];
+        let mut expected = discovery["row"].clone();
+        if use_overrides {
+            args.extend_from_slice(&["--row", path.to_str().unwrap()]);
+            expected["scopes"] = overrides["scopes"].clone();
+        }
+        let (output, server) = run_against_server(
+            &args,
+            vec![
+                json_http_response("200 OK", discovery.clone()),
+                json_http_response("201 Created", created.clone()),
+            ],
+            b"github-secret\n",
+        );
+
+        assert!(output.status.success(), "{output:?}");
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with(&format!("POST {DISCOVERIES} HTTP/1.1\r\n")));
+        assert_eq!(
+            request_body(&requests[0]),
+            json!({ "issuer": GITHUB_ISSUER })
+        );
+        assert!(requests[1].starts_with(&format!("POST {ROWS} HTTP/1.1\r\n")));
+        assert_eq!(
+            request_body(&requests[1]),
+            json!({
+                "row": expected,
+                "client": { "clientId": "github-client", "clientSecret": "github-secret" }
+            })
+        );
+    }
+}
+
+#[test]
+fn add_requires_a_row_file_when_discovery_returns_only_a_proposal() {
+    let (output, server) = run_against_server(&["add", ISSUER], vec![discovery_response()], b"");
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--row"));
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with(&format!("POST {DISCOVERIES} HTTP/1.1\r\n")));
 }
 
 #[test]

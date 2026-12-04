@@ -258,13 +258,21 @@ impl<'a> Report<'a> {
         if requirement.code == ReadinessCode::RunnerUnverified && requirement.cloud().is_some() {
             return Verdict::met(MetBy::Connection, "integration_ready", read());
         }
+        // A missing installation does not prevent using an organization-managed GitHub grant.
+        let missing_installation_with_own_row = requirement.kind == CredentialKind::Github
+            && requirement.code == ReadinessCode::NotConnected
+            && self
+                .grants
+                .as_ref()
+                .is_some_and(Held::uses_organization_github);
         match shortfall {
             Some(shortfall)
-                if !requirement.fails()
-                    && !matches!(
-                        requirement.code,
-                        ReadinessCode::NotPermitted | ReadinessCode::ProviderUnavailable
-                    ) =>
+                if missing_installation_with_own_row
+                    || (!requirement.fails()
+                        && !matches!(
+                            requirement.code,
+                            ReadinessCode::NotPermitted | ReadinessCode::ProviderUnavailable
+                        )) =>
             {
                 self.runner_verdict(requirement, runner_name, shortfall)
             }

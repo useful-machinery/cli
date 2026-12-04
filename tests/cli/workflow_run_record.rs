@@ -4682,7 +4682,11 @@ const RESTORE_STAGE_WORKSPACE: &str =
 // SC-STEPWS-6
 #[test]
 fn handover_rebuilds_a_stage_workspace_and_continues_the_failed_child() {
-    let (_bundle, retry, run, calls) = stage_workspace_retry(Some(RESTORE_STAGE_WORKSPACE), true);
+    let (_bundle, retry, run, calls) = stage_workspace_retry(
+        Some(RESTORE_STAGE_WORKSPACE),
+        true,
+        WorkspaceCreator::Direct,
+    );
     chained(&signed_out(retry));
     assert_stage_workspace_rebuilt(&run, &calls);
 }
@@ -4697,6 +4701,7 @@ fn handover_rebuilds_a_stage_workspace_and_continues_the_abandoned_child() {
     let bundle = stage_workspace_tree(
         Some(RESTORE_STAGE_WORKSPACE),
         r#"test -f brief.txt; test -f draft.txt; if test ! -e "$BACKUP/ready"; then touch "$BACKUP/ready"; while test ! -e "$BACKUP/release"; do sleep 1; done; fi"#,
+        WorkspaceCreator::Direct,
     );
     let root = bundle.execution_root().parent().unwrap();
     let home = root.join("home-a");
@@ -4743,9 +4748,19 @@ fn handover_rebuilds_a_stage_workspace_and_continues_the_abandoned_child() {
 
 #[test]
 fn handover_replays_the_creating_stage_when_its_workspace_rebuild_fails() {
-    let (_control_bundle, retry, control, control_calls) = stage_workspace_retry(None, true);
+    assert_failed_stage_workspace_rebuild_replays(WorkspaceCreator::Direct);
+}
+
+#[test]
+fn handover_replays_the_creating_stage_when_its_nested_workspace_rebuild_fails() {
+    assert_failed_stage_workspace_rebuild_replays(WorkspaceCreator::Nested);
+}
+
+fn assert_failed_stage_workspace_rebuild_replays(creator: WorkspaceCreator) {
+    let (_control_bundle, retry, control, control_calls) =
+        stage_workspace_retry(None, true, creator);
     chained(&signed_out(retry));
-    let (_bundle, retry, run, calls) = stage_workspace_retry(Some("exit 1"), true);
+    let (_bundle, retry, run, calls) = stage_workspace_retry(Some("exit 1"), true, creator);
     chained(&signed_out(retry));
     assert_eq!(run_record(&run)["outcome"], "landed");
     assert_eq!(
@@ -4769,23 +4784,37 @@ fn handover_replays_the_creating_stage_when_its_workspace_rebuild_fails() {
     );
     assert_eq!(attempt_count(&run), attempt_count(&control));
     for stage in ["setup", "design"] {
-        let children = run.join("children").join(stage);
-        let control_children = control.join("children").join(stage);
-        let ordinals = ordinals_of(&children);
-        assert_eq!(ordinals, ordinals_of(&control_children));
-        for ordinal in ordinals {
-            assert_eq!(
-                attempt_count(&children.join(&ordinal)),
-                attempt_count(&control_children.join(ordinal))
-            );
+        let stage_path = Path::new("children").join(stage);
+        let ordinals =
+            assert_child_attempts_match(&run.join(&stage_path), &control.join(&stage_path));
+        if stage == "setup" && matches!(creator, WorkspaceCreator::Nested) {
+            for ordinal in ordinals {
+                let nested_path = stage_path.join(ordinal).join("children/inner");
+                assert_child_attempts_match(&run.join(&nested_path), &control.join(&nested_path));
+            }
         }
     }
 }
 
+fn assert_child_attempts_match(children: &Path, control_children: &Path) -> Vec<String> {
+    let ordinals = ordinals_of(children);
+    assert_eq!(ordinals, ordinals_of(control_children));
+    for ordinal in &ordinals {
+        assert_eq!(
+            attempt_count(&children.join(ordinal)),
+            attempt_count(&control_children.join(ordinal))
+        );
+    }
+    ordinals
+}
+
 #[test]
 fn a_stage_workspace_rebuild_host_failure_refuses_the_handover() {
-    let (_bundle, retry, run, _calls) =
-        stage_workspace_retry(Some("touch partial.txt; exit 75"), true);
+    let (_bundle, retry, run, _calls) = stage_workspace_retry(
+        Some("touch partial.txt; exit 75"),
+        true,
+        WorkspaceCreator::Direct,
+    );
     let output = signed_out(retry);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let refusal: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -4805,9 +4834,36 @@ fn a_stage_workspace_rebuild_host_failure_refuses_the_handover() {
 
 #[test]
 fn retry_rebuilds_a_removed_stage_workspace_and_continues_the_failed_child() {
-    let (_bundle, retry, run, calls) = stage_workspace_retry(Some(RESTORE_STAGE_WORKSPACE), false);
+    let (_bundle, retry, run, calls) = stage_workspace_retry(
+        Some(RESTORE_STAGE_WORKSPACE),
+        false,
+        WorkspaceCreator::Direct,
+    );
     chained(&signed_out(retry));
     assert_stage_workspace_rebuilt(&run, &calls);
+}
+
+#[test]
+fn retry_rebuilds_a_removed_stage_workspace_created_in_a_nested_child() {
+    assert_nested_stage_workspace_rebuilt(false);
+}
+
+#[test]
+fn handover_rebuilds_a_stage_workspace_created_in_a_nested_child() {
+    assert_nested_stage_workspace_rebuilt(true);
+}
+
+fn assert_nested_stage_workspace_rebuilt(handover: bool) {
+    let (_bundle, retry, run, calls) = stage_workspace_retry(
+        Some(RESTORE_STAGE_WORKSPACE),
+        handover,
+        WorkspaceCreator::Nested,
+    );
+    chained(&signed_out(retry));
+    assert_stage_workspace_rebuilt(&run, &calls);
+    let inner = run.join("children/setup/000001/children/inner");
+    assert_eq!(ordinals_of(&inner), ["000001"]);
+    assert_eq!(attempt_count(&inner.join("000001")), 1);
 }
 
 // `review` routes back to `plan`, which reads the workspace `build` created. Entering at
@@ -4914,13 +4970,21 @@ fn assert_stage_workspace_rebuilt(run: &Path, calls: &Path) {
     );
 }
 
+#[derive(Clone, Copy)]
+enum WorkspaceCreator {
+    Direct,
+    Nested,
+}
+
 fn stage_workspace_retry(
     rebuild: Option<&str>,
     handover: bool,
+    creator: WorkspaceCreator,
 ) -> (TreeBundle, Command, PathBuf, PathBuf) {
     let bundle = stage_workspace_tree(
         rebuild,
         r#"test -f brief.txt && test -f draft.txt && test "$PHASE" = retry"#,
+        creator,
     );
     let root = bundle.execution_root().parent().unwrap();
     let home = root.join("home-a");
@@ -4952,23 +5016,35 @@ fn stage_workspace_retry(
         )
     } else {
         let run = home.join("runs").join(id);
-        fs::remove_dir_all(run.join("children/setup/000001/workspaces")).unwrap();
+        let creator_run = match creator {
+            WorkspaceCreator::Direct => "children/setup/000001",
+            WorkspaceCreator::Nested => "children/setup/000001/children/inner/000001",
+        };
+        fs::remove_dir_all(run.join(creator_run).join("workspaces")).unwrap();
         (run_command(&home, &["retry", id]), run)
     };
     retry.env("BACKUP", &backup).env("PHASE", "retry");
     (bundle, retry, run, backup.join("calls"))
 }
 
-fn stage_workspace_tree(rebuild: Option<&str>, design_test: &str) -> TreeBundle {
-    let bundle = TreeBundle::new(
+fn stage_workspace_tree(
+    rebuild: Option<&str>,
+    design_test: &str,
+    creator: WorkspaceCreator,
+) -> TreeBundle {
+    let setup_outcome = match creator {
+        WorkspaceCreator::Direct => "succeeded",
+        WorkspaceCreator::Nested => "opened",
+    };
+    let bundle = TreeBundle::new(&format!(
         r#"schemaVersion: 1
 environmentPassthrough: [BACKUP, PHASE]
 outcomes: [landed, failed]
 steps:
-  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: exit.failed}}
-  design: {kind: workflow, workflow: design.yaml, on: {succeeded: exit.landed, failed: {wait: repair, runner: release, then: design}}}
+  setup: {{kind: workflow, workflow: setup.yaml, on: {{{setup_outcome}: design, failed: exit.failed}}}}
+  design: {{kind: workflow, workflow: design.yaml, on: {{succeeded: exit.landed, failed: {{wait: repair, runner: release, then: design}}}}}}
 "#,
-    );
+    ));
     let workspace = rebuild.map_or_else(
         || "new".to_owned(),
         |command| {
@@ -4977,8 +5053,23 @@ steps:
             )
         },
     );
+    let creator_source = match creator {
+        WorkspaceCreator::Direct => "setup.yaml",
+        WorkspaceCreator::Nested => {
+            bundle.write_source(
+                "setup.yaml",
+                r#"schemaVersion: 1
+environmentPassthrough: [BACKUP]
+outcomes: [opened, failed]
+steps:
+  inner: {kind: workflow, workflow: open.yaml, on: {succeeded: exit.opened, failed: exit.failed}}
+"#,
+            );
+            "open.yaml"
+        }
+    };
     bundle.write_source(
-        "setup.yaml",
+        creator_source,
         &format!(
             r#"schemaVersion: 1
 environmentPassthrough: [BACKUP]

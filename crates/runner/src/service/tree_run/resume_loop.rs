@@ -57,13 +57,14 @@
 //! evaluation of a held wait does, is finished with one more
 //! `useful workflow run cancel --control=withdraw`, reported no further.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::FutureExt as _;
 use futures_util::future::FusedFuture as _;
+use opentelemetry::KeyValue;
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use useful_execution::{CancellationReason, CancellationSource, ConditionError, wait_identity};
@@ -79,11 +80,12 @@ use super::exports::{EXPORT_READER_LOST, read_exports};
 use super::records::{
     ClassifiedEnd, EngineResult, MIRROR_READER_LOST, RecordState, RefusedCommand, TreeConclusion,
     TreeRecord, TreeWait, conclude, conclude_classified, mirror_read_failure, published_read,
-    read_record, read_recorded_result, read_resume_steps, read_wait,
+    read_json, read_record, read_recorded_result, read_resume_steps, read_wait,
 };
-use super::steps::{self, StepKey, StepReader};
+use super::steps::{self, SettledRun, StepKey, StepReader, StepRole};
 use super::{PendingStop, TreeRun, TreeStart};
-use crate::service::assignment::ExecutionReport;
+use crate::service::assignment::{ExecutionReport, RunEvent};
+use crate::telemetry::{self, Outcome, attribute};
 
 /// The most step observations one progress report carries.
 const MAXIMUM_REPORT_STEPS: usize = 64;
@@ -510,8 +512,15 @@ struct Observation {
     steps: Vec<TreeStepObservation>,
 }
 
+/// The formatted run path, engine attempt, role, and step ID of a recorded interval.
+type SettledStepKey = (Arc<str>, u64, StepRole, String);
+
 struct Driver<'a> {
     run: &'a TreeRun,
+    run_event: &'a RunEvent,
+    started: SystemTime,
+    workflow_name_read: bool,
+    first_step_wait_recorded: bool,
     progress: Progress<'a>,
     directory: Option<PathBuf>,
     /// The attempt after the record this assignment adopted or restored.
@@ -521,6 +530,7 @@ struct Driver<'a> {
     /// read before anything is applied to it, or the class of the failure to read it.
     earlier_writes: Result<usize, &'static str>,
     steps: Arc<Mutex<StepReader>>,
+    recorded_steps: HashSet<SettledStepKey>,
     /// The deliveries and controls taken for application, by id, so a redelivered one is
     /// applied once.
     applied: BTreeSet<String>,
@@ -565,7 +575,12 @@ fn refusal(document: Option<&Value>) -> Option<Option<String>> {
 
 /// Runs the tree from `create`, or from the adopted record, to its end; see the module
 /// documentation.
-pub(super) async fn drive(run: &TreeRun, sink: ReportSink<'_>) -> Result<TreeEnd, DriveFailure> {
+pub(super) async fn drive(
+    run: &TreeRun,
+    run_event: &RunEvent,
+    sink: ReportSink<'_>,
+) -> Result<TreeEnd, DriveFailure> {
+    let started = run.sleeper.utc_now().into();
     let (signal, receiver) =
         tokio::sync::watch::channel(super::record_delivery::Signal::Progress(None));
     let record_progress = run.delivery.as_ref().map(|_| RecordProgress {
@@ -576,6 +591,10 @@ pub(super) async fn drive(run: &TreeRun, sink: ReportSink<'_>) -> Result<TreeEnd
     });
     let mut driver = Driver {
         run,
+        run_event,
+        started,
+        workflow_name_read: false,
+        first_step_wait_recorded: false,
         progress: Progress {
             delivery: record_progress,
             restored_attempt: None,
@@ -589,6 +608,7 @@ pub(super) async fn drive(run: &TreeRun, sink: ReportSink<'_>) -> Result<TreeEnd
         first_attempt: matches!(run.start, TreeStart::Create { .. }).then_some(1),
         earlier_writes: Ok(0),
         steps: Arc::default(),
+        recorded_steps: HashSet::new(),
         applied: BTreeSet::new(),
         controls: VecDeque::new(),
         withdrawal_recorded: false,
@@ -1512,32 +1532,128 @@ impl Driver<'_> {
         let first_attempt = self
             .first_attempt
             .filter(|_| self.progress.resumed_from.is_none());
-        let (observed, resumed_from) = tokio::task::spawn_blocking(move || {
-            let (record, wait) = read_state(&directory)?;
+        let home = (!self.workflow_name_read).then(|| self.run.useful.home.clone());
+        let drive_start = (!self.first_step_wait_recorded).then_some(self.started);
+        self.workflow_name_read = true;
+        let (workflow, scan) = tokio::task::spawn_blocking(move || {
+            let workflow = home.and_then(|home| workflow_name(&home, &directory));
+            let Some((record, wait)) = read_state(&directory) else {
+                return (workflow, None);
+            };
             let resumed_from = first_attempt
                 .filter(|attempt| record.attempts >= *attempt)
                 .and_then(|attempt| read_resume_steps(&directory, attempt));
-            let steps = reader
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .scan(&directory);
-            Some((
-                Observation {
-                    record,
-                    wait,
-                    steps,
-                },
-                resumed_from,
-            ))
+            let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let steps = reader.scan(&directory);
+            let first_step_wait =
+                drive_start.and_then(|start| reader.first_step_wait(&directory, start));
+            (
+                workflow,
+                Some((
+                    Observation {
+                        record,
+                        wait,
+                        steps,
+                    },
+                    resumed_from,
+                    reader.take_settled(),
+                    first_step_wait,
+                )),
+            )
         })
         .await
-        .ok()
-        .flatten()?;
+        .ok()?;
+        if let Some(workflow) = workflow {
+            self.run_event
+                .set_shared(KeyValue::new(attribute::WORKFLOW_NAME, workflow));
+        }
+        let (observed, resumed_from, settled, first_step_wait) = scan?;
         if resumed_from.is_some() {
             self.progress.resumed_from = resumed_from;
         }
+        if let Some(wait) = first_step_wait {
+            self.run_event.set_phase(KeyValue::new(
+                attribute::TREE_FIRST_STEP_WAIT_MS,
+                telemetry::integer_u128(wait.as_millis()),
+            ));
+            self.first_step_wait_recorded = true;
+        }
+        self.record_settled_steps(settled);
         Some(observed)
     }
+
+    fn record_settled_steps(&mut self, settled: Vec<SettledRun>) {
+        for run in settled {
+            let depth = telemetry::integer_u128(run.path.len() as u128);
+            // The step names in these levels have been validated by child_run_directories.
+            let path: Arc<str> = run
+                .path
+                .iter()
+                .map(|level| match level.item {
+                    Some(item) => format!("{}[{item}].{}", level.step, level.ordinal),
+                    None => format!("{}.{}", level.step, level.ordinal),
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+                .into();
+            for step in run.steps {
+                if step.settled < self.started
+                    || !self.recorded_steps.insert((
+                        Arc::clone(&path),
+                        step.attempt,
+                        step.role,
+                        step.id.clone(),
+                    ))
+                {
+                    continue;
+                }
+                let mut attributes = vec![
+                    KeyValue::new(attribute::STEP_ID, step.id),
+                    KeyValue::new(attribute::STEP_ROLE, step.role.as_str()),
+                    KeyValue::new(attribute::TREE_RUN_DEPTH, depth),
+                    KeyValue::new(
+                        attribute::TREE_RUN_ATTEMPT,
+                        telemetry::integer(step.attempt),
+                    ),
+                ];
+                if !path.is_empty() {
+                    attributes.push(KeyValue::new(attribute::TREE_RUN_PATH, Arc::clone(&path)));
+                }
+                if step.outcome == Outcome::Failure {
+                    attributes.push(KeyValue::new(attribute::ERROR_TYPE, "tree_step_failed"));
+                }
+                if step.invocations.count > 0 {
+                    attributes.extend([
+                        KeyValue::new(
+                            attribute::TREE_STEP_INVOCATION_MS,
+                            telemetry::integer_u128(step.invocations.elapsed.as_millis()),
+                        ),
+                        KeyValue::new(
+                            attribute::TREE_STEP_INVOCATION_COUNT,
+                            telemetry::integer(step.invocations.count),
+                        ),
+                    ]);
+                }
+                self.run_event
+                    .tree_step(step.started, step.settled, attributes, step.outcome);
+            }
+        }
+    }
+}
+
+/// Reads the declared name from the definition containing this run, beneath its trusted home.
+fn workflow_name(home: &Path, directory: &Path) -> Option<String> {
+    let runs = directory.strip_prefix(home).ok()?.parent()?;
+    let definition = runs.parent()?;
+    if !runs.ends_with("runs") || definition.parent()? != Path::new("workflows") {
+        return None;
+    }
+    let record_path = definition.join("definition.json");
+    let record = read_json(home, record_path.to_str()?)?;
+    record["name"]
+        .as_str()
+        .filter(|name| useful_support::is_identifier(name))
+        .map(str::to_owned)
 }
 
 /// The wait `action` names, which must be the run's current wait for it to apply.

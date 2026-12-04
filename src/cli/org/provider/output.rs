@@ -171,7 +171,11 @@ pub(super) fn discovery(
             serde_json::to_writer_pretty(&mut out, metadata)?;
             writeln!(out)?;
         }
-        if let Some(proposal) = &discovery.proposal {
+        if let Some(row) = &discovery.row {
+            writeln!(out, "discovered row:")?;
+            serde_json::to_writer_pretty(&mut out, row)?;
+            writeln!(out)?;
+        } else if let Some(proposal) = &discovery.proposal {
             writeln!(out, "proposed row:")?;
             serde_json::to_writer_pretty(&mut out, proposal)?;
             writeln!(out)?;
@@ -181,7 +185,7 @@ pub(super) fn discovery(
             writeln!(out, "no proposal")?;
         }
     }
-    Ok(if discovery.proposal.is_some() {
+    Ok(if discovery.row.is_some() || discovery.proposal.is_some() {
         ExitCode::Success
     } else {
         OutcomeClass::GeneralFailure.exit_code()

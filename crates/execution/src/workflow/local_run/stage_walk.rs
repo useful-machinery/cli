@@ -188,9 +188,10 @@ pub struct WorkspaceOrigin {
     rebuild: bool,
 }
 
-/// The child and step that created the workspace an edge stage needs.
+/// The path of recorded children to the step that created the workspace an edge stage needs.
 pub struct StageWorkspaceCreator {
     pub child: ChildRunDirectory,
+    pub nested: Vec<ChildRunDirectory>,
     pub step: String,
 }
 
@@ -634,9 +635,7 @@ pub(super) fn stage_history(
                 step: visit.step.clone(),
                 used_workspace: wrote,
                 established: exit.is_some(),
-                rebuild: exit.as_ref().is_some_and(|(origin, child)| {
-                    origin.rebuild && origin.directory == child.directory
-                }),
+                rebuild: exit.as_ref().is_some_and(|(origin, _)| origin.rebuild),
                 needs_incoming,
             });
         }
@@ -917,7 +916,6 @@ impl PendingLocalContinuation {
             return Ok(None);
         };
         if !origin.rebuild
-            || origin.directory != child.directory
             || !self.restarted_stages.contains(&child.step)
             || !entry_inherits(
                 &workflow.definition,
@@ -928,13 +926,34 @@ impl PendingLocalContinuation {
         {
             return Ok(None);
         }
-        let root = open_retained_directory(&child.directory)?;
+        let mut nested = Vec::new();
+        let mut directory = child.directory.clone();
+        let mut budget = RetainedReadBudget::default();
+        while directory != origin.directory {
+            let root = open_retained_directory(&directory)?;
+            let state = read_state(&root)?;
+            let Some(walk) = &state.stage_walk else {
+                return Ok(None);
+            };
+            let Some((nested_origin, next)) =
+                walk.stage_exit_before(&state, &directory, walk.cursor, &mut budget)?
+            else {
+                return Ok(None);
+            };
+            if nested_origin != origin {
+                return Ok(None);
+            }
+            directory.clone_from(&next.directory);
+            nested.push(next);
+        }
+        let root = open_retained_directory(&origin.directory)?;
         let state = read_state(&root)?;
         let index = LocalRunStateIndex::new(&state)?;
         Ok((index.disposition(state.current_attempt_number, &origin.by)
             == Some(InheritedDisposition::Succeeded))
         .then_some(StageWorkspaceCreator {
             child,
+            nested,
             step: origin.by,
         }))
     }

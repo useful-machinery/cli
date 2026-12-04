@@ -17,10 +17,12 @@ use super::super::super::account::grant;
 use super::super::super::account::grant::projection::{
     Access, MemberStatus, Provider, grant_authorization_status, grant_runners, grant_subject,
 };
+use crate::cli::context::Organization;
 
 /// The member's unrevoked grants, as read for one invocation, and the runner `--runner` named.
 pub(super) struct Held<'a> {
     grants: Vec<MemberGrant>,
+    github_organization: Option<Organization>,
     runner: Option<&'a str>,
 }
 
@@ -35,22 +37,46 @@ pub(super) enum OnRunner {
 }
 
 impl<'a> Held<'a> {
-    pub(super) const fn new(grants: Vec<MemberGrant>, runner: Option<&'a str>) -> Self {
-        Self { grants, runner }
+    pub(super) fn new(read: grant::DoctorGrants, runner: Option<&'a str>) -> Self {
+        Self {
+            grants: read.grants,
+            github_organization: read.github_organization,
+            runner,
+        }
     }
 
     /// The runner `--runner` named, by ID.
     pub(super) const fn runner(&self) -> Option<&'a str> {
         self.runner
     }
+
+    pub(super) const fn uses_organization_github(&self) -> bool {
+        self.github_organization.is_some()
+    }
 }
 
 impl Held<'_> {
     /// The member's grants of `provider`.
-    fn of_provider(&self, provider: Provider) -> impl Iterator<Item = &MemberGrant> {
-        self.grants
-            .iter()
-            .filter(move |grant| grant.provider.as_str() == provider.name())
+    fn of_provider(&self, provider: Provider<'static>) -> impl Iterator<Item = &MemberGrant> {
+        let row = self.github_organization.as_ref().map(|org| org.id.as_str());
+        self.grants.iter().filter(move |grant| {
+            if provider.name() == "github" {
+                Provider::Grant("github", row).has_grant(grant)
+            } else {
+                grant.provider.as_str() == provider.name()
+            }
+        })
+    }
+
+    fn not_connected(&self, provider: Provider<'_>) -> MemberStatus {
+        if provider.name() == "github"
+            && let Some(organization) = &self.github_organization
+        {
+            return provider.not_connected_with_organization(Some(
+                organization.slug.as_deref().unwrap_or(&organization.id),
+            ));
+        }
+        provider.not_connected()
     }
 
     /// What the member holds of the provider `kind` names.
@@ -62,7 +88,7 @@ impl Held<'_> {
             .collect();
         ProviderView {
             provider: provider.name(),
-            status: credentials.is_empty().then(|| provider.not_connected()),
+            status: credentials.is_empty().then(|| self.not_connected(provider)),
             credentials,
         }
     }
@@ -103,7 +129,7 @@ impl Held<'_> {
             return Some(OnRunner::Shortfall(Shortfall::new(
                 "credential_not_connected",
                 Failing::Missing,
-                &provider.not_connected(),
+                &self.not_connected(provider),
             )));
         };
         let (code, failing) = match status.runner_state {
@@ -229,17 +255,15 @@ impl<'a> GrantView<'a> {
                 status: MemberStatus::with_reset(entry.status(grant), subject, entry.resets_at()),
             })
             .collect();
-        let (organization_id, identity_id) = match grant.kind {
-            MemberGrantKind::ProviderCredentialKindOAuth => (None, grant.identity_id.as_deref()),
-            MemberGrantKind::ProviderCredentialKindNative => {
-                (grant.organization_id.as_deref(), None)
-            }
+        let identity_id = match grant.kind {
+            MemberGrantKind::ProviderCredentialKindOAuth => grant.identity_id.as_deref(),
+            MemberGrantKind::ProviderCredentialKindNative => None,
         };
         Self {
             id: &grant.id,
             state: grant.state.as_str(),
             generation: grant.generation,
-            organization_id,
+            organization_id: grant.organization_id.as_deref(),
             identity_id,
             status: (authorizations.is_empty()
                 && (runner.is_some() || grant.authorizations.is_empty()))
@@ -263,11 +287,13 @@ impl ProviderView<'_> {
                 "    credential {} · {} · generation {}",
                 grant.id, grant.state, grant.generation
             )?;
-            match (grant.identity_id, grant.organization_id) {
-                (Some(id), _) => writeln!(output, " · identity {id}")?,
-                (None, Some(id)) => writeln!(output, " · organization {id}")?,
-                (None, None) => writeln!(output)?,
+            if let Some(id) = grant.identity_id {
+                write!(output, " · identity {id}")?;
             }
+            if let Some(id) = grant.organization_id {
+                write!(output, " · organization {id}")?;
+            }
+            writeln!(output)?;
             for authorization in &grant.authorizations {
                 writeln!(
                     output,

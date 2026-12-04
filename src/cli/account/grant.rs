@@ -42,6 +42,7 @@ use useful_api::{
     CredentialOwner, GrantApi, GrantFailure, IntegrationToken, IntegrationTokenKind,
     IntegrationTokenName, IntegrationTokenOwner, MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi,
     MemberGrantFailure, MemberGrantKind, MemberGrantProvider, MemberGrantState,
+    ServedGrantProvider, ServedTokenService,
 };
 use useful_human_auth::Deployment;
 
@@ -103,7 +104,7 @@ impl Command {
                 GrantCommand::Deauthorize(command) => command.run(deployment),
                 GrantCommand::List(command) => command.run(deployment).map_err(Into::into),
                 GrantCommand::Reconnect(command) => command.run(deployment),
-                GrantCommand::Disconnect(command) => command.run(deployment).map_err(Into::into),
+                GrantCommand::Disconnect(command) => command.run(deployment),
                 GrantCommand::Show(command) => command.run(deployment),
             },
         )
@@ -214,6 +215,23 @@ impl GrantArg {
     }
 }
 
+/// The argument a leaf looks up, with a named organization only for a provider name.
+struct CredentialSelection<'a> {
+    name: &'a GrantArg,
+    organization: Option<String>,
+}
+
+impl<'a> CredentialSelection<'a> {
+    fn new(name: &'a GrantArg, org: &OrgArgs) -> Result<Self, CommandFailure> {
+        let organization = if matches!(name, GrantArg::Provider(_)) {
+            org.named_in_process()?.map(|named| named.organization)
+        } else {
+            None
+        };
+        Ok(Self { name, organization })
+    }
+}
+
 fn parse_grant(value: &str) -> Result<GrantArg, String> {
     if useful_support::valid_typed_id(value, "itk_") {
         return Ok(GrantArg::Secret(SecretTarget::Id(value.to_owned())));
@@ -251,8 +269,14 @@ enum Resolved {
 }
 
 /// Reads the grant `grant` names: by its ID, or among the member's unrevoked grants of the
-/// provider it names, `credential_not_found` when there is none.
-fn resolve(api: &MemberGrantApi, grant: &GrantArg) -> Result<Resolved, MemberGrantFailure> {
+/// provider it names, scoped to the provider's row when an organization is named.
+/// A served read also supplies token services for a fallback lookup of the same name.
+fn resolve(
+    api: &MemberGrantApi,
+    grant: &GrantArg,
+    organization: Option<&str>,
+    token_services: &mut Option<Vec<ServedTokenService>>,
+) -> Result<Resolved, MemberGrantFailure> {
     let provider = match grant {
         GrantArg::Id(id) => return api.get(id).map(|grant| Resolved::Grant(Box::new(grant))),
         GrantArg::Provider(provider) => provider.as_str(),
@@ -262,6 +286,34 @@ fn resolve(api: &MemberGrantApi, grant: &GrantArg) -> Result<Resolved, MemberGra
         .into_iter()
         .filter(|grant| unrevoked(grant) && grant.provider.as_str() == provider)
         .collect();
+    if let Some(named) = organization.filter(|_| !held.is_empty()) {
+        let organization = organization::named(api, named)?;
+        let id = Some(organization.id.as_str());
+        let row = if held
+            .iter()
+            .any(|grant| grant.kind == MemberGrantKind::ProviderCredentialKindOAuth)
+        {
+            let served = api.served_integrations()?;
+            let replaces = served
+                .as_ref()
+                .is_some_and(|served| serves_row(&served.providers, provider, &organization.id));
+            *token_services = Some(
+                served
+                    .map(|served| served.token_services)
+                    .unwrap_or_default(),
+            );
+            replaces.then_some(organization.id.as_str())
+        } else {
+            None
+        };
+        held.retain(|grant| {
+            let expected = match grant.kind {
+                MemberGrantKind::ProviderCredentialKindOAuth => row,
+                MemberGrantKind::ProviderCredentialKindNative => id,
+            };
+            grant.organization_id.as_deref() == expected
+        });
+    }
     match held.len() {
         0 => Err(MemberGrantFailure::GrantNotFound),
         1 => Ok(Resolved::Grant(Box::new(held.remove(0)))),
@@ -272,28 +324,58 @@ fn resolve(api: &MemberGrantApi, grant: &GrantArg) -> Result<Resolved, MemberGra
     }
 }
 
-/// The signed-in member's unrevoked grants of both kinds, read as `useful account credential list`
-/// reads them with the human session alone; with `organization`, an ID or a slug, only that
-/// organization's among the coding agents' grants.
+/// Whether `served` names an OAuth row of `provider` that the organization `organization_id`
+/// owns.
+fn serves_row(served: &[ServedGrantProvider], provider: &str, organization_id: &str) -> bool {
+    served.iter().any(|row| {
+        row.name == provider
+            && row.kind == MemberGrantKind::ProviderCredentialKindOAuth
+            && row.organization_id.as_deref() == Some(organization_id)
+    })
+}
+
+pub(in crate::cli) struct DoctorGrants {
+    pub(in crate::cli) grants: Vec<MemberGrant>,
+    pub(in crate::cli) github_organization: Option<context::Organization>,
+}
+
+/// The signed-in member's unrevoked grants, scoped to the organization in effect for coding
+/// agents and organization-managed GitHub grants. Read which organization supplies GitHub
+/// only when the workflow calls for it.
 pub(in crate::cli) fn held(
     deployment: &Deployment,
     policy: useful_api::HttpTransportPolicy,
     organization: Option<&str>,
-) -> anyhow::Result<Result<Vec<MemberGrant>, MemberGrantFailure>> {
+    needs_github: bool,
+) -> anyhow::Result<Result<DoctorGrants, MemberGrantFailure>> {
     super::super::with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
         let organization = organization
             .map(|named| organization::named(api, named))
             .transpose()?;
-        Ok(every_grant(api)?
+        let grants = every_grant(api)?
             .into_iter()
-            .filter(|grant| {
-                unrevoked(grant)
-                    && (grant.kind == MemberGrantKind::ProviderCredentialKindOAuth
-                        || organization.as_ref().is_none_or(|organization| {
-                            grant.organization_id.as_deref() == Some(organization.id.as_str())
-                        }))
+            .filter(unrevoked)
+            .filter(|grant| match grant.kind {
+                MemberGrantKind::ProviderCredentialKindOAuth
+                    if grant.provider.as_str() != "github" || grant.organization_id.is_none() =>
+                {
+                    true
+                }
+                _ => organization.as_ref().is_none_or(|organization| {
+                    grant.organization_id.as_deref() == Some(organization.id.as_str())
+                }),
             })
-            .collect())
+            .collect();
+        let github_organization = if needs_github {
+            let served = api.served_providers()?.unwrap_or_default();
+            organization.filter(|organization| serves_row(&served, "github", &organization.id))
+        } else {
+            None
+        };
+        Ok(DoctorGrants {
+            grants,
+            github_organization,
+        })
     })
 }
 
@@ -323,15 +405,26 @@ enum Found {
 /// what it sent before tokens were in reach, and a name that names none and can name a token
 /// service among the member's tokens, once the served read names a token service, so that
 /// against a deployment that serves none no token list is read. Not found is `credential_not_found`.
-fn lookup(api: &MemberGrantApi, name: &GrantArg) -> Result<Found, MemberGrantFailure> {
+fn lookup(
+    api: &MemberGrantApi,
+    name: &GrantArg,
+    organization: Option<&str>,
+) -> Result<Found, MemberGrantFailure> {
     if let GrantArg::Secret(target) = name {
         return integration_token::held_secret(api, IntegrationTokenOwner::Member, target)?
             .map(|secret| Found::Token(Box::new(secret)))
             .ok_or(MemberGrantFailure::IntegrationTokenNotFound);
     }
-    match (resolve(api, name), name.token_service()) {
+    let mut token_services = None;
+    match (
+        resolve(api, name, organization, &mut token_services),
+        name.token_service(),
+    ) {
         (Err(MemberGrantFailure::GrantNotFound), Some(service)) => {
-            if integration_token::served(api)?.is_empty() {
+            if token_services
+                .map_or_else(|| integration_token::served(api), Ok)?
+                .is_empty()
+            {
                 return Err(MemberGrantFailure::GrantNotFound);
             }
             integration_token::held(api, IntegrationTokenOwner::Member, service)?
@@ -496,19 +589,21 @@ impl Subject {
 fn read_subject(
     deployment: &Deployment,
     options: &Options,
-    name: &GrantArg,
+    selection: &CredentialSelection<'_>,
     example: impl FnOnce(&str) -> String,
 ) -> anyhow::Result<Result<Subject, ExitCode>> {
     let api_url = deployment.fingerprint().api_url();
     let json = options.json;
     Ok(
-        match with_api(deployment, options, |api| lookup(api, name))? {
+        match with_api(deployment, options, |api| {
+            lookup(api, selection.name, selection.organization.as_deref())
+        })? {
             Ok(Found::Grant(Resolved::Grant(grant))) => Ok(Subject::Grant(grant)),
             Ok(Found::Grant(Resolved::Ambiguous { provider, ids })) => Err(
                 output::write_ambiguous(api_url, &provider, &ids, example, json, false)?,
             ),
             Ok(Found::Token(token)) => Ok(Subject::Token(token)),
-            Err(failure) if matches!(name, GrantArg::Secret(_)) => {
+            Err(failure) if matches!(selection.name, GrantArg::Secret(_)) => {
                 Err(output::secret_failure(api_url, &failure, json)?)
             }
             Err(failure) => Err(output::failure(api_url, &failure, json)?),
@@ -523,7 +618,7 @@ fn read_subject(
 fn act_on<C: Stated, T>(
     deployment: &Deployment,
     options: &Options,
-    name: &GrantArg,
+    selection: &CredentialSelection<'_>,
     heading: impl FnOnce(&Subject) -> String,
     act: impl FnMut(&MemberGrantApi, &Subject) -> Result<T, MemberGrantFailure>,
     write: impl FnOnce(&str, &Subject, T, bool) -> anyhow::Result<ExitCode>,
@@ -531,7 +626,7 @@ fn act_on<C: Stated, T>(
     // with.
     example: impl FnOnce(&str) -> String,
 ) -> anyhow::Result<ExitCode> {
-    let subject = match read_subject(deployment, options, name, example)? {
+    let subject = match read_subject(deployment, options, selection, example)? {
         Ok(subject) => subject,
         Err(exit) => return Ok(exit),
     };
@@ -630,7 +725,8 @@ impl<'a> PoolSelection<'a> {
             Ok(asks) => asks,
             Err(exit) => return Ok(Err(exit)),
         };
-        let subject = match read_subject(deployment, options, name, |id| {
+        let selection = CredentialSelection::new(name, org)?;
+        let subject = match read_subject(deployment, options, &selection, |id| {
             format!("{} {id} {} --yes", C::COMMAND, target.argument())
         })? {
             Ok(Subject::Token(token)) if token.kind() == IntegrationTokenKind::Secret => {
@@ -653,13 +749,17 @@ impl<'a> PoolSelection<'a> {
                     .context("native credential omitted organizationId")?
             }
             _ => {
-                let named = org.named_in_process()?;
+                let named = if matches!(name, GrantArg::Provider(_)) {
+                    selection.organization
+                } else {
+                    org.named_in_process()?.map(|named| named.organization)
+                };
                 match organization::resolve(
                     deployment,
                     HttpOptions {
                         allow_insecure_http: options.http.allow_insecure_http,
                     },
-                    named.as_ref().map(|named| named.organization.as_str()),
+                    named.as_deref(),
                 )? {
                     Ok(Ok(organization)) => organization.id,
                     Ok(Err(organizations)) => return Err(context::unresolved(&organizations)),
@@ -724,11 +824,15 @@ impl<'a> PoolSelection<'a> {
     }
 }
 
-/// `--org` scopes pool selection.
-fn check_pool_org(org: &OrgArgs, target: Option<PoolTarget<'_>>) -> Result<(), CommandFailure> {
-    if org.given() && target.is_none() {
+/// `--org` scopes pool selection or chooses a provider's credential.
+fn check_pool_org(
+    org: &OrgArgs,
+    target: Option<PoolTarget<'_>>,
+    grant: Option<&GrantArg>,
+) -> Result<(), CommandFailure> {
+    if org.given() && target.is_none() && !matches!(grant, Some(GrantArg::Provider(_))) {
         return Err(CommandFailure::with_exit_code(
-            anyhow::anyhow!("--org requires --pool or --personal-pool"),
+            anyhow::anyhow!("--org requires --pool, --personal-pool or a provider name"),
             ExitCode::UsageError,
         ));
     }
@@ -759,7 +863,7 @@ struct Target {
 fn subject_and_runner<C: Stated>(
     deployment: &Deployment,
     options: &Options,
-    name: &GrantArg,
+    selection: &CredentialSelection<'_>,
     runner: &RunnerArgs<'_>,
     offered: impl FnOnce(&Subject) -> anyhow::Result<runner_choice::Offer>,
     candidates: impl FnOnce(&Subject) -> runner_choice::Read,
@@ -773,7 +877,7 @@ fn subject_and_runner<C: Stated>(
         },
         None => false,
     };
-    let subject = match read_subject(deployment, options, name, |id| match runner.named {
+    let subject = match read_subject(deployment, options, selection, |id| match runner.named {
         Some(named) => format!("{} {id} --runner {named} --yes", C::COMMAND),
         None => format!("{} {id}", C::COMMAND),
     })? {

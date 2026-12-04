@@ -290,7 +290,7 @@ impl<'a> Provider<'a> {
         }
     }
 
-    pub(super) fn has_grant(self, grant: &MemberGrant) -> bool {
+    pub(in crate::cli) fn has_grant(self, grant: &MemberGrant) -> bool {
         self.name() == grant.provider.as_str()
             && (matches!(self, Self::CodingAgent(_))
                 || self.organization_id() == grant.organization_id.as_deref())
@@ -302,7 +302,10 @@ impl<'a> Provider<'a> {
     }
 
     /// Where the organization was read, use its slug in the connect command.
-    pub(super) fn not_connected_with_organization(self, slug: Option<&str>) -> MemberStatus {
+    pub(in crate::cli) fn not_connected_with_organization(
+        self,
+        slug: Option<&str>,
+    ) -> MemberStatus {
         let subject = match self {
             Self::Grant(provider, organization_id) => Subject::Grant {
                 provider,

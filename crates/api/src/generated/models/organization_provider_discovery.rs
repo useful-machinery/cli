@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// OrganizationProviderDiscovery : A discovery's answer. metadata is present when the read was accepted; proposal is present only when there is one, and reason exactly when there is none.
+/// OrganizationProviderDiscovery : A discovery's answer. metadata is present when the read was accepted; proposal is present only when there is one. For the issuer of the deployment's github row, row is present without metadata or proposal. reason is present exactly when there is neither a proposal nor a row.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrganizationProviderDiscovery {
     #[serde(rename = "issuer")]
@@ -24,17 +24,21 @@ pub struct OrganizationProviderDiscovery {
     pub metadata: Option<Box<models::OrganizationProviderDiscoveryMetadata>>,
     #[serde(rename = "proposal", skip_serializing_if = "Option::is_none")]
     pub proposal: Option<Box<models::OrganizationProviderDiscoveryProposal>>,
+    /// The deployment's github row ready to create, in the shape of OrganizationProviderRow.row.
+    #[serde(rename = "row", skip_serializing_if = "Option::is_none")]
+    pub row: Option<std::collections::HashMap<String, serde_json::Value>>,
     #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
 }
 
 impl OrganizationProviderDiscovery {
-    /// A discovery's answer. metadata is present when the read was accepted; proposal is present only when there is one, and reason exactly when there is none.
+    /// A discovery's answer. metadata is present when the read was accepted; proposal is present only when there is one. For the issuer of the deployment's github row, row is present without metadata or proposal. reason is present exactly when there is neither a proposal nor a row.
     pub fn new(issuer: String) -> OrganizationProviderDiscovery {
         OrganizationProviderDiscovery {
             issuer,
             metadata: None,
             proposal: None,
+            row: None,
             reason: None,
         }
     }

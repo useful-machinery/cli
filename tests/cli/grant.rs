@@ -4,6 +4,7 @@ use super::workflow_doctor::{connection_page, held as held_grant, requirement};
 
 pub(super) const TOKEN: &str = "unique-grant-list-session-token";
 pub(super) const OAUTH_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
+const GLOBEX_OAUTH_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abe";
 pub(super) const REVOKED_OAUTH_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) const NATIVE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
 const OTHER_NATIVE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
@@ -1270,6 +1271,132 @@ fn a_grant_named_by_its_provider_has_its_uses_read_by_its_id() {
     );
 }
 
+fn both_github_credentials() -> Vec<u8> {
+    let mut globex = oauth_grant_unauthorized(GLOBEX_OAUTH_GRANT_ID);
+    globex["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    page(&[oauth_grant_unauthorized(OAUTH_GRANT_ID), globex], None)
+}
+
+#[test]
+fn show_github_by_provider_selects_the_row_for_the_named_organization() {
+    for (organization_id, credential_id) in [
+        (GLOBEX_ORGANIZATION_ID, GLOBEX_OAUTH_GRANT_ID),
+        (ORGANIZATION_ID, OAUTH_GRANT_ID),
+    ] {
+        let mut responses = vec![both_github_credentials(), serving_github_rows()];
+        if organization_id == GLOBEX_ORGANIZATION_ID {
+            responses.push(named_organization(organization_id, "globex", "Globex"));
+        }
+        responses.extend([uses(&[]), identities(ada())]);
+        let (server, _directory, credential) = prepared(responses);
+        let output = run_grant(
+            &server,
+            &credential,
+            &["show", "github", "--org", organization_id, "--json"],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(json_output(&output)["credential"]["id"], credential_id);
+        let requests = server.finish();
+        let lines = request_lines(&requests);
+        assert_eq!(&lines[..2], [LIST_FIRST_PAGE, READ_SERVED]);
+        assert_eq!(
+            lines[lines.len() - 2],
+            format!(
+                "GET /api/v2/me/provider-credentials/{credential_id}/uses?limit=20&vocabulary=2 HTTP/1.1"
+            )
+        );
+    }
+}
+
+#[test]
+fn show_github_by_provider_without_a_named_organization_reports_both_rows() {
+    let (server, _directory, credential) = prepared(vec![both_github_credentials()]);
+    let output = run_grant(&server, &credential, &["show", "github", "--json"]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let document = json_output(&output);
+    assert_eq!(document["outcome"], "credential_ambiguous");
+    assert_eq!(
+        document["credentialIds"],
+        serde_json::json!([OAUTH_GRANT_ID, GLOBEX_OAUTH_GRANT_ID])
+    );
+    assert_eq!(request_lines(&server.finish()), [LIST_FIRST_PAGE]);
+}
+
+#[test]
+fn authorize_github_by_provider_sends_the_mutation_for_the_named_organizations_credential() {
+    let authorization = http_response_with_headers(
+        "201 Created",
+        Some("application/json"),
+        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
+        &serde_json::to_vec(&serde_json::json!({
+            "id": "pga_01k0z6r1w8f4jy2m7q9v3x5abf",
+            "runnerId": GLOBEX_RUNNER_ID,
+            "organizationId": GLOBEX_ORGANIZATION_ID,
+            "createdAt": "2026-11-06T09:00:00Z"
+        }))
+        .unwrap(),
+    );
+    let (server, _directory, credential) = prepared(vec![
+        both_github_credentials(),
+        serving_github_rows(),
+        authorization,
+    ]);
+    let output = run_grant(
+        &server,
+        &credential,
+        &[
+            "authorize",
+            "github",
+            "--runner",
+            GLOBEX_RUNNER_ID,
+            "--org",
+            GLOBEX_ORGANIZATION_ID,
+            "--yes",
+            "--json",
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(json_output(&output)["credentialId"], GLOBEX_OAUTH_GRANT_ID);
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_FIRST_PAGE,
+            READ_SERVED,
+            authorize_line(GLOBEX_OAUTH_GRANT_ID).as_str(),
+        ]
+    );
+    assert_eq!(
+        request_body(&requests[2]),
+        serde_json::json!({"runnerId": GLOBEX_RUNNER_ID})
+    );
+}
+
+#[test]
+fn authorize_a_credential_id_for_a_runner_refuses_org() {
+    let (server, _directory, credential) = prepared(vec![]);
+    let output = run_grant(
+        &server,
+        &credential,
+        &[
+            "authorize",
+            OAUTH_GRANT_ID,
+            "--runner",
+            GLOBEX_RUNNER_ID,
+            "--org",
+            GLOBEX_ORGANIZATION_ID,
+            "--yes",
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--org"));
+    assert!(server.finish().is_empty());
+}
+
 // A failed uses read ends the command as a failed grant read does.
 #[test]
 fn show_whose_uses_read_fails_exits_1_as_a_failed_grant_read_does() {
@@ -1947,12 +2074,13 @@ fn authorize_oauth_credential_for_a_named_pool() {
 }
 
 #[test]
-fn authorize_native_credential_in_its_own_organization_even_with_another_in_effect() {
+fn authorize_native_credential_by_id_in_its_own_organization_and_scope_provider_names() {
     let mut native = native_grant(NATIVE_GRANT_ID, "active");
     native["provider"] = "claude_code".into();
     let authorization = pool_authorization("aga_01k0z6r1w8f4jy2m7q9v3x5abf", ORGANIZATION_ID);
     let (server, _directory, credential) = prepared(vec![
-        page(&[native], None),
+        page(std::slice::from_ref(&native), None),
+        one(&native),
         json_http_response("200 OK", super::runner_administration::pool_list_body()),
         http_response_with_headers(
             "201 Created",
@@ -1961,19 +2089,18 @@ fn authorize_native_credential_in_its_own_organization_even_with_another_in_effe
             &serde_json::to_vec(&authorization).unwrap(),
         ),
     ]);
-    let output = run_grant_with_env(
-        &server,
-        &credential,
-        &[
-            "authorize",
-            "claude_code",
-            "--pool",
-            "builders",
-            "--yes",
-            "--json",
-        ],
-        &[("USEFUL_ORG", OTHER_ORGANIZATION_ID)],
-    );
+    let run = |name| {
+        run_grant_with_env(
+            &server,
+            &credential,
+            &["authorize", name, "--pool", "builders", "--yes", "--json"],
+            &[("USEFUL_ORG", OTHER_ORGANIZATION_ID)],
+        )
+    };
+    let other = run("claude_code");
+    assert_eq!(other.status.code(), Some(1), "{}", stderr(&other));
+    assert_eq!(json_output(&other)["outcome"], "credential_not_found");
+    let output = run(NATIVE_GRANT_ID);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(json_output(&output)["authorization"], authorization);
     let requests = server.finish();
@@ -1981,7 +2108,7 @@ fn authorize_native_credential_in_its_own_organization_even_with_another_in_effe
         format!("GET /api/v1/organizations/{ORGANIZATION_ID}/runner-pools?limit=200 HTTP/1.1");
     assert_eq!(
         request_lines(&requests),
-        [LIST_FIRST_PAGE, &pools, AUTHORIZE_NATIVE]
+        [LIST_FIRST_PAGE, READ_NATIVE, &pools, AUTHORIZE_NATIVE]
     );
     assert_eq!(
         request_body(requests.last().unwrap()),
@@ -4438,7 +4565,7 @@ fn create_starts_the_consent_opens_its_url_and_waits_for_the_grant() {
     reason = "the bound on useful's return is far below the opener's own life, so real time only separates returning from waiting for the opener"
 )]
 fn an_opener_that_waits_for_the_browser_to_quit_does_not_keep_the_consent_waiting() {
-    let mut responses = vec![nothing_held()];
+    let mut responses = vec![predating_served(), nothing_held()];
     responses.extend(approved("github"));
     let (server, _directory, credential) = prepared(responses);
     let opener = Opener::lingering();
@@ -4477,7 +4604,7 @@ fn an_opener_that_waits_for_the_browser_to_quit_does_not_keep_the_consent_waitin
     let poll = poll_line();
     assert_eq!(
         request_lines(&server.finish()),
-        [LIST_OAUTH, START_CONSENT, poll.as_str()]
+        [READ_SERVED, LIST_OAUTH, START_CONSENT, poll.as_str()]
     );
 }
 
@@ -4704,9 +4831,11 @@ fn a_github_consent_that_did_not_complete_names_acting_as_the_github_app() {
         |provider: &str| json_http_response("201 Created", consent_of(provider, "pending"));
     let mismatch = || polled(settled("github", "failed", "subject_mismatch"));
     let (server, _directory, credential) = prepared(vec![
+        predating_served(),
         nothing_held(),
         started_for("github"),
         mismatch(),
+        predating_served(),
         nothing_held(),
         started_for("github"),
         mismatch(),
@@ -4746,9 +4875,11 @@ fn a_github_consent_that_did_not_complete_names_acting_as_the_github_app() {
     // Any other GitHub consent that does not complete, and a refusal for want of GitHub, name it
     // too; another provider's names none.
     let (server, _directory, credential) = prepared(vec![
+        predating_served(),
         nothing_held(),
         started_for("github"),
         polled(settled("github", "expired", "session_expired")),
+        predating_served(),
         nothing_held(),
         problem("503 Service Unavailable", 503, "provider-unavailable"),
         nothing_held(),
@@ -4982,7 +5113,7 @@ fn create_connects_any_oauth_provider_the_deployment_serves_titled_as_it_serves_
     }
 }
 
-fn serving_organization_providers(items: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn serving_organization_providers(items: &[(&str, &str)]) -> Vec<u8> {
     let items: Vec<_> = items
         .iter()
         .map(|(provider, organization)| {
@@ -4996,6 +5127,190 @@ fn start_organization_consent(provider: &str, organization: &str) -> Vec<u8> {
     let mut pending = consent_of(provider, "pending");
     pending["organizationId"] = organization.into();
     json_http_response("201 Created", pending)
+}
+
+fn serving_github_rows() -> Vec<u8> {
+    json_http_response(
+        "200 OK",
+        serde_json::json!({"items": [
+            {"provider": "github", "kind": "oauth"},
+            {"provider": "github", "kind": "oauth", "organizationId": GLOBEX_ORGANIZATION_ID}
+        ]}),
+    )
+}
+
+#[test]
+fn create_all_connects_both_github_rows_once() {
+    let (server, _directory, credential) = prepared(vec![
+        nothing_held(),
+        serving_github_rows(),
+        json_http_response("201 Created", consent_of("github", "pending")),
+        problem("503 Service Unavailable", 503, "provider-unavailable"),
+        problem("503 Service Unavailable", 503, "provider-unavailable"),
+        start_organization_consent("github", GLOBEX_ORGANIZATION_ID),
+    ]);
+    let output = run_every(
+        &server,
+        &credential,
+        &Opener::new(0),
+        &[],
+        &["--all", "--no-wait", "--json"],
+    );
+
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_EVERY_KIND,
+            READ_SERVED,
+            START_CONSENT,
+            START_CONSENT,
+            START_CONSENT,
+            START_CONSENT
+        ]
+    );
+    assert_eq!(
+        request_body(&requests[2]),
+        serde_json::json!({"provider": "github"})
+    );
+    assert_eq!(
+        request_body(&requests[5]),
+        serde_json::json!({"provider": "github", "organization": GLOBEX_ORGANIZATION_ID})
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let consent_organizations: Vec<_> = events(&output)
+        .into_iter()
+        .filter(|event| event["event"] == "consent_required" && event["provider"] == "github")
+        .map(|event| event.get("organizationId").cloned())
+        .collect();
+    assert_eq!(
+        consent_organizations,
+        [None, Some(GLOBEX_ORGANIZATION_ID.into())]
+    );
+}
+
+#[test]
+fn create_github_connects_the_row_of_the_organization_named_by_id() {
+    let (server, _directory, credential) = prepared(vec![
+        serving_github_rows(),
+        nothing_held(),
+        start_organization_consent("github", GLOBEX_ORGANIZATION_ID),
+    ]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        &["github", "--org", GLOBEX_ORGANIZATION_ID, "--no-wait"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [READ_SERVED, LIST_OAUTH, START_CONSENT]
+    );
+    assert_eq!(
+        request_body(&requests[2]),
+        serde_json::json!({"provider": "github", "organization": GLOBEX_ORGANIZATION_ID})
+    );
+    let organization = format!("organization: {GLOBEX_ORGANIZATION_ID}");
+    assert!(stdout(&output).lines().any(|line| line == organization));
+}
+
+#[test]
+fn create_github_connects_the_row_of_the_only_active_organization() {
+    let mut completed = consent_of("github", "completed");
+    completed["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    completed["resultCredential"]["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    let (server, _directory, credential) = prepared(vec![
+        serving_github_rows(),
+        memberships(&[(GLOBEX_ORGANIZATION_ID, "globex")]),
+        nothing_held(),
+        start_organization_consent("github", GLOBEX_ORGANIZATION_ID),
+        polled(completed),
+    ]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        &["github", "--json"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            READ_SERVED,
+            LIST_MEMBERSHIPS,
+            LIST_OAUTH,
+            START_CONSENT,
+            &poll_line()
+        ]
+    );
+    assert_eq!(
+        request_body(&requests[3]),
+        serde_json::json!({"provider": "github", "organization": GLOBEX_ORGANIZATION_ID})
+    );
+    let events = events(&output);
+    assert_eq!(events[0]["event"], "consent_required");
+    assert_eq!(events[0]["organizationId"], GLOBEX_ORGANIZATION_ID);
+    assert_eq!(events[1]["event"], "consent_result");
+    assert_eq!(events[1]["organizationId"], GLOBEX_ORGANIZATION_ID);
+}
+
+#[test]
+fn create_github_refuses_org_when_that_organization_has_no_row() {
+    let (server, _directory, credential) = prepared(vec![serving_github_rows()]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        &["github", "--org", ORGANIZATION_ID],
+    );
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--org"), "{}", stderr(&output));
+    assert_eq!(request_lines(&server.finish()), [READ_SERVED]);
+}
+
+#[test]
+fn create_github_connects_the_deployment_row_without_an_organization_in_effect() {
+    let mut globex = oauth_grant_unauthorized(OAUTH_GRANT_ID);
+    globex["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    for grants in [nothing_held(), page(&[globex], None)] {
+        let (server, _directory, credential) = prepared(vec![
+            serving_github_rows(),
+            memberships(&[
+                (ORGANIZATION_ID, "acme"),
+                (GLOBEX_ORGANIZATION_ID, "globex"),
+            ]),
+            grants,
+            json_http_response("201 Created", consent_of("github", "pending")),
+        ]);
+        let output = run_create(
+            &server,
+            &credential,
+            &Opener::new(0),
+            Place::Headless,
+            &["github", "--no-wait", "--json"],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let requests = server.finish();
+        assert_eq!(
+            request_lines(&requests),
+            [READ_SERVED, LIST_MEMBERSHIPS, LIST_OAUTH, START_CONSENT]
+        );
+        assert_eq!(
+            request_body(&requests[3]),
+            serde_json::json!({"provider": "github"})
+        );
+        assert!(events(&output)[0].get("organizationId").is_none());
+    }
 }
 
 #[test]
@@ -6445,7 +6760,7 @@ fn create_refuses_an_unsafe_file_or_an_option_the_provider_does_not_take_before_
     let spaced = path("spaced", format!("{CLAUDE_TOKEN} more\n").as_bytes(), 0o600);
     let empty = path("empty", b"", 0o600);
     let wide = path("wide", "x".repeat(4097).as_bytes(), 0o600);
-    let cases: [&[&str]; 19] = [
+    let cases: [&[&str]; 21] = [
         &["codex", "--from-file", &readable],
         &["codex", "--from-file", &read_only],
         &["codex", "--from-file", &alias],
@@ -6458,7 +6773,9 @@ fn create_refuses_an_unsafe_file_or_an_option_the_provider_does_not_take_before_
         &["codex", "--token-file", &login],
         &["codex", "--login", "--device"],
         &["codex", "--from-file", &login, "--login"],
-        &["github", "--org", "acme"],
+        &["github", "--login"],
+        &["github", "--device"],
+        &["github", "--from-file", &login],
         &["linear", "--from-file", &login],
         &["gitlab.com", "--device"],
         &["github", "--token-file", &login],
@@ -6487,6 +6804,10 @@ fn create_refuses_an_unsafe_file_or_an_option_the_provider_does_not_take_before_
             stderr(&output)
         );
         assert!(output.stdout.is_empty(), "{args:?}");
+        // The remedy for a deployment provider names no organization, GitHub's included.
+        if args[0] == "github" {
+            assert!(!stderr(&output).contains("--org"), "{}", stderr(&output));
+        }
         assert_eq!(codex.recorded("arguments"), None, "{args:?}");
         assert!(server.finish().is_empty(), "{args:?}");
     }
@@ -6710,8 +7031,13 @@ fn create_codex_imports_for_the_organization_in_effect() {
 fn create_of_an_oauth_provider_reads_no_organization_the_variable_names() {
     // The variable is not an option: it is neither refused nor read, valid or not.
     for variable in ["acme", "Not an organization"] {
-        let (server, _directory, credential) =
-            prepared([vec![nothing_held()], approved("github").to_vec()].concat());
+        let (server, _directory, credential) = prepared(
+            [
+                vec![serving(&["github"]), nothing_held()],
+                approved("github").to_vec(),
+            ]
+            .concat(),
+        );
         let opener = Opener::new(0);
         let output = create_command(
             &server,
@@ -6734,7 +7060,7 @@ fn create_of_an_oauth_provider_reads_no_organization_the_variable_names() {
         let poll = poll_line();
         assert_eq!(
             request_lines(&server.finish()),
-            [LIST_OAUTH, START_CONSENT, poll.as_str()],
+            [READ_SERVED, LIST_OAUTH, START_CONSENT, poll.as_str()],
             "{variable}"
         );
     }
@@ -8392,6 +8718,95 @@ fn providers_of(event: &serde_json::Value, entries: &str) -> Vec<String> {
         .collect()
 }
 
+fn github_workflow_tree() -> Tree {
+    Tree::new(
+        &[(
+            "root.yaml",
+            &GITLAB_WORKFLOW.replace("tools: [glab]", "tools: [gh]"),
+        )],
+        true,
+    )
+}
+
+#[test]
+fn create_workflow_connects_github_in_the_organization_when_only_deployment_github_is_held() {
+    let tree = github_workflow_tree();
+    let mut failed = consent_of("github", "failed");
+    failed["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    let (server, _directory, credential) = prepared(vec![
+        holding(&["github"], false),
+        serving_github_rows(),
+        memberships(&[(GLOBEX_ORGANIZATION_ID, "globex")]),
+        start_organization_consent("github", GLOBEX_ORGANIZATION_ID),
+        polled(failed),
+    ]);
+    let output = run_in(
+        &server,
+        &credential,
+        &Opener::new(0),
+        &[],
+        Git::new().in_tree(&tree),
+        &["--workflow", "root.yaml"],
+    );
+
+    let report = stdout(&output);
+    assert!(
+        report.lines().any(|line| line == "sign in: github"),
+        "{report}"
+    );
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_EVERY_KIND,
+            READ_SERVED,
+            LIST_MEMBERSHIPS,
+            START_CONSENT,
+            &poll_line()
+        ]
+    );
+    assert_eq!(
+        request_body(&requests[3]),
+        serde_json::json!({"provider": "github", "organization": GLOBEX_ORGANIZATION_ID})
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        report.contains(&format!(
+            "useful account credential connect github --org {GLOBEX_ORGANIZATION_ID}"
+        )),
+        "{report}"
+    );
+}
+
+#[test]
+fn create_workflow_keeps_github_already_held_in_the_organization() {
+    let tree = github_workflow_tree();
+    let mut globex = oauth_grant(OAUTH_GRANT_ID, "github", "active");
+    globex["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
+    let (server, _directory, credential) = prepared(vec![
+        page(&[globex], None),
+        serving_github_rows(),
+        memberships(&[(GLOBEX_ORGANIZATION_ID, "globex")]),
+    ]);
+    let output = run_in(
+        &server,
+        &credential,
+        &Opener::new(0),
+        &[],
+        Git::new().in_tree(&tree),
+        &["--workflow", "root.yaml", "--json"],
+    );
+
+    let events = events(&output);
+    assert_eq!(providers_of(&events[0], "held"), ["github"]);
+    assert_eq!(summary(&events), ("nothing_to_create".to_owned(), vec![]));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        request_lines(&server.finish()),
+        [LIST_EVERY_KIND, READ_SERVED, LIST_MEMBERSHIPS]
+    );
+}
+
 const CLAUDE_CODE_ORIGINS: &str = r#"[{"declaration": "agent_profile", "workflow": "child.yaml", "node": {"kind": "step", "id": "draft"}, "name": "writing"}]"#;
 const LINEAR_ORIGINS: &str =
     r#"[{"declaration": "forwarded_variable", "workflow": "root.yaml", "name": "LINEAR_API_KEY"}]"#;
@@ -9529,6 +9944,7 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
             connection_page(&[], None),
             organization(),
             grants,
+            predating_served(),
         ]
     };
     let (server, _directory, credential) = prepared(
@@ -9681,6 +10097,7 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
         authorizations.trim_end(),
         READ_ACME,
         LIST_EVERY_KIND,
+        READ_SERVED,
     ];
     assert_eq!(
         request_lines(&requests),
@@ -9762,7 +10179,13 @@ fn the_plan_names_acting_as_the_github_app_beside_a_github_sign_in() {
         true,
     );
     let git = Git::new();
-    let answers = || [vec![nothing_held()], approved("github").to_vec()].concat();
+    let answers = || {
+        [
+            vec![nothing_held(), predating_served()],
+            approved("github").to_vec(),
+        ]
+        .concat()
+    };
     let (server, _directory, credential) = prepared(
         [
             answers(),

@@ -259,27 +259,24 @@ impl Command {
                 Err(ending) => return ended(ending, derived).map_err(Into::into),
             }
         }
+        let needs_github = reported
+            .reported
+            .requirements
+            .iter()
+            .any(|requirement| requirement.kind == CredentialKind::Github);
         // Show the GitHub integration authorizations on the runner beside the requirement.
         let authorization = match &runner {
-            Some(runner)
-                if reported
-                    .reported
-                    .requirements
-                    .iter()
-                    .any(|requirement| requirement.kind == CredentialKind::Github) =>
-            {
-                match authorizations::read(&session, runner)? {
-                    Ok(authorization) => authorization,
-                    Err(ending) => return ended(ending, derived).map_err(Into::into),
-                }
-            }
+            Some(runner) if needs_github => match authorizations::read(&session, runner)? {
+                Ok(authorization) => authorization,
+                Err(ending) => return ended(ending, derived).map_err(Into::into),
+            },
             _ => None,
         };
         let slack = read_slack(&session, &organization, &reported, bindings);
-        // The member's grants, of the coding agents those of the organization in
-        // effect; a service principal holds none.
+        // The member's grants, scoped to the organization in effect for coding agents and
+        // organization-managed GitHub grants. A service principal holds none.
         let held = if human {
-            match grant::held(deployment, policy, Some(&organization))? {
+            match grant::held(deployment, policy, Some(&organization), needs_github)? {
                 Ok(grants) => Some(Held::new(grants, runner.as_deref())),
                 Err(MemberGrantFailure::Unauthenticated) => {
                     return signed_out.end(derived, bindings).map_err(Into::into);

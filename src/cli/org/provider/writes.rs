@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
@@ -34,8 +34,14 @@ type Row = HashMap<String, Value>;
 pub(super) struct AddCommand {
     #[arg(value_name = "ISSUER", help = "OAuth issuer URL")]
     issuer: String,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "JSON provider row file (required when discovery returns only a proposal)"
+    )]
+    row: Option<PathBuf>,
     #[command(flatten)]
-    input: RowArgs,
+    client: ClientArgs,
     #[command(flatten)]
     options: ProviderOptions,
 }
@@ -44,8 +50,10 @@ pub(super) struct AddCommand {
 pub(super) struct UpdateCommand {
     #[command(flatten)]
     target: ProviderTarget,
+    #[arg(long, value_name = "FILE", help = "JSON provider row file")]
+    row: PathBuf,
     #[command(flatten)]
-    input: RowArgs,
+    client: ClientArgs,
     #[arg(
         long,
         value_name = "REVISION",
@@ -64,9 +72,7 @@ pub(super) struct RemoveCommand {
 }
 
 #[derive(Debug, Args)]
-struct RowArgs {
-    #[arg(long, value_name = "FILE", help = "JSON provider row file")]
-    row: PathBuf,
+struct ClientArgs {
     #[arg(
         long,
         value_name = "ID",
@@ -97,26 +103,26 @@ impl ConfiguredClient {
     }
 }
 
-impl RowArgs {
-    fn read_row(&self) -> anyhow::Result<Row> {
-        let file = File::open(&self.row)
-            .with_context(|| format!("open provider row file {}", self.row.display()))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_ROW + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("read provider row file {}", self.row.display()))?;
-        if bytes.len() as u64 > MAX_ROW {
-            bail!("provider row file exceeds 16 KiB");
-        }
-        serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow::anyhow!(
-                "provider row file must be one JSON object (line {}, column {})",
-                error.line(),
-                error.column()
-            )
-        })
+fn read_row(path: &Path) -> anyhow::Result<Row> {
+    let file =
+        File::open(path).with_context(|| format!("open provider row file {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ROW + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read provider row file {}", path.display()))?;
+    if bytes.len() as u64 > MAX_ROW {
+        bail!("provider row file exceeds 16 KiB");
     }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "provider row file must be one JSON object (line {}, column {})",
+            error.line(),
+            error.column()
+        )
+    })
+}
 
+impl ClientArgs {
     fn read_client(self) -> anyhow::Result<Option<ConfiguredClient>> {
         let (Some(id), Some(path)) = (self.client_id, self.client_secret_file) else {
             return Ok(None);
@@ -139,16 +145,22 @@ impl AddCommand {
     pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
         // Refused before the row file or the client secret is read.
         self.options.require_human_session()?;
-        let row = self.input.read_row().map_err(usage)?;
+        let row = self
+            .row
+            .as_deref()
+            .map(read_row)
+            .transpose()
+            .map_err(usage)?;
         if row
-            .get("issuer")
+            .as_ref()
+            .and_then(|row| row.get("issuer"))
             .is_some_and(|value| value.as_str() != Some(self.issuer.as_str()))
         {
             return Err(usage(anyhow::anyhow!(
                 "the provider row issuer must match ISSUER"
             )));
         }
-        let client = self.input.read_client().map_err(usage)?;
+        let client = self.client.read_client().map_err(usage)?;
         self.options.execute(deployment, |providers| {
             providers.add(&self.issuer, row, client)
         })
@@ -158,8 +170,8 @@ impl AddCommand {
 impl UpdateCommand {
     pub(super) fn execute(self, deployment: &Deployment) -> CommandResult {
         self.target.options.require_human_session()?;
-        let row = self.input.read_row().map_err(usage)?;
-        let client = self.input.read_client().map_err(usage)?;
+        let row = read_row(&self.row).map_err(usage)?;
+        let client = self.client.read_client().map_err(usage)?;
         self.target.options.execute(deployment, |providers| {
             providers.update(&self.target.provider, self.revision, row, client)
         })
@@ -191,7 +203,7 @@ impl OrgProviders<'_> {
     fn add(
         &self,
         issuer: &str,
-        row: Row,
+        row: Option<Row>,
         client: Option<ConfiguredClient>,
     ) -> anyhow::Result<ExitCode> {
         let discovery =
@@ -199,11 +211,23 @@ impl OrgProviders<'_> {
                 Ok(discovery) => discovery,
                 Err(failure) => return self.write_failure(&failure),
             };
-        let Some(proposal) = discovery.proposal else {
+        let mut merged = if let Some(discovered) = discovery.row {
+            discovered
+        } else if let Some(proposal) = discovery.proposal {
+            if row.is_none() {
+                writeln!(
+                    io::stderr().lock(),
+                    "error: --row is required when discovery returns only a proposal"
+                )?;
+                return Ok(ExitCode::UsageError);
+            }
+            serde_json::from_value(serde_json::to_value(proposal)?)?
+        } else {
             return output::discovery(&discovery, self.json);
         };
-        let mut merged = serde_json::from_value::<Row>(serde_json::to_value(proposal)?)?;
-        merged.extend(row);
+        if let Some(row) = row {
+            merged.extend(row);
+        }
         let result = self.mutation(|api, key| {
             let mut request = OrganizationProviderRowCreateRequest::new(merged.clone());
             request.client = client.as_ref().map(ConfiguredClient::request);

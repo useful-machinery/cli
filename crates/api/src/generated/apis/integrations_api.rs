@@ -1734,7 +1734,7 @@ pub fn disconnect_slack_integration(
     }
 }
 
-/// Reads the issuer's authorization server metadata once, connecting only to a host every one of whose addresses is public, and answers what it names and a proposed row, or the reason there is none. A discovery changes nothing, stores nothing and takes no Idempotency-Key; a read that found nothing is answered 200 with its reason. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-invalid`.
+/// For the deployment's github issuer, returns its row ready to create without reading metadata. For other issuers, reads the issuer's authorization server metadata once, connecting only to a host every one of whose addresses is public, and answers what it names and a proposed row, or the reason there is none. A discovery changes nothing, stores nothing and takes no Idempotency-Key; a read that found nothing is answered 200 with its reason. Only an active owner of the organization can use this operation. Refuses with `provider-credentials-off` when provider credentials are off. Other operation-specific problems include `provider-row-invalid`.
 pub fn discover_organization_provider(
     configuration: &configuration::Configuration,
     organization_ref: &str,

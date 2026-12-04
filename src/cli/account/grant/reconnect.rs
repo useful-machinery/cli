@@ -24,7 +24,7 @@ use useful_human_auth::Deployment;
 use super::super::super::secret_file::FileMode;
 use super::consent::{ConsentProvider, Options, write_not_reconnected, write_refusal};
 use super::create::{self, Flow, Login, ProviderArg, Store, first_given};
-use super::{GRANT_HELP, GrantArg, Resolved, material, output};
+use super::{CredentialSelection, GRANT_HELP, GrantArg, Resolved, material, output};
 
 pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential or secret, keeping its ID and the runners it is authorized for";
 
@@ -72,6 +72,9 @@ pub(super) struct Command {
     no_wait: bool,
 
     #[command(flatten)]
+    org: crate::cli::context::OrgArgs,
+
+    #[command(flatten)]
     options: Options,
 }
 
@@ -98,7 +101,8 @@ impl Command {
             GrantArg::Provider(_) if !target.native() => None,
             _ => self.read_login()?,
         };
-        let found = match self.read_grant(deployment, &target)? {
+        let selection = CredentialSelection::new(&target, &self.org)?;
+        let found = match self.read_grant(deployment, &selection)? {
             Ok(found) => found,
             Err(exit) => return Ok(exit),
         };
@@ -146,12 +150,22 @@ impl Command {
     fn read_grant(
         &self,
         deployment: &Deployment,
-        target: &GrantArg,
+        selection: &CredentialSelection<'_>,
     ) -> anyhow::Result<Result<Reconnecting, ExitCode>> {
         let api_url = deployment.fingerprint().api_url();
         let json = self.options.json;
+        let target = selection.name;
         let read = super::with_api(deployment, &self.options, |api| {
-            match (super::resolve(api, target), target.token_service()) {
+            let mut token_services = None;
+            match (
+                super::resolve(
+                    api,
+                    target,
+                    selection.organization.as_deref(),
+                    &mut token_services,
+                ),
+                target.token_service(),
+            ) {
                 (Ok(Resolved::Grant(grant)), _) if !super::unrevoked(&grant) => {
                     Err(MemberGrantFailure::GrantNotFound)
                 }
@@ -159,7 +173,8 @@ impl Command {
                 // leaves look it up, once the served read names a token service; one the
                 // deployment no longer serves is still found, and Cloud answers for it.
                 (Err(MemberGrantFailure::GrantNotFound), Some(name)) => {
-                    let served = integration_token::served(api)?;
+                    let served =
+                        token_services.map_or_else(|| integration_token::served(api), Ok)?;
                     if served.is_empty() {
                         return Err(MemberGrantFailure::GrantNotFound);
                     }

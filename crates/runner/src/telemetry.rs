@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use opentelemetry::propagation::{Injector, TextMapPropagator};
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt, Tracer, TracerProvider};
@@ -72,6 +72,7 @@ pub(crate) mod attribute {
     pub(crate) const HARNESS_QUALIFICATION_VERSION: &str = "um.harness.qualification_version";
     pub(crate) const HARNESS_VERSION: &str = "um.harness.version";
     pub(crate) const HANDSHAKE_COMPLETED: &str = "um.runner.handshake_completed";
+    pub(crate) const HOST_UPTIME_MS: &str = "um.host.uptime_ms";
     pub(crate) const OPENING_ACKNOWLEDGED: &str = "um.runner.opening_acknowledged";
     pub(crate) const RUN_ID: &str = "um.run.id";
     pub(crate) const RUN_RESULT: &str = "um.run.result";
@@ -87,6 +88,7 @@ pub(crate) mod attribute {
     pub(crate) const INTERRUPTION_CAUSE: &str = "um.interruption.cause";
     pub(crate) const EXECUTOR_FAULT_REASON: &str = "um.executor_fault.reason";
     pub(crate) const DIAGNOSTIC_STAGE: &str = "um.diagnostic.stage";
+    pub(crate) const RUNNER_ASSIGNMENT_ORDINAL: &str = "um.runner.assignment_ordinal";
     pub(crate) const RUNNER_BOOT_ID: &str = "um.runner.boot_id";
     pub(crate) const RUNNER_ID: &str = "um.runner.id";
     pub(crate) const RUNNER_SEQUENCE: &str = "um.runner.sequence";
@@ -141,6 +143,7 @@ pub(crate) mod attribute {
     /// for a refused workflow tree, the validation code and the location's kind, never
     /// the path or the step.
     pub(crate) const PROTOCOL_DECLINE_CAUSE: &str = "um.protocol.decline_cause";
+    pub(crate) const WORKFLOW_NAME: &str = "um.workflow.name";
     pub(crate) const WORKFLOW_VALIDATION_CODE: &str = "um.workflow.validation_code";
     pub(crate) const WORKFLOW_VALIDATION_LOCATION: &str = "um.workflow.validation_location";
     pub(crate) const PROTOCOL_DECLINE_REASON: &str = "um.protocol.decline_reason";
@@ -166,6 +169,12 @@ pub(crate) mod attribute {
     pub(crate) const STEP_EXECUTION_NUMBER: &str = "um.step.execution_number";
     pub(crate) const STEP_RECOVERY_ROUND: &str = "um.step.recovery_round";
     pub(crate) const STEP_RECOVERY_FAILURE_KIND: &str = "um.step.recovery_failure_kind";
+    pub(crate) const TREE_RUN_DEPTH: &str = "um.tree.run_depth";
+    pub(crate) const TREE_RUN_PATH: &str = "um.tree.run_path";
+    pub(crate) const TREE_RUN_ATTEMPT: &str = "um.tree.run_attempt";
+    pub(crate) const TREE_FIRST_STEP_WAIT_MS: &str = "um.tree.first_step_wait_ms";
+    pub(crate) const TREE_STEP_INVOCATION_MS: &str = "um.tree_step.invocation_ms";
+    pub(crate) const TREE_STEP_INVOCATION_COUNT: &str = "um.tree_step.invocation_count";
 }
 
 const EVENT_NAME: &str = "event.name";
@@ -740,7 +749,7 @@ impl Recorder {
         name: &'static str,
         attributes: impl IntoIterator<Item = KeyValue>,
     ) -> Event {
-        self.source.start(&Context::new(), name, attributes)
+        self.source.start(&Context::new(), name, attributes, None)
     }
 
     // record writes one instantaneous, reviewed diagnostic without creating a
@@ -789,6 +798,7 @@ impl EventSource {
         parent: &Context,
         name: &'static str,
         attributes: impl IntoIterator<Item = KeyValue>,
+        started: Option<SystemTime>,
     ) -> Event {
         let mut fields = BTreeMap::new();
         let mut span_attributes = Vec::new();
@@ -807,12 +817,16 @@ impl EventSource {
             );
         }
 
-        let span = self
+        let builder = self
             .tracer
             .span_builder(name)
             .with_kind(SpanKind::Internal)
-            .with_attributes(span_attributes)
-            .start_with_context(&self.tracer, parent);
+            .with_attributes(span_attributes);
+        let builder = match started {
+            Some(started) => builder.with_start_time(started),
+            None => builder,
+        };
+        let span = builder.start_with_context(&self.tracer, parent);
         Event {
             inner: Arc::new(EventInner {
                 context: Context::new().with_span(span),
@@ -875,7 +889,24 @@ impl Event {
     ) -> Event {
         self.inner
             .source
-            .start(&self.inner.context, name, attributes)
+            .start(&self.inner.context, name, attributes, None)
+    }
+
+    // Records a child event for an interval already measured by the caller.
+    pub(crate) fn child_interval(
+        &self,
+        name: &'static str,
+        started: SystemTime,
+        ended: SystemTime,
+        attributes: impl IntoIterator<Item = KeyValue>,
+        outcome: Outcome,
+    ) {
+        let event = self
+            .inner
+            .source
+            .start(&self.inner.context, name, attributes, Some(started));
+        let duration = ended.duration_since(started).unwrap_or_default();
+        event.finish_with_duration(outcome, integer_u128(duration.as_millis()), Some(ended));
     }
 
     pub(crate) fn inject_trace_context(&self, injector: &mut dyn Injector) {
@@ -905,6 +936,10 @@ impl Event {
     }
 
     pub(crate) fn finish(&self, outcome: Outcome) {
+        self.finish_with_duration(outcome, self.elapsed_milliseconds(), None);
+    }
+
+    fn finish_with_duration(&self, outcome: Outcome, duration_ms: i64, ended: Option<SystemTime>) {
         let (event, prior_dropped_count) = {
             let mut state = self
                 .inner
@@ -921,7 +956,6 @@ impl Event {
                 OUTCOME.to_owned(),
                 Value::String(outcome.as_str().to_owned()),
             );
-            let duration_ms = self.elapsed_milliseconds();
             state
                 .fields
                 .insert(DURATION_MS.to_owned(), Value::Number(duration_ms.into()));
@@ -949,7 +983,10 @@ impl Event {
                     Value::String(span_context.span_id().to_string()),
                 );
             }
-            span.end();
+            match ended {
+                Some(ended) => span.end_with_timestamp(ended),
+                None => span.end(),
+            }
 
             let event = state
                 .fields
@@ -990,6 +1027,13 @@ pub(crate) fn integer(value: u64) -> i64 {
 
 pub(crate) fn integer_u128(value: u128) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn host_uptime_ms() -> Option<i64> {
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds = uptime.split_whitespace().next()?.parse().ok()?;
+    let uptime = Duration::try_from_secs_f64(seconds).ok()?;
+    Some(integer_u128(uptime.as_millis()))
 }
 
 /// The closed class a record carries for an I/O failure, never its message:
@@ -1272,6 +1316,36 @@ mod tests {
             child_attribute("um.outcome"),
             Some(&opentelemetry::Value::String("rejected".into()))
         );
+    }
+
+    #[test]
+    fn a_child_interval_uses_the_supplied_span_times_and_local_duration() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (recorder, capture) = test_recorder("rbt_fixture");
+        let parent = recorder.start("runner.run", []);
+        let started = UNIX_EPOCH + Duration::from_secs(1_000);
+        let ended = started + Duration::from_secs(10);
+        parent.child_interval("runner.tree_step", started, ended, [], Outcome::Success);
+
+        let events = capture.events();
+        let spans = capture.spans();
+        assert_eq!(events.len(), 1);
+        assert_eq!(spans.len(), 1);
+        let event = &events[0];
+        let span = &spans[0];
+        assert_eq!(event["event.name"], "runner.tree_step");
+        assert_eq!(event["duration_ms"], 10_000);
+        assert_eq!(event["trace_id"], span.span_context.trace_id().to_string());
+        assert_eq!(event["span_id"], span.span_context.span_id().to_string());
+        assert_eq!(span.start_time, started);
+        assert_eq!(span.end_time, ended);
+
+        parent.finish(Outcome::Success);
+        let parent_event = capture.event("runner.run");
+        assert_eq!(event["parent_span_id"], parent_event["span_id"]);
+        assert_eq!(event["parent_span_id"], span.parent_span_id.to_string());
+        assert_eq!(event["trace_id"], parent_event["trace_id"]);
     }
 
     #[test]
