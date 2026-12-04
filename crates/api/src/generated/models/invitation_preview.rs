@@ -29,6 +29,9 @@ pub struct InvitationPreview {
     /// The invitation target variant proven by this preview.
     #[serde(rename = "targetKind")]
     pub target_kind: TargetKind,
+    /// The human inviter's name when the organization is represented by that person.
+    #[serde(rename = "inviterDisplayName", skip_serializing_if = "Option::is_none")]
+    pub inviter_display_name: Option<String>,
     #[serde(rename = "expiresAt")]
     pub expires_at: String,
 }
@@ -48,6 +51,7 @@ impl InvitationPreview {
             organization_display_name,
             organization_slug,
             target_kind,
+            inviter_display_name: None,
             expires_at,
         }
     }

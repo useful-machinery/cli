@@ -371,6 +371,18 @@ pub enum PreviewInvitationError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`preview_invitation_link`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PreviewInvitationLinkError {
+    Status400(models::Problem),
+    Status409(models::Problem),
+    Status413(models::Problem),
+    Status415(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`remind_invitation`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -2293,6 +2305,67 @@ pub fn preview_invitation(
     } else {
         let content = resp.text()?;
         let entity: Option<PreviewInvitationError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Reveals organization metadata to anyone presenting the valid email invitation capability. Missing, wrong, expired, terminal, and inaccessible invitations share one unavailable response.  Problem types: 409 `invitation-unavailable`.
+pub fn preview_invitation_link(
+    configuration: &configuration::Configuration,
+    invitation_id: &str,
+    invitation_capability_request: models::InvitationCapabilityRequest,
+) -> Result<models::InvitationPreview, Error<PreviewInvitationLinkError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_invitation_id = invitation_id;
+    let p_body_invitation_capability_request = invitation_capability_request;
+
+    let uri_str = format!(
+        "{}/v1/invitations/{invitationId}/link-preview",
+        configuration.base_path,
+        invitationId = crate::generated::apis::urlencode(p_path_invitation_id)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.json(&p_body_invitation_capability_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::InvitationPreview`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::InvitationPreview`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<PreviewInvitationLinkError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
