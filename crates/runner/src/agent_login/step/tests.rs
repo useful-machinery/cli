@@ -24,7 +24,7 @@ use crate::control_protocol::{AgentLoginProvider, CredentialMode, OverviewCloudW
 use crate::service::FAKE_GRANT_ID;
 use crate::service::{
     FAKE_GRANT_TOKEN_SENTINEL, FakeAgentLoginCloud, FakeGrantToken, controlled_sleeper,
-    fake_grant_token, with_watchdog,
+    fake_codex_authorized, fake_grant_token, with_watchdog,
 };
 
 const GITHUB: AgentLoginProvider = AgentLoginProvider::Github;
@@ -475,11 +475,6 @@ fn a_requirement_with_no_member_can_wait_only_for_other_sides() {
         None,
     );
     let resolver = offer.commands.step_resolver().unwrap();
-    let missing = StepCredentialOutcome::Unmet {
-        reason: CredentialWaitReason::Missing,
-        resets_at: None,
-        no_member: true,
-    };
     for (provider, grant_provider) in [
         (
             IntegrationProvider::Linear,
@@ -490,20 +485,96 @@ fn a_requirement_with_no_member_can_wait_only_for_other_sides() {
             GrantProvider::token_service("openai").unwrap(),
         ),
     ] {
-        for (side, expected) in [
-            (IntegrationAs::Member, StepCredentialOutcome::Unavailable),
-            (IntegrationAs::Any, missing),
-            (IntegrationAs::Org, missing),
+        for (side, failure, expected) in [
+            (
+                IntegrationAs::Member,
+                GrantTokenFailure::Refused(GrantTokenRefusal::NoMember),
+                StepCredentialOutcome::Unavailable,
+            ),
+            (
+                IntegrationAs::Any,
+                GrantTokenFailure::RefusedWithoutMember(GrantTokenRejection::NeedsAttention(
+                    CredentialReason::Expired,
+                )),
+                StepCredentialOutcome::Unmet {
+                    reason: CredentialWaitReason::Expired,
+                    resets_at: None,
+                    no_member: true,
+                },
+            ),
+            (
+                IntegrationAs::Any,
+                GrantTokenFailure::NeedsAttention(CredentialReason::Expired),
+                StepCredentialOutcome::unmet(CredentialWaitReason::Expired),
+            ),
         ] {
             fixture.cloud.answer_grant_token_at(
                 grant_provider.clone(),
                 side,
-                FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::NoMember)),
+                FakeGrantToken::Fail(failure),
             );
             let answer = resolver.resolve(request("build", provider, side)).unwrap();
             assert_eq!(answer.outcomes, [(provider, expected)].into(), "{side:?}");
             assert!(answer.environment.is_empty());
         }
+    }
+}
+
+#[test]
+fn a_refused_codex_login_keeps_its_wait_when_the_key_refusal_says_no_member() {
+    // A wait names a side, so a requirement only a member meets keeps the member.
+    for (side, key_refusal, no_member) in [
+        (
+            IntegrationAs::Any,
+            GrantTokenFailure::RefusedWithoutMember(GrantTokenRejection::Refused(
+                GrantTokenRefusal::Unauthorized,
+            )),
+            true,
+        ),
+        (
+            IntegrationAs::Member,
+            GrantTokenFailure::Refused(GrantTokenRefusal::NoMember),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.list(&[]);
+        fixture.cloud.answer(fake_codex_authorized(1));
+        let mode = Some(CredentialMode::Cloud);
+        let admission = fixture.admit_in(mode, ASSIGNMENT);
+        let directory = LoginDirectory::beside(&fixture.state_path());
+        let offer = offer_with_grant_tokens(
+            &EnvironmentSnapshot::default(),
+            Some(&directory),
+            Some(&admission.tokens),
+            Vec::new(),
+            mode,
+        );
+        let resolver = offer.commands.step_resolver().unwrap();
+        let provider = IntegrationProvider::Codex;
+        let request = request("agent", provider, side);
+        let first = resolver.resolve(request.clone()).unwrap();
+        assert_eq!(first.outcomes[&provider], StepCredentialOutcome::Met);
+        let [lease] = first.leases.try_into().unwrap();
+        resolver
+            .release(lease, Some(HarnessLoginOutcome::Refused))
+            .unwrap();
+
+        fixture.cloud.answer_grant_token_at(
+            GrantProvider::token_service("openai").unwrap(),
+            side,
+            FakeGrantToken::Fail(key_refusal),
+        );
+        let blocked = resolver.resolve(request).unwrap();
+        assert_eq!(
+            blocked.outcomes[&provider],
+            StepCredentialOutcome::Unmet {
+                reason: CredentialWaitReason::Refused,
+                resets_at: None,
+                no_member,
+            },
+            "{side:?}"
+        );
     }
 }
 

@@ -682,20 +682,57 @@ pub(crate) enum CredentialReason {
 pub(crate) enum GrantTokenFailure {
     Refused(GrantTokenRefusal),
     NeedsAttention(CredentialReason),
+    /// The organization's side refused after Cloud found the run has no member.
+    RefusedWithoutMember(GrantTokenRejection),
     /// Cloud has no such route, so it authorizes nothing.
     NoRoute,
     Cloud(CloudFailure),
 }
 
-impl GrantTokenFailure {
-    /// The refusal label used in credential pick reports.
-    pub(crate) fn refusal(self) -> Option<GrantTokenRefusal> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GrantTokenRejection {
+    Refused(GrantTokenRefusal),
+    NeedsAttention(CredentialReason),
+}
+
+impl GrantTokenRejection {
+    fn failure(self, no_member: bool) -> GrantTokenFailure {
+        if no_member {
+            return GrantTokenFailure::RefusedWithoutMember(self);
+        }
         match self {
-            Self::Refused(GrantTokenRefusal::NoMember) => Some(GrantTokenRefusal::Unauthorized),
-            Self::Refused(refusal) => Some(refusal),
-            Self::NeedsAttention(_) => Some(GrantTokenRefusal::NeedsAttention),
+            Self::Refused(reason) => GrantTokenFailure::Refused(reason),
+            Self::NeedsAttention(reason) => GrantTokenFailure::NeedsAttention(reason),
+        }
+    }
+}
+
+impl GrantTokenFailure {
+    pub(super) fn rejection(self) -> Option<GrantTokenRejection> {
+        match self {
+            Self::Refused(reason) => Some(GrantTokenRejection::Refused(reason)),
+            Self::NeedsAttention(reason) => Some(GrantTokenRejection::NeedsAttention(reason)),
+            Self::RefusedWithoutMember(rejection) => Some(rejection),
             Self::NoRoute | Self::Cloud(_) => None,
         }
+    }
+
+    pub(super) fn no_member(self) -> bool {
+        matches!(
+            self,
+            Self::Refused(GrantTokenRefusal::NoMember) | Self::RefusedWithoutMember(_)
+        )
+    }
+
+    /// The refusal label used in credential pick reports.
+    pub(crate) fn refusal(self) -> Option<GrantTokenRefusal> {
+        Some(match self.rejection()? {
+            GrantTokenRejection::Refused(GrantTokenRefusal::NoMember) => {
+                GrantTokenRefusal::Unauthorized
+            }
+            GrantTokenRejection::Refused(refusal) => refusal,
+            GrantTokenRejection::NeedsAttention(_) => GrantTokenRefusal::NeedsAttention,
+        })
     }
 }
 
@@ -745,16 +782,19 @@ pub(crate) enum SecretFailure {
 /// A refusal of the secret route, with the reason of a credential that needs attention.
 fn secret_route_refusal(
     body: &[u8],
-) -> Result<(SecretRefusal, Option<CredentialReason>), CloudFailure> {
+    side: IntegrationAs,
+) -> Result<SecretRefusalAnswer, CloudFailure> {
     let refusal: SecretRefusalAnswer =
         serde_json::from_slice(body).map_err(|_| CloudFailure::InvalidResponse)?;
     // Cloud names a credential reason exactly when the credential needs attention.
     if refusal.schema_version != 1
         || (refusal.reason == SecretRefusal::NeedsAttention) != refusal.credential_reason.is_some()
+        || refusal.no_member
+            && (side != IntegrationAs::Any || refusal.reason == SecretRefusal::NoMember)
     {
         return Err(CloudFailure::InvalidResponse);
     }
-    Ok((refusal.reason, refusal.credential_reason))
+    Ok(refusal)
 }
 
 impl From<CloudFailure> for SecretFailure {
@@ -1030,9 +1070,12 @@ impl HttpAgentLoginCloud {
         match response.status {
             StatusCode::OK => {}
             StatusCode::CONFLICT => {
-                let refusal = match secret_route_refusal(&response.body)? {
+                let answer = secret_route_refusal(&response.body, request.side)?;
+                let refusal = match (answer.reason, answer.credential_reason) {
                     (SecretRefusal::NeedsAttention, Some(reason)) => {
-                        return Err(GrantTokenFailure::NeedsAttention(reason));
+                        return Err(
+                            GrantTokenRejection::NeedsAttention(reason).failure(answer.no_member)
+                        );
                     }
                     (SecretRefusal::Unauthorized, _) => GrantTokenRefusal::Unauthorized,
                     (SecretRefusal::NoMember, _) => GrantTokenRefusal::NoMember,
@@ -1045,7 +1088,7 @@ impl HttpAgentLoginCloud {
                         return Err(CloudFailure::InvalidResponse.into());
                     }
                 };
-                return Err(GrantTokenFailure::Refused(refusal));
+                return Err(GrantTokenRejection::Refused(refusal).failure(answer.no_member));
             }
             StatusCode::NOT_FOUND => return Err(GrantTokenFailure::NoRoute),
             status => return Err(CloudFailure::Status(status.as_u16()).into()),
@@ -1224,18 +1267,23 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
             StatusCode::CONFLICT => {
                 let refusal: GrantTokenRefusalAnswer = serde_json::from_slice(&response.body)
                     .map_err(|_| CloudFailure::InvalidResponse)?;
-                if refusal.schema_version != 2 {
+                if refusal.schema_version != 2
+                    || refusal.no_member
+                        && (request.side != IntegrationAs::Any
+                            || refusal.reason == GrantTokenRefusal::NoMember)
+                {
                     return Err(CloudFailure::InvalidResponse.into());
                 }
-                return Err(match (refusal.reason, refusal.credential_reason) {
+                let rejection = match (refusal.reason, refusal.credential_reason) {
                     (GrantTokenRefusal::NeedsAttention, Some(reason)) => {
-                        GrantTokenFailure::NeedsAttention(reason)
+                        GrantTokenRejection::NeedsAttention(reason)
                     }
                     (GrantTokenRefusal::NeedsAttention, None) | (_, Some(_)) => {
-                        CloudFailure::InvalidResponse.into()
+                        return Err(CloudFailure::InvalidResponse.into());
                     }
-                    (reason, None) => GrantTokenFailure::Refused(reason),
-                });
+                    (reason, None) => GrantTokenRejection::Refused(reason),
+                };
+                return Err(rejection.failure(refusal.no_member));
             }
             StatusCode::NOT_FOUND => return Err(GrantTokenFailure::NoRoute),
             status => return Err(CloudFailure::Status(status.as_u16()).into()),
@@ -1283,12 +1331,15 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
         match response.status {
             StatusCode::OK => {}
             StatusCode::CONFLICT => {
-                let (reason, credential_reason) = secret_route_refusal(&response.body)?;
+                let refusal = secret_route_refusal(&response.body, request.side)?;
                 // A secret needs attention only once it has expired.
-                if credential_reason.is_some_and(|reason| reason != CredentialReason::Expired) {
+                if refusal
+                    .credential_reason
+                    .is_some_and(|reason| reason != CredentialReason::Expired)
+                {
                     return Err(CloudFailure::InvalidResponse.into());
                 }
-                return Err(SecretFailure::Refused(reason));
+                return Err(SecretFailure::Refused(refusal.reason));
             }
             StatusCode::NOT_FOUND => return Err(SecretFailure::NoRoute),
             status => return Err(CloudFailure::Status(status.as_u16()).into()),
@@ -1722,6 +1773,18 @@ struct GrantTokenRefusalAnswer {
     reason: GrantTokenRefusal,
     #[serde(default, deserialize_with = "present_credential_reason")]
     credential_reason: Option<CredentialReason>,
+    #[serde(default, deserialize_with = "present_no_member")]
+    no_member: bool,
+}
+
+fn present_no_member<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "noMember must be true when present",
+        ))
+    }
 }
 
 fn present_credential_reason<'de, D: Deserializer<'de>>(
@@ -1765,6 +1828,8 @@ struct SecretRefusalAnswer {
     reason: SecretRefusal,
     #[serde(default, deserialize_with = "present_credential_reason")]
     credential_reason: Option<CredentialReason>,
+    #[serde(default, deserialize_with = "present_no_member")]
+    no_member: bool,
 }
 
 #[derive(Deserialize)]

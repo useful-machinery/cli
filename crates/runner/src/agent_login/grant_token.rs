@@ -2231,10 +2231,10 @@ impl Asking<'_> {
                 };
                 (outcome, next)
             }
-            Err(
-                failure @ (GrantTokenFailure::Cloud(_)
-                | GrantTokenFailure::Refused(GrantTokenRefusal::AssignmentNotCurrent)),
-            ) => {
+            Err(failure)
+                if matches!(failure, GrantTokenFailure::Cloud(_))
+                    || failure.refusal() == Some(GrantTokenRefusal::AssignmentNotCurrent) =>
+            {
                 let outcome = self.settle(offering, &answer, step.asked_at, step.kind);
                 let removed =
                     step.held && step.expired && self.remove(provider, &step.file, step.kind);
@@ -2419,35 +2419,30 @@ impl Asking<'_> {
         kind: TokenFile,
     ) -> Settled {
         let provider = &offering.provider;
-        let state = match answer {
+        let refusal = match answer {
             Ok(issued) => return self.keep(offering, issued, asked_at, kind),
             Err(GrantTokenFailure::Cloud(failure)) => {
                 return self.unavailable(provider, Stage::Issue, *failure);
             }
+            Err(failure) => failure.refusal(),
+        };
+        let state = match refusal {
             // Cloud answered, but not for an assignment it counts as this
             // runner's: nothing about the grant has changed, and the request
             // failed with Cloud's 409 as any other status fails it.
-            Err(GrantTokenFailure::Refused(GrantTokenRefusal::AssignmentNotCurrent)) => {
+            Some(GrantTokenRefusal::AssignmentNotCurrent) => {
                 return self.unavailable(
                     provider,
                     Stage::Issue,
                     CloudFailure::Status(ASSIGNMENT_NOT_CURRENT_STATUS),
                 );
             }
-            Err(
-                GrantTokenFailure::NoRoute
-                | GrantTokenFailure::Refused(
-                    GrantTokenRefusal::Unauthorized | GrantTokenRefusal::NoMember,
-                ),
-            ) => AgentLoginState::NotAuthorized,
-            Err(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)) => AgentLoginState::Revoked,
-            Err(
-                GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)
-                | GrantTokenFailure::NeedsAttention(_),
-            ) => AgentLoginState::NeedsAttention,
-            Err(GrantTokenFailure::Refused(GrantTokenRefusal::ProviderUnavailable)) => {
-                AgentLoginState::UnsupportedTarget
+            None | Some(GrantTokenRefusal::Unauthorized | GrantTokenRefusal::NoMember) => {
+                AgentLoginState::NotAuthorized
             }
+            Some(GrantTokenRefusal::Revoked) => AgentLoginState::Revoked,
+            Some(GrantTokenRefusal::NeedsAttention) => AgentLoginState::NeedsAttention,
+            Some(GrantTokenRefusal::ProviderUnavailable) => AgentLoginState::UnsupportedTarget,
         };
         self.settled(provider, state)
     }

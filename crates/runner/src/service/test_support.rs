@@ -1466,6 +1466,9 @@ impl FakeAgentLoginCloud {
         if request.side != IntegrationAs::Any {
             return (request.side, find(Some(request.side)).unwrap_or(default));
         }
+        if let Some(answer) = find(Some(IntegrationAs::Any)) {
+            return (IntegrationAs::Any, answer);
+        }
         let member = find(Some(IntegrationAs::Member));
         let org = find(Some(IntegrationAs::Org));
         if member.is_none() && org.is_none() {

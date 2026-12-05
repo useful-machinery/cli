@@ -21,8 +21,8 @@ use super::blocked::AdmittedMode;
 use super::cloud::{
     AssignmentSignIn, AssignmentSignInAnswer, CredentialPick, CredentialPickKind,
     CredentialPickReason, CredentialPickSource, CredentialReason, GrantTokenFailure,
-    GrantTokenRefusal, IssuedTokenSide, Issuer, MAXIMUM_CREDENTIAL_PICKS, SecretFailure,
-    SecretRefusal, TokenFailureOutcome,
+    GrantTokenRefusal, GrantTokenRejection, IssuedTokenSide, Issuer, MAXIMUM_CREDENTIAL_PICKS,
+    SecretFailure, SecretRefusal, TokenFailureOutcome,
 };
 use super::directory::LoginDirectory;
 use super::grant_token::{
@@ -805,38 +805,50 @@ fn unfulfilled_credential(
     requirement: &StepCredentialRequirement,
     failure: Option<GrantTokenFailure>,
     no_member: bool,
+    native_unmet: Option<StepCredentialOutcome>,
 ) -> StepCredentialOutcome {
-    let no_member =
-        no_member || failure == Some(GrantTokenFailure::Refused(GrantTokenRefusal::NoMember));
-    if no_member && requirement.side == IntegrationAs::Member {
+    let no_member = no_member || failure.is_some_and(GrantTokenFailure::no_member);
+    let member_only = requirement.side == IntegrationAs::Member;
+    // The runner's login serves a run with no member too, so its wait stands. A wait names
+    // a side that can repair it, which for a member's requirement is the member alone.
+    if let Some(StepCredentialOutcome::Unmet {
+        reason, resets_at, ..
+    }) = native_unmet
+    {
+        return StepCredentialOutcome::Unmet {
+            reason,
+            resets_at,
+            no_member: no_member && !member_only,
+        };
+    }
+    if no_member && member_only {
         return StepCredentialOutcome::Unavailable;
     }
-    let reason = match failure {
-        None if step_token_provider(requirement).is_none() => CredentialWaitReason::Missing,
-        Some(
-            GrantTokenFailure::NoRoute
-            | GrantTokenFailure::Refused(
-                GrantTokenRefusal::Unauthorized
-                | GrantTokenRefusal::NoMember
-                | GrantTokenRefusal::Revoked
-                | GrantTokenRefusal::ProviderUnavailable,
-            ),
-        ) => CredentialWaitReason::Missing,
-        Some(GrantTokenFailure::Refused(GrantTokenRefusal::NeedsAttention)) => {
+    let reason = match failure.and_then(GrantTokenFailure::rejection) {
+        None if failure == Some(GrantTokenFailure::NoRoute)
+            || (failure.is_none() && step_token_provider(requirement).is_none()) =>
+        {
+            CredentialWaitReason::Missing
+        }
+        Some(GrantTokenRejection::Refused(
+            GrantTokenRefusal::Unauthorized
+            | GrantTokenRefusal::NoMember
+            | GrantTokenRefusal::Revoked
+            | GrantTokenRefusal::ProviderUnavailable,
+        )) => CredentialWaitReason::Missing,
+        Some(GrantTokenRejection::Refused(GrantTokenRefusal::NeedsAttention)) => {
             CredentialWaitReason::Refused
         }
-        Some(GrantTokenFailure::NeedsAttention(reason)) => match reason {
+        Some(GrantTokenRejection::NeedsAttention(reason)) => match reason {
             CredentialReason::Expired => CredentialWaitReason::Expired,
             CredentialReason::Refused => CredentialWaitReason::Refused,
             CredentialReason::Exhausted => CredentialWaitReason::Exhausted,
             CredentialReason::ScopeMissing => CredentialWaitReason::ScopeMissing,
             CredentialReason::UnverifiedAuthority => CredentialWaitReason::UnverifiedAuthority,
         },
-        None
-        | Some(
-            GrantTokenFailure::Cloud(_)
-            | GrantTokenFailure::Refused(GrantTokenRefusal::AssignmentNotCurrent),
-        ) => return StepCredentialOutcome::Unanswered,
+        None | Some(GrantTokenRejection::Refused(GrantTokenRefusal::AssignmentNotCurrent)) => {
+            return StepCredentialOutcome::Unanswered;
+        }
     };
     StepCredentialOutcome::Unmet {
         reason,
@@ -980,9 +992,7 @@ impl StepCredentialResolver for StepResolver {
                 } else if self.waits_if_unfulfilled(requirement) {
                     answer.outcomes.insert(
                         provider,
-                        native_unmet.unwrap_or_else(|| {
-                            unfulfilled_credential(requirement, failure, no_member)
-                        }),
+                        unfulfilled_credential(requirement, failure, no_member, native_unmet),
                     );
                 }
                 if record_pick(

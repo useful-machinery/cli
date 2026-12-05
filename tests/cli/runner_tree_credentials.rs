@@ -123,6 +123,7 @@ enum GithubReply {
         refresh_after_seconds: u64,
     },
     NeedsAttention,
+    NeedsAttentionNoMember,
     Revoked,
     Unauthorized,
     Unavailable,
@@ -306,6 +307,16 @@ impl Cloud {
                         }),
                     )
                     .into(),
+                    ("github", Some(GithubReply::NeedsAttentionNoMember)) if side == "any" => {
+                        source_response(
+                            "409 Conflict",
+                            serde_json::from_str(include_str!(
+                                "../fixtures/runner-credential-token/v1/refusal-any-no_member.json"
+                            ))
+                            .unwrap(),
+                        )
+                        .into()
+                    }
                     ("github", Some(GithubReply::Revoked)) => source_response(
                         "409 Conflict",
                         json!({"schemaVersion": 2, "reason": "revoked"}),
@@ -2705,6 +2716,19 @@ async fn cloud_waits_before_the_step_for_a_revoked_required_github() {
         "{wait}"
     );
     assert_eq!(cloud.requests(ACCESS_TOKEN)[0]["provider"], "github");
+}
+
+#[tokio::test]
+async fn cloud_waits_for_the_organization_when_a_github_requirement_has_no_member() {
+    let records = observed_tree(GITHUB_NAMES, |_| {}).await;
+    let cloud = Cloud::with_github(GithubReply::NeedsAttentionNoMember);
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let wait = credential_wait_before_the_step(&records, &cloud, &offer, &[]).await;
+    assert_eq!(
+        wait["credential"],
+        json!({"provider": "github", "reason": "expired", "repairers": ["org"]}),
+        "{wait}"
+    );
 }
 
 #[tokio::test]
