@@ -13,14 +13,16 @@
 
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use useful_execution::{
-    CLOUD_SOURCE, CancellationReason, FailingNodeState, LocalRunDirectoryError, MirrorAction,
-    MirrorHook, MirrorSkipReason, MirrorWrite, MirrorWriteOutcome, RUN_ENDED, WaitQuestions,
-    WaitRelease, WaitRule, WorkflowNodeRole, event_literal, read_durable_record, wait_credential,
-    wait_failed_child, wait_identity, wait_questions,
+    CLOUD_SOURCE, CancellationReason, FailingNodeState, IntegrationProvider,
+    LocalRunDirectoryError, MirrorAction, MirrorHook, MirrorSkipReason, MirrorWrite,
+    MirrorWriteOutcome, RUN_ENDED, WaitQuestions, WaitRelease, WaitRule, WorkflowNodeRole,
+    event_literal, read_durable_record, wait_credential, wait_failed_child, wait_identity,
+    wait_questions,
 };
 use useful_runner_protocol::{
     TreeExit, TreeExport, TreeProgressFailedChild, TreeProgressFailedChildRole,
@@ -434,9 +436,10 @@ pub(in crate::service) struct EngineResult {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::service) enum EngineOutcome {
     Succeeded,
-    /// A failure, with its primary issue when the result names one.
+    /// A failure, with its primary issue when the result names one and its credential facts.
     Failed {
         primary_issue: Option<Value>,
+        diagnostic: Option<Value>,
     },
     Cancelled,
 }
@@ -461,14 +464,41 @@ impl EngineResult {
 fn settled_outcome(result: &Value) -> Option<EngineOutcome> {
     Some(match result["outcome"].as_str()? {
         "succeeded" => EngineOutcome::Succeeded,
-        "failed" => EngineOutcome::Failed {
-            primary_issue: Some(&result["primaryIssue"])
-                .filter(|issue| issue.is_object())
-                .cloned(),
-        },
+        "failed" => failed_outcome(result),
         "cancelled" => EngineOutcome::Cancelled,
         _ => return None,
     })
+}
+
+fn failed_outcome(result: &Value) -> EngineOutcome {
+    let primary_issue = &result["primaryIssue"];
+    EngineOutcome::Failed {
+        primary_issue: primary_issue.is_object().then(|| primary_issue.clone()),
+        diagnostic: credential_failure_diagnostic(result, primary_issue),
+    }
+}
+
+fn credential_failure_diagnostic(result: &Value, issue: &Value) -> Option<Value> {
+    if issue["state"] != "failed" || issue["detail"]["code"] != "credential_unavailable" {
+        return None;
+    }
+    let id = issue["node"]["id"].as_str()?;
+    let role = issue["node"]["role"].as_str()?;
+    let nodes = match role {
+        "step" => &result["steps"],
+        "finalizer" => &result["finalization"]["finalizers"],
+        _ => return None,
+    };
+    let node = nodes
+        .as_array()?
+        .iter()
+        .find(|node| node["id"] == id && node["role"] == role && node["state"] == "failed")?;
+    let diagnostic = &node["diagnostic"];
+    let provider = IntegrationProvider::deserialize(&diagnostic["credentialProvider"]).ok()?;
+    let cause = diagnostic["credentialCause"]
+        .as_str()
+        .filter(|cause| is_diagnostic_slug(cause))?;
+    Some(json!({"credentialProvider": provider.as_str(), "credentialCause": cause}))
 }
 
 /// The result `<run directory>/state.json` records for the run's current attempt, counted
@@ -482,9 +512,12 @@ pub(in crate::service) fn read_recorded_result(run_directory: &Path) -> Option<E
     let attempt = published_attempt(&state)?;
     let outcome = match attempt["state"].as_str()? {
         "succeeded" => EngineOutcome::Succeeded,
-        "workflow_failed" => EngineOutcome::Failed {
-            primary_issue: published_issue(run_directory, &attempt["result"]),
-        },
+        "workflow_failed" => {
+            published_failure(run_directory, &attempt["result"]).unwrap_or(EngineOutcome::Failed {
+                primary_issue: None,
+                diagnostic: None,
+            })
+        }
         "cancelled" => EngineOutcome::Cancelled,
         _ => return None,
     };
@@ -539,27 +572,22 @@ pub(super) fn read_resume_steps(run_directory: &Path, attempt: u64) -> Option<Ve
         .collect()
 }
 
-/// The primary issue of the result an attempt recorded `published`: the `primaryIssue` of
-/// `<relativeDirectory>/result.json` beneath the run directory when that result reads
-/// `failed`, read as a document's result is read. `None` with no `relativeDirectory`, a
-/// file `read_json` cannot read, another outcome or no issue: the runner selects no issue
-/// from the attempt's nodes.
-fn published_issue(run_directory: &Path, published: &Value) -> Option<Value> {
+/// Reads the failure and its facts from an attempt's published result, as for a
+/// document's result.
+fn published_failure(run_directory: &Path, published: &Value) -> Option<EngineOutcome> {
     let directory = published["relativeDirectory"].as_str()?;
     let result = read_json(run_directory, &format!("{directory}/result.json"))?;
-    match settled_outcome(&result)? {
-        EngineOutcome::Failed { primary_issue } => primary_issue,
-        EngineOutcome::Succeeded | EngineOutcome::Cancelled => None,
-    }
+    (result["outcome"] == "failed").then(|| failed_outcome(&result))
 }
 
 /// Maps the record the resume loop ended on, the engine's result for the attempt that
 /// exited it and the runner's applied cancellation to the attempt's report. An exited
 /// record whose outcome is the engine's `canceled` or `withdrawn` is a cancellation whatever
 /// any result reads; otherwise the engine's result is the transport result and the record's
-/// outcome only the chosen one: `succeeded`, `failed` with its primary issue, carrying
-/// diagnostic stage `tree_run_adopted_failure` when it was read from the run's record, or
-/// `cancelled`. No engine result, or a failure without its issue, has no truthful result.
+/// outcome only the chosen one: `succeeded`, `failed` with its primary issue and diagnostic,
+/// or `cancelled`. A failure read from the run's record with no credential facts carries
+/// diagnostic stage `tree_run_adopted_failure`. No engine result, or a failure without its
+/// issue, has no truthful result.
 /// The loop ends on a record that does not read `exited`, or before `create` wrote one,
 /// only when the runner's shutdown stopped it, which is an interruption
 /// without an outcome; any other unsettled or missing record has no truthful result.
@@ -597,16 +625,20 @@ pub(in crate::service) fn conclude(
             Some((
                 EngineOutcome::Failed {
                     primary_issue: Some(primary_issue),
+                    diagnostic,
                 },
                 recorded,
             )) => TransportResult::Failed {
                 primary_issue: primary_issue.clone(),
-                diagnostic: recorded.then(|| json!({ "stage": "tree_run_adopted_failure" })),
+                diagnostic: diagnostic
+                    .clone()
+                    .or_else(|| recorded.then(|| json!({ "stage": "tree_run_adopted_failure" }))),
             },
             Some((EngineOutcome::Cancelled, _)) => cancelled_result(cancellation),
             Some((
                 EngineOutcome::Failed {
                     primary_issue: None,
+                    ..
                 },
                 _,
             ))

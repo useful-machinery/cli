@@ -599,6 +599,13 @@
         "launchFailure": {
           "$ref": "#/$defs/DiagnosticSlug"
         },
+        "credentialProvider": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9._-]{0,62}$"
+        },
+        "credentialCause": {
+          "$ref": "#/$defs/DiagnosticSlug"
+        },
         "httpStatus": {
           "type": "integer",
           "minimum": 100,

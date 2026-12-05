@@ -898,6 +898,16 @@ pub(in crate::cli) fn write_run_failure(out: &mut impl Write, run: &Run) -> anyh
         writeln!(out, "  state: {}", enum_text(&failure.state)?)?;
         let detail = serde_json::to_value(&failure.detail)?;
         writeln!(out, "  detail: {}", visible_text(&detail.to_string()))?;
+        if let Some(diagnostic) = failure.diagnostic.as_deref() {
+            for (label, fact) in [
+                ("credential", &diagnostic.credential_provider),
+                ("cause", &diagnostic.credential_cause),
+            ] {
+                if let Some(fact) = fact {
+                    writeln!(out, "  {label}: {}", visible_text(fact))?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1896,9 +1906,8 @@ mod tests {
             .collect()
     }
 
-    // A failure and a rejection print without their runner diagnostic, except that a
-    // rejection prints, under its reason, each validation fact its diagnostic holds,
-    // escaped, and nothing of a recovery reason it carries.
+    // A failure and a rejection show only selected runner diagnostic facts. A rejection
+    // prints each validation fact under its reason and escapes its value.
     #[test]
     fn terminal_run_human_output_includes_primary_issue_or_rejection() {
         let mut failed = serde_json::to_value(run(RunState::Failed)).unwrap();
@@ -1996,6 +2005,34 @@ mod tests {
                 .any(|line| line.trim_start() == "validation step: \\x1b[2Jparts"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn terminal_run_human_output_includes_credential_failure_facts() {
+        let mut failed = serde_json::to_value(run(RunState::Failed)).unwrap();
+        failed["failure"] = serde_json::json!({
+            "node": {"id": "work", "role": "step"}, "state": "failed",
+            "detail": {"code": "credential_unavailable"},
+            "diagnostic": {"credentialProvider": "linear", "credentialCause": "no_member"}
+        });
+        for (provider, expected) in [("linear", "linear"), ("\u{1b}[2Jlinear", r"\x1b[2Jlinear")] {
+            failed["failure"]["diagnostic"]["credentialProvider"] = serde_json::json!(provider);
+            let mut output = Vec::new();
+            super::write_run_terminal_issue(
+                &mut output,
+                &serde_json::from_value(failed.clone()).unwrap(),
+            )
+            .unwrap();
+            let text = String::from_utf8(output).unwrap();
+            let (_, failure) = text.split_once("\nfailure:\n").unwrap();
+            let credential = format!("  credential: {expected}");
+            assert!(failure.lines().any(|line| line == credential), "{text}");
+            assert!(
+                failure.lines().any(|line| line == "  cause: no_member"),
+                "{text}"
+            );
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+        }
     }
 
     #[test]

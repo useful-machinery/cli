@@ -176,7 +176,9 @@ fn recovery_handler_launch_failure(failure: StepStartFailure) -> RecoveryHandler
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepStartFailure {
     StepUnavailable,
-    CredentialUnavailable,
+    CredentialUnavailable {
+        provider: IntegrationProvider,
+    },
     PreparationTaskUnavailable,
     InputsUnavailable,
     InputPreparation(InputPreparationFailure),
@@ -1539,15 +1541,15 @@ where
                     return Ok(None);
                 }
             };
-            if outcomes
-                .values()
-                .any(|outcome| *outcome == StepCredentialOutcome::Unavailable)
-            {
+            let unavailable = outcomes.iter().find_map(|(&provider, &outcome)| {
+                (outcome == StepCredentialOutcome::Unavailable).then_some(provider)
+            });
+            if let Some(provider) = unavailable {
                 environment.leases.release(None).await;
                 self.settle_start_failure(
                     step.to_owned(),
                     action,
-                    StepStartFailure::CredentialUnavailable,
+                    StepStartFailure::CredentialUnavailable { provider },
                 )
                 .await?;
                 return Ok(None);

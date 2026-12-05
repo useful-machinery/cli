@@ -246,7 +246,10 @@ fn an_unavailable_credential_fails_the_rebuild_before_the_command_starts() {
     assert!(!fixture.run.join("rebuild-started").exists());
     assert!(!fixture.workspace().exists());
     assert_eq!(failure.cause.code, FailureCodeV1::CredentialUnavailable);
-    assert!(failure.diagnostic.is_none());
+    assert_eq!(
+        serde_json::to_value(failure.diagnostic).unwrap(),
+        serde_json::json!({"credentialProvider": "github", "credentialCause": "no_member"})
+    );
 }
 
 #[test]

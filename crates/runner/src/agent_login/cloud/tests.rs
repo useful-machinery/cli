@@ -579,6 +579,15 @@ fn a_secret_refusal_names_the_reason_or_refuses_an_invalid_answer() {
         answer_secret("409 Conflict", &pinned, IntegrationAs::Any).unwrap_err(),
         SecretFailure::Refused(SecretRefusal::NeedsAttention),
     );
+    assert_eq!(
+        answer_secret(
+            "409 Conflict",
+            &secret_fixture("refusal-no_member.json"),
+            IntegrationAs::Member,
+        )
+        .unwrap_err(),
+        SecretFailure::Refused(SecretRefusal::NoMember),
+    );
     for (reason, refusal) in [
         ("unauthorized", SecretRefusal::Unauthorized),
         ("revoked", SecretRefusal::Revoked),
@@ -716,6 +725,17 @@ fn a_key_service_refusal_maps_to_the_token_failure_and_names_why_a_key_needs_att
             "{body}"
         );
     }
+    let no_member = answer_provider_key(
+        "409 Conflict",
+        &secret_fixture("refusal-no_member.json"),
+        IntegrationAs::Member,
+    )
+    .unwrap_err();
+    assert_eq!(
+        no_member,
+        GrantTokenFailure::Refused(GrantTokenRefusal::NoMember)
+    );
+    assert_eq!(no_member.refusal(), Some(GrantTokenRefusal::Unauthorized));
     assert_eq!(
         answer_provider_key("404 Not Found", "", IntegrationAs::Any).unwrap_err(),
         GrantTokenFailure::NoRoute
@@ -842,6 +862,16 @@ fn a_grant_token_refusal_yields_exactly_the_reason_cloud_names() {
         )
         .unwrap_err(),
         GrantTokenFailure::NeedsAttention(CredentialReason::Expired)
+    );
+    let no_member = grant_token_fixture("refusal-no_member.json");
+    assert_eq!(
+        answer_grant_token(
+            "409 Conflict",
+            &test_server::broker_headers("", &no_member),
+            &no_member,
+        )
+        .unwrap_err(),
+        GrantTokenFailure::Refused(GrantTokenRefusal::NoMember),
     );
     for (reason, refusal) in [
         ("unauthorized", GrantTokenRefusal::Unauthorized),

@@ -7886,6 +7886,10 @@ async fn an_unavailable_requirement_fails_start_under_the_steps_failure_policy()
             };
             assert_eq!(detail.phase, FailurePhase::Start);
             assert_eq!(detail.code, FailureCode::CredentialUnavailable);
+            assert_eq!(
+                detail.runner_diagnostic(),
+                Some(serde_json::json!({"credentialProvider": "github", "credentialCause": "no_member"}))
+            );
             if workflow_fails {
                 assert!(matches!(
                     result.state.workflow,

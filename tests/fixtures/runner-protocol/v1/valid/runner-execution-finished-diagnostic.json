@@ -68,7 +68,9 @@
       "observedBytes": 2147483647,
       "gitExitCode": -2147483648,
       "launchFailure": "spawn",
-      "osError": 35
+      "osError": 35,
+      "credentialProvider": "gitlab.com",
+      "credentialCause": "no_member"
     }
   }
 }

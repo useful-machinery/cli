@@ -1294,10 +1294,24 @@ pub(crate) fn valid_failure_diagnostic(diagnostic: &FailureDiagnosticV1) -> bool
             &diagnostic.harness_failure,
             &diagnostic.harness_input,
             &diagnostic.launch_failure,
+            &diagnostic.credential_cause,
         ]
         .into_iter()
         .flatten()
         .all(|slug| is_diagnostic_slug(slug))
+        && diagnostic
+            .credential_provider
+            .as_deref()
+            .is_none_or(|provider| {
+                let bytes = provider.as_bytes();
+                bytes.len() <= 63
+                    && bytes.first().is_some_and(u8::is_ascii_lowercase)
+                    && bytes.iter().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'.' | b'_' | b'-')
+                    })
+            })
         && diagnostic
             .http_status
             .is_none_or(|status| FAILURE_DIAGNOSTIC_HTTP_STATUS.contains(&status))

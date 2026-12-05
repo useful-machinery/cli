@@ -1276,6 +1276,18 @@ pub(crate) struct FailureDiagnosticV1 {
         deserialize_with = "deserialize_non_null_option",
         skip_serializing_if = "Option::is_none"
     )]
+    pub(crate) credential_provider: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) credential_cause: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) http_status: Option<u16>,
     #[serde(
         default,
@@ -3882,7 +3894,7 @@ pub(super) fn start_failure_cause(failure: &StepStartFailure) -> FailureCauseV1 
         StepStartFailure::ChildAdmission { .. } => {
             FailureCauseV1::code(FailureCodeV1::ChildAdmissionRejected)
         }
-        StepStartFailure::CredentialUnavailable => {
+        StepStartFailure::CredentialUnavailable { .. } => {
             FailureCauseV1::code(FailureCodeV1::CredentialUnavailable)
         }
     }

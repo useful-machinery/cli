@@ -786,6 +786,7 @@ fn step_token_provider(requirement: &StepCredentialRequirement) -> Option<&'stat
 fn secret_pick_failure(failure: SecretFailure) -> Option<GrantTokenFailure> {
     let refusal = match failure {
         SecretFailure::Refused(SecretRefusal::Unauthorized) => GrantTokenRefusal::Unauthorized,
+        SecretFailure::Refused(SecretRefusal::NoMember) => GrantTokenRefusal::NoMember,
         SecretFailure::Refused(SecretRefusal::Revoked) => GrantTokenRefusal::Revoked,
         SecretFailure::Refused(SecretRefusal::NeedsAttention) => GrantTokenRefusal::NeedsAttention,
         SecretFailure::Refused(SecretRefusal::AssignmentNotCurrent) => {
@@ -805,6 +806,8 @@ fn unfulfilled_credential(
     failure: Option<GrantTokenFailure>,
     no_member: bool,
 ) -> StepCredentialOutcome {
+    let no_member =
+        no_member || failure == Some(GrantTokenFailure::Refused(GrantTokenRefusal::NoMember));
     if no_member && requirement.side == IntegrationAs::Member {
         return StepCredentialOutcome::Unavailable;
     }
@@ -814,6 +817,7 @@ fn unfulfilled_credential(
             GrantTokenFailure::NoRoute
             | GrantTokenFailure::Refused(
                 GrantTokenRefusal::Unauthorized
+                | GrantTokenRefusal::NoMember
                 | GrantTokenRefusal::Revoked
                 | GrantTokenRefusal::ProviderUnavailable,
             ),

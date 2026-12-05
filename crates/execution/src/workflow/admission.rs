@@ -1337,7 +1337,7 @@ pub enum StepCredentialOutcome {
         /// There is no member who can repair this requirement.
         no_member: bool,
     },
-    /// None of the admitted sides can supply or repair the credential.
+    /// The run acts as no member, and only a member's credential can meet the requirement.
     Unavailable,
     Unanswered,
 }

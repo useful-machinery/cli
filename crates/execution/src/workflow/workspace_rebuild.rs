@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::admission::{AdmittedWorkflow, ResolvedStepEnvironment, StepCredentialOutcome};
 use super::artifact::{ArtifactStaging, ArtifactStagingFailure};
 use super::document::IntegrationProvider;
+use super::evidence::CREDENTIAL_CAUSE_NO_MEMBER;
 use super::execution_root::AdmittedWorkingDirectory;
 use super::input::{
     InputPreparationFailure, InputStaging, InputStagingFailure, InputValue, InputView,
@@ -153,7 +154,7 @@ fn execute_rebuild(
             StepCredentialOutcome::Unanswered => None,
             // No side can supply or repair it, so the rebuild fails as a step's start would.
             StepCredentialOutcome::Unavailable => {
-                return start_failure(StepStartFailure::CredentialUnavailable);
+                return start_failure(StepStartFailure::CredentialUnavailable { provider });
             }
         };
         return WorkspaceRebuildOutcome::Refused(WorkspaceRebuildRefusal::CredentialUnmet {
@@ -271,7 +272,15 @@ fn exit_outcome(
 }
 
 fn start_failure(failure: StepStartFailure) -> WorkspaceRebuildOutcome {
-    WorkspaceRebuildOutcome::failed(start_failure_cause(&failure), None)
+    let diagnostic = match &failure {
+        StepStartFailure::CredentialUnavailable { provider } => Some(FailureDiagnosticV1 {
+            credential_provider: Some(provider.as_str().to_owned()),
+            credential_cause: Some(CREDENTIAL_CAUSE_NO_MEMBER.to_owned()),
+            ..FailureDiagnosticV1::default()
+        }),
+        _ => None,
+    };
+    WorkspaceRebuildOutcome::failed(start_failure_cause(&failure), diagnostic)
 }
 
 fn launch_failure(error: &io::Error, stage: CommandLaunchCause) -> WorkspaceRebuildOutcome {

@@ -23,6 +23,7 @@ use super::validated::{
 };
 
 pub(crate) const MAXIMUM_PREREQUISITES: usize = 1_024;
+pub(super) const CREDENTIAL_CAUSE_NO_MEMBER: &str = "no_member";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +188,8 @@ struct DiagnosticFacts {
     resets_at: Option<u64>,
     launch_failure: Option<&'static str>,
     os_error: Option<i32>,
+    credential_provider: Option<&'static str>,
+    credential_cause: Option<&'static str>,
 }
 
 impl PartialEq for FailureDetail {
@@ -313,6 +316,8 @@ impl FailureDetail {
             ("harnessFailure", facts.harness_failure),
             ("harnessInput", facts.harness_input),
             ("launchFailure", facts.launch_failure),
+            ("credentialProvider", facts.credential_provider),
+            ("credentialCause", facts.credential_cause),
         ];
         for (name, slug) in slugs {
             if let Some(slug) = slug {
@@ -1243,8 +1248,14 @@ fn start_failure_detail(source: &StepStartFailure) -> Result<FailureDetail, Evid
         StepStartFailure::ChildAdmission { .. } => {
             code(FailurePhase::Start, FailureCode::ChildAdmissionRejected)
         }
-        StepStartFailure::CredentialUnavailable => {
-            code(FailurePhase::Start, FailureCode::CredentialUnavailable)
+        StepStartFailure::CredentialUnavailable { provider } => {
+            let mut detail = code(FailurePhase::Start, FailureCode::CredentialUnavailable);
+            detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
+                credential_provider: Some(provider.as_str()),
+                credential_cause: Some(CREDENTIAL_CAUSE_NO_MEMBER),
+                ..DiagnosticFacts::default()
+            }));
+            detail
         }
     };
     detail.validate()?;
@@ -1750,6 +1761,27 @@ mod tests {
         ));
         assert_eq!(classified.code, FailureCode::CommandLaunchNotFound);
         assert_eq!(classified.runner_diagnostic(), None);
+    }
+
+    #[test]
+    fn unavailable_credential_projects_its_provider_and_cause_beside_its_code() {
+        use super::super::document::IntegrationProvider;
+
+        let detail = failure_detail(
+            FailurePhase::Start,
+            &StepFailureCause::Start(StepStartFailure::CredentialUnavailable {
+                provider: IntegrationProvider::Github,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            detail.runner_diagnostic(),
+            Some(json!({"credentialProvider": "github", "credentialCause": "no_member"}))
+        );
+        assert_eq!(
+            serde_json::to_value(&detail).unwrap(),
+            json!({"phase": "start", "code": "credential_unavailable"})
+        );
     }
 
     #[test]

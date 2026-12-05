@@ -660,6 +660,7 @@ impl std::fmt::Debug for GrantAccessToken {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GrantTokenRefusal {
     Unauthorized,
+    NoMember,
     Revoked,
     NeedsAttention,
     ProviderUnavailable,
@@ -690,6 +691,7 @@ impl GrantTokenFailure {
     /// The refusal label used in credential pick reports.
     pub(crate) fn refusal(self) -> Option<GrantTokenRefusal> {
         match self {
+            Self::Refused(GrantTokenRefusal::NoMember) => Some(GrantTokenRefusal::Unauthorized),
             Self::Refused(refusal) => Some(refusal),
             Self::NeedsAttention(_) => Some(GrantTokenRefusal::NeedsAttention),
             Self::NoRoute | Self::Cloud(_) => None,
@@ -726,6 +728,7 @@ pub(crate) struct IssuedSecret {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SecretRefusal {
     Unauthorized,
+    NoMember,
     Revoked,
     NeedsAttention,
     AssignmentNotCurrent,
@@ -1032,6 +1035,7 @@ impl HttpAgentLoginCloud {
                         return Err(GrantTokenFailure::NeedsAttention(reason));
                     }
                     (SecretRefusal::Unauthorized, _) => GrantTokenRefusal::Unauthorized,
+                    (SecretRefusal::NoMember, _) => GrantTokenRefusal::NoMember,
                     (SecretRefusal::Revoked, _) => GrantTokenRefusal::Revoked,
                     (SecretRefusal::AssignmentNotCurrent, _) => {
                         GrantTokenRefusal::AssignmentNotCurrent

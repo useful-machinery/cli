@@ -45,6 +45,10 @@ pub struct RunnerDiagnostic {
     pub launch_failure: Option<String>,
     #[serde(rename = "osError", skip_serializing_if = "Option::is_none")]
     pub os_error: Option<i32>,
+    #[serde(rename = "credentialProvider", skip_serializing_if = "Option::is_none")]
+    pub credential_provider: Option<String>,
+    #[serde(rename = "credentialCause", skip_serializing_if = "Option::is_none")]
+    pub credential_cause: Option<String>,
     #[serde(rename = "validationCode", skip_serializing_if = "Option::is_none")]
     pub validation_code: Option<String>,
     #[serde(rename = "validationLocation", skip_serializing_if = "Option::is_none")]
@@ -75,6 +79,8 @@ impl RunnerDiagnostic {
             decline_cause: None,
             launch_failure: None,
             os_error: None,
+            credential_provider: None,
+            credential_cause: None,
             validation_code: None,
             validation_location: None,
             validation_path: None,

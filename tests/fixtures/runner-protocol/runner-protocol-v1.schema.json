@@ -993,6 +993,8 @@
         "declineCause": {"$ref": "#/$defs/diagnosticSlug"},
         "launchFailure": {"$ref": "#/$defs/diagnosticSlug"},
         "osError": {"$ref": "#/$defs/diagnosticInteger"},
+        "credentialProvider": {"$ref": "#/$defs/diagnosticProviderId"},
+        "credentialCause": {"$ref": "#/$defs/diagnosticSlug"},
         "validationCode": {"$ref": "#/$defs/diagnosticSlug"},
         "validationLocation": {"$ref": "#/$defs/diagnosticSlug"},
         "validationPath": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^/]+(?:/[^/]+)*$"},

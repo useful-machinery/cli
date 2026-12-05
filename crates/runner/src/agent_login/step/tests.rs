@@ -462,6 +462,52 @@ fn a_strict_linear_requirement_reports_the_failure_that_answered_it() {
 }
 
 #[test]
+fn a_requirement_with_no_member_can_wait_only_for_other_sides() {
+    let fixture = Fixture::new();
+    fixture.list(&["linear"]);
+    let admission = fixture.admit(ASSIGNMENT);
+    let directory = LoginDirectory::beside(&fixture.state_path());
+    let offer = offer_with_grant_tokens(
+        &EnvironmentSnapshot::default(),
+        Some(&directory),
+        Some(&admission.tokens),
+        Vec::new(),
+        None,
+    );
+    let resolver = offer.commands.step_resolver().unwrap();
+    let missing = StepCredentialOutcome::Unmet {
+        reason: CredentialWaitReason::Missing,
+        resets_at: None,
+        no_member: true,
+    };
+    for (provider, grant_provider) in [
+        (
+            IntegrationProvider::Linear,
+            GrantProvider::try_from(AgentLoginProvider::Linear).unwrap(),
+        ),
+        (
+            IntegrationProvider::Codex,
+            GrantProvider::token_service("openai").unwrap(),
+        ),
+    ] {
+        for (side, expected) in [
+            (IntegrationAs::Member, StepCredentialOutcome::Unavailable),
+            (IntegrationAs::Any, missing),
+            (IntegrationAs::Org, missing),
+        ] {
+            fixture.cloud.answer_grant_token_at(
+                grant_provider.clone(),
+                side,
+                FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::NoMember)),
+            );
+            let answer = resolver.resolve(request("build", provider, side)).unwrap();
+            assert_eq!(answer.outcomes, [(provider, expected)].into(), "{side:?}");
+            assert!(answer.environment.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_missing_passthrough_credential_is_only_unmet_in_cloud_mode() {
     let fixture = Fixture::new();
     fixture.list(&[]);

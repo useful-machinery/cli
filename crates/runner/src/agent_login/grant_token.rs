@@ -2436,7 +2436,9 @@ impl Asking<'_> {
             }
             Err(
                 GrantTokenFailure::NoRoute
-                | GrantTokenFailure::Refused(GrantTokenRefusal::Unauthorized),
+                | GrantTokenFailure::Refused(
+                    GrantTokenRefusal::Unauthorized | GrantTokenRefusal::NoMember,
+                ),
             ) => AgentLoginState::NotAuthorized,
             Err(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)) => AgentLoginState::Revoked,
             Err(

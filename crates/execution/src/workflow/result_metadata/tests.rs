@@ -1548,6 +1548,27 @@ fn handler_launch_diagnostic_accompanies_only_command_launch_failed() {
 }
 
 #[test]
+fn failed_node_credential_diagnostic_requires_a_provider_id_and_cause_slug() {
+    for (provider, cause, valid) in [
+        ("claude_code", "no_member", true),
+        ("claude_code", "NO_MEMBER", false),
+        ("claude/code", "no_member", false),
+    ] {
+        let mut result =
+            failed_result_fixture("start", json!({ "code": "credential_unavailable" }));
+        result["steps"][0]["diagnostic"] = json!({
+            "credentialProvider": provider,
+            "credentialCause": cause
+        });
+        assert_eq!(
+            decode(&encode(&result)).is_ok(),
+            valid,
+            "{provider}: {cause}"
+        );
+    }
+}
+
+#[test]
 fn handler_launch_refusal_projects_its_cause_and_operating_system_error() {
     use crate::workflow::recovery::RecoveryHandlerFailure;
     use crate::workflow::runtime::RecoveryHandlerFailurePhase;

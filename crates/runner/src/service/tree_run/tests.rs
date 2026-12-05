@@ -1844,6 +1844,56 @@ async fn a_cloud_run_waits_at_the_first_command_for_its_members_linear_credentia
     );
 }
 
+// SC-RUNNERCRED-19
+#[tokio::test]
+async fn a_cloud_run_with_no_member_fails_at_the_first_command_needing_a_members_linear_credential()
+{
+    use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
+    use crate::control_protocol::AgentLoginProvider;
+    use crate::service::test_support::FakeGrantToken;
+    use useful_execution::IntegrationAs;
+
+    let (mut fixture, issued) = cloud_credential_wait_fixture(LINEAR_MEMBER_TREE_FILES);
+    issued.cloud.answer_grant_token_at(
+        AgentLoginProvider::Linear,
+        IntegrationAs::Member,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::NoMember)),
+    );
+    assert_eq!(
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
+    );
+    let (workspace, _) = accepted_roots(&fixture.manager);
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    wait_for_reports(&mut fixture.manager, |reports| {
+        assert!(!reports.iter().any(|report| {
+            matches!(report, ExecutionReport::TreeProgress { progress, .. }
+                if progress.wait.as_ref().is_some_and(|wait| wait.kind == "credential"))
+        }));
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { .. }))
+    })
+    .await;
+    let reports = finished_reports(&mut fixture.manager).await;
+    let Some(ExecutionReport::TreeFinished {
+        outcome,
+        diagnostic,
+        ..
+    }) = reports.last()
+    else {
+        panic!("expected a tree finish: {reports:#?}");
+    };
+    assert_eq!(outcome["outcome"], "failed");
+    assert_eq!(
+        outcome["primaryIssue"]["detail"]["code"],
+        "credential_unavailable"
+    );
+    assert_eq!(
+        *diagnostic,
+        Some(json!({"credentialProvider": "linear", "credentialCause": "no_member"}))
+    );
+    assert!(!workspace.join("linear-token").exists());
+}
+
 // A Cloud-mode run gets no legacy or host token on its first command or
 // when it resumes with a freshly built environment.
 #[tokio::test]

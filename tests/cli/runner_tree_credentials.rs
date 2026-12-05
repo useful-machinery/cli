@@ -1841,6 +1841,11 @@ async fn claude_code_member_requirement_fails_when_the_run_has_no_member() {
         outcome["primaryIssue"]["detail"]["code"], "credential_unavailable",
         "{terminal}"
     );
+    assert_eq!(
+        terminal["payload"]["diagnostic"],
+        json!({"credentialProvider": "claude_code", "credentialCause": "no_member"}),
+        "{terminal}"
+    );
     assert!(!step.witnesses.path("before").exists(), "{terminal}");
 }
 
