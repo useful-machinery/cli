@@ -6,6 +6,7 @@ use serde_json::Value;
 use useful_api::{
     ProjectReadinessBlocker, Publication, PublicationState, Run, RunArtifactDelivery,
     RunCancellationReceipt, RunHeldRunState, RunObservation, RunPublicationHandoffState,
+    RunRouting,
 };
 use useful_execution::{
     CredentialFacts, CredentialRepairer, CredentialWaitReason, credential_wait_summary,
@@ -69,6 +70,8 @@ struct CloudError<'a> {
     /// A `project-not-ready` rejection's readiness blockers, by wire name.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     blockers: &'a [ProjectReadinessBlocker],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<&'a RunRouting>,
 }
 
 #[derive(Serialize)]
@@ -77,8 +80,7 @@ struct InputAdmissionDiagnostic<'a> {
     input: &'a str,
 }
 
-/// A reviewed create-admission rejection: only closed codes, slugs and validated ids,
-/// never server prose.
+/// Reviewed create-admission fields, excluding the server's title and detail.
 pub(in crate::cli) struct AdmissionProblem<'a> {
     pub code: &'static str,
     pub status: u16,
@@ -86,6 +88,7 @@ pub(in crate::cli) struct AdmissionProblem<'a> {
     pub diagnostic: Option<(&'a str, &'a str)>,
     pub correlation_id: Option<&'a str>,
     pub blockers: &'a [ProjectReadinessBlocker],
+    pub routing: Option<&'a RunRouting>,
 }
 
 pub(in crate::cli) fn write_admission_failure(
@@ -122,6 +125,7 @@ pub(in crate::cli) fn write_admission_failure(
                 .map(|(code, input)| InputAdmissionDiagnostic { code, input }),
             correlation_id: problem.correlation_id,
             blockers: problem.blockers,
+            routing: problem.routing,
         }),
     };
     let mut stdout = io::stdout().lock();
@@ -179,6 +183,7 @@ pub(in crate::cli) fn write_cloud(
                 diagnostic: None,
                 correlation_id: None,
                 blockers: &[],
+                routing: None,
             }),
         };
         let stdout = io::stdout();
@@ -482,31 +487,33 @@ pub(crate) fn write_route(out: &mut impl Write, run: &Run) -> io::Result<()> {
         None => {}
     }
     match &run.routing {
-        Some(Some(routing)) => {
-            writeln!(
-                out,
-                "routing: {} · policy {}",
-                visible_text(&routing.rule),
-                routing.policy_version
-            )?;
-            let pools = routing
-                .pools
-                .iter()
-                .map(|pool| match pool.name.as_deref() {
-                    Some(name) => format!("{} ({})", visible_text(name), visible_text(&pool.id)),
-                    None => visible_text(&pool.id),
-                })
-                .collect::<Vec<_>>();
-            if pools.is_empty() {
-                writeln!(out, "pools: none")?;
-            } else {
-                writeln!(out, "pools: {}", pools.join(", "))?;
-            }
-        }
+        Some(Some(routing)) => write_routing(out, routing)?,
         Some(None) => writeln!(out, "routing: none")?,
         None => {}
     }
     Ok(())
+}
+
+pub(crate) fn write_routing(out: &mut impl Write, routing: &RunRouting) -> io::Result<()> {
+    writeln!(
+        out,
+        "routing: {} · policy {}",
+        visible_text(&routing.rule),
+        routing.policy_version
+    )?;
+    let pools = routing
+        .pools
+        .iter()
+        .map(|pool| match pool.name.as_deref() {
+            Some(name) => format!("{} ({})", visible_text(name), visible_text(&pool.id)),
+            None => visible_text(&pool.id),
+        })
+        .collect::<Vec<_>>();
+    if pools.is_empty() {
+        writeln!(out, "pools: none")
+    } else {
+        writeln!(out, "pools: {}", pools.join(", "))
+    }
 }
 
 const ORG_CONNECTION_WORDS: &str = "the organization's GitHub App installation";

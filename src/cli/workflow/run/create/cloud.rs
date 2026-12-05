@@ -760,6 +760,7 @@ fn write_create(
                         .map(|(code, input)| (*code, input.as_str())),
                     correlation_id: None,
                     blockers: &[],
+                    routing: None,
                 },
             )?;
         } else {
@@ -795,6 +796,7 @@ fn write_create(
         problem_type,
         request_id,
         blockers,
+        routing,
     }) = &result
     {
         if json {
@@ -810,6 +812,7 @@ fn write_create(
                     diagnostic: None,
                     correlation_id: request_id.as_deref(),
                     blockers,
+                    routing: routing.as_deref(),
                 },
             )?;
         } else {
@@ -818,6 +821,17 @@ fn write_create(
                 "project-not-ready" => {
                     "The project is not ready to run workflows; inspect it with `useful project show` and clear the listed blockers before submitting a new request."
                 }
+                "no-runner" => match routing.as_deref().map(|routing| routing.rule.as_str()) {
+                    Some("owner_personal_pool") => {
+                        "The run would use the run owner's personal pool, which holds no registered runner. Register one with `useful runner serve --personal` or start the run with `--on project` to use the project's pools."
+                    }
+                    Some("project_pools") => {
+                        "The project's pools hold no registered runner. Register a runner in one of them."
+                    }
+                    _ => {
+                        "The run's pools hold no registered runner. Register a runner in one of them."
+                    }
+                },
                 "workspace-selection-unsupported" => {
                     "This deployment does not admit an explicit workspace selection. Omit --workspace-branch and --workspace-commit and keep --source-branch; the workspace is then pinned at the workflow definition commit, which the acceptance receipt reports."
                 }
@@ -843,6 +857,9 @@ fn write_create(
                     "blockers: {}",
                     crate::cli::project::blocker_list(blockers)
                 )?;
+            }
+            if let Some(routing) = routing {
+                super::super::cloud_api::output::write_routing(&mut stderr, routing)?;
             }
             writeln!(stderr, "\n{remedy} This rejection did not create a run.")?;
         }

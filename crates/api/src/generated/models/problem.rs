@@ -45,6 +45,9 @@ pub struct Problem {
         skip_serializing_if = "Option::is_none"
     )]
     pub admission_diagnostic: Option<models::ProjectAdmissionDiagnostic>,
+    /// The route a refused start would have had, present on `no-runner`.
+    #[serde(rename = "routing", skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Box<models::RunRouting>>,
     #[serde(
         rename = "continuationViolations",
         skip_serializing_if = "Option::is_none"
@@ -70,6 +73,7 @@ impl Problem {
             blockers: None,
             diagnostic: None,
             admission_diagnostic: None,
+            routing: None,
             continuation_violations: None,
             workflow: None,
             reason: None,

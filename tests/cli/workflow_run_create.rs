@@ -3097,6 +3097,69 @@ mod cloud_acceptance {
     }
 
     #[test]
+    fn no_runner_is_a_definite_admission_rejection_with_its_routing() {
+        const NO_RUNNER: &str = "https://api.usefulmachinery.com/problems/no-runner";
+        const POOL_ID: &str = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc";
+        const POOL_NAME: &str = "ada-personal";
+        const RULE: &str = "owner_personal_pool";
+        let routing = serde_json::json!({
+            "policyVersion": 1,
+            "rule": RULE,
+            "pools": [{"id": POOL_ID, "name": POOL_NAME}]
+        });
+        for json in [false, true] {
+            let (server, _directory, credential_path) =
+                prepared_run(vec![create_problem_response_with_body(
+                    "409 Conflict",
+                    "no-runner",
+                    Some(CREATE_REQUEST_ID),
+                    |body| body["routing"] = routing.clone(),
+                )]);
+            let output = run_with_env(
+                &create_args(json),
+                &deployment_environment(&server.api_url, &credential_path),
+            );
+            assert_eq!(server.finish().len(), 1);
+            assert_eq!(output.status.code(), Some(1));
+            if json {
+                let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(result["outcome"], "error");
+                assert!(result["runId"].is_null());
+                assert_eq!(result["error"]["code"], "admission_rejected");
+                assert_eq!(result["error"]["httpStatus"], 409);
+                assert_eq!(result["error"]["problemType"], NO_RUNNER);
+                assert_eq!(result["error"]["correlationId"], CREATE_REQUEST_ID);
+                assert_eq!(result["error"]["routing"], routing);
+            } else {
+                assert!(output.stdout.is_empty());
+                let diagnostic = String::from_utf8_lossy(&output.stderr);
+                for expected in [
+                    NO_RUNNER,
+                    "HTTP 409",
+                    CREATE_REQUEST_ID,
+                    RULE,
+                    POOL_NAME,
+                    POOL_ID,
+                ] {
+                    assert!(
+                        diagnostic.contains(expected),
+                        "missing {expected}: {diagnostic}"
+                    );
+                }
+            }
+            for stream in [&output.stdout, &output.stderr] {
+                let rendered = String::from_utf8_lossy(stream);
+                assert!(!rendered.contains("acceptance_unknown"), "{rendered}");
+                assert!(!rendered.contains("submission_failed"), "{rendered}");
+            }
+            assert_no_secret_output(
+                &output,
+                &["server title sentinel", "server detail sentinel"],
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_workspace_selection_is_a_definite_admission_rejection() {
         for json in [false, true] {
             let (server, _directory, credential_path) =

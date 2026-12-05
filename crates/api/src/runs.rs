@@ -32,6 +32,7 @@ const MAX_RUN_LIST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGE_ITEMS: usize = 100;
 
 pub type Run = models::Run;
+pub type RunRouting = models::RunRouting;
 pub type RunList = models::RunList;
 pub type HeldStart = models::HeldStart;
 pub type RunObservation = models::RunObservation;
@@ -1178,16 +1179,18 @@ pub enum RunFailure {
         problem_type: &'static str,
         diagnostic: Option<(&'static str, String)>,
     },
-    /// Reviewed source-admission problem fields only; never carry server prose.
+    /// Reviewed run-admission problem fields only. Server title and detail are omitted.
     /// `request_id` is the response's `X-Request-ID` when it is a `req_` typed id.
     /// `blockers` holds a `project-not-ready` problem's readiness blockers in Cloud's
     /// order when they are a non-empty ordered selection from the readiness
     /// vocabulary; it is empty for every other type and for any other list.
+    /// `routing` holds a `no-runner` problem's routing when the response includes it.
     AdmissionRejected {
         status: u16,
         problem_type: &'static str,
         request_id: Option<String>,
-        blockers: Vec<ProjectReadinessBlocker>,
+        blockers: Box<[ProjectReadinessBlocker]>,
+        routing: Option<Box<RunRouting>>,
     },
     IdempotencyConflict,
     CreationRejected,
@@ -1740,9 +1743,8 @@ fn project_not_ready_with_unknown_blockers(response: &ReceivedResponse) -> Optio
         .then_some(problem)
 }
 
-// A definite admission rejection names only its reviewed type, the response's
-// typed request id and, for `project-not-ready`, its reviewed readiness blockers.
-// Server detail and title are never used.
+// A definite admission rejection carries its reviewed type, typed request id,
+// plus the readiness blockers or routing when the problem type defines them.
 fn source_admission_rejection(
     response: &ReceivedResponse,
     problem: models::Problem,
@@ -1752,6 +1754,7 @@ fn source_admission_rejection(
         (StatusCode::CONFLICT, "https://api.usefulmachinery.com/problems/project-not-ready") => {
             "project-not-ready"
         }
+        (StatusCode::CONFLICT, "https://api.usefulmachinery.com/problems/no-runner") => "no-runner",
         (
             StatusCode::CONFLICT,
             "https://api.usefulmachinery.com/problems/workspace-selection-unsupported",
@@ -1785,11 +1788,17 @@ fn source_admission_rejection(
     } else {
         vec![]
     };
+    let routing = if problem_type == "no-runner" {
+        problem.routing
+    } else {
+        None
+    };
     Some(RunFailure::AdmissionRejected {
         status: response.status.as_u16(),
         problem_type,
         request_id,
-        blockers,
+        blockers: blockers.into_boxed_slice(),
+        routing,
     })
 }
 
@@ -3037,7 +3046,8 @@ mod run_client_tests {
                     status: 409,
                     problem_type: "project-not-ready",
                     request_id: Some(request_id.to_owned()),
-                    blockers: expected,
+                    blockers: expected.into_boxed_slice(),
+                    routing: None,
                 },
                 "{blockers:?}"
             );
@@ -3060,9 +3070,52 @@ mod run_client_tests {
                 status: 409,
                 problem_type: "workspace-selection-unsupported",
                 request_id: Some(request_id.to_owned()),
-                blockers: vec![],
+                blockers: Box::default(),
+                routing: None,
             }
         );
+    }
+
+    #[test]
+    fn no_runner_on_create_is_an_admission_rejection_with_its_routing() {
+        let request_id = "req_01m622k6qsf09npetkmdkdj51j";
+        let routing = serde_json::json!({
+            "policyVersion": 1,
+            "rule": "owner_personal_pool",
+            "pools": [{"id": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc", "name": "ada-personal"}]
+        });
+        let expected_routing = RunRouting {
+            policy_version: 1,
+            rule: "owner_personal_pool".to_owned(),
+            pools: vec![models::RunRoutingPool {
+                id: "rpl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                name: Some("ada-personal".to_owned()),
+            }],
+        };
+        for (problem_type, has_routing, expected) in [
+            ("no-runner", true, Some(Box::new(expected_routing))),
+            ("no-runner", false, None),
+            ("project-not-ready", true, None),
+        ] {
+            let mut response =
+                create_problem_response(StatusCode::CONFLICT, problem_type, &[request_id]);
+            if has_routing {
+                let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                body["routing"] = routing.clone();
+                response.body = serde_json::to_vec(&body).unwrap();
+            }
+            assert_eq!(
+                classify_failure(&response, RunOperation::Create),
+                RunFailure::AdmissionRejected {
+                    status: 409,
+                    problem_type,
+                    request_id: Some(request_id.to_owned()),
+                    blockers: Box::default(),
+                    routing: expected,
+                },
+                "{problem_type} with routing: {has_routing}"
+            );
+        }
     }
 
     #[test]
@@ -3140,7 +3193,8 @@ mod run_client_tests {
                     status: 409,
                     problem_type: "workspace-selection-unsupported",
                     request_id: None,
-                    blockers: vec![],
+                    blockers: Box::default(),
+                    routing: None,
                 }
             );
         }
@@ -3165,7 +3219,8 @@ mod run_client_tests {
                     status: status.as_u16(),
                     problem_type,
                     request_id: None,
-                    blockers: vec![],
+                    blockers: Box::default(),
+                    routing: None,
                 }
             );
         }
