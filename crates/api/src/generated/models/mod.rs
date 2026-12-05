@@ -804,6 +804,8 @@ pub mod runner_sign_in_report;
 pub use self::runner_sign_in_report::RunnerSignInReport;
 pub mod runner_sign_in_session;
 pub use self::runner_sign_in_session::RunnerSignInSession;
+pub mod runner_sign_in_session_list;
+pub use self::runner_sign_in_session_list::RunnerSignInSessionList;
 pub mod secret;
 pub use self::secret::Secret;
 pub mod secret_authorization;

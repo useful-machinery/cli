@@ -356,6 +356,17 @@ pub enum ListProviderCredentialsError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`list_runner_sign_in_sessions`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ListRunnerSignInSessionsError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status500(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`list_runner_sign_ins`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -1080,7 +1091,7 @@ pub fn create_provider_credential_session(
     }
 }
 
-/// An active human member opens a sign-in session on an active runner in an organization they belong to. The runner needs a live connection and a credential mode other than `host`. The member can have one open session for this runner and provider, and the runner can have at most four open sessions at once. The session expires ten minutes after creation.  Idempotency-Key is scoped to the acting OIDC identity and the runner, provider, method and SSO choice. Exact replay returns the same session in its current state.  Problem types: 404 `credential-runner-not-found`; 409 `credential-session-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`.
+/// An active human member opens a sign-in session on an active runner in an organization they belong to. The runner needs a live connection and a credential mode other than `host`. The member can have one open session for this runner and provider, and the runner can have at most four open sessions at once. The session expires ten minutes after creation.  Idempotency-Key is scoped to the acting OIDC identity and the runner, provider, method and SSO choice. Exact replay returns the same session in its current state.  Problem types: 404 `credential-runner-not-found`; 409 `credential-session-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`.  The 409 `credential-runner-unavailable` response carries reason `runner-offline` when the runner has no live connection or `runner-host-credential-mode` when it uses `host` credential mode.
 pub fn create_runner_sign_in_session(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
@@ -2303,6 +2314,62 @@ pub fn list_provider_credentials(
     } else {
         let content = resp.text()?;
         let entity: Option<ListProviderCredentialsError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// Returns the caller's sessions on this runner in `starting`, `awaiting_code` or `code_submitted` that have yet to expire. The list contains at most one session per provider and is returned in one response. A known or unknown runner where the caller has no open session returns an empty list.
+pub fn list_runner_sign_in_sessions(
+    configuration: &configuration::Configuration,
+    runner_id: &str,
+) -> Result<models::RunnerSignInSessionList, Error<ListRunnerSignInSessionsError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_query_runner_id = runner_id;
+
+    let uri_str = format!("{}/v2/me/runner-sign-in-sessions", configuration.base_path);
+    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
+
+    req_builder = req_builder.query(&[("runnerId", &p_query_runner_id.to_string())]);
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::RunnerSignInSessionList`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::RunnerSignInSessionList`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<ListRunnerSignInSessionsError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
