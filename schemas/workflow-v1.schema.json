@@ -100,6 +100,10 @@
       "type": "string",
       "pattern": "^inputs\\.[a-z][A-Za-z0-9]*$|^outputs\\.[a-z][A-Za-z0-9]*\\.[a-z][A-Za-z0-9]*$"
     },
+    "WorkspaceRebuildReferenceString": {
+      "type": "string",
+      "pattern": "^inputs\\.[a-z][A-Za-z0-9]*$|^outputs\\.[a-z][A-Za-z0-9]*\\.[a-z][A-Za-z0-9]*$|^workspace\\.point$"
+    },
     "WorkflowStepInputReferenceString": {
       "type": "string",
       "pattern": "^inputs\\.[a-z][A-Za-z0-9]*$|^outputs\\.[a-z][A-Za-z0-9]*\\.[a-z][A-Za-z0-9]*$|^wait\\.[a-z][A-Za-z0-9]*$|^controls\\.answers$|^item$|^item\\.[a-z][A-Za-z0-9]*$"
@@ -335,6 +339,14 @@
       "required": ["ref"],
       "description": "A step-local value reference. An outputs reference creates a direct data prerequisite on its producer; an inputs reference creates no step prerequisite."
     },
+    "WorkspaceRebuildReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ref": { "$ref": "#/$defs/WorkspaceRebuildReferenceString" }
+      },
+      "required": ["ref"]
+    },
     "FirstOfSources": {
       "type": "array",
       "minItems": 2,
@@ -478,6 +490,7 @@
           "additionalProperties": false,
           "properties": {
             "type": { "$ref": "#/$defs/WorkspaceType" },
+            "checkpoint": { "$ref": "#/$defs/WorkspaceRebuild" },
             "rebuild": { "$ref": "#/$defs/WorkspaceRebuild" }
           },
           "required": ["type"]
@@ -503,7 +516,7 @@
         "inputs": {
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/Identifier" },
-          "additionalProperties": { "$ref": "#/$defs/InputOrOutputReference" }
+          "additionalProperties": { "$ref": "#/$defs/WorkspaceRebuildReference" }
         },
         "environmentPassthrough": { "$ref": "#/$defs/EnvironmentPassthrough" },
         "infrastructureExitCodes": { "$ref": "#/$defs/InfrastructureExitCodes" }
@@ -1584,13 +1597,7 @@
         "triggers": { "$ref": "#/$defs/Triggers" },
         "mirror": { "$ref": "#/$defs/Mirror" },
         "slack": { "$ref": "#/$defs/Slack" },
-        "runnerLoss": { "$ref": "#/$defs/RunnerLoss" },
-        "startingWorkspace": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": { "rebuild": { "$ref": "#/$defs/WorkspaceRebuild" } },
-          "required": ["rebuild"]
-        }
+        "runnerLoss": { "$ref": "#/$defs/RunnerLoss" }
       },
       "required": ["schemaVersion", "steps"]
     }

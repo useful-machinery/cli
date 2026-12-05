@@ -2321,6 +2321,73 @@ fn acquired(run_path: &Path) -> Box<PendingLocalContinuation> {
 }
 
 #[tokio::test]
+async fn rebuild_cannot_bind_a_point_when_the_last_inherited_writer_has_none() {
+    let fixture = AdmittedFixture::from_source_with_inputs_and_environment(
+        r#"schemaVersion: 1
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      rebuild:
+        argv: [sh, -ec, 'exit 0']
+        inputs:
+          savedPoint: {ref: workspace.point}
+    command: {argv: [sh, -ec, 'exit 0']}
+  write:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'exit 0']}
+  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [write]
+    command: {argv: [sh, -ec, 'exit 1']}
+"#,
+        ResolvedInputs::default(),
+        1024,
+        EnvironmentSnapshot::new([("PATH", std::env::var_os("PATH").unwrap())]),
+    );
+    let path = fixture.run_path("missing-writer-point");
+    let run = InitialLocalRun::create(&path, &fixture.admitted).unwrap();
+    let admitted = fixture
+        .admitted
+        .clone()
+        .with_step_workspaces(run.step_workspaces())
+        .unwrap();
+    assert!(matches!(
+        execute_with_stops(admitted, &run).await,
+        crate::workflow::runtime::RunOutcome::Failed { .. }
+    ));
+    drop(run);
+    fs::remove_dir_all(path.join("workspaces/prepare")).unwrap();
+    let mut pending = acquired(&path);
+    let prior = current_attempt_mut(&mut pending.state).unwrap();
+    assert!(prior.progress.steps[0].point.is_some());
+    let writer = &mut prior.progress.steps[1];
+    assert_eq!(writer.id, "write");
+    assert!(writer.point.take().is_some());
+
+    assert!(matches!(
+        pending
+            .rebuild_missing_workspaces(&fixture.admitted, &["check".to_owned()], || false)
+            .unwrap(),
+        LocalWorkspaceRebuild::Ready
+    ));
+    let [rebuild] = pending.workspace_rebuilds() else {
+        panic!("the workspace should need one rebuild");
+    };
+    assert_eq!(
+        rebuild.outcome,
+        ContinuationWorkspaceRebuildOutcomeV1::Replayed
+    );
+    let failure = rebuild.failure.as_ref().unwrap();
+    assert_eq!(failure.code, FailureCodeV1::InputSourceUnavailable);
+    assert_eq!(failure.input.as_deref(), Some("savedPoint"));
+}
+
+#[tokio::test]
 async fn retained_runner_needs_the_selected_checkout_unless_the_step_creates_it() {
     let fixture = AdmittedFixture::build(
         "schemaVersion: 1\nsteps:\n  setup: {kind: cmd, workspace: new, command: {argv: [sh, -c, 'exit 0']}}\n  design: {kind: cmd, dependsOn: [setup], command: {argv: [sh, -c, 'exit 1']}}\n",
@@ -4629,7 +4696,7 @@ async fn running_steps_run(
 }
 
 /// Stages `run`'s settled attempt as one in flight, each step as `stage` leaves it; a step
-/// it leaves unsettled keeps no detail, output or settlement time.
+/// it leaves unsettled keeps no point, detail, output or settlement time.
 fn stage_running(run: &InitialLocalRun, stage: impl Fn(&mut AttemptStepV1)) {
     run.state
         .update(|state| {
@@ -4643,6 +4710,7 @@ fn stage_running(run: &InitialLocalRun, stage: impl Fn(&mut AttemptStepV1)) {
             for step in &mut attempt.progress.steps {
                 stage(step);
                 if step.state == AttemptStepStateV1::Pending || step.state.is_in_flight() {
+                    step.point = None;
                     step.detail = None;
                     step.outputs = Some(Vec::new());
                     step.settled_at = None;
@@ -5883,6 +5951,44 @@ fn rate_limited_diagnostic() -> crate::workflow::publication::FailureDiagnosticV
 }
 
 #[test]
+fn retained_state_rejects_points_for_unfinished_nodes_or_with_invalid_keys() {
+    let fixture = AdmittedFixture::new();
+    let run =
+        InitialLocalRun::create(&fixture.run_path("workspace-points"), &fixture.admitted).unwrap();
+    let document = || serde_json::to_value(read_state(run.root_handle()).unwrap()).unwrap();
+    let decode_with_point = |mut state: Value, point: &str| {
+        state["attempts"][0]["progress"]["steps"][0]["point"] = json!(point);
+        decode_state(&json_bytes(state))
+    };
+    let pending = document();
+    settle_as_workflow_failed(&run);
+    let failed = document();
+    let successful_run = InitialLocalRun::create(
+        &fixture.run_path("workspace-point-success"),
+        &fixture.admitted,
+    )
+    .unwrap();
+    settle_as_succeeded(&successful_run);
+    let succeeded =
+        serde_json::to_value(read_state(successful_run.root_handle()).unwrap()).unwrap();
+
+    let valid = "a1".repeat(32);
+    assert!(decode_with_point(succeeded.clone(), &valid).is_ok());
+    for unfinished in [pending, failed] {
+        assert_eq!(
+            decode_with_point(unfinished, &valid),
+            Err(LocalRunDirectoryError::AttemptStepDetailInvalid)
+        );
+    }
+    for invalid in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+        assert_eq!(
+            decode_with_point(succeeded.clone(), &invalid),
+            Err(LocalRunDirectoryError::AttemptStepDetailInvalid)
+        );
+    }
+}
+
+#[test]
 fn a_failed_nodes_diagnostic_reads_back_and_is_refused_anywhere_else() {
     let fixture = AdmittedFixture::from_source(
         "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command:\n      argv: [\"false\"]\nfinalizers:\n  cleanup:\n    kind: cmd\n    command:\n      argv: [\"false\"]\n",
@@ -5906,12 +6012,14 @@ fn a_failed_nodes_diagnostic_reads_back_and_is_refused_anywhere_else() {
                 role: AttemptNodeRoleV1::Finalizer,
                 failure_policy: FailurePolicy::Required,
                 state: AttemptStepStateV1::Failed,
+                point: None,
                 started: None,
                 started_at: None,
                 settled_at: None,
                 outputs: Some(Vec::new()),
                 detail: Some(NodeDetail::Failed(harness_failure_detail())),
                 diagnostic: Some(rate_limited_diagnostic()),
+                failure_class: None,
             }];
             attempt.finalization = Some(AttemptFinalizationV1::Complete(
                 AttemptFinalizationCompleteV1 {
@@ -6199,6 +6307,7 @@ fn continuation_records_step_start_and_settlement_only_once() {
                 (
                     id.to_owned(),
                     super::super::runtime::StepRuntimeState::<StepFailureCause, CapturedValue> {
+                        checkpoint_outputs: None,
                         state,
                         current_action: None,
                         target_execution: None,
@@ -7728,12 +7837,14 @@ fn finalizer_retry_uses_fresh_identity_and_omits_prior_finalization_bytes() {
                         role: AttemptNodeRoleV1::Finalizer,
                         failure_policy: FailurePolicy::Required,
                         state: AttemptStepStateV1::Succeeded,
+                        point: None,
                         started: None,
                         started_at: None,
                         settled_at: None,
                         outputs: Some(Vec::new()),
                         detail: None,
                         diagnostic: None,
+                        failure_class: None,
                     }],
                     issues: Vec::new(),
                     cancellation: None,
@@ -8949,6 +9060,7 @@ fn settle_as_force_cancelled_with_finalizer(
                         role: AttemptNodeRoleV1::Finalizer,
                         failure_policy: FailurePolicy::Required,
                         state: AttemptStepStateV1::Cancelled,
+                        point: None,
                         started: None,
                         started_at: None,
                         settled_at: None,
@@ -8959,6 +9071,7 @@ fn settle_as_force_cancelled_with_finalizer(
                             ),
                         )),
                         diagnostic: None,
+                        failure_class: None,
                     }],
                     issues: Vec::new(),
                     cancellation: Some(DurableFinalizationCancellationV1 {

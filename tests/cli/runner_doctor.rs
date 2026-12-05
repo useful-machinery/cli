@@ -48,6 +48,13 @@ fn git_check(path: &str, code: &str) -> Value {
     single_check(&doctor(&[], &[("PATH", path)]), GIT, code)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn step_isolation_passes_when_the_host_supports_it() {
+    let id = "execution.step-isolation";
+    single_check(&doctor(&["--check", id], &[]), id, "ok");
+}
+
 #[test]
 fn git_checks_the_minimum_and_normalizes_vendor_versions() {
     for (observed, version, code) in [

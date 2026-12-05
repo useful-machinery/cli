@@ -3478,6 +3478,9 @@ pub(crate) fn terminal_recovery_detail(
         super::publication::RecoveryTerminationV1::Recovered { execution_number } => {
             format!("recovered at target execution {execution_number}")
         }
+        super::publication::RecoveryTerminationV1::CheckpointFailed { execution_number } => {
+            format!("checkpoint failed after target execution {execution_number}")
+        }
         super::publication::RecoveryTerminationV1::Exhausted { execution_number } => {
             format!("recovery exhausted at target execution {execution_number}")
         }
@@ -3505,7 +3508,15 @@ pub(crate) fn terminal_recovery_detail(
         .rounds
         .last()
         .map(|round| published_failure_detail(&round.failed_execution.failure));
-    if let Some(failure) = terminal_failure.or(retained_failure.as_deref()) {
+    let latest_target_failure = if matches!(
+        recovery.termination,
+        super::publication::RecoveryTerminationV1::CheckpointFailed { .. }
+    ) {
+        retained_failure.as_deref()
+    } else {
+        terminal_failure.or(retained_failure.as_deref())
+    };
+    if let Some(failure) = latest_target_failure {
         detail.push_str(" · latest target failure ");
         detail.push_str(failure);
     }
@@ -3517,6 +3528,7 @@ fn published_failure_detail(failure: &super::publication::FailureV1) -> String {
         super::publication::FailurePhaseV1::Start => "start",
         super::publication::FailurePhaseV1::Execution => "execution",
         super::publication::FailurePhaseV1::OutputCapture => "output_capture",
+        super::publication::FailurePhaseV1::Checkpoint => "checkpoint",
     };
     let mut cause = snake_case_debug(failure.cause.code);
     if let Some(input) = &failure.cause.input {

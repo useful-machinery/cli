@@ -42,12 +42,12 @@
     "ContinuationWorkspaceRebuild": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["outcome"],
-      "dependentRequired": {"stage": ["step"]},
+      "required": ["step", "outcome"],
       "properties": {
         "stage": {"type": "string", "minLength": 1},
         "step": {"type": "string", "minLength": 1},
         "outcome": {"enum": ["rebuilt", "replayed"]},
+        "point": {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
         "failure": {"$ref": "#/$defs/FailureCause"},
         "diagnostic": {"$ref": "#/$defs/FailureDiagnostic"}
       },
@@ -734,7 +734,8 @@
               "enum": [
                 "recovered",
                 "exhausted",
-                "infrastructure"
+                "infrastructure",
+                "checkpoint_failed"
               ]
             },
             "executionNumber": {
@@ -1182,9 +1183,25 @@
             "properties": {
               "state": {
                 "const": "failed"
-              },
-              "role": {
-                "const": "step"
+              }
+            },
+            "if": {
+              "properties": {
+                "role": {
+                  "const": "finalizer"
+                }
+              }
+            },
+            "then": {
+              "required": ["detail"],
+              "properties": {
+                "detail": {
+                  "required": ["phase", "exitCode"],
+                  "properties": {
+                    "phase": {"const": "checkpoint"},
+                    "exitCode": {"minimum": 1, "maximum": 255}
+                  }
+                }
               }
             }
           }
@@ -2161,10 +2178,7 @@
             "minItems": 1,
             "items": {
               "$ref": "#/$defs/ContinuationWorkspaceRebuild"
-            },
-            "contains": {"not": {"required": ["step"]}},
-            "minContains": 0,
-            "maxContains": 1
+            }
           },
           "revalidatedSteps": {
             "type": "array",
@@ -3290,6 +3304,30 @@
             "code",
             "ref",
             "pointer"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "phase": {
+              "const": "checkpoint"
+            },
+            "code": {
+              "const": "workspace_checkpoint_failed"
+            },
+            "exitCode": {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647,
+              "not": {
+                "const": 0
+              }
+            }
+          },
+          "required": [
+            "phase",
+            "code"
           ]
         }
       ]

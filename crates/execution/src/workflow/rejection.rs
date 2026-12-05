@@ -265,10 +265,12 @@ impl<'a> RejectionLocation<'a> {
             ValidationLocation::RecoveryEnvironmentPassthrough { step } => {
                 Self::for_step("recovery_environment_passthrough", step)
             }
-            ValidationLocation::WorkspaceRebuildEnvironmentPassthrough { step } => Self {
-                step: step.as_deref(),
-                ..Self::simple("workspace_rebuild_environment_passthrough")
-            },
+            ValidationLocation::WorkspaceRebuildEnvironmentPassthrough { step } => {
+                Self::for_step("workspace_rebuild_environment_passthrough", step)
+            }
+            ValidationLocation::WorkspaceCheckpointEnvironmentPassthrough { step } => {
+                Self::for_step("workspace_checkpoint_environment_passthrough", step)
+            }
             ValidationLocation::FinalizerEnvironmentPassthrough { finalizer } => {
                 Self::for_finalizer("environment_passthrough", finalizer)
             }
@@ -281,9 +283,12 @@ impl<'a> RejectionLocation<'a> {
                 ..Self::for_step("step_input", step)
             },
             ValidationLocation::WorkspaceRebuildInput { step, input } => Self {
-                step: step.as_deref(),
                 input: Some(input),
-                ..Self::simple("workspace_rebuild_input")
+                ..Self::for_step("workspace_rebuild_input", step)
+            },
+            ValidationLocation::WorkspaceCheckpointInput { step, input } => Self {
+                input: Some(input),
+                ..Self::for_step("workspace_checkpoint_input", step)
             },
             ValidationLocation::MessageText { step, index } => Self {
                 index: Some(*index),
@@ -821,7 +826,15 @@ fn validation_classification(kind: ValidationFailureKind) -> (&'static str, &'st
         ),
         ValidationFailureKind::WorkspaceRebuildInputUnavailable => (
             "workspace_rebuild_input_unavailable",
-            "Use a workflow input or, for a step's rebuild, an output of that step or one of its prerequisites.",
+            "Use a workflow input or an output of the rebuilding step or one of its prerequisites.",
+        ),
+        ValidationFailureKind::WorkspaceCheckpointWithoutNew => (
+            "workspace_checkpoint_without_new",
+            "Set workspace.type to new or remove workspace.checkpoint.",
+        ),
+        ValidationFailureKind::WorkspaceCheckpointInputUnavailable => (
+            "workspace_checkpoint_input_unavailable",
+            "Use a workflow input or an output of the workspace creator or one of its prerequisites.",
         ),
         ValidationFailureKind::NoneWorkspaceCwd => (
             "none_workspace_cwd",
@@ -1400,7 +1413,7 @@ mod tests {
             ValidationLocation::FinalizerAgentProfileReference { finalizer: text() },
             ValidationLocation::EnvironmentPassthrough { step: text() },
             ValidationLocation::RecoveryEnvironmentPassthrough { step: text() },
-            ValidationLocation::WorkspaceRebuildEnvironmentPassthrough { step: None },
+            ValidationLocation::WorkspaceRebuildEnvironmentPassthrough { step: text() },
             ValidationLocation::FinalizerEnvironmentPassthrough { finalizer: text() },
             ValidationLocation::StepDependency {
                 step: text(),
@@ -1411,7 +1424,7 @@ mod tests {
                 input: text(),
             },
             ValidationLocation::WorkspaceRebuildInput {
-                step: Some(text()),
+                step: text(),
                 input: text(),
             },
             ValidationLocation::MessageText {

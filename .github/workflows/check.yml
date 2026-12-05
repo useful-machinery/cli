@@ -38,6 +38,11 @@ jobs:
         run: nix profile add github:cachix/devenv/2418e1b43797c44de5166176622c8d8fa0149871
       - name: Register nextest problem matcher
         run: echo "::add-matcher::.github/nextest-problem-matcher.json"
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Check public source
         run: ./scripts/check
 

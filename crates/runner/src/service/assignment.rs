@@ -42,7 +42,7 @@ use useful_execution::{
     CancellationReason, CancellationSource, CaptureCancellation, CloudGitCaptureProjection,
     ConditionCapacityBounds, EnvironmentSnapshot, ExecutionContext, MAXIMUM_CANCELLATION_GRACE,
     MAXIMUM_PARALLEL_STEPS, MINIMUM_CANCELLATION_GRACE, OrdinaryCancellationRequestResult,
-    ResolvedInputs, ResolvedWorkflow, RunnerDiskGate, SourceRevisionProvenance,
+    ResolvedInputs, ResolvedWorkflow, RunnerDiskGate, SourceRevisionProvenance, StepViewRoot,
     ValidatedClaudeCodeInstallation, ValidatedCodexInstallation, ValidatedPiInstallation,
     WorkflowCapacityBudget, admit_runner_workflow, default_execution_policy_limits,
     valid_condition_capacity,
@@ -883,6 +883,7 @@ struct AdmissionRuntime {
     /// What each `useful` command of the admission's tree run builds its environment from
     /// when it starts: the process environment until the admission's offer replaces it.
     command_environment: crate::agent_login::CommandEnvironment,
+    step_view_roots: Vec<StepViewRoot>,
     execution_version: Arc<str>,
     outbox: ObservationOutbox,
     guard_processes: bool,
@@ -965,7 +966,8 @@ impl AdmissionRuntime {
                 self.pi_installation.as_ref(),
                 self.claude_code_installation.as_ref(),
                 self.codex_installation.as_ref(),
-            )?;
+            )?
+            .with_step_view_roots(self.step_view_roots.clone());
             let context = match self.command_environment.step_resolver() {
                 Some(resolver) => context.with_step_credentials(resolver),
                 None => context,
@@ -1116,6 +1118,11 @@ impl AssignmentDependencies {
     /// lists.
     pub(super) fn with_events(mut self, events: Arc<EventLog>) -> Self {
         self.events = events;
+        self
+    }
+
+    pub(super) fn with_step_view_roots(mut self, roots: Vec<StepViewRoot>) -> Self {
+        self.tree_run = self.tree_run.with_step_view_roots(roots);
         self
     }
 

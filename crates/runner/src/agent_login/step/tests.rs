@@ -521,6 +521,55 @@ fn a_requirement_with_no_member_can_wait_only_for_other_sides() {
 }
 
 #[test]
+fn the_run_actor_question_caches_only_a_cloud_answer() {
+    for (mode, has_member) in [(None, false), (Some(CredentialMode::Cloud), true)] {
+        let fixture = Fixture::new();
+        let admission = fixture.admit_in(mode, ASSIGNMENT);
+        let offer = offer_with_grant_tokens(
+            &EnvironmentSnapshot::default(),
+            None,
+            Some(&admission.tokens),
+            Vec::new(),
+            mode,
+        );
+        let resolver = offer.commands.step_resolver().unwrap();
+
+        fixture
+            .cloud
+            .answer_assignment_has_member(Err(CloudFailure::Transport));
+        assert_eq!(
+            resolver.run_has_no_member().unwrap_err().kind(),
+            io::ErrorKind::Other,
+        );
+        assert_eq!(fixture.cloud.assignment_has_member_requests(), 1);
+
+        fixture.cloud.answer_assignment_has_member(Ok(has_member));
+        assert_eq!(resolver.run_has_no_member().unwrap(), !has_member);
+        assert_eq!(fixture.cloud.assignment_has_member_requests(), 2);
+
+        fixture.cloud.answer_assignment_has_member(Ok(!has_member));
+        assert_eq!(resolver.run_has_no_member().unwrap(), !has_member);
+        assert_eq!(fixture.cloud.assignment_has_member_requests(), 2);
+    }
+
+    let fixture = Fixture::new();
+    let admission = fixture.admit(ASSIGNMENT);
+    // Host admission does not build a step resolver. Give the host-mode resolver
+    // a live hold so an accidental Cloud call would reach the fake Cloud.
+    let host_resolver = StepResolver::new(
+        &EnvironmentSnapshot::default(),
+        None,
+        &AdmittedMode::Host,
+        &admission.tokens,
+        Vec::new(),
+    )
+    .unwrap();
+    fixture.cloud.answer_assignment_has_member(Ok(false));
+    assert!(!host_resolver.run_has_no_member().unwrap());
+    assert_eq!(fixture.cloud.assignment_has_member_requests(), 0);
+}
+
+#[test]
 fn a_refused_codex_login_keeps_its_wait_when_the_key_refusal_says_no_member() {
     // A wait names a side, so a requirement only a member meets keeps the member.
     for (side, key_refusal, no_member) in [
@@ -625,7 +674,7 @@ async fn a_native_login_lease_holds_the_install_and_notes_exactly_one_use() {
 
     let fixture = Fixture::with_sign_ins(&[]);
     fixture.list(&[]);
-    fixture.install_sign_in(2);
+    let sign_in = fixture.install_sign_in(2);
     let admission = admit_sign_in_fixture(&fixture, Some(CredentialMode::Cloud));
     let directory = LoginDirectory::beside(&fixture.state_path());
     let offer = offer_with_grant_tokens(
@@ -650,6 +699,7 @@ async fn a_native_login_lease_holds_the_install_and_notes_exactly_one_use() {
         .resolve(request("agent", provider, IntegrationAs::Any))
         .unwrap();
     assert_eq!(answer.outcomes[&provider], StepCredentialOutcome::Met);
+    assert_eq!(answer.private_directories, [sign_in]);
     assert!(
         answer
             .environment

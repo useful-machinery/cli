@@ -3,8 +3,10 @@
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::future::pending;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -12,7 +14,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{self, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::oneshot;
 
 use super::wire::{FailureReason, Method, SessionProgress};
@@ -24,6 +26,7 @@ use crate::{OpenFailure, RunnerKey};
 const MAX_AUTHORIZATION_URL_BYTES: usize = 2048;
 const MAX_STATUS_BYTES: u64 = 16 * 1024;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+const REFUSAL_GRACE: Duration = Duration::from_secs(5);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a login stopped: the closed reason Cloud is told, with the stage that
@@ -85,6 +88,8 @@ pub(super) enum LoginCause {
     Timeout,
     /// The program exited before the stage finished, or exited with a failure.
     Exited,
+    /// The program wrote to stderr after code submission and kept running.
+    ErrorOutput,
     /// The program gave the runner no pipe.
     NoPipe,
     /// The program's output held no authorization address.
@@ -111,6 +116,7 @@ impl LoginCause {
             Self::Io(kind) => io_error_class(kind),
             Self::Timeout => "timeout",
             Self::Exited => "program_exited",
+            Self::ErrorOutput => "error_output",
             Self::NoPipe => "no_pipe",
             Self::NoAddress => "no_address",
             Self::KeyGeneration => "key_generation",
@@ -140,10 +146,9 @@ impl SignInProgram {
         }
     }
 
-    fn command(&self, directory: &Path) -> Command {
+    fn command(&self, directory: &Arc<OwnedFd>) -> Command {
         let mut command = Command::new(&self.executable);
         command
-            .current_dir(directory)
             .env_clear()
             .envs(
                 [
@@ -153,15 +158,17 @@ impl SignInProgram {
                 .into_iter()
                 .filter_map(|(key, value)| value.map(|value| (key, value))),
             )
-            .env("CLAUDE_CONFIG_DIR", directory)
+            .env("CLAUDE_CONFIG_DIR", ".")
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // The descriptor closes at exec, and the program starts inside the directory.
+        useful_execution::start_in_directory(command.as_std_mut(), Arc::clone(directory));
         command
     }
 
     pub(super) async fn login(
         &self,
-        directory: &Path,
+        directory: &Arc<OwnedFd>,
         method: Method,
         sso: bool,
         session_id: &str,
@@ -177,7 +184,8 @@ impl SignInProgram {
         command
             .args(["auth", "login"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if matches!(method, Method::Console) {
             command.arg("--console");
         }
@@ -192,22 +200,28 @@ impl SignInProgram {
             };
             LoginFailure::new(reason, LoginStage::Spawn, LoginCause::Io(error.kind()))
         })?;
-        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(mut stdout), Some(mut stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             return Err(start_failed(LoginStage::Spawn, LoginCause::NoPipe));
         };
-        let authorization_url =
-            match control_timeout(LOGIN_TIMEOUT, read_authorization_url(&mut stdout)).await {
-                Ok(Some(authorization_url)) => authorization_url,
-                Ok(None) => return Err(start_failed(LoginStage::Address, LoginCause::NoAddress)),
-                Err(_) => return Err(start_failed(LoginStage::Address, LoginCause::Timeout)),
-            };
+        let authorization_url = control_timeout(LOGIN_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                never = drain(&mut stderr) => match never {},
+                url = read_authorization_url(&mut stdout) => url,
+            }
+        })
+        .await
+        .map_err(|_| start_failed(LoginStage::Address, LoginCause::Timeout))?
+        .ok_or_else(|| start_failed(LoginStage::Address, LoginCause::NoAddress))?;
         awaiting(SessionProgress::AwaitingCode {
             authorization_url,
             runner_public_key: STANDARD.encode(public_key),
         });
 
         tokio::select! {
-            result = submit_code(&mut child, stdin, sealed_code, key, session_id) => result?,
+            result = submit_code(&mut child, stdin, stderr, sealed_code, key, session_id) => result?,
             never = drain(stdout) => match never {},
         }
         let status = self.status(directory).await;
@@ -221,7 +235,7 @@ impl SignInProgram {
         Ok(status)
     }
 
-    pub(super) async fn status(&self, directory: &Path) -> LoginStatus {
+    pub(super) async fn status(&self, directory: &Arc<OwnedFd>) -> LoginStatus {
         match control_timeout(STATUS_TIMEOUT, self.read_status(directory)).await {
             Ok(Some(status)) if status.logged_in => LoginStatus {
                 state: SignInState::SignedIn,
@@ -236,7 +250,7 @@ impl SignInProgram {
 
     /// Give the provider program a chance to clear its sign-in before the
     /// runner removes its copy. A provider failure cannot keep that copy.
-    pub(super) async fn logout(&self, directory: &Path) {
+    pub(super) async fn logout(&self, directory: &Arc<OwnedFd>) {
         let _ = control_timeout(
             STATUS_TIMEOUT,
             self.command(directory)
@@ -248,7 +262,7 @@ impl SignInProgram {
         .await;
     }
 
-    async fn read_status(&self, directory: &Path) -> Option<AuthStatus> {
+    async fn read_status(&self, directory: &Arc<OwnedFd>) -> Option<AuthStatus> {
         let mut child = self
             .command(directory)
             .args(["auth", "status", "--json"])
@@ -295,12 +309,15 @@ impl LoginStatus {
 async fn submit_code(
     child: &mut Child,
     mut stdin: ChildStdin,
+    mut stderr: ChildStderr,
     sealed_code: oneshot::Receiver<Vec<u8>>,
     key: RunnerKey,
     session_id: &str,
 ) -> Result<(), LoginFailure> {
     let rejected = |stage, cause| LoginFailure::new(FailureReason::CodeRejected, stage, cause);
     let sealed = tokio::select! {
+        biased;
+        never = drain(&mut stderr) => match never {},
         _ = child.wait() => return Err(LoginFailure::new(
             FailureReason::StartFailed,
             LoginStage::Code,
@@ -326,7 +343,12 @@ async fn submit_code(
         stdin.write_all(b"\n").await?;
         drop(code);
         drop(stdin);
-        child.wait().await
+        // Claude Code can emit warnings before a successful exit.
+        tokio::select! {
+            biased;
+            exit = child.wait() => exit.map(Some),
+            () = wait_for_refusal(stderr, REFUSAL_GRACE) => Ok(None),
+        }
     })
     .await
     .map_err(|_| {
@@ -337,15 +359,23 @@ async fn submit_code(
         )
     })?
     .map_err(|error| rejected(LoginStage::Submit, LoginCause::Io(error.kind())))?;
-    if exit.success() {
-        Ok(())
-    } else {
-        Err(rejected(LoginStage::Submit, LoginCause::Exited))
+    match exit {
+        Some(exit) if exit.success() => Ok(()),
+        Some(_) => Err(rejected(LoginStage::Submit, LoginCause::Exited)),
+        None => Err(rejected(LoginStage::Submit, LoginCause::ErrorOutput)),
     }
 }
 
-async fn drain(mut stdout: impl AsyncRead + Unpin) -> Infallible {
-    let _ = io::copy(&mut stdout, &mut io::sink()).await;
+async fn wait_for_refusal(mut stderr: impl AsyncRead + Unpin, grace: Duration) {
+    // Observe that the program wrote to stderr without keeping what it wrote.
+    let Ok(1) = stderr.read(&mut [0]).await else {
+        return pending().await;
+    };
+    let _ = control_timeout(grace, drain(stderr)).await;
+}
+
+async fn drain(mut output: impl AsyncRead + Unpin) -> Infallible {
+    let _ = io::copy(&mut output, &mut io::sink()).await;
     pending().await
 }
 

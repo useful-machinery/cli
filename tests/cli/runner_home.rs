@@ -1254,29 +1254,27 @@ fn doctor_default_checks_and_their_report_need_no_useful_home_and_create_none() 
         let check = only_check(&output);
         assert_eq!(check["id"], "environment.command.git", "{useful_home:?}");
         assert_eq!(check["status"], "pass", "{useful_home:?}");
-        // The check that needs the configuration is reported as not run.
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            report["notRun"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|check| check["id"] == "credentials.readiness"),
-            "{useful_home:?}: {report}"
-        );
-
         let output = doctor_with_homes(&[], useful_home, None);
 
         assert!(output.status.success(), "{useful_home:?}: {output:?}");
-        assert!(
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .any(|line| line
-                    .split_whitespace()
-                    .any(|word| word == "credentials.readiness")),
-            "{useful_home:?}"
-        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for id in ["credentials.readiness", "execution.step-isolation"] {
+            assert!(
+                report["notRun"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|check| check["id"] == id),
+                "{useful_home:?}: {report}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.split_whitespace().any(|word| word == id)),
+                "{useful_home:?}: {stdout}"
+            );
+        }
         assert!(!absent.exists(), "{useful_home:?}");
     }
 }

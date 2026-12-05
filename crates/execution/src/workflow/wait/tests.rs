@@ -139,6 +139,7 @@ fn an_exhausted_credential_wait_summary_names_the_reset_and_next_action() {
             requirement: Some(declared_credential(IntegrationProvider::ClaudeCode)),
             has_step_credential_resolver: true,
             cloud_credential_mode: true,
+            no_member: false,
         },
     );
 
@@ -613,6 +614,49 @@ fn a_failed_declared_host_credential_keeps_the_runner_in_cloud_mode() {
     assert!(!wait.credential_releases_runner());
 }
 
+#[test]
+fn a_failed_credential_wait_for_a_run_with_no_member_keeps_other_repairers() {
+    let provider = IntegrationProvider::ClaudeCode;
+    for (side, failed_host, expected) in [
+        (IntegrationAs::Any, false, CredentialRepairer::Org),
+        (IntegrationAs::Member, false, CredentialRepairer::Member),
+        (IntegrationAs::Member, true, CredentialRepairer::Host),
+    ] {
+        let mut wait = entered(WaitKind::Credential, "build", "build", None);
+        wait.credential = Some(Box::new(EnteredCredentialWait {
+            provider,
+            failure: CredentialFailure {
+                reason: CredentialWaitReason::Refused,
+                resets_at: None,
+            },
+            origin: CredentialWaitOrigin::Failed(failed_host.then(|| FailedStepCredential {
+                identity: StepCredentialIdentity::HostDeclaration {
+                    id: "bedrock".into(),
+                },
+                failed_at: SINCE.into(),
+            })),
+            no_member: false,
+        }));
+        let payload = wait_payload(
+            &wait,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            CredentialWaitContext {
+                requirement: Some(StepCredentialRequirement {
+                    side,
+                    ..declared_credential(provider)
+                }),
+                has_step_credential_resolver: true,
+                cloud_credential_mode: true,
+                no_member: true,
+            },
+        );
+        assert_eq!(wait_credential(&payload).unwrap().repairers, [expected]);
+    }
+}
+
 fn declared_credential(provider: IntegrationProvider) -> StepCredentialRequirement {
     StepCredentialRequirement {
         provider,
@@ -652,6 +696,7 @@ fn credential_wait_for_requirement(
             requirement: Some(requirement),
             has_step_credential_resolver: true,
             cloud_credential_mode: true,
+            no_member: false,
         },
     );
     WaitRecord::entered(

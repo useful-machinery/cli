@@ -456,6 +456,12 @@ fn assert_structurally_invalid_fixtures(directory: &Path) {
         ),
         ("recovery-at-root.yaml", "recovery", "unknown_field", None),
         (
+            "starting-workspace.yaml",
+            "startingWorkspace",
+            "unknown_field",
+            None,
+        ),
+        (
             "codex-extra-config.yaml",
             "agentProfiles.invalid.harness.config.modelProvider",
             "unknown_field",
@@ -642,6 +648,14 @@ fn assert_resolution_invalid_fixtures(directory: &Path) {
         ("undeclared-input-reference", "unknown_input"),
         ("unknown-dependency", "missing_dependency"),
         ("workspace-ambiguous", "workspace_ambiguous"),
+        (
+            "workspace-checkpoint-input-unavailable",
+            "workspace_checkpoint_input_unavailable",
+        ),
+        (
+            "workspace-checkpoint-without-new",
+            "workspace_checkpoint_without_new",
+        ),
         (
             "workspace-rebuild-input-unavailable",
             "workspace_rebuild_input_unavailable",

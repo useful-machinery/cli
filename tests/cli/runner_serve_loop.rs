@@ -930,7 +930,7 @@ steps:
         - sh
         - -ec
         - |
-          sleep 300 </dev/null >/dev/null 2>&1 &
+          TREE_CHILD_PID="$TREE_CHILD_PID" sleep 300 </dev/null >/dev/null 2>&1 &
           child=$!
           printf '%s\n' "$$" > "$TREE_STEP_PID"
           printf '%s\n' "$child" > "$TREE_CHILD_PID"

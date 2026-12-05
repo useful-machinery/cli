@@ -56,6 +56,8 @@ pub(crate) enum ValidationFailureKind {
     NewWorkspaceCwd,
     WorkspaceRebuildWithoutNew,
     WorkspaceRebuildInputUnavailable,
+    WorkspaceCheckpointWithoutNew,
+    WorkspaceCheckpointInputUnavailable,
     NoneWorkspaceCwd,
     EstablishedWorkspaceGitBranch,
     DuplicateOutputPath,
@@ -131,11 +133,13 @@ pub(crate) enum ValidationLocation {
     FinalizerAgentProfileReference { finalizer: String },
     EnvironmentPassthrough { step: String },
     RecoveryEnvironmentPassthrough { step: String },
-    WorkspaceRebuildEnvironmentPassthrough { step: Option<String> },
+    WorkspaceRebuildEnvironmentPassthrough { step: String },
+    WorkspaceCheckpointEnvironmentPassthrough { step: String },
     FinalizerEnvironmentPassthrough { finalizer: String },
     StepDependency { step: String, index: usize },
     StepInput { step: String, input: String },
-    WorkspaceRebuildInput { step: Option<String>, input: String },
+    WorkspaceRebuildInput { step: String, input: String },
+    WorkspaceCheckpointInput { step: String, input: String },
     MessageText { step: String, index: usize },
     MessageAttachment { step: String, index: usize },
     StepOutput { step: String, output: String },
@@ -535,26 +539,31 @@ pub(crate) fn validate_with_children(
 
     let mut workspace_lineage = resolve_step_workspaces(&document, &step_graph, &mut steps)?;
     let mut workspace_rebuilds = BTreeMap::new();
+    let mut workspace_checkpoints = BTreeMap::new();
     for (name, step) in &document.steps {
         if let Some(rebuild) = &step.workspace_rebuild {
-            let validated = validate_workspace_rebuild(
+            let validated = validate_workspace_command(
+                WorkspaceCommandKind::Rebuild,
                 rebuild,
-                Some(name),
+                name,
                 &steps,
                 &document,
                 &mut declared_inputs,
             )?;
             workspace_rebuilds.insert(name.clone(), validated);
         }
+        if let Some(checkpoint) = &step.workspace_checkpoint {
+            let validated = validate_workspace_command(
+                WorkspaceCommandKind::Checkpoint,
+                checkpoint,
+                name,
+                &steps,
+                &document,
+                &mut declared_inputs,
+            )?;
+            workspace_checkpoints.insert(name.clone(), Arc::new(validated));
+        }
     }
-    let starting_workspace_rebuild = document
-        .root
-        .as_ref()
-        .and_then(|root| root.starting_workspace.as_ref())
-        .map(|rebuild| {
-            validate_workspace_rebuild(rebuild, None, &steps, &document, &mut declared_inputs)
-        })
-        .transpose()?;
 
     let mut finalizers = BTreeMap::new();
     for (finalizer_name, finalizer) in &document.finalizers {
@@ -629,7 +638,7 @@ pub(crate) fn validate_with_children(
         steps,
         recoveries,
         workspace_rebuilds,
-        starting_workspace_rebuild,
+        workspace_checkpoints,
         source_order: document.step_order,
         presentation_order: step_graph.presentation_order,
         finalizers,
@@ -1304,6 +1313,12 @@ fn resolve_step_workspaces<'a>(
                 node_location(name, role),
             ));
         }
+        if declaration.workspace_checkpoint.is_some() && access != DeclaredWorkspace::New {
+            return Err(ValidationFailure::new(
+                ValidationFailureKind::WorkspaceCheckpointWithoutNew,
+                node_location(name, role),
+            ));
+        }
         let workspace = resolve_node_workspace(
             name,
             access,
@@ -1771,6 +1786,7 @@ fn infer_condition_value_reference(
         // `workflow` step's inputs and a first-of only in an ordinary step's body, never in
         // a condition.
         ValueReference::FinalizationContext
+        | ValueReference::WorkspacePoint
         | ValueReference::Wait { .. }
         | ValueReference::ControlsAnswers
         | ValueReference::Item { .. }
@@ -1969,6 +1985,7 @@ fn infer_reference_prerequisite(
         // value adds no prerequisite.
         ValueReference::Input { .. }
         | ValueReference::FinalizationContext
+        | ValueReference::WorkspacePoint
         | ValueReference::Wait { .. }
         | ValueReference::ControlsAnswers
         | ValueReference::Item { .. } => return Ok(()),
@@ -2211,25 +2228,40 @@ fn validate_recovery(
         .transpose()
 }
 
-fn validate_workspace_rebuild(
-    rebuild: &WorkspaceRebuild,
-    step: Option<&str>,
+#[derive(Clone, Copy)]
+enum WorkspaceCommandKind {
+    Rebuild,
+    Checkpoint,
+}
+
+fn validate_workspace_command(
+    kind: WorkspaceCommandKind,
+    command: &WorkspaceRebuild,
+    step: &str,
     steps: &BTreeMap<String, ValidatedStep>,
     document: &WorkflowDocument,
     declared_inputs: &mut DeclaredInputs,
 ) -> Result<ValidatedWorkspaceRebuild, ValidationFailure> {
     check_environment_passthrough(
-        rebuild.environment_passthrough.as_ref(),
+        command.environment_passthrough.as_ref(),
         &document.environment_passthrough,
-        || ValidationLocation::WorkspaceRebuildEnvironmentPassthrough {
-            step: step.map(str::to_owned),
+        || match kind {
+            WorkspaceCommandKind::Rebuild => {
+                ValidationLocation::WorkspaceRebuildEnvironmentPassthrough {
+                    step: step.to_owned(),
+                }
+            }
+            WorkspaceCommandKind::Checkpoint => {
+                ValidationLocation::WorkspaceCheckpointEnvironmentPassthrough {
+                    step: step.to_owned(),
+                }
+            }
         },
     )?;
 
-    // A rebuild can read from its creator and that step's existing prerequisites. Its
-    // bindings do not add edges to the workflow.
+    // The command reads the creator and its existing prerequisites without adding edges.
     let mut available_steps = BTreeSet::new();
-    let mut pending: Vec<_> = step.into_iter().collect();
+    let mut pending = vec![step];
     while let Some(name) = pending.pop() {
         if available_steps.insert(name) {
             pending.extend(
@@ -2242,18 +2274,24 @@ fn validate_workspace_rebuild(
         }
     }
 
-    let inputs = rebuild
+    let inputs = command
         .inputs
         .iter()
         .map(|(name, reference)| {
-            let location = ValidationLocation::WorkspaceRebuildInput {
-                step: step.map(str::to_owned),
-                input: name.clone(),
+            let location = match kind {
+                WorkspaceCommandKind::Rebuild => ValidationLocation::WorkspaceRebuildInput {
+                    step: step.to_owned(),
+                    input: name.clone(),
+                },
+                WorkspaceCommandKind::Checkpoint => ValidationLocation::WorkspaceCheckpointInput {
+                    step: step.to_owned(),
+                    input: name.clone(),
+                },
             };
             let resolved =
                 resolve_value_reference(reference, document, declared_inputs, location.clone())?;
             match &resolved.source {
-                ResolvedValueSource::Input(_) => {}
+                ResolvedValueSource::Input(_) | ResolvedValueSource::WorkspacePoint => {}
                 ResolvedValueSource::Output(output)
                     if available_steps.contains(output.node.id.as_str()) =>
                 {
@@ -2266,7 +2304,14 @@ fn validate_workspace_rebuild(
                 }
                 _ => {
                     return Err(ValidationFailure::new(
-                        ValidationFailureKind::WorkspaceRebuildInputUnavailable,
+                        match kind {
+                            WorkspaceCommandKind::Rebuild => {
+                                ValidationFailureKind::WorkspaceRebuildInputUnavailable
+                            }
+                            WorkspaceCommandKind::Checkpoint => {
+                                ValidationFailureKind::WorkspaceCheckpointInputUnavailable
+                            }
+                        },
                         location,
                     ));
                 }
@@ -2276,10 +2321,10 @@ fn validate_workspace_rebuild(
         .collect::<Result<_, _>>()?;
 
     Ok(ValidatedWorkspaceRebuild {
-        argv: rebuild.argv.clone(),
+        argv: command.argv.clone(),
         inputs,
-        environment_passthrough: rebuild.environment_passthrough.clone(),
-        infrastructure_exit_codes: rebuild.infrastructure_exit_codes.iter().copied().collect(),
+        environment_passthrough: command.environment_passthrough.clone(),
+        infrastructure_exit_codes: command.infrastructure_exit_codes.iter().copied().collect(),
     })
 }
 
@@ -2527,8 +2572,7 @@ fn resolve_condition_reference(
         ResolvedValueSource::ControlsAnswers => "controls.answers".to_owned(),
         ResolvedValueSource::Item { field: None } => "item".to_owned(),
         ResolvedValueSource::Item { field: Some(field) } => format!("item.{field}"),
-        // The structural schema admits a first-of in no condition.
-        ResolvedValueSource::FirstOf(_) => {
+        ResolvedValueSource::FirstOf(_) | ResolvedValueSource::WorkspacePoint => {
             return Err(ValidationFailure::new(
                 ValidationFailureKind::InvalidConditionReference,
                 condition_location(node_name, role),
@@ -2642,6 +2686,7 @@ fn evidence_prerequisites(
             ValueReference::FirstOf(sources) => sources.as_slice(),
             ValueReference::Input { .. }
             | ValueReference::FinalizationContext
+            | ValueReference::WorkspacePoint
             | ValueReference::Wait { .. }
             | ValueReference::ControlsAnswers
             | ValueReference::Item { .. } => &[],
@@ -2814,6 +2859,10 @@ fn resolve_value_reference(
             })
         }
         ValueReference::FirstOf(sources) => resolve_first_of(sources, document, location),
+        ValueReference::WorkspacePoint => Ok(ResolvedValueReference {
+            source: ResolvedValueSource::WorkspacePoint,
+            value_type: WorkflowValueType::Text,
+        }),
         ValueReference::FinalizationContext => Ok(ResolvedValueReference {
             source: ResolvedValueSource::FinalizationContext,
             value_type: WorkflowValueType::Json,

@@ -84,6 +84,8 @@ pub enum RunnerFrame {
         /// Advertises `holdsWaitingRuns: 1`: this runner takes another run while every run it
         /// holds waits, so Cloud may offer it one.
         holds_waiting_runs: bool,
+        /// Advertises `isolatesSteps: 1`: this runner keeps other sign-ins out of each step's view.
+        isolates_steps: bool,
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
@@ -1745,6 +1747,7 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             tree_handover,
             cloud_waits,
             holds_waiting_runs,
+            isolates_steps,
             credential_mode,
             credential_routes,
             registration_mode,
@@ -1776,6 +1779,9 @@ pub fn encode_runner_frame(frame: &RunnerFrame) -> Result<Vec<u8>, EncodeError> 
             }
             if *holds_waiting_runs {
                 payload["holdsWaitingRuns"] = json!(1);
+            }
+            if *isolates_steps {
+                payload["isolatesSteps"] = json!(1);
             }
             if *credential_mode {
                 payload["credentialMode"] = json!(1);
@@ -3680,6 +3686,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "treeHandover",
             "cloudWaits",
             "holdsWaitingRuns",
+            "isolatesSteps",
             "credentialMode",
             "credentialRoutes",
             "registrationMode",
@@ -3906,6 +3913,10 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/runner-execution-finished-recovery-checkpoint-failed.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/runner-execution-finished-user-cancelled.json"
         )),
         include_bytes!(concat!(
@@ -4059,6 +4070,10 @@ mod tests {
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/valid/hello-holds-waiting-runs.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/valid/hello-isolates-steps.json"
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4353,6 +4368,10 @@ mod tests {
         )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/hello-isolates-steps-unknown.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/hello-credential-mode-unknown.json"
         )),
         include_bytes!(concat!(
@@ -4644,6 +4663,7 @@ mod tests {
             tree_handover: false,
             cloud_waits: false,
             holds_waiting_runs: false,
+            isolates_steps: false,
             credential_mode: false,
             credential_routes: true,
             registration_mode: false,
@@ -4671,6 +4691,7 @@ mod tests {
             tree_handover: false,
             cloud_waits: false,
             holds_waiting_runs: false,
+            isolates_steps: false,
             credential_mode: false,
             credential_routes: true,
             registration_mode: false,
@@ -4693,6 +4714,7 @@ mod tests {
             tree_handover: false,
             cloud_waits: false,
             holds_waiting_runs: false,
+            isolates_steps: false,
             credential_mode: false,
             credential_routes: true,
             registration_mode: false,
@@ -4705,6 +4727,7 @@ mod tests {
         assert!(value["payload"].get("treeNoSource").is_none());
         assert!(value["payload"].get("treeHandover").is_none());
         assert!(value["payload"].get("holdsWaitingRuns").is_none());
+        assert!(value["payload"].get("isolatesSteps").is_none());
 
         let integrating = RunnerFrame::Hello {
             envelope: envelope.clone(),
@@ -4718,6 +4741,7 @@ mod tests {
             tree_handover: true,
             cloud_waits: false,
             holds_waiting_runs: false,
+            isolates_steps: false,
             credential_mode: false,
             credential_routes: true,
             registration_mode: false,
@@ -4742,6 +4766,7 @@ mod tests {
             tree_handover: true,
             cloud_waits: false,
             holds_waiting_runs: true,
+            isolates_steps: true,
             credential_mode: false,
             credential_routes: true,
             registration_mode: false,
@@ -4750,6 +4775,7 @@ mod tests {
         assert!(matches!(decode_frame(&encoded), Ok(ValidatedFrame::Runner)));
         let value: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(value["payload"]["holdsWaitingRuns"], 1);
+        assert_eq!(value["payload"]["isolatesSteps"], 1);
         assert!(value["payload"].get("credentialMode").is_none());
 
         let crediting = RunnerFrame::Hello {
@@ -4764,6 +4790,7 @@ mod tests {
             tree_handover: true,
             cloud_waits: false,
             holds_waiting_runs: true,
+            isolates_steps: false,
             credential_mode: true,
             credential_routes: true,
             registration_mode: false,
@@ -6812,6 +6839,7 @@ mod tests {
                 tree_handover: false,
                 cloud_waits: false,
                 holds_waiting_runs: false,
+                isolates_steps: false,
                 credential_mode: false,
                 credential_routes: true,
                 registration_mode,

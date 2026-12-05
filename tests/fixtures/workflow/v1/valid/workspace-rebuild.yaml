@@ -2,8 +2,6 @@ schemaVersion: 1
 environmentPassthrough: [REBUILD_TOKEN]
 inputs:
   revision: {kind: text}
-startingWorkspace:
-  rebuild: {argv: ["true"]}
 steps:
   work:
     kind: cmd
@@ -13,6 +11,7 @@ steps:
         argv: ["restore", "--snapshot"]
         inputs:
           revision: {ref: inputs.revision}
+          point: {ref: workspace.point}
         environmentPassthrough: [REBUILD_TOKEN]
         infrastructureExitCodes: [75, 76]
     command: {argv: ["true"]}

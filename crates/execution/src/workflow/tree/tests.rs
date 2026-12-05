@@ -94,61 +94,23 @@ fn github_repositories_are_root_only() {
 }
 
 #[test]
-fn starting_workspace_is_root_only() {
+fn workspace_rebuild_commands_require_a_program_name() {
     let tree = tempfile::tempdir().unwrap();
-    let source = b"schemaVersion: 1\nstartingWorkspace: {rebuild: {argv: [restore]}}\nsteps:\n  work: {kind: cmd, command: {argv: ['true']}}\n";
-    write(tree.path(), "workflow.yaml", source);
-    validate_workflow_tree(tree.path()).expect("the root should accept startingWorkspace");
-
-    write(tree.path(), "stage.yaml", source);
-    let diagnostics =
-        validate_workflow_tree(tree.path()).expect_err("startingWorkspace is root-only");
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].code, "root_only_block_outside_root");
-    assert_eq!(
-        diagnostics[0].location,
-        TreeLocation::new("workflow")
-            .path("stage.yaml")
-            .key("startingWorkspace")
-    );
-
     write(
         tree.path(),
         "workflow.yaml",
-        b"schemaVersion: 1\nsteps:\n  run:\n    kind: workflow\n    workflow: stage.yaml\n    on: {succeeded: exit.succeeded, failed: exit.failed}\n",
+        b"schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command: {argv: ['true']}\n    workspace: {type: new, rebuild: {argv: [./restore]}}\n",
     );
-    let diagnostics =
-        validate_workflow_tree(tree.path()).expect_err("a child cannot set startingWorkspace");
+    let diagnostics = validate_workflow_tree(tree.path()).expect_err("program paths are refused");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].code, "child_workflow_root_blocks");
-}
-
-#[test]
-fn workspace_rebuild_commands_require_a_program_name() {
-    let tree = tempfile::tempdir().unwrap();
-    let base = TreeLocation::new("workflow").path("workflow.yaml");
-    for (starting_workspace, step_workspace, location) in [
-        (
-            "",
-            "    workspace: {type: new, rebuild: {argv: [./restore]}}\n",
-            base.clone().step("work").key("workspace.rebuild.argv"),
-        ),
-        (
-            "startingWorkspace: {rebuild: {argv: [bin/restore]}}\n",
-            "",
-            base.key("startingWorkspace.rebuild.argv"),
-        ),
-    ] {
-        let source = format!(
-            "schemaVersion: 1\n{starting_workspace}steps:\n  work:\n    kind: cmd\n    command: {{argv: ['true']}}\n{step_workspace}"
-        );
-        write(tree.path(), "workflow.yaml", source.as_bytes());
-        let diagnostics =
-            validate_workflow_tree(tree.path()).expect_err("program paths are refused");
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].code, "command_program_is_path");
-        assert_eq!(diagnostics[0].location, location);
-    }
+    assert_eq!(diagnostics[0].code, "command_program_is_path");
+    assert_eq!(
+        diagnostics[0].location,
+        TreeLocation::new("workflow")
+            .path("workflow.yaml")
+            .step("work")
+            .key("workspace.rebuild.argv")
+    );
 }
 
 #[test]

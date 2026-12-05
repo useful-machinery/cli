@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -170,6 +171,11 @@ struct NativeLogin {
     login: AddedLogin,
     installed: Option<(String, u64)>,
     unmet: Option<StepCredentialOutcome>,
+}
+
+struct SignInLease {
+    credential: StepCredentialLease,
+    path: PathBuf,
 }
 
 impl NativeLogin {
@@ -394,7 +400,7 @@ impl StepResolver {
         sign_in: AssignmentSignIn,
         epoch: u64,
         retrying: bool,
-    ) -> io::Result<Option<(NativeLogin, Option<StepCredentialLease>)>> {
+    ) -> io::Result<Option<(NativeLogin, Option<SignInLease>)>> {
         let setup = tokens.setup.upgrade().ok_or_else(hold_ended)?;
         let lease = StepCredentialLease {
             id: useful_support::generate_idempotency_key().map_err(io::Error::other)?,
@@ -416,6 +422,10 @@ impl StepResolver {
         Ok(setup
             .hold_sign_in(&lease.id, hold, retrying)
             .map(|selection| {
+                let lease = selection.unmet.is_none().then(|| SignInLease {
+                    credential: lease,
+                    path: selection.path.clone(),
+                });
                 let login = NativeLogin {
                     login: AddedLogin {
                         provider,
@@ -428,7 +438,7 @@ impl StepResolver {
                     installed: Some((sign_in_id, selection.generation)),
                     unmet: selection.unmet,
                 };
-                (login, selection.unmet.is_none().then_some(lease))
+                (login, lease)
             }))
     }
 
@@ -673,7 +683,7 @@ impl StepResolver {
                 && let Some((login, lease)) = self.lease_sign_in(&tokens, sign_in, epoch, false)?
             {
                 if let Some(lease) = lease {
-                    self.release(lease, None)?;
+                    self.release(lease.credential, None)?;
                 }
                 leased_sign_in = Some(login);
             }
@@ -949,7 +959,10 @@ impl StepCredentialResolver for StepResolver {
                                 epoch,
                                 request.retrying_credential_wait,
                             )? {
-                                answer.leases.extend(lease);
+                                if let Some(lease) = lease {
+                                    answer.leases.push(lease.credential);
+                                    answer.private_directories.push(lease.path);
+                                }
                                 leased_sign_in = Some(login);
                             }
                         }
@@ -1101,6 +1114,14 @@ impl StepCredentialResolver for StepResolver {
 
     fn probe(&self, requirement: &StepCredentialRequirement) -> io::Result<bool> {
         self.probe_candidate(requirement, None)
+    }
+
+    fn run_has_no_member(&self) -> io::Result<bool> {
+        if self.mode == AdmittedMode::Host {
+            return Ok(false);
+        }
+        let tokens = self.tokens.upgrade().ok_or_else(hold_ended)?;
+        Ok(!tokens.assignment_has_member()?)
     }
 
     fn probe_repair(

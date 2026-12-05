@@ -1,63 +1,92 @@
 //! Private Claude Code directories and the runner's separate generation records.
 
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, Stat, fchmod, fstat, fsync, open, openat, renameat,
+    statat, unlinkat,
+};
+use rustix::io::Errno;
+use useful_execution::{RemovalError, StepViewRoot, open_directory_at, remove_open_tree_at};
 
 use super::wire::valid_generation;
-use crate::agent_login::directory::{
-    LoginDirectory, ensure_private_directory, remove_file, write_file,
-};
-use crate::enrollment::{read_private_file_if_present, sync_directory_io};
+use crate::agent_login::directory::{DIRECTORY, LoginDirectory, ensure_private_directory_at};
 
+const SIGN_INS: &str = "sign-ins";
 const GENERATION_PREFIX: &str = ".generation-";
 const STAGING_PREFIX: &str = ".staging-";
 const PREVIOUS_PREFIX: &str = ".previous-";
+const RECORD_LIMIT: u64 = 100;
+const PRIVATE_FILE_MODE: u32 = 0o600;
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct SignInDirectories {
-    directory: LoginDirectory,
     root: PathBuf,
+    directory: Arc<OwnedFd>,
+    view_root: StepViewRoot,
 }
 
 pub(super) struct StoredSignIn {
     pub(super) id: String,
     pub(super) generation: u64,
-    pub(super) path: PathBuf,
+    identity: Stat,
 }
 
 impl SignInDirectories {
-    pub(super) fn new(directory: LoginDirectory) -> Self {
-        let root = directory.path().join("sign-ins");
-        Self { directory, root }
-    }
-
-    pub(super) fn stage(&self, session_id: &str) -> io::Result<StagingDirectory> {
-        ensure_private_directory(self.directory.path())?;
-        ensure_private_directory(&self.root)?;
-        let path = self.root.join(format!("{STAGING_PREFIX}{session_id}"));
-        self.directory.remove_tree(&path)?;
-        ensure_private_directory(&path)?;
-        Ok(StagingDirectory {
-            directory: self.directory.clone(),
-            path,
+    pub(super) fn open(directory: &LoginDirectory) -> io::Result<Self> {
+        let path = std::path::absolute(directory.path())?;
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let login = ensure_private_directory_at(&parent, DIRECTORY)?;
+        let opened = File::from(ensure_private_directory_at(&login, SIGN_INS)?);
+        let root = path.join(SIGN_INS);
+        let view_root = StepViewRoot::from_directory(root.clone(), &opened)?;
+        Ok(Self {
+            root,
+            directory: Arc::new(opened.into()),
+            view_root,
         })
     }
 
+    pub(super) fn step_view_root(&self) -> StepViewRoot {
+        self.view_root.clone()
+    }
+
+    pub(super) fn stage(&self, session_id: &str) -> io::Result<StagingDirectory> {
+        let name = format!("{STAGING_PREFIX}{session_id}");
+        remove_entry(&self.directory, &name)?;
+        let opened = ensure_private_directory_at(&self.directory, &name)?;
+        Ok(StagingDirectory {
+            root: Arc::clone(&self.directory),
+            name,
+            directory: Arc::new(opened),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn staging_path(&self, session_id: &str) -> PathBuf {
+        self.root.join(format!("{STAGING_PREFIX}{session_id}"))
+    }
+
     pub(super) fn stored(&self) -> io::Result<Vec<StoredSignIn>> {
-        let Some(entries) = self.entries()? else {
-            return Ok(Vec::new());
-        };
         let mut stored = Vec::new();
-        for entry in entries {
+        for entry in Dir::read_from(&*self.directory)? {
             let entry = entry?;
-            let Some(id) = entry.file_name().into_string().ok() else {
-                continue;
-            };
-            if !useful_support::valid_typed_id(&id, "rsi_") || !entry.file_type()?.is_dir() {
-                continue;
+            if let Ok(id) = entry.file_name().to_str()
+                && useful_support::valid_typed_id(id, "rsi_")
+            {
+                stored.extend(self.installed(id)?);
             }
-            stored.extend(self.installed(&id)?);
         }
         stored.sort_by(|first, second| first.id.cmp(&second.id));
         Ok(stored)
@@ -72,16 +101,14 @@ impl SignInDirectories {
     }
 
     fn clear_staging_with_prefix(&self, prefix: &str) -> io::Result<()> {
-        let Some(entries) = self.entries()? else {
-            return Ok(());
-        };
-        for entry in entries {
+        for entry in Dir::read_from(&*self.directory)? {
             let entry = entry?;
-            if entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix(prefix)
+            if let Ok(name) = entry.file_name().to_str()
+                && name
+                    .strip_prefix(prefix)
                     .is_some_and(|id| useful_support::valid_typed_id(id, "rss_"))
-            }) {
-                self.directory.remove_tree(&entry.path())?;
+            {
+                remove_entry(&self.directory, name)?;
             }
         }
         Ok(())
@@ -96,36 +123,33 @@ impl SignInDirectories {
         id: &str,
         generation: u64,
     ) -> io::Result<()> {
-        let destination = self.root.join(id);
-        let backup = self.root.join(format!("{PREVIOUS_PREFIX}{session_id}"));
-        let metadata = fs::symlink_metadata(&stage.path)?;
-        if !metadata.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
+        let root = &*self.directory;
+        let metadata = fstat(&*stage.directory)?;
+        let named = statat(root, stage.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if !Arc::ptr_eq(&self.directory, &stage.root)
+            || FileType::from_raw_mode(named.st_mode) != FileType::Directory
+            || !same_directory(&metadata, &named)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let record = format!("{generation} {} {}\n", metadata.dev(), metadata.ino());
-
-        let had_previous = match fs::rename(&destination, &backup) {
+        let backup = format!("{PREVIOUS_PREFIX}{session_id}");
+        let record = format!("{generation} {} {}\n", metadata.st_dev, metadata.st_ino);
+        let had_previous = match renameat(root, id, root, backup.as_str()) {
             Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
+            Err(Errno::NOENT) => false,
+            Err(error) => return Err(error.into()),
         };
         let promote = || -> io::Result<()> {
-            fs::rename(&stage.path, &destination)?;
-            if let Err(error) = sync_directory_io(&self.root).and_then(|()| {
-                write_file(
-                    &self.generation_path(id),
-                    record.as_bytes(),
-                    ".useful-generation.tmp",
-                )
-            }) {
-                fs::rename(&destination, &stage.path)?;
+            renameat(root, stage.name.as_str(), root, id)?;
+            if let Err(error) = self.write_generation(id, record.as_bytes()) {
+                renameat(root, id, root, stage.name.as_str())?;
                 return Err(error);
             }
             Ok(())
         };
         if let Err(error) = promote() {
             if had_previous {
-                fs::rename(&backup, &destination)?;
+                renameat(root, backup.as_str(), root, id)?;
             }
             return Err(error);
         }
@@ -136,74 +160,175 @@ impl SignInDirectories {
         self.root.join(id)
     }
 
+    /// The step receives a pathname rather than the store's descriptor. A
+    /// relocated store can still be maintained, but its old path cannot be leased.
+    pub(super) fn visible_path(&self, stored: &StoredSignIn) -> io::Result<PathBuf> {
+        let path = self.path(&stored.id);
+        let opened = open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if !same_directory(&stored.identity, &fstat(&opened)?) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(path)
+    }
+
+    pub(super) fn open_installed(&self, id: &str) -> io::Result<Option<Arc<OwnedFd>>> {
+        match open_directory_at(&self.directory, id) {
+            Ok(directory) => Ok(Some(Arc::new(directory))),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn installed(&self, id: &str) -> io::Result<Option<StoredSignIn>> {
-        let path = self.path(id);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(directory) = self.open_installed(id)? else {
+            return Ok(None);
         };
-        let record = read_private_file_if_present(&self.generation_path(id), 100)
-            .map_err(io::Error::other)?;
+        let metadata = fstat(&*directory)?;
+        let record = self.read_generation(id)?;
         Ok(record
             .and_then(|bytes| recorded_generation(&bytes, &metadata))
             .map(|generation| StoredSignIn {
                 id: id.to_owned(),
                 generation,
-                path,
+                identity: metadata,
             }))
     }
 
+    /// Status opens only the directories of programs about to run. The
+    /// inventory need not hold a descriptor for every sign-in at once.
+    pub(super) fn open_stored(&self, stored: &StoredSignIn) -> io::Result<Option<Arc<OwnedFd>>> {
+        let Some(directory) = self.open_installed(&stored.id)? else {
+            return Ok(None);
+        };
+        let opened = fstat(&*directory)?;
+        Ok(same_directory(&stored.identity, &opened).then_some(directory))
+    }
+
     pub(super) fn remove(&self, id: &str) -> io::Result<()> {
-        self.directory.remove_tree(&self.path(id))?;
-        remove_file(&self.generation_path(id))
+        remove_entry(&self.directory, id)?;
+        unlink_file(&self.directory, &generation_name(id))
     }
 
-    fn generation_path(&self, id: &str) -> PathBuf {
-        self.root.join(format!("{GENERATION_PREFIX}{id}"))
-    }
-
-    fn entries(&self) -> io::Result<Option<fs::ReadDir>> {
-        for path in [self.directory.path(), self.root.as_path()] {
-            match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            }
+    fn read_generation(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let file = match openat(
+            &*self.directory,
+            generation_name(id).as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(descriptor) => File::from(descriptor),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.mode() & 0o7777 != PRIVATE_FILE_MODE
+            || metadata.nlink() > 1
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        fs::read_dir(&self.root).map(Some)
+        let mut bytes = Vec::new();
+        file.take(RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > RECORD_LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(bytes))
+    }
+
+    fn write_generation(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
+        let root = &*self.directory;
+        fsync(root)?;
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = format!(".useful-generation.tmp.{}.{sequence}", std::process::id());
+        let descriptor = openat(
+            root,
+            temporary.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        let write = || -> io::Result<()> {
+            fchmod(&descriptor, Mode::from_raw_mode(0o600))?;
+            let mut file = File::from(descriptor);
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            renameat(root, temporary.as_str(), root, generation_name(id).as_str())?;
+            Ok(fsync(root)?)
+        };
+        let result = write();
+        if result.is_err() {
+            let _ = unlinkat(root, temporary.as_str(), AtFlags::empty());
+        }
+        result
     }
 }
 
-fn recorded_generation(bytes: &[u8], metadata: &fs::Metadata) -> Option<u64> {
+fn generation_name(id: &str) -> String {
+    format!("{GENERATION_PREFIX}{id}")
+}
+
+fn same_directory(first: &Stat, second: &Stat) -> bool {
+    first.st_dev == second.st_dev && first.st_ino == second.st_ino
+}
+
+fn recorded_generation(bytes: &[u8], metadata: &Stat) -> Option<u64> {
     let mut fields = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
     let generation: u64 = fields.next()?.parse().ok()?;
-    let device: u64 = fields.next()?.parse().ok()?;
-    let inode: u64 = fields.next()?.parse().ok()?;
     // A generation belongs to the directory installed with it, even if the
     // runner stopped partway through replacing that directory.
     (valid_generation(generation)
-        && device == metadata.dev()
-        && inode == metadata.ino()
+        && fields.next()?.parse().ok() == Some(metadata.st_dev)
+        && fields.next()?.parse().ok() == Some(metadata.st_ino)
         && fields.next().is_none())
     .then_some(generation)
 }
 
+fn remove_entry(parent: &OwnedFd, name: &str) -> io::Result<()> {
+    match open_directory_at(parent, name) {
+        Ok(directory) => remove_open_directory(parent, name, &directory),
+        Err(Errno::NOENT) => Ok(()),
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            // This unlinks a non-directory entry itself, including a symlink.
+            unlink_file(parent, name)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn unlink_file(parent: &OwnedFd, name: &str) -> io::Result<()> {
+    match unlinkat(parent, name, AtFlags::empty()) {
+        Ok(()) => Ok(fsync(parent)?),
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_open_directory(parent: &OwnedFd, name: &str, directory: &OwnedFd) -> io::Result<()> {
+    match remove_open_tree_at(parent, name, directory) {
+        Ok(()) => Ok(fsync(parent)?),
+        Err(RemovalError::Filesystem(error)) => Err(error.into()),
+        Err(RemovalError::Replaced) => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+
 pub(super) struct StagingDirectory {
-    directory: LoginDirectory,
-    path: PathBuf,
+    root: Arc<OwnedFd>,
+    name: String,
+    directory: Arc<OwnedFd>,
 }
 
 impl StagingDirectory {
-    pub(super) fn path(&self) -> &Path {
-        &self.path
+    pub(super) fn directory(&self) -> Arc<OwnedFd> {
+        Arc::clone(&self.directory)
     }
 }
 
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
-        let _ = self.directory.remove_tree(&self.path);
+        let _ = remove_open_directory(&self.root, &self.name, &self.directory);
     }
 }

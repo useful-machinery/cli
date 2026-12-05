@@ -94,13 +94,12 @@ pub(crate) fn run_fixture_git(repository: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// A workflow whose one `cmd` step leads a guarded process group and holds a descendant
-/// in it, recording `<leader> <descendant>` to `record` once both exist.
+/// Runs a guarded shell with a descendant and records both PIDs once they exist.
 pub(crate) fn holding_step_workflow(record: &Path) -> String {
     let argv = serde_json::to_string(&[
         "sh",
         "-c",
-        "sleep 300 & printf '%s %s\\n' \"$$\" \"$!\" > \"$0\"; wait",
+        "STEP_PROCESS_WITNESS=\"$0\" sleep 300 & printf '%s %s\\n' \"$$\" \"$!\" > \"$0\"; wait",
         record.to_str().expect("fixture path should be UTF-8"),
     ])
     .expect("encode guarded step argv");
@@ -111,10 +110,16 @@ pub(crate) fn holding_step_workflow(record: &Path) -> String {
 pub(crate) fn guarded_processes(record: &Path) -> Option<(Pid, Pid)> {
     let recorded = std::fs::read_to_string(record).ok()?;
     let (leader, descendant) = recorded.strip_suffix('\n')?.split_once(' ')?;
-    Some((
-        Pid::from_raw(leader.parse().ok()?)?,
-        Pid::from_raw(descendant.parse().ok()?)?,
-    ))
+    let host_pid = |number: &str| {
+        let pid = Pid::from_raw(number.parse().ok()?)?;
+        let candidates = useful_test_support::step_host_pid_candidates(pid, record)
+            .unwrap_or_else(|error| panic!("look up the host PID for {pid:?}: {error}"));
+        match candidates.as_slice() {
+            [host_pid] => Some(*host_pid),
+            _ => None,
+        }
+    };
+    Some((host_pid(leader)?, host_pid(descendant)?))
 }
 
 pub(crate) fn process_exists(process: Pid) -> bool {
@@ -1299,6 +1304,8 @@ pub(crate) struct FakeAgentLoginCloud {
     declaration_answer: Mutex<Result<Vec<HostDeclaration>, CloudFailure>>,
     declaration_reports: Mutex<Vec<HostDeclarationReport>>,
     assignment_sign_in: Mutex<Result<AssignmentSignInAnswer, CloudFailure>>,
+    assignment_has_member: Mutex<Result<bool, CloudFailure>>,
+    assignment_has_member_requests: AtomicU64,
 }
 
 impl FakeAgentLoginCloud {
@@ -1329,6 +1336,8 @@ impl FakeAgentLoginCloud {
             declaration_answer: Mutex::new(Ok(Vec::new())),
             declaration_reports: Mutex::default(),
             assignment_sign_in: Mutex::new(Ok(AssignmentSignInAnswer::NotSignedIn)),
+            assignment_has_member: Mutex::new(Err(CloudFailure::Status(404))),
+            assignment_has_member_requests: AtomicU64::new(0),
         })
     }
 
@@ -1667,6 +1676,16 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
         self.assignment_sign_in.lock().unwrap().clone()
     }
 
+    fn assignment_has_member(
+        &self,
+        _boot_id: &str,
+        _assignment_id: &str,
+    ) -> Result<bool, CloudFailure> {
+        self.assignment_has_member_requests
+            .fetch_add(1, Ordering::SeqCst);
+        *self.assignment_has_member.lock().unwrap()
+    }
+
     fn status(&self, request: &StatusRequest) -> Result<Vec<ProviderLogin>, CloudFailure> {
         let held = self.held.lock().expect("fake Cloud mutex poisoned").take();
         if let Some(held) = held {
@@ -1885,6 +1904,14 @@ impl FakeAgentLoginCloud {
 
     pub(crate) fn answer_assignment_has_no_member(&self) {
         *self.assignment_sign_in.lock().unwrap() = Ok(AssignmentSignInAnswer::NoMember);
+    }
+
+    pub(crate) fn answer_assignment_has_member(&self, answer: Result<bool, CloudFailure>) {
+        *self.assignment_has_member.lock().unwrap() = answer;
+    }
+
+    pub(crate) fn assignment_has_member_requests(&self) -> u64 {
+        self.assignment_has_member_requests.load(Ordering::SeqCst)
     }
 }
 
@@ -3458,7 +3485,9 @@ esac
             recorder,
         );
         let setup = if sign_in {
-            setup.with_sign_ins(Some(fake_sign_in_program(state.path())))
+            setup
+                .with_sign_ins(Some(fake_sign_in_program(state.path())))
+                .unwrap()
         } else {
             setup
         };

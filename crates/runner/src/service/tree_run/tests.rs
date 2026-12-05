@@ -11853,7 +11853,8 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
             crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
         let setup = Arc::new(AgentLoginSetup::new(
             fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder)
-                .with_sign_ins(Some(fake_sign_in_program(state.path()))),
+                .with_sign_ins(Some(fake_sign_in_program(state.path())))
+                .unwrap(),
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ));
         setup.install_sign_in_for_test(FAKE_SIGN_IN_ID, 1);
@@ -12534,6 +12535,7 @@ async fn restore_recovery_record(
             ("HOME", private.to_owned().into_os_string()),
         ])),
         step_credentials: None,
+        step_view_roots: Vec::new(),
         home: layout.home,
         log: super::RunLog::new(layout.log.clone()),
         activity: super::activity_logging_to(&layout.log),
@@ -12958,84 +12960,6 @@ async fn handover_reruns_root_stages_after_losing_the_runner_during_build() {
     }
 }
 
-const HANDOVER_STARTING_WORKSPACE: &[TreeFile] = &[
-    TreeFile {
-        path: "workflow.yaml",
-        bytes: br#"schemaVersion: 1
-name: staged
-environmentPassthrough: [SHARED]
-startingWorkspace:
-  rebuild:
-    environmentPassthrough: [SHARED]
-    argv:
-      - sh
-      - -ec
-      - |
-        test "$(cat README)" = workspace
-        cp "$SHARED/plan" plan
-        echo rebuild >> "$SHARED/calls"
-steps:
-  design: {kind: workflow, workflow: design.yaml, on: {succeeded: build, failed: exit.failed}}
-  build: {kind: workflow, workflow: build.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
-"#,
-        executable: false,
-    },
-    TreeFile {
-        path: "design.yaml",
-        bytes: br#"schemaVersion: 1
-environmentPassthrough: [SHARED]
-steps:
-  plan:
-    kind: cmd
-    command: {argv: [sh, -ec, 'echo design >> calls; touch plan; cp plan "$SHARED/plan"']}
-"#,
-        executable: false,
-    },
-    HANDOVER_ROOT_BUILD,
-];
-
-// SC-HANDOVER-23
-#[tokio::test]
-async fn handover_restores_the_starting_workspace_at_the_interrupted_stage() {
-    let gateway = RecordGateway::new(RecordFault::None);
-    let shared = tempfile::tempdir().unwrap();
-    let hold = shared.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    let environment = [("SHARED", shared.path().to_str().unwrap())];
-    let (mut prior, _) =
-        record_fixture_with_environment(&gateway, HANDOVER_STARTING_WORKSPACE, &environment);
-    let workspace = start_record_tree(&mut prior).await;
-    wait_for_root_build_checkpoint(&gateway, &workspace).await;
-    lose_recovery_runner(&mut prior).await;
-    fs::remove_file(hold).unwrap();
-
-    let (mut replacement, _) =
-        record_fixture_with_environment(&gateway, HANDOVER_STARTING_WORKSPACE, &environment);
-    replacement.offer = handover_of(&prior.offer, &[], "hn2");
-    run_fixture_git(
-        &replacement.source,
-        &["fetch", prior.source.to_str().unwrap(), "HEAD"],
-    );
-    run_fixture_git(&replacement.source, &["reset", "--hard", "FETCH_HEAD"]);
-    let workspace = accept_record_tree(&mut replacement).await;
-    let calls = fs::File::create_new(workspace.join("calls")).unwrap();
-    start_offered(&mut replacement.manager, &replacement.offer).spawn();
-    let reports = finished_reports(&mut replacement.manager).await;
-    let result = finished_payload(&reports, &replacement.offer);
-    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
-    assert_eq!(std::io::read_to_string(calls).unwrap(), "build\n");
-    assert_eq!(logged_lines(shared.path(), "calls"), ["rebuild"]);
-    let resume_steps = progress_resume_steps(&reports);
-    assert!(
-        resume_steps.contains(&(2, Some(vec!["build"]))),
-        "{resume_steps:?}"
-    );
-    assert_eq!(
-        kept_workspace_rebuilds(&gateway),
-        json!([{ "outcome": "rebuilt" }])
-    );
-}
-
 // SC-HANDOVER-3, SC-HANDOVER-9
 #[tokio::test]
 async fn handover_builds_with_the_design_exports_on_a_replacement_runner() {
@@ -13274,14 +13198,16 @@ async fn interrupt_in_step_workspace(gateway: &RecordGateway, shared: &Path, pri
     fs::remove_file(hold).unwrap();
 }
 
-async fn perform_step_workspace_handover(
+async fn perform_workspace_handover(
     gateway: &RecordGateway,
     prior: &AssignmentOffer,
     shared: &Path,
+    files: &'static [TreeFile],
+    steps: &[&str],
 ) -> (Vec<ExecutionReport>, Value) {
     fs::write(shared.join("ready"), b"").unwrap();
-    let mut replacement = handover_fixture(gateway, HANDOVER_STEP_WORKSPACE, shared);
-    replacement.offer = handover_of(prior, &["check"], "hn2");
+    let mut replacement = handover_fixture(gateway, files, shared);
+    replacement.offer = handover_of(prior, steps, "hn2");
     let reports = execute(&mut replacement).await;
     let result = finished_payload(&reports, &replacement.offer);
     (reports, result)
@@ -13304,8 +13230,14 @@ async fn handover_restores_a_declared_step_workspace() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let prior = interrupt_step_workspace_handover(&gateway, shared.path()).await;
-    let (reports, result) =
-        perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    let (reports, result) = perform_workspace_handover(
+        &gateway,
+        &prior.offer,
+        shared.path(),
+        HANDOVER_STEP_WORKSPACE,
+        &["check"],
+    )
+    .await;
     assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
     assert_eq!(
         logged_lines(shared.path(), "calls"),
@@ -13324,13 +13256,181 @@ async fn handover_restores_a_declared_step_workspace() {
     );
 }
 
+const HANDOVER_CHECKPOINTED_STAGES: &[TreeFile] = &[
+    TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: checkpointedStages
+environmentPassthrough: [SHARED]
+steps:
+  setup: {kind: workflow, workflow: setup.yaml, on: {succeeded: design, failed: exit.failed}}
+  design: {kind: workflow, workflow: design.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "setup.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      checkpoint:
+        inputs: {point: {ref: workspace.point}}
+        environmentPassthrough: [SHARED]
+        argv:
+          - sh
+          - -ec
+          - |
+            point=$(cat "$USEFUL_STEP_INPUTS/values/point")
+            cp plan "$SHARED/plan-$point"
+            echo "$point" >> "$SHARED/checkpoint-points"
+      rebuild:
+        inputs: {point: {ref: workspace.point}}
+        environmentPassthrough: [SHARED]
+        argv:
+          - sh
+          - -ec
+          - |
+            point=$(cat "$USEFUL_STEP_INPUTS/values/point")
+            echo "$point" >> "$SHARED/rebuild-points"
+            test -z "$(ls -A)"
+            cp "$SHARED/plan-$point" plan
+    command: {argv: [sh, -ec, 'echo prepare >> "$SHARED/calls"; printf base > plan']}
+"#,
+        executable: false,
+    },
+    TreeFile {
+        path: "design.yaml",
+        bytes: br#"schemaVersion: 1
+environmentPassthrough: [SHARED]
+steps:
+  draft:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo draft >> "$SHARED/calls"; printf drafted >> plan']}
+  check:
+    kind: cmd
+    dependsOn: [draft]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo check >> "$SHARED/calls"
+          touch "$SHARED/check-started"
+          while test -f "$SHARED/hold"; do sleep 0.05; done
+          test -f "$SHARED/ready"
+          test "$(cat plan)" = basedrafted
+"#,
+        executable: false,
+    },
+];
+
+// SC-HANDOVER-23
+#[tokio::test]
+async fn handover_restores_the_checkpointed_draft_on_a_replacement_runner() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let shared = tempfile::tempdir().unwrap();
+    let shared = shared.path();
+    let hold = shared.join("hold");
+    fs::write(&hold, b"").unwrap();
+    let mut prior = handover_fixture(&gateway, HANDOVER_CHECKPOINTED_STAGES, shared);
+    start_record_tree(&mut prior).await;
+    let mut kept_draft_point = None;
+    wait_for_record_condition(|| {
+        if !shared.join("check-started").exists() {
+            return false;
+        }
+        let state = gateway.state.lock().unwrap();
+        kept_draft_point = state
+            .kept_json("children/design/000001/state.json")
+            .and_then(|child| {
+                child["attempts"][0]["progress"]["steps"]
+                    .as_array()?
+                    .iter()
+                    .find(|step| step["id"] == "draft" && step["state"] == "succeeded")?["point"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        kept_draft_point.is_some()
+    })
+    .await;
+    lose_recovery_runner(&mut prior).await;
+    fs::remove_file(hold).unwrap();
+
+    let draft_point = kept_draft_point.unwrap();
+    let checkpoints = logged_lines(shared, "checkpoint-points");
+    assert_eq!(checkpoints.len(), 2, "{checkpoints:?}");
+    assert_eq!(checkpoints[1], draft_point);
+    let (reports, result) = perform_workspace_handover(
+        &gateway,
+        &prior.offer,
+        shared,
+        HANDOVER_CHECKPOINTED_STAGES,
+        &[],
+    )
+    .await;
+    assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
+    assert_eq!(
+        logged_lines(shared, "rebuild-points"),
+        [draft_point.as_str()]
+    );
+    assert_eq!(
+        logged_lines(shared, "calls"),
+        ["prepare", "draft", "check", "check"]
+    );
+    let steps = reported_steps(&reports);
+    let design = json!([{ "step": "design", "ordinal": 1 }]);
+    assert!(
+        steps.contains(&observed(design.clone(), 2, "draft", "inherited")),
+        "{steps:?}"
+    );
+    assert!(
+        steps.contains(&observed(design, 2, "check", "succeeded")),
+        "{steps:?}"
+    );
+    assert_eq!(
+        kept_workspace_rebuilds(&gateway),
+        json!([{ "stage": "setup", "step": "prepare", "outcome": "rebuilt", "point": draft_point }])
+    );
+    // The replacement resolves the creator's checkpoint from the restored record.
+    let child = gateway
+        .state
+        .lock()
+        .unwrap()
+        .kept_json("children/design/000001/state.json")
+        .unwrap();
+    let check_point = child["attempts"][1]["progress"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"] == "check")
+        .unwrap()["point"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        logged_lines(shared, "checkpoint-points")[1..],
+        [draft_point, check_point]
+    );
+}
+
 #[tokio::test]
 async fn handover_replays_after_a_step_workspace_rebuild_fails() {
     let gateway = RecordGateway::new(RecordFault::None);
     let shared = tempfile::tempdir().unwrap();
     let prior = interrupt_step_workspace_handover(&gateway, shared.path()).await;
     fs::write(shared.path().join("rebuild-exit"), b"1").unwrap();
-    let (_, result) = perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    let (_, result) = perform_workspace_handover(
+        &gateway,
+        &prior.offer,
+        shared.path(),
+        HANDOVER_STEP_WORKSPACE,
+        &["check"],
+    )
+    .await;
     assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
     assert_eq!(
         logged_lines(shared.path(), "calls"),
@@ -13353,7 +13453,14 @@ async fn handover_refuses_a_step_workspace_rebuild_host_failure() {
     let prior = interrupt_step_workspace_handover(&gateway, shared.path()).await;
     let attempts = gateway.state.lock().unwrap().kept_json("run.json").unwrap()["attempts"].clone();
     fs::write(shared.path().join("rebuild-exit"), b"71").unwrap();
-    let (_, result) = perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    let (_, result) = perform_workspace_handover(
+        &gateway,
+        &prior.offer,
+        shared.path(),
+        HANDOVER_STEP_WORKSPACE,
+        &["check"],
+    )
+    .await;
     assert_eq!(result["outcome"]["outcome"], "failed", "{result}");
     assert_eq!(
         result["diagnostic"]["stage"], "tree_run_handover_refused",
@@ -13541,7 +13648,14 @@ async fn a_missing_retained_step_workspace_is_requeued_and_rebuilt_on_a_replacem
     );
     assert!(!ready);
 
-    let (_, result) = perform_step_workspace_handover(&gateway, &prior.offer, shared.path()).await;
+    let (_, result) = perform_workspace_handover(
+        &gateway,
+        &prior.offer,
+        shared.path(),
+        HANDOVER_STEP_WORKSPACE,
+        &["check"],
+    )
+    .await;
     assert_eq!(result["outcome"]["outcome"], "succeeded", "{result}");
     assert_eq!(
         logged_lines(shared.path(), "calls"),

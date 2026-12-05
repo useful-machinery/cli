@@ -39,6 +39,9 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 yaml-rust2.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["mount"] }
+
 [dev-dependencies]
 rustix = { workspace = true, features = ["event", "pty"] }
 useful-test-support.workspace = true

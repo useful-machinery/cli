@@ -421,6 +421,8 @@ struct ReloadDependencies {
     /// Whether the service has its agent-login setup, so a candidate's hello advertises the
     /// credential mode as the connection loop's does.
     credential_mode: bool,
+    /// Whether the service prepared a private view of the host for workflow steps.
+    isolates_steps: bool,
     frame_source: Arc<dyn FrameSource>,
     sleeper: Arc<dyn Sleeper>,
     recorder: Arc<Recorder>,
@@ -896,6 +898,8 @@ pub(crate) enum ServiceError {
     Control(ControlServerError),
     WorkRootInUse,
     WorkRootIsolation,
+    StepIsolationDirectory(io::Error),
+    StepIsolationProbe(&'static useful_execution::StepViewError),
     PreviousProcessChildren,
     WorkspaceCleanupFailed(Option<Vec<String>>),
     BrokerConfiguration(url::Url),
@@ -922,6 +926,12 @@ impl fmt::Display for ServiceError {
             Self::WorkRootInUse => formatter.write_str("runner work root is already in use"),
             Self::WorkRootIsolation => {
                 formatter.write_str("runner work-root isolation could not be established")
+            }
+            Self::StepIsolationDirectory(error) => {
+                write!(formatter, "prepare runner sign-in directory for step isolation: {error}")
+            }
+            Self::StepIsolationProbe(error) => {
+                write!(formatter, "probe runner step isolation: {error}")
             }
             Self::PreviousProcessChildren => formatter.write_str(
                 "runner's previous process still has guarded children\n\nStop surviving processes before restarting the runner.",
@@ -968,6 +978,8 @@ impl std::error::Error for ServiceError {
             | Self::BrokerConfiguration(_) => None,
             Self::Connection(error) => Some(error),
             Self::Control(error) => Some(error),
+            Self::StepIsolationDirectory(error) => Some(error),
+            Self::StepIsolationProbe(error) => Some(*error),
         }
     }
 }
@@ -1083,7 +1095,7 @@ async fn run_until_cancelled(
         Arc::new(move || clock_sleeper.utc_now()),
         config.log_directory().map(Path::to_path_buf),
     );
-    let agent_login_setup = config.state_access().map(|state| {
+    let agent_login_setup = if let Some(state) = config.state_access() {
         // A login is checked with the programs `serve` validated when it
         // started.
         let check = ProgramLoginCheck::new(
@@ -1093,18 +1105,23 @@ async fn run_until_cancelled(
             service_version,
             execution::RunnerExecutionClock,
         );
-        SetupDependencies::enrolled(
+        let dependencies = SetupDependencies::enrolled(
             target.clone(),
             Arc::new(check),
             state.path(),
             Arc::clone(&recorder),
-        )
-        .with_sign_ins(
-            config
-                .claude_code_installation()
-                .map(|installation| SignInProgram::new(installation.executable())),
-        )
-    });
+        );
+        let program = config
+            .claude_code_installation()
+            .map(|installation| SignInProgram::new(installation.executable()));
+        let dependencies = tokio::task::spawn_blocking(move || dependencies.with_sign_ins(program))
+            .await
+            .map_err(|_| ServiceError::BuildRuntime)?
+            .map_err(ServiceError::StepIsolationDirectory)?;
+        Some(dependencies)
+    } else {
+        None
+    };
     let disk = Some(disk::DiskMonitorDependencies {
         reader: Arc::new(disk::SystemDiskReader),
         sleeper: Arc::clone(&sleeper),
@@ -1416,6 +1433,8 @@ async fn connection_loop_with_work_root(
             )
         });
     recorder.set_dropped_record_observer(Arc::<history::EventLog>::clone(live_status.events()));
+    let step_view_roots = prepare_step_view_roots(agent_login_setup.as_ref(), &recorder).await?;
+    let isolates_steps = !step_view_roots.is_empty();
     let assignment_dependencies = AssignmentDependencies::production(
         target.clone(),
         config.repository_url_policy(),
@@ -1425,7 +1444,8 @@ async fn connection_loop_with_work_root(
         Arc::clone(&recorder),
         source_broker,
     )
-    .with_events(Arc::clone(live_status.events()));
+    .with_events(Arc::clone(live_status.events()))
+    .with_step_view_roots(step_view_roots);
     // The offer rule declines new runs while the monitor's reading is low, and a running
     // run holds its next step while it is: a single-workflow run on the monitor's reading,
     // a tree run's `useful` commands on the same disk and minimum, which they read
@@ -1466,6 +1486,7 @@ async fn connection_loop_with_work_root(
         target: target.clone(),
         boot_id: boot_id.clone(),
         credential_mode,
+        isolates_steps,
         frame_source: Arc::clone(&frame_source),
         sleeper: Arc::clone(&sleeper),
         recorder: Arc::clone(&recorder),
@@ -1583,6 +1604,7 @@ async fn connection_loop_with_work_root(
         opening_sequence,
         recorder.service_version(),
         credential_mode,
+        isolates_steps,
         held_assignments(&assignment_manager),
     )
     .map_err(ServiceError::Connection)?;
@@ -2124,6 +2146,7 @@ async fn connection_loop_with_work_root(
                 opening_sequence,
                 recorder.service_version(),
                 credential_mode,
+                isolates_steps,
                 held_assignments(&assignment_manager),
             )
             .map_err(ServiceError::Connection)?;
@@ -2586,6 +2609,7 @@ impl ReloadDependencies {
             opening_sequence,
             self.recorder.service_version(),
             self.credential_mode,
+            self.isolates_steps,
             held_assignments(&self.assignment_manager),
         )
         .map_err(|error| candidate_control_error(&connection_event, error))?;
@@ -2834,6 +2858,38 @@ fn workspace_cleanup_failure(recorder: &Recorder, detail: Option<Vec<String>>) -
         },
     );
     ServiceError::WorkspaceCleanupFailed(detail)
+}
+
+async fn prepare_step_view_roots(
+    agent_login_setup: Option<&SetupDependencies>,
+    recorder: &Recorder,
+) -> Result<Vec<useful_execution::StepViewRoot>, ServiceError> {
+    let support = tokio::task::spawn_blocking(useful_execution::step_views_supported)
+        .await
+        .map_err(|_| ServiceError::BuildRuntime)?;
+    if let Err(error) = support {
+        let mut attributes = vec![
+            KeyValue::new("um.step_isolation.enabled", false),
+            KeyValue::new("um.step_isolation.stage", error.stage().to_owned()),
+        ];
+        if let Some(errno) = error.raw_os_error() {
+            attributes.push(KeyValue::new("um.step_isolation.errno", i64::from(errno)));
+        }
+        if error.is_host_refusal() {
+            recorder.record("runner.step_isolation", attributes);
+            return Ok(Vec::new());
+        }
+        recorder
+            .start("runner.step_isolation", attributes)
+            .finish(Outcome::Failure);
+        return Err(ServiceError::StepIsolationProbe(error));
+    }
+    let root = agent_login_setup.and_then(SetupDependencies::sign_in_view_root);
+    recorder.record(
+        "runner.step_isolation",
+        [KeyValue::new("um.step_isolation.enabled", root.is_some())],
+    );
+    Ok(root.into_iter().collect())
 }
 
 fn record_untested_harnesses(recorder: &Recorder, config: &Config) {
@@ -3451,6 +3507,7 @@ mod tests {
             target: target.clone(),
             boot_id: "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
             credential_mode: true,
+            isolates_steps: false,
             frame_source,
             sleeper: fixture_sleeper(),
             recorder,

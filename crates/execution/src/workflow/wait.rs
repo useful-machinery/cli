@@ -302,6 +302,7 @@ pub struct CredentialWaitContext {
     pub requirement: Option<StepCredentialRequirement>,
     pub has_step_credential_resolver: bool,
     pub cloud_credential_mode: bool,
+    pub no_member: bool,
 }
 
 fn credential_repairers(
@@ -1181,9 +1182,6 @@ pub fn wait_payload(
             credential_context.cloud_credential_mode,
         )
         .to_vec();
-        if credential.no_member {
-            repairers.retain(|repairer| *repairer != CredentialRepairer::Member);
-        }
         if matches!(
             &credential.origin,
             CredentialWaitOrigin::Failed(Some(FailedStepCredential {
@@ -1193,6 +1191,9 @@ pub fn wait_payload(
         ) && !repairers.contains(&CredentialRepairer::Host)
         {
             repairers.push(CredentialRepairer::Host);
+        }
+        if (credential.no_member || credential_context.no_member) && repairers.len() > 1 {
+            repairers.retain(|repairer| *repairer != CredentialRepairer::Member);
         }
         let facts = CredentialFacts {
             provider,

@@ -44,6 +44,7 @@ fn definition(
         .map(|(step, _, _)| (*step).to_owned())
         .collect();
     RuntimeDefinition {
+        workspace_checkpoints: BTreeMap::new(),
         steps: steps
             .iter()
             .map(|(step, dependencies, outputs)| {
@@ -80,6 +81,8 @@ fn definition(
                             .map(|output| (*output).to_owned())
                             .collect(),
                         recovery: None,
+                        workspace_checkpoint: None,
+                        checkpoint_requires_handler: false,
                         infrastructure_exit_codes: Arc::from([]),
                         when: BTreeSet::new(),
                         edges: None,
@@ -423,6 +426,8 @@ fn finalizer_definition(
                     first_of: BTreeMap::new(),
                     declared_outputs: outputs.iter().map(|output| (*output).to_owned()).collect(),
                     recovery: None,
+                    workspace_checkpoint: None,
+                    checkpoint_requires_handler: false,
                     infrastructure_exit_codes: Arc::from([]),
                     when: BTreeSet::new(),
                     edges: None,
@@ -489,6 +494,8 @@ fn finalizer_definition(
                     first_of: BTreeMap::new(),
                     declared_outputs: BTreeSet::new(),
                     recovery: None,
+                    workspace_checkpoint: None,
+                    checkpoint_requires_handler: false,
                     infrastructure_exit_codes: Arc::from([]),
                     when: when.iter().copied().collect(),
                     edges: None,
@@ -497,6 +504,7 @@ fn finalizer_definition(
         }))
         .collect();
     RuntimeDefinition {
+        workspace_checkpoints: BTreeMap::new(),
         steps: runtime_steps,
         ordinary_ids,
         finalizer_ids,
@@ -843,7 +851,9 @@ fn prepare_failure_phase(
     ));
     let mut state = initialization.state;
     let (occurrence, source_state, direct_sequence) = match phase {
-        FailurePhase::Condition => panic!("condition failures do not enter target recovery"),
+        FailurePhase::Condition | FailurePhase::Checkpoint => {
+            panic!("failures at {phase:?} do not enter target recovery");
+        }
         FailurePhase::Start => (
             Occurrence::StepStartFailed {
                 step: "aFail".to_owned(),
@@ -2186,6 +2196,97 @@ fn ready_selection_is_lexical_and_respects_parallelism() {
             .count(),
         2
     );
+}
+
+#[test]
+fn checkpointed_workspace_starts_one_writer_at_a_time_but_allows_readers() {
+    for checkpoint in [
+        "workspace: new",
+        "workspace: {type: new, checkpoint: {argv: [touch, saved.txt]}}",
+    ] {
+        let (_temporary, admitted) = admit_test_workflow(&format!(
+            r#"schemaVersion: 1
+steps:
+  prepare:
+    kind: cmd
+    {checkpoint}
+    command: {{argv: [touch, prepared.txt]}}
+  zeta:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {{argv: [touch, zeta.txt]}}
+  alpha:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {{argv: [touch, alpha.txt]}}
+  look:
+    kind: cmd
+    workspace: read
+    dependsOn: [prepare]
+    command: {{argv: [test, -f, prepared.txt]}}
+"#,
+        ));
+        let mut definition = RuntimeDefinition::from_admitted(&admitted);
+        definition.maximum_parallel_steps = NonZeroUsize::new(3).unwrap();
+        let initial = initialize_test(definition);
+        let complete_command = |state: &mut TestRuntimeState, step: &str, action| {
+            reduce_and_advance(
+                state,
+                Occurrence::StepStarted {
+                    step: step.to_owned(),
+                    action,
+                },
+            );
+            reduce_and_advance(
+                state,
+                Occurrence::StepExecutionCompleted {
+                    step: step.to_owned(),
+                    action,
+                    provisional: String::new(),
+                },
+            )
+        };
+        let complete_checkpoint = |state: &mut TestRuntimeState,
+                                   step: &str,
+                                   actions: TestReduction| {
+            let checkpoint = actions
+                .actions
+                .iter()
+                .find(|action| matches!(&action.action, Action::RunCheckpoint { step: id, .. } if id == step))
+                .unwrap();
+            reduce_and_advance(
+                state,
+                Occurrence::WorkspaceCheckpointCompleted {
+                    step: step.to_owned(),
+                    action: checkpoint.id,
+                },
+            )
+        };
+        let prepare = started_step(&initial, "prepare").unwrap();
+        let mut state = initial.state;
+        let prepared = complete_command(&mut state, "prepare", prepare);
+        if checkpoint == "workspace: new" {
+            for sibling in ["alpha", "look", "zeta"] {
+                assert!(started_step(&prepared, sibling).is_some(), "{sibling}");
+            }
+            continue;
+        }
+
+        let prepared = complete_checkpoint(&mut state, "prepare", prepared);
+        let alpha = started_step(&prepared, "alpha").unwrap();
+        assert!(started_step(&prepared, "look").is_some());
+        assert_step(&state, "zeta", StepStateKind::Pending);
+
+        let alpha_captured = complete_command(&mut state, "alpha", alpha);
+        assert_step(&state, "alpha", StepStateKind::CapturingOutputs);
+        assert_step(&state, "zeta", StepStateKind::Pending);
+
+        let alpha_saved = complete_checkpoint(&mut state, "alpha", alpha_captured);
+        assert_step(&state, "alpha", StepStateKind::Succeeded);
+        assert!(started_step(&alpha_saved, "zeta").is_some());
+    }
 }
 
 #[test]

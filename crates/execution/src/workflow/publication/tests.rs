@@ -2357,6 +2357,9 @@ fn status_schema_definition(definition: &str) -> jsonschema::Validator {
 
 #[test]
 fn workspace_rebuild_records_match_the_view_and_status_schemas() {
+    let starting_rebuilt = json!({"outcome": "rebuilt"});
+    let failure = json!({"code": "command_exit", "exitCode": 1});
+    let starting_replayed = json!({"outcome": "replayed", "failure": failure});
     let digest = json!({"algorithm": "sha256", "value": "0".repeat(64)});
     let record = json!({
         "request": {"fromSteps": ["rerun"], "definition": "inherited"},
@@ -2388,22 +2391,9 @@ fn workspace_rebuild_records_match_the_view_and_status_schemas() {
 
         let mut starting = record.clone();
         starting["inheritedSteps"] = json!([]);
-        let starting_rebuilt = json!({"outcome": "rebuilt"});
-        let failure = json!({"code": "command_exit", "exitCode": 1});
-        let starting_replayed = json!({"outcome": "replayed", "failure": failure});
-        for (entries, valid) in [
-            (json!([starting_rebuilt]), true),
-            (json!([starting_replayed]), true),
-            (json!([starting_rebuilt, starting_replayed]), false),
-            (json!([{"outcome": "replayed"}]), false),
-            (json!([{"outcome": "rebuilt", "failure": failure}]), false),
-            (
-                json!([{"outcome": "rebuilt", "diagnostic": {"osError": 2}}]),
-                false,
-            ),
-        ] {
-            starting["workspaceRebuilds"] = entries;
-            assert_eq!(schema.is_valid(&starting), valid, "{starting}");
+        for entry in [&starting_rebuilt, &starting_replayed] {
+            starting["workspaceRebuilds"] = json!([entry]);
+            assert!(!schema.is_valid(&starting), "{starting}");
         }
 
         let stage_rebuilt = json!({"stage": "produce", "step": "open", "outcome": "rebuilt"});
@@ -2430,7 +2420,7 @@ fn workspace_rebuild_records_match_the_view_and_status_schemas() {
                 json!([stage_rebuilt, {"step": "open", "outcome": "rebuilt"}]),
                 true,
             ),
-            (json!([stage_rebuilt, starting_rebuilt]), true),
+            (json!([stage_rebuilt, starting_rebuilt]), false),
             (json!([{"stage": "produce", "outcome": "rebuilt"}]), false),
             (
                 json!([{"stage": "rerun", "step": "open", "outcome": "replayed"}]),
@@ -2450,6 +2440,7 @@ fn workspace_rebuild_records_match_the_view_and_status_schemas() {
             assert_eq!(schema.is_valid(&candidate), valid, "{candidate}");
         }
     }
+    assert!(serde_json::from_value::<ContinuationWorkspaceRebuildV1>(starting_rebuilt).is_err());
 }
 
 #[test]

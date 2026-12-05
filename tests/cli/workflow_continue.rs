@@ -6896,6 +6896,440 @@ fn a_local_retry_restores_workspace_and_inherits_its_writers() {
     assert_workspace_rebuild_counts(&bundle, "x");
 }
 
+#[test]
+fn a_workspace_point_names_each_completed_writer_execution() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [PHASE]
+steps:
+  prepare:
+    kind: cmd
+    workspace: new
+    command: {argv: [touch, prepared.txt]}
+  draft:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'test -f prepared.txt; printf draft > draft.txt']}
+    outputs:
+      text: {kind: text, from: path, path: draft.txt}
+  look:
+    kind: cmd
+    workspace: read
+    dependsOn: [draft]
+    command: {argv: [test, -f, draft.txt]}
+  check:
+    kind: cmd
+    workspace: write
+    dependsOn: [look]
+    command: {argv: [sh, -ec, 'test "$PHASE" = pass']}
+finalizers:
+  note:
+    kind: cmd
+    workspace: write
+    inputs:
+      text: {ref: outputs.draft.text}
+    command: {argv: [sh, -ec, 'test -f prepared.txt; cat "$USEFUL_STEP_INPUTS/values/text" > note.txt']}
+"#,
+    );
+    let run = bundle.result("workspace-points");
+    let state_path = run.join("state.json");
+    let initial = isolated_command(&bundle.args(&run))
+        .env("PHASE", "fail")
+        .candidate_output()
+        .unwrap();
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
+    let state = read_json(&state_path);
+    let attempt = &state["attempts"][0];
+    let steps = &attempt["progress"]["steps"];
+    let note = &attempt["finalization"]["finalizers"][0];
+    assert_eq!(note["state"], "succeeded");
+    let prepare_point = &steps[0]["point"];
+    let draft_point = &steps[1]["point"];
+    let note_point = &note["point"];
+    for (id, point) in [
+        ("prepare", prepare_point),
+        ("draft", draft_point),
+        ("note", note_point),
+    ] {
+        let point = point
+            .as_str()
+            .unwrap_or_else(|| panic!("{id} has no workspace point"));
+        assert_eq!(point.len(), 64, "{id}: {point}");
+        assert!(
+            point
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "{id}: {point}"
+        );
+    }
+    assert_ne!(prepare_point, draft_point);
+    assert_ne!(prepare_point, note_point);
+    assert_ne!(draft_point, note_point);
+    assert_eq!(steps[2]["state"], "succeeded");
+    assert!(steps[2].get("point").is_none());
+    assert_eq!(steps[3]["state"], "failed");
+    assert!(steps[3].get("point").is_none());
+
+    let retry = isolated_command(&continue_args(&run, &["check"]))
+        .env("PHASE", "fail")
+        .candidate_output()
+        .unwrap();
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+    let second = read_json(&state_path);
+    let steps = &second["attempts"][1]["progress"]["steps"];
+    assert_eq!(steps[0]["state"], "inherited");
+    assert_eq!(&steps[0]["point"], prepare_point);
+    assert_eq!(steps[1]["state"], "inherited");
+    assert_eq!(&steps[1]["point"], draft_point);
+    assert_eq!(steps[3]["state"], "failed");
+
+    let retry = isolated_command(&continue_args(&run, &["draft"]))
+        .env("PHASE", "pass")
+        .candidate_output()
+        .unwrap();
+    assert_eq!(completed(&retry)["outcome"], "succeeded");
+    let third = read_json(&state_path);
+    let steps = &third["attempts"][2]["progress"]["steps"];
+    assert_eq!(steps[0]["state"], "inherited");
+    assert_eq!(&steps[0]["point"], prepare_point);
+    assert_eq!(steps[1]["state"], "succeeded");
+    let new_draft_point = steps[1]["point"].as_str().unwrap();
+    assert_ne!(Some(new_draft_point), prepare_point.as_str());
+    assert_ne!(Some(new_draft_point), draft_point.as_str());
+
+    let show = status_document(&run);
+    assert_eq!(
+        show["state"]["attempts"][2]["progress"]["steps"][1]["point"],
+        new_draft_point
+    );
+    assert_eq!(
+        &show["state"]["attempts"][0]["finalization"]["finalizers"][0]["point"],
+        note_point
+    );
+}
+
+#[test]
+fn workspace_checkpoint_serializes_sibling_writers() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [FIXTURE]
+steps:
+  prepare:
+    kind: cmd
+    workspace: {type: new, checkpoint: {argv: [touch, saved.txt]}}
+    command: {argv: [touch, prepared.txt]}
+  zeta:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'echo zeta-start >> "$FIXTURE/writers"; touch zeta.txt; echo zeta-end >> "$FIXTURE/writers"']}
+  alpha:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo alpha-start >> "$FIXTURE/writers"
+          touch "$FIXTURE/alpha-ready"
+          while [ ! -e "$FIXTURE/release-alpha" ]; do sleep 0.1; done
+          touch alpha.txt
+          echo alpha-end >> "$FIXTURE/writers"
+  zzLook:
+    kind: cmd
+    workspace: read
+    dependsOn: [prepare]
+    command: {argv: [test, -f, prepared.txt]}
+"#,
+    );
+    let run = bundle.result("serial-workspace-writers");
+    let fixture = bundle.initial_cwd();
+    let mut live = LiveRun {
+        process: isolated_command(&super::workflow_scheduling::create_args(&bundle, &run, 2))
+            .env("FIXTURE", fixture)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_buffered()
+            .unwrap(),
+        release: fixture.join("release-alpha"),
+    };
+    super::workflow_scheduling::wait_for_file(&fixture.join("alpha-ready"));
+    let state = read_json(&run.join("state.json"));
+    let steps = state["attempts"][0]["progress"]["steps"]
+        .as_array()
+        .unwrap();
+    let zeta = steps.iter().find(|step| step["id"] == "zeta").unwrap();
+
+    fs::write(&live.release, "").unwrap();
+    assert_eq!(completed(&live.output())["outcome"], "succeeded");
+    assert_eq!(zeta["state"], "pending");
+    assert_eq!(
+        fs::read_to_string(fixture.join("writers")).unwrap(),
+        "alpha-start\nalpha-end\nzeta-start\nzeta-end\n",
+    );
+}
+
+#[test]
+fn a_failed_workspace_checkpoint_keeps_the_writer_failed_and_blocks_its_dependants() {
+    for (classified, recovers) in [(false, false), (true, false), (true, true)] {
+        let codes = if classified {
+            "        infrastructureExitCodes: [1]\n"
+        } else {
+            ""
+        };
+        let gate = if recovers {
+            r#"test "$(cat "$FIXTURE/calls")" = xx;"#
+        } else {
+            ""
+        };
+        let retries = if recovers { 2 } else { 1 };
+        let bundle = RunBundle::new(&format!(
+            r#"schemaVersion: 1
+environmentPassthrough: [FIXTURE]
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      checkpoint:
+        argv: [sh, -ec, 'test ! -f draft.txt']
+{codes}    command: {{argv: [touch, prepared.txt]}}
+  draft:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    recovery: {{retries: {retries}}}
+    command: {{argv: [sh, -ec, 'printf x >> "$FIXTURE/calls"; {gate} echo draft > draft.txt']}}
+    outputs:
+      draft: {{kind: text, from: path, path: draft.txt}}
+  check:
+    kind: cmd
+    workspace: read
+    dependsOn: [draft]
+    command: {{argv: [touch, checked.txt]}}
+"#,
+        ));
+        let run = bundle.result("failed-workspace-checkpoint");
+        let mut args = bundle.args(&run);
+        args.push("--json".to_owned());
+        let output = workspace_rebuild_attempt(&bundle, &args, "initial");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let terminal: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        assert!(workflow_run_schema().is_valid(&terminal), "{terminal}");
+        let draft = &terminal["result"]["steps"][1];
+        assert_eq!(draft["id"], "draft");
+        assert_eq!(draft["state"], "failed");
+        assert_eq!(draft["detail"]["phase"], "checkpoint");
+        assert_eq!(draft["detail"]["code"], "workspace_checkpoint_failed");
+        assert_eq!(draft["detail"]["exitCode"], 1);
+        assert_eq!(
+            draft["failureClass"].as_str(),
+            classified.then_some("infrastructure"),
+        );
+        if recovers {
+            assert_eq!(draft["recovery"]["rounds"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                draft["recovery"]["termination"],
+                serde_json::json!({"kind": "checkpoint_failed", "executionNumber": 2}),
+            );
+        } else {
+            assert!(draft.get("recovery").is_none(), "{draft}");
+        }
+        let state = status_document(&run);
+        let progress = &state["state"]["attempts"][0]["progress"]["steps"][1];
+        assert_eq!(progress["id"], "draft");
+        assert!(progress.get("point").is_none(), "{progress}");
+        assert_eq!(
+            fs::read(bundle.initial_cwd().join("calls")).unwrap(),
+            if recovers { "xx" } else { "x" }.as_bytes(),
+        );
+        assert!(!run.join("workspaces/prepare/checked.txt").exists());
+    }
+}
+
+#[test]
+fn a_workspace_checkpoint_that_cannot_start_keeps_the_launch_diagnostic() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      checkpoint:
+        argv: [missing-workspace-checkpoint-fixture-program]
+    command: {argv: [touch, prepared.txt]}
+"#,
+    );
+    let run = bundle.result("workspace-checkpoint-launch-failed");
+    let mut args = bundle.args(&run);
+    args.push("--json".to_owned());
+    let output = isolated_command(&args).candidate_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(workflow_run_schema().is_valid(&terminal), "{terminal}");
+    let prepare = &terminal["result"]["steps"][0];
+    assert_eq!(prepare["state"], "failed");
+    assert_eq!(prepare["detail"]["phase"], "checkpoint");
+    assert_eq!(prepare["detail"]["code"], "workspace_checkpoint_failed");
+    assert!(prepare["detail"].get("exitCode").is_none());
+    assert_eq!(
+        prepare["diagnostic"]["launchFailure"],
+        "executable_not_found"
+    );
+    assert!(run.join("workspaces/prepare/prepared.txt").is_file());
+}
+
+#[test]
+fn a_workspace_checkpoint_leaves_a_command_step_its_own_output() {
+    use base64::Engine as _;
+
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      checkpoint:
+        argv: [sh, -ec, 'echo saved; test ! -f draft.txt']
+    command: {argv: [sh, -ec, 'echo prepared']}
+  draft:
+    kind: cmd
+    workspace: write
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'echo drafted; touch draft.txt']}
+"#,
+    );
+    let run = bundle.result("workspace-checkpoint-output");
+    let mut args = bundle.args(&run);
+    args.push("--json".to_owned());
+    let output = isolated_command(&args).candidate_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stdout = |step: usize| {
+        let step = &terminal["result"]["steps"][step];
+        base64::engine::general_purpose::STANDARD
+            .decode(step["commandOutput"]["stdout"]["data"].as_str().unwrap())
+            .unwrap()
+    };
+    // `prepare` succeeded, so its result holds its own command's output. `draft` failed at
+    // its checkpoint, so its result holds the output of the command that failed.
+    assert_eq!(stdout(0), b"prepared\n");
+    assert_eq!(
+        terminal["result"]["steps"][1]["detail"]["phase"],
+        "checkpoint"
+    );
+    assert_eq!(stdout(1), b"saved\n");
+}
+
+#[test]
+fn a_writing_finalizers_workspace_checkpoint_can_select_the_infrastructure_outcome() {
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+outcomes: [ok, failed, host_failed]
+outcome:
+  from: outputs.prepare.verdict
+  onFailure: failed
+  onInfrastructure: host_failed
+steps:
+  prepare:
+    kind: cmd
+    workspace:
+      type: new
+      checkpoint:
+        argv: [sh, -ec, 'if test -f final.txt; then exit 71; fi']
+        infrastructureExitCodes: [71]
+    command: {argv: [sh, -ec, 'printf ok > verdict.txt']}
+    outputs:
+      verdict: {kind: text, from: path, path: verdict.txt}
+finalizers:
+  finish:
+    kind: cmd
+    workspace: write
+    inputs: {verdict: {ref: outputs.prepare.verdict}}
+    command: {argv: [touch, final.txt]}
+"#,
+    );
+    let output = isolated_command(&[])
+        .args(["workflow", "run", "create", "--path"])
+        .arg(bundle.source_root())
+        .arg("--execution-root")
+        .arg(bundle.execution_root())
+        .arg("--json")
+        .env(
+            "USEFUL_HOME",
+            bundle.execution_root().with_file_name("home"),
+        )
+        .candidate_output()
+        .unwrap();
+    let terminal: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+    assert!(workflow_run_schema().is_valid(&terminal), "{terminal}");
+    assert_eq!(terminal["outcome"], "failed", "{terminal}");
+    assert_eq!(terminal["result"]["primaryIssue"]["node"]["id"], "finish");
+    let finish = &terminal["result"]["finalization"]["finalizers"][0];
+    assert_eq!(finish["state"], "failed", "{finish}");
+    assert_eq!(finish["detail"]["code"], "workspace_checkpoint_failed");
+    assert_eq!(finish["detail"]["exitCode"], 71);
+    assert_eq!(finish["failureClass"], "infrastructure");
+    let run = Path::new(terminal["runDirectory"].as_str().unwrap());
+    assert_eq!(run_record(run)["outcome"], "host_failed");
+    let state = status_document(run);
+    let finish = &state["state"]["attempts"][0]["finalization"]["finalizers"][0];
+    assert_eq!(finish["failureClass"], "infrastructure", "{finish}");
+    assert!(finish.get("point").is_none(), "{finish}");
+}
+
+#[test]
+fn a_revalidated_workspace_creator_keeps_its_point() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  seed:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf seed > seed.txt']}
+    outputs:
+      text: {kind: text, from: path, path: seed.txt}
+  make:
+    kind: cmd
+    workspace: new
+    inputs:
+      text: {ref: outputs.seed.text}
+    command: {argv: [sh, -ec, 'cp "$USEFUL_STEP_INPUTS/values/text" made.txt']}
+  gate:
+    kind: cmd
+    workspace: none
+    dependsOn: [make]
+    command: {argv: ["false"]}
+"#,
+    );
+    let run = bundle.result("revalidated-point");
+    let initial = isolated_command(&bundle.args(&run))
+        .candidate_output()
+        .unwrap();
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
+    let retry = isolated_command(&continue_args(&run, &["seed"]))
+        .candidate_output()
+        .unwrap();
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+
+    let state = read_json(&run.join("state.json"));
+    let made = &state["attempts"][0]["progress"]["steps"][1];
+    let kept = &state["attempts"][1]["progress"]["steps"][1];
+    assert_eq!(
+        state["attempts"][1]["continuation"]["revalidatedSteps"],
+        serde_json::json!(["make"])
+    );
+    assert_eq!(kept["state"], "inherited");
+    assert!(made["point"].is_string(), "{made}");
+    assert_eq!(kept["point"], made["point"]);
+}
+
 // SC-CONTINUE-26
 #[test]
 fn a_local_retry_replays_writers_after_a_workspace_rebuild_fails() {

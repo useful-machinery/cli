@@ -30,7 +30,8 @@ use super::git_capture::{
 use super::pi::PiConfig;
 use super::pi::PiJsonV1ProtocolLimits;
 use super::resolution::{ResolvedWorkflow, WorkflowContentDigest};
-use super::step_workspace::{ChildWorkspace, StepWorkspaces};
+use super::step_view::{StepView, StepViewRoot};
+use super::step_workspace::{ChildWorkspace, ResolvedWorkspaceCheckpoint, StepWorkspaces};
 use super::tree::{TreeFile, ValidatedTree};
 use super::validated::{
     ValidatedEdgeTarget, ValidatedHarness, ValidatedRecoveryHandler, ValidatedStep,
@@ -802,6 +803,7 @@ impl CancellationPolicy {
 pub struct EnvironmentSnapshot {
     variables: Arc<BTreeMap<OsString, OsString>>,
     step_credential_request: Option<Arc<StepCredentialRequest>>,
+    step_view: Option<Arc<StepView>>,
 }
 
 impl EnvironmentSnapshot {
@@ -819,6 +821,7 @@ impl EnvironmentSnapshot {
                     .collect(),
             ),
             step_credential_request: None,
+            step_view: None,
         }
     }
 
@@ -834,12 +837,27 @@ impl EnvironmentSnapshot {
         self.step_credential_request.as_ref()
     }
 
+    pub(crate) fn step_view(&self) -> Option<&StepView> {
+        self.step_view.as_deref()
+    }
+
+    /// Cover runner-private roots whenever a program starts with this environment.
+    pub fn with_step_view_roots(self, hidden: Vec<StepViewRoot>) -> Self {
+        self.with_step_view((!hidden.is_empty()).then(|| StepView::with_hidden(hidden)))
+    }
+
+    pub fn with_step_view(mut self, view: Option<StepView>) -> Self {
+        self.step_view = view.map(Arc::new);
+        self
+    }
+
     pub(super) fn with_variable(&self, name: OsString, value: OsString) -> Self {
         let mut variables = self.variables.as_ref().clone();
         variables.insert(name, value);
         Self {
             variables: Arc::new(variables),
             step_credential_request: self.step_credential_request.clone(),
+            step_view: self.step_view.clone(),
         }
     }
 
@@ -920,6 +938,7 @@ impl EnvironmentSnapshot {
                     .collect(),
             ),
             step_credential_request: None,
+            step_view: self.step_view.clone(),
         }
     }
 }
@@ -1368,6 +1387,7 @@ pub struct StepCredentialAnswer {
     pub outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     pub leases: Vec<StepCredentialLease>,
     pub identities: BTreeMap<IntegrationProvider, StepCredentialIdentity>,
+    pub private_directories: Vec<PathBuf>,
 }
 
 impl fmt::Debug for StepCredentialAnswer {
@@ -1396,6 +1416,11 @@ pub trait StepCredentialResolver: Send + Sync {
 
     /// Check whether a credential would be offered without recording a step's pick.
     fn probe(&self, _requirement: &StepCredentialRequirement) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Check whether Cloud has confirmed that the run has no member actor.
+    fn run_has_no_member(&self) -> std::io::Result<bool> {
         Ok(false)
     }
 
@@ -1546,6 +1571,12 @@ impl ExecutionContext {
     /// Asks the host for the step's credentials when it starts.
     pub fn with_step_credentials(mut self, resolver: Arc<dyn StepCredentialResolver>) -> Self {
         self.step_credentials = Some(SharedStepCredentialResolver(resolver));
+        self
+    }
+
+    /// Cover runner-private roots whenever a program starts for a step.
+    pub fn with_step_view_roots(mut self, hidden: Vec<StepViewRoot>) -> Self {
+        self.environment = self.environment.with_step_view_roots(hidden);
         self
     }
 
@@ -1790,6 +1821,18 @@ impl AdmittedExecutionContext {
     /// Whether admitted steps resolve their credentials when they start.
     pub fn has_step_credential_resolver(&self) -> bool {
         self.step_credentials.is_some()
+    }
+
+    /// Whether the step credential resolver confirms that the run has no member actor.
+    pub async fn run_has_no_member(&self) -> bool {
+        let Some(resolver) = &self.step_credentials else {
+            return false;
+        };
+        let resolver = Arc::clone(&resolver.0);
+        matches!(
+            tokio::task::spawn_blocking(move || resolver.run_has_no_member()).await,
+            Ok(Ok(true))
+        )
     }
 
     /// The integration names a step credential resolver may fill beyond the requirement's:
@@ -2065,6 +2108,7 @@ pub struct AdmittedWorkflow {
     git_capture: Option<Arc<GitCaptureContext>>,
     tree: Option<Arc<AdmittedTree>>,
     step_workspaces: Option<StepWorkspaces>,
+    starting_checkpoint: Option<Result<Arc<ResolvedWorkspaceCheckpoint>, String>>,
 }
 
 impl AdmittedWorkflow {
@@ -2134,17 +2178,18 @@ impl AdmittedWorkflow {
         )
     }
 
-    pub(super) fn starting_workspace_rebuild_environment(
+    pub(super) fn workspace_checkpoint_environment(
         &self,
+        creator: &str,
     ) -> (
         ResolvedStepEnvironment,
         BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     ) {
         self.environment_for_step(
-            "startingWorkspace.rebuild",
+            creator,
             self.workflow
                 .definition
-                .starting_workspace_rebuild_passthrough(),
+                .workspace_checkpoint_passthrough(creator),
             false,
         )
     }
@@ -2273,6 +2318,11 @@ impl AdmittedWorkflow {
             })
             .collect();
         environment.step_credential_request = Some(Arc::new(request));
+        if let Some(view) = &mut environment.step_view
+            && !answer.private_directories.is_empty()
+        {
+            Arc::make_mut(view).visible = answer.private_directories;
+        }
         (
             ResolvedStepEnvironment {
                 environment,
@@ -2313,12 +2363,22 @@ impl AdmittedWorkflow {
     }
 
     pub fn starting_workspace(&self) -> ChildWorkspace {
-        ChildWorkspace(self.execution.root.clone())
+        ChildWorkspace {
+            root: self.execution.root.clone(),
+            checkpoint: self.starting_checkpoint.clone(),
+        }
+    }
+
+    pub(super) fn starting_checkpoint(&self) -> Option<Result<&ResolvedWorkspaceCheckpoint, &str>> {
+        self.starting_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.as_deref().map_err(String::as_str))
     }
 
     /// A prior child can establish the checkout after a continued child was prepared.
     pub fn with_child_workspace(mut self, workspace: ChildWorkspace) -> Self {
-        self.execution.root = workspace.0;
+        self.execution.root = workspace.root;
+        self.starting_checkpoint = workspace.checkpoint;
         self
     }
 
@@ -3066,9 +3126,11 @@ fn admit_workflow_for(
         ));
     }
 
-    let root = match &context.root {
-        ExecutionRootRequest::Path(path) => canonical_execution_root(path)?,
-        ExecutionRootRequest::Bound(workspace) => workspace.0.clone(),
+    let (root, starting_checkpoint) = match &context.root {
+        ExecutionRootRequest::Path(path) => (canonical_execution_root(path)?, None),
+        ExecutionRootRequest::Bound(workspace) => {
+            (workspace.root.clone(), workspace.checkpoint.clone())
+        }
     };
     let integration_requirement = run_integration_requirement(
         context.tree.as_ref(),
@@ -3252,6 +3314,7 @@ fn admit_workflow_for(
         git_capture,
         tree,
         step_workspaces: None,
+        starting_checkpoint,
     })
 }
 

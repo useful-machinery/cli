@@ -74,11 +74,12 @@ use super::runtime::{
     RequestedAction, TargetExecutionNumber, later_step,
 };
 use super::start_gate::{START_GATE_REREAD, StartGateReading, StepStartGate};
-use super::step_workspace::workspace_root;
+use super::step_workspace::{ChildWorkspace, workspace_root};
 use super::validated::{
-    ChosenSources, ResolvedOutputSource, ResolvedValueSource, StepWorkspace, ValidatedAgentStep,
-    ValidatedCommandStep, ValidatedCommonStep, ValidatedEdgeTarget, ValidatedMessageSource,
-    ValidatedRecoveryHandler, ValidatedStep, ValidatedWorkflowStep, WorkflowValueType,
+    ChosenSources, ResolvedOutputSource, ResolvedValueReference, ResolvedValueSource, Scheduling,
+    StepWorkspace, ValidatedAgentStep, ValidatedCommonStep, ValidatedEdgeTarget,
+    ValidatedMessageSource, ValidatedRecoveryHandler, ValidatedStep, ValidatedWorkflowStep,
+    WorkflowValueType,
 };
 use super::validation::CHILD_OUTCOME_OUTPUT;
 use super::value::{CapturedJson, CapturedValue};
@@ -242,7 +243,34 @@ pub enum StepFailureCause {
     Start(StepStartFailure),
     Execution(StepExecutionFailure),
     OutputCapture(OutputCaptureFailure),
+    WorkspaceCheckpoint(WorkspaceCheckpointFailure),
     RecoveryHandler(RecoveryHandlerFailure),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceCheckpointFailure {
+    Resolution(String),
+    Start(StepStartFailure),
+    Credential {
+        provider: IntegrationProvider,
+        outcome: StepCredentialOutcome,
+    },
+    Command {
+        failure: CommandExecutionFailure,
+        infrastructure: bool,
+    },
+}
+
+impl WorkspaceCheckpointFailure {
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Command {
+                failure: CommandExecutionFailure::UnsuccessfulExit { code },
+                ..
+            } => *code,
+            _ => None,
+        }
+    }
 }
 
 impl StepFailureCause {
@@ -276,7 +304,8 @@ impl StepFailureKind {
             StepFailureCause::Execution(StepExecutionFailure::Agent(_)) => Self::Agent,
             StepFailureCause::Execution(
                 StepExecutionFailure::TaskUnavailable | StepExecutionFailure::ChildInterrupted,
-            ) => Self::Execution,
+            )
+            | StepFailureCause::WorkspaceCheckpoint(_) => Self::Execution,
             StepFailureCause::OutputCapture(_) => Self::OutputCapture,
             StepFailureCause::RecoveryHandler(_) => Self::RecoveryHandler,
         }
@@ -304,12 +333,14 @@ impl RecoveryFailureKind {
             StepFailureCause::Start(StepStartFailure::Agent(_))
             | StepFailureCause::Execution(StepExecutionFailure::Agent(_)) => Self::AgentFailure,
             StepFailureCause::Start(_) => Self::StartFailure,
-            StepFailureCause::Execution(_) => Self::ExecutionFailure,
+            StepFailureCause::Execution(_) | StepFailureCause::WorkspaceCheckpoint(_) => {
+                Self::ExecutionFailure
+            }
             StepFailureCause::OutputCapture(_) => Self::OutputCaptureFailure,
             StepFailureCause::RecoveryHandler(_) => match phase {
                 FailurePhase::Start => Self::StartFailure,
                 FailurePhase::Condition => Self::ConditionFailure,
-                FailurePhase::Execution => Self::ExecutionFailure,
+                FailurePhase::Execution | FailurePhase::Checkpoint => Self::ExecutionFailure,
                 FailurePhase::OutputCapture => Self::OutputCaptureFailure,
             },
         }
@@ -730,6 +761,15 @@ pub trait ChildRunDispatcher: Clone + Send + Sync + 'static {
     /// run's controls has none.
     fn withdrawal_pending(&self) -> impl Future<Output = bool> + Send {
         std::future::ready(false)
+    }
+
+    /// The workspace reached by this edge run's stages, for the finalizer's checkpoint.
+    /// Without one, the finalizer uses the workspace the run received.
+    fn finalizer_workspace(
+        &self,
+        _cancellation: &CancellationSource,
+    ) -> Result<Option<ChildWorkspace>, String> {
+        Ok(None)
     }
 }
 
@@ -1178,7 +1218,7 @@ where
                 .await
             }
             (SpawnedStepTask::Step, StepTaskPanicSettlement::Execution) => {
-                self.settle_agent_occurrence(
+                self.settle_invocation_occurrence(
                     action,
                     DriverOccurrence::step_execution_failed(
                         step,
@@ -1203,6 +1243,22 @@ where
                     round,
                     action,
                     Err(RecoveryHandlerFailure::SettlementFailed),
+                )
+                .await
+            }
+            (
+                SpawnedStepTask::WorkspaceCheckpoint,
+                StepTaskPanicSettlement::Start | StepTaskPanicSettlement::Execution,
+            ) => {
+                self.settle_invocation_occurrence(
+                    action,
+                    checkpoint_failed(
+                        step,
+                        action,
+                        WorkspaceCheckpointFailure::Start(
+                            StepStartFailure::PreparationTaskUnavailable,
+                        ),
+                    ),
                 )
                 .await
             }
@@ -1366,8 +1422,15 @@ where
 
         let result = match prepared.body {
             PreparedStepBody::Command(command) => {
-                self.execute_prepared_command(step, action, command, &mut leases, cancellation)
-                    .await
+                self.execute_prepared_command(
+                    step,
+                    action,
+                    command,
+                    &mut leases,
+                    cancellation,
+                    CommandInvocation::Target,
+                )
+                .await
             }
             PreparedStepBody::Agent(agent) => {
                 self.execute_prepared_agent(step, action, *agent, &mut leases, cancellation)
@@ -1380,6 +1443,173 @@ where
         };
         leases.release(None).await;
         result
+    }
+
+    async fn execute_checkpoint(
+        &self,
+        step: String,
+        workspace: StepWorkspace,
+        action: ActionId,
+        point: Option<String>,
+        inputs: BTreeMap<String, ActionInput<CapturedValue>>,
+        cancellation: oneshot::Receiver<()>,
+    ) -> Result<(), StepRuntimeError> {
+        let runtime = self.clone();
+        let preparing_step = step.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            runtime.prepare_checkpoint(&preparing_step, &workspace, point.as_deref(), &inputs)
+        })
+        .await
+        .unwrap_or(Err(WorkspaceCheckpointFailure::Start(
+            StepStartFailure::PreparationTaskUnavailable,
+        )));
+        let PreparedWorkspaceCheckpoint {
+            command,
+            mut leases,
+            infrastructure_exit_codes,
+        } = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                return self
+                    .settle_invocation_occurrence(
+                        action,
+                        DriverOccurrence::workspace_checkpoint_completed(step, action),
+                    )
+                    .await;
+            }
+            Err(failure) => {
+                return self
+                    .settle_invocation_occurrence(action, checkpoint_failed(step, action, failure))
+                    .await;
+            }
+        };
+        let result = match self.with_work(|work| work.begin_launch(action)) {
+            BeginLaunch::Launch => {
+                self.execute_prepared_command(
+                    step,
+                    action,
+                    command,
+                    &mut leases,
+                    cancellation,
+                    CommandInvocation::WorkspaceCheckpoint(&infrastructure_exit_codes),
+                )
+                .await
+            }
+            BeginLaunch::Cancelled(cancellation) => {
+                drop(command);
+                leases.release(None).await;
+                self.finish_cancellation(action, cancellation).await
+            }
+            BeginLaunch::Gone => {
+                drop(command);
+                Ok(())
+            }
+        };
+        leases.release(None).await;
+        result
+    }
+
+    fn prepare_checkpoint(
+        &self,
+        step: &str,
+        workspace: &StepWorkspace,
+        point: Option<&str>,
+        inputs: &BTreeMap<String, ActionInput<CapturedValue>>,
+    ) -> Result<Option<PreparedWorkspaceCheckpoint>, WorkspaceCheckpointFailure> {
+        let unavailable = WorkspaceCheckpointFailure::Start(StepStartFailure::StepUnavailable);
+        let walked_workspace = match (&self.children, workspace) {
+            (ChildRuns::Enabled { dispatcher, .. }, StepWorkspace::Starting)
+                if matches!(
+                    self.admitted.workflow().definition.scheduling,
+                    Scheduling::Edges { .. }
+                ) =>
+            {
+                dispatcher
+                    .finalizer_workspace(self.admitted.execution().cancellation().source())
+                    .map_err(WorkspaceCheckpointFailure::Resolution)?
+            }
+            _ => None,
+        };
+        let (creator, admitted, checkpoint, retained) = match workspace {
+            StepWorkspace::Starting => {
+                let checkpoint = match &walked_workspace {
+                    Some(workspace) => workspace
+                        .checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.as_deref().map_err(String::as_str)),
+                    None => self.admitted.starting_checkpoint(),
+                };
+                let Some(checkpoint) = checkpoint else {
+                    return Ok(None);
+                };
+                let resolved = checkpoint
+                    .map_err(|cause| WorkspaceCheckpointFailure::Resolution(cause.to_owned()))?;
+                (
+                    resolved.creator.as_str(),
+                    &resolved.admitted,
+                    &resolved.declaration,
+                    Some(&resolved.inputs),
+                )
+            }
+            StepWorkspace::Established { by } => {
+                let checkpoint = self
+                    .admitted
+                    .workflow()
+                    .definition
+                    .workspace_checkpoints
+                    .get(by)
+                    .ok_or(unavailable)?;
+                (by.as_str(), &self.admitted, checkpoint, None)
+            }
+        };
+        let (
+            ResolvedStepEnvironment {
+                environment,
+                mut leases,
+            },
+            outcomes,
+        ) = admitted.workspace_checkpoint_environment(creator);
+        if let Some((provider, outcome)) = outcomes
+            .into_iter()
+            .find(|(_, outcome)| *outcome != StepCredentialOutcome::Met)
+        {
+            leases.release_blocking();
+            return Err(WorkspaceCheckpointFailure::Credential { provider, outcome });
+        }
+        let prepared = (|| {
+            let cwd = resolve_step_working_directory(&self.admitted, step, None)
+                .map_err(StepStartFailure::WorkingDirectory)?;
+            let command = prepare_command(&checkpoint.argv, cwd, environment)?;
+            if let Some(retained) = retained {
+                let values = checkpoint
+                    .inputs
+                    .iter()
+                    .map(|(name, reference)| {
+                        let value = if reference.source == ResolvedValueSource::WorkspacePoint {
+                            point.map(InputValue::Text)
+                        } else {
+                            retained.get(name).map(|input| input.value())
+                        }
+                        .ok_or(StepStartFailure::InputsUnavailable)?;
+                        Ok((name.clone(), value))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, StepStartFailure>>()?;
+                self.materialize_resolved_command_inputs(command, &values)
+            } else {
+                self.materialize_command_inputs(command, &checkpoint.inputs, inputs, point)
+            }
+        })();
+        match prepared {
+            Ok(command) => Ok(Some(PreparedWorkspaceCheckpoint {
+                command,
+                leases,
+                infrastructure_exit_codes: checkpoint.infrastructure_exit_codes.clone(),
+            })),
+            Err(failure) => {
+                leases.release_blocking();
+                Err(WorkspaceCheckpointFailure::Start(failure))
+            }
+        }
     }
 
     // The withdrawal's cancellation reaches the step it was requested before as it reaches
@@ -2289,7 +2519,7 @@ where
                 StepFailureCause::RecoveryHandler(failure),
             ),
         };
-        self.settle_agent_occurrence(action, occurrence).await
+        self.settle_invocation_occurrence(action, occurrence).await
     }
 
     async fn report_step_started(
@@ -2336,10 +2566,12 @@ where
         command: PreparedCommand,
         leases: &mut StepCredentialLeases,
         mut cancellation: oneshot::Receiver<()>,
+        invocation: CommandInvocation<'_>,
     ) -> Result<(), StepRuntimeError> {
         let mut launched = match self
             .launch_command(
-                self.process_guards.is_durable(),
+                self.process_guards.is_durable()
+                    || matches!(invocation, CommandInvocation::WorkspaceCheckpoint(_)),
                 step.clone(),
                 action,
                 command,
@@ -2350,12 +2582,21 @@ where
             CommandLaunchBoundary::Launched(launched) => launched,
             CommandLaunchBoundary::Cancelled(cancellation) => {
                 leases.release(None).await;
-                return self.quiesce_unlaunched(action, cancellation).await;
+                return match invocation {
+                    CommandInvocation::Target => {
+                        self.quiesce_unlaunched(action, cancellation).await
+                    }
+                    CommandInvocation::WorkspaceCheckpoint(_) => {
+                        self.finish_cancellation(action, cancellation).await
+                    }
+                };
             }
             CommandLaunchBoundary::Gone => return Ok(()),
             CommandLaunchBoundary::Failed(failure) => {
                 leases.release(None).await;
-                return self.settle_start_failure(step, action, failure).await;
+                return self
+                    .settle_command_start_failure(step, action, invocation, failure)
+                    .await;
             }
         };
         let Some(process_group) = launched.process_group().cloned() else {
@@ -2363,9 +2604,10 @@ where
             launched.finish_resources(&self.clock).await;
             leases.release(None).await;
             return self
-                .settle_start_failure(
+                .settle_command_start_failure(
                     step,
                     action,
+                    invocation,
                     command_launch_refused(CommandLaunchCause::ProcessIdentity),
                 )
                 .await;
@@ -2391,9 +2633,13 @@ where
             }
         }
 
-        let start_delivery = self
-            .report_step_started(&step, action, &mut cancellation)
-            .await;
+        let start_delivery = match invocation {
+            CommandInvocation::Target => {
+                self.report_step_started(&step, action, &mut cancellation)
+                    .await
+            }
+            CommandInvocation::WorkspaceCheckpoint(_) => Ok(StartDelivery::Published),
+        };
         match start_delivery {
             Ok(StartDelivery::Published) => {
                 self.with_work(|work| work.record_started(action));
@@ -2426,7 +2672,7 @@ where
                 .await;
         }
 
-        self.settle_launched(step, action, &mut launched, waited, leases)
+        self.settle_launched(step, action, &mut launched, waited, leases, invocation)
             .await
     }
 
@@ -2583,7 +2829,7 @@ where
                     .await;
             }
         };
-        self.settle_agent_occurrence(action, occurrence).await
+        self.settle_invocation_occurrence(action, occurrence).await
     }
 
     /// Runs a `workflow` step's child through the dispatcher: the step is `running` once the
@@ -2755,11 +3001,11 @@ where
         if completed && self.interruption_requested() {
             return self.settle_interrupted_child(action, occurrence).await;
         }
-        self.settle_agent_occurrence(action, occurrence).await
+        self.settle_invocation_occurrence(action, occurrence).await
     }
 
     /// Settles a `workflow` step's completion under the run's interruption as
-    /// `settle_agent_occurrence` does, except that a completion the stop reached is still
+    /// `settle_invocation_occurrence` does, except that a completion the stop reached is still
     /// delivered: the reducer routes it on the step's edge or fails the step `interrupted`,
     /// and the stop settles only when the reducer does not take it.
     async fn settle_interrupted_child(
@@ -2961,7 +3207,7 @@ where
         action: ActionId,
         cause: AgentFailureCause,
     ) -> Result<(), StepRuntimeError> {
-        self.settle_agent_occurrence(
+        self.settle_invocation_occurrence(
             action,
             DriverOccurrence::step_execution_failed(
                 step,
@@ -3031,7 +3277,7 @@ where
         }
     }
 
-    async fn settle_agent_occurrence(
+    async fn settle_invocation_occurrence(
         &self,
         action: ActionId,
         occurrence: DriverOccurrence<ProvisionalStepOutputs, StepFailureCause, CapturedValue>,
@@ -3067,6 +3313,25 @@ where
         }
     }
 
+    async fn settle_command_start_failure(
+        &self,
+        step: String,
+        action: ActionId,
+        invocation: CommandInvocation<'_>,
+        failure: StepStartFailure,
+    ) -> Result<(), StepRuntimeError> {
+        match invocation {
+            CommandInvocation::Target => self.settle_start_failure(step, action, failure).await,
+            CommandInvocation::WorkspaceCheckpoint(_) => {
+                self.settle_invocation_occurrence(
+                    action,
+                    checkpoint_failed(step, action, WorkspaceCheckpointFailure::Start(failure)),
+                )
+                .await
+            }
+        }
+    }
+
     async fn settle_launched(
         &self,
         step: String,
@@ -3074,6 +3339,7 @@ where
         launched: &mut LaunchedStepBody,
         waited: Option<Result<ExitStatus, ()>>,
         leases: &mut StepCredentialLeases,
+        invocation: CommandInvocation<'_>,
     ) -> Result<(), StepRuntimeError> {
         let waited = match waited {
             Some(result) => result,
@@ -3083,26 +3349,42 @@ where
             let _ = launched.force_stop().await;
         }
         launched.force_process_group();
-        let occurrence = match waited {
-            Ok(status) if status.success() => DriverOccurrence::step_execution_completed(
+        let failure = match waited {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(unsuccessful_exit(status)),
+            Err(()) => Some(CommandExecutionFailure::Wait),
+        };
+        let occurrence = match (invocation, failure) {
+            (CommandInvocation::Target, None) => DriverOccurrence::step_execution_completed(
                 step,
                 action,
                 ProvisionalStepOutputs::command(),
             ),
-            Ok(status) => DriverOccurrence::step_execution_failed(
+            (CommandInvocation::Target, Some(failure)) => DriverOccurrence::step_execution_failed(
                 step,
                 action,
-                StepFailureCause::Execution(StepExecutionFailure::Command(unsuccessful_exit(
-                    status,
-                ))),
+                StepFailureCause::Execution(StepExecutionFailure::Command(failure)),
             ),
-            Err(()) => DriverOccurrence::step_execution_failed(
-                step,
-                action,
-                StepFailureCause::Execution(StepExecutionFailure::Command(
-                    CommandExecutionFailure::Wait,
-                )),
-            ),
+            (CommandInvocation::WorkspaceCheckpoint(_), None) => {
+                DriverOccurrence::workspace_checkpoint_completed(step, action)
+            }
+            (CommandInvocation::WorkspaceCheckpoint(infrastructure_exit_codes), Some(failure)) => {
+                let infrastructure = match failure {
+                    CommandExecutionFailure::UnsuccessfulExit { code: Some(code) } => {
+                        u8::try_from(code)
+                            .is_ok_and(|code| infrastructure_exit_codes.contains(&code))
+                    }
+                    _ => false,
+                };
+                checkpoint_failed(
+                    step,
+                    action,
+                    WorkspaceCheckpointFailure::Command {
+                        failure,
+                        infrastructure,
+                    },
+                )
+            }
         };
         let completion = self.claim_completion_occurrence(action, occurrence).await;
         launched.finish_resources(&self.clock).await;
@@ -3224,7 +3506,7 @@ where
                     command.common.cwd.as_deref(),
                 )
                 .map_err(StepStartFailure::WorkingDirectory)?;
-                let mut prepared = prepare_command(
+                let prepared = prepare_command(
                     command.argv.as_slice(),
                     cwd,
                     environment.ok_or(StepStartFailure::StepUnavailable)?,
@@ -3232,19 +3514,12 @@ where
                 if command.inputs.keys().ne(action_inputs.keys()) {
                     return Err(StepStartFailure::InputsUnavailable);
                 }
-                if !command.inputs.is_empty() {
-                    let values = self.resolve_input_values(&command, action_inputs)?;
-                    let view = self
-                        .inputs
-                        .materialize(&values, &self.artifacts)
-                        .map_err(StepStartFailure::InputPreparation)?;
-                    prepared.environment = prepared.environment.with_variable(
-                        OsString::from("USEFUL_STEP_INPUTS"),
-                        view.path().as_os_str().to_owned(),
-                    );
-                    prepared.inputs = Some(view);
-                }
-                PreparedStepBody::Command(prepared)
+                PreparedStepBody::Command(self.materialize_command_inputs(
+                    prepared,
+                    &command.inputs,
+                    action_inputs,
+                    None,
+                )?)
             }
             StepBody::Agent(agent) => {
                 let AgentExecution::Enabled {
@@ -3343,15 +3618,49 @@ where
         )
     }
 
+    fn materialize_command_inputs(
+        &self,
+        command: PreparedCommand,
+        references: &BTreeMap<String, ResolvedValueReference>,
+        action_inputs: &BTreeMap<String, ActionInput<CapturedValue>>,
+        point: Option<&str>,
+    ) -> Result<PreparedCommand, StepStartFailure> {
+        let values = self.resolve_input_values(references, action_inputs, point)?;
+        self.materialize_resolved_command_inputs(command, &values)
+    }
+
+    fn materialize_resolved_command_inputs(
+        &self,
+        mut command: PreparedCommand,
+        values: &BTreeMap<String, InputValue<'_>>,
+    ) -> Result<PreparedCommand, StepStartFailure> {
+        if !values.is_empty() {
+            let view = self
+                .inputs
+                .materialize(values, &self.artifacts)
+                .map_err(StepStartFailure::InputPreparation)?;
+            command.environment = command.environment.with_variable(
+                OsString::from("USEFUL_STEP_INPUTS"),
+                view.path().as_os_str().to_owned(),
+            );
+            command.inputs = Some(view);
+        }
+        Ok(command)
+    }
+
     fn resolve_input_values<'a>(
         &'a self,
-        command: &'a ValidatedCommandStep,
+        references: &'a BTreeMap<String, ResolvedValueReference>,
         action_inputs: &'a BTreeMap<String, ActionInput<CapturedValue>>,
+        point: Option<&'a str>,
     ) -> Result<BTreeMap<String, InputValue<'a>>, StepStartFailure> {
-        command
-            .inputs
+        references
             .iter()
             .map(|(input_identity, reference)| {
+                if reference.source == ResolvedValueSource::WorkspacePoint {
+                    let point = point.ok_or(StepStartFailure::InputsUnavailable)?;
+                    return Ok((input_identity.clone(), InputValue::Text(point)));
+                }
                 let action_input = action_inputs
                     .get(input_identity)
                     .ok_or(StepStartFailure::InputsUnavailable)?;
@@ -4487,6 +4796,25 @@ enum StepTaskPanicSettlement<Deadline> {
 enum SpawnedStepTask {
     Step,
     RecoveryHandler { round: RecoveryRoundNumber },
+    WorkspaceCheckpoint,
+}
+
+#[derive(Clone, Copy)]
+enum CommandInvocation<'a> {
+    Target,
+    WorkspaceCheckpoint(&'a BTreeSet<u8>),
+}
+
+fn checkpoint_failed(
+    step: String,
+    action: ActionId,
+    failure: WorkspaceCheckpointFailure,
+) -> DriverOccurrence<ProvisionalStepOutputs, StepFailureCause, CapturedValue> {
+    DriverOccurrence::workspace_checkpoint_failed(
+        step,
+        action,
+        StepFailureCause::WorkspaceCheckpoint(failure),
+    )
 }
 
 enum StartDelivery<Deadline> {
@@ -4650,6 +4978,35 @@ where
                                     round,
                                     requested.id,
                                     history,
+                                    cancellation,
+                                )
+                                .await
+                        },
+                    );
+                }
+                Action::RunCheckpoint {
+                    step,
+                    workspace,
+                    point,
+                    inputs,
+                } => {
+                    let Some(cancellation) = runtime.register_start(step.clone(), requested.id)
+                    else {
+                        return;
+                    };
+                    let execution = runtime.clone();
+                    runtime.spawn_step_task(
+                        step.clone(),
+                        requested.id,
+                        SpawnedStepTask::WorkspaceCheckpoint,
+                        async move {
+                            execution
+                                .execute_checkpoint(
+                                    step,
+                                    workspace,
+                                    requested.id,
+                                    point,
+                                    inputs,
                                     cancellation,
                                 )
                                 .await
@@ -5055,6 +5412,7 @@ fn resolve_agent_upstream_outputs(
             | ValidatedMessageSource::Reference {
                 source:
                     ResolvedValueSource::Input(_)
+                    | ResolvedValueSource::WorkspacePoint
                     | ResolvedValueSource::FinalizationContext
                     | ResolvedValueSource::Wait(_)
                     | ResolvedValueSource::ControlsAnswers
@@ -5329,7 +5687,8 @@ pub(crate) fn child_preflight_inputs<Error>(
             ResolvedValueSource::Output(source) => {
                 output(source)?.map_or(ActionInput::Unavailable, ActionInput::Output)
             }
-            ResolvedValueSource::Wait(_)
+            ResolvedValueSource::WorkspacePoint
+            | ResolvedValueSource::Wait(_)
             | ResolvedValueSource::ControlsAnswers
             | ResolvedValueSource::Item { .. }
             | ResolvedValueSource::FinalizationContext
@@ -5411,6 +5770,12 @@ pub(super) struct PreparedCommand {
     inputs: Option<InputView>,
 }
 
+struct PreparedWorkspaceCheckpoint {
+    command: PreparedCommand,
+    leases: StepCredentialLeases,
+    infrastructure_exit_codes: BTreeSet<u8>,
+}
+
 struct CommandLaunchParameters<Observer> {
     guarded: bool,
     step: String,
@@ -5421,7 +5786,7 @@ struct CommandLaunchParameters<Observer> {
 }
 
 impl PreparedCommand {
-    pub(super) fn into_command(self) -> Result<std::process::Command, StepStartFailure> {
+    pub(super) fn into_unguarded_command(self) -> Result<std::process::Command, StepStartFailure> {
         if !self.cwd.validate_execution_root() {
             return Err(StepStartFailure::WorkingDirectory(
                 self.cwd.rebound_failure().into(),
@@ -5431,8 +5796,17 @@ impl PreparedCommand {
         command
             .args(self.arguments)
             .env_clear()
-            .envs(self.environment.variables())
-            .stdin(Stdio::null());
+            .envs(self.environment.variables());
+        if let Some(view) = self.environment.step_view() {
+            command = view.worker_command(&command).map_err(|error| {
+                tracing::warn!(failure = %error, "could not prepare the step view launcher");
+                StepStartFailure::CommandLaunch(CommandLaunchFailure::Other(CommandLaunchRefusal {
+                    cause: CommandLaunchCause::Spawn,
+                    os_error: error.raw_os_error(),
+                }))
+            })?;
+        }
+        command.stdin(Stdio::null());
         self.cwd.bind_command(&mut command);
         Ok(command)
     }
@@ -5533,6 +5907,10 @@ impl PreparedCommand {
                 cwd.rebound_failure().into(),
             ));
         }
+        let step_view = environment.step_view();
+        if !guarded && step_view.is_some() {
+            return Err(command_launch_refused(CommandLaunchCause::Spawn));
+        }
         let environment = environment
             .variables()
             .iter()
@@ -5544,6 +5922,7 @@ impl PreparedCommand {
                     &program,
                     &arguments,
                     &environment,
+                    step_view,
                     children_lock_path,
                     cancellation,
                     |command| {

@@ -7,7 +7,7 @@ use super::admission::AdmittedWorkflow;
 use super::artifact::ArtifactStaging;
 use super::coordinator::{CommitPort, CommittedReduction, CoordinationError, CoordinatorClock};
 use super::diagnostic::StepDiagnosticLog;
-use super::evidence::{FailedChild, FailureClass, InputSource};
+use super::evidence::{FailedChild, FailureClass, FailurePhase, InputSource, PrimaryIssueDetail};
 use super::input::InputStaging;
 use super::local_run::{CANCELED_OUTCOME, WITHDRAWN_OUTCOME};
 use super::observation::{
@@ -63,8 +63,8 @@ pub struct WorkflowExecutionResult<Deadline = ()> {
 /// was a withdrawal, `canceled` for any other cancelled run; for a workflow that declares
 /// `outcome`, the text of its `from` output when the run succeeded, for a `firstOf` that of
 /// the first source in written order that succeeded or was inherited as succeeded, the
-/// declared `onInfrastructure` when it failed and its primary issue is an ordinary step whose
-/// failure is classified `infrastructure`, and `onFailure` when it failed otherwise or every
+/// declared `onInfrastructure` when its primary issue is a classified ordinary step or
+/// checkpoint failure, and `onFailure` when it failed otherwise or every
 /// source of the `firstOf` was skipped; for an edge-scheduled workflow the exit outcome its
 /// walk recorded in `exit_outcome` when it succeeded, or `failed` when it recorded none, and
 /// `failed` when it failed; otherwise `succeeded` or `failed`. A waiting or continued attempt
@@ -80,7 +80,8 @@ pub fn chosen_outcome<Deadline>(
         }
         (RunOutcome::Cancelled { .. }, _) => return CANCELED_OUTCOME.to_owned(),
         (RunOutcome::Failed { primary_issue, .. }, Some(declared)) => {
-            let classified = primary_issue.node.role == WorkflowNodeRole::Step
+            let classified = (primary_issue.node.role == WorkflowNodeRole::Step
+                || matches!(&primary_issue.detail, PrimaryIssueDetail::Failed(detail) if detail.phase == FailurePhase::Checkpoint))
                 && result.failure_classes.get(&primary_issue.node.id)
                     == Some(&FailureClass::Infrastructure);
             return match &declared.on_infrastructure {

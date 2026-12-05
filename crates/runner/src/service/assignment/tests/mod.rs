@@ -1685,6 +1685,7 @@ fn guarded_step_processes_do_not_outlive_a_panicking_test() {
     let temporary = tempfile::tempdir().unwrap();
     let record = temporary.path().join("guarded-processes");
     let workflow = holding_step_workflow(&record);
+    let mut host_processes = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1706,13 +1707,14 @@ fn guarded_step_processes_do_not_outlive_a_panicking_test() {
             })
             .await
             .expect("guarded step did not hold");
+            host_processes = Some(processes);
             panic!("simulated test failure while the guarded step holds {processes:?}");
         })
     }));
     assert!(outcome.is_err(), "the fixture test must have panicked");
 
     let (leader, descendant) =
-        guarded_processes(&record).expect("the step recorded its processes before the panic");
+        host_processes.expect("the step recorded its processes before the panic");
     let quiesced = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

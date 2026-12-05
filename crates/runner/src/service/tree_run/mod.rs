@@ -28,7 +28,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant as TokioInstant;
 use useful_execution::{
     CancellationPolicy, CancellationSource, CaptureCancellation, EnvironmentSnapshot,
-    ResolvedInput, ResolvedInputs, RunnerDiskGate, StepFence,
+    ResolvedInput, ResolvedInputs, RunnerDiskGate, StepFence, StepViewRoot,
 };
 use useful_runner_protocol::{
     AssignmentDecline, ExecutionSpecInvalidReason, ExecutionSpecV1RunnerProjection, RunControl,
@@ -112,6 +112,7 @@ pub(super) struct TreeRunDependencies {
     /// runs no disk monitor or its minimum is 0.
     disk_gate: Option<DiskStepGate>,
     children_lock_path: Option<PathBuf>,
+    step_view_roots: Vec<StepViewRoot>,
 }
 
 impl TreeRunDependencies {
@@ -137,6 +138,7 @@ impl TreeRunDependencies {
             fence: CommandFence::new(),
             disk_gate: None,
             children_lock_path: None,
+            step_view_roots: Vec::new(),
         }
     }
 
@@ -157,6 +159,15 @@ impl TreeRunDependencies {
     pub(super) fn with_children_lock(mut self, path: &Path) -> Self {
         self.children_lock_path = Some(path.to_owned());
         self
+    }
+
+    pub(super) fn with_step_view_roots(mut self, roots: Vec<StepViewRoot>) -> Self {
+        self.step_view_roots = roots;
+        self
+    }
+
+    pub(super) fn step_view_roots(&self) -> &[StepViewRoot] {
+        &self.step_view_roots
     }
 
     /// The fence each `useful` command of a run, and each single-workflow execution,
@@ -732,6 +743,7 @@ pub(super) fn prepare(
             .map_err(|_| environment_decline("workflow_tree_publication"))?,
         environment: preparation.environment.for_runner_workflow(),
         step_credentials: bind_step_credentials(preparation.private, preparation.environment)?,
+        step_view_roots: dependencies.step_view_roots.clone(),
         activity: activity_logging_to(&layout.log),
         home: layout.home.clone(),
         log: RunLog::new(layout.log.clone()),
@@ -911,6 +923,7 @@ pub(super) fn adopt(
             .map_err(|_| environment_decline("workflow_tree_adoption"))?,
         environment: adoption.environment.for_runner_workflow(),
         step_credentials: bind_step_credentials(adoption.private, adoption.environment)?,
+        step_view_roots: dependencies.step_view_roots.clone(),
         activity: activity_logging_to(&layout.log),
         home: adoption.home.to_owned(),
         log: RunLog::new(layout.log.clone()),

@@ -167,13 +167,14 @@ pub struct ContinuationWorkspaceRebuildV1 {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) stage: Option<String>,
+    pub(crate) step: String,
+    pub(crate) outcome: ContinuationWorkspaceRebuildOutcomeV1,
     #[serde(
         default,
         deserialize_with = "deserialize_non_null_option",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) step: Option<String>,
-    pub(crate) outcome: ContinuationWorkspaceRebuildOutcomeV1,
+    pub(crate) point: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_non_null_option",
@@ -193,8 +194,8 @@ impl ContinuationWorkspaceRebuildV1 {
         self.stage.as_deref()
     }
 
-    pub fn step(&self) -> Option<&str> {
-        self.step.as_deref()
+    pub fn step(&self) -> &str {
+        &self.step
     }
 
     pub fn outcome(&self) -> ContinuationWorkspaceRebuildOutcomeV1 {
@@ -1420,6 +1421,10 @@ pub(crate) enum RecoveryTerminationV1 {
         #[serde(rename = "executionNumber")]
         execution_number: u8,
     },
+    CheckpointFailed {
+        #[serde(rename = "executionNumber")]
+        execution_number: u8,
+    },
     Exhausted {
         #[serde(rename = "executionNumber")]
         execution_number: u8,
@@ -1699,6 +1704,7 @@ pub(crate) enum FailurePhaseV1 {
     Start,
     Execution,
     OutputCapture,
+    Checkpoint,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1756,6 +1762,7 @@ pub(crate) enum FailureCodeV1 {
     ChildAdmissionRejected,
     CredentialUnavailable,
     CommandExit,
+    WorkspaceCheckpointFailed,
     CommandWaitFailed,
     ExecutionTaskUnavailable,
     ChildRunInterrupted,
@@ -3529,6 +3536,11 @@ pub fn step_recovery_summary_v1(
                 execution_number: execution_number.get(),
             }
         }
+        RecoveryTerminalDisposition::CheckpointFailed { execution_number } => {
+            RecoveryTerminationV1::CheckpointFailed {
+                execution_number: execution_number.get(),
+            }
+        }
         RecoveryTerminalDisposition::Exhausted { execution_number } => {
             RecoveryTerminationV1::Exhausted {
                 execution_number: execution_number.get(),
@@ -3820,6 +3832,11 @@ pub(super) fn failure_v1(
             FailurePhaseV1::OutputCapture,
             output_capture_failure_cause(cause),
         ),
+        (FailurePhase::Checkpoint, StepFailureCause::WorkspaceCheckpoint(cause)) => {
+            let mut failure = FailureCauseV1::code(FailureCodeV1::WorkspaceCheckpointFailed);
+            failure.exit_code = cause.exit_code();
+            (FailurePhaseV1::Checkpoint, failure)
+        }
         _ => return Err(invalid_run_result(RunResultInvariant::Failure)),
     };
     Ok(FailureV1 { phase, cause })

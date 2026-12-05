@@ -64,6 +64,7 @@ pub(crate) mod slack;
 pub(crate) mod socket_alias;
 pub(crate) mod start_gate;
 pub(crate) mod step_runtime;
+pub(crate) mod step_view;
 pub(crate) mod step_workspace;
 mod strict_yaml;
 pub(crate) mod structure;
@@ -250,6 +251,20 @@ pub fn is_lowercase_hex(value: &str, length: usize) -> bool {
 
 pub fn lowercase_hex(bytes: &[u8]) -> String {
     useful_support::lowercase_hex(bytes)
+}
+
+fn length_prefix(length: usize) -> [u8; 8] {
+    u64::try_from(length).unwrap_or(u64::MAX).to_be_bytes()
+}
+
+fn workspace_point(local_run_id: &str, attempt_id: &str, role: &str, id: &str) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"useful.workflow.workspace-point.v1\0");
+    for field in [local_run_id, attempt_id, role, id] {
+        context.update(&length_prefix(field.len()));
+        context.update(field.as_bytes());
+    }
+    lowercase_hex(context.finish().as_ref())
 }
 
 pub fn is_valid_media_type(value: &str) -> bool {

@@ -4,6 +4,7 @@ mod codex;
 mod disk_space;
 mod git;
 mod pi;
+mod step_isolation;
 mod workflow_credentials;
 
 use std::collections::BTreeSet;
@@ -17,6 +18,7 @@ use codex::CodexCheck;
 use disk_space::DiskSpaceCheck;
 use git::GitCheck;
 use pi::PiCheck;
+use step_isolation::StepIsolationCheck;
 
 pub use agent_logins::OperatorConfigSource;
 pub use git::{RepositoryRootError, repository_root};
@@ -253,6 +255,7 @@ pub fn built_in_registry(config: Option<OperatorConfigSource>) -> Result<Registr
     registry.register(Box::new(CodexCheck))?;
     registry.register(Box::new(AgentLoginsCheck::new(config.clone())))?;
     registry.register(Box::new(DiskSpaceCheck::new(config)))?;
+    registry.register(Box::new(StepIsolationCheck::new()))?;
     Ok(registry)
 }
 
@@ -606,6 +609,11 @@ mod tests {
                 CheckDescriptor {
                     id: "environment.disk-space",
                     title: "Disk space",
+                    default: false,
+                },
+                CheckDescriptor {
+                    id: "execution.step-isolation",
+                    title: "Step isolation",
                     default: false,
                 },
             ]

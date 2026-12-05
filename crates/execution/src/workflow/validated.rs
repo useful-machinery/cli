@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::claude_code::ClaudeCodeConfig;
 use super::codex::CodexConfig;
@@ -55,10 +56,9 @@ pub struct ValidatedWorkflow {
     pub(crate) environment_passthrough: BTreeSet<String>,
     pub steps: BTreeMap<String, ValidatedStep>,
     pub recoveries: BTreeMap<String, Option<ValidatedStepRecovery>>,
-    /// Rebuild commands are kept beside the steps so edits to them do not invalidate
-    /// a step's inherited result.
+    /// Workspace commands are kept beside the steps so editing them preserves inheritance.
     pub(crate) workspace_rebuilds: BTreeMap<String, ValidatedWorkspaceRebuild>,
-    pub(crate) starting_workspace_rebuild: Option<ValidatedWorkspaceRebuild>,
+    pub(crate) workspace_checkpoints: BTreeMap<String, Arc<ValidatedWorkspaceRebuild>>,
     pub source_order: Vec<String>,
     pub presentation_order: Vec<String>,
     pub finalizers: BTreeMap<String, ValidatedFinalizer>,
@@ -187,11 +187,11 @@ impl ValidatedWorkflow {
             .unwrap_or_else(|| self.node_passthrough(step))
     }
 
-    pub(super) fn starting_workspace_rebuild_passthrough(&self) -> &BTreeSet<String> {
-        self.starting_workspace_rebuild
-            .as_ref()
-            .and_then(|rebuild| rebuild.environment_passthrough.as_ref())
-            .unwrap_or(&self.environment_passthrough)
+    pub(super) fn workspace_checkpoint_passthrough(&self, creator: &str) -> &BTreeSet<String> {
+        self.workspace_checkpoints
+            .get(creator)
+            .and_then(|checkpoint| checkpoint.environment_passthrough.as_ref())
+            .unwrap_or_else(|| self.node_passthrough(creator))
     }
 
     pub(crate) fn recovery_handler_passthrough(&self, step: &str) -> &BTreeSet<String> {
@@ -431,6 +431,8 @@ pub(crate) struct ResolvedValueReference {
 pub(crate) enum ResolvedValueSource {
     Input(String),
     Output(ResolvedOutputSource),
+    /// `workspace.point`, an input to workspace checkpoints and rebuilds.
+    WorkspacePoint,
     FinalizationContext,
     /// `wait.<field>`, a `workflow` step's input only.
     Wait(String),
@@ -455,6 +457,7 @@ impl ResolvedValueSource {
             Self::Output(output) => std::slice::from_ref(output),
             Self::FirstOf(sources) => sources,
             Self::Input(_)
+            | Self::WorkspacePoint
             | Self::FinalizationContext
             | Self::Wait(_)
             | Self::ControlsAnswers

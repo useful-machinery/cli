@@ -1,8 +1,10 @@
 mod cloud_retained;
 mod stage_walk;
 pub(super) use stage_walk::current_stage_workspace;
+pub use stage_walk::{
+    CheckpointRunAdmission, StageWorkspaceCreator, WorkspaceOrigin, dispatched_child_run,
+};
 use stage_walk::{StageReplayEntry, StageWalk, stage_history};
-pub use stage_walk::{StageWorkspaceCreator, dispatched_child_run};
 mod workspace_replay;
 pub(crate) use cloud_retained::retain_cloud_completed_steps;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -87,13 +89,13 @@ use super::publication::{
 use super::resolution::{ResolvedWorkflow, resolve_retained};
 use super::run_record::{RunState, WorkflowRunRecord};
 use super::runtime::{
-    ActiveStepInvocation, EnteredWait, ExecutionSeed, FinalizationSummary, InheritedDisposition,
-    InheritedStepSeed, ReplayedOrdinaryDisposition, ReplayedOrdinaryFailure, RevalidatedStepSeed,
-    StepState, TargetExecutionNumber, WorkflowState,
+    ActionId, ActiveStepInvocation, EnteredWait, ExecutionSeed, FinalizationSummary,
+    InheritedDisposition, InheritedStepSeed, ReplayedOrdinaryDisposition, ReplayedOrdinaryFailure,
+    RevalidatedStepSeed, StepState, TargetExecutionNumber, WorkflowState,
 };
 use super::schema_common::{
     is_canonical_absolute_path, is_canonical_relative_path, is_lowercase_hex, lowercase_hex,
-    utc_timestamp,
+    parse_canonical_utc_timestamp, utc_timestamp,
 };
 use super::step_runtime::StepFailureCause;
 use super::step_workspace::{StepWorkspaces, WORKSPACES_DIRECTORY, remove_workspace_parent};
@@ -106,9 +108,9 @@ use super::value::CapturedValue;
 use super::wait::{
     ControlEvent, ExternalEvent, RuleError, RunEvent, WaitKind, WaitRecord, fan_out_element,
 };
+use super::workspace_point;
 use super::workspace_rebuild::{
-    WorkspaceRebuildOutcome, WorkspaceRebuildRefusal, run_starting_workspace_rebuild,
-    run_workspace_rebuild,
+    WorkspaceRebuildOutcome, WorkspaceRebuildRefusal, run_workspace_rebuild,
 };
 use super::workspace_snapshot::{
     WorkspaceSnapshotSettlementV1, WorkspaceSnapshotV1, capture_settlement_snapshot,
@@ -961,6 +963,13 @@ pub(super) struct AttemptStepV1 {
     pub(super) role: AttemptNodeRoleV1,
     pub(super) failure_policy: FailurePolicy,
     pub(super) state: AttemptStepStateV1,
+    /// The completed writer execution's workspace point, carried through inheritance.
+    #[serde(
+        default,
+        deserialize_with = "super::evidence::deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) point: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) outputs: Option<Vec<RetainedOutputV1>>,
     #[serde(
@@ -983,7 +992,7 @@ pub(super) struct AttemptStepV1 {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) failed_child: Option<super::evidence::FailedChild>,
-    /// The class of a `failed` ordinary step's failure.
+    /// The class of a `failed` node's failure.
     #[serde(
         default,
         deserialize_with = "super::evidence::deserialize_non_null_option",
@@ -1376,6 +1385,12 @@ pub(super) struct DurableFinalizerV1 {
     pub(super) role: AttemptNodeRoleV1,
     pub(super) failure_policy: FailurePolicy,
     pub(super) state: AttemptStepStateV1,
+    #[serde(
+        default,
+        deserialize_with = "super::evidence::deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) point: Option<String>,
     /// Whether the finalizer started. Earlier records do not distinguish the two kinds of cancellation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started: Option<bool>,
@@ -1398,6 +1413,12 @@ pub(super) struct DurableFinalizerV1 {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) diagnostic: Option<FailureDiagnosticV1>,
+    #[serde(
+        default,
+        deserialize_with = "super::evidence::deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) failure_class: Option<super::evidence::FailureClass>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1949,7 +1970,7 @@ pub enum LocalWorkspaceRebuild {
 }
 
 #[derive(Debug)]
-pub enum LocalStartingWorkspaceRebuild {
+pub enum LocalStageWorkspaceRebuild {
     NotRun,
     Rebuilt,
     Replay,
@@ -1961,6 +1982,7 @@ pub enum LocalStartingWorkspaceRebuild {
 pub struct StageWorkspaceRebuild {
     outcome: WorkspaceRebuildOutcome,
     rollback: Option<WorkspaceRebuildRollback>,
+    point: Option<String>,
 }
 
 pub struct PendingLocalContinuation {
@@ -2033,15 +2055,15 @@ impl Drop for WorkspaceRebuildRollback {
     }
 }
 
-enum WorkspaceRebuildInput<'a> {
-    Workflow(&'a ResolvedInput),
+pub(super) enum WorkspaceRebuildInput {
+    Workflow(ResolvedInput),
     Text(String),
     Json(Vec<u8>),
     File(ResolvedFile),
 }
 
-impl WorkspaceRebuildInput<'_> {
-    fn value(&self) -> InputValue<'_> {
+impl WorkspaceRebuildInput {
+    pub(super) fn value(&self) -> InputValue<'_> {
         match self {
             Self::Workflow(ResolvedInput::Text(text)) => InputValue::Text(text),
             Self::Workflow(ResolvedInput::Json(json)) => {
@@ -2055,6 +2077,59 @@ impl WorkspaceRebuildInput<'_> {
             Self::Json(bytes) => InputValue::CanonicalJson(bytes),
         }
     }
+}
+
+fn workspace_rebuild_input(
+    root: &OwnedFd,
+    state: &LocalRunStateV2,
+    admitted: &AdmittedWorkflow,
+    prior: &LocalAttemptV1,
+    source: &ResolvedValueSource,
+    point: Option<&str>,
+) -> Result<Option<WorkspaceRebuildInput>, LocalRunDirectoryError> {
+    let output = match source {
+        ResolvedValueSource::Input(name) => {
+            return Ok(admitted
+                .inputs()
+                .get(name)
+                .cloned()
+                .map(WorkspaceRebuildInput::Workflow));
+        }
+        ResolvedValueSource::WorkspacePoint => {
+            return Ok(point.map(|point| WorkspaceRebuildInput::Text(point.to_owned())));
+        }
+        ResolvedValueSource::Output(output) => output,
+        _ => return Ok(None),
+    };
+    let Some(retained) = prior
+        .progress
+        .steps
+        .iter()
+        .find(|step| step.id == output.node.id)
+        .and_then(|step| completed_step_output(prior, step, &output.output))
+    else {
+        return Ok(None);
+    };
+    let value = match &retained {
+        RetainedOutputV1::Text { .. } => {
+            let bytes = read_retained_carrier(root, state, &retained)?;
+            WorkspaceRebuildInput::Text(
+                String::from_utf8(bytes).map_err(|_| LocalRunDirectoryError::StateInvalid)?,
+            )
+        }
+        RetainedOutputV1::Json { .. } => {
+            WorkspaceRebuildInput::Json(read_retained_carrier(root, state, &retained)?)
+        }
+        RetainedOutputV1::File { media_type, .. } => {
+            let bytes = read_retained_carrier(root, state, &retained)?;
+            WorkspaceRebuildInput::File(ResolvedFile::new(
+                Arc::from(media_type.as_str()),
+                Arc::from(bytes),
+            ))
+        }
+        RetainedOutputV1::GitBranch { .. } => return Ok(None),
+    };
+    Ok(Some(value))
 }
 
 impl PendingLocalContinuation {
@@ -3399,12 +3474,33 @@ impl PendingLocalContinuation {
         }
     }
 
+    pub fn mark_stage_workspace_rebuilt(&mut self) {
+        self.stage_workspace_rebuilt = true;
+    }
+
+    pub fn clear_stage_workspace_rebuilt(&mut self) {
+        self.stage_workspace_rebuilt = false;
+    }
+
+    pub fn stage_workspace_rebuilt(&self) -> bool {
+        self.stage_workspace_rebuilt
+    }
+
+    pub fn workspace_rebuild_binds_point(&self, step: &str) -> bool {
+        self.prior_workflow
+            .definition
+            .workspace_rebuilds
+            .get(step)
+            .is_some_and(rebuild_binds_workspace_point)
+    }
+
     /// Runs one declared rebuild in the completed creator's run directory.
     /// The caller runs this on a blocking thread and transfers the result to the parent.
     pub fn rebuild_stage_workspace(
         &self,
         admitted: &AdmittedWorkflow,
         step: &str,
+        selected_point: Option<&str>,
         interrupted: impl Fn() -> bool,
     ) -> Result<Option<StageWorkspaceRebuild>, LocalRunDirectoryError> {
         let _controls = self.lock_controls()?;
@@ -3412,6 +3508,7 @@ impl PendingLocalContinuation {
             return Ok(Some(StageWorkspaceRebuild {
                 outcome: WorkspaceRebuildOutcome::Interrupted,
                 rollback: None,
+                point: None,
             }));
         }
         if matches!(self.withdrawal_unhonored(), Ok(true)) {
@@ -3429,16 +3526,30 @@ impl PendingLocalContinuation {
             .clone()
             .with_step_workspaces(StepWorkspaces::new(root.clone(), self.normalized.clone()))?;
         let created_parent = open_optional_directory(&self.root, WORKSPACES_DIRECTORY)?.is_none();
-        let outcome = self.run_bound_workspace_rebuild(&admitted, prior, rebuild, |values| {
-            run_workspace_rebuild(&admitted, step, rebuild, values, interrupted)
-        })?;
+        let mut point = None;
+        let outcome = self.run_bound_workspace_rebuild(
+            &admitted,
+            prior,
+            rebuild,
+            selected_point,
+            |values| {
+                if rebuild_binds_workspace_point(rebuild) {
+                    point = selected_point.map(str::to_owned);
+                }
+                run_workspace_rebuild(&admitted, step, rebuild, values, interrupted)
+            },
+        )?;
         let rollback =
             matches!(outcome, WorkspaceRebuildOutcome::Rebuilt).then(|| WorkspaceRebuildRollback {
                 root,
                 created_parent,
                 restored: BTreeSet::from([step.to_owned()]),
             });
-        Ok(Some(StageWorkspaceRebuild { outcome, rollback }))
+        Ok(Some(StageWorkspaceRebuild {
+            outcome,
+            rollback,
+            point,
+        }))
     }
 
     /// Records a stage workspace rebuild and keeps its cleanup armed until this attempt begins.
@@ -3446,110 +3557,105 @@ impl PendingLocalContinuation {
         &mut self,
         creator: StageWorkspaceCreator,
         rebuild: Option<StageWorkspaceRebuild>,
-    ) -> LocalStartingWorkspaceRebuild {
-        let Some(StageWorkspaceRebuild { outcome, rollback }) = rebuild else {
-            return LocalStartingWorkspaceRebuild::NotRun;
+    ) -> LocalStageWorkspaceRebuild {
+        let Some(StageWorkspaceRebuild {
+            outcome,
+            rollback,
+            point,
+        }) = rebuild
+        else {
+            return LocalStageWorkspaceRebuild::NotRun;
         };
         let (result, outcome, failure, diagnostic) = match outcome {
             WorkspaceRebuildOutcome::Rebuilt => {
-                self.stage_workspace_rebuilt = true;
                 self.workspace_rebuild_rollbacks.extend(rollback);
                 (
-                    LocalStartingWorkspaceRebuild::Rebuilt,
+                    LocalStageWorkspaceRebuild::Rebuilt,
                     ContinuationWorkspaceRebuildOutcomeV1::Rebuilt,
                     None,
                     None,
                 )
             }
             WorkspaceRebuildOutcome::Failed(failure) => (
-                LocalStartingWorkspaceRebuild::Replay,
+                LocalStageWorkspaceRebuild::Replay,
                 ContinuationWorkspaceRebuildOutcomeV1::Replayed,
                 Some(failure.cause),
                 failure.diagnostic,
             ),
             WorkspaceRebuildOutcome::Refused(cause) => {
-                return LocalStartingWorkspaceRebuild::Refused(cause);
+                return LocalStageWorkspaceRebuild::Refused(cause);
             }
             WorkspaceRebuildOutcome::Interrupted => {
-                return LocalStartingWorkspaceRebuild::Interrupted;
+                return LocalStageWorkspaceRebuild::Interrupted;
             }
         };
         self.workspace_rebuilds
             .push(ContinuationWorkspaceRebuildV1 {
                 stage: Some(creator.child.step),
-                step: Some(creator.step),
+                step: creator.step,
                 outcome,
+                point,
                 failure,
                 diagnostic,
             });
         result
     }
 
-    /// Tries the root's starting workspace rebuild before replay begins.
-    /// The caller runs this on a blocking thread.
-    pub fn rebuild_starting_workspace(
-        &mut self,
-        admitted: &AdmittedWorkflow,
+    /// The last write to the starting workspace this continuation inherits.
+    /// A writer from an older record may have no point.
+    pub fn last_inherited_starting_workspace_point(
+        &self,
+        workflow: &ResolvedWorkflow,
         from: &[String],
-        interrupted: impl Fn() -> bool,
-    ) -> Result<LocalStartingWorkspaceRebuild, LocalRunDirectoryError> {
-        let workflow = admitted.workflow();
-        let Some(rebuild) = &workflow.definition.starting_workspace_rebuild else {
-            return Ok(LocalStartingWorkspaceRebuild::NotRun);
-        };
-        if self
-            .workspace_rebuilds
-            .iter()
-            .any(|entry| entry.step.is_none())
-            || !self.replay_needs_starting_source(workflow, from)
-        {
-            return Ok(LocalStartingWorkspaceRebuild::NotRun);
-        }
-        let _controls = self.lock_controls()?;
-        if interrupted() {
-            return Ok(LocalStartingWorkspaceRebuild::Interrupted);
-        }
-        if matches!(self.withdrawal_unhonored(), Ok(true)) {
-            return Ok(LocalStartingWorkspaceRebuild::NotRun);
+    ) -> Result<Option<Option<String>>, LocalRunDirectoryError> {
+        if matches!(
+            workflow.definition.scheduling,
+            super::validated::Scheduling::Edges { .. }
+        ) {
+            return self.last_inherited_stage_starting_workspace_point(from);
         }
         let prior = current_attempt(&self.state)?;
-        let root = Arc::new(open_directory_at(&self.root, ".")?);
-        let private = StepWorkspaces::new(root, self.normalized.clone()).private_directory();
-        let outcome = self.run_bound_workspace_rebuild(admitted, prior, rebuild, |values| {
-            run_starting_workspace_rebuild(admitted, rebuild, values, &private, interrupted)
-        })?;
-        let (result, outcome, failure, diagnostic) = match outcome {
-            WorkspaceRebuildOutcome::Rebuilt => {
-                self.mark_starting_workspace_rebuilt();
-                (
-                    LocalStartingWorkspaceRebuild::Rebuilt,
-                    ContinuationWorkspaceRebuildOutcomeV1::Rebuilt,
-                    None,
-                    None,
-                )
-            }
-            WorkspaceRebuildOutcome::Failed(failure) => (
-                LocalStartingWorkspaceRebuild::Replay,
-                ContinuationWorkspaceRebuildOutcomeV1::Replayed,
-                Some(failure.cause),
-                failure.diagnostic,
-            ),
-            WorkspaceRebuildOutcome::Refused(cause) => {
-                return Ok(LocalStartingWorkspaceRebuild::Refused(cause));
-            }
-            WorkspaceRebuildOutcome::Interrupted => {
-                return Ok(LocalStartingWorkspaceRebuild::Interrupted);
-            }
-        };
-        self.workspace_rebuilds
-            .push(ContinuationWorkspaceRebuildV1 {
-                stage: None,
-                step: None,
-                outcome,
-                failure,
-                diagnostic,
-            });
-        Ok(result)
+        let index = LocalRunStateIndex::new(&self.state)?;
+        let candidates = self.workspace_rebuild_candidates(workflow, from, prior, &index)?;
+        let partition = self.workspace_rebuild_partition(workflow, from, &candidates)?;
+        Ok(index
+            .last_workspace_write(
+                workflow,
+                prior,
+                &StepWorkspace::Starting,
+                None,
+                &partition.inherited,
+            )
+            .map(|execution| execution.point.clone()))
+    }
+
+    fn workspace_rebuild_candidates(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        prior: &LocalAttemptV1,
+        index: &LocalRunStateIndex<'_>,
+    ) -> Result<BTreeSet<String>, LocalRunDirectoryError> {
+        if workflow.definition.workspace_rebuilds.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let missing = self
+            .graph_partition(workflow, from, &BTreeSet::new())
+            .map_err(|_| LocalRunDirectoryError::StateConflict)?;
+        let mut candidates: BTreeSet<_> = missing
+            .rebuilt
+            .into_iter()
+            .filter(|id| {
+                workflow.definition.workspace_rebuilds.contains_key(id)
+                    && index.disposition(prior.attempt_number, id)
+                        == Some(InheritedDisposition::Succeeded)
+                    && !super::continuation::definition_changed(workflow, &self.prior_workflow, id)
+            })
+            .collect();
+        if !candidates.is_empty() {
+            self.retain_inheritable_rebuilds(workflow, from, &mut candidates)?;
+        }
+        Ok(candidates)
     }
 
     /// Rebuilds eligible workspace directories under the run lock before claiming an
@@ -3566,24 +3672,7 @@ impl PendingLocalContinuation {
         }
         let prior = current_attempt(&self.state)?;
         let index = LocalRunStateIndex::new(&self.state)?;
-        let reusable = BTreeSet::new();
-        let missing = self
-            .graph_partition(workflow, from, &reusable)
-            .map_err(|_| LocalRunDirectoryError::StateConflict)?;
-        let mut candidates: BTreeSet<_> = missing
-            .rebuilt
-            .into_iter()
-            .filter(|id| {
-                workflow.definition.workspace_rebuilds.contains_key(id)
-                    && index.disposition(prior.attempt_number, id)
-                        == Some(InheritedDisposition::Succeeded)
-                    && !super::continuation::definition_changed(workflow, &self.prior_workflow, id)
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(LocalWorkspaceRebuild::Ready);
-        }
-        self.retain_inheritable_rebuilds(workflow, from, &mut candidates)?;
+        let mut candidates = self.workspace_rebuild_candidates(workflow, from, prior, &index)?;
         if candidates.is_empty() {
             return Ok(LocalWorkspaceRebuild::Ready);
         }
@@ -3604,14 +3693,28 @@ impl PendingLocalContinuation {
             restored: BTreeSet::new(),
         };
         for id in &workflow.definition.presentation_order {
-            if !candidates.remove(id) {
+            if !candidates.contains(id) {
                 continue;
             }
             let rebuild = &workflow.definition.workspace_rebuilds[id];
-            let outcome =
-                self.run_bound_workspace_rebuild(&admitted, prior, rebuild, |values| {
+            let selected_point = if rebuild_binds_workspace_point(rebuild) {
+                let partition = self.workspace_rebuild_partition(workflow, from, &candidates)?;
+                index.last_inherited_workspace_point(workflow, prior, id, &partition.inherited)
+            } else {
+                None
+            };
+            candidates.remove(id);
+            let mut point = None;
+            let outcome = self.run_bound_workspace_rebuild(
+                &admitted,
+                prior,
+                rebuild,
+                selected_point,
+                |values| {
+                    point = selected_point.map(str::to_owned);
                     run_workspace_rebuild(&admitted, id, rebuild, values, &interrupted)
-                })?;
+                },
+            )?;
             let (outcome, failure, diagnostic) = match outcome {
                 WorkspaceRebuildOutcome::Rebuilt => {
                     rollback.restored.insert(id.clone());
@@ -3645,8 +3748,9 @@ impl PendingLocalContinuation {
             self.workspace_rebuilds
                 .push(ContinuationWorkspaceRebuildV1 {
                     stage: None,
-                    step: Some(id.clone()),
+                    step: id.clone(),
                     outcome,
+                    point,
                     failure,
                     diagnostic,
                 });
@@ -3664,15 +3768,8 @@ impl PendingLocalContinuation {
         from: &[String],
         candidates: &mut BTreeSet<String>,
     ) -> Result<(), LocalRunDirectoryError> {
-        let reusable = BTreeSet::new();
         loop {
-            let exempt = candidates
-                .union(&self.restored_workspaces)
-                .cloned()
-                .collect();
-            let partition = self
-                .graph_partition_exempt(workflow, from, &reusable, &exempt)
-                .map_err(|_| LocalRunDirectoryError::StateConflict)?;
+            let partition = self.workspace_rebuild_partition(workflow, from, candidates)?;
             let kept = candidates.len();
             for id in &partition.reexecuted {
                 candidates.remove(id);
@@ -3683,16 +3780,38 @@ impl PendingLocalContinuation {
         }
     }
 
+    fn workspace_rebuild_partition(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        candidates: &BTreeSet<String>,
+    ) -> Result<super::continuation::Partition, LocalRunDirectoryError> {
+        let exempt = candidates
+            .union(&self.restored_workspaces)
+            .cloned()
+            .collect();
+        self.graph_partition_exempt(workflow, from, &BTreeSet::new(), &exempt)
+            .map_err(|_| LocalRunDirectoryError::StateConflict)
+    }
+
     fn run_bound_workspace_rebuild(
         &self,
         admitted: &AdmittedWorkflow,
         prior: &LocalAttemptV1,
         rebuild: &ValidatedWorkspaceRebuild,
+        point: Option<&str>,
         run: impl FnOnce(&BTreeMap<String, InputValue<'_>>) -> WorkspaceRebuildOutcome,
     ) -> Result<WorkspaceRebuildOutcome, LocalRunDirectoryError> {
         let mut inputs = BTreeMap::new();
         for (binding, reference) in &rebuild.inputs {
-            let Some(value) = self.workspace_rebuild_input(admitted, prior, &reference.source)?
+            let Some(value) = workspace_rebuild_input(
+                &self.root,
+                &self.state,
+                admitted,
+                prior,
+                &reference.source,
+                point,
+            )?
             else {
                 let mut failure = FailureCauseV1::code(FailureCodeV1::InputSourceUnavailable);
                 failure.input = Some(binding.clone());
@@ -3705,55 +3824,6 @@ impl PendingLocalContinuation {
             .map(|(name, value)| (name.clone(), value.value()))
             .collect();
         Ok(run(&values))
-    }
-
-    fn workspace_rebuild_input<'a>(
-        &self,
-        admitted: &'a AdmittedWorkflow,
-        prior: &LocalAttemptV1,
-        source: &ResolvedValueSource,
-    ) -> Result<Option<WorkspaceRebuildInput<'a>>, LocalRunDirectoryError> {
-        let output = match source {
-            ResolvedValueSource::Input(name) => {
-                return Ok(admitted
-                    .inputs()
-                    .get(name)
-                    .map(WorkspaceRebuildInput::Workflow));
-            }
-            ResolvedValueSource::Output(output) => output,
-            _ => return Ok(None),
-        };
-        let Some(retained) = prior
-            .progress
-            .steps
-            .iter()
-            .find(|step| step.id == output.node.id)
-            .and_then(|step| completed_step_output(prior, step, &output.output))
-        else {
-            return Ok(None);
-        };
-        let value = match &retained {
-            RetainedOutputV1::Text { .. } => {
-                let bytes = read_retained_carrier(&self.root, &self.state, &retained)?;
-                WorkspaceRebuildInput::Text(
-                    String::from_utf8(bytes).map_err(|_| LocalRunDirectoryError::StateInvalid)?,
-                )
-            }
-            RetainedOutputV1::Json { .. } => WorkspaceRebuildInput::Json(read_retained_carrier(
-                &self.root,
-                &self.state,
-                &retained,
-            )?),
-            RetainedOutputV1::File { media_type, .. } => {
-                let bytes = read_retained_carrier(&self.root, &self.state, &retained)?;
-                WorkspaceRebuildInput::File(ResolvedFile::new(
-                    Arc::from(media_type.as_str()),
-                    Arc::from(bytes),
-                ))
-            }
-            RetainedOutputV1::GitBranch { .. } => return Ok(None),
-        };
-        Ok(Some(value))
     }
 
     pub fn partition(
@@ -3947,13 +4017,12 @@ impl PendingLocalContinuation {
                 (Some(stage), _, ContinuationWorkspaceRebuildOutcomeV1::Replayed) => {
                     !reexecuted.iter().any(|step| step == stage)
                 }
-                (None, Some(step), ContinuationWorkspaceRebuildOutcomeV1::Rebuilt) => {
+                (None, step, ContinuationWorkspaceRebuildOutcomeV1::Rebuilt) => {
                     !inherited.iter().any(|id| id == step)
                 }
-                (None, Some(step), ContinuationWorkspaceRebuildOutcomeV1::Replayed) => {
+                (None, step, ContinuationWorkspaceRebuildOutcomeV1::Replayed) => {
                     !rebuilt.iter().any(|id| id == step)
                 }
-                (None, None, _) => false,
             }
         }) {
             return Err(LocalRunDirectoryError::StateConflict);
@@ -4225,6 +4294,7 @@ impl PendingLocalContinuation {
                 .find(|step| step.id == entry.id)
                 .ok_or(LocalRunDirectoryError::StateInvalid)?;
             step.state = AttemptStepStateV1::Inherited;
+            step.point.clone_from(&original.point);
             step.detail = Some(NodeDetail::Inherited(super::evidence::InheritedDetail {
                 prior_attempt_id: inheritance_attempt.attempt_id.clone(),
                 prior_attempt_number: inheritance_attempt.attempt_number,
@@ -4292,6 +4362,7 @@ impl PendingLocalContinuation {
             attempt_directory,
             attempt_number: next,
             finalizers,
+            workspace_writers: Arc::new(WorkspacePointWriters::from_admitted(admitted)),
             state: store,
             resumed_wait,
             workspace_replay_after,
@@ -4365,6 +4436,13 @@ impl PendingLocalContinuation {
             self.maximum_parallel_steps == 1,
         )
     }
+}
+
+fn rebuild_binds_workspace_point(rebuild: &ValidatedWorkspaceRebuild) -> bool {
+    rebuild
+        .inputs
+        .values()
+        .any(|reference| reference.source == ResolvedValueSource::WorkspacePoint)
 }
 
 fn store_from_locked_snapshot(
@@ -4525,6 +4603,118 @@ pub trait DurableDeadline {
     fn deadline_utc(&self) -> OffsetDateTime;
 }
 
+enum WorkspaceWriter {
+    Always,
+    AfterRecovery,
+}
+
+struct WorkspacePointWriters(BTreeMap<(AttemptNodeRoleV1, String), WorkspaceWriter>);
+
+impl WorkspacePointWriters {
+    fn from_admitted(admitted: &AdmittedWorkflow) -> Self {
+        let definition = &admitted.workflow().definition;
+        let steps = definition
+            .steps
+            .iter()
+            .map(|(id, step)| (AttemptNodeRoleV1::Step, id, step));
+        let finalizers = definition
+            .finalizers
+            .iter()
+            .map(|(id, finalizer)| (AttemptNodeRoleV1::Finalizer, id, &finalizer.body));
+        Self(
+            steps
+                .chain(finalizers)
+                .filter_map(|(role, id, step)| {
+                    let writer = if wrote_workspace(step, false) {
+                        WorkspaceWriter::Always
+                    } else if wrote_workspace(step, true) {
+                        WorkspaceWriter::AfterRecovery
+                    } else {
+                        return None;
+                    };
+                    Some(((role, id.clone()), writer))
+                })
+                .collect(),
+        )
+    }
+
+    fn record_successes(&self, local_run_id: &str, attempt: &mut LocalAttemptV1) {
+        let attempt_id = &attempt.attempt_id;
+        let record = |role, id: &str, state, ran_handler, point: &mut Option<String>| {
+            if state != AttemptStepStateV1::Succeeded || point.is_some() {
+                return;
+            }
+            let writes = match self.0.get(&(role, id.to_owned())) {
+                Some(WorkspaceWriter::Always) => true,
+                Some(WorkspaceWriter::AfterRecovery) => ran_handler,
+                None => false,
+            };
+            if writes {
+                let role = match role {
+                    AttemptNodeRoleV1::Step => "step",
+                    AttemptNodeRoleV1::Finalizer => "finalizer",
+                };
+                *point = Some(workspace_point(local_run_id, attempt_id, role, id));
+            }
+        };
+        let record_progress_node = |node: &mut AttemptStepV1| {
+            let ran_handler = node.ran_recovery_handler();
+            record(
+                node.role,
+                &node.id,
+                node.state,
+                ran_handler,
+                &mut node.point,
+            );
+        };
+        for step in &mut attempt.progress.steps {
+            record_progress_node(step);
+        }
+        match &mut attempt.finalization {
+            Some(AttemptFinalizationV1::Progress(progress)) => {
+                for finalizer in &mut progress.finalizers {
+                    record_progress_node(finalizer);
+                }
+            }
+            Some(AttemptFinalizationV1::Complete(complete)) => {
+                for finalizer in &mut complete.finalizers {
+                    record(
+                        finalizer.role,
+                        &finalizer.id,
+                        finalizer.state,
+                        false,
+                        &mut finalizer.point,
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// The points the prior attempt holds for the steps the current one revalidates. Such a
+/// step's entry starts `pending` and reads `inherited` only once the runtime keeps its
+/// result, so `PendingLocalContinuation::begin` cannot carry its point.
+fn revalidated_workspace_points(state: &LocalRunStateV2) -> BTreeMap<String, String> {
+    let Some(attempt) = state.attempts.last() else {
+        return BTreeMap::new();
+    };
+    let revalidated = attempt
+        .continuation
+        .as_ref()
+        .map_or(&[][..], |record| &record.revalidated_steps);
+    attempt
+        .prior_attempt_number
+        .filter(|_| !revalidated.is_empty())
+        .and_then(state_attempt_index)
+        .and_then(|index| state.attempts.get(index))
+        .into_iter()
+        .flat_map(|prior| &prior.progress.steps)
+        .filter(|step| revalidated.contains(&step.id))
+        .filter_map(|step| Some((step.id.clone(), step.point.clone()?)))
+        .collect()
+}
+
 pub struct LocalAttemptOwner {
     normalized: PathBuf,
     lock: Option<File>,
@@ -4533,6 +4723,7 @@ pub struct LocalAttemptOwner {
     result_directory: PathBuf,
     attempt_number: u64,
     finalizers: Arc<[AttemptStepV1]>,
+    workspace_writers: Arc<WorkspacePointWriters>,
     state: Arc<StateStore>,
     /// The root wait record `begin` removed for a continuation that keeps it
     /// (`PendingLocalContinuation::keep_resolved_wait`); `None` otherwise.
@@ -4960,6 +5151,7 @@ impl LocalAttemptOwner {
         LocalRunCommitPort {
             state: Arc::clone(&self.state),
             finalizers: Arc::clone(&self.finalizers),
+            workspace_writers: Arc::clone(&self.workspace_writers),
             diagnostics,
             accounting,
             artifacts,
@@ -5216,6 +5408,7 @@ impl Drop for LocalAttemptOwner {
 pub struct LocalRunCommitPort {
     state: Arc<StateStore>,
     finalizers: Arc<[AttemptStepV1]>,
+    workspace_writers: Arc<WorkspacePointWriters>,
     diagnostics: StepDiagnosticLog,
     accounting: InvocationAccountingLog,
     artifacts: ArtifactStaging,
@@ -5255,6 +5448,7 @@ where
     ) -> impl Future<Output = Result<(), Self::Error>> {
         let state = Arc::clone(&self.state);
         let finalizers = Arc::clone(&self.finalizers);
+        let workspace_writers = Arc::clone(&self.workspace_writers);
         let diagnostics = self.diagnostics.clone();
         let accounting = self.accounting.clone();
         let artifacts = self.artifacts.clone();
@@ -5267,6 +5461,7 @@ where
                     state.commit_runtime(
                         &commit,
                         &finalizers,
+                        &workspace_writers,
                         &diagnostics,
                         &accounting,
                         &artifacts,
@@ -5299,6 +5494,7 @@ impl StateStore {
         &self,
         commit: &CommittedReduction<StepFailureCause, super::value::CapturedValue, Deadline>,
         finalizers: &[AttemptStepV1],
+        workspace_writers: &WorkspacePointWriters,
         diagnostics: &StepDiagnosticLog,
         accounting: &InvocationAccountingLog,
         artifacts: &ArtifactStaging,
@@ -5369,6 +5565,8 @@ impl StateStore {
                     }
                 }
             }
+            let local_run_id = state.local_run_id.clone();
+            let revalidated_points = revalidated_workspace_points(state);
             let attempt = current_attempt_mut(state)?;
             if commit.occurrence_accepted {
                 attempt.progress.accepted_occurrence_ordinal = commit.occurrence_ordinal.get();
@@ -5381,6 +5579,12 @@ impl StateStore {
                 &attempt.progress.invocations,
                 &commit.state.steps,
             )?;
+            workspace_writers.record_successes(&local_run_id, attempt);
+            for step in &mut attempt.progress.steps {
+                if step.state == AttemptStepStateV1::Inherited && step.point.is_none() {
+                    step.point = revalidated_points.get(&step.id).cloned();
+                }
+            }
             attempt.progress.outstanding_actions =
                 outstanding_actions(attempt, &commit.state.steps)?;
             for requested in &commit.actions {
@@ -5478,6 +5682,9 @@ impl DurableProcessGuardStore for StateStore {
         identity: &AuthenticatedProcessGroup,
     ) -> Result<String, ProcessGuardStoreError> {
         let guard_id = generate_uuid().map_err(|_| ProcessGuardStoreError)?;
+        let invocation = ActionId {
+            transition_sequence: super::runtime::TransitionSequence(action_id),
+        };
         self.update(|state| {
             let attempt = current_attempt_mut(state)?;
             let registered_action = attempt
@@ -5486,11 +5693,12 @@ impl DurableProcessGuardStore for StateStore {
                 .iter()
                 .find(|action| {
                     action.action_id == action_id
-                        && matches!(
+                        && (matches!(
                             action.kind,
                             OutstandingActionKindV1::StartStep
                                 | OutstandingActionKindV1::StartRecoveryHandler
-                        )
+                        ) || (action.kind == OutstandingActionKindV1::CaptureOutputs
+                            && invocation.is_workspace_checkpoint()))
                         && action.step_id.as_deref() == Some(step)
                 })
                 .and_then(|action| action.node_role)
@@ -5624,6 +5832,7 @@ fn create_with_observer(
         result_directory,
         attempt_number: INITIAL_ATTEMPT_NUMBER,
         finalizers: Arc::from(fresh_finalizer_progress(admitted)?),
+        workspace_writers: Arc::new(WorkspacePointWriters::from_admitted(admitted)),
         state,
         resumed_wait: None,
         workspace_replay_after: BTreeMap::new(),
@@ -7116,6 +7325,7 @@ fn update_invocation_ledger<Deadline>(
                     .map(super::runtime::RecoveryRoundNumber::get),
             ),
             CommittedActionKind::CaptureOutputs
+            | CommittedActionKind::RunCheckpoint
             | CommittedActionKind::CancelStep
             | CommittedActionKind::ForceAbortStep
             | CommittedActionKind::FinishRun => continue,
@@ -7478,7 +7688,7 @@ where
         if retained.len() != finalizer_count || retained.len() != finalizers.len() {
             return Err(LocalRunDirectoryError::StateConflict);
         }
-        let timing = match &mut attempt.finalization {
+        let previous = match &mut attempt.finalization {
             Some(AttemptFinalizationV1::Progress(progress)) => {
                 update_progress_nodes(
                     &mut progress.finalizers,
@@ -7497,6 +7707,7 @@ where
                                 Some(node.started_at.is_some()),
                                 &node.started_at,
                                 &node.settled_at,
+                                &node.point,
                             ),
                         )
                     })
@@ -7508,7 +7719,12 @@ where
                 .map(|node| {
                     (
                         node.id.as_str(),
-                        (node.started, &node.started_at, &node.settled_at),
+                        (
+                            node.started,
+                            &node.started_at,
+                            &node.settled_at,
+                            &node.point,
+                        ),
                     )
                 })
                 .collect(),
@@ -7525,13 +7741,19 @@ where
                 {
                     return Err(LocalRunDirectoryError::StateConflict);
                 }
-                let (started, started_at, settled_at) = timing
+                let (started, started_at, settled_at, point) = previous
                     .get(expected.id.as_str())
                     .copied()
-                    .unwrap_or((Some(false), &None, &None));
+                    .unwrap_or((Some(false), &None, &None, &None));
                 finalizer.started = started;
                 finalizer.started_at.clone_from(started_at);
                 finalizer.settled_at.clone_from(settled_at);
+                finalizer.point.clone_from(point);
+                finalizer.failure_class = runtime
+                    .steps
+                    .get(&expected.id)
+                    .ok_or(LocalRunDirectoryError::StateConflict)?
+                    .failure_class;
                 finalizer.outputs = retained_outputs
                     .get(&(AttemptNodeRoleV1::Finalizer, finalizer.id.clone()))
                     .cloned()
@@ -7911,12 +8133,14 @@ where
                 role: AttemptNodeRoleV1::Finalizer,
                 failure_policy: finalizer.failure_policy,
                 state,
+                point: None,
                 started: None,
                 started_at: None,
                 settled_at: None,
                 outputs: Some(Vec::new()),
                 detail,
                 diagnostic: attempt_step_diagnostic(&finalizer.disposition)?,
+                failure_class: None,
             })
         })
         .collect::<Result<Vec<_>, LocalRunDirectoryError>>()?;
@@ -10454,7 +10678,9 @@ fn finalizers_that_could_have_run(attempt: &LocalAttemptV1) -> Vec<&str> {
                 (AttemptStepStateV1::Failed, Some(NodeDetail::Failed(detail))) => {
                     matches!(
                         detail.phase,
-                        FailurePhase::Execution | FailurePhase::OutputCapture
+                        FailurePhase::Execution
+                            | FailurePhase::OutputCapture
+                            | FailurePhase::Checkpoint
                     )
                 }
                 _ => false,
@@ -11332,8 +11558,8 @@ pub(super) fn required_inherited_outputs(
         .steps
         .iter()
         .filter(|step| step.state == AttemptStepStateV1::Inherited)
-        .map(|step| step.id.as_str())
-        .collect::<BTreeSet<_>>();
+        .map(|step| (step.id.as_str(), step))
+        .collect::<BTreeMap<_, _>>();
     // A revalidated step reads its inputs whether it then runs or keeps its result, so the
     // set is the same before and after the reducer decides it.
     let revalidated = attempt
@@ -11351,9 +11577,24 @@ pub(super) fn required_inherited_outputs(
         .collect::<Vec<_>>();
     let mut required = super::continuation::referenced_outputs(&workflow.definition, &reexecuted)
         .into_iter()
-        .filter(|source| inherited.contains(source.node.id.as_str()))
+        .filter(|source| inherited.contains_key(source.node.id.as_str()))
         .map(|source| (source.node.id, source.output))
         .collect::<BTreeSet<_>>();
+    // Materialize checkpoint-only bindings when they were retained. A missing binding
+    // is a failure of the checkpoint, so it cannot refuse the continuation at admission.
+    required.extend(
+        super::continuation::checkpoint_output_references(&workflow.definition, &reexecuted)
+            .into_iter()
+            .filter(|source| {
+                inherited.get(source.node.id.as_str()).is_some_and(|step| {
+                    step.outputs
+                        .iter()
+                        .flatten()
+                        .any(|output| output.name() == source.output)
+                })
+            })
+            .map(|source| (source.node.id, source.output)),
+    );
     // A step kept mid-attempt carries every output it retained.
     required.extend(
         attempt
@@ -11771,6 +12012,69 @@ impl<'a> LocalRunStateIndex<'a> {
             .get(state_attempt_index(attempt_number)?)?
             .get(node)
             .copied()
+    }
+
+    fn succeeded_step_execution(
+        &self,
+        mut attempt_number: u64,
+        id: &str,
+    ) -> Option<(u64, &'a AttemptStepV1)> {
+        loop {
+            let step = self.step(attempt_number, id)?;
+            if step.state == AttemptStepStateV1::Succeeded {
+                return Some((attempt_number, step));
+            }
+            let Some(NodeDetail::Inherited(detail)) = &step.detail else {
+                return None;
+            };
+            attempt_number = detail.prior_attempt_number;
+        }
+    }
+
+    fn last_inherited_workspace_point(
+        &self,
+        workflow: &ResolvedWorkflow,
+        prior: &LocalAttemptV1,
+        creator: &str,
+        inherited: &[String],
+    ) -> Option<&'a str> {
+        let workspace = StepWorkspace::Established {
+            by: creator.to_owned(),
+        };
+        self.last_workspace_write(workflow, prior, &workspace, Some(creator), inherited)
+            .and_then(|execution| execution.point.as_deref())
+    }
+
+    fn last_workspace_write(
+        &self,
+        workflow: &ResolvedWorkflow,
+        prior: &LocalAttemptV1,
+        workspace: &StepWorkspace,
+        creator: Option<&str>,
+        inherited: &[String],
+    ) -> Option<&'a AttemptStepV1> {
+        inherited
+            .iter()
+            .enumerate() // The partition lists inherited steps in presentation order.
+            .filter_map(|(position, id)| {
+                let step = &workflow.definition.steps[id];
+                let creates_workspace = creator == Some(id.as_str());
+                if !creates_workspace && &step.common().workspace != workspace {
+                    return None;
+                }
+                let (attempt_number, execution) =
+                    self.succeeded_step_execution(prior.attempt_number, id)?;
+                if !creates_workspace && !wrote_workspace(step, execution.ran_recovery_handler()) {
+                    return None;
+                }
+                let settled_at = execution
+                    .settled_at
+                    .as_deref()
+                    .and_then(parse_canonical_utc_timestamp);
+                Some(((attempt_number, settled_at, position), execution))
+            })
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, execution)| execution)
     }
 }
 
@@ -12319,6 +12623,20 @@ pub(super) fn load_attempt_retained_execution_with_budget(
     selected: &LocalAttemptV1,
     budget: &mut RetainedReadBudget,
 ) -> Result<(ResolvedWorkflow, ResolvedInputs, usize), LocalRunDirectoryError> {
+    load_attempt_retained_execution_full(root, run, state, selected, budget).map(
+        |(workflow, inputs, maximum_parallel_steps, _, _)| {
+            (workflow, inputs, maximum_parallel_steps)
+        },
+    )
+}
+
+fn load_attempt_retained_execution_full(
+    root: &OwnedFd,
+    run: &LocalRunV1,
+    state: &LocalRunStateV2,
+    selected: &LocalAttemptV1,
+    budget: &mut RetainedReadBudget,
+) -> Result<RetainedExecution, LocalRunDirectoryError> {
     let definition = resolved_attempt_definition(run, state, selected)?;
     let workflow_directory = match definition.locator {
         AttemptDefinitionLocatorV1::Run => open_directory_at(root, WORKFLOW_DIRECTORY)?,
@@ -12339,9 +12657,6 @@ pub(super) fn load_attempt_retained_execution_with_budget(
         &definition.manifest_digest,
         budget,
     )
-    .map(|(workflow, inputs, maximum_parallel_steps, _, _)| {
-        (workflow, inputs, maximum_parallel_steps)
-    })
 }
 
 fn resolved_attempt_definition(
@@ -13099,6 +13414,7 @@ fn begin_local_retry(
         result_directory,
         attempt_number: next_attempt_number,
         finalizers: Arc::from(fresh_finalizer_progress(admitted)?),
+        workspace_writers: Arc::new(WorkspacePointWriters::from_admitted(admitted)),
         state: pending.state,
         resumed_wait: None,
         workspace_replay_after: BTreeMap::new(),
@@ -13285,6 +13601,7 @@ fn fresh_progress_node(
         role,
         failure_policy,
         state: AttemptStepStateV1::Pending,
+        point: None,
         outputs: Some(Vec::new()),
         detail: None,
         diagnostic: None,
@@ -14271,6 +14588,7 @@ fn validate_attempt_step<'a>(
             step.settled_at.as_deref(),
         )
         || !attempt_step_input_sources_valid(step.state, &step.input_sources)
+        || !attempt_workspace_point_valid(step.state, step.point.as_deref())
     {
         return Err(LocalRunDirectoryError::AttemptStepDetailInvalid);
     }
@@ -14728,34 +15046,36 @@ fn validate_attempt_recovery(
         return Err(LocalRunDirectoryError::AttemptRecoveryAccountingInvalid);
     }
     for step in &attempt.progress.steps {
-        // A failed ordinary step with recovery is classified exactly when its recovery ended
-        // `infrastructure`; one with none only by its exit status. No other step is
-        // classified.
+        let classified = step.failure_class.is_some();
         let exit_status_classifies = matches!(
             &step.detail,
             Some(NodeDetail::Failed(detail))
                 if super::result_metadata::exit_status_classifiable(detail)
         );
-        let classification_admitted = match &step.recovery {
-            Some(recovery) => {
-                step.failure_class.is_some()
-                    == matches!(
-                        recovery.termination,
-                        Some(super::publication::RecoveryTerminationV1::Infrastructure { .. })
-                    )
-            }
-            None => step.failure_class.is_none() || exit_status_classifies,
-        };
-        if !classification_admitted
-            || (step.failure_class.is_some()
-                && (step.state != AttemptStepStateV1::Failed
-                    || step.role != AttemptNodeRoleV1::Step))
+        let checkpoint_exit =
+            super::result_metadata::checkpoint_exit_status_classifiable(step.detail.as_ref());
+        let classification_admitted = match step
+            .recovery
+            .as_ref()
+            .and_then(|recovery| recovery.termination.as_ref())
         {
+            Some(termination) => super::result_metadata::recovery_classification_valid(
+                termination,
+                classified,
+                checkpoint_exit,
+            ),
+            None => !classified || exit_status_classifies || checkpoint_exit,
+        };
+        if !classification_admitted || (classified && step.state != AttemptStepStateV1::Failed) {
             return Err(LocalRunDirectoryError::AttemptRecoveryRoundInvalid);
         }
         let Some(recovery) = &step.recovery else {
             continue;
         };
+        let checkpoint_failed = matches!(
+            step.detail.as_ref(),
+            Some(NodeDetail::Failed(detail)) if detail.phase == FailurePhase::Checkpoint
+        );
         if recovery.schema_version != 1
             || !(1..=10).contains(&recovery.configured_retries)
             || recovery.rounds.is_empty()
@@ -14772,6 +15092,11 @@ fn validate_attempt_recovery(
                         | AttemptStepStateV1::Failed
                         | AttemptStepStateV1::Cancelled
                 )
+            || checkpoint_failed
+                != matches!(
+                    recovery.termination,
+                    Some(super::publication::RecoveryTerminationV1::CheckpointFailed { .. })
+                )
             // A handler's decision names its round and no execution; the step's exit
             // status names the execution after the last round and no round.
             || match recovery.termination {
@@ -14787,6 +15112,9 @@ fn validate_attempt_recovery(
                         || usize::from(execution_number) != recovery.rounds.len() + 1
                 }
                 Some(super::publication::RecoveryTerminationV1::Infrastructure { .. }) => true,
+                Some(super::publication::RecoveryTerminationV1::CheckpointFailed {
+                    execution_number,
+                }) => usize::from(execution_number) != recovery.rounds.len() + 1,
                 _ => false,
             }
         {
@@ -14846,8 +15174,12 @@ fn validate_attempt_finalization<'a>(
                         )
                         // A finalizer's body takes no `firstOf`.
                         || !finalizer.input_sources.is_empty()
-                        // No finalizer's failure is classified.
-                        || finalizer.failure_class.is_some()
+                        || !finalizer_failure_class_valid(
+                            finalizer.state,
+                            finalizer.detail.as_ref(),
+                            finalizer.failure_class,
+                        )
+                        || !attempt_workspace_point_valid(finalizer.state, finalizer.point.as_deref())
                         || !retained_output_set_valid(
                             finalizer.role,
                             &finalizer.id,
@@ -15323,6 +15655,12 @@ fn retained_value_relative_path(role: AttemptNodeRoleV1, node: &str, output: &st
 fn durable_finalizer_valid(finalizer: &DurableFinalizerV1) -> bool {
     attempt_step_detail_valid(finalizer.role, finalizer.state, finalizer.detail.as_ref())
         && attempt_step_diagnostic_valid(finalizer.state, finalizer.diagnostic.as_ref())
+        && finalizer_failure_class_valid(
+            finalizer.state,
+            finalizer.detail.as_ref(),
+            finalizer.failure_class,
+        )
+        && attempt_workspace_point_valid(finalizer.state, finalizer.point.as_deref())
         && (finalizer.started_at.is_none() || finalizer.started == Some(true))
         && attempt_step_timing_valid(
             finalizer.state,
@@ -15338,6 +15676,16 @@ fn durable_finalizer_valid(finalizer: &DurableFinalizerV1) -> bool {
                 | AttemptStepStateV1::NotRun
                 | AttemptStepStateV1::Cancelled
         )
+}
+
+fn finalizer_failure_class_valid(
+    state: AttemptStepStateV1,
+    detail: Option<&NodeDetail>,
+    class: Option<super::evidence::FailureClass>,
+) -> bool {
+    class.is_none()
+        || (state == AttemptStepStateV1::Failed
+            && super::result_metadata::checkpoint_exit_status_classifiable(detail))
 }
 
 /// Only a failed node carries a classified diagnostic, and never an empty
@@ -15385,6 +15733,15 @@ fn attempt_step_input_sources_valid(
                 | AttemptStepStateV1::NotRun
                 | AttemptStepStateV1::Inherited
         ) && super::evidence::valid_input_sources(sources))
+}
+
+fn attempt_workspace_point_valid(state: AttemptStepStateV1, point: Option<&str>) -> bool {
+    point.is_none_or(|point| {
+        matches!(
+            state,
+            AttemptStepStateV1::Succeeded | AttemptStepStateV1::Inherited
+        ) && is_lowercase_hex(point, 64)
+    })
 }
 
 fn attempt_step_detail_valid(

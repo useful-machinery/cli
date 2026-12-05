@@ -3124,12 +3124,13 @@ fn logout_preserves_malformed_credentials_without_leaking_contents() {
     assert_eq!(fs::read(credential_path).unwrap(), malformed);
 }
 
-const RUNNER_DOCTOR_OPT_IN_CHECKS: [&str; 5] = [
+const RUNNER_DOCTOR_OPT_IN_CHECKS: [&str; 6] = [
     "execution.harness.pi-json-v1",
     "execution.harness.claude-code-stream-json-v1",
     "execution.harness.codex-app-server-v1",
     "credentials.readiness",
     "environment.disk-space",
+    "execution.step-isolation",
 ];
 
 /// The IDs of a doctor report's `checks` or `notRun` member.
@@ -3278,7 +3279,8 @@ fn runner_doctor_reports_schema_one_json() {
                     "title": "CodexAppServerV1 installation"
                 },
                 {"id": "credentials.readiness", "title": "Credential readiness"},
-                {"id": "environment.disk-space", "title": "Disk space"}
+                {"id": "environment.disk-space", "title": "Disk space"},
+                {"id": "execution.step-isolation", "title": "Step isolation"}
             ],
             "summary": {
                 "passed": 1,

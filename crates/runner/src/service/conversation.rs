@@ -457,6 +457,7 @@ async fn replay_conversation(conversation: Conversation) -> Result<(), Connectio
         opening.sequence,
         "conversation-replay",
         opening.credential_mode,
+        opening.isolates_steps,
         Vec::new(),
     )
     .expect("encode replay opening hello");
@@ -579,6 +580,8 @@ struct OpeningMetadata {
     sequence: u64,
     /// Whether the recorded hello advertises `credentialMode: 1`.
     credential_mode: bool,
+    /// Whether the recorded hello advertises `isolatesSteps: 1`.
+    isolates_steps: bool,
 }
 
 fn opening_metadata(conversation: &Conversation) -> OpeningMetadata {
@@ -596,6 +599,7 @@ fn opening_metadata(conversation: &Conversation) -> OpeningMetadata {
             .to_owned(),
         sequence,
         credential_mode: payload["payload"]["credentialMode"] == 1,
+        isolates_steps: payload["payload"]["isolatesSteps"] == 1,
     }
 }
 

@@ -208,6 +208,30 @@ fn the_check_is_healthy_only_when_it_exits_zero() {
     assert!(!missing.healthy(&environment));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_check_cannot_open_private_directories() {
+    let run = HostRun::create(
+        "environmentPassthrough: [PRIVATE_PATH]\nrequires:\n  check: {argv: [observe]}\n",
+        &[(
+            "observe",
+            "#!/bin/sh\nls -1A \"$PRIVATE_PATH\" > listing && test -e pass\n",
+        )],
+    );
+    let hidden = run.temporary.path().join("private");
+    fs::create_dir_all(hidden.join("sign-in")).unwrap();
+    let environment = resume_environment(&[("PRIVATE_PATH", hidden.to_str().unwrap())])
+        .with_step_view_roots(vec![crate::StepViewRoot::open(&hidden).unwrap()]);
+
+    assert!(!run.healthy(&environment));
+    let listing = run.execution_root.join("listing");
+    assert_eq!(fs::read_to_string(&listing).unwrap(), "");
+    fs::remove_file(&listing).unwrap();
+    fs::write(run.execution_root.join("pass"), "").unwrap();
+    assert!(run.healthy(&environment));
+    assert_eq!(fs::read_to_string(listing).unwrap(), "");
+}
+
 // A check that outlives its bound holds the wait, and its process group is killed, so a
 // process it started does nothing after the bound.
 #[test]

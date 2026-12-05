@@ -145,12 +145,17 @@ fn run_check(
     environment: &EnvironmentSnapshot,
     bound: Duration,
 ) -> Option<ExitStatus> {
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .current_dir(execution_root)
+        .env_clear()
+        .envs(environment.variables());
+    if let Some(view) = environment.step_view() {
+        command = view.worker_command(&command).ok()?;
+    }
     let mut check = ManagedProcessGroup::spawn(
-        Command::new(program)
-            .args(arguments)
-            .current_dir(execution_root)
-            .env_clear()
-            .envs(environment.variables())
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit()),

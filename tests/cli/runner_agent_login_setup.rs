@@ -260,6 +260,14 @@ fn login_directory(runner: &ServedRunner) -> PathBuf {
     runner.fixture.state_directory().join(".runner-agent-login")
 }
 
+fn remove_empty_login_directory(directory: &Path) {
+    if directory.is_dir() {
+        // On hosts with step isolation, serve creates the cover before any sign-in.
+        fs::remove_dir(directory.join("sign-ins")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+}
+
 fn setup_records(runner: &ServedRunner) -> Vec<Value> {
     runner
         .stderr()
@@ -1115,6 +1123,7 @@ fn codex_installation_stays_inside_the_runner_login_directory() {
         let outside = tempfile::tempdir().unwrap();
         let outside_file = outside.path().join("sentinel");
         fs::write(&outside_file, sentinel).unwrap();
+        remove_empty_login_directory(&directory);
         symlink(outside.path(), &directory).unwrap();
 
         cloud.status(vec![codex(1)]);
@@ -1129,6 +1138,7 @@ fn codex_installation_stays_inside_the_runner_login_directory() {
         let cloud = Cloud::new(Vec::new());
         let runner = cloud.serve(None);
         let directory = login_directory(&runner);
+        remove_empty_login_directory(&directory);
         fs::write(&directory, sentinel).unwrap();
 
         cloud.status(vec![codex(1)]);
@@ -1143,7 +1153,7 @@ fn codex_installation_stays_inside_the_runner_login_directory() {
     let directory = login_directory(&runner);
     let home = directory.join("codex");
     for path in [&directory, &home] {
-        fs::create_dir(path).unwrap();
+        fs::create_dir_all(path).unwrap();
         fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
     }
     let auth = home.join("auth.json");
@@ -1165,6 +1175,7 @@ fn a_file_in_place_of_the_runner_login_directory_is_left_when_nothing_is_authori
     let runner = cloud.serve(None);
     let directory = login_directory(&runner);
     let file = b"owned by someone else";
+    remove_empty_login_directory(&directory);
     fs::write(&directory, file).unwrap();
 
     let reply = sync(&runner, 0);

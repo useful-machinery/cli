@@ -56,7 +56,6 @@ repository changes.
 | `exports` | no | Stable names selecting declared outputs. |
 | `outcomes`, `outcome` | no | Declared run outcome names and the `text` output that chooses one; declared together. |
 | `programs`, `exclude`, `requires`, `bindings`, `triggers`, `mirror`, `slack`, `runnerLoss` | no | Root only, except the stage `requires` override below. Program directories, digest excludes, host requirements, integrations and secrets, `{kind, default?}` bindings (including `definition` and `slack.channel`), triggers on Linear issue events, GitHub `push` or definition outcomes, Linear writes, Slack step hooks, and runner loss handling. |
-| `startingWorkspace` | no | Root only. See [Workspace rebuilds](#workspace-rebuilds). |
 
 Identifiers match `^[a-z][A-Za-z0-9]*$` and are at most 64 characters. Step and
 finalizer IDs share a namespace. V1 rejects duplicate or non-string keys, anchors,
@@ -190,9 +189,14 @@ step or handler give `invalid_workflow_structure`.
 
 ### Workspace rebuilds
 
-Continuation tries `rebuild` before replay. Give it `argv` in the root's
-`startingWorkspace` or a `cmd` or `agent` workspace with `type: new`.
+Continuation tries `rebuild` before replay. Give it `argv` in a `cmd` or `agent`
+workspace with `type: new`.
 See [when it runs, bindings and refusals](https://docs.usefulmachinery.com/reference/workflow-v1.md#workspace-rebuilds).
+
+### Workspace checkpoints
+
+Put `checkpoint` beside `rebuild`. It runs before success for the creator and all
+writers, even in receiving children. Bind `workspace.point` as the save key.
 
 ## Provider tokens from credentials
 
@@ -660,8 +664,7 @@ useful workflow validate \
 `workflow validate --json` is authoritative for graph, type, reference, path, policy,
 and static-source validation. It returns one structured result. Accept the definition
 only when the process succeeds and the closed `outcome` is `valid`. Validation does not
-execute commands or agents, inspect credentials, check model access, or contact
-Useful Machinery.
+contact Useful Machinery.
 
 For the complete online contract, use the public
 [authoring guide](https://docs.usefulmachinery.com/agent/workflow-authoring.md),

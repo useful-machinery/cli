@@ -440,16 +440,14 @@ async fn replaying_an_applied_start_effect_runs_the_step_once() {
     let fixture = AssignmentFixture::new(true, Source::Available);
     let mut session = fixture.connect(None).await;
     let start = session.start(&fixture.offer).await;
-    let pid = fixture.step_pid();
+    fixture.step_pid();
+    let first_pid = fs::read_to_string(&fixture.step_pids).unwrap();
     session.socket.send_frame(&start).await;
     session.flush_observations().await;
     fixture.release_step();
     session.finish(&fixture.offer, "succeeded").await;
     let pids = fs::read_to_string(&fixture.step_pids).unwrap();
-    assert_eq!(
-        pids.lines().collect::<Vec<_>>(),
-        [pid.as_raw_nonzero().to_string()]
-    );
+    assert_eq!(pids.lines().collect::<Vec<_>>(), [first_pid.trim()]);
     assert_eq!(
         session
             .observed

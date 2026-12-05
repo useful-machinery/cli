@@ -11,9 +11,13 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::{Mode, fchmod, fstat, fsync, mkdirat};
+use rustix::io::Errno;
+use useful_execution::open_directory_at;
 use zeroize::Zeroizing;
 
 use super::{TOKEN_LIMIT, valid_token};
@@ -236,6 +240,27 @@ pub(crate) fn ensure_private_directory(path: &Path) -> io::Result<()> {
         Some(parent) if created => sync_directory_io(parent),
         _ => Ok(()),
     }
+}
+
+/// Creates or opens a private directory below an already opened parent.
+pub(super) fn ensure_private_directory_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let created = match mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let directory = open_directory_at(parent, name)?;
+    let metadata = fstat(&directory)?;
+    if metadata.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if Mode::from_raw_mode(metadata.st_mode) != Mode::RWXU {
+        fchmod(&directory, Mode::RWXU)?;
+    }
+    if created {
+        fsync(parent)?;
+    }
+    Ok(directory)
 }
 
 /// Replaces the file at `path` in the runner's directory with `bytes`, mode

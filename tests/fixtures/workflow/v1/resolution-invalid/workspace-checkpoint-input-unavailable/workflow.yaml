@@ -1,0 +1,17 @@
+schemaVersion: 1
+steps:
+  build:
+    kind: cmd
+    command: {argv: ["true"]}
+    workspace:
+      type: new
+      checkpoint:
+        argv: ["restore"]
+        inputs:
+          value: {ref: outputs.later.value}
+  later:
+    kind: cmd
+    dependsOn: [build]
+    command: {argv: ["true"]}
+    outputs:
+      value: {kind: text, from: path, path: value.txt}

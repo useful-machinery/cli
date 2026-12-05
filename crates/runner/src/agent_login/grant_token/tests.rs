@@ -98,9 +98,11 @@ impl Fixture {
             recorder,
         );
         let dependencies = if sign_ins {
-            dependencies.with_sign_ins(Some(crate::agent_login::sign_in::fake_sign_in_program(
-                &state,
-            )))
+            dependencies
+                .with_sign_ins(Some(crate::agent_login::sign_in::fake_sign_in_program(
+                    &state,
+                )))
+                .unwrap()
         } else {
             dependencies
         };

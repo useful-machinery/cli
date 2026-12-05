@@ -11,7 +11,8 @@ use useful_support::{is_diagnostic_slug, valid_typed_id, valid_url_safe_name};
 
 use super::document::FailurePolicy;
 use super::evidence::{
-    FailureCode, FailureDetail, NodeDetail, NonExecutionCode, PrimaryIssueDetail, PrimaryIssueState,
+    FailureCode, FailureDetail, FailurePhase, NodeDetail, NonExecutionCode, PrimaryIssueDetail,
+    PrimaryIssueState,
 };
 use super::force_abort_evidence::{
     finalization_cancellation_matches_force_phase, finalization_node_cancellation_matches,
@@ -573,27 +574,24 @@ pub(super) fn validate_continuation_record(record: &ContinuationRecordV1) -> boo
         let stage = entry.stage();
         let step = entry.step();
         let (creator, replayed) = match stage {
-            Some(stage) if step.is_some_and(is_identifier) => (
-                Some(stage),
-                record.reexecuted_steps.iter().any(|id| id == stage),
-            ),
-            Some(_) => return false,
-            None => (
-                step,
-                step.is_some_and(|step| record.rebuilt_workspaces.iter().any(|id| id == step)),
-            ),
+            Some(stage) => (stage, record.reexecuted_steps.iter().any(|id| id == stage)),
+            None => (step, record.rebuilt_workspaces.iter().any(|id| id == step)),
         };
-        rebuild_steps.insert((stage, step))
+        is_identifier(step)
+            && rebuild_steps.insert((stage, step))
+            && entry
+                .point
+                .as_ref()
+                .is_none_or(|point| is_lowercase_hex(point, 64))
             && match entry.outcome() {
                 ContinuationWorkspaceRebuildOutcomeV1::Rebuilt => {
-                    creator
-                        .is_none_or(|creator| record.inherited_step_ids().any(|id| id == creator))
+                    record.inherited_step_ids().any(|id| id == creator)
                         && !replayed
                         && entry.failure.is_none()
                         && entry.diagnostic.is_none()
                 }
                 ContinuationWorkspaceRebuildOutcomeV1::Replayed => {
-                    (creator.is_none() || replayed)
+                    replayed
                         && entry.failure.is_some()
                         && entry
                             .diagnostic
@@ -1328,26 +1326,23 @@ fn validate_step_recovery(
     maximum_stream_bytes: u64,
     replayed_failure: bool,
 ) -> Result<(), ResultMetadataError> {
-    // A step with recovery is classified exactly when its recovery ended `infrastructure`;
-    // a `cmd` step with none only by its exit status. Only a failed ordinary step is
-    // classified.
+    let classified = step.failure_class.is_some();
+    let checkpoint_exit = checkpoint_exit_status_classifiable(step.detail.as_ref());
     let classification_admitted = match step.recovery.as_ref() {
         Some(recovery) => {
-            step.failure_class.is_some()
-                == matches!(
-                    recovery.termination,
-                    RecoveryTerminationV1::Infrastructure { .. }
-                )
+            recovery_classification_valid(&recovery.termination, classified, checkpoint_exit)
         }
         None => {
-            step.failure_class.is_none()
+            !classified
+                || checkpoint_exit
                 || replayed_failure
                 || (step.kind == "cmd" && exit_status_classifies(step))
         }
     };
     if !classification_admitted
-        || (step.failure_class.is_some()
-            && (step.state != WorkflowStepStateV1::Failed || step.role != WorkflowNodeRoleV1::Step))
+        || (classified
+            && (step.state != WorkflowStepStateV1::Failed
+                || (step.role != WorkflowNodeRoleV1::Step && !checkpoint_exit)))
     {
         return Err(ResultMetadataError);
     }
@@ -1533,9 +1528,25 @@ fn validate_step_recovery(
                     .last()
                     .and_then(|round| failure_detail_from_recovery(&round.failed_execution.failure))
     };
+    let checkpoint_failed = matches!(
+        step.detail.as_ref(),
+        Some(NodeDetail::Failed(detail)) if detail.phase == FailurePhase::Checkpoint
+    );
+    if checkpoint_failed
+        != matches!(
+            recovery.termination,
+            RecoveryTerminationV1::CheckpointFailed { .. }
+        )
+    {
+        return Err(ResultMetadataError);
+    }
     match &recovery.termination {
         RecoveryTerminationV1::Recovered { execution_number }
             if step.state == WorkflowStepStateV1::Succeeded
+                && *execution_number == last_round.saturating_add(1)
+                && maximum_target == *execution_number => {}
+        RecoveryTerminationV1::CheckpointFailed { execution_number }
+            if step.state == WorkflowStepStateV1::Failed
                 && *execution_number == last_round.saturating_add(1)
                 && maximum_target == *execution_number => {}
         RecoveryTerminationV1::Exhausted { execution_number }
@@ -1610,12 +1621,36 @@ fn exit_status_classifies(step: &WorkflowStepV1) -> bool {
     terminal_failure_detail(step).is_some_and(|detail| exit_status_classifiable(&detail))
 }
 
+pub(super) fn recovery_classification_valid(
+    termination: &RecoveryTerminationV1,
+    classified: bool,
+    checkpoint_exit: bool,
+) -> bool {
+    match termination {
+        RecoveryTerminationV1::Infrastructure { .. } => classified,
+        RecoveryTerminationV1::CheckpointFailed { .. } => !classified || checkpoint_exit,
+        _ => !classified,
+    }
+}
+
 pub(super) fn exit_status_classifiable(detail: &FailureDetail) -> bool {
-    detail.phase == super::evidence::FailurePhase::Execution
-        && detail.code == super::evidence::FailureCode::CommandExit
-        && detail
-            .exit_code
-            .is_some_and(|code| (1..=255).contains(&code))
+    detail.phase == FailurePhase::Execution
+        && detail.code == FailureCode::CommandExit
+        && has_classifiable_exit_status(detail)
+}
+
+pub(super) fn checkpoint_exit_status_classifiable(detail: Option<&NodeDetail>) -> bool {
+    matches!(
+        detail,
+        Some(NodeDetail::Failed(detail))
+            if detail.phase == FailurePhase::Checkpoint && has_classifiable_exit_status(detail)
+    )
+}
+
+fn has_classifiable_exit_status(detail: &FailureDetail) -> bool {
+    detail
+        .exit_code
+        .is_some_and(|code| (1..=255).contains(&code))
 }
 
 fn terminal_failure_detail(step: &WorkflowStepV1) -> Option<FailureDetail> {
@@ -1811,6 +1846,7 @@ fn simple_failure_phase(code: FailureCodeV1, phase: FailurePhaseV1) -> bool {
             phase == FailurePhaseV1::OutputCapture
         }
         FailureCodeV1::CommandExit
+        | FailureCodeV1::WorkspaceCheckpointFailed
         | FailureCodeV1::InputInvalidName
         | FailureCodeV1::InputValueCountLimit
         | FailureCodeV1::InputValueSizeLimit

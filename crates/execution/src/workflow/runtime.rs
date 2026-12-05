@@ -11,6 +11,7 @@ use super::condition::{
     self, ConditionDispositions, ConditionEvaluation, ConditionValues, ResolvedPredicate,
     TerminalDisposition,
 };
+use super::continuation::{workspace_checkpoint_creator, wrote_workspace};
 use super::document::{
     FailurePolicy, FinalizationTrigger, IntegrationProvider, WaitKind, WaitRule, WaitRunner,
 };
@@ -27,14 +28,15 @@ use super::finalization_context::{
 use super::step_runtime::StepFailureKind;
 use super::validated::{
     ChosenSources, FirstOfBinding, FirstOfChoice, OutputSources, ResolvedDirectPrerequisite,
-    ResolvedOutputSource, ResolvedValueSource, Scheduling, SourceEnd, ValidatedEdgeTarget,
-    ValidatedFinalizer, ValidatedHarness, ValidatedMessageSource, ValidatedRecoveryHandler,
-    ValidatedStep, ValidatedStepRecovery, ValidatedWorkflow, WorkflowNode, WorkflowNodeRole,
-    choose_first_of,
+    ResolvedOutputSource, ResolvedValueSource, Scheduling, SourceEnd, StepWorkspace,
+    ValidatedEdgeTarget, ValidatedHarness, ValidatedMessageSource, ValidatedRecoveryHandler,
+    ValidatedStep, ValidatedStepRecovery, ValidatedWorkflow, ValidatedWorkspaceRebuild,
+    WorkflowNode, WorkflowNodeRole, choose_first_of,
 };
 use super::validation::CHILD_OUTCOME_OUTPUT;
 use super::value::CapturedValue;
 use super::wait::CredentialWaitReason;
+use super::workspace_point;
 
 pub(crate) trait ConditionOutput {
     fn same_value(&self, other: &Self) -> bool;
@@ -166,7 +168,7 @@ impl TransitionSequence {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ActionId {
     // Kept as the serialized scalar while allocation is no longer restricted to
-    // transition identities. Force-containment actions use the disjoint high range.
+    // transition identities. Force-containment and checkpoint actions use disjoint high ranges.
     pub transition_sequence: TransitionSequence,
 }
 
@@ -183,6 +185,14 @@ impl ActionId {
         Self {
             transition_sequence: TransitionSequence((1_u64 << 63) | (operation << 32) | index),
         }
+    }
+
+    fn for_checkpoint(capture_sequence: TransitionSequence) -> Self {
+        Self::for_transition(TransitionSequence((1_u64 << 62) | capture_sequence.get()))
+    }
+
+    pub(crate) const fn is_workspace_checkpoint(self) -> bool {
+        self.transition_sequence.get() >> 62 == 1
     }
 
     fn is_force_abort(self) -> bool {
@@ -373,6 +383,9 @@ pub(crate) enum RecoveryTerminalDisposition {
         execution_number: TargetExecutionNumber,
     },
     Exhausted {
+        execution_number: TargetExecutionNumber,
+    },
+    CheckpointFailed {
         execution_number: TargetExecutionNumber,
     },
     GaveUp {
@@ -938,6 +951,7 @@ impl StepStateKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StepRuntimeState<Cause, Output> {
     pub(crate) state: StepState<Output>,
+    pub(crate) checkpoint_outputs: Option<OutputSet<Output>>,
     pub(crate) current_action: Option<ActionId>,
     pub(crate) target_execution: Option<TargetExecutionNumber>,
     // Output capture replaces current_action, so retain the target's original invocation identity.
@@ -988,6 +1002,8 @@ struct RuntimeStep {
     first_of: BTreeMap<FirstOfBinding, Vec<ResolvedOutputSource>>,
     declared_outputs: BTreeSet<String>,
     recovery: Option<RuntimeRecovery>,
+    workspace_checkpoint: Option<StepWorkspace>,
+    checkpoint_requires_handler: bool,
     /// An ordinary `cmd` step's `infrastructureExitCodes`; empty for every other step
     /// and every finalizer.
     infrastructure_exit_codes: Arc<[u8]>,
@@ -1076,6 +1092,7 @@ fn edge_target_text(target: &ValidatedEdgeTarget) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RuntimeDefinition {
     steps: BTreeMap<String, RuntimeStep>,
+    workspace_checkpoints: BTreeMap<String, Arc<ValidatedWorkspaceRebuild>>,
     ordinary_ids: BTreeSet<String>,
     finalizer_ids: BTreeSet<String>,
     finalizer_presentation_order: Vec<String>,
@@ -1101,6 +1118,30 @@ impl RuntimeDefinition {
             admitted.capacity().maximum_transitions,
             admitted.capacity().execution_contract,
         );
+        let workflow = &admitted.workflow().definition;
+        if matches!(workflow.scheduling, Scheduling::Dataflow)
+            && admitted.starting_checkpoint().is_some()
+        {
+            for (id, node) in workflow.steps.iter().chain(
+                workflow
+                    .finalizers
+                    .iter()
+                    .map(|(id, finalizer)| (id, &finalizer.body)),
+            ) {
+                let Some(step) = definition.steps.get_mut(id) else {
+                    continue;
+                };
+                let may_run_handler = step
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.handler_kind.is_some());
+                if node.common().workspace == StepWorkspace::Starting
+                    && wrote_workspace(node, may_run_handler)
+                {
+                    step.workspace_checkpoint = Some(StepWorkspace::Starting);
+                }
+            }
+        }
         definition.text_inputs = admitted
             .inputs()
             .values()
@@ -1145,19 +1186,27 @@ impl RuntimeDefinition {
                         step,
                         workflow.recoveries.get(id).and_then(Option::as_ref),
                         BTreeSet::new(),
+                        workflow,
                     ),
                 )
             })
-            .chain(
-                workflow
-                    .finalizers
-                    .iter()
-                    .map(|(id, finalizer)| (id.clone(), runtime_finalizer(finalizer))),
-            )
+            .chain(workflow.finalizers.iter().map(|(id, finalizer)| {
+                (
+                    id.clone(),
+                    runtime_step(
+                        WorkflowNodeRole::Finalizer,
+                        &finalizer.body,
+                        None,
+                        finalizer.when.clone(),
+                        workflow,
+                    ),
+                )
+            }))
             .collect();
         let exports = workflow.exports.clone();
         Self {
             steps,
+            workspace_checkpoints: workflow.workspace_checkpoints.clone(),
             ordinary_ids,
             finalizer_ids,
             finalizer_presentation_order: workflow.finalizer_presentation_order.clone(),
@@ -1194,22 +1243,30 @@ impl RuntimeStep {
     }
 }
 
-fn runtime_finalizer(finalizer: &ValidatedFinalizer) -> RuntimeStep {
-    runtime_step(
-        WorkflowNodeRole::Finalizer,
-        &finalizer.body,
-        None,
-        finalizer.when.clone(),
-    )
-}
-
 fn runtime_step(
     role: WorkflowNodeRole,
     step: &ValidatedStep,
     recovery: Option<&ValidatedStepRecovery>,
     when: BTreeSet<FinalizationTrigger>,
+    workflow: &ValidatedWorkflow,
 ) -> RuntimeStep {
     let common = step.common();
+    let writes_workspace = wrote_workspace(step, false);
+    let mut workspace_checkpoint = workspace_checkpoint_creator(
+        workflow,
+        step,
+        recovery.is_some_and(|recovery| recovery.handler.is_some()),
+    )
+    .map(|_| common.workspace.clone());
+    if role == WorkflowNodeRole::Finalizer
+        && matches!(workflow.scheduling, Scheduling::Edges { .. })
+        && common.workspace == StepWorkspace::Starting
+        && writes_workspace
+    {
+        // The walk determines the workspace's declaration at completion. All writers
+        // of the walk's workspace use the same occupancy key.
+        workspace_checkpoint = Some(StepWorkspace::Starting);
+    }
     RuntimeStep {
         role,
         is_agent: matches!(step, ValidatedStep::Agent(_)),
@@ -1265,6 +1322,7 @@ fn runtime_step(
                         )),
                         // A `firstOf` is kept in `first_of`, its value keyed when chosen.
                         ResolvedValueSource::Input(_)
+                        | ResolvedValueSource::WorkspacePoint
                         | ResolvedValueSource::Wait(_)
                         | ResolvedValueSource::ControlsAnswers
                         | ResolvedValueSource::Item { .. }
@@ -1287,6 +1345,8 @@ fn runtime_step(
                 .as_ref()
                 .map(RecoveryHandlerKind::from_validated),
         }),
+        workspace_checkpoint,
+        checkpoint_requires_handler: !writes_workspace,
         infrastructure_exit_codes: match step {
             ValidatedStep::Command(command) => {
                 command.infrastructure_exit_codes.iter().copied().collect()
@@ -1505,6 +1565,15 @@ pub(crate) enum Occurrence<Provisional, Cause, Output, Deadline> {
         action: ActionId,
         cause: Cause,
     },
+    WorkspaceCheckpointCompleted {
+        step: String,
+        action: ActionId,
+    },
+    WorkspaceCheckpointFailed {
+        step: String,
+        action: ActionId,
+        cause: Cause,
+    },
     RecoveryHandlerStarted {
         step: String,
         round: RecoveryRoundNumber,
@@ -1653,6 +1722,12 @@ pub(crate) enum Action<Provisional, Cause, Output, Deadline> {
     CaptureOutputs {
         step: String,
         provisional: Provisional,
+    },
+    RunCheckpoint {
+        step: String,
+        workspace: StepWorkspace,
+        point: Option<String>,
+        inputs: BTreeMap<String, ActionInput<Output>>,
     },
     ReleaseStepResources {
         provisional: Provisional,
@@ -1838,6 +1913,7 @@ where
                         outputs: seed.outputs.clone(),
                     }),
                     current_action: None,
+                    checkpoint_outputs: None,
                     target_execution: None,
                     target_invocation: None,
                     active_invocation: None,
@@ -2092,20 +2168,11 @@ where
                     id: ActionId::for_transition(sequence),
                     action: Action::ReleaseStepResources { provisional },
                 });
-                mark_recovered(reduction, &step);
-                transition_step(
-                    reduction,
-                    &step,
-                    StepState::Succeeded {
-                        outputs: BTreeMap::new(),
-                    },
-                    None,
-                );
-                clear_active_invocation(&mut reduction.state, &step);
                 if let Some(release_resources) = release_resources {
                     // Resource release must precede any dependent starts appended by stabilize.
                     reduction.actions.push(release_resources);
                 }
+                finish_captured_outputs(reduction, &step, sequence, BTreeMap::new());
             }
         }
         Occurrence::StepExecutionFailed {
@@ -2136,9 +2203,7 @@ where
             {
                 return false;
             }
-            mark_recovered(reduction, &step);
-            transition_step(reduction, &step, StepState::Succeeded { outputs }, None);
-            clear_active_invocation(&mut reduction.state, &step);
+            finish_captured_outputs(reduction, &step, action.transition_sequence, outputs);
         }
         Occurrence::OutputCaptureFailed {
             step,
@@ -2153,6 +2218,32 @@ where
                 FailurePhase::OutputCapture,
                 cause,
             );
+        }
+        Occurrence::WorkspaceCheckpointCompleted { step, action } => {
+            if !step_accepts(
+                &reduction.state,
+                &step,
+                StepStateKind::CapturingOutputs,
+                action,
+            ) {
+                return false;
+            }
+            let Some(outputs) = reduction
+                .state
+                .steps
+                .get_mut(&step)
+                .and_then(|runtime| runtime.checkpoint_outputs.take())
+            else {
+                return false;
+            };
+            succeed_step(reduction, &step, outputs);
+        }
+        Occurrence::WorkspaceCheckpointFailed {
+            step,
+            action,
+            cause,
+        } => {
+            return settle_checkpoint_failure(reduction, step, action, cause);
         }
         Occurrence::RecoveryHandlerStarted {
             step,
@@ -3691,6 +3782,130 @@ fn settle_latest_target_failure<Provisional, Cause, Output, Deadline>(
     settle_target_failure(reduction, step, definition, failure.detail);
 }
 
+fn finish_captured_outputs<Provisional, Cause, Output, Deadline>(
+    reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
+    step: &str,
+    capture_sequence: TransitionSequence,
+    outputs: OutputSet<Output>,
+) where
+    Cause: Clone,
+    Output: Clone,
+    Deadline: Clone,
+{
+    let state = &mut reduction.state;
+    let checkpoint = state.definition.steps.get(step).and_then(|definition| {
+        let workspace = definition.workspace_checkpoint.as_ref()?;
+        let runtime = state.steps.get(step)?;
+        if definition.checkpoint_requires_handler
+            && !runtime
+                .recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.rounds.iter().any(|round| round.handler.is_some()))
+        {
+            return None;
+        }
+        Some((definition.role, workspace))
+    });
+    let Some((role, workspace)) = checkpoint else {
+        succeed_step(reduction, step, outputs);
+        return;
+    };
+    let inputs = match workspace {
+        StepWorkspace::Established { by } => state.definition.workspace_checkpoints.get(by),
+        StepWorkspace::Starting => None,
+    }
+    .into_iter()
+    .flat_map(|checkpoint| &checkpoint.inputs)
+    .filter_map(|(name, reference)| {
+        let value = match &reference.source {
+            ResolvedValueSource::WorkspacePoint => return None,
+            ResolvedValueSource::Input(_) => ActionInput::WorkflowInput,
+            ResolvedValueSource::Output(source) if source.node.id == step => outputs
+                .get(&source.output)
+                .cloned()
+                .map_or(ActionInput::Unavailable, ActionInput::Output),
+            ResolvedValueSource::Output(source) => output_action_input(state, source),
+            _ => ActionInput::Unavailable,
+        };
+        Some((name.clone(), value))
+    })
+    .collect();
+    let point = state.finalization_identity.as_ref().map(|(run, attempt)| {
+        let role = match role {
+            WorkflowNodeRole::Step => "step",
+            WorkflowNodeRole::Finalizer => "finalizer",
+        };
+        workspace_point(run, attempt, role, step)
+    });
+    let action = Action::RunCheckpoint {
+        step: step.to_owned(),
+        workspace: workspace.clone(),
+        point,
+        inputs,
+    };
+    let id = ActionId::for_checkpoint(capture_sequence);
+    if let Some(runtime) = state.steps.get_mut(step) {
+        runtime.checkpoint_outputs = Some(outputs);
+        runtime.current_action = Some(id);
+    }
+    reduction.actions.push(RequestedAction { id, action });
+}
+
+fn succeed_step<Provisional, Cause, Output, Deadline>(
+    reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
+    step: &str,
+    outputs: OutputSet<Output>,
+) where
+    Cause: Clone,
+    Deadline: Clone,
+{
+    mark_recovered(reduction, step);
+    transition_step(reduction, step, StepState::Succeeded { outputs }, None);
+    clear_active_invocation(&mut reduction.state, step);
+}
+
+fn settle_checkpoint_failure<Provisional, Cause, Output, Deadline>(
+    reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
+    step: String,
+    action: ActionId,
+    cause: Cause,
+) -> bool
+where
+    Cause: Clone + NodeFailureSource,
+    Deadline: Clone,
+{
+    let state = &mut reduction.state;
+    if !step_accepts(state, &step, StepStateKind::CapturingOutputs, action) {
+        return false;
+    }
+    let Some(definition) = state.definition.steps.get(&step).cloned() else {
+        return false;
+    };
+    let Ok(detail) = cause.node_failure_detail(FailurePhase::Checkpoint) else {
+        return false;
+    };
+    let Some(runtime) = state
+        .steps
+        .get_mut(&step)
+        .filter(|runtime| runtime.checkpoint_outputs.is_some())
+    else {
+        return false;
+    };
+    runtime.failure_kind = Some(cause.failure_kind());
+    runtime.failure_class = cause
+        .workspace_checkpoint_infrastructure_failure()
+        .then_some(FailureClass::Infrastructure);
+    if let Some(execution_number) = activated_recovery_execution(state, &step) {
+        set_recovery_disposition(
+            state,
+            &step,
+            RecoveryTerminalDisposition::CheckpointFailed { execution_number },
+        );
+    }
+    settle_target_failure(reduction, step, definition, detail);
+    true
+}
+
 fn settle_target_failure<Provisional, Cause, Output, Deadline>(
     reduction: &mut Reduction<Provisional, Cause, Output, Deadline>,
     step: String,
@@ -4172,7 +4387,8 @@ fn condition_sources_available<Cause, Output, Deadline>(
             }
             ResolvedValueSource::FinalizationContext => state.finalization.is_some(),
             // A condition never reads a control value or a first-of.
-            ResolvedValueSource::Wait(_)
+            ResolvedValueSource::WorkspacePoint
+            | ResolvedValueSource::Wait(_)
             | ResolvedValueSource::ControlsAnswers
             | ResolvedValueSource::Item { .. }
             | ResolvedValueSource::FirstOf(_) => false,
@@ -4209,7 +4425,8 @@ where
                     values.insert_json_value(canonical.as_str(), context);
                 }
             }
-            ResolvedValueSource::Wait(_)
+            ResolvedValueSource::WorkspacePoint
+            | ResolvedValueSource::Wait(_)
             | ResolvedValueSource::ControlsAnswers
             | ResolvedValueSource::Item { .. }
             | ResolvedValueSource::FirstOf(_) => {}
@@ -4778,12 +4995,23 @@ fn select_ready_nodes<Provisional, Cause, Output, Deadline>(
     if !gate_open {
         return;
     }
-    let active = reduction
-        .state
-        .steps
-        .values()
-        .filter(|step| step.state.is_active())
-        .count();
+    let mut active = 0;
+    let mut occupied_workspaces = BTreeSet::new();
+    for (id, step) in &reduction.state.steps {
+        if !step.state.is_active() {
+            continue;
+        }
+        active += 1;
+        if let Some(workspace) = reduction
+            .state
+            .definition
+            .steps
+            .get(id)
+            .and_then(|definition| definition.workspace_checkpoint.as_ref())
+        {
+            occupied_workspaces.insert(workspace);
+        }
+    }
     let available_slots = reduction
         .state
         .definition
@@ -4805,12 +5033,18 @@ fn select_ready_nodes<Provisional, Cause, Output, Deadline>(
                         && unavailable_references(&reduction.state, definition).is_empty()
                 }
             };
-            ready.then(|| {
-                (
-                    id.clone(),
-                    resolved_action_inputs(&reduction.state, definition),
-                )
-            })
+            if !ready
+                || definition
+                    .workspace_checkpoint
+                    .as_ref()
+                    .is_some_and(|workspace| !occupied_workspaces.insert(workspace))
+            {
+                return None;
+            }
+            Some((
+                id.clone(),
+                resolved_action_inputs(&reduction.state, definition),
+            ))
         })
         .take(available_slots)
         .collect::<Vec<_>>();
@@ -4887,7 +5121,8 @@ where
                 ResolvedValueSource::Input(_) => ActionInput::WorkflowInput,
                 // The child-run driver resolves the control values and each fan-out
                 // element's `item` values itself.
-                ResolvedValueSource::Wait(_)
+                ResolvedValueSource::WorkspacePoint
+                | ResolvedValueSource::Wait(_)
                 | ResolvedValueSource::ControlsAnswers
                 | ResolvedValueSource::Item { .. } => ActionInput::Unavailable,
                 // A step's `firstOf`s are kept apart from its single sources.
@@ -5939,6 +6174,9 @@ fn transition_step<Provisional, Cause, Output, Deadline>(
         let to_kind = to.kind();
         runtime.state = to;
         runtime.current_action = current_action;
+        if to_kind != StepStateKind::CapturingOutputs {
+            runtime.checkpoint_outputs = None;
+        }
         // Only a step that captures its outputs or has succeeded keeps a failed
         // child.
         if !matches!(

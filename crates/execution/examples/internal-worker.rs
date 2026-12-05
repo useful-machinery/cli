@@ -3,6 +3,9 @@ use std::process::ExitCode;
 use useful_execution::ExecutionOutcome;
 
 fn main() -> ExitCode {
+    if useful_execution::step_view_worker_requested() {
+        useful_execution::run_step_view_worker();
+    }
     let outcome = if useful_execution::child_guard_worker_requested() {
         useful_execution::run_child_guard_worker()
     } else if useful_execution::result_validation_worker_requested() {

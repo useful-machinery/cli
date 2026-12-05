@@ -15,8 +15,8 @@ use super::input::{
 };
 use super::publication::{FailureCauseV1, FailureCodeV1, FailureDiagnosticV1, start_failure_cause};
 use super::step_runtime::{
-    CommandLaunchCause, PreparedCommand, StepStartFailure, classify_launch_failure,
-    prepare_command, resolve_step_working_directory,
+    CommandLaunchCause, CommandLaunchFailure, PreparedCommand, StepStartFailure,
+    classify_launch_failure, prepare_command, resolve_step_working_directory,
 };
 use super::validated::ValidatedWorkspaceRebuild;
 use super::wait::CredentialWaitReason;
@@ -107,34 +107,6 @@ pub(super) fn run_workspace_rebuild(
     outcome
 }
 
-/// Runs in the admitted execution root as it stands. The caller holds the run's
-/// controls lock, as for a named workspace rebuild.
-pub(super) fn run_starting_workspace_rebuild(
-    admitted: &AdmittedWorkflow,
-    rebuild: &ValidatedWorkspaceRebuild,
-    values: &BTreeMap<String, InputValue<'_>>,
-    private_directory: &Path,
-    interrupted: impl Fn() -> bool,
-) -> WorkspaceRebuildOutcome {
-    let cwd = match admitted
-        .execution()
-        .root_identity()
-        .select_working_directory(None)
-    {
-        Ok(cwd) => cwd,
-        Err(failure) => return start_failure(StepStartFailure::WorkingDirectory(failure.into())),
-    };
-    execute_rebuild(
-        admitted,
-        cwd,
-        admitted.starting_workspace_rebuild_environment(),
-        rebuild,
-        values,
-        private_directory,
-        interrupted,
-    )
-}
-
 fn execute_rebuild(
     admitted: &AdmittedWorkflow,
     cwd: AdmittedWorkingDirectory,
@@ -180,7 +152,7 @@ fn execute_rebuild(
     };
 
     let mut command = match prepare_command(&rebuild.argv, cwd, environment)
-        .and_then(PreparedCommand::into_command)
+        .and_then(PreparedCommand::into_unguarded_command)
     {
         Ok(command) => command,
         Err(failure) => return start_failure(failure),
@@ -273,6 +245,13 @@ fn exit_outcome(
 
 fn start_failure(failure: StepStartFailure) -> WorkspaceRebuildOutcome {
     let diagnostic = match &failure {
+        StepStartFailure::CommandLaunch(CommandLaunchFailure::Other(refusal)) => {
+            Some(FailureDiagnosticV1 {
+                launch_failure: Some(refusal.cause.slug().to_owned()),
+                os_error: refusal.os_error,
+                ..FailureDiagnosticV1::default()
+            })
+        }
         StepStartFailure::CredentialUnavailable { provider } => Some(FailureDiagnosticV1 {
             credential_provider: Some(provider.as_str().to_owned()),
             credential_cause: Some(CREDENTIAL_CAUSE_NO_MEMBER.to_owned()),

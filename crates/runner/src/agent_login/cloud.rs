@@ -5,8 +5,9 @@
 //! a grant token of, the names of every row of Cloud's
 //! provider table and the token of one of them, which name
 //! both; and its report of where an assignment's credentials
-//! come from and whether a provider refused or limited a key it issued,
-//! which name both too. Each is a POST on the
+//! come from and whether a provider refused or limited a key it issued, and
+//! its question whether the assignment's run acts as a member, which name
+//! both too. Each is a POST on the
 //! HTTP base of the runner's endpoint, authenticated by the enrolled runner
 //! credential.
 
@@ -37,6 +38,7 @@ const TOKEN_FAILURE_PATH: &str = "/v1/runner/credentials/token-failure";
 const HOST_DECLARATIONS_PATH: &str = "/v1/runner/credentials/host-declarations";
 const SIGN_INS_PATH: &str = "/v1/runner/credentials/sign-ins";
 const ASSIGNMENT_SIGN_IN_PATH: &str = "/v1/runner/credentials/sign-in";
+const RUN_ACTOR_PATH: &str = "/v1/runner/credentials/run-actor";
 /// Cloud accepts no larger material for any provider.
 const MAXIMUM_MATERIAL_BYTES: usize = 32 * 1024;
 /// Cloud lists no more providers for an assignment.
@@ -116,6 +118,15 @@ pub(crate) trait AgentLoginCloud: Send + Sync {
     ) -> Result<AssignmentSignInAnswer, CloudFailure> {
         Ok(AssignmentSignInAnswer::NotSignedIn)
     }
+
+    /// Whether the run acts as a member, as answered for the boot holding this assignment.
+    fn assignment_has_member(
+        &self,
+        _boot_id: &str,
+        _assignment_id: &str,
+    ) -> Result<bool, CloudFailure> {
+        Err(CloudFailure::Status(404))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +178,34 @@ enum SignInRefusalReason {
     NoMember,
     Unauthorized,
     NotSignedIn,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunActorRequest<'a> {
+    schema_version: u32,
+    boot_id: &'a str,
+    assignment_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunActorAnswer {
+    schema_version: u32,
+    member: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunActorRefusal {
+    schema_version: u32,
+    reason: RunActorRefusalReason,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RunActorRefusalReason {
+    AssignmentNotCurrent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1535,6 +1574,45 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
                         Ok(AssignmentSignInAnswer::NotSignedIn)
                     }
                 }
+            }
+            status => Err(CloudFailure::Status(status.as_u16())),
+        }
+    }
+
+    fn assignment_has_member(
+        &self,
+        boot_id: &str,
+        assignment_id: &str,
+    ) -> Result<bool, CloudFailure> {
+        let request = RunActorRequest {
+            schema_version: 1,
+            boot_id,
+            assignment_id,
+        };
+        let response = self.post(
+            RUN_ACTOR_PATH,
+            &request,
+            &[StatusCode::OK, StatusCode::CONFLICT],
+        )?;
+        match response.status {
+            StatusCode::OK => {
+                let answer: RunActorAnswer = serde_json::from_slice(&response.body)
+                    .map_err(|_| CloudFailure::InvalidResponse)?;
+                if answer.schema_version != 1 {
+                    return Err(CloudFailure::InvalidResponse);
+                }
+                Ok(answer.member)
+            }
+            StatusCode::CONFLICT => {
+                let RunActorRefusal {
+                    schema_version,
+                    reason: RunActorRefusalReason::AssignmentNotCurrent,
+                } = serde_json::from_slice(&response.body)
+                    .map_err(|_| CloudFailure::InvalidResponse)?;
+                if schema_version != 1 {
+                    return Err(CloudFailure::InvalidResponse);
+                }
+                Err(CloudFailure::Status(409))
             }
             status => Err(CloudFailure::Status(status.as_u16())),
         }

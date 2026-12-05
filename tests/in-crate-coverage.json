@@ -879,6 +879,15 @@
       "uncovered": "Injected staging, executor and race faults and the staging half of execution-root binding stay in process. The step fence's kernel lock also stays in process."
     },
     {
+      "path": "crates/execution/src/workflow/step_view",
+      "area": "engine",
+      "status": "settled",
+      "coveredBy": [
+        "tests/cli/runner_tree_credentials.rs"
+      ],
+      "uncovered": "UID and GID mappings, dropped capabilities, signal and wait status propagation, launch errno, and the namespace probe are covered by the in-crate worker tests."
+    },
+    {
       "path": "crates/execution/src/workflow/subject_index",
       "area": "engine",
       "status": "settled",

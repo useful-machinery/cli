@@ -284,14 +284,18 @@ impl SetupDependencies {
         }
     }
 
-    pub(crate) fn with_sign_ins(mut self, program: Option<SignInProgram>) -> Self {
-        self.sign_ins = Some(SignIns::new(
+    pub(crate) fn with_sign_ins(mut self, program: Option<SignInProgram>) -> io::Result<Self> {
+        self.sign_ins = Some(SignIns::open(
             tokio::runtime::Handle::current(),
-            self.directory.clone(),
+            &self.directory,
             program,
             Arc::clone(&self.recorder),
-        ));
-        self
+        )?);
+        Ok(self)
+    }
+
+    pub(crate) fn sign_in_view_root(&self) -> Option<useful_execution::StepViewRoot> {
+        self.sign_ins.as_ref().map(SignIns::step_view_root)
     }
 
     /// The same setup, going by the mode `cell` holds rather than by a cell
@@ -427,6 +431,16 @@ impl AgentLoginSetup {
         self.dependencies
             .cloud
             .assignment_sign_in(boot_id, assignment_id)
+    }
+
+    pub(super) fn assignment_has_member(
+        &self,
+        boot_id: &str,
+        assignment_id: &str,
+    ) -> Result<bool, CloudFailure> {
+        self.dependencies
+            .cloud
+            .assignment_has_member(boot_id, assignment_id)
     }
 
     pub(super) fn hold_sign_in(

@@ -1,15 +1,67 @@
 use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
+use rustix::process::Pid;
 use watchdog::{FIXTURE_WAIT_BASE, host_scaled_duration, host_scaled_recv};
 
 pub mod mcp;
 pub mod screen;
 pub mod watchdog;
+
+/// Finds processes whose namespace PID and exact argument or environment value match a step witness.
+#[cfg(target_os = "linux")]
+pub fn step_host_pid_candidates(pid: Pid, witness: &Path) -> std::io::Result<Vec<Pid>> {
+    use std::fs;
+
+    let own_status = fs::read_to_string("/proc/self/status")?;
+    if !own_status.lines().any(|line| line.starts_with("NSpid:")) {
+        return Ok(vec![pid]);
+    }
+
+    let token = witness.as_os_str().as_encoded_bytes();
+    let matches = fs::read_dir("/proc")?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let host_pid = Pid::from_raw(entry.file_name().to_str()?.parse().ok()?)?;
+            let path = entry.path();
+            let status = fs::read_to_string(path.join("status")).ok()?;
+            let inner_pid = status.lines().find_map(|line| {
+                line.strip_prefix("NSpid:")?
+                    .split_ascii_whitespace()
+                    .last()?
+                    .parse::<i32>()
+                    .ok()
+            })?;
+            if inner_pid != pid.as_raw_pid() {
+                return None;
+            }
+            let matches_argument = fs::read(path.join("cmdline")).is_ok_and(|arguments| {
+                arguments
+                    .split(|&byte| byte == 0)
+                    .any(|field| field == token)
+            });
+            let matches_environment = || {
+                fs::read(path.join("environ")).is_ok_and(|environment| {
+                    environment
+                        .split(|&byte| byte == 0)
+                        .any(|field| field.splitn(2, |&byte| byte == b'=').nth(1) == Some(token))
+                })
+            };
+            (matches_argument || matches_environment()).then_some(host_pid)
+        })
+        .collect();
+    Ok(matches)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn step_host_pid_candidates(pid: Pid, _witness: &Path) -> std::io::Result<Vec<Pid>> {
+    Ok(vec![pid])
+}
 
 pub fn fixture_git_command(program: impl AsRef<OsStr>) -> Command {
     let path = std::env::var_os("PATH");

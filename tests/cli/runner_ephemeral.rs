@@ -170,11 +170,14 @@ fn an_ephemeral_start_after_sigkill_discards_the_leftovers_and_joins_afresh() {
     let journal = ephemeral.join(".runner-enrollment.json");
     let registration = ephemeral.join(".runner-registration.json");
     let login = ephemeral.join(".runner-agent-login");
+    let codex = login.join("codex");
+    let sign_in = login.join("sign-ins/previous-sign-in");
     fs::write(&journal, b"leftover journal").unwrap();
     fs::write(&registration, b"leftover registration").unwrap();
-    fs::create_dir(&login).unwrap();
-    fs::create_dir(login.join("codex")).unwrap();
-    fs::write(login.join("codex/auth.json"), b"leftover login").unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&sign_in).unwrap();
+    fs::write(codex.join("auth.json"), b"leftover login").unwrap();
+    fs::write(sign_in.join("signed-in"), b"leftover sign-in").unwrap();
     let logs = ephemeral.join("logs");
     fs::create_dir_all(&logs).unwrap();
     let log = logs.join("earlier-runner.log");
@@ -182,7 +185,7 @@ fn an_ephemeral_start_after_sigkill_discards_the_leftovers_and_joins_afresh() {
 
     let (serve, second) = connected(&witness, start(&host));
 
-    for path in [journal, registration, login] {
+    for path in [journal, registration, codex, sign_in] {
         assert!(!path.exists(), "restart left {}", path.display());
     }
     let next = read_json(&state);

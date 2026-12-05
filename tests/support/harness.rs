@@ -21,7 +21,15 @@ use crate::pi_installation::{COMPLETE_HELP, PiFixture, quote};
 use crate::workflow_run::{RunBundle, fixture_path_with_host_tools, isolated_command};
 
 const RECORDING_VARIABLE: &str = "HARNESS_STAND_IN_RECORDINGS";
-const SHELL_VARIABLES: &[&str] = &[RECORDING_VARIABLE, "PWD", "OLDPWD", "SHLVL", "_"];
+const LAUNCH_VARIABLE: &str = "HARNESS_STAND_IN_LAUNCH";
+const SHELL_VARIABLES: &[&str] = &[
+    RECORDING_VARIABLE,
+    LAUNCH_VARIABLE,
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+];
 /// On macOS, CoreFoundation sets this in the launching guard worker's own environment,
 /// and the launched program inherits it.
 const PLATFORM_VARIABLES: &[&str] = if cfg!(target_os = "macos") {
@@ -99,10 +107,17 @@ pub(super) fn activity_observations<'a>(activity: &'a [u8], kind: &str) -> Vec<&
 
 pub(super) fn recording_execution(root: &Path, test: &str) -> String {
     let executable = env::current_exe().unwrap();
+    // Reserve an ordinal before starting the harness. Isolated launches can reuse a PID.
     format!(
         r#"set -eu
 export {RECORDING_VARIABLE}={}
-for argument do printf '%s\0' "$argument"; done > "${RECORDING_VARIABLE}/$$.args"
+launch=1
+while ! (set -C; : > "${RECORDING_VARIABLE}/$launch.args") 2>/dev/null; do
+    test -f "${RECORDING_VARIABLE}/$launch.args"
+    launch=$((launch + 1))
+done
+export {LAUNCH_VARIABLE}=$launch
+for argument do printf '%s\0' "$argument"; done > "${RECORDING_VARIABLE}/$launch.args"
 exec {} --exact {} --ignored --test-threads=1 3>&1 >/dev/null"#,
         quote(root.to_str().unwrap()),
         quote(executable.to_str().unwrap()),
@@ -115,8 +130,8 @@ pub(super) fn recording_root() -> PathBuf {
 }
 
 pub(super) fn record_process(root: &Path, stdin: Vec<u8>) -> RecordedLaunch {
-    let pid = std::process::id();
-    let directory = root.join(pid.to_string());
+    let launch: u32 = env::var(LAUNCH_VARIABLE).unwrap().parse().unwrap();
+    let directory = root.join(launch.to_string());
     fs::create_dir(&directory).unwrap();
     let mut environment: Vec<_> = env::vars_os()
         .filter(|(name, _)| {
@@ -131,15 +146,13 @@ pub(super) fn record_process(root: &Path, stdin: Vec<u8>) -> RecordedLaunch {
         environment,
         cwd: env::current_dir().unwrap().into_os_string(),
         stdin,
-        pid,
+        pid: std::process::id(),
         process_group: getpgid(None).unwrap().as_raw(),
     };
-    serde_json::to_writer(
-        File::create(directory.join("process.json")).unwrap(),
-        &process,
-    )
-    .unwrap();
-    let arguments = read_arguments(root, pid);
+    let staging = directory.join("process.json.tmp");
+    serde_json::to_writer(File::create(&staging).unwrap(), &process).unwrap();
+    fs::rename(staging, directory.join("process.json")).unwrap();
+    let arguments = read_arguments(root, launch);
     RecordedLaunch {
         arguments,
         process,
@@ -147,8 +160,8 @@ pub(super) fn record_process(root: &Path, stdin: Vec<u8>) -> RecordedLaunch {
     }
 }
 
-fn read_arguments(root: &Path, pid: u32) -> Vec<OsString> {
-    let bytes = fs::read(root.join(format!("{pid}.args"))).unwrap();
+fn read_arguments(root: &Path, launch: u32) -> Vec<OsString> {
+    let bytes = fs::read(root.join(format!("{launch}.args"))).unwrap();
     if bytes.is_empty() {
         return Vec::new();
     }
@@ -161,21 +174,29 @@ fn read_arguments(root: &Path, pid: u32) -> Vec<OsString> {
 }
 
 pub(super) fn recorded_launches(root: &Path) -> Vec<RecordedLaunch> {
-    fs::read_dir(root)
+    let mut launches: Vec<u32> = fs::read_dir(root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension() == Some(OsStr::new("args")))
-        .map(|path| {
-            let pid: u32 = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
-            let directory = root.join(pid.to_string());
-            let process =
-                serde_json::from_reader(File::open(directory.join("process.json")).unwrap())
-                    .unwrap();
-            RecordedLaunch {
-                arguments: read_arguments(root, pid),
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().parse().unwrap())
+        .collect();
+    launches.sort_unstable();
+    launches
+        .into_iter()
+        .filter_map(|launch| {
+            let directory = root.join(launch.to_string());
+            let path = directory.join("process.json");
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+                Err(error) => panic!("read {}: {error}", path.display()),
+            };
+            let process = serde_json::from_reader(file).unwrap();
+            Some(RecordedLaunch {
+                arguments: read_arguments(root, launch),
                 process,
                 directory,
-            }
+            })
         })
         .collect()
 }
@@ -345,6 +366,11 @@ pub(super) fn start_containment(
     on_interrupt: Option<impl FnOnce() + Send + 'static>,
 ) -> tokio::runtime::Runtime {
     let staging = control.join("leader.tmp");
+    fs::write(
+        control.join("leader-token"),
+        recording_root().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
     fs::write(&staging, std::process::id().to_string()).unwrap();
     fs::rename(staging, control.join("leader")).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -368,7 +394,8 @@ pub(super) fn start_containment(
         child
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::null())
+            .env("HARNESS_DESCENDANT_CONTROL", control);
         match descendant {
             ContainmentDescendant::Stubborn { holds_stdout } => {
                 child
@@ -396,8 +423,7 @@ exec sleep 60
                         "harness::containment_descendant",
                         "--ignored",
                         "--test-threads=1",
-                    ])
-                    .env("HARNESS_DESCENDANT_CONTROL", control);
+                    ]);
                 if matches!(descendant, ContainmentDescendant::HoldsStdoutInNewSession) {
                     // libtest can use fd 1 for its own output. Hold stdout via another fd.
                     child.env("HARNESS_DESCENDANT_NEW_SESSION", "1");

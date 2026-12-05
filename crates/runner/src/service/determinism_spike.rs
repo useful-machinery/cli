@@ -979,6 +979,7 @@ fn established_fixture(transcript: &DeterminismTranscript) -> EstablishedFixture
         1,
         "0.2.0",
         true,
+        false,
         Vec::new(),
     )
     .expect("encode deterministic opening hello");

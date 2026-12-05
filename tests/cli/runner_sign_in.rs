@@ -3,8 +3,8 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
 use super::runner_agent_login::ServedRunner;
 use super::sign_in::{
-    CODE, GENERATION, LOGIN_EXPIRES_AT, Outage, RENEWAL_ID, SESSION_ID, SIGN_IN_ID, SignInCloud,
-    SignInProgram,
+    CODE, GENERATION, LOGIN_EXPIRES_AT, MALFORMED_CODE, Outage, RENEWAL_ID, SESSION_ID, SIGN_IN_ID,
+    SignInCloud, SignInProgram,
 };
 use super::{http_response, poll_until, run};
 
@@ -231,6 +231,30 @@ fn reports_a_rejected_code_without_logging_it() {
         !serde_json::to_string(&cloud.requests())
             .unwrap()
             .contains(wrong_code)
+    );
+}
+
+#[test]
+fn reports_a_malformed_code_as_rejected_while_claude_keeps_running() {
+    let cloud = SignInCloud::starting();
+    let program = SignInProgram::new(false);
+    let runner = start(&cloud, Some(&program));
+    cloud.submit(MALFORMED_CODE);
+
+    let failure = cloud.wait_for_report("sessions", "failed");
+    assert_eq!(failure["failureReason"], "code_rejected");
+    let (_, pid, _) = program.environment();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    poll_until(
+        "the sign-in process to go away",
+        || rustix::process::test_kill_process(pid).is_ok(),
+        |running| !running,
+    );
+    assert!(!runner.stderr().contains(MALFORMED_CODE));
+    assert!(
+        !serde_json::to_string(&cloud.requests())
+            .unwrap()
+            .contains(MALFORMED_CODE)
     );
 }
 

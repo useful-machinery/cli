@@ -1,7 +1,7 @@
 use super::super::continuation::{
     ReachedStage, StageHistory, VisitEntry, entry_inherits, reachable_steps, uses_shared_root,
 };
-use super::super::step_workspace::ChildWorkspace;
+use super::super::step_workspace::{ChildWorkspace, ResolvedWorkspaceCheckpoint};
 use super::cloud_retained::open_retained_directory;
 use super::*;
 
@@ -50,6 +50,25 @@ pub(super) struct StageReplayEntry {
 }
 
 impl StageWalk {
+    fn after_child(
+        &self,
+        child: &ChildRunDirectory,
+        end: usize,
+    ) -> Result<&[StageVisit], LocalRunDirectoryError> {
+        let visits = &self.reached()[..end];
+        let index = visits
+            .iter()
+            .rposition(|visit| {
+                visit.step == child.step
+                    && visit
+                        .children
+                        .iter()
+                        .any(|entry| entry.item == child.item && entry.ordinal == child.ordinal)
+            })
+            .ok_or(LocalRunDirectoryError::StateConflict)?;
+        Ok(&visits[index + 1..])
+    }
+
     pub(super) fn for_workflow(workflow: &ResolvedWorkflow) -> Option<Self> {
         matches!(
             workflow.definition.scheduling,
@@ -186,6 +205,19 @@ pub struct WorkspaceOrigin {
     directory: PathBuf,
     by: String,
     rebuild: bool,
+    checkpoint: bool,
+}
+
+/// The retained part of a creating run's admission. The CLI supplies the launch
+/// environment and execution root from the current run.
+pub struct CheckpointRunAdmission {
+    pub workflow: ResolvedWorkflow,
+    pub inputs: ResolvedInputs,
+    pub maximum_parallel_steps: usize,
+    pub tree: ValidatedTree,
+    pub tree_copy: PathBuf,
+    pub source_revision: Option<SourceRevisionProvenance>,
+    pub git_baseline: Option<LocalGitBaseline>,
 }
 
 /// The path of recorded children to the step that created the workspace an edge stage needs.
@@ -193,6 +225,150 @@ pub struct StageWorkspaceCreator {
     pub child: ChildRunDirectory,
     pub nested: Vec<ChildRunDirectory>,
     pub step: String,
+}
+
+/// Writes held by a completed stage child, in the workspace it contributed to its caller.
+enum StageWorkspaceWrites<'a> {
+    CreatedAt(&'a str),
+    PassedFrom(&'a ChildRunDirectory),
+    Starting,
+}
+
+#[derive(Default)]
+struct StageWorkspacePoints {
+    budget: RetainedReadBudget,
+    last: Option<Option<String>>,
+}
+
+impl StageWorkspacePoints {
+    fn record_run(
+        &mut self,
+        directory: &Path,
+        writes: StageWorkspaceWrites<'_>,
+    ) -> Result<bool, LocalRunDirectoryError> {
+        let root = open_retained_directory(directory)?;
+        let run = read_run(&root)?;
+        let state = read_state(&root)?;
+        validate_run_state_pair(&run, &state)?;
+        let prior = current_attempt(&state)?;
+        if prior.imported.is_some() {
+            return Ok(false);
+        }
+        let (workflow, _, _) = load_attempt_retained_execution_with_budget(
+            &root,
+            &run,
+            &state,
+            prior,
+            &mut self.budget,
+        )?;
+        let (workspace, creator) = match writes {
+            StageWorkspaceWrites::CreatedAt(step) => (
+                StepWorkspace::Established {
+                    by: step.to_owned(),
+                },
+                Some(step),
+            ),
+            _ => (StepWorkspace::Starting, None),
+        };
+        let mut switched_workspace = false;
+        if let Some(walk) = &state.stage_walk {
+            match writes {
+                StageWorkspaceWrites::PassedFrom(child) => {
+                    let visits = walk.after_child(child, walk.cursor)?;
+                    self.record_visits(directory, visits, false)?;
+                }
+                StageWorkspaceWrites::Starting => {
+                    let source = state.workspace_source_attempt()?.attempt_number;
+                    let visits = walk.reached();
+                    let start = visits.partition_point(|visit| visit.attempt < source);
+                    switched_workspace = self.record_visits(directory, &visits[start..], true)?;
+                }
+                StageWorkspaceWrites::CreatedAt(_) => {
+                    return Err(LocalRunDirectoryError::StateConflict);
+                }
+            }
+        } else {
+            let index = LocalRunStateIndex::new(&state)?;
+            if let Some(execution) = index.last_workspace_write(
+                &workflow,
+                prior,
+                &workspace,
+                creator,
+                &workflow.definition.presentation_order,
+            ) {
+                self.last = Some(execution.point.clone());
+            }
+        }
+        if !switched_workspace
+            && let Some(point) = last_finalizer_workspace_point(&workflow, prior, &workspace)
+        {
+            self.last = Some(point);
+        }
+        Ok(switched_workspace || own_workspace_exit(&workflow.definition, &state)?.is_some())
+    }
+
+    fn record_visits(
+        &mut self,
+        directory: &Path,
+        visits: &[StageVisit],
+        stop_at_new_workspace: bool,
+    ) -> Result<bool, LocalRunDirectoryError> {
+        for visit in visits {
+            if self.record_visit(visit, directory, None)? && stop_at_new_workspace {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn record_visit(
+        &mut self,
+        visit: &StageVisit,
+        directory: &Path,
+        before: Option<u64>,
+    ) -> Result<bool, LocalRunDirectoryError> {
+        let children = visit.children(directory, before)?;
+        let mut established = false;
+        for child in &children {
+            established = self.record_run(&child.directory, StageWorkspaceWrites::Starting)?;
+        }
+        // A fan-out that visits multiple workspaces returns its incoming workspace.
+        Ok(children.len() == 1 && established)
+    }
+}
+
+fn last_finalizer_workspace_point(
+    workflow: &ResolvedWorkflow,
+    prior: &LocalAttemptV1,
+    workspace: &StepWorkspace,
+) -> Option<Option<String>> {
+    let Some(AttemptFinalizationV1::Complete(complete)) = &prior.finalization else {
+        return None;
+    };
+    let reached = finalizers_that_could_have_run(prior);
+    complete
+        .finalizers
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            reached.contains(&entry.id.as_str())
+                && workflow
+                    .definition
+                    .finalizers
+                    .get(&entry.id)
+                    .is_some_and(|node| {
+                        &node.body.common().workspace == workspace
+                            && wrote_workspace(&node.body, false)
+                    })
+        })
+        .max_by_key(|(position, entry)| {
+            let settled = entry
+                .settled_at
+                .as_deref()
+                .and_then(parse_canonical_utc_timestamp);
+            (settled, *position)
+        })
+        .map(|(_, entry)| entry.point.clone())
 }
 
 impl WorkspaceOrigin {
@@ -253,8 +429,145 @@ impl WorkspaceOrigin {
     }
 
     pub fn open_child_workspace(&self) -> Result<ChildWorkspace, LocalRunDirectoryError> {
-        self.open().map(ChildWorkspace)
+        self.open().map(ChildWorkspace::new)
     }
+
+    pub fn declares_checkpoint(&self) -> bool {
+        self.checkpoint
+    }
+
+    /// Starts at the resolving run's first child and follows the recorded path to
+    /// the creator. A directly entered run supplies no ancestors.
+    pub fn resolve_checkpoint(
+        &self,
+        ancestors: &[ChildRunDirectory],
+        mut admit: impl FnMut(CheckpointRunAdmission) -> Result<AdmittedWorkflow, String>,
+    ) -> Result<ResolvedWorkspaceCheckpoint, String> {
+        let mut budget = RetainedReadBudget::default();
+        for child in ancestors
+            .iter()
+            .take_while(|child| child.directory != self.directory)
+        {
+            let (retained, _, _) = checkpoint_run_admission(&child.directory, &mut budget)?;
+            admit(retained)?;
+        }
+        let (retained, root, state) = checkpoint_run_admission(&self.directory, &mut budget)?;
+        let admitted = admit(retained)?;
+        let declaration = admitted
+            .workflow()
+            .definition
+            .workspace_checkpoints
+            .get(&self.by)
+            .cloned()
+            .ok_or_else(|| "workspace_checkpoint_declaration_unavailable".to_owned())?;
+        let prior = current_attempt(&state).map_err(|_| CHECKPOINT_RECORD_UNAVAILABLE)?;
+        let mut inputs = BTreeMap::new();
+        for (name, reference) in &declaration.inputs {
+            if reference.source != ResolvedValueSource::WorkspacePoint {
+                let value = workspace_rebuild_input(
+                    &root,
+                    &state,
+                    &admitted,
+                    prior,
+                    &reference.source,
+                    None,
+                )
+                .map_err(|_| "workspace_checkpoint_input_unreadable")?
+                .ok_or("input_source_unavailable")?;
+                inputs.insert(name.clone(), value);
+            }
+        }
+        Ok(ResolvedWorkspaceCheckpoint {
+            creator: self.by.clone(),
+            admitted,
+            declaration,
+            inputs,
+        })
+    }
+
+    fn nested_children(
+        &self,
+        child: &ChildRunDirectory,
+        budget: &mut RetainedReadBudget,
+    ) -> Result<Option<Vec<ChildRunDirectory>>, LocalRunDirectoryError> {
+        let mut nested = Vec::new();
+        let mut directory = child.directory.clone();
+        while directory != self.directory {
+            let root = open_retained_directory(&directory)?;
+            let state = read_state(&root)?;
+            let Some(walk) = &state.stage_walk else {
+                return Ok(None);
+            };
+            let Some((origin, next)) =
+                walk.stage_exit_before(&state, &directory, walk.cursor, budget)?
+            else {
+                return Ok(None);
+            };
+            if &origin != self {
+                return Ok(None);
+            }
+            directory.clone_from(&next.directory);
+            nested.push(next);
+        }
+        Ok(Some(nested))
+    }
+
+    fn carry_checkpoint(
+        &self,
+        workspace: ChildWorkspace,
+        child: ChildRunDirectory,
+        resolve: impl FnOnce(&Self, &[ChildRunDirectory]) -> Result<ResolvedWorkspaceCheckpoint, String>,
+    ) -> ChildWorkspace {
+        if !self.declares_checkpoint() {
+            return workspace;
+        }
+        let checkpoint = self
+            .nested_children(&child, &mut RetainedReadBudget::default())
+            .ok()
+            .flatten()
+            .ok_or_else(|| CHECKPOINT_RECORD_UNAVAILABLE.to_owned())
+            .and_then(|nested| {
+                let path = std::iter::once(child).chain(nested).collect::<Vec<_>>();
+                resolve(self, &path)
+            });
+        workspace.with_checkpoint(checkpoint)
+    }
+}
+
+const CHECKPOINT_RECORD_UNAVAILABLE: &str = "workspace_checkpoint_record_unavailable";
+
+fn checkpoint_run_admission(
+    directory: &Path,
+    budget: &mut RetainedReadBudget,
+) -> Result<(CheckpointRunAdmission, OwnedFd, LocalRunStateV2), &'static str> {
+    let retained = (|| {
+        let root = open_retained_directory(directory)?;
+        let run = read_run(&root)?;
+        let state = read_state(&root)?;
+        validate_run_state_pair(&run, &state)?;
+        let prior = current_attempt(&state)?;
+        let execution = load_attempt_retained_execution_full(&root, &run, &state, prior, budget)?;
+        Ok::<_, LocalRunDirectoryError>((root, run, state, execution))
+    })();
+    let (root, run, state, (workflow, inputs, maximum_parallel_steps, tree, source_revision)) =
+        retained.map_err(|_| CHECKPOINT_RECORD_UNAVAILABLE)?;
+    let tree = tree.ok_or("workflow_step_requires_tree")?;
+    let tree_copy = tree_copy_directory(directory, &tree);
+    let tree = verify_tree_copy(directory, &tree).map_err(|_| "tree_copy_modified")?;
+    let git_baseline = run.git_baseline.as_ref().and_then(local_git_baseline);
+    Ok((
+        CheckpointRunAdmission {
+            workflow,
+            inputs,
+            maximum_parallel_steps,
+            tree,
+            tree_copy,
+            source_revision,
+            git_baseline,
+        },
+        root,
+        state,
+    ))
 }
 
 /// Find the workspace handed to a run entered directly by its directory. The
@@ -384,6 +697,7 @@ fn child_exit(
             directory: directory.to_owned(),
             by: by.to_owned(),
             rebuild: workflow.definition.workspace_rebuilds.contains_key(by),
+            checkpoint: workflow.definition.workspace_checkpoints.contains_key(by),
         }));
     }
     match &state.stage_walk {
@@ -432,13 +746,13 @@ impl ChildRunParent {
     fn stage_workspace(
         &self,
         before_current: bool,
-    ) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
+    ) -> Result<Option<(WorkspaceOrigin, ChildRunDirectory)>, LocalRunDirectoryError> {
         let state = lock_state(&self.state.current)?;
         let Some(walk) = &state.stage_walk else {
             return Ok(None);
         };
         let end = walk.cursor.saturating_sub(usize::from(before_current));
-        walk.exit_before(
+        walk.stage_exit_before(
             &state,
             &self.normalized,
             end,
@@ -454,15 +768,45 @@ impl ChildRunParent {
         incoming: &ChildWorkspace,
         workflow: &ResolvedWorkflow,
         tree: &Path,
+        resolve_checkpoint: impl FnOnce(
+            &WorkspaceOrigin,
+            &[ChildRunDirectory],
+        ) -> Result<ResolvedWorkspaceCheckpoint, String>,
     ) -> Result<ChildWorkspace, LocalRunDirectoryError> {
-        if let Some(origin) = self.stage_workspace(true)? {
-            match origin.open() {
-                Ok(root) => return Ok(ChildWorkspace(root)),
+        if let Some((origin, child)) = self.stage_workspace(true)? {
+            match origin.open_child_workspace() {
+                Ok(workspace) => {
+                    return Ok(origin.carry_checkpoint(workspace, child, resolve_checkpoint));
+                }
                 Err(error) if workflow.needs_incoming_workspace(Some(tree)) => return Err(error),
                 Err(_) => {}
             }
         }
         Ok(incoming.clone())
+    }
+
+    /// Resolve the workspace reached by the current attempt's stage walk, if any.
+    pub fn finalizer_workspace(
+        &self,
+        resolve_checkpoint: impl FnOnce(
+            &WorkspaceOrigin,
+            &[ChildRunDirectory],
+        ) -> Result<ResolvedWorkspaceCheckpoint, String>,
+    ) -> Result<Option<ChildWorkspace>, LocalRunDirectoryError> {
+        let reached = {
+            let state = lock_state(&self.state.current)?;
+            state.finalizer_stage_workspace_path(
+                &self.normalized,
+                state.current_attempt_number,
+                &mut RetainedReadBudget::default(),
+            )?
+        };
+        reached
+            .map(|(origin, child)| {
+                let workspace = origin.open_child_workspace()?;
+                Ok(origin.carry_checkpoint(workspace, child, resolve_checkpoint))
+            })
+            .transpose()
     }
 }
 
@@ -558,13 +902,24 @@ impl LocalRunStateV2 {
         attempt: u64,
         budget: &mut RetainedReadBudget,
     ) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
+        Ok(self
+            .finalizer_stage_workspace_path(directory, attempt, budget)?
+            .map(|(origin, _)| origin))
+    }
+
+    fn finalizer_stage_workspace_path(
+        &self,
+        directory: &Path,
+        attempt: u64,
+        budget: &mut RetainedReadBudget,
+    ) -> Result<Option<(WorkspaceOrigin, ChildRunDirectory)>, LocalRunDirectoryError> {
         let Some(walk) = &self.stage_walk else {
             return Ok(None);
         };
         let end = walk
             .reached()
             .partition_point(|visit| visit.attempt <= attempt);
-        walk.exit_before(self, directory, end, budget)
+        walk.stage_exit_before(self, directory, end, budget)
     }
 }
 
@@ -926,26 +1281,10 @@ impl PendingLocalContinuation {
         {
             return Ok(None);
         }
-        let mut nested = Vec::new();
-        let mut directory = child.directory.clone();
-        let mut budget = RetainedReadBudget::default();
-        while directory != origin.directory {
-            let root = open_retained_directory(&directory)?;
-            let state = read_state(&root)?;
-            let Some(walk) = &state.stage_walk else {
-                return Ok(None);
-            };
-            let Some((nested_origin, next)) =
-                walk.stage_exit_before(&state, &directory, walk.cursor, &mut budget)?
-            else {
-                return Ok(None);
-            };
-            if nested_origin != origin {
-                return Ok(None);
-            }
-            directory.clone_from(&next.directory);
-            nested.push(next);
-        }
+        let Some(nested) = origin.nested_children(&child, &mut RetainedReadBudget::default())?
+        else {
+            return Ok(None);
+        };
         let root = open_retained_directory(&origin.directory)?;
         let state = read_state(&root)?;
         let index = LocalRunStateIndex::new(&state)?;
@@ -956,6 +1295,71 @@ impl PendingLocalContinuation {
             nested,
             step: origin.by,
         }))
+    }
+
+    /// The last writer in the creator's retained run and the stages this selection keeps.
+    pub fn last_settled_stage_workspace_point(
+        &self,
+        creator: &StageWorkspaceCreator,
+        from: &[String],
+    ) -> Result<Option<Option<String>>, LocalRunDirectoryError> {
+        let (Some(walk), Some(range)) = (&self.state.stage_walk, self.visit_range(from)) else {
+            return Err(LocalRunDirectoryError::StateConflict);
+        };
+        let mut points = StageWorkspacePoints::default();
+        let mut children = std::iter::once(&creator.child).chain(&creator.nested).rev();
+        let mut child = children
+            .next()
+            .ok_or(LocalRunDirectoryError::StateConflict)?;
+        points.record_run(
+            &child.directory,
+            StageWorkspaceWrites::CreatedAt(&creator.step),
+        )?;
+        for parent in children {
+            points.record_run(&parent.directory, StageWorkspaceWrites::PassedFrom(child))?;
+            child = parent;
+        }
+        let visits = walk.after_child(&creator.child, range.boundary)?;
+        points.record_visits(&self.normalized, visits, false)?;
+        self.record_kept_workspace_points(walk, &range, &mut points)?;
+        Ok(points.last)
+    }
+
+    pub(super) fn last_inherited_stage_starting_workspace_point(
+        &self,
+        from: &[String],
+    ) -> Result<Option<Option<String>>, LocalRunDirectoryError> {
+        let (Some(walk), Some(range)) = (&self.state.stage_walk, self.visit_range(from)) else {
+            return Ok(None);
+        };
+        let mut points = StageWorkspacePoints::default();
+        let visits = &walk.reached()[..range.start];
+        let source = self.state.workspace_source_attempt()?.attempt_number;
+        let start = visits.partition_point(|visit| visit.attempt < source);
+        let switched = points.record_visits(&self.normalized, &visits[start..], true)?;
+        if !switched && range.start == range.boundary {
+            self.record_kept_workspace_points(walk, &range, &mut points)?;
+        }
+        Ok(points.last)
+    }
+
+    fn record_kept_workspace_points(
+        &self,
+        walk: &StageWalk,
+        range: &VisitRange,
+        points: &mut StageWorkspacePoints,
+    ) -> Result<(), LocalRunDirectoryError> {
+        if range.keep > range.boundary {
+            let visit = &walk.visits[range.boundary];
+            let item = match self.wait()? {
+                Some(wait) => wait.fan_out_element().map(|(_, item)| item),
+                None => position_element(&self.root, &visit.step)?,
+            };
+            if let Some(item) = item {
+                points.record_visit(visit, &self.normalized, Some(item))?;
+            }
+        }
+        Ok(())
     }
 
     /// The recorded visit the replay entry restarts, and the attempt that ran it.

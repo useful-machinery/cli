@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::admission::{CancellationReason, FailedStepCredential};
+use super::admission::{CancellationReason, FailedStepCredential, StepCredentialOutcome};
 use super::agent::{AgentFailure, AgentFailureCause, CredentialFailure};
 use super::agent_input::AgentInputStartFailure;
 use super::artifact::CaptureFailureKind;
@@ -16,7 +17,7 @@ use super::schema_common::is_identifier;
 use super::step_runtime::{
     CommandExecutionFailure, CommandLaunchFailure, CommandPreparationFailure, OutputCaptureFailure,
     StepExecutionFailure, StepFailureCause, StepFailureKind, StepStartFailure,
-    WorkingDirectoryFailure,
+    WorkingDirectoryFailure, WorkspaceCheckpointFailure,
 };
 use super::validated::{
     ChosenSources, FirstOfBinding, MessageList, WorkflowNode, WorkflowNodeRole,
@@ -32,6 +33,7 @@ pub(crate) enum FailurePhase {
     Condition,
     Execution,
     OutputCapture,
+    Checkpoint,
 }
 
 impl FailurePhase {
@@ -41,6 +43,7 @@ impl FailurePhase {
             Self::Condition => "condition",
             Self::Execution => "execution",
             Self::OutputCapture => "output_capture",
+            Self::Checkpoint => "checkpoint",
         }
     }
 }
@@ -103,6 +106,7 @@ pub(crate) enum FailureCode {
     CredentialUnavailable,
     JsonPointerMissing,
     CommandExit,
+    WorkspaceCheckpointFailed,
     CommandWaitFailed,
     ExecutionTaskUnavailable,
     ChildRunInterrupted,
@@ -175,7 +179,7 @@ pub struct FailureDetail {
 }
 
 /// Closed, safe facts projected into the runner diagnostic beside the node detail.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct DiagnosticFacts {
     harness_error: Option<&'static str>,
     http_status: Option<u16>,
@@ -186,7 +190,7 @@ struct DiagnosticFacts {
     /// Finalization and local result only: the closed runner diagnostic never carries
     /// it.
     resets_at: Option<u64>,
-    launch_failure: Option<&'static str>,
+    launch_failure: Option<Cow<'static, str>>,
     os_error: Option<i32>,
     credential_provider: Option<&'static str>,
     credential_cause: Option<&'static str>,
@@ -309,13 +313,13 @@ impl FailureDetail {
 
     /// Safe runner-protocol sibling; no message, provider text, or canonical fields.
     pub fn runner_diagnostic(&self) -> Option<serde_json::Value> {
-        let facts = **self.diagnostic_facts.as_ref()?;
+        let facts = self.diagnostic_facts.as_deref()?;
         let mut object = serde_json::Map::new();
         let slugs = [
             ("harnessError", facts.harness_error),
             ("harnessFailure", facts.harness_failure),
             ("harnessInput", facts.harness_input),
-            ("launchFailure", facts.launch_failure),
+            ("launchFailure", facts.launch_failure.as_deref()),
             ("credentialProvider", facts.credential_provider),
             ("credentialCause", facts.credential_cause),
         ];
@@ -365,6 +369,7 @@ impl FailureDetail {
 
         let phase_valid = match self.code {
             Code::JsonPointerMissing => self.phase == Phase::Condition,
+            Code::WorkspaceCheckpointFailed => self.phase == Phase::Checkpoint,
             Code::StepUnavailable => matches!(self.phase, Phase::Start | Phase::OutputCapture),
             Code::HarnessStartFailed
             | Code::HarnessInputTooLarge
@@ -461,7 +466,10 @@ impl FailureDetail {
                     .is_none_or(|output| !is_identifier(output)))
             || (!output_failure && self.output.is_some())
             || (self.exit_code.is_some()
-                && (self.code != Code::CommandExit || self.exit_code == Some(0)))
+                && (!matches!(
+                    self.code,
+                    Code::CommandExit | Code::WorkspaceCheckpointFailed
+                ) || self.exit_code == Some(0)))
             || (self.phase == Phase::Condition && !condition_failure)
             || (self.phase != Phase::Condition && (self.r#ref.is_some() || self.pointer.is_some()))
         {
@@ -1116,6 +1124,10 @@ pub(crate) trait NodeFailureSource {
     fn failed_step_credential(&self) -> Option<&FailedStepCredential> {
         None
     }
+
+    fn workspace_checkpoint_infrastructure_failure(&self) -> bool {
+        false
+    }
 }
 
 impl NodeFailureSource for StepFailureCause {
@@ -1139,6 +1151,16 @@ impl NodeFailureSource for StepFailureCause {
             _ => None,
         }
     }
+
+    fn workspace_checkpoint_infrastructure_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkspaceCheckpoint(WorkspaceCheckpointFailure::Command {
+                infrastructure: true,
+                ..
+            })
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1148,6 +1170,7 @@ impl NodeFailureSource for String {
             FailurePhase::Start | FailurePhase::OutputCapture => FailureCode::StepUnavailable,
             FailurePhase::Condition => FailureCode::JsonPointerMissing,
             FailurePhase::Execution => FailureCode::CommandWaitFailed,
+            FailurePhase::Checkpoint => FailureCode::WorkspaceCheckpointFailed,
         };
         FailureDetail::new(phase, code, None, None, None, None)
     }
@@ -1176,9 +1199,68 @@ pub(crate) fn failure_detail(
         (FailurePhase::OutputCapture, StepFailureCause::OutputCapture(source)) => {
             output_capture_failure_detail(source)
         }
+        (FailurePhase::Checkpoint, StepFailureCause::WorkspaceCheckpoint(source)) => {
+            checkpoint_failure_detail(source)?
+        }
         _ => return Err(EvidenceError::FailureCause),
     };
     detail.validate()?;
+    Ok(detail)
+}
+
+fn checkpoint_failure_detail(
+    source: &WorkspaceCheckpointFailure,
+) -> Result<FailureDetail, EvidenceError> {
+    let mut detail = code(
+        FailurePhase::Checkpoint,
+        FailureCode::WorkspaceCheckpointFailed,
+    );
+    detail.exit_code = source.exit_code();
+    match source {
+        WorkspaceCheckpointFailure::Resolution(cause) => {
+            detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
+                launch_failure: Some(Cow::Owned(cause.clone())),
+                ..DiagnosticFacts::default()
+            }));
+        }
+        WorkspaceCheckpointFailure::Start(source) => {
+            let start = start_failure_detail(source)?;
+            detail.diagnostic_facts = start.diagnostic_facts.or_else(|| {
+                Some(Box::new(DiagnosticFacts {
+                    launch_failure: useful_support::wire_name(start.code).map(Cow::Owned),
+                    ..DiagnosticFacts::default()
+                }))
+            });
+        }
+        WorkspaceCheckpointFailure::Credential {
+            provider,
+            outcome: StepCredentialOutcome::Unavailable,
+        } => {
+            detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
+                credential_provider: Some(provider.as_str()),
+                credential_cause: Some(CREDENTIAL_CAUSE_NO_MEMBER),
+                ..DiagnosticFacts::default()
+            }));
+        }
+        WorkspaceCheckpointFailure::Credential { outcome, .. } => {
+            let (reason, resets_at) = match outcome {
+                StepCredentialOutcome::Unmet {
+                    reason, resets_at, ..
+                } => (
+                    useful_support::wire_name(reason)
+                        .map(|slug| Cow::Owned(format!("credential_{slug}"))),
+                    *resets_at,
+                ),
+                _ => (Some(Cow::Borrowed("credential_unanswered")), None),
+            };
+            detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
+                launch_failure: reason,
+                resets_at,
+                ..DiagnosticFacts::default()
+            }));
+        }
+        WorkspaceCheckpointFailure::Command { .. } => {}
+    }
     Ok(detail)
 }
 
@@ -1275,7 +1357,7 @@ fn command_launch_detail(source: &CommandLaunchFailure) -> FailureDetail {
     // Only the unclassified launch carries facts; the classified codes name their cause.
     if let CommandLaunchFailure::Other(refusal) = source {
         detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
-            launch_failure: Some(refusal.cause.slug()),
+            launch_failure: Some(Cow::Borrowed(refusal.cause.slug())),
             os_error: refusal.os_error,
             ..DiagnosticFacts::default()
         }));
@@ -1785,6 +1867,29 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_checkpoint_credential_projects_its_provider_and_cause() {
+        use super::super::document::IntegrationProvider;
+        use super::super::step_runtime::WorkspaceCheckpointFailure;
+
+        let detail = failure_detail(
+            FailurePhase::Checkpoint,
+            &StepFailureCause::WorkspaceCheckpoint(WorkspaceCheckpointFailure::Credential {
+                provider: IntegrationProvider::Github,
+                outcome: StepCredentialOutcome::Unavailable,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            detail.runner_diagnostic(),
+            Some(json!({"credentialProvider": "github", "credentialCause": "no_member"}))
+        );
+        assert_eq!(
+            serde_json::to_value(&detail).unwrap(),
+            json!({"phase": "checkpoint", "code": "workspace_checkpoint_failed"})
+        );
+    }
+
+    #[test]
     fn harness_failure_projects_the_slug_of_its_canonical_detail() {
         use super::super::agent::CanonicalHarnessFailure;
 
@@ -1917,6 +2022,59 @@ mod tests {
             assert!(
                 serde_json::from_value::<FailureDetail>(value.clone()).is_ok(),
                 "rejected {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_checkpoint_failure_detail_pairs_phase_code_and_exit_status() {
+        let checkpoint = FailureDetail::code(
+            FailurePhase::Checkpoint,
+            FailureCode::WorkspaceCheckpointFailed,
+        );
+        for exit_code in [Some(1), None] {
+            let detail = FailureDetail {
+                exit_code,
+                ..checkpoint.clone()
+            };
+            assert_eq!(detail.validate(), Ok(()));
+            let mut wire = json!({"phase":"checkpoint","code":"workspace_checkpoint_failed"});
+            if let Some(exit_code) = exit_code {
+                wire["exitCode"] = json!(exit_code);
+            }
+            assert_eq!(
+                serde_json::from_value::<FailureDetail>(wire.clone()).unwrap(),
+                detail
+            );
+            assert_eq!(serde_json::to_value(detail).unwrap(), wire);
+        }
+        for detail in [
+            FailureDetail {
+                phase: FailurePhase::Execution,
+                ..checkpoint.clone()
+            },
+            FailureDetail {
+                phase: FailurePhase::OutputCapture,
+                ..checkpoint.clone()
+            },
+            FailureDetail {
+                code: FailureCode::CommandExit,
+                exit_code: Some(1),
+                ..checkpoint.clone()
+            },
+            FailureDetail {
+                exit_code: Some(0),
+                ..checkpoint.clone()
+            },
+            FailureDetail {
+                input: Some("value".into()),
+                ..checkpoint.clone()
+            },
+        ] {
+            assert_eq!(
+                detail.validate(),
+                Err(EvidenceError::FailureDetail),
+                "{detail:?}"
             );
         }
     }

@@ -28,6 +28,14 @@ impl RebuildFixture {
     }
 
     fn with_credentials(argv: &[&str], resolver: Option<Arc<dyn StepCredentialResolver>>) -> Self {
+        Self::with_view(argv, resolver, Vec::new())
+    }
+
+    fn with_view(
+        argv: &[&str],
+        resolver: Option<Arc<dyn StepCredentialResolver>>,
+        hidden: Vec<crate::StepViewRoot>,
+    ) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let run = temporary.path().join("run");
         let execution = temporary.path().join("execution");
@@ -69,7 +77,8 @@ steps:
                 ("ROOT_ONLY", "hidden".into()),
             ]),
             CancellationPolicy::new(CancellationSource::new(), Duration::from_secs(1)),
-        );
+        )
+        .with_step_view_roots(hidden);
         if let Some(resolver) = resolver {
             context = context.with_step_credentials(resolver);
         }
@@ -113,6 +122,78 @@ steps:
             panic!("expected a failed workspace rebuild");
         };
         *failure
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RebuildViewCredential(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl StepCredentialResolver for RebuildViewCredential {
+    fn resolve(&self, _request: StepCredentialRequest) -> io::Result<StepCredentialAnswer> {
+        Ok(StepCredentialAnswer {
+            outcomes: BTreeMap::from([(IntegrationProvider::Github, StepCredentialOutcome::Met)]),
+            private_directories: vec![self.0.clone()],
+            ..StepCredentialAnswer::default()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rebuild_sees_only_the_private_directory_its_resolver_supplies() {
+    let witness = tempfile::tempdir().unwrap();
+    let hidden = witness.path().join("private");
+    let selected = hidden.join("selected");
+    fs::create_dir_all(&selected).unwrap();
+    fs::create_dir(hidden.join("other")).unwrap();
+    fs::write(selected.join("marker"), "selected").unwrap();
+    let listing = witness.path().join("listing");
+
+    for (resolver, exit) in [
+        (None, "0"),
+        (
+            Some(Arc::new(RebuildViewCredential(selected)) as Arc<dyn StepCredentialResolver>),
+            "42",
+        ),
+    ] {
+        let fixture = RebuildFixture::with_view(
+            &[
+                "sh",
+                "-ec",
+                r#"ls -1A "$1" > "$2"
+printf '%s' "$PWD" > rebuilt-in
+if [ "$3" -ne 0 ]; then cat "$1/selected/marker" >> "$2"; fi
+exit "$3""#,
+                "rebuild",
+                hidden.to_str().unwrap(),
+                listing.to_str().unwrap(),
+                exit,
+            ],
+            resolver,
+            vec![crate::StepViewRoot::open(&hidden).unwrap()],
+        );
+
+        if exit == "0" {
+            assert!(matches!(
+                fixture.rebuild(|| false),
+                WorkspaceRebuildOutcome::Rebuilt
+            ));
+            assert_eq!(fs::read_to_string(&listing).unwrap(), "");
+            assert_eq!(
+                fs::read_to_string(fixture.workspace().join("rebuilt-in")).unwrap(),
+                fs::canonicalize(fixture.workspace())
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            );
+        } else {
+            let failure = fixture.rebuild_failure();
+            assert_eq!(failure.cause.code, FailureCodeV1::CommandExit);
+            assert_eq!(failure.cause.exit_code, Some(42));
+            assert_eq!(fs::read_to_string(&listing).unwrap(), "selected\nselected");
+            assert!(!fixture.workspace().exists());
+        }
     }
 }
 

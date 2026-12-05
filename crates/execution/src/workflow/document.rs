@@ -50,7 +50,6 @@ pub struct RootBlocks {
     pub mirror: Option<MirrorBlock>,
     pub slack: Option<SlackBlock>,
     pub runner_loss: Option<RunnerLoss>,
-    pub(crate) starting_workspace: Option<WorkspaceRebuild>,
 }
 
 impl RootBlocks {
@@ -698,6 +697,7 @@ pub(crate) struct StepDefinition {
     pub(crate) control_dependencies: Vec<String>,
     pub(crate) workspace: Option<DeclaredWorkspace>,
     pub(crate) workspace_rebuild: Option<WorkspaceRebuild>,
+    pub(crate) workspace_checkpoint: Option<WorkspaceRebuild>,
     pub(crate) recovery: Option<StepRecovery>,
     /// A `cmd` step's `infrastructureExitCodes`; empty for every other step.
     pub(crate) infrastructure_exit_codes: Vec<u8>,
@@ -959,10 +959,12 @@ pub(crate) struct ConditionSelector {
 /// or `item.<field>` with `field` set), the element a `forEach` step's child runs for.
 /// `FirstOf` (`{firstOf}`, two to sixteen distinct output references in the order they are
 /// tried) decodes only in an ordinary step's `inputs` and agent message.
+/// `WorkspacePoint` (`workspace.point`) decodes only in a rebuild's or checkpoint's `inputs`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ValueReference {
     Input { name: String },
     Output(OutputReference),
+    WorkspacePoint,
     FinalizationContext,
     Wait { field: String },
     ControlsAnswers,

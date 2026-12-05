@@ -35,7 +35,7 @@ use useful_execution::{
     RecoveryInvocationStateV1, RecoveryInvocationV1, RequestedPresentationMode, ResolvedAttachment,
     ResolvedFile, ResolvedInput, ResolvedInputs, ResolvedJsonInput, ResolvedWorkflow, RunOutcome,
     RunState, RunTimingObservation, RunTimingSnapshot, SourceRevisionProvenance, StepDiagnosticLog,
-    SystemObservationClock, TerminalCapabilities, TerminalHostExit, TransitionSequence,
+    StepView, SystemObservationClock, TerminalCapabilities, TerminalHostExit, TransitionSequence,
     TreeDiagnostic, UntestedHarnessAdvisory, ValidatedHarness, ValidatedRecoveryHandler,
     ValidatedStep, ValidatedTree, WorkflowExecutionResult, WorkflowExecutionStart,
     WorkflowNodeRole, WorkflowRunCancellation, WorkflowRunCleanupResult, WorkflowRunFinalization,
@@ -57,12 +57,14 @@ use useful_execution::{
 };
 use useful_execution::{
     AttemptControls, CONTROL_CANCEL, CONTROL_INTERRUPT, CONTROL_STOP, CapturedValue,
-    ChildCommitFailure, ChildInputValue, ChildRunControl, ChildRunDispatcher, ChildRunOutcome,
-    ChildRunParent, ChildRunRequest, ChildRuns, ChildWorkspace, ContinuationDefinitionMode,
-    ContinuationEdgeV1, ContinuationReasonV1, ControlEvent, ControlsLock, CredentialWaitContext,
-    EnteredWait, ExportValue, LocalContinuationOpen, LocalRetryBeginError, LocalRetryOpen, Mirror,
-    PendingLocalContinuation, RejectionDiagnostic, Scheduling, SourceRootName, WaitKind,
-    WaitRecord, acquire_local_continuation, acquire_local_retry, admit_local_continuation_workflow,
+    CheckpointRunAdmission, ChildCommitFailure, ChildInputValue, ChildRunControl,
+    ChildRunDirectory, ChildRunDispatcher, ChildRunOutcome, ChildRunParent, ChildRunRequest,
+    ChildRuns, ChildWorkspace, ContinuationDefinitionMode, ContinuationEdgeV1,
+    ContinuationReasonV1, ControlEvent, ControlsLock, CredentialWaitContext, EnteredWait,
+    ExportValue, LocalContinuationOpen, LocalRetryBeginError, LocalRetryOpen,
+    LocalRunDirectoryError, Mirror, PendingLocalContinuation, RejectionDiagnostic,
+    ResolvedWorkspaceCheckpoint, Scheduling, SourceRootName, WaitKind, WaitRecord, WorkspaceOrigin,
+    acquire_local_continuation, acquire_local_retry, admit_local_continuation_workflow,
     adopted_child_outcome, append_control, attempt_controls, await_child_start_gate,
     await_release_gate, await_settled_gate, position_path, read_controls, read_numbered_controls,
     replayed_nested_wait, stop_in_force, wait_payload, wait_release,
@@ -2653,7 +2655,10 @@ fn execution_context_with_profile_failures(
                 parent.secret_requirement,
             )),
         ),
-        None => (EnvironmentSnapshot::new(env::vars_os()), None),
+        None => (
+            EnvironmentSnapshot::new(env::vars_os()).with_step_view(StepView::from_environment()),
+            None,
+        ),
     };
     // An `external` wait admits on a condition this CLI evaluates.
     let mut context = ExecutionContext::new(
@@ -2872,15 +2877,18 @@ async fn entered_wait_record(
     run: &LocalAttemptOwner,
     dispatcher: Option<&LocalChildRunDispatcher>,
 ) -> anyhow::Result<WaitRecord> {
-    let (mut record, releases_runner) =
-        match dispatcher.and_then(|dispatcher| dispatcher.carried_wait(wait.step())) {
-            Some(carried) => carried,
-            None => {
-                let record = local_wait_record(wait, admitted, execution, run, dispatcher)?;
-                let releases_runner = wait.releases_runner() || record.credential_releases_runner();
-                (record, releases_runner)
-            }
-        };
+    let (mut record, releases_runner) = match dispatcher
+        .and_then(|dispatcher| dispatcher.carried_wait(wait.step()))
+    {
+        Some(carried) => carried,
+        None => {
+            let no_member = wait.credential_provider().is_some()
+                && admitted.execution().run_has_no_member().await;
+            let record = local_wait_record(wait, admitted, execution, run, dispatcher, no_member)?;
+            let releases_runner = wait.releases_runner() || record.credential_releases_runner();
+            (record, releases_runner)
+        }
+    };
     if releases_runner {
         let starts = run
             .stage_history()
@@ -2909,6 +2917,7 @@ fn local_wait_record(
     execution: &WorkflowExecutionResult<ExecutionInstant>,
     run: &LocalAttemptOwner,
     dispatcher: Option<&LocalChildRunDispatcher>,
+    no_member: bool,
 ) -> anyhow::Result<WaitRecord> {
     let run_directory = run.run_directory();
     // An interrupted wait's payload names the `control.interrupt` whose interruption
@@ -2944,6 +2953,7 @@ fn local_wait_record(
             .and_then(|provider| admitted.node_credential_requirement(wait.step(), provider)),
         has_step_credential_resolver: execution_context.has_step_credential_resolver(),
         cloud_credential_mode: super::mirror::offered_names_only(),
+        no_member,
     };
     let payload = wait_payload(
         wait,
@@ -3160,15 +3170,43 @@ pub(super) fn control_replacement_document(
 }
 
 impl LocalChildRunParent {
-    fn workspace_for(&self, workflow: &ResolvedWorkflow) -> Result<ChildWorkspace, String> {
+    fn workspace_for(
+        &self,
+        workflow: &ResolvedWorkflow,
+        cancellation: &CancellationSource,
+    ) -> Result<ChildWorkspace, String> {
         let workspace = self
             .run
-            .child_workspace(&self.execution_root, workflow, &self.copy_root)
+            .child_workspace(
+                &self.execution_root,
+                workflow,
+                &self.copy_root,
+                |origin, path| self.resolve_checkpoint(origin, path, cancellation),
+            )
             .map_err(|_| "working_directory_unavailable".to_owned())?;
         if workspace.established() && workflow.requires_git_capture() {
             return Err("established_workspace_git_branch".to_owned());
         }
         Ok(workspace)
+    }
+
+    fn resolve_checkpoint(
+        &self,
+        origin: &WorkspaceOrigin,
+        path: &[ChildRunDirectory],
+        cancellation: &CancellationSource,
+    ) -> Result<ResolvedWorkspaceCheckpoint, String> {
+        let mut environment = Some(self.environment.clone());
+        origin.resolve_checkpoint(path, |retained| {
+            let admitted = admit_workspace_checkpoint(
+                retained,
+                &self.execution_root,
+                cancellation.clone(),
+                environment.take(),
+            )?;
+            environment = Some(ChildLaunchEnvironment::from_parent(&admitted));
+            Ok(admitted)
+        })
     }
 
     async fn record_started(
@@ -3278,6 +3316,18 @@ impl ChildRunDispatcher for LocalChildRunDispatcher {
         blocking_operation(move || parent.root.run.withdrawal_pending())
             .await
             .unwrap_or(false)
+    }
+
+    fn finalizer_workspace(
+        &self,
+        cancellation: &CancellationSource,
+    ) -> Result<Option<ChildWorkspace>, String> {
+        self.parent
+            .run
+            .finalizer_workspace(|origin, path| {
+                self.parent.resolve_checkpoint(origin, path, cancellation)
+            })
+            .map_err(|_| "workspace_checkpoint_record_unavailable".to_owned())
     }
 }
 
@@ -3403,7 +3453,8 @@ async fn run_local_child(
             };
             (
                 blocking_operation(move || {
-                    let workspace = preparation_parent.workspace_for(continuation.workflow())?;
+                    let workspace = preparation_parent
+                        .workspace_for(continuation.workflow(), &preparation_cancellation)?;
                     super::child_recovery::begin(
                         *continuation,
                         workspace,
@@ -3753,7 +3804,7 @@ fn child_execution_context(
     tree: ValidatedTree,
     cancellation: CancellationSource,
 ) -> Result<ExecutionContext, String> {
-    let workspace = parent.workspace_for(workflow)?;
+    let workspace = parent.workspace_for(workflow, &cancellation)?;
     let (context, failures) = execution_context_with_profile_failures(
         workflow,
         workspace.path().to_owned(),
@@ -3774,6 +3825,63 @@ fn child_execution_context(
         Some(source_revision) => context.with_source_revision(source_revision.clone()),
         None => context,
     })
+}
+
+pub(super) fn open_inherited_workspace(
+    origin: &WorkspaceOrigin,
+    cancellation: &CancellationSource,
+) -> Result<ChildWorkspace, LocalRunDirectoryError> {
+    let workspace = origin.open_child_workspace()?;
+    if !origin.declares_checkpoint() {
+        return Ok(workspace);
+    }
+    let checkpoint = origin.resolve_checkpoint(&[], |retained| {
+        admit_workspace_checkpoint(retained, &workspace, cancellation.clone(), None)
+    });
+    Ok(workspace.with_checkpoint(checkpoint))
+}
+
+/// Re-admits the checkpoint's retained run without starting an attempt. Its
+/// environment narrows the caller's, just as for a live child launch.
+fn admit_workspace_checkpoint(
+    retained: CheckpointRunAdmission,
+    starting_workspace: &ChildWorkspace,
+    cancellation: CancellationSource,
+    environment: Option<ChildLaunchEnvironment>,
+) -> Result<AdmittedWorkflow, String> {
+    let (context, _) = execution_context_with_profile_failures(
+        &retained.workflow,
+        starting_workspace.path().to_owned(),
+        retained.maximum_parallel_steps,
+        cancellation,
+        false,
+        environment,
+    );
+    let context = if retained.workflow.requires_git_capture() {
+        context.with_local_git_baseline(retained.git_baseline)
+    } else {
+        context
+    };
+    let context = match retained.source_revision {
+        Some(revision) => context.with_source_revision(revision),
+        None => context,
+    };
+    let admitted = admit_local_continuation_workflow(
+        retained.workflow,
+        retained.inputs,
+        context
+            .with_child_workspace(starting_workspace.clone())
+            .with_tree(retained.tree)
+            .with_continuation_reexecuted_steps(&[]),
+    )
+    .map_err(|failures| {
+        failures.first().map_or_else(
+            || "workflow_admission_invalid".to_owned(),
+            child_admission_code,
+        )
+    })?;
+    bind_tree_copy(admitted, &retained.tree_copy)
+        .map_err(|_| "workflow_tree_paths_unavailable".to_owned())
 }
 
 fn child_admission_code(failure: &useful_execution::AdmissionFailure) -> String {
@@ -5468,7 +5576,7 @@ fn build_run_result(
                     },
                     // A finalizer runs no child and its body takes no `firstOf`.
                     failed_child: None,
-                    failure_class: None,
+                    failure_class: failure_classes.remove(id),
                     input_sources: Vec::new(),
                 });
             }

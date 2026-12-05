@@ -149,6 +149,19 @@ where
             write_step_action(&mut digest, step, *action);
             cause.update_occurrence_digest(&mut digest);
         }
+        Occurrence::WorkspaceCheckpointCompleted { step, action } => {
+            digest.write_tag(13);
+            write_step_action(&mut digest, step, *action);
+        }
+        Occurrence::WorkspaceCheckpointFailed {
+            step,
+            action,
+            cause,
+        } => {
+            digest.write_tag(14);
+            write_step_action(&mut digest, step, *action);
+            cause.update_occurrence_digest(&mut digest);
+        }
         Occurrence::RecoveryHandlerStarted {
             step,
             round,
@@ -322,6 +335,22 @@ where
         })
     }
 
+    pub(crate) fn workspace_checkpoint_completed(step: String, action: ActionId) -> Self {
+        Self::new(Occurrence::WorkspaceCheckpointCompleted { step, action })
+    }
+
+    pub(crate) fn workspace_checkpoint_failed(
+        step: String,
+        action: ActionId,
+        cause: Cause,
+    ) -> Self {
+        Self::new(Occurrence::WorkspaceCheckpointFailed {
+            step,
+            action,
+            cause,
+        })
+    }
+
     pub(crate) fn recovery_handler_started(
         step: String,
         round: RecoveryRoundNumber,
@@ -470,6 +499,18 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
                 action,
                 cause,
             },
+            Occurrence::WorkspaceCheckpointCompleted { step, action } => {
+                Occurrence::WorkspaceCheckpointCompleted { step, action }
+            }
+            Occurrence::WorkspaceCheckpointFailed {
+                step,
+                action,
+                cause,
+            } => Occurrence::WorkspaceCheckpointFailed {
+                step,
+                action,
+                cause,
+            },
             Occurrence::RecoveryHandlerStarted {
                 step,
                 round,
@@ -568,6 +609,8 @@ enum DriverOccurrenceKind {
     StepExecutionFailed,
     OutputsCaptured,
     OutputCaptureFailed,
+    WorkspaceCheckpointCompleted,
+    WorkspaceCheckpointFailed,
     RecoveryHandlerStarted,
     RecoveryHandlerStartFailed,
     RecoveryHandlerCompleted,
@@ -605,6 +648,16 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
             Occurrence::OutputCaptureFailed { action, .. } => {
                 (*action, DriverOccurrenceKind::OutputCaptureFailed, None)
             }
+            Occurrence::WorkspaceCheckpointCompleted { action, .. } => (
+                *action,
+                DriverOccurrenceKind::WorkspaceCheckpointCompleted,
+                None,
+            ),
+            Occurrence::WorkspaceCheckpointFailed { action, .. } => (
+                *action,
+                DriverOccurrenceKind::WorkspaceCheckpointFailed,
+                None,
+            ),
             Occurrence::RecoveryHandlerStarted { round, action, .. } => (
                 *action,
                 DriverOccurrenceKind::RecoveryHandlerStarted,
@@ -1011,6 +1064,7 @@ pub(crate) enum CommittedActionKind {
     StartStep,
     StartRecoveryHandler,
     CaptureOutputs,
+    RunCheckpoint,
     CancelStep,
     ForceAbortStep,
     FinishRun,
@@ -1582,6 +1636,7 @@ where
         runtime::Action::StartStep { .. }
         | runtime::Action::StartRecoveryHandler { .. }
         | runtime::Action::CaptureOutputs { .. }
+        | runtime::Action::RunCheckpoint { .. }
         | runtime::Action::CancelStep { .. }
         | runtime::Action::ForceAbortStep { .. }
         | runtime::Action::FinishRun { .. } => None,
@@ -1610,6 +1665,12 @@ fn committed_action<Provisional, Cause, Output, Deadline>(
         ),
         runtime::Action::CaptureOutputs { step, .. } => (
             CommittedActionKind::CaptureOutputs,
+            Some(step.clone()),
+            None,
+            None,
+        ),
+        runtime::Action::RunCheckpoint { step, .. } => (
+            CommittedActionKind::RunCheckpoint,
             Some(step.clone()),
             None,
             None,

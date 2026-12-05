@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -144,7 +144,7 @@ impl AdmittedExecutionRoot {
         }
         let directory = dup(&self.inner.directory)
             .map_err(|_| WorkingDirectorySelectionFailure::Unavailable)?;
-        bind_directory(command, directory);
+        start_in_directory(command, directory);
         Ok(())
     }
 
@@ -298,20 +298,21 @@ impl AdmittedWorkingDirectory {
         }
         let directory =
             dup(&self.directory).map_err(|_| WorkingDirectorySelectionFailure::Unavailable)?;
-        bind_directory(command, directory);
+        start_in_directory(command, directory);
         Ok(())
     }
 
     pub(super) fn bind_command(self, command: &mut Command) {
-        bind_directory(command, self.directory);
+        start_in_directory(command, self.directory);
     }
 }
 
+/// Start `command` in an open directory, which the child enters by its descriptor.
 #[allow(
     unsafe_code,
     reason = "the pre-exec hook performs only the async-signal-safe fchdir operation"
 )]
-fn bind_directory(command: &mut Command, directory: OwnedFd) {
+pub fn start_in_directory(command: &mut Command, directory: impl AsFd + Send + Sync + 'static) {
     // SAFETY: `fchdir` is async-signal-safe, the closure owns its descriptor,
     // and error conversion performs no process-global or heap-backed work.
     unsafe {

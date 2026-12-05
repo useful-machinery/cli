@@ -3070,6 +3070,7 @@ pub(crate) fn opening_hello(
     sequence: u64,
     runner_version: &str,
     credential_mode: bool,
+    isolates_steps: bool,
     held_assignments: Vec<HeldAssignmentEntry>,
 ) -> Result<EncodedOpeningHello, ConnectionError> {
     let sent_at = frame_source.utc_timestamp().map_err(|_| {
@@ -3102,6 +3103,7 @@ pub(crate) fn opening_hello(
         cloud_waits: true,
         // It takes another run while every run it holds waits.
         holds_waiting_runs: true,
+        isolates_steps,
         // It applies the credential mode Cloud names where the service has its agent-login
         // setup, which every enrolled service has.
         credential_mode,
@@ -4622,6 +4624,7 @@ mod tests {
                 sequence,
                 crate::telemetry::TEST_SERVICE_VERSION,
                 true,
+                false,
                 context
                     .assignment_manager
                     .lock()
@@ -6671,6 +6674,7 @@ mod tests {
             1,
             crate::telemetry::TEST_SERVICE_VERSION,
             true,
+            false,
             Vec::new(),
         )
         .expect("encode opening hello")

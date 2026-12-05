@@ -17,6 +17,7 @@
           "credentialRoutes": 5,
           "heldAssignments": [],
           "holdsWaitingRuns": 1,
+          "isolatesSteps": 1,
           "registrationMode": 1,
           "runnerVersion": "«ver»",
           "treeContinuation": 1,

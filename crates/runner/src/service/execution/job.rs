@@ -542,7 +542,7 @@ impl ExecutionJob {
                         recovery: None,
                         invocations: observer.invocations_for_step(id),
                         failed_child: None,
-                        failure_class: None,
+                        failure_class: failure_classes.remove(id),
                         input_sources: Vec::new(),
                     });
                 }

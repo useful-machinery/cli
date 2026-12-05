@@ -435,18 +435,8 @@ fn workspace_rebuild_records_match_the_continuation_partition() {
         .unwrap()
         .push(json!({"id": "open", "priorState": "succeeded", "definitionChanged": false}));
     for (entries, valid) in [
-        (json!([starting_rebuilt]), true),
-        (json!([starting_replayed]), true),
-        (json!([starting_rebuilt, starting_replayed]), false),
-        (json!([{"outcome": "replayed"}]), false),
-        (json!([{"outcome": "rebuilt", "failure": failure}]), false),
-        (
-            json!([{"outcome": "rebuilt", "diagnostic": {"osError": 2}}]),
-            false,
-        ),
         (json!([rebuilt]), true),
         (json!([replayed]), true),
-        (json!([rebuilt, starting_rebuilt]), true),
         (json!([{"step": "rerun", "outcome": "rebuilt"}]), false),
         (
             json!([{"step": "produce", "outcome": "replayed", "failure": failure}]),
@@ -469,8 +459,6 @@ fn workspace_rebuild_records_match_the_continuation_partition() {
             json!([stage_rebuilt, {"step": "open", "outcome": "rebuilt"}]),
             true,
         ),
-        (json!([stage_rebuilt, starting_rebuilt]), true),
-        (json!([{"stage": "produce", "outcome": "rebuilt"}]), false),
         (
             json!([{"stage": "rerun", "step": "open", "outcome": "rebuilt"}]),
             false,
@@ -499,8 +487,6 @@ fn workspace_rebuild_records_match_the_continuation_partition() {
         let mut record = record.clone();
         if entries[0]["step"] == "rerun" {
             record["rebuiltWorkspaces"] = json!(["rerun"]);
-        } else if entries[0].get("step").is_none() && entries[0].get("stage").is_none() {
-            record["inheritedSteps"] = json!([]);
         }
         record["workspaceRebuilds"] = entries;
         let parsed: ContinuationRecordV1 = serde_json::from_value(record.clone()).unwrap();
@@ -511,12 +497,17 @@ fn workspace_rebuild_records_match_the_continuation_partition() {
         );
     }
 
-    for entry in [
-        json!({"step": "produce", "outcome": "ignored"}),
-        json!({"step": null, "outcome": "rebuilt"}),
-        json!({"stage": null, "step": "open", "outcome": "rebuilt"}),
+    for entries in [
+        json!([starting_rebuilt]),
+        json!([starting_replayed]),
+        json!([rebuilt, starting_rebuilt]),
+        json!([stage_rebuilt, starting_rebuilt]),
+        json!([{"stage": "produce", "outcome": "rebuilt"}]),
+        json!([{"step": "produce", "outcome": "ignored"}]),
+        json!([{"step": null, "outcome": "rebuilt"}]),
+        json!([{"stage": null, "step": "open", "outcome": "rebuilt"}]),
     ] {
-        record["workspaceRebuilds"] = json!([entry]);
+        record["workspaceRebuilds"] = entries;
         let error = serde_json::from_value::<ContinuationRecordV1>(record.clone()).unwrap_err();
         assert!(error.is_data(), "{error}: {record}");
     }
@@ -1487,6 +1478,72 @@ fn exit_status_classification_validates_after_rechecked_rounds_or_without_recove
     ] {
         assert_eq!(decode(&encode(&result)), Err(ResultMetadataError), "{case}");
     }
+}
+
+#[test]
+fn workspace_checkpoint_failure_terminates_recovery_after_the_last_round() {
+    let mut result = exit_classified_after_a_round(
+        false,
+        json!({ "kind": "checkpoint_failed", "executionNumber": 2 }),
+    );
+    let detail = json!({
+        "phase": "checkpoint",
+        "code": "workspace_checkpoint_failed",
+        "exitCode": 1
+    });
+    result["steps"][0]["detail"] = detail.clone();
+    result["primaryIssue"]["detail"] = detail;
+    let unclassified = result["steps"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("failureClass")
+        .unwrap();
+    let decoded = decode(&encode(&result)).expect("checkpoint failure with rounds remaining");
+    assert_eq!(validate_with_invariant(&decoded), Ok(()));
+
+    result["steps"][0]["failureClass"] = unclassified;
+    let classified = decode(&encode(&result)).expect("classified checkpoint failure");
+    assert_eq!(validate_with_invariant(&classified), Ok(()));
+
+    let mut succeeded = result_fixture();
+    succeeded["exports"] = json!({});
+    succeeded["steps"][0]["recovery"] = result["steps"][0]["recovery"].clone();
+    succeeded["steps"][0]["invocations"] = result["steps"][0]["invocations"].clone();
+    let mut recovered = succeeded.clone();
+    recovered["steps"][0]["recovery"]["termination"]["kind"] = json!("recovered");
+    assert!(decode(&encode(&recovered)).is_ok());
+    assert_eq!(decode(&encode(&succeeded)), Err(ResultMetadataError));
+
+    result["steps"][0]["recovery"]["termination"]["executionNumber"] = json!(1);
+    assert_eq!(decode(&encode(&result)), Err(ResultMetadataError));
+}
+
+#[test]
+fn finalizer_failure_class_requires_a_checkpoint_exit_status() {
+    let mut result = finalized_result_fixture();
+    let detail = json!({
+        "phase": "checkpoint", "code": "workspace_checkpoint_failed", "exitCode": 71
+    });
+    result["outcome"] = json!("failed");
+    result["finalization"]["finalizers"][0]["state"] = json!("failed");
+    result["finalization"]["finalizers"][0]["detail"] = detail.clone();
+    result["finalization"]["finalizers"][0]["failureClass"] = json!("infrastructure");
+    result["finalization"]["issues"] = json!([{
+        "node": {"id": "cleanup", "role": "finalizer"},
+        "impact": "required"
+    }]);
+    result["primaryIssue"] = json!({
+        "node": {"id": "cleanup", "role": "finalizer"},
+        "state": "failed",
+        "detail": detail
+    });
+    let decoded = decode(&encode(&result)).expect("a classified finalizer checkpoint failure");
+    assert_eq!(validate_with_invariant(&decoded), Ok(()));
+
+    let detail = json!({ "phase": "execution", "code": "command_exit", "exitCode": 71 });
+    result["finalization"]["finalizers"][0]["detail"] = detail.clone();
+    result["primaryIssue"]["detail"] = detail;
+    assert_eq!(decode(&encode(&result)), Err(ResultMetadataError));
 }
 
 #[test]

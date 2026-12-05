@@ -370,7 +370,18 @@ pub(super) fn wait_for_step_pid(path: &Path) -> Pid {
         |pids| pids.as_ref().is_ok_and(|pids| pids.ends_with('\n')),
     )
     .unwrap();
-    Pid::from_raw(pids.trim().parse().unwrap()).unwrap()
+    let pid = Pid::from_raw(pids.trim().parse().unwrap()).unwrap();
+    step_host_pid(pid, path).unwrap_or_else(|matches| {
+        panic!("expected one host process for step pid {pid:?} and {path:?}, found {matches:?}")
+    })
+}
+
+pub(super) fn step_host_pid(pid: Pid, witness: &Path) -> Result<Pid, Vec<Pid>> {
+    let matches = useful_test_support::step_host_pid_candidates(pid, witness).unwrap();
+    match matches.as_slice() {
+        [host_pid] => Ok(*host_pid),
+        _ => Err(matches),
+    }
 }
 
 pub(super) fn execution_transitions(observations: &[Value]) -> impl Iterator<Item = &Value> {

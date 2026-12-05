@@ -82,7 +82,7 @@ impl SessionDriver {
                 return driver.failed(failure.reason);
             }
         };
-        let directory = stage.path().to_owned();
+        let directory = stage.directory();
         let progress = Arc::clone(&driver.progress);
         let recorder = Arc::clone(recorder);
         let id = session.id.clone();
@@ -223,7 +223,7 @@ mod tests {
     async fn a_failed_login_records_its_stage_and_cause_and_keeps_no_directory() {
         let root = tempfile::tempdir().unwrap();
         let directories =
-            SignInDirectories::new(LoginDirectory::beside(&root.path().join("state")));
+            SignInDirectories::open(&LoginDirectory::beside(&root.path().join("state"))).unwrap();
         let session = open_session("starting");
         let stage = root
             .path()
@@ -273,7 +273,7 @@ mod tests {
     async fn a_restarted_runner_fails_open_sessions_that_already_have_a_key() {
         let root = tempfile::tempdir().unwrap();
         let directories =
-            SignInDirectories::new(LoginDirectory::beside(&root.path().join("state")));
+            SignInDirectories::open(&LoginDirectory::beside(&root.path().join("state"))).unwrap();
         let (recorder, _capture) = test_recorder("sign-in-session");
         for state in ["code_submitted", "awaiting_code"] {
             let session = &open_session(state);

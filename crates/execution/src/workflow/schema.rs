@@ -57,8 +57,6 @@ pub(super) struct WorkflowDto {
     slack: Option<SlackDto>,
     #[serde(rename = "runnerLoss")]
     runner_loss: Option<RunnerLossDto>,
-    #[serde(rename = "startingWorkspace")]
-    starting_workspace: Option<StartingWorkspaceDto>,
 }
 
 #[derive(Deserialize)]
@@ -515,14 +513,20 @@ impl InputDeclarationDto {
 #[serde(untagged)]
 enum WorkspaceDto {
     Shorthand(WorkspaceTypeDto),
-    Object(WorkspaceObjectDto),
+    Object(Box<WorkspaceObjectDto>),
 }
 
 impl WorkspaceDto {
-    fn into_parts(self) -> (DeclaredWorkspace, Option<WorkspaceRebuildDto>) {
+    fn into_parts(
+        self,
+    ) -> (
+        DeclaredWorkspace,
+        Option<WorkspaceRebuildDto>,
+        Option<WorkspaceRebuildDto>,
+    ) {
         match self {
-            Self::Shorthand(mode) => (mode.into(), None),
-            Self::Object(object) => (object.mode.into(), object.rebuild),
+            Self::Shorthand(mode) => (mode.into(), None, None),
+            Self::Object(object) => (object.mode.into(), object.rebuild, object.checkpoint),
         }
     }
 }
@@ -533,6 +537,7 @@ struct WorkspaceObjectDto {
     #[serde(rename = "type")]
     mode: WorkspaceTypeDto,
     rebuild: Option<WorkspaceRebuildDto>,
+    checkpoint: Option<WorkspaceRebuildDto>,
 }
 
 #[derive(Deserialize)]
@@ -557,12 +562,6 @@ impl From<WorkspaceTypeDto> for DeclaredWorkspace {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StartingWorkspaceDto {
-    rebuild: WorkspaceRebuildDto,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WorkspaceRebuildDto {
     argv: Vec<String>,
     #[serde(default)]
@@ -578,10 +577,10 @@ struct WorkspaceRebuildDto {
 }
 
 impl WorkspaceRebuildDto {
-    fn into_rebuild(self) -> Option<WorkspaceRebuild> {
+    fn into_command(self) -> Option<WorkspaceRebuild> {
         Some(WorkspaceRebuild {
             argv: self.argv,
-            inputs: parse_references(self.inputs, parse_value_reference)?,
+            inputs: parse_references(self.inputs, parse_workspace_rebuild_reference)?,
             environment_passthrough: self.environment_passthrough,
             infrastructure_exit_codes: self.infrastructure_exit_codes,
         })
@@ -1189,10 +1188,6 @@ impl WorkflowDto {
             Some(block) => Some(block.into_block()?),
             None => None,
         };
-        let starting_workspace = match self.starting_workspace {
-            Some(block) => Some(block.rebuild.into_rebuild()?),
-            None => None,
-        };
         let root = (self.programs.is_some()
             || self.exclude.is_some()
             || self.requires.is_some()
@@ -1200,8 +1195,7 @@ impl WorkflowDto {
             || self.triggers.is_some()
             || self.mirror.is_some()
             || self.slack.is_some()
-            || runner_loss.is_some()
-            || starting_workspace.is_some())
+            || runner_loss.is_some())
         .then(|| RootBlocks {
             programs: self.programs.unwrap_or_default(),
             exclude: self.exclude.unwrap_or_default(),
@@ -1264,7 +1258,6 @@ impl WorkflowDto {
             mirror: self.mirror.map(MirrorDto::into_block),
             slack: self.slack.map(SlackDto::into_block),
             runner_loss,
-            starting_workspace,
         });
         let agent_profiles = AgentProfileDto::into_agent_profiles(self.agent_profiles)?;
         let steps = self
@@ -1411,16 +1404,29 @@ impl StepDto {
                     Vec::new(),
                 ),
             };
-        let (workspace, workspace_rebuild) = match workspace.map(WorkspaceDto::into_parts) {
-            Some((mode, Some(rebuild))) => (Some(mode), Some(rebuild.into_rebuild()?)),
-            Some((mode, None)) => (Some(mode), None),
-            None => (None, None),
+        let (workspace, workspace_rebuild, workspace_checkpoint) = match workspace {
+            Some(workspace) => {
+                let (mode, rebuild, checkpoint) = workspace.into_parts();
+                (
+                    Some(mode),
+                    match rebuild {
+                        Some(rebuild) => Some(rebuild.into_command()?),
+                        None => None,
+                    },
+                    match checkpoint {
+                        Some(checkpoint) => Some(checkpoint.into_command()?),
+                        None => None,
+                    },
+                )
+            }
+            None => (None, None, None),
         };
         Some(StepDefinition {
             body,
             control_dependencies,
             workspace,
             workspace_rebuild,
+            workspace_checkpoint,
             recovery: recovery.map(RecoveryDto::into_recovery),
             infrastructure_exit_codes,
         })
@@ -1705,6 +1711,13 @@ fn parse_value_reference(reference: &str) -> Option<ValueReference> {
     }
 
     parse_output_reference(reference).map(ValueReference::Output)
+}
+
+fn parse_workspace_rebuild_reference(reference: &str) -> Option<ValueReference> {
+    if reference == "workspace.point" {
+        return Some(ValueReference::WorkspacePoint);
+    }
+    parse_value_reference(reference)
 }
 
 /// The structural schema bounds the list and keeps its entries distinct output references.

@@ -1004,6 +1004,8 @@ async fn upgrade_traceparent_matches_its_connection_record_and_hello_matches_ver
 
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["payload"]["runnerVersion"], version());
+    #[cfg(target_os = "linux")]
+    assert_eq!(hello["payload"]["isolatesSteps"], 1);
     let connection = wait_for_logged_record(&log, &mut serve, GATEWAY_CONNECTION);
     assert_eq!(connection["service.instance.id"], hello["bootId"]);
     let trace_id = connection["trace_id"].as_str().unwrap();

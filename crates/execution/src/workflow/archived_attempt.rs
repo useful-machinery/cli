@@ -1397,7 +1397,7 @@ fn durable_finalizer_matches_wire(
     durable: &super::local_run::DurableFinalizerV1,
     wire: &WorkflowStepV1,
 ) -> bool {
-    durable.detail == wire.detail
+    durable.detail == wire.detail && durable.failure_class == wire.failure_class
 }
 
 fn validate_terminal_step_facts(
@@ -1504,9 +1504,10 @@ fn project_step(
     {
         return Err(());
     }
-    // Only a `failed` ordinary step records its failure's class.
     if step.failure_class.is_some()
-        && (step.state != WorkflowStepStateV1::Failed || role != WorkflowNodeRole::Step)
+        && (step.state != WorkflowStepStateV1::Failed
+            || (role == WorkflowNodeRole::Finalizer
+                && !result_metadata::checkpoint_exit_status_classifiable(step.detail.as_ref())))
     {
         return Err(());
     }

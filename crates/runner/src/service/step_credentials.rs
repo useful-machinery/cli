@@ -41,6 +41,7 @@ enum CredentialRequest {
         outcome: Option<HarnessLoginOutcome>,
     },
     Probe(StepCredentialRequirement),
+    RunHasNoMember,
     ProbeRepair {
         requirement: StepCredentialRequirement,
         failed: FailedStepCredential,
@@ -54,6 +55,7 @@ enum CredentialReply {
     Resolved(CredentialAnswer),
     Released(ReleaseAcknowledgement),
     Usable(bool),
+    RunHasNoMember(bool),
     Observed(bool),
 }
 
@@ -68,6 +70,7 @@ struct CredentialAnswer {
     outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     leases: Vec<StepCredentialLease>,
     identities: BTreeMap<IntegrationProvider, StepCredentialIdentity>,
+    private_directories: Vec<OsString>,
 }
 
 pub(super) fn from_environment() -> Option<Arc<dyn StepCredentialResolver>> {
@@ -110,6 +113,11 @@ impl StepCredentialResolver for SocketResolver {
             outcomes: answer.outcomes,
             leases: answer.leases,
             identities: answer.identities,
+            private_directories: answer
+                .private_directories
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
         })
     }
 
@@ -124,6 +132,10 @@ impl StepCredentialResolver for SocketResolver {
 
     fn probe(&self, requirement: &StepCredentialRequirement) -> io::Result<bool> {
         self.ask(CredentialRequest::Probe(requirement.clone()))
+    }
+
+    fn run_has_no_member(&self) -> io::Result<bool> {
+        self.ask(CredentialRequest::RunHasNoMember)
     }
 
     fn probe_repair(
@@ -284,6 +296,11 @@ fn serve_connection(
                 outcomes: answer.outcomes,
                 leases: answer.leases,
                 identities: answer.identities,
+                private_directories: answer
+                    .private_directories
+                    .into_iter()
+                    .map(PathBuf::into_os_string)
+                    .collect(),
             })
         }),
         CredentialRequest::Release { lease, outcome } => resolver
@@ -294,6 +311,10 @@ fn serve_connection(
             .probe(&requirement)
             .ok()
             .map(CredentialReply::Usable),
+        CredentialRequest::RunHasNoMember => resolver
+            .run_has_no_member()
+            .ok()
+            .map(CredentialReply::RunHasNoMember),
         CredentialRequest::ProbeRepair {
             requirement,
             failed,

@@ -17,6 +17,7 @@ pub(super) const SESSION_ID: &str = "rss_00000000000000000000000002";
 pub(super) const RENEWAL_ID: &str = "rss_00000000000000000000000003";
 pub(super) const AUTHORIZATION_URL: &str = "https://claude.ai/oauth/authorize?state=runner-fixture";
 pub(super) const CODE: &str = "provider-fixture-code-kept-out-of-cloud";
+pub(super) const MALFORMED_CODE: &str = "provider-fixture-malformed-code";
 pub(super) const GENERATION: u64 = 3;
 pub(super) const LOGIN_EXPIRES_AT: &str = "2099-11-01T05:20:00Z";
 
@@ -34,22 +35,36 @@ impl SignInProgram {
         let observations = tempfile::tempdir().unwrap();
         let environment = observations.path().join("environment");
         let logouts = observations.path().join("logouts");
+        let login_parent = observations.path().join("login-parent");
         let execution = format!(
             r#"
+config_directory() {{
+    CDPATH= cd -P -- "$CLAUDE_CONFIG_DIR" && pwd -P
+}}
+
 case "$*" in
     'auth login --console --sso'|'auth login')
-        printf '%s\n' "$CLAUDE_CONFIG_DIR" "$$" "${{CLAUDE_CODE_OAUTH_TOKEN+set}}" \
+        directory=$(config_directory) || exit 1
+        printf '%s\n' "$directory" "$$" "${{CLAUDE_CODE_OAUTH_TOKEN+set}}" \
             "${{ANTHROPIC_API_KEY+set}}" "${{CLAUDE_CODE_CLOUD_SELECTORS+set}}" \
             "${{CLAUDE_CODE_USE_BEDROCK+set}}" > {environment}
+        printf '%s\n' "${{PPID-}}" > {login_parent}
         {before_address}
+        printf '%s\n' 'Login starting' >&2
         printf 'If the browser did not open, visit:\n%s\n' {address}
         printf 'Paste code here if prompted > '
         IFS= read -r code
         if [ "$code" = {code} ]; then
             : > "$CLAUDE_CONFIG_DIR/signed-in"
+            printf '%s\n' 'Login warning' >&2
             exit 0
         fi
         printf '%s\n' "$code" >&2
+        if [ "$code" = {malformed_code} ]; then
+            PATH={path}
+            export PATH
+            exec sleep 600
+        fi
         exit 1
         ;;
     'auth status --json')
@@ -61,17 +76,21 @@ case "$*" in
         exit 1
         ;;
     'auth logout')
-        printf '%s\n' "$CLAUDE_CONFIG_DIR" >> {logouts}
+        directory=$(config_directory) || exit 1
+        printf '%s\n' "$directory" >> {logouts}
         exit 0
         ;;
     *) {step} ;;
 esac
 "#,
             environment = quote(environment.to_str().unwrap()),
+            login_parent = quote(login_parent.to_str().unwrap()),
             logouts = quote(logouts.to_str().unwrap()),
             before_address = if fail_to_start { "exit 1" } else { ":" },
             address = quote(AUTHORIZATION_URL),
             code = quote(CODE),
+            malformed_code = quote(MALFORMED_CODE),
+            path = quote(&std::env::var("PATH").unwrap_or_default()),
         );
         let fixture = ClaudeCodeFixture::with_execution(
             "2.1.321 (Claude Code)",
@@ -103,6 +122,15 @@ esac
             .lines()
             .map(PathBuf::from)
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn login_parent(&self) -> u32 {
+        fs::read_to_string(self.observations.path().join("login-parent"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
     }
 }
 

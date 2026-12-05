@@ -575,6 +575,10 @@ pub fn load_cloud_continuation_seed(
     let referenced = continuation::referenced_outputs(&admitted.workflow().definition, reexecuted);
     let required: BTreeSet<_> = referenced
         .into_iter()
+        .chain(continuation::checkpoint_output_references(
+            &admitted.workflow().definition,
+            reexecuted,
+        ))
         .map(|source| (source.node.id, source.output))
         .collect();
     let mut seeds = BTreeMap::new();

@@ -736,6 +736,8 @@ pub(super) struct StepTokens {
     pub(super) assignment_id: String,
     status: watch::Sender<HoldStatus>,
     cloud_waits: OnceLock<CloudWaits>,
+    assignment_has_member: OnceLock<bool>,
+    run_actor_request: Mutex<()>,
     retry_delay: OnceLock<(Handle, Arc<dyn Sleeper>)>,
     pub(super) picks: CredentialPickRecord,
     providers: BTreeMap<String, ProviderTokens>,
@@ -815,6 +817,8 @@ impl StepTokens {
             assignment_id: asking.assignment_id.to_owned(),
             status: watch::Sender::new(HoldStatus::Active),
             cloud_waits: OnceLock::new(),
+            assignment_has_member: OnceLock::new(),
+            run_actor_request: Mutex::new(()),
             retry_delay: OnceLock::new(),
             picks: CredentialPickRecord::default(),
             providers,
@@ -926,6 +930,28 @@ impl StepTokens {
         let answer = setup.assignment_sign_in(&self.boot_id, &self.assignment_id);
         self.ensure_active()?;
         Ok(answer)
+    }
+
+    pub(super) fn assignment_has_member(&self) -> io::Result<bool> {
+        // Serialize the first questions from concurrent tree processes. Only a
+        // successful response fixes the answer for the lifetime of the hold.
+        let _request = self
+            .run_actor_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.ensure_active()?;
+        if let Some(&has_member) = self.assignment_has_member.get() {
+            return Ok(has_member);
+        }
+        let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
+        let answer = setup.assignment_has_member(&self.boot_id, &self.assignment_id);
+        self.ensure_active()?;
+        let has_member = answer.map_err(|failure| {
+            io::Error::other(format!(
+                "ask Cloud whether the run has a member: {failure:?}"
+            ))
+        })?;
+        Ok(*self.assignment_has_member.get_or_init(|| has_member))
     }
 
     pub(super) fn resolve_sign_in(&self, step: (&str, &str)) -> io::Result<AssignmentSignInAnswer> {

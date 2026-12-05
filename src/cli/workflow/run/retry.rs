@@ -353,13 +353,19 @@ impl Command {
             (workflow.clone(), inputs.clone(), maximum_parallel_steps)
         };
         // A run admitted from a tree retries only from an unchanged copy.
+        let workspace_cancellation = cancellation.clone();
         let (pending, verified, inherited_workspace) =
             match tokio::task::spawn_blocking(move || {
                 let verified = pending.verify_tree_copy();
                 let workspace = if check_inherited_workspace {
                     pending.inherited_workspace().and_then(|origin| {
                         origin
-                            .map(|origin| origin.open_child_workspace())
+                            .map(|origin| {
+                                super::create::open_inherited_workspace(
+                                    &origin,
+                                    &workspace_cancellation,
+                                )
+                            })
                             .transpose()
                     })
                 } else {

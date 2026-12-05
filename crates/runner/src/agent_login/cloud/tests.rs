@@ -11,6 +11,8 @@ const AGENT_LOGIN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
 const MATERIAL: &str = r#"{"tokens":{"access_token":"sentinel-agent-login-material"}}"#;
+const RUN_ACTOR_BOOT: &str = "rbt_00000000000000000000000001";
+const RUN_ACTOR_ASSIGNMENT: &str = "asn_00000000000000000000000001";
 
 fn client(endpoint: &Url) -> HttpAgentLoginCloud {
     HttpAgentLoginCloud::new(ServingTarget::new(
@@ -38,6 +40,69 @@ fn an_unauthorized_assignment_sign_in_is_treated_as_a_missing_sign_in() {
     let answer = client(&endpoint).assignment_sign_in("boot", "assignment");
     server.join().unwrap();
     assert!(matches!(answer, Ok(AssignmentSignInAnswer::NotSignedIn)));
+}
+
+#[test]
+fn run_actor_posts_the_assignment_and_reads_member_presence() {
+    let expected_request =
+        include_str!("../../../../../tests/fixtures/runner-credential-run-actor/v1/request.json");
+    let member = include_str!(
+        "../../../../../tests/fixtures/runner-credential-run-actor/v1/response-member.json"
+    );
+    let no_member = include_str!(
+        "../../../../../tests/fixtures/runner-credential-run-actor/v1/response-no_member.json"
+    );
+    for (body, expected) in [(member, true), (no_member, false)] {
+        let (endpoint, request, server) =
+            test_server::respond_once("200 OK", &test_server::broker_headers("", body), body);
+        let answer = client(&endpoint).assignment_has_member(RUN_ACTOR_BOOT, RUN_ACTOR_ASSIGNMENT);
+        assert_eq!(answer, Ok(expected));
+
+        server.join().unwrap();
+        let request = request.try_recv().unwrap();
+        assert!(
+            request
+                .head
+                .starts_with("POST /v1/runner/credentials/run-actor HTTP/1.1\r\n")
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
+            serde_json::from_str::<serde_json::Value>(expected_request).unwrap()
+        );
+    }
+}
+
+#[test]
+fn run_actor_keeps_refusals_and_invalid_success_bodies_as_failures() {
+    let refusal = include_str!(
+        "../../../../../tests/fixtures/runner-credential-run-actor/v1/refusal-assignment_not_current.json"
+    );
+    for (status, body, expected) in [
+        ("409 Conflict", refusal, CloudFailure::Status(409)),
+        (
+            "409 Conflict",
+            r#"{"schemaVersion":1,"reason":"unexpected"}"#,
+            CloudFailure::InvalidResponse,
+        ),
+        ("404 Not Found", "", CloudFailure::Status(404)),
+        (
+            "200 OK",
+            r#"{"schemaVersion":1,"member":false,"principalId":"unexpected"}"#,
+            CloudFailure::InvalidResponse,
+        ),
+        (
+            "200 OK",
+            r#"{"schemaVersion":2,"member":false}"#,
+            CloudFailure::InvalidResponse,
+        ),
+    ] {
+        let (endpoint, _request, server) =
+            test_server::respond_once(status, &test_server::broker_headers("", body), body);
+        let answer = client(&endpoint).assignment_has_member(RUN_ACTOR_BOOT, RUN_ACTOR_ASSIGNMENT);
+
+        assert_eq!(answer, Err(expected));
+        server.join().unwrap();
+    }
 }
 
 /// What `ask` answers of a client whose Cloud reads its one request and

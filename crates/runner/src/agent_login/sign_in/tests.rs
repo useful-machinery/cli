@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 
 use serde_json::{Value, json};
 
@@ -25,18 +26,26 @@ impl Fixture {
             .enable_all()
             .build()
             .unwrap();
-        let sign_ins = SignIns::new(
+        let sign_ins = SignIns::open(
             runtime.handle().clone(),
-            LoginDirectory::beside(&root.path().join("state.json")),
+            &LoginDirectory::beside(&root.path().join("state.json")),
             None,
             crate::telemetry::test_recorder("sign-ins").0,
-        );
+        )
+        .unwrap();
         let mut state = sign_ins.state.lock().unwrap();
         state.first_answer = true;
         state.report_due = true;
         for id in [ADA, BOB] {
             let stage = sign_ins.directories.stage(SESSION).unwrap();
-            fs::write(stage.path().join("first-generation"), b"").unwrap();
+            fs::write(
+                sign_ins
+                    .directories
+                    .staging_path(SESSION)
+                    .join("first-generation"),
+                b"",
+            )
+            .unwrap();
             sign_ins
                 .directories
                 .install(&stage, SESSION, id, 1)
@@ -126,6 +135,70 @@ fn signed_in() -> LoginStatus {
     }
 }
 
+#[tokio::test]
+async fn store_operations_keep_using_the_opened_directory_after_relocation() {
+    let root = tempfile::tempdir().unwrap();
+    let login_directory = LoginDirectory::beside(&root.path().join("state.json"));
+    let configured = login_directory.path().join("sign-ins");
+    let store = SignInDirectories::open(&login_directory).unwrap();
+    let stage = store.stage(SESSION).unwrap();
+    fs::write(store.staging_path(SESSION).join("original"), b"retained").unwrap();
+    store.install(&stage, SESSION, ADA, 1).unwrap();
+    drop(stage);
+
+    let retained = root.path().join("retained-store");
+    fs::rename(&configured, &retained).unwrap();
+    fs::create_dir_all(configured.join(ADA)).unwrap();
+    fs::write(configured.join(ADA).join("marker"), b"replacement").unwrap();
+
+    let stored = store.stored().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, ADA);
+    assert_eq!(stored[0].generation, 1);
+    assert!(store.visible_path(&stored[0]).is_err());
+    let stage = store.stage(SESSION).unwrap();
+    let retained_stage = retained.join(format!(".staging-{SESSION}"));
+    fs::write(retained_stage.join("updated"), b"new generation").unwrap();
+    store.install(&stage, SESSION, ADA, 2).unwrap();
+    drop(stage);
+    let installed = store.installed(ADA).unwrap().unwrap();
+    assert_eq!(installed.generation, 2);
+    assert_eq!(
+        fs::read(retained.join(ADA).join("updated")).unwrap(),
+        b"new generation"
+    );
+    let executable = root.path().join("fixture-program");
+    fs::write(
+        &executable,
+        b"#!/bin/sh\n\
+          test -f \"$CLAUDE_CONFIG_DIR/updated\" || exit 1\n\
+          case \"$2\" in\n\
+            status) printf '%s\\n' '{\"loggedIn\":true}' ;;\n\
+            logout) printf '%s' 'visited' > \"$CLAUDE_CONFIG_DIR/visited\" ;;\n\
+          esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let program = SignInProgram::new(&executable);
+    let directory = store.open_stored(&installed).unwrap().unwrap();
+    assert_eq!(program.status(&directory).await.state, LoginState::SignedIn);
+    program.logout(&directory).await;
+    assert_eq!(
+        fs::read(retained.join(ADA).join("visited")).unwrap(),
+        b"visited"
+    );
+    store.clear_previous().unwrap();
+    store.remove(ADA).unwrap();
+
+    assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&configured).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(configured.join(ADA)).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(configured.join(ADA).join("marker")).unwrap(),
+        b"replacement"
+    );
+}
+
 #[test]
 fn removing_one_held_sign_in_waits_only_for_its_hold_and_release_wakes_setup() {
     let f = Fixture::new();
@@ -152,7 +225,14 @@ fn a_held_renewal_keeps_the_old_generation_until_the_last_release() {
     let f = Fixture::new();
     let original = f.hold(ADA, 1, "original").unwrap();
     let stage = f.sign_ins.directories.stage(SESSION).unwrap();
-    fs::write(stage.path().join("second-generation"), b"").unwrap();
+    fs::write(
+        f.sign_ins
+            .directories
+            .staging_path(SESSION)
+            .join("second-generation"),
+        b"",
+    )
+    .unwrap();
     f.sign_ins.state.lock().unwrap().pending.insert(
         ADA.to_owned(),
         PendingInstall {

@@ -12,7 +12,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use futures_util::stream::{self, StreamExt as _};
+use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::runtime::Handle;
@@ -109,20 +109,24 @@ impl From<io::Error> for ExchangeFailure {
 }
 
 impl SignIns {
-    pub(crate) fn new(
+    pub(crate) fn open(
         runtime: Handle,
-        directory: LoginDirectory,
+        directory: &LoginDirectory,
         program: Option<SignInProgram>,
         recorder: Arc<Recorder>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        Ok(Self {
             program,
-            directories: SignInDirectories::new(directory),
+            directories: SignInDirectories::open(directory)?,
             runtime,
             recorder,
             state: Mutex::default(),
             polling: watch::Sender::new(false),
-        }
+        })
+    }
+
+    pub(crate) fn step_view_root(&self) -> useful_execution::StepViewRoot {
+        self.directories.step_view_root()
     }
 
     pub(crate) fn polling(&self) -> watch::Receiver<bool> {
@@ -354,8 +358,14 @@ impl SignIns {
             // registry can serve unrelated steps while Claude logs out here.
             drop(change);
             if let Some(program) = &self.program {
-                self.runtime
-                    .block_on(program.logout(&self.directories.path(&held.id)));
+                match self.directories.open_installed(&held.id) {
+                    Ok(Some(directory)) => self.runtime.block_on(program.logout(&directory)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        failure = Some(error.into());
+                        return true;
+                    }
+                }
             }
             let Some(mut change) = holds.change_sign_in(&held.id) else {
                 state.busy = true;
@@ -413,6 +423,7 @@ impl SignIns {
         if installed.generation != current.generation {
             return None;
         }
+        let path = self.directories.visible_path(&installed).ok()?;
         hold.generation = current.generation;
         // A retry leases a refused or exhausted sign-in again; a signed-out one has no login.
         let unmet = readiness
@@ -432,7 +443,7 @@ impl SignIns {
                 _ => Some(StepCredentialOutcome::unmet(CredentialWaitReason::Expired)),
             });
         (unmet.is_some() || holds.take_sign_in(lease_id, hold)).then_some(SignInSelection {
-            path: installed.path,
+            path,
             generation: installed.generation,
             unmet,
         })
@@ -447,21 +458,24 @@ impl SignIns {
         if stored.len() > MAXIMUM_SIGN_INS {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(self.runtime.block_on(
+        self.runtime.block_on(
             stream::iter(stored)
                 .map(|stored| async move {
                     let status = match &self.program {
-                        Some(program) => program.status(&stored.path).await,
+                        Some(program) => match self.directories.open_stored(&stored)? {
+                            Some(directory) => program.status(&directory).await,
+                            None => LoginStatus::SIGNED_OUT,
+                        },
                         None => LoginStatus::SIGNED_OUT,
                     };
                     let last_use = current.iter().chain(previous).find(|sign_in| {
                         sign_in.id == stored.id && sign_in.generation == stored.generation
                     });
-                    readiness(stored.id, stored.generation, &status, last_use)
+                    Ok(readiness(stored.id, stored.generation, &status, last_use))
                 })
                 .buffered(8)
-                .collect(),
-        ))
+                .try_collect(),
+        )
     }
 
     #[cfg(test)]
@@ -469,7 +483,11 @@ impl SignIns {
         const SESSION: &str = "rss_00000000000000000000000001";
         let mut state = self.state.lock().unwrap();
         let stage = self.directories.stage(SESSION).unwrap();
-        std::fs::write(stage.path().join("generation"), generation.to_string()).unwrap();
+        std::fs::write(
+            self.directories.staging_path(SESSION).join("generation"),
+            generation.to_string(),
+        )
+        .unwrap();
         self.directories
             .install(&stage, SESSION, id, generation)
             .unwrap();

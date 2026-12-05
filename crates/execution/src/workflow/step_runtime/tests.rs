@@ -1006,6 +1006,7 @@ async fn workflow_execution_dispatches_start_actions_to_the_step_runtime() {
         assert_eq!(
             commits[1].state.steps["task"],
             crate::workflow::runtime::StepRuntimeState {
+                checkpoint_outputs: None,
                 state: StepState::Running,
                 current_action: Some(started_action),
                 target_execution: Some(TargetExecutionNumber::FIRST),
@@ -3659,6 +3660,7 @@ async fn cancellation_during_diagnostic_join_waits_for_readers() {
             &mut launched,
             Some(Ok(status)),
             &mut leases,
+            CommandInvocation::Target,
         );
         tokio::pin!(settlement);
         std::future::poll_fn(|context| {
@@ -4863,6 +4865,7 @@ fn start_actions(admitted: &AdmittedWorkflow) -> BTreeMap<String, ActionId> {
         Action::StartStep { step, .. } => Some((step, requested.id)),
         Action::StartRecoveryHandler { .. }
         | Action::CaptureOutputs { .. }
+        | Action::RunCheckpoint { .. }
         | Action::ReleaseStepResources { .. }
         | Action::CancelStep { .. }
         | Action::ForceAbortStep { .. }
@@ -7735,6 +7738,188 @@ fn credential_answer(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn run_guarded_step_view_command(
+    root: &Path,
+    argv: &[&str],
+    hidden: &Path,
+    private_directories: Vec<PathBuf>,
+) -> TestOccurrence {
+    use crate::workflow::admission::{StepCredentialAnswer, StepCredentialOutcome};
+    use crate::workflow::document::IntegrationProvider;
+
+    fs::create_dir(root).unwrap();
+    let source = workflow_source(&[("task", None, argv)]).replacen(
+        "schemaVersion: 1\n",
+        "schemaVersion: 1\nrequires: {integrations: {github: {}}}\n",
+        1,
+    );
+    fs::write(root.join("workflow.yaml"), source).unwrap();
+    let provider = IntegrationProvider::Github;
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let resolver = StepCredentialScript {
+        provider,
+        replies: Mutex::new(
+            [StepCredentialAnswer {
+                private_directories,
+                ..credential_answer(provider, StepCredentialOutcome::Met, &[])
+            }]
+            .into(),
+        ),
+        requests,
+        releases: CredentialReleases::default(),
+    };
+    let context = ExecutionContext::new(
+        root.to_owned(),
+        ExecutionPolicyLimits::new(
+            1,
+            CaptureLimits::new(8, 1024, 4096),
+            InputLimits::new(4, 1024, 4096, 4096),
+            4096,
+        ),
+        environment_with_host_path(),
+        CancellationPolicy::new(CancellationSource::new(), Duration::from_secs(1)),
+    )
+    .with_step_view_roots(vec![crate::StepViewRoot::open(hidden).unwrap()])
+    .with_step_credentials(Arc::new(resolver));
+    let admitted = admit_workflow(
+        resolution::resolve(root, Path::new("workflow.yaml")).unwrap(),
+        ResolvedInputs::default(),
+        context,
+    )
+    .unwrap();
+    let action = start_actions(&admitted)["task"];
+    let (sender, mut receiver) = occurrence_channel(NonZeroUsize::new(4).unwrap());
+    let artifacts = test_artifacts(&admitted);
+    let (store, control) = BlockingGuardStore::new();
+    control.release_register();
+    let runtime = StepRuntime::with_observer(
+        admitted,
+        artifacts.staging,
+        artifacts.inputs,
+        StepDiagnosticLog::default(),
+        sender,
+        TestClock,
+        NoopExecutionObserver,
+        AgentExecution::disabled(),
+        ProcessGuardRegistry::durable(Arc::new(store)),
+    );
+    let execution =
+        tokio::spawn(async move { runtime.execute_step("task".to_owned(), action).await });
+    let first = next_occurrence(&mut receiver).await;
+    let terminal = if matches!(first, Occurrence::StepStarted { .. }) {
+        next_occurrence(&mut receiver).await
+    } else {
+        first
+    };
+    assert_eq!(execution.await.unwrap(), Ok(()));
+    assert_eq!(received.try_recv().unwrap().step, "task");
+    terminal
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn guarded_step_view_exposes_only_the_directory_offered_by_the_resolver() {
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let hidden = temporary.path().join("sign-ins");
+        let visible = hidden.join("visible");
+        fs::create_dir_all(&visible).unwrap();
+        fs::create_dir(hidden.join("other")).unwrap();
+        fs::write(visible.join("marker"), "leased directory").unwrap();
+        let hidden_arg = hidden.to_str().unwrap();
+
+        let leased = temporary.path().join("leased");
+        let terminal = run_guarded_step_view_command(
+            &leased,
+            &[
+                "/bin/sh",
+                "-ec",
+                r#"ls -A "$1" > listing; cat "$1/visible/marker" > marker; exit 23"#,
+                "step",
+                hidden_arg,
+            ],
+            &hidden,
+            vec![visible],
+        )
+        .await;
+        assert_eq!(
+            fs::read_to_string(leased.join("listing")).unwrap(),
+            "visible\n"
+        );
+        assert_eq!(
+            fs::read_to_string(leased.join("marker")).unwrap(),
+            "leased directory"
+        );
+        assert!(
+            matches!(
+                terminal,
+                Occurrence::StepExecutionFailed {
+                    cause: StepFailureCause::Execution(StepExecutionFailure::Command(
+                        CommandExecutionFailure::UnsuccessfulExit { code: Some(23) },
+                    )),
+                    ..
+                }
+            ),
+            "{terminal:?}"
+        );
+
+        let unleased = temporary.path().join("unleased");
+        let terminal = run_guarded_step_view_command(
+            &unleased,
+            &[
+                "/bin/sh",
+                "-ec",
+                r#"ls -A "$1" > listing"#,
+                "step",
+                hidden_arg,
+            ],
+            &hidden,
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            matches!(terminal, Occurrence::StepExecutionCompleted { .. }),
+            "{terminal:?}"
+        );
+        assert!(fs::read(unleased.join("listing")).unwrap().is_empty());
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn guarded_step_view_reports_an_unexecutable_program_as_a_start_failure() {
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let hidden = temporary.path().join("sign-ins");
+        fs::create_dir(&hidden).unwrap();
+        let program = hidden.join("program");
+        fs::write(&program, "#!/bin/sh\nexit 19\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let terminal = run_guarded_step_view_command(
+            &temporary.path().join("work"),
+            &[program.to_str().unwrap()],
+            &hidden,
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            matches!(
+                terminal,
+                Occurrence::StepStartFailed {
+                    cause: StepFailureCause::Start(StepStartFailure::CommandLaunch(
+                        CommandLaunchFailure::NotFound
+                    )),
+                    ..
+                }
+            ),
+            "{terminal:?}"
+        );
+    })
+    .await;
+}
+
 #[derive(Clone)]
 struct RecordingCredentialAgent(Arc<Mutex<Vec<String>>>);
 
@@ -7958,6 +8143,7 @@ async fn an_unmet_requirement_without_a_member_lists_the_remaining_repairers() {
                     requirement: Some(requirement.clone()),
                     has_step_credential_resolver: true,
                     cloud_credential_mode,
+                    no_member: false,
                 },
             ))
             .unwrap();

@@ -1,0 +1,6 @@
+schemaVersion: 1
+steps:
+  build:
+    kind: cmd
+    command: {argv: ["true"]}
+    workspace: {type: write, checkpoint: {argv: ["restore"]}}

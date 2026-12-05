@@ -43,8 +43,8 @@ use useful_execution::{
     CONTROL_ANSWER, CONTROL_APPROVE, CONTROL_HAND_BACK, CONTROL_LIFT, CONTROL_RETRY,
     CancellationReason, CancellationSource, CaptureCancellation, ControlEvent,
     LocalRunDirectoryError, RUNNER_CHILDREN_LOCK_ENVIRONMENT, RUNNER_DISK_GATE_ENVIRONMENT,
-    RUNNER_STEP_FENCE_ENVIRONMENT, StoppedChildGuard, WITHDRAWN_OUTCOME, mark_owner_liveness_pipe,
-    start_in_new_session, wait_identity,
+    RUNNER_STEP_FENCE_ENVIRONMENT, StepViewRoot, StoppedChildGuard, WITHDRAWN_OUTCOME,
+    mark_owner_liveness_pipe, start_in_new_session, wait_identity,
 };
 use useful_runner_protocol::{
     RunControlAction, RunControlAnswer, RunControlOutcome, RunWaitEvent, RunWaitEventOutcome,
@@ -109,6 +109,8 @@ pub(in crate::service) struct UsefulCommand {
     pub(in crate::service) environment: CommandEnvironment,
     /// The private resolver held for this tree run.
     pub(in crate::service) step_credentials: Option<Arc<super::StepCredentialSocket>>,
+    /// The runner-private directories that the tree runtime covers for each step.
+    pub(in crate::service) step_view_roots: Vec<StepViewRoot>,
     /// The run's activity, which counts each command in flight and which a setup's install
     /// or removal holds, so no command starts during one.
     pub(in crate::service) activity: Arc<RunActivity>,
@@ -188,6 +190,18 @@ impl UsefulCommand {
             variables.insert(socket_name.into(), socket.address().into());
         } else {
             variables.remove(OsStr::new(socket_name));
+        }
+        let view_name = useful_execution::STEP_VIEW_ROOTS_ENVIRONMENT;
+        if self.step_view_roots.is_empty() {
+            variables.remove(OsStr::new(view_name));
+        } else {
+            let roots = serde_json::to_string(&self.step_view_roots).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("encode step view roots: {error}"),
+                )
+            })?;
+            variables.insert(view_name.into(), roots.into());
         }
         variables.insert("USEFUL_HOME".into(), self.home.clone().into_os_string());
 

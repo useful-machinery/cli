@@ -249,6 +249,9 @@ fn recovery_detail(
         RecoveryTerminationV1::Recovered { execution_number } => format!(
             "recovered · target execution {execution_number} · output owner target execution {execution_number}"
         ),
+        RecoveryTerminationV1::CheckpointFailed { execution_number } => {
+            format!("checkpoint_failed · target execution {execution_number} · no output owner")
+        }
         RecoveryTerminationV1::Exhausted { execution_number } => {
             format!("exhausted · target execution {execution_number} · no output owner")
         }

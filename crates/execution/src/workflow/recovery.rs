@@ -760,7 +760,8 @@ fn project_cause(phase: FailurePhase, cause: &StepFailureCause) -> RecoveryCause
         StepFailureCause::Start(_)
         | StepFailureCause::Execution(_)
         | StepFailureCause::OutputCapture(_)
-        | StepFailureCause::RecoveryHandler(_) => RecoveryCause::of_kind(kind),
+        | StepFailureCause::RecoveryHandler(_)
+        | StepFailureCause::WorkspaceCheckpoint(_) => RecoveryCause::of_kind(kind),
     }
 }
 

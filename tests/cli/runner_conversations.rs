@@ -133,10 +133,20 @@ async fn send_gateway_entry(
 
 async fn assert_runner_entry(
     socket: &mut RunnerSession,
-    entry: Entry,
+    mut entry: Entry,
     normalizer: &mut RunnerFrameNormalizer,
     name: &str,
 ) {
+    // The recordings model a runner with step isolation, which requires Linux.
+    if !cfg!(target_os = "linux")
+        && let Some(frame) = entry.payload.as_mut()
+        && frame["type"] == "hello"
+    {
+        frame["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("isolatesSteps");
+    }
     let (kind, payload) = match socket.receive().await {
         Some(Ok(RunnerMessage::Frame(mut frame))) => {
             normalizer.normalize(&mut frame);

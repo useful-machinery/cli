@@ -36,16 +36,15 @@ pub fn start_in_new_session(command: &mut Command) {
 /// worker role: that executable dispatches the worker roles and may be its own worker.
 static DISPATCHES_WORKER_ROLES: AtomicBool = AtomicBool::new(false);
 
-/// Records that the running executable dispatches the internal worker roles. Only the three
-/// `internal_worker_requested` predicates, of the child-guard, result-validation and Claude Code
-/// result-tool roles, call this; a test never does, because the record is process-wide and would
-/// make the whole harness its own worker.
+/// Records that the running executable dispatches execution's internal worker roles.
+/// The worker-role startup checks call this. A test never does because the record is
+/// process-wide and would make the whole harness its own worker.
 pub(crate) fn record_internal_worker_dispatch() {
     DISPATCHES_WORKER_ROLES.store(true, Ordering::Relaxed);
 }
 
-/// The executable launched in the child-guard, result-validation and Claude Code result-tool
-/// worker roles. A shipped build is its own worker. A test build resolves it with
+/// The executable launched in execution's internal worker roles. A shipped build is its
+/// own worker. A test build resolves it with
 /// [`test_build_internal_worker_executable`].
 pub(crate) fn internal_worker_executable() -> io::Result<PathBuf> {
     if cfg!(any(test, feature = "test-fixtures")) {
@@ -95,11 +94,11 @@ fn test_build_internal_worker_executable(
     test_build_worker_example(executable)
 }
 
-/// The `internal-worker` example beside a test harness, `<profile>/examples/internal-worker`
-/// for a harness at `<profile>/deps/<crate>-<hash>`, which a plain `cargo test -p useful-execution`
-/// builds and no other package's test command does. A `--all-targets` build compiles the
-/// example as a test harness instead, so such a run builds the ordinary example and names it in
-/// `USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE`, as `cli/scripts/check-suite` does.
+/// The separately built `internal-worker` example beside a test harness,
+/// `<profile>/examples/internal-worker` for a harness at `<profile>/deps/<crate>-<hash>`.
+/// A `--all-targets` test builds the example as a test harness, so build the ordinary
+/// example and name it in `USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE`, as
+/// `cli/scripts/check-suite` does.
 fn test_build_worker_example(test_executable: &Path) -> io::Result<PathBuf> {
     let example = test_executable
         .parent()

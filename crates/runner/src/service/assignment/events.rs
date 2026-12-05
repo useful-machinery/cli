@@ -710,6 +710,7 @@ impl AssignmentManager {
             command_environment: crate::agent_login::CommandEnvironment::process(
                 self.environment.clone(),
             ),
+            step_view_roots: self.tree_run.step_view_roots().to_vec(),
             execution_version: Arc::clone(&self.execution_version),
             outbox: self.outbox.clone(),
             guard_processes: self.guard_processes,

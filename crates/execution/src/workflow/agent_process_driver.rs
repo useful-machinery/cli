@@ -40,6 +40,7 @@ use super::process_group::{
 use super::result_validation::{
     AuthoritativeResultValidator, ProcessResultValidationWorker, ResultValidationWorker,
 };
+use super::step_view::StepView;
 use tracing::Instrument as _;
 
 pub(crate) async fn report_invocation(
@@ -529,6 +530,7 @@ pub(super) struct Launch<'a> {
     pub(super) executable: &'a Path,
     pub(super) arguments: &'a [OsString],
     pub(super) environment: &'a [(OsString, OsString)],
+    step_view: Option<&'a StepView>,
     pub(super) guards: &'a ProcessGuardRegistry,
     pub(super) step: &'a str,
     pub(super) sequence: u64,
@@ -548,6 +550,7 @@ impl<'a> Launch<'a> {
             executable: invocation.adapter().executable(),
             arguments,
             environment,
+            step_view: invocation.process().environment().step_view(),
             guards: invocation.process_guards(),
             step: invocation.identity().step(),
             sequence: invocation.identity().invocation().transition_sequence.get(),
@@ -571,6 +574,7 @@ impl<'a> Launch<'a> {
                 self.executable,
                 self.arguments,
                 self.environment,
+                self.step_view,
                 self.guards.children_lock_path(),
                 self.cancellation,
                 bind,
@@ -583,6 +587,7 @@ impl<'a> Launch<'a> {
                     self.executable,
                     self.arguments,
                     self.environment,
+                    self.step_view,
                     self.guards.children_lock_path(),
                     self.cancellation,
                     bind,

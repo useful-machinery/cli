@@ -408,11 +408,15 @@ async fn stop(session: &mut AssignmentSession) {
 
 #[cfg(target_os = "linux")]
 mod containment {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::path::PathBuf;
+
     use rustix::process::{Pid, Signal, kill_process};
     use tokio::io::AsyncWriteExt as _;
     use useful_test_support::watchdog::host_scaled_watchdog;
 
-    use super::super::assignment::{WATCHDOG, effect};
+    use super::super::assignment::{WATCHDOG, effect, step_host_pid};
     use super::super::codex_harness::{
         APPROVAL, CodexContainment, CodexFrame, CodexInterrupt, CodexProtocol, LEAD_THREAD,
         TURN_ID, lead_notification, terminal,
@@ -456,15 +460,27 @@ mod containment {
             }
         }
 
-        fn pid(&self, name: &str) -> Option<Pid> {
-            fs::read_to_string(self.0.path().join(name))
-                .ok()
-                .and_then(|pid| Pid::from_raw(pid.parse().unwrap()))
+        fn pid(&self, name: &str) -> Option<Result<Pid, Vec<Pid>>> {
+            let control = self.0.path();
+            let recorded = fs::read_to_string(control.join(name)).ok()?;
+            let pid = Pid::from_raw(recorded.parse().unwrap()).unwrap();
+            let token = if name == "leader" {
+                PathBuf::from(OsString::from_vec(
+                    fs::read(control.join("leader-token")).unwrap(),
+                ))
+            } else {
+                control.to_owned()
+            };
+            Some(step_host_pid(pid, &token))
         }
 
         async fn ready(&self, marker: &str) -> [Pid; 2] {
             wait_for_containment_marker(self.0.path(), marker, WATCHDOG).await;
-            let pids = ["leader", "descendant"].map(|name| self.pid(name).unwrap());
+            let pids = ["leader", "descendant"].map(|name| {
+                self.pid(name).unwrap().unwrap_or_else(|matches| {
+                    panic!("expected one host process for the Codex {name}, found {matches:?}")
+                })
+            });
             assert!(pids.into_iter().all(process_is_live), "{pids:?}");
             pids
         }
@@ -485,7 +501,9 @@ mod containment {
             // The runner owns the process group. Bound fixture lifetime if the
             // runner test fails before it reaches the normal cleanup assertions.
             for name in ["descendant", "leader"] {
-                if let Some(pid) = self.pid(name).filter(|&pid| process_is_live(pid)) {
+                if let Some(Ok(pid)) = self.pid(name)
+                    && process_is_live(pid)
+                {
                     let _ = kill_process(pid, Signal::KILL);
                 }
             }

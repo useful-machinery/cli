@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,10 +9,11 @@ use rustix::io::Errno;
 use super::admission::AdmittedWorkflow;
 use super::execution_root::AdmittedExecutionRoot;
 use super::local_run::{
-    LocalRunDirectoryError, PRIVATE_DIRECTORY, create_or_open_directory, open_directory_at,
+    LocalRunDirectoryError, PRIVATE_DIRECTORY, WorkspaceRebuildInput, create_or_open_directory,
+    open_directory_at,
 };
 use super::step_runtime::WorkingDirectoryFailure;
-use super::validated::StepWorkspace;
+use super::validated::{StepWorkspace, ValidatedWorkspaceRebuild};
 use crate::owned_tree::{self, RemovalError, remove_tree_at};
 
 pub(super) const WORKSPACES_DIRECTORY: &str = "workspaces";
@@ -19,15 +21,51 @@ pub(super) const WORKSPACES_DIRECTORY: &str = "workspaces";
 /// The checkout passed to a child workflow. The admitted directory handle stays
 /// bound while a stage is prepared and while its processes run.
 #[derive(Clone, Debug)]
-pub struct ChildWorkspace(pub(super) AdmittedExecutionRoot);
+pub struct ChildWorkspace {
+    pub(super) root: AdmittedExecutionRoot,
+    pub(super) checkpoint: Option<Result<Arc<ResolvedWorkspaceCheckpoint>, String>>,
+}
 
 impl ChildWorkspace {
+    pub(super) fn new(root: AdmittedExecutionRoot) -> Self {
+        Self {
+            root,
+            checkpoint: None,
+        }
+    }
+
+    pub fn with_checkpoint(
+        mut self,
+        checkpoint: Result<ResolvedWorkspaceCheckpoint, String>,
+    ) -> Self {
+        self.checkpoint = Some(checkpoint.map(Arc::new));
+        self
+    }
+
     pub fn path(&self) -> &std::path::Path {
-        self.0.provenance_path()
+        self.root.provenance_path()
     }
 
     pub fn established(&self) -> bool {
-        self.0.is_established_workspace()
+        self.root.is_established_workspace()
+    }
+}
+
+/// A received workspace's checkpoint, in the creating run's admission and with its
+/// retained bindings. The writer supplies the point and working directory.
+pub struct ResolvedWorkspaceCheckpoint {
+    pub(super) creator: String,
+    pub(super) admitted: AdmittedWorkflow,
+    pub(super) declaration: Arc<ValidatedWorkspaceRebuild>,
+    pub(super) inputs: BTreeMap<String, WorkspaceRebuildInput>,
+}
+
+impl std::fmt::Debug for ResolvedWorkspaceCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResolvedWorkspaceCheckpoint")
+            .field("creator", &self.creator)
+            .finish_non_exhaustive()
     }
 }
 

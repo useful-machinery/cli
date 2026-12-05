@@ -38,6 +38,9 @@ use super::socket_alias::{
     SOCKET_ALIAS_NAME, create_socket_alias_retry, random_socket_alias_directory,
     remove_socket_alias,
 };
+use super::step_view::StepView;
+#[cfg(target_os = "linux")]
+use super::step_view::{decode_step_environment, encode_step_environment};
 
 const INTERNAL_WORKER_ENVIRONMENT: &str = "USEFUL_INTERNAL_CHILD_GUARD_WORKER";
 const INTERNAL_ROOT_ENVIRONMENT: &str = "USEFUL_INTERNAL_CHILD_GUARD_ROOT";
@@ -131,6 +134,8 @@ struct LaunchManifest {
     streaming_standard_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     children_lock_path: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_view: Option<StepView>,
 }
 
 impl LaunchManifest {
@@ -139,6 +144,7 @@ impl LaunchManifest {
         arguments: &[OsString],
         streaming_standard_input: bool,
         children_lock_path: Option<&Path>,
+        step_view: Option<&StepView>,
     ) -> Self {
         Self {
             program: program.as_os_str().as_bytes().to_vec(),
@@ -148,6 +154,7 @@ impl LaunchManifest {
                 .collect(),
             streaming_standard_input,
             children_lock_path: children_lock_path.map(|path| path.as_os_str().as_bytes().to_vec()),
+            step_view: step_view.cloned(),
         }
     }
 
@@ -195,19 +202,15 @@ impl StoppedChildGuard {
         program: &Path,
         arguments: &[OsString],
         environment: &[(OsString, OsString)],
+        step_view: Option<&StepView>,
         children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
         configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let (child, _standard_input) = Self::spawn_inner(
-            program,
-            arguments,
-            environment,
-            false,
-            children_lock_path,
-            cancellation,
-            configure,
-        )?;
+        let manifest =
+            LaunchManifest::new(program, arguments, false, children_lock_path, step_view);
+        let (child, _standard_input) =
+            Self::spawn_inner(manifest, environment, cancellation, configure)?;
         Ok(child)
     }
 
@@ -215,19 +218,14 @@ impl StoppedChildGuard {
         program: &Path,
         arguments: &[OsString],
         environment: &[(OsString, OsString)],
+        step_view: Option<&StepView>,
         children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
         configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
     ) -> io::Result<(Self, tokio::net::UnixStream)> {
-        let (mut child, standard_input) = Self::spawn_inner(
-            program,
-            arguments,
-            environment,
-            true,
-            children_lock_path,
-            cancellation,
-            configure,
-        )?;
+        let manifest = LaunchManifest::new(program, arguments, true, children_lock_path, step_view);
+        let (mut child, standard_input) =
+            Self::spawn_inner(manifest, environment, cancellation, configure)?;
         match standard_input {
             Some(standard_input) => Ok((child, standard_input)),
             None => {
@@ -240,11 +238,8 @@ impl StoppedChildGuard {
     }
 
     fn spawn_inner(
-        program: &Path,
-        arguments: &[OsString],
+        manifest: LaunchManifest,
         environment: &[(OsString, OsString)],
-        streaming_standard_input: bool,
-        children_lock_path: Option<&Path>,
         cancellation: &ChildGuardCancellation,
         configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
     ) -> io::Result<(Self, Option<tokio::net::UnixStream>)> {
@@ -256,27 +251,31 @@ impl StoppedChildGuard {
         }
         let staging = create_guard_staging()?;
         let activity_lease = create_activity_lease(staging.path())?;
-        let standard_input_listener = streaming_standard_input
+        let standard_input_listener = manifest
+            .streaming_standard_input
             .then(|| {
                 with_staging_socket(staging.path(), STANDARD_INPUT_SOCKET, |socket| {
                     UnixListener::bind(socket)
                 })
             })
             .transpose()?;
-        let manifest = LaunchManifest::new(
-            program,
-            arguments,
-            streaming_standard_input,
-            children_lock_path,
-        );
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
         fs::write(staging.path().join(MANIFEST_FILE), manifest_bytes)?;
 
         let executable = child_guard_worker_executable()?;
         let mut command = Command::new(executable);
+        command.env_clear();
+        if manifest.step_view.is_none() {
+            command.envs(environment.iter().cloned());
+        }
+        #[cfg(target_os = "linux")]
+        if manifest.step_view.is_some() {
+            encode_step_environment(
+                command.as_std_mut(),
+                environment.iter().map(|(name, value)| (name, value)),
+            );
+        }
         command
-            .env_clear()
-            .envs(environment.iter().cloned())
             .env(INTERNAL_WORKER_ENVIRONMENT, GUARD_WORKER)
             .env(INTERNAL_ROOT_ENVIRONMENT, staging.path())
             .stdin(Stdio::piped())
@@ -399,6 +398,7 @@ impl StoppedChildGuard {
             program,
             arguments,
             environment,
+            None,
             Some(children_lock_path),
             &cancellation,
             |command| {
@@ -918,7 +918,7 @@ fn run_leader_worker() -> Result<(), ()> {
     if getppid() != Some(expected_parent) {
         return Err(());
     }
-    let mut exec_boundary = with_staging_socket(&root, EXEC_BOUNDARY_SOCKET, |socket| {
+    let exec_boundary = with_staging_socket(&root, EXEC_BOUNDARY_SOCKET, |socket| {
         UnixStream::connect(socket)
     })
     .map_err(|_| ())?;
@@ -942,16 +942,29 @@ fn run_leader_worker() -> Result<(), ()> {
     }
 
     let mut command = std::process::Command::new(manifest.program());
+    #[cfg(target_os = "linux")]
+    if manifest.step_view.is_some() {
+        command.env_clear().envs(decode_step_environment());
+    }
     command
         .args(manifest.arguments())
         .env_remove(INTERNAL_WORKER_ENVIRONMENT)
         .env_remove(INTERNAL_ROOT_ENVIRONMENT)
-        .env_remove(INTERNAL_PARENT_ENVIRONMENT)
-        .stdin(standard_input.map_or_else(Stdio::null, |standard_input| {
-            Stdio::from(OwnedFd::from(standard_input))
-        }));
-    let error = command.exec();
-    let raw_error = error.raw_os_error().unwrap_or(-1).to_string();
+        .env_remove(INTERNAL_PARENT_ENVIRONMENT);
+    let standard_input = standard_input.map_or_else(Stdio::null, |standard_input| {
+        Stdio::from(OwnedFd::from(standard_input))
+    });
+    let mut exec_boundary = Some(exec_boundary);
+    let errno = if let Some(view) = &manifest.step_view {
+        match view.launch(&command, standard_input, || drop(exec_boundary.take())) {
+            Ok(impossible) => match impossible {},
+            Err(error) => error.raw_os_error(),
+        }
+    } else {
+        command.stdin(standard_input).exec().raw_os_error()
+    };
+    let mut exec_boundary = exec_boundary.ok_or(())?;
+    let raw_error = errno.unwrap_or(-1).to_string();
     exec_boundary
         .write_all(raw_error.as_bytes())
         .and_then(|()| exec_boundary.flush())
@@ -1176,6 +1189,7 @@ mod tests {
             &arguments,
             &[],
             None,
+            None,
             &cancellation,
             |_| Ok(()),
         )
@@ -1338,6 +1352,7 @@ mod tests {
                 OsString::from("private-sentinel"),
             )],
             None,
+            None,
             &cancellation,
             |_| Ok(()),
         )
@@ -1385,6 +1400,7 @@ mod tests {
             &std::env::current_exe().unwrap(),
             &arguments,
             &[],
+            None,
             children_lock_path,
             cancellation,
             |_| Ok(()),
@@ -1499,6 +1515,7 @@ mod tests {
             ],
             streaming_standard_input: false,
             children_lock_path: None,
+            step_view: None,
         };
         fs::write(
             staging.path().join(MANIFEST_FILE),
@@ -1576,6 +1593,7 @@ mod tests {
             arguments: vec![],
             streaming_standard_input: false,
             children_lock_path: None,
+            step_view: None,
         };
         fs::write(
             staging.path().join(MANIFEST_FILE),
@@ -1755,6 +1773,7 @@ mod tests {
             &std::env::current_exe().unwrap(),
             &arguments,
             &environment,
+            None,
             None,
             &cancellation,
             |_| Ok(()),
@@ -2005,6 +2024,7 @@ mod tests {
                 &std::env::current_exe().unwrap(),
                 &arguments,
                 &environment,
+                None,
                 None,
                 &cancellation,
                 |_| Ok(()),

@@ -238,6 +238,18 @@ pub(super) fn wrote_workspace(step: &ValidatedStep, ran_handler: bool) -> bool {
     workspace_use_wrote(step.common().workspace_use, ran_handler)
 }
 
+pub(super) fn workspace_checkpoint_creator<'a>(
+    workflow: &ValidatedWorkflow,
+    step: &'a ValidatedStep,
+    may_run_handler: bool,
+) -> Option<&'a str> {
+    let StepWorkspace::Established { by } = &step.common().workspace else {
+        return None;
+    };
+    (wrote_workspace(step, may_run_handler) && workflow.workspace_checkpoints.contains_key(by))
+        .then_some(by.as_str())
+}
+
 fn workspace_use_wrote(use_kind: DeclaredWorkspace, ran_handler: bool) -> bool {
     match use_kind {
         DeclaredWorkspace::New | DeclaredWorkspace::Write => true,
@@ -810,7 +822,7 @@ pub async fn wait_release(
                 &history,
                 boundary,
                 Some(&copy_root),
-                definition.starting_workspace_rebuild.is_some(),
+                false,
                 history.latest_creator(boundary).is_some_and(|visit| {
                     visit.rebuild
                         && entry_inherits(&definition, target, &BTreeSet::new(), &visit.step)
@@ -1346,6 +1358,36 @@ pub(crate) fn referenced_outputs<'a>(
             .cloned(),
     );
     references
+}
+
+/// A checkpoint can read inherited outputs that the selected node's body never references.
+/// A missing binding fails when the checkpoint is reached.
+pub(super) fn checkpoint_output_references(
+    workflow: &ValidatedWorkflow,
+    reexecuted: &[String],
+) -> BTreeSet<ResolvedOutputSource> {
+    let steps = reexecuted.iter().filter_map(|id| {
+        let step = workflow.steps.get(id)?;
+        let may_run_handler = workflow
+            .recoveries
+            .get(id)
+            .and_then(Option::as_ref)
+            .is_some_and(|recovery| recovery.handler.is_some());
+        workspace_checkpoint_creator(workflow, step, may_run_handler)
+    });
+    let finalizers = workflow
+        .finalizers
+        .values()
+        .filter_map(|finalizer| workspace_checkpoint_creator(workflow, &finalizer.body, false));
+    steps
+        .chain(finalizers)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|creator| workflow.workspace_checkpoints.get(creator))
+        .flat_map(|checkpoint| checkpoint.inputs.values())
+        .flat_map(|reference| reference.source.output_sources())
+        .cloned()
+        .collect()
 }
 
 fn check_step_references(step: &ValidatedStep, references: &mut BTreeSet<ResolvedOutputSource>) {
@@ -2016,8 +2058,6 @@ steps:
         std::fs::write(
             root.join("root.yaml"),
             r#"schemaVersion: 1
-startingWorkspace:
-  rebuild: {argv: ["true"]}
 steps:
   design: {kind: workflow, workflow: child.yaml, on: {succeeded: build, failed: exit.failed}}
   build: {kind: workflow, workflow: child.yaml, on: {succeeded: exit.succeeded, failed: exit.failed}}
@@ -2729,7 +2769,7 @@ steps:
     }
 
     #[test]
-    fn definition_comparison_excludes_workspace_rebuild() {
+    fn definition_comparison_excludes_workspace_checkpoint_and_rebuild() {
         use std::{fs, path::Path};
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
@@ -2745,14 +2785,12 @@ steps:
             super::super::resolution::resolve(root, file).unwrap()
         };
         let previous = resolve("new");
-        let with_rebuild = resolve("{type: new, rebuild: {argv: ['true']}}");
-        let changed_rebuild = resolve("{type: new, rebuild: {argv: ['restore']}}");
-        assert!(!definition_changed(&with_rebuild, &previous, "cached"));
-        assert!(!definition_changed(
-            &changed_rebuild,
-            &with_rebuild,
-            "cached"
-        ));
+        for field in ["rebuild", "checkpoint"] {
+            let with_command = resolve(&format!("{{type: new, {field}: {{argv: ['true']}}}}"));
+            let changed = resolve(&format!("{{type: new, {field}: {{argv: ['changed']}}}}"));
+            assert!(!definition_changed(&with_command, &previous, "cached"));
+            assert!(!definition_changed(&changed, &with_command, "cached"));
+        }
     }
 
     #[test]

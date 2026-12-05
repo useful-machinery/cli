@@ -1357,8 +1357,8 @@ fn report_target(deployment: &str, failure: &MemberGrantFailure, pool: bool) -> 
         MemberGrantFailure::RunnerSignInRefused(refusal) => match refusal {
             RunnerSignInRefusal::RunnerUnavailable => refused(
                 "runner_unavailable",
-                "error: the runner is disconnected or uses host credential mode",
-                "Check the runner's connection and credential mode:\n  useful runner show RUNNER",
+                "error: the runner is disconnected, uses host credential mode, or does not isolate steps outside your personal pool",
+                "Check the runner's connection, credential mode and pool:\n  useful runner show RUNNER\nCheck step isolation on the runner's host:\n  useful runner doctor --check execution.step-isolation",
             ),
             RunnerSignInRefusal::SessionConflict => refused(
                 "sign_in_in_progress",

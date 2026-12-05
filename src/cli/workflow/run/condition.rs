@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use useful_execution::{
     ConditionError, ConditionSource, EnvironmentSnapshot, ExternalEvent, HOST_CHECK_BOUND,
-    LocalRunDirectoryError, RECORDED_CONDITIONS, StepCredentialResolver, WaitRecord,
+    LocalRunDirectoryError, RECORDED_CONDITIONS, StepCredentialResolver, StepView, WaitRecord,
     observe_credential_condition, observe_host_condition,
 };
 
@@ -22,6 +22,7 @@ type Observe = fn(&WaitRecord) -> Result<Vec<ExternalEvent>, ConditionError>;
 pub(super) struct Conditions {
     conditions: Vec<(&'static str, &'static str, Observe)>,
     step_credentials: Option<Arc<dyn StepCredentialResolver>>,
+    step_view: Option<StepView>,
 }
 
 impl Default for Conditions {
@@ -33,6 +34,7 @@ impl Default for Conditions {
                 github::observe_queue_settled,
             )],
             step_credentials: useful_runner::step_credentials_from_environment(),
+            step_view: StepView::from_environment(),
         }
     }
 }
@@ -88,7 +90,7 @@ impl ConditionSource for Conditions {
         observe_host_condition(
             run_directory,
             wait,
-            &EnvironmentSnapshot::new(env::vars_os()),
+            &EnvironmentSnapshot::new(env::vars_os()).with_step_view(self.step_view.clone()),
             HOST_CHECK_BOUND,
         )
     }

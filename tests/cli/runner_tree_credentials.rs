@@ -9,7 +9,6 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustix::process::test_kill_process;
 use serde_json::{Value, json};
-use useful_test_support::watchdog::host_scaled_duration;
 
 use super::api_test_support::split_request;
 use super::assignment::{
@@ -21,7 +20,6 @@ use super::gateway::{RunnerHttpReply, RunnerWelcome};
 use super::harness::{RecordedLaunch, only_recorded_launch};
 use super::pi_installation::quote;
 use super::poll_until;
-use super::poll_until_with_timeout;
 use super::run;
 use super::run_records::{RunRecordStore, TreeFile};
 use super::runner_agent_login::{AGENT_LOGIN_ID, clear_service_credentials, private_json_answer};
@@ -46,6 +44,7 @@ const PROVIDERS: &str = "/v1/runner/credentials/providers";
 const HOST_DECLARATIONS: &str = "/v1/runner/credentials/host-declarations";
 const SOURCES: &str = "/v1/runner/credential-sources";
 const SIGN_IN: &str = "/v1/runner/credentials/sign-in";
+const RUN_ACTOR: &str = "/v1/runner/credentials/run-actor";
 
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 const AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
@@ -85,6 +84,7 @@ struct CloudState {
     codex: Option<Codex>,
     sign_ins: Option<SignInCloud>,
     step_sign_ins: BTreeMap<String, StepSignIn>,
+    run_actors: BTreeMap<String, bool>,
     bedrock: bool,
     coding_agent_keys: BTreeMap<(&'static str, &'static str), (&'static str, u64)>,
     token_failure_reply: TokenFailureReply,
@@ -137,6 +137,16 @@ impl Cloud {
                 .unwrap()
                 .to_owned(),
             answer,
+        );
+    }
+
+    fn run_actor(&self, offer: &Value, member: bool) {
+        self.0.lock().unwrap().run_actors.insert(
+            offer["payload"]["assignmentId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            member,
         );
     }
 
@@ -211,6 +221,7 @@ impl Cloud {
                 | HOST_DECLARATIONS
                 | SOURCES
                 | SIGN_IN
+                | RUN_ACTOR
         ) {
             return None;
         }
@@ -356,9 +367,21 @@ impl Cloud {
             }
             SOURCES => source_response("204 No Content", Value::Null).into(),
             SIGN_IN => step_sign_in_answer(&state, &body),
+            RUN_ACTOR => run_actor_answer(&state, &body)?,
             _ => return None,
         })
     }
+}
+
+fn run_actor_answer(state: &CloudState, request: &Value) -> Option<RunnerHttpReply> {
+    let assignment = request["assignmentId"].as_str().unwrap();
+    let member = state.run_actors.get(assignment)?;
+    let response = if *member {
+        include_str!("../fixtures/runner-credential-run-actor/v1/response-member.json")
+    } else {
+        include_str!("../fixtures/runner-credential-run-actor/v1/response-no_member.json")
+    };
+    Some(ok(&serde_json::from_str(response).unwrap()))
 }
 
 fn step_sign_in_answer(state: &CloudState, request: &Value) -> RunnerHttpReply {
@@ -1263,6 +1286,96 @@ const CLAUDE_VARIABLES: &[&str] = &[
     "ANTHROPIC_FOUNDRY_API_KEY",
 ];
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_step_view_hides_another_actors_claude_sign_in() {
+    // SC-SIGNIN-11
+    let sign_ins = SignInCloud::starting();
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+    cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
+    let witnesses = Witnesses::new();
+    let observation = witnesses.path("release");
+    let stand_in = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+    let program = SignInProgram::with_step(
+        false,
+        &format!(
+            "env > {observation};\n\
+             if [ -n \"${{CLAUDE_CONFIG_DIR-}}\" ] && [ -f \"$CLAUDE_CONFIG_DIR/signed-in\" ]; then\n\
+                 printf 'LOGIN_MARKER=present\\n' >> {observation};\n\
+             fi;\n\
+             exec {stand_in} \"$@\"",
+            observation = quote(observation.to_str().unwrap()),
+            stand_in = quote(stand_in.path_directory().join("claude").to_str().unwrap()),
+        ),
+    );
+    fs::copy(
+        program.path_directory().join("claude"),
+        witnesses.path("claude"),
+    )
+    .unwrap();
+
+    let mut bob = observer(
+        "TREE_CREDENTIAL_BEFORE",
+        &[
+            "TREE_CREDENTIAL_AFTER",
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_API_KEY",
+        ],
+        false,
+    );
+    bob["name"] = "observeSignInIsolation".into();
+    bob["requires"] = json!({"integrations": {"claude_code": {"as": "any"}}});
+    bob["steps"]["observe"]["command"]["argv"][2] = json!(
+        r#"
+        { IFS= read -r sign_ins; IFS= read -r ada; IFS= read -r runner_pid; } < "$TREE_CREDENTIAL_AFTER"
+        ls -A "$sign_ins" > "$TREE_CREDENTIAL_BEFORE"
+        if cat "$ada/signed-in" > /dev/null 2>&1; then
+            printf 'login-marker-readable\n' >> "$TREE_CREDENTIAL_BEFORE"
+        fi
+        if ls "/proc/$runner_pid" > /dev/null 2>&1; then
+            printf 'runner-process-visible\n' >> "$TREE_CREDENTIAL_BEFORE"
+        fi
+    "#
+    );
+    let bob_records = records(&[(ROOT, bob)]).await;
+    let ada_records = agent_records(&sign_in_agent_workflow().to_string()).await;
+    let mode = Some("cloud");
+    let routes = sign_in_tree_routes(&ada_records, [&bob_records]);
+    let mut session = connect_with_routes(routes, &cloud, &witnesses, mode, &[]).await;
+    complete_sign_in(&session, &sign_ins, GENERATION).await;
+    let directory = actor_sign_in_directory(&session, &program);
+    assert!(directory.join("signed-in").is_file());
+    let pid = program.login_parent();
+    assert!(Path::new("/proc").join(pid.to_string()).exists());
+    fs::write(
+        witnesses.path("after"),
+        format!(
+            "{}\n{}\n{pid}\n",
+            directory.parent().unwrap().display(),
+            directory.display()
+        ),
+    )
+    .unwrap();
+
+    let bob = offer_in_mode(bob_records.numbered_offer_without_source(ROOT, 100), mode);
+    session.start_numbered(&bob, 101).await;
+    session.finish_tree(&bob, "succeeded").await;
+    assert!(
+        cloud
+            .requests(SIGN_IN)
+            .iter()
+            .any(|request| { request["assignmentId"] == bob["payload"]["assignmentId"] })
+    );
+    assert_eq!(fs::read_to_string(witnesses.path("before")).unwrap(), "");
+
+    let ada = offer_in_mode(ada_records.numbered_offer_without_source(ROOT, 200), mode);
+    cloud.step_sign_in(&ada, StepSignIn::Ada(GENERATION));
+    session.start_numbered(&ada, 201).await;
+    session.finish_tree(&ada, "succeeded").await;
+    assert_step_sign_in(&observation, directory.to_str().unwrap(), None);
+}
+
 #[tokio::test]
 async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     let sign_ins = SignInCloud::starting();
@@ -1299,48 +1412,16 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
         witnesses.path("claude"),
     )
     .unwrap();
-    let mut any = json!({
-        "schemaVersion": 1,
-        "name": "observeActorSignIn",
-        "requires": {"integrations": {"claude_code": {"as": "any"}}},
-        "agentProfiles": {"claude": {"harness": {
-            "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
-        }}},
-        "steps": {"invoke": {"kind": "agent", "agent": {
-            "profile": "claude", "systemPrompt": "system.md", "message": {
-                "text": [{"file": "system.md"}]
-            }
-        }}}
-    });
+    let mut any = sign_in_agent_workflow();
     let any_document = any.to_string();
     any["name"] = "observeMemberSignIn".into();
     any["requires"]["integrations"]["claude_code"]["as"] = "member".into();
     let member_document = any.to_string();
-    let records = sign_in_agent_records(&any_document).await;
-    let member_records = sign_in_agent_records(&member_document).await;
+    let records = agent_records(&any_document).await;
+    let member_records = agent_records(&member_document).await;
     let forwards_token = sign_in_forward_records("CLAUDE_CODE_OAUTH_TOKEN").await;
     let forwards_dir = sign_in_forward_records("CLAUDE_CONFIG_DIR").await;
-    let alternatives = [&member_records, &forwards_token, &forwards_dir].map(|store| {
-        let offer = store.offer_without_source(ROOT);
-        (
-            offer["payload"]["executionSpec"]["workflowTree"]["digest"].clone(),
-            store.routes(),
-        )
-    });
-    let routes = records.routes();
-    let select = move |route: &[u8], request: &[u8]| {
-        if route == b"/v1/runner/workflow-trees/download-capabilities" {
-            let (_, body) = split_request(request).unwrap();
-            let body: Value = serde_json::from_slice(body).unwrap();
-            if let Some((_, alternative)) = alternatives
-                .iter()
-                .find(|(digest, _)| *digest == body["digest"])
-            {
-                return alternative(route, request);
-            }
-        }
-        routes(route, request)
-    };
+    let routes = sign_in_tree_routes(&records, [&member_records, &forwards_token, &forwards_dir]);
     let mode = Some("cloud");
     let service: Vec<_> = SERVICE_BLOCKED
         .iter()
@@ -1348,11 +1429,10 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
         .chain([(BEDROCK_SELECTOR, "1")])
         .collect();
     cloud.declare_bedrock();
-    let mut session = connect_with_routes(select, &cloud, &witnesses, mode, &service).await;
+    let mut session = connect_with_routes(routes, &cloud, &witnesses, mode, &service).await;
     // The sync that starts the sign-in reports the participant's status while it awaits code.
     complete_sign_in(&session, &sign_ins, GENERATION).await;
-    let (stage, _, _) = program.environment();
-    let directory = stage.with_file_name(SIGN_IN_ID);
+    let directory = actor_sign_in_directory(&session, &program);
     let actor_path = directory.to_str().unwrap();
     let member_key = coding_agent_key_material("anthropic", 1);
     let org_key = coding_agent_key_material("anthropic", 2);
@@ -1463,7 +1543,50 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     assert!(asked.contains(&format!("asn_{:026}", 1000)));
 }
 
-async fn sign_in_agent_records(document: &str) -> RunRecordStore {
+fn sign_in_agent_workflow() -> Value {
+    json!({
+        "schemaVersion": 1,
+        "name": "observeActorSignIn",
+        "requires": {"integrations": {"claude_code": {"as": "any"}}},
+        "agentProfiles": {"claude": {"harness": {
+            "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
+        }}},
+        "steps": {"invoke": {"kind": "agent", "agent": {
+            "profile": "claude", "systemPrompt": "system.md", "message": {
+                "text": [{"file": "system.md"}]
+            }
+        }}}
+    })
+}
+
+fn sign_in_tree_routes<const N: usize>(
+    primary: &RunRecordStore,
+    alternatives: [&RunRecordStore; N],
+) -> impl Fn(&[u8], &[u8]) -> Option<RunnerHttpReply> + Send + Sync + use<N> {
+    let alternatives = alternatives.map(|store| {
+        let offer = store.offer_without_source(ROOT);
+        (
+            offer["payload"]["executionSpec"]["workflowTree"]["digest"].clone(),
+            store.routes(),
+        )
+    });
+    let routes = primary.routes();
+    move |route: &[u8], request: &[u8]| {
+        if route == b"/v1/runner/workflow-trees/download-capabilities" {
+            let (_, body) = split_request(request).unwrap();
+            let body: Value = serde_json::from_slice(body).unwrap();
+            if let Some((_, alternative)) = alternatives
+                .iter()
+                .find(|(digest, _)| *digest == body["digest"])
+            {
+                return alternative(route, request);
+            }
+        }
+        routes(route, request)
+    }
+}
+
+async fn agent_records(document: &str) -> RunRecordStore {
     RunRecordStore::start(&[
         TreeFile {
             path: ROOT,
@@ -1496,6 +1619,19 @@ async fn complete_sign_in(session: &AssignmentSession, cloud: &SignInCloud, gene
     })
     .await
     .unwrap();
+}
+
+fn actor_sign_in_directory(session: &AssignmentSession, program: &SignInProgram) -> PathBuf {
+    let (staging, _, _) = program.environment();
+    let configured = session
+        .state_directory()
+        .join(".runner-agent-login/sign-ins")
+        .join(SIGN_IN_ID);
+    assert_eq!(
+        configured.canonicalize().unwrap(),
+        staging.with_file_name(SIGN_IN_ID)
+    );
+    configured
 }
 
 fn assert_step_sign_in(observation: &Path, actor_path: &str, key: Option<&str>) {
@@ -1576,6 +1712,37 @@ impl ClaudeKeyFailure {
     }
 }
 
+fn failing_coding_agent(failure: ClaudeKeyFailure) -> (ClaudeCodeStandIn, Witnesses) {
+    let claude = failure.stand_in();
+    let witnesses = Witnesses::new();
+    fs::copy(
+        claude.path_directory().join("claude"),
+        witnesses.path("claude"),
+    )
+    .unwrap();
+    (claude, witnesses)
+}
+
+async fn coding_agent_failure_records(integration: &str) -> RunRecordStore {
+    let document = json!({
+        "schemaVersion": 1,
+        "name": "observeTokenFailure",
+        "requires": {"integrations": {integration: {"as": "any"}}},
+        "agentProfiles": {"claude": {"harness": {
+            "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
+        }}},
+        "steps": {"invoke": {
+            "kind": "agent",
+            "agent": {
+                "profile": "claude", "systemPrompt": "system.md",
+                "message": {"text": [{"file": "system.md"}]}
+            }
+        }}
+    })
+    .to_string();
+    agent_records(&document).await
+}
+
 async fn observe_coding_agent_token_failure(
     failure: ClaudeKeyFailure,
     reply: TokenFailureReply,
@@ -1591,45 +1758,10 @@ async fn observe_coding_agent_token_failure(
     cloud.coding_agent_key(provider, "member", MEMBER_AGENT_KEY, 3);
     cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
 
-    let claude = failure.stand_in();
-    let witnesses = Witnesses::new();
-    fs::copy(
-        claude.path_directory().join("claude"),
-        witnesses.path("claude"),
-    )
-    .unwrap();
-
+    let (claude, witnesses) = failing_coding_agent(failure);
     // The failed step waits for its credential. A retry resolves it again from the same
     // workflow and assignment while the failure's issued key is still held.
-    let workflow = json!({
-        "schemaVersion": 1,
-        "name": "observeTokenFailure",
-        "requires": {"integrations": {integration: {"as": "any"}}},
-        "agentProfiles": {"claude": {"harness": {
-            "kind": "claude_code", "config": {"model": "fixture/claude", "effort": "xhigh"}
-        }}},
-        "steps": {"invoke": {
-            "kind": "agent",
-            "agent": {
-                "profile": "claude", "systemPrompt": "system.md",
-                "message": {"text": [{"file": "system.md"}]}
-            }
-        }}
-    });
-    let document = workflow.to_string();
-    let records = RunRecordStore::start(&[
-        TreeFile {
-            path: ROOT,
-            bytes: document.as_bytes(),
-            executable: false,
-        },
-        TreeFile {
-            path: "system.md",
-            bytes: b"Exercise the fixture harness.",
-            executable: false,
-        },
-    ])
-    .await;
+    let records = coding_agent_failure_records(integration).await;
     let mode = Some("cloud");
     let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
     let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
@@ -1743,6 +1875,31 @@ async fn observe_coding_agent_token_failure(
     } else {
         assert!(records.is_empty(), "{records:?}");
     }
+}
+
+#[tokio::test]
+async fn claude_code_key_failure_wait_omits_the_member_when_the_run_has_none() {
+    let cloud = Cloud::default();
+    cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
+    let (_claude, witnesses) = failing_coding_agent(ClaudeKeyFailure::Unauthorized);
+    let records = coding_agent_failure_records("claude_code").await;
+    let mode = Some("cloud");
+    let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
+    cloud.step_sign_in(&offer, StepSignIn::NoMember);
+    cloud.run_actor(&offer, false);
+    let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
+    session
+        .offer_and_prepare(&offer, time::Duration::minutes(15))
+        .await;
+    session.expect(&offer, "assignment_accepted").await;
+    session.authorize_start(&offer, 2).await;
+
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(
+        wait["credential"],
+        json!({"provider": "claude_code", "reason": "refused", "repairers": ["org"]}),
+        "{wait}"
+    );
 }
 
 #[tokio::test]
@@ -2770,28 +2927,23 @@ async fn an_unanswered_required_token_holds_the_cloud_step_until_cloud_answers()
 
     // The held step asks again when it next reads its start gate, 30 seconds on.
     cloud.github(grant());
-    wait_for_held_step(&witnesses.path("before")).await;
-    session.finish_tree(&offer, "succeeded").await;
+    // Keep reading the Gateway socket while the step is held so its keepalives continue.
+    let finish = session
+        .until_before_ack_within("execution_finished", Duration::from_secs(60), |frame| {
+            frame["type"] == "execution_finished"
+                && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+        })
+        .await;
+    assert_eq!(
+        finish["payload"]["outcome"]["outcome"], "succeeded",
+        "{finish}"
+    );
+    session.socket.acknowledge(&finish).await.unwrap();
     assert_eq!(
         environment(&witnesses.path("before"))["GH_TOKEN"],
         github_token(1)
     );
     assert!(cloud.requests(ACCESS_TOKEN).len() > 1);
-}
-
-/// Waits past the 30 seconds after which a step held for a credential asks again.
-async fn wait_for_held_step(witness: &Path) {
-    let witness = witness.to_owned();
-    tokio::task::spawn_blocking(move || {
-        poll_until_with_timeout(
-            "the held step to start",
-            host_scaled_duration(Duration::from_secs(60)),
-            || witness.exists(),
-            |started| *started,
-        )
-    })
-    .await
-    .unwrap();
 }
 
 #[tokio::test]

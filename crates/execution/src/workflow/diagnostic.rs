@@ -165,27 +165,36 @@ impl StepDiagnosticLog {
             .cloned()
     }
 
-    /// Captured output for a command node in its terminal state.
+    /// Captured output for a command node in its terminal state: its own command's, or its
+    /// workspace checkpoint's when the node failed at `checkpoint` and the checkpoint launched.
     pub fn command_output_for_state<Output>(
         &self,
         step: &str,
         state: &StepState<Output>,
     ) -> Option<StepDiagnostic> {
-        if matches!(
-            state,
-            StepState::Failed { detail }
-                if matches!(detail.phase, FailurePhase::Start | FailurePhase::Condition)
-        ) {
-            return None;
+        let failed_at = match state {
+            StepState::Failed { detail } => Some(detail.phase),
+            _ => None,
+        };
+        match failed_at {
+            Some(FailurePhase::Start | FailurePhase::Condition) => None,
+            Some(FailurePhase::Checkpoint) => self.latest(step, true).or_else(|| self.get(step)),
+            Some(FailurePhase::Execution | FailurePhase::OutputCapture) | None => self.get(step),
         }
-        self.get(step)
     }
 
+    /// The output of the node's latest target execution, never a recovery handler's or a
+    /// workspace checkpoint's.
     pub(crate) fn get(&self, step: &str) -> Option<StepDiagnostic> {
+        self.latest(step, false)
+    }
+
+    fn latest(&self, step: &str, checkpoint: bool) -> Option<StepDiagnostic> {
         let recovery_handlers = lock_recovery_handlers(&self.recovery_handlers).clone();
         lock_entries(&self.entries).iter().rev().find_map(
             |((entry_step, invocation), diagnostic)| {
                 (entry_step == step
+                    && invocation.is_workspace_checkpoint() == checkpoint
                     && !recovery_handlers.contains(&(entry_step.clone(), *invocation)))
                 .then(|| diagnostic.clone())
             },

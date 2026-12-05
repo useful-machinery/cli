@@ -1291,12 +1291,15 @@ fn workspace_rebuild_declarations_decode() {
     assert_eq!(rebuild.argv, ["restore", "--snapshot"]);
     assert_eq!(
         rebuild.inputs,
-        BTreeMap::from([(
-            "revision".to_owned(),
-            ValueReference::Input {
-                name: "revision".to_owned(),
-            },
-        )])
+        BTreeMap::from([
+            ("point".to_owned(), ValueReference::WorkspacePoint),
+            (
+                "revision".to_owned(),
+                ValueReference::Input {
+                    name: "revision".to_owned(),
+                },
+            ),
+        ])
     );
     assert_eq!(
         rebuild.environment_passthrough,
@@ -1307,12 +1310,6 @@ fn workspace_rebuild_declarations_decode() {
         workflow.finalizers["cleanup"].workspace,
         Some(document::DeclaredWorkspace::None)
     );
-
-    let starting_workspace = workflow.root.unwrap().starting_workspace.unwrap();
-    assert_eq!(starting_workspace.argv, ["true"]);
-    assert!(starting_workspace.inputs.is_empty());
-    assert_eq!(starting_workspace.environment_passthrough, None);
-    assert!(starting_workspace.infrastructure_exit_codes.is_empty());
 }
 
 #[test]
@@ -1399,6 +1396,12 @@ fn a_structural_failure_names_the_field_and_the_rule() {
             None,
         ),
         ("recovery-at-root.yaml", "recovery", "unknown_field", None),
+        (
+            "starting-workspace.yaml",
+            "startingWorkspace",
+            "unknown_field",
+            None,
+        ),
         (
             "codex-extra-config.yaml",
             "agentProfiles.invalid.harness.config.modelProvider",
