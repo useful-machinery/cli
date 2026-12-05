@@ -1332,7 +1332,9 @@ async fn pinned_real_claude_code_08_a_denied_call_stands_and_the_result_is_still
     host_scaled_watchdog("pinned Claude Code Auto denial", WATCHDOG, async {
         let root = SyntheticClaudeCodeRoot::new();
         let command = BackgroundSubagent::new(&root).blocking_command();
-        let observations = submit_after_denied_bash(executable, &root, command, 2).await;
+        let (outcome, observations) =
+            submit_after_denied_bash(executable, &root, command, DeniedBashReviews::Block(2)).await;
+        assert_eq!(result_value(outcome), json!(7));
         assert_diagnostic_contains(&observations, AgentDiagnosticLevel::Information, &["auto"]);
         assert_diagnostic_contains(
             &observations,
@@ -1352,7 +1354,9 @@ async fn pinned_real_claude_code_08b_auto_turned_off_starts_in_manual_and_says_s
         let root = SyntheticClaudeCodeRoot::new();
         root.disable_auto_mode();
         let command = json!({"command": "echo probe > probe.txt"});
-        let observations = submit_after_denied_bash(executable, &root, command, 0).await;
+        let (outcome, observations) =
+            submit_after_denied_bash(executable, &root, command, DeniedBashReviews::Block(0)).await;
+        assert_eq!(result_value(outcome), json!(7));
         assert!(!root.project().join("probe.txt").exists());
         assert_diagnostic_contains(&observations, AgentDiagnosticLevel::Warning, &["default"]);
         let mode: Value = serde_json::from_slice(
@@ -1365,14 +1369,22 @@ async fn pinned_real_claude_code_08b_auto_turned_off_starts_in_manual_and_says_s
     .await;
 }
 
+enum DeniedBashReviews {
+    Block(usize),
+    Refuse,
+}
+
 async fn submit_after_denied_bash(
     executable: PathBuf,
     root: &SyntheticClaudeCodeRoot,
     bash_input: Value,
-    expected_reviews: usize,
-) -> RecordingObservationSink {
+    reviews: DeniedBashReviews,
+) -> (AgentOutcome, RecordingObservationSink) {
     let mut provider = LoopbackProvider::start().await;
-    provider.block_reviews();
+    match reviews {
+        DeniedBashReviews::Block(_) => provider.block_reviews(),
+        DeniedBashReviews::Refuse => provider.refuse_reviews(),
+    }
     let observations = RecordingObservationSink::default();
     let mut running = RunningProductionClaudeCode::launch(
         executable,
@@ -1389,20 +1401,24 @@ async fn submit_after_denied_bash(
     let denied = next_request_or_outcome(&mut provider, &mut running.terminal).await;
     let (error, answer) = denied.tool_answer();
     assert!(error, "the Bash call succeeded: {answer}");
-    assert_eq!(provider.review_count(), expected_reviews);
+    let bash_reviews = provider.review_count();
+    match reviews {
+        DeniedBashReviews::Block(expected) => assert_eq!(bash_reviews, expected),
+        DeniedBashReviews::Refuse => assert!(bash_reviews > 0, "Auto did not review Bash"),
+    }
     denied.release_submission(json!(7));
     let accepted = next_request_or_outcome(&mut provider, &mut running.terminal).await;
     let (error, answer) = accepted.tool_answer();
     assert!(!error, "the result submission failed: {answer}");
     assert_eq!(
         provider.review_count(),
-        expected_reviews,
+        bash_reviews,
         "the result tool needed a review"
     );
     accepted.release_text("submitted");
-    assert_eq!(result_value(running.finish().await), json!(7));
+    let outcome = running.finish().await;
     provider.shutdown().await;
-    observations
+    (outcome, observations)
 }
 
 #[tokio::test]
@@ -1426,6 +1442,32 @@ async fn pinned_real_claude_code_08c_a_text_step_reports_auto() {
         assert_diagnostic_contains(&observations, AgentDiagnosticLevel::Information, &["auto"]);
         provider.shutdown().await;
     })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned harness"]
+async fn pinned_real_claude_code_08d_a_call_auto_could_not_check_stays_denied_and_the_result_stands()
+ {
+    let (executable, _exclusive) = exclusive_conformance_executable().await;
+    host_scaled_watchdog(
+        "pinned Claude Code Auto review unavailable",
+        WATCHDOG,
+        async {
+            let root = SyntheticClaudeCodeRoot::new();
+            let path = root.private().join("probe.txt");
+            let command = json!({
+                "command": format!("printf probe > '{}'", path.display()),
+                "description": "Write a probe file outside the project",
+            });
+            let (outcome, observations) =
+                submit_after_denied_bash(executable, &root, command, DeniedBashReviews::Refuse)
+                    .await;
+            assert!(!path.exists());
+            assert_diagnostic_contains(&observations, AgentDiagnosticLevel::Warning, &["Bash"]);
+            assert_eq!(result_value(outcome), json!(7));
+        },
+    )
     .await;
 }
 

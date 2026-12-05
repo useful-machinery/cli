@@ -63,14 +63,15 @@ fn normal_mode_arguments_and_input_frame_are_exact() {
         result
     );
     assert_eq!(
-        FIXED_INVOCATION_ENVIRONMENT,
-        [
+        FIXED_INVOCATION_ENVIRONMENT.as_slice(),
+        &[
             ("DISABLE_UPDATES", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
             ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
             ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
             ("CLAUDE_CODE_EXIT_AFTER_STOP_DELAY", "5000"),
+            ("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", "1"),
         ]
     );
 

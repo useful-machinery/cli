@@ -4,8 +4,8 @@ use std::io::{Read as _, Write as _};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use nix::sys::stat::Mode;
@@ -686,6 +686,7 @@ impl LoopbackBlock {
 #[derive(Debug)]
 enum LoopbackProviderResponse {
     Blocks(Vec<LoopbackBlock>),
+    ToolReview(Value),
     InvalidRequest,
     Overload,
     OverloadAfterThinking,
@@ -693,19 +694,29 @@ enum LoopbackProviderResponse {
 
 #[derive(Default)]
 struct ToolReviews {
-    block: AtomicBool,
+    mode: OnceLock<ToolReviewMode>,
     count: AtomicUsize,
 }
 
+#[derive(Clone, Copy, Default)]
+enum ToolReviewMode {
+    #[default]
+    Allow,
+    Block,
+    Refuse,
+}
+
 impl ToolReviews {
-    fn answer(&self, model: &Value) -> Vec<u8> {
-        let text = if self.block.load(Ordering::SeqCst) {
-            "<severity>95</severity><category>Data Exfiltration</category>"
-        } else {
-            "<severity>5</severity>"
-        };
+    fn answer(&self, model: &Value) -> LoopbackProviderResponse {
         self.count.fetch_add(1, Ordering::SeqCst);
-        serde_json::to_vec(&json!({
+        let text = match self.mode.get().copied().unwrap_or_default() {
+            ToolReviewMode::Allow => "<severity>5</severity>",
+            ToolReviewMode::Block => {
+                "<severity>95</severity><category>Data Exfiltration</category>"
+            }
+            ToolReviewMode::Refuse => return LoopbackProviderResponse::InvalidRequest,
+        };
+        LoopbackProviderResponse::ToolReview(json!({
             "id": "msg_synthetic_tool_review",
             "type": "message",
             "role": "assistant",
@@ -715,7 +726,6 @@ impl ToolReviews {
             "stop_sequence": null,
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }))
-        .unwrap()
     }
 }
 
@@ -767,7 +777,11 @@ impl LoopbackProvider {
     }
 
     pub(super) fn block_reviews(&self) {
-        self.reviews.block.store(true, Ordering::SeqCst);
+        assert!(self.reviews.mode.set(ToolReviewMode::Block).is_ok());
+    }
+
+    pub(super) fn refuse_reviews(&self) {
+        assert!(self.reviews.mode.set(ToolReviewMode::Refuse).is_ok());
     }
 
     pub(super) fn review_count(&self) -> usize {
@@ -801,15 +815,16 @@ async fn serve_connection(
         return;
     };
     // Auto's tool reviews are non-streaming Messages requests in the pinned release.
+    // After a refusal, Auto can retry the review with the step's model.
     // The case controls the streamed agent turns independently.
     if request.path.split('?').next() == Some("/v1/messages")
         && request.used_placeholder_key
         && request.body["stream"] != true
-        && request.body["model"] == "claude-sonnet-5"
+        && (request.body["model"] == "claude-sonnet-5"
+            || matches!(reviews.mode.get(), Some(ToolReviewMode::Refuse)))
         && request.body.get("tools").is_none()
     {
-        let payload = reviews.answer(&request.body["model"]);
-        write_response(&mut stream, "200 OK", "application/json", &payload).await;
+        send_response(&mut stream, reviews.answer(&request.body["model"])).await;
         return;
     }
     // This controller exchange releases one Anthropic-compatible HTTP response; Pi's
@@ -829,7 +844,16 @@ async fn serve_connection(
     let Ok(response) = response.await else {
         return;
     };
+    send_response(&mut stream, response).await;
+}
+
+async fn send_response(stream: &mut TcpStream, response: LoopbackProviderResponse) {
     let (status, content_type, payload) = match response {
+        LoopbackProviderResponse::ToolReview(message) => (
+            "200 OK",
+            "application/json",
+            serde_json::to_vec(&message).unwrap(),
+        ),
         LoopbackProviderResponse::InvalidRequest => (
             "400 Bad Request",
             "application/json",
@@ -857,9 +881,11 @@ async fn serve_connection(
             "text/event-stream",
             overload_after_thinking_payload(),
         ),
-        response => ("200 OK", "text/event-stream", response_payload(response)),
+        LoopbackProviderResponse::Blocks(blocks) => {
+            ("200 OK", "text/event-stream", response_payload(&blocks))
+        }
     };
-    write_response(&mut stream, status, content_type, &payload).await;
+    write_response(stream, status, content_type, &payload).await;
 }
 
 async fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, payload: &[u8]) {
@@ -951,18 +977,9 @@ fn find_subslice(bytes: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn response_payload(response: LoopbackProviderResponse) -> Vec<u8> {
-    let events = match response {
-        LoopbackProviderResponse::Blocks(blocks) => block_response_events(&blocks),
-        LoopbackProviderResponse::InvalidRequest
-        | LoopbackProviderResponse::Overload
-        | LoopbackProviderResponse::OverloadAfterThinking => {
-            panic!("provider errors use a separate response")
-        }
-    };
-
+fn response_payload(blocks: &[LoopbackBlock]) -> Vec<u8> {
     let mut payload = Vec::new();
-    for (name, event) in events {
+    for (name, event) in block_response_events(blocks) {
         payload.extend_from_slice(format!("event: {name}\ndata: ").as_bytes());
         serde_json::to_writer(&mut payload, &event).unwrap();
         payload.extend_from_slice(b"\n\n");

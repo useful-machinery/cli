@@ -112,13 +112,16 @@ const PERMISSION_MODE: &str = "auto";
 /// Set for every invocation over the runner's environment. Claude Code exits by itself five
 /// seconds after its work is done (`CLAUDE_CODE_EXIT_AFTER_STOP_DELAY`), which is how a step
 /// ends.
-pub(crate) const FIXED_INVOCATION_ENVIRONMENT: [(&str, &str); 6] = [
+/// On 2.1.337 and later, `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR` keeps a denied
+/// call that Auto could not check from marking the turn's result `is_error: true`.
+pub(crate) const FIXED_INVOCATION_ENVIRONMENT: [(&str, &str); 7] = [
     ("DISABLE_UPDATES", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
     ("CLAUDE_CODE_EXIT_AFTER_STOP_DELAY", "5000"),
+    ("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", "1"),
 ];
 
 // Keep each closed profile's limits beside its native adapter so future profile changes

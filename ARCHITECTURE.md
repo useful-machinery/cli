@@ -110,7 +110,7 @@ Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.
 `ValidatedPiInstallation`; the repository separately qualifies exact release `1.8.0`.
 Claude Code maps canonical stable versions in
 `>=2.1.234 <2.2.0` into `ValidatedClaudeCodeInstallation`; the repository separately
-qualifies exact release `2.1.336`. Codex maps stable `>=0.147.0 <0.174.0`
+qualifies exact release `2.1.337`. Codex maps stable `>=0.147.0 <0.174.0`
 installations with the maintained App Server schema capabilities into
 `ValidatedCodexInstallation`; the repository separately qualifies exact release
 `0.173.0`. Each harness also maps a capability-compatible stable release strictly newer

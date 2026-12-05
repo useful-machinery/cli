@@ -228,6 +228,7 @@ fn launch_narrows_environment_and_uses_canonical_cwd_and_own_process_group() {
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
         ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
         ("CLAUDE_CODE_EXIT_AFTER_STOP_DELAY", "5000"),
+        ("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", "1"),
     ]);
     let process = only_launch(&claude).process;
     assert_eq!(
