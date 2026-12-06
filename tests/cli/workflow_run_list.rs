@@ -617,23 +617,23 @@ fn cloud_list(
     (output, server.finish())
 }
 
-/// The page of Cloud runs a deployment answers: one waiting run with an owner and one running
-/// run with none, and `nextCursor` `next-page`.
-pub(super) fn cloud_list_item(id: &str, owner: Value, state: &str) -> Value {
+pub(super) fn cloud_list_item(id: &str, owner: Value, pool_scope: &str, state: &str) -> Value {
     json!({
         "id": id, "displayName": "Release checks", "projectId": PROJECT_ID,
         "workflowPath": "workflows/build.yaml", "state": "running",
         "createdAt": "2025-01-03T00:00:00Z", "updatedAt": "2025-01-03T01:00:00Z",
-        "integrationContext": {}, "placement": null, "owner": owner,
+        "integrationContext": {}, "placement": null, "owner": owner, "poolScope": pool_scope,
         "workflowState": state, "workflowWait": null,
     })
 }
 
+/// A waiting run owned by a member on the project's pools and an unowned running run on a
+/// personal pool, with `nextCursor` `next-page`.
 fn cloud_page() -> Value {
     json!({
         "items": [
-            cloud_list_item(RUN_ID, json!("prn_01k0z6r1w8f4jy2m7q9v3x5abc"), "waiting"),
-            cloud_list_item("run_01k0z6r1w8f4jy2m7q9v3x5abd", Value::Null, "running"),
+            cloud_list_item(RUN_ID, json!("prn_01k0z6r1w8f4jy2m7q9v3x5abc"), "project", "waiting"),
+            cloud_list_item("run_01k0z6r1w8f4jy2m7q9v3x5abd", Value::Null, "personal", "running"),
         ],
         "nextCursor": "next-page",
     })
@@ -704,8 +704,8 @@ fn list_prints_the_home_and_then_one_page_of_cloud_runs() {
     assert_eq!(runs.len(), 3, "{document}");
     assert_eq!(runs[0]["on"], "local", "{document}");
     assert_eq!(runs[0]["id"], local_id.as_str(), "{document}");
-    assert_eq!(runs[1], placed(&items[0], "personal"), "{document}");
-    assert_eq!(runs[2], placed(&items[1], "project"), "{document}");
+    assert_eq!(runs[1], placed(&items[0], "project"), "{document}");
+    assert_eq!(runs[2], placed(&items[1], "personal"), "{document}");
     assert_eq!(
         document["cloud"],
         json!({"asked": true, "organizationRef": ORGANIZATION, "nextCursor": "next-page"}),
@@ -728,8 +728,20 @@ fn list_prints_the_home_and_then_one_page_of_cloud_runs() {
         .filter(|line| !line.starts_with(' '))
         .map(|line| line.split(' ').next().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(leads, ["local", "personal", "project", "next"], "{report}");
+    assert_eq!(leads, ["local", "project", "personal", "next"], "{report}");
     assert_eq!(report.lines().last(), Some("next cursor: next-page"));
+
+    for (place, item) in [("project", &items[0]), ("personal", &items[1])] {
+        let (output, _) = cloud_list(
+            home,
+            &["--org", ORGANIZATION, "--on", place, "--json"],
+            true,
+            &[],
+            vec![page_response(&page), empty_held_page_response()],
+        );
+        let document = parsed(&output);
+        assert_eq!(document["runs"], json!([placed(item, place)]), "{document}");
+    }
 
     let (output, requests) = cloud_list(
         home,
@@ -755,7 +767,7 @@ fn list_prints_the_home_and_then_one_page_of_cloud_runs() {
     let runs = document["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2, "{document}");
     assert_eq!(runs[0]["id"], local_id.as_str(), "{document}");
-    assert_eq!(runs[1], placed(&items[0], "personal"), "{document}");
+    assert_eq!(runs[1], placed(&items[0], "project"), "{document}");
 
     let (output, requests) = cloud_list(
         home,

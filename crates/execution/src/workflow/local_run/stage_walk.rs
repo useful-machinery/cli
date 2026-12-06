@@ -58,13 +58,7 @@ impl StageWalk {
         let visits = &self.reached()[..end];
         let index = visits
             .iter()
-            .rposition(|visit| {
-                visit.step == child.step
-                    && visit
-                        .children
-                        .iter()
-                        .any(|entry| entry.item == child.item && entry.ordinal == child.ordinal)
-            })
+            .rposition(|visit| visit.owns_child(child))
             .ok_or(LocalRunDirectoryError::StateConflict)?;
         Ok(&visits[index + 1..])
     }
@@ -208,6 +202,21 @@ pub struct WorkspaceOrigin {
     checkpoint: bool,
 }
 
+/// A directly entered child's starting workspace and the stage that supplied it.
+#[derive(Clone)]
+pub struct InheritedWorkspace {
+    pub origin: WorkspaceOrigin,
+    stage: ChildRunDirectory,
+    parent_run: String,
+    owner: String,
+    preceding_visits: Arc<[PrecedingWorkspaceVisits]>,
+}
+
+struct PrecedingWorkspaceVisits {
+    directory: PathBuf,
+    visits: Vec<StageVisit>,
+}
+
 /// The retained part of a creating run's admission. The CLI supplies the launch
 /// environment and execution root from the current run.
 pub struct CheckpointRunAdmission {
@@ -241,6 +250,25 @@ struct StageWorkspacePoints {
 }
 
 impl StageWorkspacePoints {
+    fn record_creator(
+        &mut self,
+        creator: &StageWorkspaceCreator,
+    ) -> Result<(), LocalRunDirectoryError> {
+        let mut children = std::iter::once(&creator.child).chain(&creator.nested).rev();
+        let mut child = children
+            .next()
+            .ok_or(LocalRunDirectoryError::StateConflict)?;
+        self.record_run(
+            &child.directory,
+            StageWorkspaceWrites::CreatedAt(&creator.step),
+        )?;
+        for parent in children {
+            self.record_run(&parent.directory, StageWorkspaceWrites::PassedFrom(child))?;
+            child = parent;
+        }
+        Ok(())
+    }
+
     fn record_run(
         &mut self,
         directory: &Path,
@@ -436,6 +464,16 @@ impl WorkspaceOrigin {
         self.checkpoint
     }
 
+    pub fn declares_rebuild(&self) -> bool {
+        self.rebuild
+    }
+
+    fn creator_succeeded(&self, state: &LocalRunStateV2) -> Result<bool, LocalRunDirectoryError> {
+        let index = LocalRunStateIndex::new(state)?;
+        Ok(index.disposition(state.current_attempt_number, &self.by)
+            == Some(InheritedDisposition::Succeeded))
+    }
+
     /// Starts at the resolving run's first child and follows the recorded path to
     /// the creator. A directly entered run supplies no ancestors.
     pub fn resolve_checkpoint(
@@ -576,7 +614,8 @@ fn inherited_workspace(
     mut directory: &Path,
     root: &OwnedFd,
     recorded_root: &Path,
-) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
+    keep_preceding_visits: bool,
+) -> Result<Option<InheritedWorkspace>, LocalRunDirectoryError> {
     let Some(mut child) = read_optional_run_record(root)? else {
         return Ok(None);
     };
@@ -586,6 +625,7 @@ fn inherited_workspace(
         return Err(LocalRunDirectoryError::ParentUnavailable);
     }
     let mut budget = RetainedReadBudget::default();
+    let mut preceding_visits = Vec::new();
     while let Some(link) = &child.parent {
         let depth = if link.item.is_some() { 4 } else { 3 };
         let Some(parent) = directory.ancestors().nth(depth) else {
@@ -610,24 +650,44 @@ fn inherited_workspace(
         let state = read_state(&parent_root)?;
         validate_run_state_pair(&read_run(&parent_root)?, &state)?;
         if let Some(walk) = &state.stage_walk
-            && let Some(boundary) = walk.reached().iter().rposition(|visit| {
-                visit.step == named.step
-                    && visit
-                        .children
-                        .iter()
-                        .any(|entry| entry.item == named.item && entry.ordinal == named.ordinal)
-            })
-            && let Some(origin) = walk.exit_before(&state, parent, boundary, &mut budget)?
+            && let Some(boundary) = walk
+                .reached()
+                .iter()
+                .rposition(|visit| visit.owns_child(&named))
         {
-            let path = origin.path();
-            // A restored record locates the creator under its current parent. Its
-            // old path is useful only as evidence that it inherited this creator.
-            let inherited = path == recorded_root
-                || parent.file_name().is_some_and(|name| {
-                    path.strip_prefix(parent)
-                        .is_ok_and(|suffix| recorded_root.ends_with(Path::new(name).join(suffix)))
+            if let Some((origin, stage)) =
+                walk.stage_exit_before(&state, parent, boundary, &mut budget)?
+            {
+                let path = origin.path();
+                // A restored parent may have a different directory name. Match the
+                // creator by its path below that parent.
+                let inherited = path == recorded_root
+                    || path
+                        .strip_prefix(parent)
+                        .is_ok_and(|suffix| recorded_root.ends_with(suffix));
+                if inherited && keep_preceding_visits {
+                    preceding_visits.push(PrecedingWorkspaceVisits {
+                        directory: parent.to_owned(),
+                        visits: walk.after_child(&stage, boundary)?.to_vec(),
+                    });
+                }
+                return Ok(inherited.then(|| InheritedWorkspace {
+                    origin,
+                    stage,
+                    parent_run: parent_record.id,
+                    owner: parent_record.owner,
+                    preceding_visits: preceding_visits.into(),
+                }));
+            }
+            if keep_preceding_visits {
+                let source = state.workspace_source_attempt()?.attempt_number;
+                let before_child = &walk.reached()[..boundary];
+                let start = before_child.partition_point(|visit| visit.attempt < source);
+                preceding_visits.push(PrecedingWorkspaceVisits {
+                    directory: parent.to_owned(),
+                    visits: before_child[start..].to_vec(),
                 });
-            return Ok(inherited.then_some(origin));
+            }
         }
         directory = parent;
         child = parent_record;
@@ -637,7 +697,81 @@ fn inherited_workspace(
 
 impl PendingLocalRetry {
     pub fn inherited_workspace(&self) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
-        inherited_workspace(&self.normalized, &self.root, &self.prior_execution_root()?)
+        Ok(inherited_workspace(
+            &self.normalized,
+            &self.root,
+            &self.prior_execution_root()?,
+            false,
+        )?
+        .map(|workspace| workspace.origin))
+    }
+}
+
+impl InheritedWorkspace {
+    /// The last write to this workspace before the directly entered child ran.
+    pub fn last_preceding_workspace_point(
+        &self,
+        creator: &StageWorkspaceCreator,
+    ) -> Result<Option<Option<String>>, LocalRunDirectoryError> {
+        let mut points = StageWorkspacePoints::default();
+        points.record_creator(creator)?;
+        // The ancestry walk collected each prefix from the child toward the creator's stage.
+        for prefix in self.preceding_visits.iter().rev() {
+            points.record_visits(&prefix.directory, &prefix.visits, false)?;
+        }
+        Ok(points.last)
+    }
+
+    pub fn rebuild_creator(&self) -> Result<Option<StageWorkspaceCreator>, LocalRunDirectoryError> {
+        let Some(nested) = self
+            .origin
+            .nested_children(&self.stage, &mut RetainedReadBudget::default())?
+        else {
+            return Ok(None);
+        };
+        let root = open_retained_directory(&self.origin.directory)?;
+        let state = read_state(&root)?;
+        Ok(self
+            .origin
+            .creator_succeeded(&state)?
+            .then(|| StageWorkspaceCreator {
+                child: self.stage.clone(),
+                nested,
+                step: self.origin.by.clone(),
+            }))
+    }
+
+    /// Checks the recorded child links to the locked creating run.
+    pub fn owns_rebuild_creator(
+        &self,
+        creator: &StageWorkspaceCreator,
+        pending: &PendingLocalContinuation,
+    ) -> Result<bool, LocalRunDirectoryError> {
+        if pending.run_directory() != self.origin.directory {
+            return Ok(false);
+        }
+        let mut parent_run = self.parent_run.clone();
+        for child in std::iter::once(&creator.child).chain(&creator.nested) {
+            let record = if child.directory == self.origin.directory {
+                let Some(record) = pending.record()? else {
+                    return Ok(false);
+                };
+                record
+            } else {
+                read_run_record(&open_retained_directory(&child.directory)?)?
+            };
+            if record.owner != self.owner
+                || !record.parent.as_ref().is_some_and(|parent| {
+                    parent.run == parent_run
+                        && parent.step == child.step
+                        && parent.item == child.item
+                })
+            {
+                return Ok(false);
+            }
+            parent_run = record.id;
+        }
+        self.origin.creator_succeeded(&pending.state)
     }
 }
 
@@ -811,8 +945,16 @@ impl ChildRunParent {
 }
 
 impl PendingLocalContinuation {
-    pub fn inherited_workspace(&self) -> Result<Option<WorkspaceOrigin>, LocalRunDirectoryError> {
-        inherited_workspace(&self.normalized, &self.root, self.prior_execution_root())
+    pub fn inherited_workspace(
+        &self,
+        keep_preceding_visits: bool,
+    ) -> Result<Option<InheritedWorkspace>, LocalRunDirectoryError> {
+        inherited_workspace(
+            &self.normalized,
+            &self.root,
+            self.prior_execution_root(),
+            keep_preceding_visits,
+        )
     }
 
     /// Compare an independently repaired child with the checkout its own visit
@@ -999,6 +1141,14 @@ pub(super) fn stage_history(
 }
 
 impl StageVisit {
+    fn owns_child(&self, child: &ChildRunDirectory) -> bool {
+        self.step == child.step
+            && self
+                .children
+                .iter()
+                .any(|entry| entry.item == child.item && entry.ordinal == child.ordinal)
+    }
+
     fn workspace_exit(
         &self,
         directory: &Path,
@@ -1287,14 +1437,13 @@ impl PendingLocalContinuation {
         };
         let root = open_retained_directory(&origin.directory)?;
         let state = read_state(&root)?;
-        let index = LocalRunStateIndex::new(&state)?;
-        Ok((index.disposition(state.current_attempt_number, &origin.by)
-            == Some(InheritedDisposition::Succeeded))
-        .then_some(StageWorkspaceCreator {
-            child,
-            nested,
-            step: origin.by,
-        }))
+        Ok(origin
+            .creator_succeeded(&state)?
+            .then_some(StageWorkspaceCreator {
+                child,
+                nested,
+                step: origin.by,
+            }))
     }
 
     /// The last writer in the creator's retained run and the stages this selection keeps.
@@ -1307,18 +1456,7 @@ impl PendingLocalContinuation {
             return Err(LocalRunDirectoryError::StateConflict);
         };
         let mut points = StageWorkspacePoints::default();
-        let mut children = std::iter::once(&creator.child).chain(&creator.nested).rev();
-        let mut child = children
-            .next()
-            .ok_or(LocalRunDirectoryError::StateConflict)?;
-        points.record_run(
-            &child.directory,
-            StageWorkspaceWrites::CreatedAt(&creator.step),
-        )?;
-        for parent in children {
-            points.record_run(&parent.directory, StageWorkspaceWrites::PassedFrom(child))?;
-            child = parent;
-        }
+        points.record_creator(creator)?;
         let visits = walk.after_child(&creator.child, range.boundary)?;
         points.record_visits(&self.normalized, visits, false)?;
         self.record_kept_workspace_points(walk, &range, &mut points)?;

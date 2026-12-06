@@ -241,9 +241,10 @@ pub use runs::{
     RunControlAnswer, RunControlKind, RunControlRequest, RunControlSubmission, RunControlWait,
     RunCreationAcceptance, RunCreationPending, RunDefinitionSelection, RunFailure, RunHeldRunState,
     RunInterruption, RunInterruptionPhase, RunLinearLifecycle, RunLinearLifecycleUpdate, RunList,
-    RunListFilter, RunObservation, RunPublicationHandoffState, RunRead, RunRetryFailureCode,
-    RunRetryReceipt, RunRetryRejection, RunRetryState, RunRouting, RunSlackMessage, RunState,
-    RunSubjectClaim, RunSubjectClaimState, RunTriggerDelivery, valid_integration_context,
+    RunListFilter, RunObservation, RunPoolScope, RunPublicationHandoffState, RunRead,
+    RunRetryFailureCode, RunRetryReceipt, RunRetryRejection, RunRetryState, RunRouting,
+    RunSlackMessage, RunState, RunSubjectClaim, RunSubjectClaimState, RunTriggerDelivery,
+    valid_integration_context,
 };
 pub use service_principals::{
     CreateServicePrincipalOutcome, IssueServiceCredentialOutcome, IssuedServiceApiKey,

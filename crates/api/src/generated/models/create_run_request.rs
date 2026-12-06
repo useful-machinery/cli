@@ -56,9 +56,12 @@ pub struct CreateRunRequest {
     /// Omission means 0. Cloud offers runs with higher priorities first.
     #[serde(rename = "priority", skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
-    /// Who owns a run by `definition`. `requester`, the default, makes a human member who creates the run its owner, so routing gives it that member's personal pool; `none` starts it with no owner, at project scope. A run by `workflowPath` or created by a service principal has no owner, and `requester` answers 400 for it. An omission and `requester` are the same request for replay.
+    /// Who owns a run by `definition`. `requester`, the default, makes a human member who creates the run its owner; `none` starts it with no owner. A run by `workflowPath` or created by a service principal has no owner, and `requester` answers 400 for it. An omission and `requester` are the same request for replay.
     #[serde(rename = "owner", skip_serializing_if = "Option::is_none")]
     pub owner: Option<Owner>,
+    /// `personal` selects the requesting member's own pool and answers 400 for a service principal. `project` selects the project's pools. When omitted, Cloud uses the owner's personal pool if it has a registered runner, and the project's pools otherwise.
+    #[serde(rename = "poolScope", skip_serializing_if = "Option::is_none")]
+    pub pool_scope: Option<PoolScope>,
 }
 
 impl CreateRunRequest {
@@ -77,10 +80,11 @@ impl CreateRunRequest {
             maximum_parallel_steps: None,
             priority: None,
             owner: None,
+            pool_scope: None,
         }
     }
 }
-/// Who owns a run by `definition`. `requester`, the default, makes a human member who creates the run its owner, so routing gives it that member's personal pool; `none` starts it with no owner, at project scope. A run by `workflowPath` or created by a service principal has no owner, and `requester` answers 400 for it. An omission and `requester` are the same request for replay.
+/// Who owns a run by `definition`. `requester`, the default, makes a human member who creates the run its owner; `none` starts it with no owner. A run by `workflowPath` or created by a service principal has no owner, and `requester` answers 400 for it. An omission and `requester` are the same request for replay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Owner {
     #[serde(rename = "requester")]
@@ -92,5 +96,19 @@ pub enum Owner {
 impl Default for Owner {
     fn default() -> Owner {
         Self::CreateRunOwnerRequester
+    }
+}
+/// `personal` selects the requesting member's own pool and answers 400 for a service principal. `project` selects the project's pools. When omitted, Cloud uses the owner's personal pool if it has a registered runner, and the project's pools otherwise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum PoolScope {
+    #[serde(rename = "personal")]
+    CreateRunPoolScopePersonal,
+    #[serde(rename = "project")]
+    CreateRunPoolScopeProject,
+}
+
+impl Default for PoolScope {
+    fn default() -> PoolScope {
+        Self::CreateRunPoolScopePersonal
     }
 }

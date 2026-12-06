@@ -35,15 +35,14 @@ const PAGES: usize = 5;
 const GROUPS: [(&str, &str); 2] = [("active", "live"), ("terminal", "ended")];
 const DEPLOYMENT_CONTEXT: &str = "configure Useful Machinery runs";
 
-/// Where a run executes, as `--on` names it: under the `useful` home, or in Cloud with an owner
-/// or with none.
+/// Where a run executes, as `--on` names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(super) enum Place {
     /// The useful home
     Local,
-    /// Cloud, a run with an owner, placed on its owner's runners
+    /// Cloud, on your personal pool's runners
     Personal,
-    /// Cloud, a run with no owner, placed on the project's pools
+    /// Cloud, on the project's pools
     Project,
 }
 

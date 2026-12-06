@@ -3432,9 +3432,10 @@ workflow. `--color` affects only plain and TUI styling; JSON is always ANSI-free
 
 `useful workflow run list` lists the runs under the `useful` home and then one page of the
 Cloud runs of the organization in effect, those of the project in effect when one is (newest
-first), each row led by where the run executes: `local`, `personal` for a Cloud run with an
-owner, or `project` for one with none. `--on local|personal|project` keeps one place. Both
-halves list live runs unless `--all`, and `--waiting` keeps the waiting ones; `--owner`,
+first). Rows are labeled `local` for runs under the home, `personal` for Cloud runs routed
+to a personal pool, and `project` for Cloud runs routed to the project's pools.
+`--on local|personal|project` filters runs by that label. Both halves list live runs unless
+`--all`, and `--waiting` keeps the waiting ones; `--owner`,
 `--definition` and `--drift` select among the runs under the home, so they list those alone
 and ask no Cloud. The Cloud filters combine with AND, repeat exact context matches, and
 `--state-group` replaces the default live group; none of them, nor `--org` or `--project`,
@@ -3490,12 +3491,14 @@ root workflow is run when it is omitted. The command takes `--org` and `--projec
 named-input options or `--input-set INPUT_SET`, `--integration-context-file`, `--max-parallel`
 from 1 to 64, `--priority` from -100 to 100, and `--wait` with `--timeout`. It sends the
 parallel limit and priority only when given, uses one idempotency key per invocation, and
-writes one `create` result. `--on personal` starts a run owned by you on your runners.
-`--on project` starts it with no owner in the project's runner pools. The local
-options (`--path`, `--execution-root`, `--run-dir`, `--agent-profiles`, `--pause-before`,
-`--owner`, `--external`, `--source-revision`) are usage errors beside a Cloud place, as the
-Cloud options, including `--priority`, are with `--on local`, the default. A run of a
-definition names no publication. Publish an export of a succeeded run with
+writes one `create` result. `--on personal` selects your personal runner pool, and
+`--on project` selects the project's runner pools. A human starter acts as themselves and
+owns the run by default. Use `--no-owner` with either Cloud place to start an unowned run
+that still acts as you. The local options (`--path`, `--execution-root`, `--run-dir`,
+`--agent-profiles`, `--pause-before`, `--owner`, `--external`, `--source-revision`) are
+usage errors beside a Cloud place. Cloud options, including `--no-owner` and `--priority`,
+are usage errors with `--on local`, the default. A run of a definition names no publication.
+Publish an export of a succeeded run with
 `useful workflow run publication create`.
 
 ```sh

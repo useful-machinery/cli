@@ -1547,11 +1547,7 @@ fn listed_cloud_rows(body: &serde_json::Value) -> serde_json::Value {
         .iter()
         .map(|item| {
             let mut row = item.clone();
-            row["on"] = serde_json::json!(if item["owner"].is_string() {
-                "personal"
-            } else {
-                "project"
-            });
+            row["on"] = item["poolScope"].clone();
             row
         })
         .collect()
@@ -1565,6 +1561,7 @@ fn list_runs_filters_and_renders_text_and_json() {
             "workflowPath": WORKFLOW_PATH, "state": "running",
             "createdAt": "2025-01-03T00:00:00Z", "updatedAt": "2025-01-03T01:00:00Z",
             "integrationContext": {"source": "linear", "linearIssue": "LIV-123"},
+            "poolScope": "project",
             "placement": {"runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "runnerName": "build-runner", "poolId": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "poolName": "build-pool"}
@@ -1665,7 +1662,7 @@ fn list_runs_accepts_full_pages_with_large_valid_contexts() {
         "id": RUN_ID, "displayName": "Release checks", "projectId": PROJECT_ID,
         "workflowPath": WORKFLOW_PATH, "state": "running",
         "createdAt": "2025-01-03T00:00:00Z", "updatedAt": "2025-01-03T01:00:00Z",
-        "integrationContext": context, "placement": null
+        "integrationContext": context, "placement": null, "poolScope": "project",
     });
     // A stage path at its 64-element bound, alternating steps and items.
     let stage_path = (0..64)
@@ -2496,7 +2493,7 @@ fn list_runs_names_a_listed_runs_wait() {
             "id": id, "displayName": "Release checks", "projectId": PROJECT_ID,
             "workflowPath": WORKFLOW_PATH, "state": if wait.is_null() { "running" } else { "waiting" },
             "createdAt": "2025-01-03T00:00:00Z", "updatedAt": "2025-01-03T01:00:00Z",
-            "integrationContext": {}, "placement": null,
+            "integrationContext": {}, "placement": null, "poolScope": "project",
             "workflowState": if wait.is_null() { "running" } else { "waiting" },
             "workflowWait": wait,
         })
@@ -2582,7 +2579,7 @@ fn list_runs_names_a_listed_wait_for_the_host() {
             "id": RUN_ID, "displayName": "Release checks", "projectId": PROJECT_ID,
             "workflowPath": WORKFLOW_PATH, "state": "running",
             "createdAt": "2025-01-03T00:00:00Z", "updatedAt": "2025-01-03T01:00:00Z",
-            "integrationContext": {}, "placement": null,
+            "integrationContext": {}, "placement": null, "poolScope": "project",
             "workflowState": "waiting",
             "workflowWait": {"kind": "host", "since": REPAIR_SINCE, "step": ["design", "read"]},
             "workflowOutcome": null,
@@ -8140,7 +8137,7 @@ pub(crate) mod workflow_run_show {
             "id": id, "displayName": null, "projectId": PROJECT_ID,
             "workflowPath": "workflow.yaml", "state": "running",
             "createdAt": "2026-08-10T12:00:00Z", "updatedAt": "2026-08-10T12:05:00Z",
-            "integrationContext": {}, "placement": null,
+            "integrationContext": {}, "placement": null, "poolScope": "project",
             "definition": {"definitionId": definition, "revision": 3,
                 "treeDigest": "sha256:89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
                 "workflowPath": "workflow.yaml"},

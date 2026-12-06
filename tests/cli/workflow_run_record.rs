@@ -4944,6 +4944,306 @@ fn stage_workspace_checkpoint_runs_when_retry_enters_the_child_directly() {
 }
 
 #[test]
+fn direct_child_handover_on_a_renamed_restored_record_is_refused_before_any_writer() {
+    let restored = restored_direct_stage_workspace(None, StageWorkspaceDesign::Direct);
+    assert_direct_child_handover_refused(
+        signed_out(restored.retry(None, "retry")),
+        &restored,
+        "continuation_execution_root_unavailable",
+    );
+}
+
+// SC-STEPWS-14
+#[test]
+fn direct_child_handover_rebuilds_the_inherited_workspace_on_a_restored_record() {
+    let restored = restored_direct_stage_workspace(
+        Some(StageWorkspaceRebuild::Checkpoint {
+            fail_after_draft: false,
+        }),
+        StageWorkspaceDesign::Direct,
+    );
+    assert_direct_child_workspace_rebuilt(&restored, Some("test"));
+}
+
+#[test]
+fn direct_child_handover_rebuilds_the_inherited_workspace_in_place() {
+    let (bundle, home, backup, waiting) = direct_stage_workspace(
+        Some(StageWorkspaceRebuild::Checkpoint {
+            fail_after_draft: false,
+        }),
+        None,
+        StageWorkspaceDesign::Direct,
+    );
+    let run = home.join("runs").join(id(&waiting));
+    let new = home.with_file_name("execution-b");
+    fs::create_dir(&new).unwrap();
+    let in_place = DirectStageWorkspace {
+        _bundle: bundle,
+        home,
+        child: run.join("children/design/000001"),
+        run,
+        new,
+        backup,
+    };
+    assert_direct_child_workspace_rebuilt(&in_place, None);
+}
+
+#[test]
+fn direct_child_handover_is_refused_when_the_inherited_workspace_rebuild_fails() {
+    let restored = restored_direct_stage_workspace(
+        Some(StageWorkspaceRebuild::Command("exit 1")),
+        StageWorkspaceDesign::Direct,
+    );
+    assert_direct_child_handover_refused(
+        signed_out(restored.retry(Some("test"), "retry")),
+        &restored,
+        "continuation_execution_root_unavailable",
+    );
+}
+
+#[test]
+fn direct_child_handover_keeps_the_host_failure_code_of_the_inherited_workspace_rebuild() {
+    let restored = restored_direct_stage_workspace(
+        Some(StageWorkspaceRebuild::Command("exit 75")),
+        StageWorkspaceDesign::Direct,
+    );
+    assert_direct_child_handover_refused(
+        signed_out(restored.retry(Some("test"), "retry")),
+        &restored,
+        "continuation_workspace_rebuild_host_failed",
+    );
+}
+
+/// The nested run wrote the draft, so a rebuild bound for the stage-calling child
+/// alone would restore the creator's point and lose it.
+#[test]
+fn direct_child_handover_is_refused_for_a_child_that_calls_workflows() {
+    let restored = restored_direct_stage_workspace(
+        Some(StageWorkspaceRebuild::Checkpoint {
+            fail_after_draft: false,
+        }),
+        StageWorkspaceDesign::Nested,
+    );
+    assert_direct_child_handover_refused(
+        signed_out(restored.retry(None, "retry")),
+        &restored,
+        "continuation_execution_root_unavailable",
+    );
+}
+
+#[test]
+fn direct_child_handover_binds_the_writer_before_the_child_when_it_inherits_none() {
+    let restored = restored_direct_stage_workspace(
+        Some(StageWorkspaceRebuild::Checkpoint {
+            fail_after_draft: false,
+        }),
+        StageWorkspaceDesign::Direct,
+    );
+    let open = stage_workspace_point(&restored.run.join("children/setup/000001"), "open");
+    let first_draft = stage_workspace_point(&restored.child, "draft");
+    let points = restored.backup.join("points");
+
+    let output = signed_out(restored.retry(Some("draft"), "initial"));
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["outcome"], "failed", "{terminal}");
+    assert_eq!(fs::read_to_string(&points).unwrap(), format!("{open}\n"));
+    let result = attempt_result(&restored.child, 2);
+    assert_eq!(
+        result["continuation"]["workspaceRebuilds"],
+        serde_json::json!([{"stage": "setup", "step": "open", "outcome": "rebuilt", "point": open}])
+    );
+    assert_eq!(
+        step_states(&result),
+        states(&[("draft", "succeeded"), ("test", "failed")])
+    );
+    let draft = stage_workspace_attempt_point(&restored.child, 2, "draft");
+    assert_ne!(draft, first_draft);
+    assert!(
+        fs::read_to_string(restored.backup.join("checkpoints"))
+            .unwrap()
+            .ends_with(&format!("{draft} direct brief\n"))
+    );
+    assert!(fs::read_dir(&restored.new).unwrap().next().is_none());
+
+    let new = restored.new.with_file_name("execution-c");
+    fs::create_dir(&new).unwrap();
+    let mut retry = run_command(
+        &restored.home,
+        &[
+            "retry",
+            restored.run.to_str().unwrap(),
+            "--execution-root",
+            new.to_str().unwrap(),
+            "--handover",
+        ],
+    );
+    retry
+        .env("BACKUP", &restored.backup)
+        .env("PHASE", "retry")
+        .env("CREATOR", "creator");
+    completed(&signed_out(retry));
+    assert_eq!(run_record(&restored.run)["outcome"], "landed");
+    assert_eq!(
+        fs::read_to_string(points).unwrap(),
+        format!("{open}\n{draft}\n")
+    );
+    assert_eq!(
+        step_states(&attempt_result(&restored.child, 3)),
+        states(&[("draft", "inherited"), ("test", "succeeded")])
+    );
+}
+
+struct DirectStageWorkspace {
+    _bundle: TreeBundle,
+    home: PathBuf,
+    run: PathBuf,
+    child: PathBuf,
+    new: PathBuf,
+    backup: PathBuf,
+}
+
+impl DirectStageWorkspace {
+    fn retry(&self, from: Option<&str>, phase: &str) -> Command {
+        let mut retry = run_command(
+            &self.home,
+            &[
+                "retry",
+                self.child.to_str().unwrap(),
+                "--execution-root",
+                self.new.to_str().unwrap(),
+                "--handover",
+            ],
+        );
+        if let Some(step) = from {
+            retry.args(["--from", step]);
+        }
+        retry
+            .env("BACKUP", &self.backup)
+            .env("PHASE", phase)
+            .env("CREATOR", "direct");
+        retry
+    }
+}
+
+fn direct_stage_workspace(
+    rebuild: Option<StageWorkspaceRebuild<'_>>,
+    run_name: Option<&str>,
+    design: StageWorkspaceDesign,
+) -> (TreeBundle, PathBuf, PathBuf, Value) {
+    let bundle = stage_workspace_tree(
+        rebuild,
+        STAGE_WORKSPACE_TEST,
+        WorkspaceCreator::Direct,
+        design,
+    );
+    let root = bundle.execution_root().parent().unwrap();
+    let home = root.join("home-a");
+    fs::create_dir(&home).unwrap();
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    let mut initial = path_command(&bundle, &home);
+    if let Some(name) = run_name {
+        initial.arg("--run-dir").arg(root.join(name));
+    }
+    initial
+        .env("BACKUP", &backup)
+        .env("PHASE", "initial")
+        .env("CREATOR", "creator");
+    let waiting = completed(&signed_out(initial));
+    assert_eq!(waiting["wait"]["kind"], "repair");
+    (bundle, home, backup, waiting)
+}
+
+fn restored_direct_stage_workspace(
+    rebuild: Option<StageWorkspaceRebuild<'_>>,
+    design: StageWorkspaceDesign,
+) -> DirectStageWorkspace {
+    let (bundle, home, backup, _) = direct_stage_workspace(rebuild, Some("run"), design);
+    let root = bundle.execution_root().parent().unwrap();
+    let run = root.join("run");
+    let record = root.join("record");
+    let other = root.join("home-b");
+    let new = root.join("execution-b");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&new).unwrap();
+    success(create(&home, run.to_str().unwrap(), &record));
+    let restored = success(restore(&other, &record));
+    let restored_run = PathBuf::from(restored["runDirectory"].as_str().unwrap());
+    assert_ne!(restored_run.file_name(), run.file_name());
+    discard_source_host(&bundle, &home);
+    assert!(
+        Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(&run)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(run).unwrap();
+
+    DirectStageWorkspace {
+        _bundle: bundle,
+        home: other,
+        child: restored_run.join("children/design/000001"),
+        run: restored_run,
+        new,
+        backup,
+    }
+}
+
+fn assert_direct_child_workspace_rebuilt(workspace: &DirectStageWorkspace, from: Option<&str>) {
+    let creator = workspace.run.join("children/setup/000001");
+    let open = stage_workspace_point(&creator, "open");
+    let draft = stage_workspace_point(&workspace.child, "draft");
+
+    let output = signed_out(workspace.retry(from, "retry"));
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        fs::read_to_string(workspace.backup.join("points")).unwrap(),
+        format!("{draft}\n")
+    );
+    let result = attempt_result(&workspace.child, 2);
+    assert_eq!(
+        result["continuation"]["workspaceRebuilds"],
+        serde_json::json!([{"stage": "setup", "step": "open", "outcome": "rebuilt", "point": draft}])
+    );
+    assert_eq!(
+        step_states(&result),
+        states(&[("draft", "inherited"), ("test", "succeeded")])
+    );
+    let test = stage_workspace_attempt_point(&workspace.child, 2, "test");
+    assert_ne!(test, draft);
+    assert_eq!(
+        fs::read_to_string(workspace.backup.join("checkpoints")).unwrap(),
+        format!("{open} creator brief\n{draft} creator brief\n{test} direct brief\n")
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.backup.join("calls")).unwrap(),
+        "open\ndraft\nrebuild\n"
+    );
+    assert_eq!(attempt_count(&workspace.child), 2);
+    assert_eq!(attempt_count(&creator), 1);
+    assert!(fs::read_dir(&workspace.new).unwrap().next().is_none());
+}
+
+fn assert_direct_child_handover_refused(
+    output: std::process::Output,
+    workspace: &DirectStageWorkspace,
+    code: &str,
+) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(terminal["outcome"], "rejected", "{terminal}");
+    assert_eq!(terminal["diagnostics"][0]["code"], code, "{terminal}");
+    assert_eq!(attempt_count(&workspace.child), 1);
+    assert_eq!(
+        fs::read_to_string(workspace.backup.join("calls")).unwrap(),
+        "open\ndraft\n"
+    );
+}
+
+#[test]
 fn an_unresolved_stage_workspace_checkpoint_fails_the_next_writer() {
     let design = StageWorkspaceDesign::Direct;
     let bundle = stage_workspace_tree(

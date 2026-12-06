@@ -277,8 +277,6 @@ Retired, with no option in their place:
   organization is `--org`.
 - `--cloud-to` and `--cloud-new`: `workflow definition publish --on project` takes `--to` and
   `--new` for its Cloud target.
-- `--no-owner`: `workflow run create --on project` starts a run with no owner on the
-  project's runner pools.
 - `--org` as the option that turned a `useful integration` command to the organization's
   side: what acts as you is `useful account credential`, and what acts as the organization
   is `useful org credential`, in the organization in effect.
@@ -620,9 +618,12 @@ Retired, with no option in their place:
   project in effect, in place of the leading `ORGANIZATION` and `--project-id`; each JSON
   document keeps its members, and a refused read of the organization in effect, which
   resolves none, is written without `organizationRef`.
-- `useful workflow run create --on local|personal|project` replaces `--cloud ORGANIZATION`
-  and `--no-owner`: `local` runs in this process and is the default, `personal` runs in
-  Cloud on your runners, and `project` runs in Cloud on the project's pools with no owner.
+- `useful workflow run create --on local|personal|project` selects where a run executes.
+  `local` runs in this process and is the default. `personal` selects your Cloud runner
+  pool, and `project` selects the project's Cloud runner pools. A human starter acts as
+  themselves and owns the run by default. `--no-owner` works with either Cloud place.
+  Use `workflow run create --on project --no-owner` for an unowned run on the project's
+  runner pools.
   A Cloud run is created in the organization and project in effect, where `--org` and
   `--project` replace `--cloud ORGANIZATION` and the Cloud project ID `--project` took. The
   definition is an ID or a name read where `--on` names, under the home alone for `local`
@@ -631,7 +632,7 @@ Retired, with no option in their place:
   usage error, exit 2, before anything is read: `--path`, `--execution-root`, `--run-dir`,
   `--agent-profiles`, `--pause-before`, `--owner`, `--external` and `--source-revision` with
   `--on personal` or `--on project`, and the Cloud options, `--org`, `--project`,
-  `--input-set` and `--wait` among them, with `--on local`.
+  `--input-set`, `--no-owner` and `--wait` among them, with `--on local`.
 - `useful workflow run create --path DIR` without `--run-dir` records the run under the
   `useful` home, in `runs/<run id>/`, so it has an ID and shows in the list, and
   `--execution-root` defaults to the current directory, for a definition's run too. Only a
@@ -639,9 +640,10 @@ Retired, with no option in their place:
   a directory that is not a tree still needs `--run-dir`, and without it the command exits
   2 naming `--run-dir`. A `--path` run takes no subject claim, so no subject finds it; its
   ID does.
-- `useful workflow run list` is one list of local and Cloud runs with a column for where
-  each executes, and signed out or offline it lists the local runs and says Cloud was not
-  asked. It replaces `useful run list ORGANIZATION`: the Cloud half is the organization in
+- `useful workflow run list` is one list of local and Cloud runs. The place column shows
+  `local` for local runs or the Cloud run's pool scope (`personal` or `project`). Signed
+  out or offline, it lists the local runs and explains why it skipped Cloud.
+  It replaces `useful run list ORGANIZATION`: the Cloud half is the organization in
   effect, narrowed to the project in effect when there is one, where `--project` replaces
   `--project-id`, and it asks for the live runs unless `--all`, where the earlier command
   asked for every state. `--state-group`, `--created-after`, `--integration-context`,

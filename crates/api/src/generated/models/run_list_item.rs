@@ -39,6 +39,9 @@ pub struct RunListItem {
     pub integration_context: std::collections::HashMap<String, String>,
     #[serde(rename = "placement", deserialize_with = "Option::deserialize")]
     pub placement: Option<Box<models::RunPlacement>>,
+    /// The pool scope recorded at acceptance: `personal` when the run uses a member's personal pool, or `project` when it uses the project's pools.
+    #[serde(rename = "poolScope")]
+    pub pool_scope: PoolScope,
     /// The pinned definition revision; null for a run by `workflowPath`.
     #[serde(
         rename = "definition",
@@ -108,6 +111,7 @@ impl RunListItem {
         updated_at: String,
         integration_context: std::collections::HashMap<String, String>,
         placement: Option<models::RunPlacement>,
+        pool_scope: PoolScope,
     ) -> RunListItem {
         RunListItem {
             id,
@@ -120,6 +124,7 @@ impl RunListItem {
             updated_at,
             integration_context,
             placement: placement.map(Box::new),
+            pool_scope,
             definition: None,
             subject_claim: None,
             owner: None,
@@ -162,6 +167,20 @@ pub enum State {
 impl Default for State {
     fn default() -> State {
         Self::Queued
+    }
+}
+/// The pool scope recorded at acceptance: `personal` when the run uses a member's personal pool, or `project` when it uses the project's pools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum PoolScope {
+    #[serde(rename = "personal")]
+    RunListItemPoolScopePersonal,
+    #[serde(rename = "project")]
+    RunListItemPoolScopeProject,
+}
+
+impl Default for PoolScope {
+    fn default() -> PoolScope {
+        Self::RunListItemPoolScopePersonal
     }
 }
 /// The run's workflow state, derived as the run read's `workflowState` is, distinct from `state`, which stays `running` while the run waits; null for a run by `workflowPath`.

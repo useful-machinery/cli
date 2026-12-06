@@ -1,7 +1,8 @@
 //! `useful workflow run create DEFINITION --on personal|project`: a Cloud run of the Cloud
-//! definition `DEFINITION` in the organization and project in effect, created and reported as
-//! every Cloud run creation is: one idempotency key for the invocation and the single resend, the
-//! named inputs staged and sealed first, `--wait` and the `create` document. What a Cloud
+//! definition `DEFINITION` in the organization and project in effect. `--on` chooses the pools
+//! and `--no-owner` starts the run without an owner. Creation stages and seals named inputs
+//! first, uses one idempotency key for the invocation and the single resend, and supports
+//! `--wait` and the `create` document. What a Cloud
 //! `cancel`, `resume` and `retry` share with it lives in `src/cli/workflow/run/cloud_api.rs`.
 
 use std::io::{self, Write};
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, anyhow};
 use clap::Args;
 use clap::builder::NonEmptyStringValueParser;
-use useful_api::{CreateRunInput, RunDefinitionSelection, RunFailure};
+use useful_api::{CreateRunInput, RunDefinitionSelection, RunFailure, RunPoolScope};
 use useful_execution::visible_text;
 use useful_human_auth::Deployment;
 
@@ -19,7 +20,6 @@ use super::super::cloud_api::{
     finish_cloud_observation, finish_operation, observation, start_cloud_observation, with_api,
     write_cloud, write_failure_with_input_set,
 };
-use super::super::target::Place;
 use crate::cli::context::{OrgArgs, ProjectArgs};
 use crate::cli::workflow::definition::target::{self, InEffect};
 use crate::cli::workflow::input_set::{StagingRecovery, parse_input_set_id};
@@ -46,6 +46,9 @@ pub(super) struct Options {
 
     #[arg(long, value_name = "PATH|-", help = INTEGRATION_CONTEXT_FILE_HELP)]
     integration_context_file: Option<PathBuf>,
+
+    #[arg(long, help = "Start the Cloud run with no owner")]
+    no_owner: bool,
 
     #[command(flatten)]
     wait: RunWaitArgs,
@@ -74,6 +77,7 @@ impl Options {
                     self.integration_context_file.is_some(),
                     "--integration-context-file",
                 ),
+                (self.no_owner, "--no-owner"),
                 (self.wait.wait, "--wait"),
                 (self.wait.timeout.is_some(), "--timeout"),
                 (self.authentication.api_key_file.is_some(), "--api-key-file"),
@@ -88,10 +92,10 @@ impl Options {
 impl super::Command {
     /// Asks Cloud, in the organization and project in effect, to create a run of the Cloud
     /// definition `DEFINITION` and the workflow file `--workflow` names in its tree: an ID is
-    /// sent as given and a name is the project's one definition of that name. `--on project`
-    /// asks for a run with no owner. Nothing under the `useful` home and no execution root is
-    /// read.
-    pub(super) fn create_in_cloud(self, place: Place) -> CommandResult {
+    /// sent as given and a name is the project's one definition of that name. `--on` selects the
+    /// pools and `--no-owner` asks for a run with no owner. Nothing under the `useful` home and no
+    /// execution root is read.
+    pub(super) fn create_in_cloud(self, pool_scope: RunPoolScope) -> CommandResult {
         let usage = |error| CommandFailure::with_exit_code(error, ExitCode::UsageError);
         let named = self
             .definition
@@ -115,7 +119,7 @@ impl super::Command {
                     .ok_or_else(|| {
                         usage(anyhow!(
                             "invalid value '{count}' for '--max-parallel <COUNT>': with --on {}, value must be between 1 and {MAXIMUM_CLOUD_PARALLEL_STEPS}",
-                            place.as_str()
+                            pool_scope.as_str()
                         ))
                     })
             })
@@ -126,6 +130,7 @@ impl super::Command {
             project,
             selection,
             integration_context_file,
+            no_owner,
             wait,
             authentication,
             http,
@@ -148,7 +153,8 @@ impl super::Command {
                     inputs,
                     integration_context_file,
                     max_parallel,
-                    unowned: place == Place::Project,
+                    pool_scope,
+                    unowned: no_owner,
                     wait,
                     options: RunOptions::new(options.json, options.authentication, options.http),
                 }
@@ -252,7 +258,8 @@ struct Creation {
     inputs: crate::cli::NamedInputArgs,
     integration_context_file: Option<PathBuf>,
     max_parallel: Option<u8>,
-    /// `--on project`: the run starts with no owner.
+    pool_scope: RunPoolScope,
+    /// `--no-owner` starts the run with no owner.
     unowned: bool,
     wait: RunWaitArgs,
     options: RunOptions,
@@ -587,6 +594,7 @@ impl Creation {
                         integration_context: integration_context.as_ref(),
                         maximum_parallel_steps: self.max_parallel,
                         priority: self.selection.priority,
+                        pool_scope: self.pool_scope,
                         unowned: self.unowned,
                     },
                     || control.begin_dispatch_with_recovery(dispatch_recovery.clone()),
@@ -822,11 +830,11 @@ fn write_create(
                     "The project is not ready to run workflows; inspect it with `useful project show` and clear the listed blockers before submitting a new request."
                 }
                 "no-runner" => match routing.as_deref().map(|routing| routing.rule.as_str()) {
-                    Some("owner_personal_pool") => {
-                        "The run would use the run owner's personal pool, which holds no registered runner. Register one with `useful runner serve --personal` or start the run with `--on project` to use the project's pools."
+                    Some("requested_personal_pool") => {
+                        "Your personal pool holds no registered runner. Register one with `useful runner serve --personal` or start the run with `--on project`."
                     }
-                    Some("project_pools") => {
-                        "The project's pools hold no registered runner. Register a runner in one of them."
+                    Some("requested_project_pools") => {
+                        "The project's pools hold no registered runner. Register one in a project pool or start the run with `--on personal`."
                     }
                     _ => {
                         "The run's pools hold no registered runner. Register a runner in one of them."
@@ -1051,6 +1059,7 @@ mod tests {
                 integration_context: None,
                 maximum_parallel_steps: None,
                 priority: None,
+                pool_scope: RunPoolScope::Personal,
                 unowned: false,
             },
             begin_dispatch,

@@ -6,7 +6,7 @@ pub(crate) const RETIRED_OPTIONS: &[(&str, &[&str])] = &[
     ("cloud", &[]),
     ("cloud-to", &[]),
     ("cloud-new", &[]),
-    ("no-owner", &[]),
+    ("no-owner", &["workflow run create"]),
     ("service-api-key-file", &[]),
     ("pool-id", &[]),
     ("project-id", &[]),

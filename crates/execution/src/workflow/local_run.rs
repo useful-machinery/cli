@@ -2,7 +2,8 @@ mod cloud_retained;
 mod stage_walk;
 pub(super) use stage_walk::current_stage_workspace;
 pub use stage_walk::{
-    CheckpointRunAdmission, StageWorkspaceCreator, WorkspaceOrigin, dispatched_child_run,
+    CheckpointRunAdmission, InheritedWorkspace, StageWorkspaceCreator, WorkspaceOrigin,
+    dispatched_child_run,
 };
 use stage_walk::{StageReplayEntry, StageWalk, stage_history};
 mod workspace_replay;
@@ -4011,8 +4012,14 @@ impl PendingLocalContinuation {
             .map_err(|_| LocalRunDirectoryError::StateConflict)?;
         if self.workspace_rebuilds.iter().any(|rebuild| {
             match (rebuild.stage(), rebuild.step(), rebuild.outcome()) {
-                (Some(stage), _, ContinuationWorkspaceRebuildOutcomeV1::Rebuilt) => {
+                (Some(stage), step, ContinuationWorkspaceRebuildOutcomeV1::Rebuilt) => {
                     !inherited.iter().any(|step| step == stage)
+                        && !(self.starting_workspace_rebuilt
+                            && is_inherited_stage_workspace_path(
+                                admitted.execution().root(),
+                                stage,
+                                step,
+                            ))
                 }
                 (Some(stage), _, ContinuationWorkspaceRebuildOutcomeV1::Replayed) => {
                     !reexecuted.iter().any(|step| step == stage)
@@ -10034,6 +10041,61 @@ fn canonical_child(step: &str, element: Option<u64>, segments: &[&str]) -> Optio
         .filter(|ordinal| *ordinal < 1_000_000)
         .and_then(attempt_directory_name);
     (canonical.as_deref() == Some(ordinal)).then_some(taken)
+}
+
+/// A directly continued child can record a rebuild from a stage outside its own
+/// partition. Its execution root names the creating step below that stage.
+pub(super) fn is_inherited_stage_workspace_path(
+    execution_root: &Path,
+    stage: &str,
+    step: &str,
+) -> bool {
+    if !execution_root.ends_with(Path::new(WORKSPACES_DIRECTORY).join(step)) {
+        return false;
+    }
+    let is_ordinal = |directory: &Path| {
+        directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.parse()
+                    .ok()
+                    .and_then(attempt_directory_name)
+                    .as_deref()
+                    == Some(name)
+            })
+    };
+    let mut run = execution_root.ancestors().nth(2);
+    while let Some(parent) = run
+        .filter(|directory| is_ordinal(directory))
+        .and_then(Path::parent)
+    {
+        let stage_directory = if is_ordinal(parent) {
+            parent.parent()
+        } else {
+            Some(parent)
+        };
+        let Some((stage_directory, children)) =
+            stage_directory.and_then(|directory| Some((directory, directory.parent()?)))
+        else {
+            return false;
+        };
+        if children.file_name() != Some(CHILDREN_DIRECTORY.as_ref()) {
+            return false;
+        }
+        let Some(name) = stage_directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| super::schema_common::is_identifier(name))
+        else {
+            return false;
+        };
+        if name == stage {
+            return true;
+        }
+        run = children.parent();
+    }
+    false
 }
 
 /// Whether the latest attempt of the run at `requested` ended `failed`, read without the run

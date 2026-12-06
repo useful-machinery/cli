@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -585,8 +586,14 @@ pub(super) fn validate_continuation_record(record: &ContinuationRecordV1) -> boo
                 .is_none_or(|point| is_lowercase_hex(point, 64))
             && match entry.outcome() {
                 ContinuationWorkspaceRebuildOutcomeV1::Rebuilt => {
-                    record.inherited_step_ids().any(|id| id == creator)
-                        && !replayed
+                    ((record.inherited_step_ids().any(|id| id == creator) && !replayed)
+                        || stage.is_some_and(|stage| {
+                            super::local_run::is_inherited_stage_workspace_path(
+                                Path::new(&record.workspace.execution_root),
+                                stage,
+                                step,
+                            )
+                        }))
                         && entry.failure.is_none()
                         && entry.diagnostic.is_none()
                 }

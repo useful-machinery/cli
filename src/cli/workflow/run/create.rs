@@ -19,6 +19,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::io::unix::AsyncFd;
 
 use crate::exit_code::{ExitCode, OutcomeClass};
+use useful_api::RunPoolScope;
 #[cfg(test)]
 use useful_execution::admit_workflow;
 use useful_execution::{
@@ -245,7 +246,12 @@ impl Command {
             ))
         };
         let place = self.on.unwrap_or(Place::Local);
-        if place != Place::Local {
+        let pool_scope = match place {
+            Place::Local => None,
+            Place::Personal => Some(RunPoolScope::Personal),
+            Place::Project => Some(RunPoolScope::Project),
+        };
+        if let Some(pool_scope) = pool_scope {
             if let Some(flag) = self.local_option() {
                 return usage(format!(
                     "{flag} cannot be used with --on {}\n\n\
@@ -253,7 +259,7 @@ impl Command {
                     place.as_str()
                 ));
             }
-            return self.create_in_cloud(place);
+            return self.create_in_cloud(pool_scope);
         }
         if let Some(flag) = self.cloud_creation.given() {
             return usage(format!(

@@ -654,7 +654,8 @@ fn discovery_and_project_management_feed_an_inputless_cloud_run() {
         request_body(&requests[17]),
         serde_json::json!({
             "projectId": PROJECT_ID,
-            "definition": {"definitionId": DEFINITION_ID}
+            "definition": {"definitionId": DEFINITION_ID},
+            "poolScope": "personal"
         })
     );
     for request in &requests {

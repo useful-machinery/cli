@@ -39,6 +39,8 @@ const RETRY_COMMAND: &str = "useful workflow run retry";
 const UPGRADE_COMMAND: &str = "useful workflow run upgrade";
 const EXECUTION_ROOT_UNAVAILABLE: &str = "continuation_execution_root_unavailable";
 const EXECUTION_ROOT_REMEDY: &str = "The required workspace is missing. Continue with --execution-root NEW --handover and supply the original starting files in NEW.";
+const INHERITED_WORKSPACE_REMEDY: &str =
+    "Hand over the parent run to rebuild the child's starting workspace.";
 const WORKSPACE_REBUILD_HOST_FAILED: &str = "continuation_workspace_rebuild_host_failed";
 const WORKSPACE_REBUILD_CREDENTIAL_UNMET: &str = "continuation_workspace_rebuild_credential_unmet";
 
@@ -564,7 +566,7 @@ pub(super) async fn continue_selected_run(
         match tokio::task::spawn_blocking(move || {
             let verified = pending.verify_tree_copy();
             let inherited_workspace = if check_inherited_workspace {
-                pending.inherited_workspace()
+                pending.inherited_workspace(handover)
             } else {
                 Ok(None)
             };
@@ -750,6 +752,8 @@ pub(super) async fn continue_selected_run(
     let mut reconstructed_root = false;
     let mut stage_rebuild_checked = false;
     let mut stage_creator = None;
+    let mut inherited_creator = None;
+    let mut inherited_workspace_rebuilt = false;
     let (admitted, mut child_recovery, handover_entry, supplied_workspace) = loop {
         let fresh_child = if replaying {
             match pending.select_handover(&workflow, &from).await {
@@ -759,18 +763,67 @@ pub(super) async fn continue_selected_run(
         } else {
             stage_entry_widened
         };
+        if let (Some(inherited), Some(creator)) = (&inherited_workspace, inherited_creator.take()) {
+            match super::child_recovery::rebuild_inherited_workspace(
+                &mut pending,
+                inherited,
+                creator,
+                (&workflow, &from),
+                &execution_root,
+                &cancellation,
+                (&config, leaf),
+            )
+            .await
+            {
+                Ok((_, LocalStageWorkspaceRebuild::Rebuilt)) => {
+                    inherited_workspace_rebuilt = true;
+                }
+                Ok((
+                    _,
+                    LocalStageWorkspaceRebuild::Replay | LocalStageWorkspaceRebuild::NotRun,
+                )) => {
+                    return reject_inherited_workspace(pending, &signal_task, &config, leaf);
+                }
+                Ok((_, LocalStageWorkspaceRebuild::Interrupted)) => {
+                    return interrupt_before_attempt(pending, &signal_task, &cancellation).await;
+                }
+                Ok((workspace, LocalStageWorkspaceRebuild::Refused(cause))) => {
+                    let (code, message) = workspace_rebuild_refusal(
+                        cause,
+                        &format!("The workspace rebuild for `{workspace}`"),
+                    );
+                    let result = refusal(&config, leaf, &pending, code, &message);
+                    return reject_continuation(pending, &signal_task, result);
+                }
+                Err(error) => {
+                    return reject_unprepared(pending, &signal_task, &config, leaf, error);
+                }
+            }
+        }
         if replaying
-            && inherited_workspace.is_some()
+            && !inherited_workspace_rebuilt
+            && let Some(inherited) = &inherited_workspace
             && pending.replay_needs_starting_source(&workflow, &from)
         {
-            let result = refusal(
-                &config,
-                leaf,
-                &pending,
-                EXECUTION_ROOT_UNAVAILABLE,
-                "Hand over the parent run to rebuild the child's starting workspace.",
-            );
-            return reject_continuation(pending, &signal_task, result);
+            if handover
+                && inherited.origin.declares_rebuild()
+                && !super::create::has_workflow_steps(&workflow)
+            {
+                let inherited = inherited.clone();
+                inherited_creator =
+                    match tokio::task::spawn_blocking(move || inherited.rebuild_creator())
+                        .await
+                        .map_err(anyhow::Error::new)?
+                    {
+                        Ok(creator) => creator,
+                        Err(error) => return diagnose_continuation(pending, &signal_task, error),
+                    };
+                if inherited_creator.is_some() {
+                    pending.mark_starting_workspace_rebuilt();
+                    continue;
+                }
+            }
+            return reject_inherited_workspace(pending, &signal_task, &config, leaf);
         }
         if !stage_rebuild_checked && ((replaying && !handover) || retained_root_source.is_some()) {
             let replay_workflow = workflow.clone();
@@ -795,12 +848,11 @@ pub(super) async fn continue_selected_run(
                 Err(error) => return diagnose_continuation(pending, &signal_task, error),
             };
         }
-        let retained_workspace = if !replaying
-            && !explicit_root
-            && execution_root == pending.prior_execution_root()
-            && let Some(origin) = &inherited_workspace
+        let retained_workspace = if (inherited_workspace_rebuilt
+            || (!replaying && !explicit_root && execution_root == pending.prior_execution_root()))
+            && let Some(inherited) = &inherited_workspace
         {
-            let origin = origin.clone();
+            let origin = inherited.origin.clone();
             let workspace_cancellation = cancellation.clone();
             let workspace = tokio::task::spawn_blocking(move || {
                 super::create::open_inherited_workspace(&origin, &workspace_cancellation)
@@ -812,7 +864,7 @@ pub(super) async fn continue_selected_run(
                     execution_root = workspace.path().to_owned();
                     Some(workspace)
                 }
-                Err(_) if automatic_replay => {
+                Err(_) if automatic_replay && !inherited_workspace_rebuilt => {
                     replaying = true;
                     continue;
                 }
@@ -868,7 +920,11 @@ pub(super) async fn continue_selected_run(
         };
         let retained_root = admitted.execution().root() == pending.prior_execution_root();
         // The Cloud runner installs the fresh checkout at its owned workspace path.
-        if retained_root && handover && !(runner_managed && operator_retry) {
+        if retained_root
+            && handover
+            && !inherited_workspace_rebuilt
+            && !(runner_managed && operator_retry)
+        {
             return reject_unavailable_root(pending, &signal_task, &config, leaf);
         }
         if replaying && !stage_rebuild_checked {
@@ -1036,7 +1092,8 @@ pub(super) async fn continue_selected_run(
     // withdrawal is unhonored over the run, one recorded since the check above included;
     // otherwise the continuation is handed back to end the run `withdrawn`.
     let begun = tokio::task::spawn_blocking(move || {
-        let retain_source = (handover || supplied_workspace)
+        let retain_source = !inherited_workspace_rebuilt
+            && (handover || supplied_workspace)
             && !runner_managed
             && pending.replay_needs_starting_source(admitted_for_begin.workflow(), &from);
         let controls = if chained {
@@ -1211,6 +1268,22 @@ fn reject_unavailable_root(
         &pending,
         EXECUTION_ROOT_UNAVAILABLE,
         EXECUTION_ROOT_REMEDY,
+    );
+    reject_continuation(pending, signal_task, result)
+}
+
+fn reject_inherited_workspace(
+    pending: PendingLocalContinuation,
+    signal_task: &super::create::SignalObservation,
+    config: &useful_execution::PresentationConfig,
+    leaf: ExecutionLeaf,
+) -> super::super::super::CommandResult {
+    let result = refusal(
+        config,
+        leaf,
+        &pending,
+        EXECUTION_ROOT_UNAVAILABLE,
+        INHERITED_WORKSPACE_REMEDY,
     );
     reject_continuation(pending, signal_task, result)
 }

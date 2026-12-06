@@ -3790,17 +3790,6 @@ mod tests {
                     "run",
                     "create",
                     DEFINITION,
-                    "--no-owner",
-                ],
-                UnknownArgument,
-            ),
-            (
-                vec![
-                    "useful",
-                    "workflow",
-                    "run",
-                    "create",
-                    DEFINITION,
                     "--input-set-id",
                     "ris_01k0z6r1w8f4jy2m7q9v3x5abd",
                 ],

@@ -174,6 +174,22 @@ pub enum RunRead {
     Pending(RunCreationPending),
 }
 
+/// Which runner pools a new Cloud run may use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunPoolScope {
+    Personal,
+    Project,
+}
+
+impl RunPoolScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::Project => "project",
+        }
+    }
+}
+
 pub struct CreateRunInput<'a> {
     pub project_id: &'a str,
     /// The definition of the project the run executes.
@@ -186,6 +202,7 @@ pub struct CreateRunInput<'a> {
     pub integration_context: Option<&'a BTreeMap<String, String>>,
     pub maximum_parallel_steps: Option<u8>,
     pub priority: Option<i32>,
+    pub pool_scope: RunPoolScope,
     /// Starts the run with no owner (`owner` `none`); otherwise the request names no owner
     /// and a human member's run is that member's.
     pub unowned: bool,
@@ -285,6 +302,11 @@ impl<'a> RunApi<'a> {
         });
         request.maximum_parallel_steps = input.maximum_parallel_steps.map(i32::from);
         request.priority = input.priority;
+        use models::create_run_request::PoolScope;
+        request.pool_scope = Some(match input.pool_scope {
+            RunPoolScope::Personal => PoolScope::CreateRunPoolScopePersonal,
+            RunPoolScope::Project => PoolScope::CreateRunPoolScopeProject,
+        });
         request.owner = input
             .unowned
             .then_some(models::create_run_request::Owner::CreateRunOwnerNone);
@@ -3081,12 +3103,12 @@ mod run_client_tests {
         let request_id = "req_01m622k6qsf09npetkmdkdj51j";
         let routing = serde_json::json!({
             "policyVersion": 1,
-            "rule": "owner_personal_pool",
+            "rule": "requested_personal_pool",
             "pools": [{"id": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc", "name": "ada-personal"}]
         });
         let expected_routing = RunRouting {
             policy_version: 1,
-            rule: "owner_personal_pool".to_owned(),
+            rule: "requested_personal_pool".to_owned(),
             pools: vec![models::RunRoutingPool {
                 id: "rpl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
                 name: Some("ada-personal".to_owned()),
@@ -3140,9 +3162,10 @@ mod run_client_tests {
             &storage,
         )
         .unwrap();
-        for (maximum_parallel_steps, priority, unowned) in
-            [(Some(4), Some(-1), true), (None, None, false)]
-        {
+        for (maximum_parallel_steps, priority, pool_scope, unowned) in [
+            (Some(4), Some(-1), RunPoolScope::Personal, true),
+            (None, None, RunPoolScope::Project, false),
+        ] {
             let _ = api.create(
                 "acme",
                 "fixture-key",
@@ -3159,6 +3182,7 @@ mod run_client_tests {
                     integration_context: None,
                     maximum_parallel_steps,
                     priority,
+                    pool_scope,
                     unowned,
                 },
                 || true,
@@ -3171,9 +3195,11 @@ mod run_client_tests {
             .collect();
         assert_eq!(bodies[0]["maximumParallelSteps"], serde_json::json!(4));
         assert_eq!(bodies[0]["priority"], serde_json::json!(-1));
+        assert_eq!(bodies[0]["poolScope"], serde_json::json!("personal"));
         assert_eq!(bodies[0]["owner"], serde_json::json!("none"));
         assert!(bodies[1].get("maximumParallelSteps").is_none());
         assert!(bodies[1].get("priority").is_none());
+        assert_eq!(bodies[1]["poolScope"], serde_json::json!("project"));
         assert!(bodies[1].get("owner").is_none());
     }
 

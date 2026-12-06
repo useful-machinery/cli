@@ -900,7 +900,11 @@ mod cloud {
         );
         assert_eq!(
             body(&requests[0]),
-            serde_json::json!({"projectId": PROJECT, "definition": {"definitionId": DEFINITION}})
+            serde_json::json!({
+                "projectId": PROJECT,
+                "definition": {"definitionId": DEFINITION},
+                "poolScope": "personal"
+            })
         );
         let key = header_value(&requests[0], "idempotency-key");
         assert_eq!(key.len(), 64);
@@ -950,7 +954,8 @@ mod cloud {
                 "workspaceSource": {"kind": "commit", "commitOid": COMMIT},
                 "displayName": "Release checks",
                 "inputSetId": INPUT_SET_ID,
-                "maximumParallelSteps": 4
+                "maximumParallelSteps": 4,
+                "poolScope": "personal"
             })
         );
     }
@@ -973,14 +978,20 @@ mod cloud {
     }
 
     #[test]
-    fn on_project_asks_for_an_unowned_run_and_on_personal_leaves_the_owner_to_cloud() {
-        for (place, owner) in [
-            ("project", Some(serde_json::json!("none"))),
-            ("personal", None),
+    fn cloud_place_and_no_owner_choose_pool_scope_and_owner_independently() {
+        for (place, options, owner) in [
+            ("personal", &["--json"][..], None),
+            ("project", &["--json"], None),
+            ("personal", &["--json", "--no-owner"], Some("none")),
+            ("project", &["--json", "--no-owner"], Some("none")),
         ] {
             let cloud = Cloud::respond(vec![accepted()]);
-            let output = cloud.create(&on_args(DEFINITION, place, &["--json"]));
-            assert_eq!(output.status.code(), Some(0), "{place}: {output:?}");
+            let output = cloud.create(&on_args(DEFINITION, place, options));
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{place} {options:?}: {output:?}"
+            );
             let requests = cloud.finish();
             assert_eq!(requests.len(), 1, "{place}: {requests:?}");
             assert!(
@@ -990,7 +1001,14 @@ mod cloud {
                 "{place}: {}",
                 requests[0]
             );
-            assert_eq!(body(&requests[0]).get("owner"), owner.as_ref(), "{place}");
+            let request = body(&requests[0]);
+            assert_eq!(request["poolScope"], place, "{place} {options:?}");
+            let expected_owner = owner.map(|owner| serde_json::json!(owner));
+            assert_eq!(
+                request.get("owner"),
+                expected_owner.as_ref(),
+                "{place} {options:?}"
+            );
         }
     }
 
@@ -1016,7 +1034,7 @@ mod cloud {
             serde_json::json!({
                 "projectId": PROJECT,
                 "definition": {"definitionId": DEFINITION},
-                "owner": "none"
+                "poolScope": "project"
             })
         );
 
@@ -1128,6 +1146,7 @@ mod cloud {
             &["--priority", "1"],
             &["--integration-context-file", "context.json"],
             &["--wait"],
+            &["--no-owner"],
             &["--api-key-file", "key"],
             &["--allow-insecure-http"],
         ] {
@@ -1419,7 +1438,8 @@ mod cloud_acceptance {
                     "projectId": PROJECT_ID,
                     "definition": {"definitionId": DEFINITION_ID},
                     "sourceBranch": "release/next",
-                    "displayName": "Release checks"
+                    "displayName": "Release checks",
+                    "poolScope": "personal"
                 })
             );
             assert_eq!(
@@ -2002,7 +2022,8 @@ mod cloud_acceptance {
                     "definition": {"definitionId": DEFINITION_ID},
                     "sourceBranch": "release/next",
                     "displayName": "Release checks",
-                    "inputSetId": INPUT_SET_ID
+                    "inputSetId": INPUT_SET_ID,
+                    "poolScope": "personal"
                 })
             );
             for request in &requests {
@@ -3101,7 +3122,7 @@ mod cloud_acceptance {
         const NO_RUNNER: &str = "https://api.usefulmachinery.com/problems/no-runner";
         const POOL_ID: &str = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc";
         const POOL_NAME: &str = "ada-personal";
-        const RULE: &str = "owner_personal_pool";
+        const RULE: &str = "requested_personal_pool";
         let routing = serde_json::json!({
             "policyVersion": 1,
             "rule": RULE,

@@ -3777,9 +3777,10 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
         } else {
             json!(CLOUD_PUBLISHER)
         };
+        let pool_scope = input["poolScope"].as_str().unwrap();
         state.runs.insert(
             id.clone(),
-            super::workflow_run_list::cloud_list_item(&id, owner, "running"),
+            super::workflow_run_list::cloud_list_item(&id, owner, pool_scope, "running"),
         );
         return super::run_command::acceptance_response_for(
             "202 Accepted",

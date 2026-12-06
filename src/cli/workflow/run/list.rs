@@ -436,12 +436,11 @@ impl Command {
         let mut rows = Vec::new();
         for item in items {
             let item = serde_json::to_value(item).context("encode a listed Cloud run")?;
-            // A Cloud run with an owner is placed on its owner's runners; one with none on the
-            // project's pools.
-            let place = if item["owner"].is_string() {
-                Place::Personal
-            } else {
-                Place::Project
+            // Cloud reports the pool scope it recorded when it accepted the run.
+            let place = match item["poolScope"].as_str() {
+                Some("personal") => Place::Personal,
+                Some("project") => Place::Project,
+                _ => return Err(anyhow!("invalid pool scope on a listed Cloud run")),
             };
             if (!self.waiting || item["workflowState"] == "waiting")
                 && self.on.is_none_or(|on| on == place)

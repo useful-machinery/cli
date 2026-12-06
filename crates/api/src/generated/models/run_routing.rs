@@ -20,7 +20,7 @@ pub struct RunRouting {
     /// The version of the routing policy that routed the run.
     #[serde(rename = "policyVersion")]
     pub policy_version: i32,
-    /// The policy rule that matched, as recorded: `owner_personal_pool` gives a run with an owner its owner's personal pool, and `project_pools` gives any other run its project's pools. A later policy may add rules, so a client shows a value it does not recognize as given.
+    /// The policy rule recorded at admission. `requested_personal_pool` uses the requesting member's own pool and `requested_project_pools` uses the project's pools. With no explicit choice, `owner_personal_pool` uses the owner's personal pool and `project_pools` uses the project's pools. A later policy may add rules, so a client shows a value it does not recognize as given.
     #[serde(rename = "rule")]
     pub rule: String,
     /// The pools the run may use, in route order.
