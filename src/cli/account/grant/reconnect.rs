@@ -1,6 +1,5 @@
 //! `useful account credential reconnect CREDENTIAL`: signs in again to a grant the member holds,
-//! which keeps its ID and the runners it is authorized for, or stores the next version of the
-//! member's token of a token service or secret, which keeps its ID and authorizations too. Naming the grant,
+//! or stores the next version of the member's token credential or secret, keeping its ID. Naming the grant,
 //! the token or the secret is the decision, so it asks nothing. A coding agent's login is read or signed in
 //! to as `create` does and stored as the grant's next generation; an OAuth grant's provider is
 //! consented to, and the account the member consents as decides which grant the consent renews; a
@@ -28,7 +27,7 @@ use super::{
     CredentialSelection, GRANT_HELP, GrantArg, RUNNER_HELP, Resolved, material, output, sign_in,
 };
 
-pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential or secret, keeping its ID and the runners it is authorized for";
+pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential or secret, keeping its ID";
 
 /// What `reconnect` acts on: the member's unrevoked grant, or the member's token with the token
 /// service the deployment serves it as.
@@ -321,7 +320,7 @@ impl Command {
     /// Stores the next version of the member's `token` of `service`: the options of a sign-in
     /// are refused with exit 2, then the token is read from `--from-file`, standard input or a
     /// prompt that does not echo, as `connect` reads one, and stored as the next version, which
-    /// keeps the record's ID and its authorizations.
+    /// keeps the record's ID.
     fn replace_token(
         &self,
         deployment: &Deployment,
@@ -477,7 +476,7 @@ impl Command {
     }
 
     /// Stores a coding agent's login as the native grant's next generation, in the grant's own
-    /// organization: the login `read` from the file or stream named, or the coding agent's own
+    /// runner: the login `read` from the file or stream named, or the coding agent's own
     /// sign-in, run once the checks `create` makes before one pass.
     fn renew(
         &self,

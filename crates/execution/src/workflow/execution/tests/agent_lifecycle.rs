@@ -6,7 +6,9 @@ use crate::workflow::admission::{
 };
 use crate::workflow::agent::{CredentialFailure, CredentialFailureReason};
 use crate::workflow::document::{IntegrationProvider, WaitKind};
-use crate::workflow::runtime::{CredentialWaitOrigin, EnteredCredentialWait, EnteredWait};
+use crate::workflow::runtime::{
+    CredentialWaitOrigin, CredentialWaitSubject, EnteredCredentialWait, EnteredWait,
+};
 
 #[tokio::test]
 async fn committed_agent_steps_release_staging_while_a_dependent_step_runs() {
@@ -811,7 +813,7 @@ async fn a_coding_agent_reports_credential_failures_to_the_step_resolver() {
                         matches!(&outcome, RunOutcome::Waiting { wait }
                             if matches!(wait.credential.as_deref(),
                                 Some(EnteredCredentialWait {
-                                    provider: picked_provider,
+                                    subject: CredentialWaitSubject::Provider(picked_provider),
                                     origin: CredentialWaitOrigin::Failed(Some(pick)),
                                     ..
                                 }) if *picked_provider == provider && pick.identity == test_key_identity())),
@@ -935,7 +937,7 @@ async fn a_codex_step_that_received_its_login_reports_only_acceptance_or_refusal
             } if matches!(
                 credential.as_deref(),
                 Some(EnteredCredentialWait {
-                    provider: IntegrationProvider::Codex,
+                    subject: CredentialWaitSubject::Provider(IntegrationProvider::Codex),
                     failure: CredentialFailure {
                         reason: CredentialFailureReason::Refused,
                         ..

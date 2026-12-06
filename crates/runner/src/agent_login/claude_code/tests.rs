@@ -40,13 +40,7 @@ fn the_hosts_claude_code_login_is_a_fallback_in_unset_and_host_modes() {
             Some(CredentialMode::Cloud),
         ] {
             assert_eq!(
-                credential_source(
-                    AgentLoginProvider::ClaudeCode,
-                    mode,
-                    &environment,
-                    None,
-                    None
-                ),
+                credential_source(AgentLoginProvider::ClaudeCode, mode, &environment, None),
                 (has_login && mode != Some(CredentialMode::Cloud))
                     .then_some(CredentialSource::Host),
             );

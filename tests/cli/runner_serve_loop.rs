@@ -109,7 +109,7 @@ impl PrivateRequests {
                 ),
                 CREDENTIAL_STATUS => Some(
                     private_json_answer(&json!({
-                        "schemaVersion": 1, "credentials": [],
+                        "schemaVersion": 2, "credentials": [],
                     }))
                     .into(),
                 ),
@@ -416,7 +416,7 @@ fn promotion_credentials(route: &str, body: &Value) -> Option<RunnerHttpReply> {
 fn promotion_native_credentials(route: &str, body: &Value) -> Option<RunnerHttpReply> {
     let answer = match route {
         CREDENTIAL_STATUS => json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "credentials": [authorized("codex", AGENT_LOGIN_ID, 1)],
         }),
         NATIVE_DELIVERY => {

@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CredentialReport : The state the authorization's runner last reported; omitted until the runner first reports.
+/// CredentialReport : The state the bound runner last reported; omitted until the runner first reports.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialReport {
     /// The runner's readiness for the credential's provider.
@@ -39,7 +39,7 @@ pub struct CredentialReport {
 }
 
 impl CredentialReport {
-    /// The state the authorization's runner last reported; omitted until the runner first reports.
+    /// The state the bound runner last reported; omitted until the runner first reports.
     pub fn new(state: State, reported_at: String) -> CredentialReport {
         CredentialReport {
             state,

@@ -14,10 +14,6 @@ fn prepared(responses: Vec<Vec<u8>>) -> (ScriptedServer, tempfile::TempDir, Stri
     write_credential_fixture(&path, &server.api_url, TOKEN, "2999-01-01T00:00:00Z");
     (server, directory, path.to_str().unwrap().to_owned())
 }
-/// The organization's connection authorizations in force: none.
-pub(super) fn no_authorizations() -> Vec<u8> {
-    json_http_response("200 OK", serde_json::json!({"items": []}))
-}
 /// The answer of a deployment that predates the served-providers read, which serves no token
 /// service.
 pub(super) fn serving_nothing() -> Vec<u8> {
@@ -905,8 +901,6 @@ fn ambiguous_disconnect_reuses_exact_key_and_target() {
 fn list_show_disconnect_and_delete_use_nonsecret_projections() {
     let (server, _dir, credential) = prepared(vec![
         json_http_response("200 OK", serde_json::json!({"items":[connection()]})),
-        no_authorizations(),
-        no_authorizations(),
         json_http_response("200 OK", connection()),
         json_http_response("200 OK", linear_connection(CONNECTION, "disconnected")),
         http_response("204 No Content", None, b""),
@@ -966,7 +960,7 @@ fn list_show_disconnect_and_delete_use_nonsecret_projections() {
         assert_eq!(lines(&output)[0]["outcome"], outcome);
         assert_no_secret_output(&output, &[TOKEN, SECRET]);
     }
-    assert_eq!(server.finish().len(), 6);
+    assert_eq!(server.finish().len(), 4);
 }
 
 #[cfg(target_os = "linux")]
@@ -1193,7 +1187,6 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
         ),
         json_http_response("200 OK", serde_json::json!({"items":[second]})),
         connection_list(&[slack_connection("active")]),
-        no_authorizations(),
         serving_nothing(),
         no_secrets(),
         connection_list(&[]),
@@ -1248,7 +1241,7 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
 
     let requests = server.finish();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 8);
     assert!(requests[0].starts_with(&format!(
         "GET /api/v1/organizations/{ORG}/github/installations HTTP/1.1\r\n"
     )));
@@ -1270,13 +1263,10 @@ fn org_connection_list_reads_every_page_of_each_provider_into_one_list() {
 
 #[test]
 fn org_connection_list_of_one_provider_reads_that_provider_alone() {
-    let (server, _dir, credential) = prepared(vec![
-        json_http_response(
-            "200 OK",
-            serde_json::json!({"items":[gitlab_connection()],"nextCursor":null}),
-        ),
-        no_authorizations(),
-    ]);
+    let (server, _dir, credential) = prepared(vec![json_http_response(
+        "200 OK",
+        serde_json::json!({"items":[gitlab_connection()],"nextCursor":null}),
+    )]);
 
     let output = list_connections(&server, &credential, &["--provider", "gitlab"]);
 
@@ -1289,10 +1279,41 @@ fn org_connection_list_of_one_provider_reads_that_provider_alone() {
     assert_eq!(document["tokenCredentials"], serde_json::json!([]));
     assert_eq!(document["secrets"], serde_json::json!([]));
     let requests = server.finish();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with(&format!(
         "GET /api/v1/organizations/{ORG}/integrations/gitlab?limit=100 HTTP/1.1\r\n"
     )));
+}
+
+#[test]
+fn org_connection_list_reports_github_installation_audience() {
+    let mut github = installation();
+    github["credential"]["audience"] = "app_runs".into();
+    let (server, _dir, credential) = prepared(vec![super::github::installation_list(github)]);
+
+    let output = env_run(
+        &server,
+        &credential,
+        &[
+            "org",
+            "credential",
+            "list",
+            "--org",
+            ORG,
+            "--provider",
+            "github",
+            "--allow-insecure-http",
+        ],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8_lossy(&output.stdout);
+    let row = report
+        .lines()
+        .find(|line| line.starts_with(INSTALLATION))
+        .expect("the GitHub installation has a list row");
+    assert!(row.contains("app_runs"), "{row}");
+    assert_eq!(server.finish().len(), 1);
 }
 
 #[test]
@@ -1316,7 +1337,6 @@ fn org_connection_list_names_the_providers_it_could_not_list() {
         ),
         refused("503 Service Unavailable", 503, "service-unavailable"),
         refused("503 Service Unavailable", 503, "service-unavailable"),
-        no_authorizations(),
         serving_nothing(),
         no_secrets(),
         connection_list(&[]),
@@ -1339,7 +1359,7 @@ fn org_connection_list_names_the_providers_it_could_not_list() {
         ])
     );
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
-    assert_eq!(server.finish().len(), 8);
+    assert_eq!(server.finish().len(), 7);
 }
 
 #[test]
@@ -1401,7 +1421,6 @@ fn org_connection_show_of_a_provider_shows_its_connection_in_use() {
             linear_connection(SECOND_CONNECTION, "deleted"),
             connection(),
         ]),
-        no_authorizations(),
         json_http_response("200 OK", connection()),
     ]);
 
@@ -1421,9 +1440,9 @@ fn org_connection_show_of_a_provider_shows_its_connection_in_use() {
     assert!(attributes.get("reason").is_none());
     assert_no_secret_output(&output, &[TOKEN, SECRET]);
     let requests = server.finish();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2);
     assert!(linear_list_request(&requests[0]), "{}", requests[0]);
-    assert!(requests[2].starts_with(&format!(
+    assert!(requests[1].starts_with(&format!(
         "GET /api/v1/organizations/{ORG}/integrations/linear/{CONNECTION} HTTP/1.1\r\n"
     )));
 }
@@ -1433,10 +1452,8 @@ fn org_connection_show_reports_why_a_linear_integration_needs_attention() {
     let integration = linear_connection(CONNECTION, "needs_attention");
     let (server, _dir, credential) = prepared(vec![
         connection_list(std::slice::from_ref(&integration)),
-        no_authorizations(),
         json_http_response("200 OK", integration.clone()),
         connection_list(std::slice::from_ref(&integration)),
-        no_authorizations(),
         json_http_response("200 OK", integration),
     ]);
     let json = show_connection(&server, &credential, "linear");
@@ -1475,7 +1492,6 @@ fn org_connection_show_reports_why_a_linear_integration_needs_attention() {
 fn org_connection_show_of_a_provider_with_one_removed_connection_shows_it() {
     let (server, _dir, credential) = prepared(vec![
         connection_list(&[linear_connection(SECOND_CONNECTION, "disconnected")]),
-        no_authorizations(),
         json_http_response(
             "200 OK",
             linear_connection(SECOND_CONNECTION, "disconnected"),
@@ -1487,8 +1503,8 @@ fn org_connection_show_of_a_provider_with_one_removed_connection_shows_it() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(lines(&output)[0]["integrationId"], SECOND_CONNECTION);
     let requests = server.finish();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].contains(&format!("/integrations/linear/{SECOND_CONNECTION} ")));
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains(&format!("/integrations/linear/{SECOND_CONNECTION} ")));
 }
 
 #[test]
@@ -1529,23 +1545,16 @@ fn org_connection_show_of_a_provider_with_no_connection_names_create() {
 
 #[test]
 fn org_connection_show_of_an_id_sends_that_connection_request_alone() {
-    let (server, _dir, credential) = prepared(vec![
-        no_authorizations(),
-        json_http_response("200 OK", connection()),
-    ]);
+    let (server, _dir, credential) = prepared(vec![json_http_response("200 OK", connection())]);
 
     let output = show_connection(&server, &credential, CONNECTION);
 
     assert!(output.status.success(), "{output:?}");
     assert_eq!(lines(&output)[0]["integrationId"], CONNECTION);
-    // The connection's authorizations in force are read first.
-    assert_eq!(lines(&output)[0]["authorizations"], serde_json::json!([]));
+    assert!(lines(&output)[0].get("authorizations").is_none());
     let requests = server.finish();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with(&format!(
-        "GET /api/v1/organizations/{ORG}/integration-authorizations?limit=200&integrationId={CONNECTION} HTTP/1.1\r\n"
-    )));
-    assert!(requests[1].starts_with(&format!(
         "GET /api/v1/organizations/{ORG}/integrations/linear/{CONNECTION} HTTP/1.1\r\n"
     )));
 }
@@ -2005,8 +2014,6 @@ fn slack_refuses_release_workspace_and_commands_for_other_providers_before_any_r
     let (server, _dir, credential) = prepared(vec![]);
     for args in [
         &["disconnect", "slack", "--yes", "--release-workspace"][..],
-        &["authorize", "slack", "--runner", "R", "--yes"],
-        &["deauthorize", SLACK_CONNECTION, "--runner", "R", "--yes"],
         &["team", "list", "slack"],
         &["repository", "list", "slack"],
     ] {

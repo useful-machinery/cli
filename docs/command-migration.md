@@ -61,9 +61,7 @@ arguments may still have changed, as the later sections say.
 | `useful delegation list` | `useful account delegation list` |
 | `useful delegation propose` | `useful account delegation propose` |
 | `useful delegation show` | `useful account delegation show` |
-| `useful integration authorize` | `useful account credential authorize`, `useful org credential authorize` |
 | `useful integration connect` | `useful account credential connect`, `useful account credential reconnect`, `useful org credential connect`, `useful org credential reconnect` |
-| `useful integration deauthorize` | `useful account credential deauthorize`, `useful org credential deauthorize` |
 | `useful integration list` | `useful account credential list`, `useful account credential show`, `useful org credential list`, `useful org credential show` |
 | `useful integration revoke` | `useful account credential disconnect`, `useful org credential disconnect` |
 | `useful invitation accept` | `useful account invitation accept` |
@@ -211,6 +209,12 @@ arguments may still have changed, as the later sections say.
 
 ## Retired with no replacement
 
+- `useful integration authorize` and `deauthorize`, and their later forms under
+  `useful account credential` and `useful org credential`. Cloud issues a connected
+  credential to an eligible run according to the workflow's requirement and the
+  credential's audience. For a GitHub App installation, an owner sets the audience
+  with `useful org credential connect github --runs app|all` or
+  `useful org credential reconnect github --runs app|all`.
 - `useful connection gitlab credential cancel`: the candidate token is part of
   `useful org credential connect` and `useful org credential reconnect`, and interrupting
   either command cancels its candidate.
@@ -226,8 +230,8 @@ replacement. None of them parses in this release.
 
 | Hidden earlier spelling | Replacement |
 |---|---|
-| `useful auth agent-login authorize` | `useful account credential authorize` |
-| `useful auth agent-login deauthorize` | `useful account credential deauthorize` |
+| `useful auth agent-login authorize` | Retired |
+| `useful auth agent-login deauthorize` | Retired |
 | `useful auth agent-login import` | `useful account credential connect` |
 | `useful auth agent-login list` | `useful account credential list` |
 | `useful auth agent-login reconnect` | `useful account credential reconnect` |
@@ -238,9 +242,9 @@ replacement. None of them parses in this release.
 | `useful auth grant list` | `useful account credential list` |
 | `useful auth grant revoke` | `useful account credential disconnect` |
 | `useful auth grant uses` | `useful account credential show` |
-| `useful grant authorize` | `useful account credential authorize` |
+| `useful grant authorize` | Retired |
 | `useful grant create` | `useful account credential connect`, `useful account credential reconnect` |
-| `useful grant deauthorize` | `useful account credential deauthorize` |
+| `useful grant deauthorize` | Retired |
 | `useful grant list` | `useful account credential list`, `useful account credential show` |
 | `useful grant revoke` | `useful account credential disconnect` |
 | `useful runner agent-login sync` | `useful runner sync` |
@@ -258,7 +262,7 @@ the command that replaces its command.
 | `--org ORG` | The leading `ORGANIZATION` argument of commands that act within an organization; `--organization` of `integration connect` and `runner serve`; `--organization-id` of `runner doctor`; the organization `--cloud ORGANIZATION` named |
 | `--project PROJECT` | The `PROJECT` argument of commands that act within a project; `--project-id`; `--project` of `workflow run create` and `workflow definition publish` |
 | `--pool POOL` | `--pool-id`; the `POOL` arguments of `project runner-pool set` |
-| `--runner RUNNER` | `--runner-id` of `runner doctor`; the `RUNNER` argument of `integration authorize`, `integration deauthorize`, `runner credential revoke` and `runner credential retire` |
+| `--runner RUNNER` | `--runner-id` of `runner doctor`; the `RUNNER` argument of `runner credential revoke` and `runner credential retire` |
 | `--integration INTEGRATION` | `--installation-id` and `--gitlab-connection-id` of `project create` and `project repository set`; the `INTEGRATION` argument of `connection gitlab repository link`, `connection gitlab repository remove` and `connection linear state list` |
 | `--repository REPOSITORY` | `--repository-id` of `project create` and `project repository set` |
 | `--installation ID` | `--provider-installation-id` of `connection github setup complete` |
@@ -282,8 +286,6 @@ Retired, with no option in their place:
   is `useful org credential`, in the organization in effect.
 - `--replace` of `integration connect`: `reconnect` signs in again or, with `--secret KEY`,
   stores a secret's next version.
-- `--connection-id` of `integration authorize` and `deauthorize`: the connection is the
-  `CREDENTIAL` argument of `useful org credential authorize` and `deauthorize`.
 
 ## Behavior changes
 
@@ -327,15 +329,13 @@ Retired, with no option in their place:
   exit status: a source it cannot use is named on standard error.
 - `useful account credential connect` with no provider, `--all` or `--workflow` refuses and names
   the three choices, where the earlier `integration connect` signed in to every missing provider.
-- `useful account credential connect --workflow FILE --runner RUNNER` passes over a coding agent for
-  which the runner, named by its ID or exact name, reported its host's own sign-in on a
-  credential of yours authorized for it, since the runner would not use the credential. It
-  changes nothing for a provider Cloud holds no such report of: one you hold no credential of,
-  a credential not authorized for that runner, or an OAuth provider.
+- `useful account credential connect --workflow FILE --runner RUNNER` can pass over a
+  coding agent already served by the runner's own login, a usable API key or a usable
+  declared cloud provider credential.
 - `useful account credential show CREDENTIAL` replaces `integration list INTEGRATION`, which
   doubled as show.
 - `useful account credential reconnect CREDENTIAL` replaces `integration connect --replace`, keeping the
-  credential's ID and runners. It asks nothing and takes the source options of `create` that
+  credential's ID and, for Codex, its runner. It asks nothing and takes the source options of `create` that
   suit the credential's provider: `--login`, `--device` and `--from-file` for Codex, `--console` and
   `--sso` for a Claude Code sign-in, and `--no-wait` and `--timeout` for an OAuth provider. `useful account credential
   connect PROVIDER` no longer replaces a credential you hold: it refuses and names `reconnect`
@@ -346,14 +346,12 @@ Retired, with no option in their place:
   gone, its `--replace` with it, so `useful account credential connect --workflow` is the one
   command that signs in to what a workflow needs; its `--workflow` also takes a tree
   directory, which stands for the tree's `workflow.yaml`.
-- `useful account credential authorize` and `deauthorize` take the runner as `--runner RUNNER`,
-  by its ID or exact name, and without it refuse and list the runners you may name instead of
-  prompting. Authorizing or deauthorizing every runner at once is no longer a choice: run the
-  command once for each runner. Without `--yes`, on a terminal, they state what acting does
-  and ask whether to go on.
+- `useful account credential connect codex --runner RUNNER` ties the login to that
+  runner for your own runs. Name the runner by ID or exact name. To use Codex on a
+  second runner, connect a separate login for it.
 - `useful integration` is split by owner. `useful account credential` acts as you: on your
   credentials, your own secrets among them. `useful org credential` acts as the
-  organization in effect: on its integrations, its secrets and its integration authorizations.
+  organization in effect: on its integrations and credentials, including its secrets.
   No option moves a command from one side to the other.
 - `useful account credential list` shows your credentials, secrets included, and nothing of an
   organization's, which `useful org credential list` shows.
@@ -411,15 +409,10 @@ Retired, with no option in their place:
   org credential show SESSION` reads a session either of them stopped observing.
 - `useful org credential disconnect CREDENTIAL --yes --release-workspace` replaces
   `connection linear delete`.
-- `useful org credential connect`, `reconnect`, `show`, `authorize`, `deauthorize` and
+- `useful org credential connect`, `reconnect`, `show` and
   `disconnect` with `--secret KEY` act on the organization's secret, as the `useful integration`
   commands did on a stored token with `--org`. `useful org credential list` prints the
   organization's secrets after its integrations.
-- `useful org credential authorize CREDENTIAL --runner RUNNER` and `deauthorize` now act
-  across projects. Remove `--project` from either command. Choose the integration by ID
-  or by provider when exactly one is active. Without `--runner` the command lists the
-  runners it could name. Use these commands with a Cloud deployment that serves
-  integration authorizations by runner and installation.
 - `useful org integration repository add REPOSITORY... --integration INTEGRATION` and
   `repository remove REPOSITORY... --integration INTEGRATION --yes` take the GitLab project IDs
   as arguments, where `connection gitlab repository link` and `repository remove` took a
@@ -554,7 +547,7 @@ Retired, with no option in their place:
   tree, its own source root, so `--source-root` and `--agent-profiles` given with one are a
   usage error (exit 2).
 - `useful workflow doctor PATH...` reports your credentials, the organization's integrations and
-  the runner's authorizations in one list with the command that fixes each gap, reports a
+  what can serve a workflow on the named runner with the command that fixes each gap, reports a
   need the runner's host meets itself as met, exits 1 while a need is unmet, keeps
   `--source-root` and never signs in. It reads the organization and the project in effect in
   place of `--organization-id` and `--project-id`, and reads the integrations and, signed in,

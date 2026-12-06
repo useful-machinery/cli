@@ -14,10 +14,10 @@ use super::Runs;
 use super::list::Provider;
 use super::token::GROUP;
 use crate::cli::account::grant::{
-    Subject, authorize, browser,
-    confirmation::{self, Kind, OAUTH_REVOKE, Statement, TOKEN_DEAUTHORIZE},
+    browser,
+    confirmation::{self, OAUTH_REVOKE},
     consent::{Consent, ConsentProvider, Options, write_refusal},
-    deauthorize, output, replayed, runner_choice,
+    output, replayed,
 };
 use crate::cli::integration_token;
 use crate::cli::paging::every_page;
@@ -27,8 +27,8 @@ use crate::cli::{
 };
 use crate::exit_code::{ExitCode, OutcomeClass};
 
-pub(super) const CONNECT_RUNS_HELP: &str = "Choose which runs can use the organization's OAuth credential: app for app runs (the default), or all for every run";
-pub(super) const RECONNECT_RUNS_HELP: &str = "Choose which runs can use the organization's OAuth credential: app for app runs, or all for every run. Omit to keep its audience";
+pub(super) const CONNECT_RUNS_HELP: &str = "Choose which runs can use the organization's OAuth credential or GitHub App installation: app for app runs (the default), or all for every run";
+pub(super) const RECONNECT_RUNS_HELP: &str = "Choose which runs can use the organization's OAuth credential or GitHub App installation: app for app runs, or all for every run. Omit to keep its audience";
 
 type Audience = OrganizationProviderCredentialAudience;
 impl From<Runs> for Audience {
@@ -199,27 +199,6 @@ pub(super) fn report(
             OutcomeClass::Forbidden,
         ),
         MemberGrantFailure::GrantNotFound => not_held(organization, provider),
-        MemberGrantFailure::AlreadyAuthorized | MemberGrantFailure::AuthorizationNotFound => {
-            let (outcome, summary) = if matches!(failure, MemberGrantFailure::AlreadyAuthorized) {
-                (
-                    "already_authorized",
-                    "This credential is already authorized for that runner.",
-                )
-            } else {
-                (
-                    "authorization_not_found",
-                    "That runner holds no authorization for this credential.",
-                )
-            };
-            ApiFailureReport::new(
-                outcome,
-                summary,
-                format!(
-                    "Show the credential's authorizations:\n  {GROUP} show {provider} --org {organization}"
-                ),
-                OutcomeClass::GeneralFailure,
-            )
-        }
         _ => output::report(api_url, failure),
     }
 }
@@ -366,42 +345,11 @@ pub(super) fn reconnect(
     )
 }
 
-const AUTHORIZE: Statement = Statement(&[
-    (
-        Kind::OrgOAuth(CredentialAudience::CredentialAudienceAppRuns),
-        &[
-            "only assignments on this runner for the organization's app runs can be issued the token",
-        ],
-    ),
-    (
-        Kind::OrgOAuth(CredentialAudience::CredentialAudienceAllRuns),
-        &[
-            "assignments on this runner for the organization's app runs can be issued the token",
-            "assignments on this runner for a member's run can also be issued it when the member holds no credential of their own at the provider",
-        ],
-    ),
-]);
-
 pub(super) struct Management<'a> {
     pub(super) deployment: &'a Deployment,
     pub(super) policy: HttpTransportPolicy,
     pub(super) json: bool,
     pub(super) organization: &'a str,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum AuthorizationChange {
-    Authorize,
-    Deauthorize,
-}
-
-impl AuthorizationChange {
-    fn leaf(self) -> &'static str {
-        match self {
-            Self::Authorize => "authorize",
-            Self::Deauthorize => "deauthorize",
-        }
-    }
 }
 
 impl Management<'_> {
@@ -438,162 +386,6 @@ impl Management<'_> {
         match revoked {
             Ok(()) => output::write_revoke(self.api_url(), credential, None, self.json),
             Err(failure) => self.refuse(&credential.provider, &failure),
-        }
-    }
-
-    pub(super) fn change_authorization(
-        &self,
-        change: AuthorizationChange,
-        subject: Subject,
-        named: Option<&str>,
-        asks: bool,
-    ) -> anyhow::Result<ExitCode> {
-        let Subject::Grant(credential) = &subject else {
-            return Err(anyhow!("expected an organization OAuth credential grant"));
-        };
-        let example = |runner: &str| {
-            format!(
-                "{GROUP} {} {} --runner {runner} --org {} --yes",
-                change.leaf(),
-                credential.provider,
-                self.organization,
-            )
-        };
-        let holder = Some(subject.holder());
-        let runners = || match change {
-            AuthorizationChange::Authorize => {
-                runner_choice::in_organization(self.deployment, self.policy, self.organization)
-            }
-            AuthorizationChange::Deauthorize => {
-                runner_choice::authorized(self.deployment, self.policy, &subject)
-            }
-        };
-        let Some(named) = named else {
-            let offer = match change {
-                AuthorizationChange::Authorize => runner_choice::unauthorized(runners(), |id| {
-                    credential
-                        .authorizations
-                        .iter()
-                        .any(|authorization| authorization.runner_id.as_deref() == Some(id))
-                })?,
-                AuthorizationChange::Deauthorize => runner_choice::to_deauthorize(runners())?,
-            };
-            let action = match change {
-                AuthorizationChange::Authorize => "to authorize for",
-                AuthorizationChange::Deauthorize => "whose authorization to end for",
-            };
-            return runner_choice::refuse(
-                self.deployment,
-                self.json,
-                offer,
-                holder,
-                GROUP,
-                &format!("{action} {}", subject.named()),
-                example,
-            );
-        };
-        let runner = match runner_choice::resolve(
-            self.deployment,
-            self.json,
-            output::Family::Document,
-            named,
-            holder,
-            runners,
-            example,
-        )? {
-            Ok(runner) => runner,
-            Err(exit) => return Ok(exit),
-        };
-        match change {
-            AuthorizationChange::Authorize => confirmation::state(
-                format_args!(
-                    "Authorizing runner {} for {}:",
-                    runner.named,
-                    subject.named()
-                ),
-                AUTHORIZE.of(Kind::OrgOAuth(credential.audience)),
-            )?,
-            AuthorizationChange::Deauthorize => confirmation::state(
-                format_args!(
-                    "Ending runner {}'s authorization for {}:",
-                    runner.named,
-                    subject.named()
-                ),
-                TOKEN_DEAUTHORIZE,
-            )?,
-        }
-        let action = match change {
-            AuthorizationChange::Authorize => "To authorize the runner",
-            AuthorizationChange::Deauthorize => "To end the runner's authorization",
-        };
-        if let Err(exit) = confirmation::go_on_or_refuse(asks, self.json, action, &example(named))?
-        {
-            return Ok(exit);
-        }
-        let key = useful_support::generate_idempotency_key()
-            .context("generate OAuth credential authorization request key")?;
-        match change {
-            AuthorizationChange::Authorize => {
-                let made = with_human_session_api(
-                    self.deployment,
-                    self.policy,
-                    |api: &MemberGrantApi| {
-                        replayed(|| {
-                            api.authorize_organization_provider_credential_runner(
-                                self.organization,
-                                &credential.id,
-                                &runner.id,
-                                &key,
-                            )
-                        })
-                    },
-                )?;
-                match made {
-                    Ok(made) => authorize::write(
-                        self.api_url(),
-                        &subject,
-                        &authorize::Made::Grant(made),
-                        self.json,
-                    ),
-                    Err(failure) => self.refuse(&credential.provider, &failure),
-                }
-            }
-            AuthorizationChange::Deauthorize => {
-                let Some(authorization) = credential
-                    .authorizations
-                    .iter()
-                    .find(|authorization| authorization.runner_id.as_deref() == Some(&runner.id))
-                else {
-                    return self.refuse(
-                        &credential.provider,
-                        &MemberGrantFailure::AuthorizationNotFound,
-                    );
-                };
-                let ended = with_human_session_api(
-                    self.deployment,
-                    self.policy,
-                    |api: &MemberGrantApi| {
-                        replayed(|| {
-                            api.revoke_organization_provider_credential_authorization(
-                                self.organization,
-                                &credential.id,
-                                &authorization.id,
-                                &key,
-                            )
-                        })
-                    },
-                )?;
-                match ended {
-                    Ok(()) => deauthorize::write(
-                        self.api_url(),
-                        &subject,
-                        &runner.id,
-                        (authorization.id.clone(), None),
-                        self.json,
-                    ),
-                    Err(failure) => self.refuse(&credential.provider, &failure),
-                }
-            }
         }
     }
 

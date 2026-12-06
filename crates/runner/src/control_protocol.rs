@@ -9,7 +9,7 @@ use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_ide
 use super::enrollment::{parse_rfc3339, present};
 
 pub(crate) const REQUEST_LIMIT: usize = 4_096;
-pub(crate) const RESPONSE_LIMIT: usize = 131_072;
+pub(crate) const RESPONSE_LIMIT: usize = 262_144;
 /// The bound of the four large answers, the open `overview` and `assignment` and the closed
 /// `kept` and `pruned`, including the LF; every other answer keeps `RESPONSE_LIMIT`.
 pub(crate) const OVERVIEW_RESPONSE_LIMIT: usize = 1_048_576;
@@ -393,9 +393,8 @@ pub enum CredentialSource {
     /// A member's grant provides it: the token an assignment was issued and
     /// holds, or the agent login the runner keeps and offers.
     Credential,
-    /// For `github`, the organization's GitHub App installation, under a
-    /// connection authorization an owner made for the run: the token an
-    /// assignment was issued under that authorization and holds.
+    /// For `github`, the organization's GitHub App installation: the token
+    /// an assignment was issued under that installation and holds.
     OrgIntegration,
 }
 
@@ -445,10 +444,10 @@ pub struct ProviderReadiness {
     pub checked_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_at: Option<String>,
-    /// The connection authorization `github`'s `ready` token was issued
+    /// The installation `github`'s `ready` token was issued
     /// under, in place of a credential ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorization_id: Option<String>,
+    pub installation_id: Option<String>,
     /// When an OAuth provider's `ready` token expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
@@ -605,10 +604,99 @@ impl ProviderReadiness {
 pub struct AgentLoginReadiness {
     pub updated_at: String,
     pub providers: Vec<ProviderReadiness>,
+    pub logins: Vec<CodexLoginReadiness>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declarations: Vec<DeclarationReadiness>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sign_ins: Vec<SignInReadiness>,
+}
+
+/// One Codex credential, with installation details only while the runner holds it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CodexLoginReadiness {
+    pub credential_id: String,
+    pub state: AgentLoginState,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub generation: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub installed_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use: Option<AgentLoginUse>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resets_at: Option<String>,
+}
+
+impl CodexLoginReadiness {
+    pub fn failure_code_at(&self, now: OffsetDateTime) -> Option<&'static str> {
+        self.as_provider_readiness().failure_code_at(now)
+    }
+
+    pub fn as_provider_readiness(&self) -> ProviderReadiness {
+        ProviderReadiness {
+            provider: AgentLoginProvider::Codex,
+            state: self.state,
+            credential_id: Some(self.credential_id.clone()),
+            generation: self.generation,
+            checked_at: None,
+            installed_at: self.installed_at.clone(),
+            installation_id: None,
+            expires_at: None,
+            earlier_selection: EarlierSelection,
+            last_use: self.last_use,
+            last_use_at: self.last_use_at.clone(),
+            resets_at: self.resets_at.clone(),
+            run_id: None,
+            ended_at: None,
+            source: None,
+        }
+    }
+}
+
+pub(crate) const MAXIMUM_LOGINS: usize = 256;
+
+pub(crate) fn valid_codex_login_readiness(entries: &[CodexLoginReadiness]) -> bool {
+    let mut ids = BTreeSet::new();
+    entries.len() <= MAXIMUM_LOGINS
+        && entries.iter().all(|entry| {
+            useful_support::valid_typed_id(&entry.credential_id, "agl_")
+                && ids.insert(entry.credential_id.as_str())
+                && entry.state.held_by_login()
+                && (entry.state != AgentLoginState::Ready || entry.generation.is_some())
+                && entry.generation.is_some() == entry.installed_at.is_some()
+                && entry
+                    .generation
+                    .is_none_or(|generation| generation > 0 && i64::try_from(generation).is_ok())
+                && entry.installed_at.as_deref().is_none_or(valid_timestamp)
+                && entry.last_use.is_some() == entry.last_use_at.is_some()
+                && (entry.last_use.is_none() || entry.generation.is_some())
+                && entry.last_use_at.as_deref().is_none_or(valid_timestamp)
+                && entry.resets_at.as_deref().is_none_or(|at| {
+                    entry.last_use == Some(AgentLoginUse::Exhausted) && valid_timestamp(at)
+                })
+        })
 }
 
 /// What the runner reports about a sign-in without its directory or credentials.
@@ -1185,39 +1273,31 @@ fn valid_readiness(readiness: &AgentLoginReadiness) -> bool {
             .all(|entry| providers.insert(entry.provider) && valid_provider_readiness(entry))
         && valid_declaration_readiness(&readiness.declarations)
         && valid_sign_in_readiness(&readiness.sign_ins)
+        && valid_codex_login_readiness(&readiness.logins)
 }
 
 fn valid_provider_readiness(entry: &ProviderReadiness) -> bool {
     if entry.provider.is_brokered() {
         return valid_grant_readiness(entry);
     }
-    // A coding agent's source is `host` or `credential`.
     entry.state.held_by_login()
-        && entry.authorization_id.is_none()
+        && entry.credential_id.is_none()
+        && entry.generation.is_none()
+        && entry.installed_at.is_none()
+        && entry.installation_id.is_none()
         && entry.expires_at.is_none()
         && entry.run_id.is_none()
         && entry.ended_at.is_none()
         && entry.source != Some(CredentialSource::OrgIntegration)
-        && entry
-            .credential_id
-            .as_deref()
-            .is_none_or(|value| super::validation::valid_typed_id(value, "agl_"))
-        && entry.generation.is_none_or(|generation| generation >= 1)
-        && entry.generation.is_some() == entry.installed_at.is_some()
-        && (entry.generation.is_none() || entry.credential_id.is_some())
-        && (entry.last_use.is_none() || entry.generation.is_some())
-        && (entry.last_use_at.is_none() || entry.last_use.is_some())
-        && entry.last_use_at.as_deref().is_none_or(valid_timestamp)
-        && entry.resets_at.as_deref().is_none_or(|at| {
-            entry.last_use == Some(AgentLoginUse::Exhausted) && valid_timestamp(at)
-        })
+        && entry.last_use.is_none()
+        && entry.last_use_at.is_none()
+        && entry.resets_at.is_none()
         && entry.checked_at.as_deref().is_none_or(valid_timestamp)
-        && entry.installed_at.as_deref().is_none_or(valid_timestamp)
 }
 
 /// An OAuth provider's entry: a state such an entry holds, with the
 /// generation, the expiry and exactly one of the grant and, on `github`'s
-/// entry alone, the connection authorization exactly when `delivered`, a run and
+/// entry alone, the installation exactly when `delivered`, a run and
 /// an end only beside a check time, `source` `org_integration` on `github`'s
 /// entry alone, and none of an agent login's members. The source and the
 /// kind of the ID are not tied: a switch during the run records the new ID
@@ -1226,7 +1306,7 @@ fn valid_grant_readiness(entry: &ProviderReadiness) -> bool {
     let github = entry.provider == AgentLoginProvider::Github;
     let issued = match (
         &entry.credential_id,
-        &entry.authorization_id,
+        &entry.installation_id,
         entry.generation,
         &entry.expires_at,
     ) {
@@ -1240,9 +1320,9 @@ fn valid_grant_readiness(entry: &ProviderReadiness) -> bool {
             }
             true
         }
-        (None, Some(authorization_id), Some(generation), Some(expires_at)) => {
+        (None, Some(installation_id), Some(generation), Some(expires_at)) => {
             if !github
-                || !super::validation::valid_typed_id(authorization_id, "cna_")
+                || !super::validation::valid_typed_id(installation_id, "ghi_")
                 || generation == 0
                 || !valid_timestamp(expires_at)
             {
@@ -1545,12 +1625,14 @@ pub struct OverviewConnection {
 pub struct OverviewAgentLogins {
     pub updated_at: String,
     pub providers: Vec<OverviewProviderReadiness>,
+    pub logins: Vec<CodexLoginReadiness>,
 }
 
 impl From<AgentLoginReadiness> for OverviewAgentLogins {
     fn from(readiness: AgentLoginReadiness) -> Self {
         Self {
             updated_at: readiness.updated_at,
+            logins: readiness.logins,
             providers: readiness
                 .providers
                 .into_iter()
@@ -1803,6 +1885,10 @@ fn valid_overview(overview: &Overview) -> bool {
             .is_none_or(valid_timestamp)
         && typed_if(&overview.current_credential_id, "rrc_")
         && typed_if(&overview.pending_credential_id, "rrc_")
+        && overview
+            .agent_logins
+            .as_ref()
+            .is_none_or(|readiness| valid_codex_login_readiness(&readiness.logins))
         && overview.assignment_counts.total().is_some()
         && overview.assignments.len() <= MAXIMUM_OVERVIEW_ASSIGNMENTS
         && overview.assignments.iter().all(|entry| {
@@ -2948,7 +3034,7 @@ mod tests {
             generation: None,
             checked_at: None,
             installed_at: None,
-            authorization_id: None,
+            installation_id: None,
             expires_at: None,
             earlier_selection: EarlierSelection,
             last_use: None,
@@ -2959,6 +3045,15 @@ mod tests {
             source: None,
         };
         AgentLoginReadiness {
+            logins: vec![CodexLoginReadiness {
+                credential_id: "agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                generation: Some(3),
+                installed_at: Some("2026-11-12T00:55:00Z".to_owned()),
+                state: AgentLoginState::Ready,
+                last_use: None,
+                last_use_at: None,
+                resets_at: None,
+            }],
             sign_ins: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
             declarations: Vec::new(),
@@ -2966,11 +3061,11 @@ mod tests {
                 ProviderReadiness {
                     provider: AgentLoginProvider::Codex,
                     state: AgentLoginState::Ready,
-                    credential_id: Some("agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
-                    generation: Some(3),
+                    credential_id: None,
+                    generation: None,
                     checked_at: Some("2026-11-12T01:00:00Z".to_owned()),
-                    installed_at: Some("2026-11-12T00:55:00Z".to_owned()),
-                    authorization_id: None,
+                    installed_at: None,
+                    installation_id: None,
                     expires_at: None,
                     earlier_selection: EarlierSelection,
                     last_use: None,
@@ -3045,7 +3140,7 @@ mod tests {
     }
 
     #[test]
-    fn synced_readiness_fits_the_closed_answer_at_sign_in_capacity() {
+    fn synced_readiness_fits_the_closed_answer_at_login_and_sign_in_capacity() {
         let timestamp = "2026-11-12T01:00:00.123456789+00:00";
         let sign_in = |index| SignInReadiness {
             id: format!("rsi_{index:026x}"),
@@ -3058,6 +3153,17 @@ mod tests {
         };
         let mut readiness = readiness();
         readiness.sign_ins = (0..MAXIMUM_SIGN_INS).map(sign_in).collect();
+        readiness.logins = (0..MAXIMUM_LOGINS)
+            .map(|index| CodexLoginReadiness {
+                credential_id: format!("agl_{index:026x}"),
+                generation: Some(i64::MAX as u64),
+                state: AgentLoginState::Ready,
+                installed_at: Some(timestamp.to_owned()),
+                last_use: Some(AgentLoginUse::Exhausted),
+                last_use_at: Some(timestamp.to_owned()),
+                resets_at: Some(timestamp.to_owned()),
+            })
+            .collect();
         let response = synced(readiness.clone());
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded), Ok(response));
@@ -3133,7 +3239,7 @@ mod tests {
             checked_at: Some("2026-11-12T01:00:00Z".to_owned()),
             installed_at: None,
             credential_id: ready.then(|| "pgr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
-            authorization_id: None,
+            installation_id: None,
             expires_at: ready.then(|| "2026-11-12T09:00:00Z".to_owned()),
             earlier_selection: EarlierSelection,
             last_use: None,
@@ -3263,14 +3369,14 @@ mod tests {
         }
     }
 
-    const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+    const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 
     /// `github` ready for the run `RUN_ID` with a token issued under the
-    /// connection authorization, with `source`.
-    fn github_under_authorization(source: CredentialSource) -> ProviderReadiness {
+    /// installation, with `source`.
+    fn github_under_installation(source: CredentialSource) -> ProviderReadiness {
         ProviderReadiness {
             credential_id: None,
-            authorization_id: Some(CONNECTION_AUTHORIZATION_ID.to_owned()),
+            installation_id: Some(INSTALLATION_ID.to_owned()),
             run_id: Some(RUN_ID.to_owned()),
             source: Some(source),
             ..grant_entry(AgentLoginState::Ready)
@@ -3283,8 +3389,8 @@ mod tests {
         // The source and the ID's kind are the admission's and the token's
         // now, which a switch during the run sets apart.
         for github in [
-            github_under_authorization(CredentialSource::OrgIntegration),
-            github_under_authorization(CredentialSource::Credential),
+            github_under_installation(CredentialSource::OrgIntegration),
+            github_under_installation(CredentialSource::Credential),
             ProviderReadiness {
                 run_id: Some(RUN_ID.to_owned()),
                 source: Some(CredentialSource::OrgIntegration),
@@ -3300,7 +3406,7 @@ mod tests {
             assert!(validator.is_valid(&value), "{value}");
         }
 
-        let github = github_under_authorization(CredentialSource::OrgIntegration);
+        let github = github_under_installation(CredentialSource::OrgIntegration);
         let codex = readiness().providers[0].clone();
         for (index, invalid) in [
             (
@@ -3338,7 +3444,7 @@ mod tests {
             (
                 1,
                 ProviderReadiness {
-                    authorization_id: Some("pgr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
+                    installation_id: Some("pgr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
                     ..github.clone()
                 },
             ),
@@ -3363,7 +3469,7 @@ mod tests {
             (
                 0,
                 ProviderReadiness {
-                    authorization_id: Some(CONNECTION_AUTHORIZATION_ID.to_owned()),
+                    installation_id: Some(INSTALLATION_ID.to_owned()),
                     ..codex.clone()
                 },
             ),
@@ -3380,7 +3486,7 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_reads_only_the_pinned_answers_the_schema_admits_of_an_authorization() {
+    fn the_runner_reads_only_the_pinned_answers_the_schema_admits_of_an_installation() {
         let cli_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fixtures = cli_root.join("tests/fixtures/runner-control/v1");
         let validator = control_validator();
@@ -3402,12 +3508,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             (
-                github.authorization_id.as_deref(),
+                github.installation_id.as_deref(),
                 github.credential_id.as_deref(),
                 github.source,
             ),
             (
-                Some(CONNECTION_AUTHORIZATION_ID),
+                Some(INSTALLATION_ID),
                 None,
                 Some(CredentialSource::OrgIntegration),
             )
@@ -3417,10 +3523,10 @@ mod tests {
         assert!(validator.is_valid(&serde_json::from_slice(&encoded).unwrap()));
 
         for invalid in [
-            "invalid/brokered-credential-authorization-on-gitlab.json",
-            "invalid/brokered-credential-authorization-on-linear.json",
+            "invalid/brokered-credential-installation-on-gitlab.json",
+            "invalid/brokered-credential-installation-on-linear.json",
             "invalid/brokered-entry-with-both-ids.json",
-            "invalid/brokered-credential-authorization-not-delivered.json",
+            "invalid/brokered-credential-installation-not-delivered.json",
             "invalid/brokered-credential-org-integration-on-linear.json",
             "invalid/credential-org-integration-on-codex.json",
         ] {
@@ -3479,22 +3585,23 @@ mod tests {
         let mut duplicate = readiness();
         duplicate.providers.push(duplicate.providers[1].clone());
         let mut generation_without_install = readiness();
-        generation_without_install.providers[0].installed_at = None;
+        generation_without_install.logins[0].installed_at = None;
         let mut last_use_without_install = readiness();
-        last_use_without_install.providers[0] = ProviderReadiness {
+        last_use_without_install.logins[0] = CodexLoginReadiness {
             state: AgentLoginState::NotAuthorized,
             generation: None,
             installed_at: None,
             last_use: Some(AgentLoginUse::Refused),
-            ..last_use_without_install.providers[0].clone()
+            last_use_at: Some("2026-11-12T00:58:00Z".to_owned()),
+            ..last_use_without_install.logins[0].clone()
         };
         // A time is stated only with the last use it dates.
         let mut last_use_at_without_last_use = readiness();
-        last_use_at_without_last_use.providers[0].last_use_at =
+        last_use_at_without_last_use.logins[0].last_use_at =
             Some("2026-11-12T00:58:00Z".to_owned());
         let mut reset_with_accepted = readiness();
-        reset_with_accepted.providers[0].last_use = Some(AgentLoginUse::Accepted);
-        reset_with_accepted.providers[0].resets_at = Some("2026-11-12T02:00:00Z".to_owned());
+        reset_with_accepted.logins[0].last_use = Some(AgentLoginUse::Accepted);
+        reset_with_accepted.logins[0].resets_at = Some("2026-11-12T02:00:00Z".to_owned());
         for invalid in [
             brokered_ready_without_grant,
             brokered_grant_not_ready,
@@ -3651,7 +3758,7 @@ mod tests {
                 generation: None,
                 checked_at: None,
                 installed_at: None,
-                authorization_id: None,
+                installation_id: None,
                 expires_at: None,
                 earlier_selection: EarlierSelection,
                 last_use,
@@ -3825,24 +3932,21 @@ mod tests {
         assert_eq!(decode_response(&encoded), Ok(response));
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(control_validator().is_valid(&value));
-        assert_eq!(
-            value["status"]["credentials"]["providers"][0]["generation"],
-            3
-        );
+        assert_eq!(value["status"]["credentials"]["logins"][0]["generation"], 3);
 
         // The last use, with its time, travels beside the state where the
         // document records it.
         let mut with_last_use = readiness();
-        with_last_use.providers[0].last_use = Some(AgentLoginUse::Refused);
-        with_last_use.providers[0].last_use_at = Some("2026-11-12T00:58:00Z".to_owned());
+        with_last_use.logins[0].last_use = Some(AgentLoginUse::Refused);
+        with_last_use.logins[0].last_use_at = Some("2026-11-12T00:58:00Z".to_owned());
         let response = synced(with_last_use);
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded), Ok(response.clone()));
         let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(control_validator().is_valid(&value), "{value}");
-        assert_eq!(value["credentials"]["providers"][0]["lastUse"], "refused");
+        assert_eq!(value["credentials"]["logins"][0]["lastUse"], "refused");
         assert_eq!(
-            value["credentials"]["providers"][0]["lastUseAt"],
+            value["credentials"]["logins"][0]["lastUseAt"],
             "2026-11-12T00:58:00Z"
         );
 
@@ -3992,16 +4096,25 @@ mod tests {
             current_credential_id: Some("rrc_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
             pending_credential_id: Some("rrc_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned()),
             agent_logins: Some(OverviewAgentLogins {
+                logins: vec![CodexLoginReadiness {
+                    credential_id: "agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
+                    state: AgentLoginState::Ready,
+                    generation: Some(3),
+                    installed_at: Some("2026-11-19T13:55:00Z".to_owned()),
+                    last_use: None,
+                    last_use_at: None,
+                    resets_at: None,
+                }],
                 updated_at: "2026-11-19T14:00:00Z".to_owned(),
                 providers: vec![
                     OverviewProviderReadiness::Known(ProviderReadiness {
                         provider: AgentLoginProvider::Codex,
                         state: AgentLoginState::Ready,
-                        credential_id: Some("agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
-                        generation: Some(3),
+                        credential_id: None,
+                        generation: None,
                         checked_at: Some("2026-11-19T14:00:00Z".to_owned()),
-                        installed_at: Some("2026-11-19T13:55:00Z".to_owned()),
-                        authorization_id: None,
+                        installed_at: None,
+                        installation_id: None,
                         expires_at: None,
                         earlier_selection: EarlierSelection,
                         last_use: None,
@@ -4498,7 +4611,7 @@ mod tests {
         );
     }
 
-    // Overview answers allow 1 MiB including the LF. Status answers use the 128 KiB bound.
+    // Overview answers allow 1 MiB including the LF. Status answers use the 256 KiB bound.
     #[test]
     fn overview_and_status_answers_have_distinct_bounds() {
         let mut encoded = overview_fixture("valid/overview-response.json");
@@ -4517,9 +4630,9 @@ mod tests {
         let mut status = overview_fixture("valid/status-idle-response.json");
         status.splice(
             status.len() - 1..status.len() - 1,
-            std::iter::repeat_n(b' ', 131_073 - status.len()),
+            std::iter::repeat_n(b' ', 262_145 - status.len()),
         );
-        assert_eq!(status.len(), 131_073);
+        assert_eq!(status.len(), 262_145);
         assert_eq!(decode_response(&status), Err(ProtocolFailure::Invalid));
     }
 

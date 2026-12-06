@@ -25,10 +25,10 @@ use useful_execution::{
     wait_questions,
 };
 use useful_runner_protocol::{
-    TreeExit, TreeExport, TreeProgressFailedChild, TreeProgressFailedChildRole,
-    TreeProgressFailedChildState, TreeProgressWaitAccepts, TreeProgressWaitCredential,
-    TreeProgressWaitQuestion, TreeProgressWaitQuestions, TreeProgressWaitRelease,
-    TreeStepObservation,
+    TreeExit, TreeExport, TreeProgressCredentialSubject, TreeProgressFailedChild,
+    TreeProgressFailedChildRole, TreeProgressFailedChildState, TreeProgressWaitAccepts,
+    TreeProgressWaitCredential, TreeProgressWaitQuestion, TreeProgressWaitQuestions,
+    TreeProgressWaitRelease, TreeStepObservation,
 };
 use useful_support::{is_diagnostic_slug, is_identifier};
 
@@ -255,6 +255,10 @@ pub(in crate::service) fn read_wait(run_directory: &Path) -> Option<TreeWait> {
 /// admit them. Use the validated payload's spellings for the reason and repairers.
 fn reported_credential(payload: &Map<String, Value>) -> Option<TreeProgressWaitCredential> {
     let facts = wait_credential(payload)?;
+    let subject = match facts.provider {
+        Some(provider) => TreeProgressCredentialSubject::Provider(provider.as_str()),
+        None => TreeProgressCredentialSubject::Secret(facts.secret.as_deref()?),
+    };
     let record = &payload["credential"];
     let repairers = record["repairers"]
         .as_array()?
@@ -262,7 +266,7 @@ fn reported_credential(payload: &Map<String, Value>) -> Option<TreeProgressWaitC
         .map(Value::as_str)
         .collect::<Option<Vec<_>>>()?;
     TreeProgressWaitCredential::new(
-        facts.provider.as_str(),
+        subject,
         record["reason"].as_str()?,
         &repairers,
         facts.resets_at.as_deref(),

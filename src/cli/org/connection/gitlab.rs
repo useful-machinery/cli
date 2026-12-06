@@ -1,7 +1,6 @@
 //! GitLab through `useful org credential`: `create gitlab` and `reconnect` stage a token as a
 //! credential candidate, wait for its verification, have its identity confirmed and activate it
 //! in one command, and the reads and changes of a GitLab connection.
-use super::authorization::InForce;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -799,27 +798,9 @@ pub(super) fn show<F: JsonOutputKind>(
     options: &CommonArgs<F, PrincipalAuthenticationArgs>,
     organization: &str,
     connection: &str,
-    authorizations: Option<&InForce>,
 ) -> anyhow::Result<ExitCode> {
     let value = with_api(d, options, |api| api.show(organization, connection))?;
-    match (value, authorizations) {
-        (Ok(result), Some(authorizations)) if options.json => {
-            let mut document = envelope(d, organization, "shown", None);
-            document["result"] = result;
-            document["authorizations"] =
-                serde_json::to_value(authorizations).context("serialize the authorizations")?;
-            write_document(&document)?;
-            Ok(ExitCode::Success)
-        }
-        (Ok(result), authorizations) => {
-            let shown = write_result(d, organization, options.json, "shown", Ok(result), None)?;
-            if let Some(authorizations) = authorizations {
-                authorizations.write_human(&mut io::stdout().lock(), "")?;
-            }
-            Ok(shown)
-        }
-        (failed, _) => write_result(d, organization, options.json, "shown", failed, None),
-    }
+    write_result(d, organization, options.json, "shown", value, None)
 }
 impl Credential {
     /// The first of these options given, which another provider refuses.

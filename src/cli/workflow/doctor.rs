@@ -1,12 +1,10 @@
 //! `useful workflow doctor PATH... [--runner RUNNER] [--binding KEY=VALUE]`: what workflows need and what
 //! meets each need. It derives the requirements, then, when a workflow calls for a kind, reads
-//! the organization and the project in effect, the organization's connections, with `--runner`
-//! the GitHub integration authorizations in force for it and, with a human
-//! session, the member's grants and any required Claude Code sign-ins. When those credentials
+//! the organization and the project in effect and the organization's connections. With a
+//! human session it also reads the member's grants and any required Claude Code sign-ins. When those credentials
 //! leave a coding agent the workflows declare unserved on the runner, it also reads API keys
 //! and host declarations before judging the requirements.
 
-mod authorizations;
 mod grants;
 mod readiness;
 pub(in crate::cli) mod report;
@@ -120,10 +118,9 @@ impl Command {
         )
     }
 
-    /// Resolves `--runner`, the organization and the project in effect, makes the connection reads, with
-    /// `--runner` the GitHub integration authorization read and, with a human session, the
-    /// grants read, and writes the report. A caller who is not signed in gets the report of `derived` unless
-    /// `--runner` was given; any other failure ends the command with no report.
+    /// Resolves `--runner`, the organization and the project in effect, reads connections and,
+    /// with a human session, credentials, then writes the report. A caller who is not signed
+    /// in gets the report of `derived` unless `--runner` was given.
     fn check(
         self,
         deployment: &Deployment,
@@ -172,7 +169,6 @@ impl Command {
                     json,
                     output::Family::Document,
                     runner,
-                    None,
                     || {
                         runner_choice::in_active_organizations(
                             deployment,
@@ -264,17 +260,8 @@ impl Command {
             .requirements
             .iter()
             .any(|requirement| requirement.kind == CredentialKind::Github);
-        // Show the GitHub integration authorizations on the runner beside the requirement.
-        let authorization = match &runner {
-            Some(runner) if needs_github => match authorizations::read(&session, runner)? {
-                Ok(authorization) => authorization,
-                Err(ending) => return ended(ending, derived).map_err(Into::into),
-            },
-            _ => None,
-        };
         let slack = read_slack(&session, &organization, &reported, bindings);
-        // The member's grants, scoped to the organization in effect for coding agents and
-        // organization-managed GitHub grants, and any Claude Code sign-ins. A service principal
+        // Read the member's grants and any Claude Code sign-ins. A service principal
         // holds no member credentials.
         let held = if human {
             let read_sign_ins = reported
@@ -286,6 +273,7 @@ impl Command {
                 deployment,
                 policy,
                 Some(&organization),
+                runner.as_deref(),
                 read_sign_ins,
                 needs_github,
             )? {
@@ -332,7 +320,6 @@ impl Command {
             slack,
             organization: Some(&organization),
             project: project.as_deref(),
-            authorization,
             grants: held,
             supply,
             deployment: Some(api_url),

@@ -2291,7 +2291,7 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
     let wait = &mut body["workflowProgress"]["wait"];
     wait["kind"] = serde_json::json!("credential");
     wait["credential"] = serde_json::json!({
-        "provider": "linear", "reason": "missing", "repairers": ["member"], "resetsAt": null,
+        "provider": "linear", "secret": null, "reason": "missing", "repairers": ["member"], "resetsAt": null,
         "member": null, "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
     });
     let mut exhausted = body.clone();
@@ -2312,10 +2312,14 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
         credential["provider"] = serde_json::json!(provider);
         credential["repairers"] = serde_json::json!(["member", "org"]);
         let report = run_show_plain(either);
-        assert!(
-            report.contains(&format!("useful account credential connect {provider}")),
-            "{report}"
-        );
+        let member_command = match provider {
+            "claude_code" | "codex" => {
+                format!("useful account credential connect {provider} --runner build-1")
+            }
+            _ => format!("useful account credential connect {provider}"),
+        };
+        assert!(report.contains(&member_command), "{report}");
+        assert!(!report.contains("credential authorize"), "{report}");
         match org_command {
             Some(command) => assert!(report.contains(command), "{report}"),
             None => assert!(!report.contains("useful org credential"), "{report}"),
@@ -2330,7 +2334,6 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
         "missing",
         principal,
         "useful account credential connect linear",
-        "useful account credential authorize linear --runner build-1 --yes",
         &format!("useful workflow run retry {RUN_ID}"),
     ] {
         assert!(
@@ -2338,6 +2341,7 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
             "missing {expected:?} in {report}"
         );
     }
+    assert!(!report.contains("credential authorize"), "{report}");
 
     let report = run_show_plain(exhausted);
     for expected in [
@@ -2358,6 +2362,38 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
     );
 }
 
+#[test]
+fn run_show_names_a_secret_wait_and_how_to_repair_it() {
+    for (reason, action) in [("missing", "connect"), ("expired", "reconnect")] {
+        let mut body = waiting_for_repair(run_body(), serde_json::json!(["build"]));
+        let wait = &mut body["workflowProgress"]["wait"];
+        wait["kind"] = serde_json::json!("credential");
+        wait["credential"] = serde_json::json!({
+            "provider": null, "secret": "DEPLOY_KEY", "reason": reason, "repairers": ["member", "org"],
+            "resetsAt": null, "member": null, "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
+        });
+
+        let report = run_show_plain(body);
+        assert!(
+            report
+                .lines()
+                .any(|line| line.trim_start().starts_with("credential:")
+                    && line.contains("DEPLOY_KEY")
+                    && line.contains(reason)),
+            "{report}"
+        );
+        for owner in ["account", "org"] {
+            assert!(
+                report.contains(&format!(
+                    "useful {owner} credential {action} --secret DEPLOY_KEY"
+                )),
+                "{report}"
+            );
+        }
+        assert!(!report.contains("--runner"), "{report}");
+    }
+}
+
 // SC-SIGNIN-5
 #[test]
 fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
@@ -2367,7 +2403,7 @@ fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
     let wait = &mut body["workflowProgress"]["wait"];
     wait["kind"] = serde_json::json!("credential");
     wait["credential"] = serde_json::json!({
-        "provider": "claude_code", "reason": "missing", "repairers": ["member"], "resetsAt": null,
+        "provider": "claude_code", "secret": null, "reason": "missing", "repairers": ["member"], "resetsAt": null,
         "member": {"principalId": principal_id, "displayName": "Bob"},
         "runner": {"id": runner_id, "name": "build-1"},
     });
@@ -6954,17 +6990,12 @@ fn run_show_prints_grant_required_providers_with_their_commands() {
         commands,
         [
             "useful account credential connect gitlab.com",
-            "useful account credential authorize gitlab.com --runner RUNNER --yes",
-            "useful account credential connect claude_code",
-            "useful account credential authorize claude_code --runner RUNNER --yes",
+            "useful account credential connect claude_code --runner RUNNER",
         ],
         "{text}"
     );
-    for id in ["gitlab.com", "claude_code"] {
-        let connect = under
-            .iter()
-            .position(|line| *line == format!("useful account credential connect {id}"))
-            .unwrap();
+    for (id, command) in ["gitlab.com", "claude_code"].into_iter().zip(commands) {
+        let connect = under.iter().position(|line| *line == command).unwrap();
         assert!(
             connect > 0 && under[connect - 1].ends_with(id),
             "{id} not named before its commands in {text}"

@@ -31,11 +31,33 @@ pub(super) fn synced_response(codex: &str) -> Vec<u8> {
 }
 
 /// The control socket's answer to a sync whose providers are `providers`.
-pub(super) fn synced_with(providers: serde_json::Value) -> Vec<u8> {
+pub(super) fn synced_with(mut providers: serde_json::Value) -> Vec<u8> {
+    let mut logins = Vec::new();
+    for provider in providers.as_array_mut().unwrap() {
+        if provider["provider"] != "codex" {
+            continue;
+        }
+        let fields = provider.as_object_mut().unwrap();
+        if let Some(id) = fields.remove("credentialId") {
+            let mut login = serde_json::json!({"credentialId": id, "state": fields["state"]});
+            for key in [
+                "generation",
+                "installedAt",
+                "lastUse",
+                "lastUseAt",
+                "resetsAt",
+            ] {
+                if let Some(value) = fields.remove(key) {
+                    login[key] = value;
+                }
+            }
+            logins.push(login);
+        }
+    }
     let mut response = serde_json::to_vec(&serde_json::json!({
         "schemaVersion": 1,
         "outcome": "synced",
-        "credentials": {"updatedAt": "2026-11-12T01:00:00Z", "providers": providers}
+        "credentials": {"updatedAt": "2026-11-12T01:00:00Z", "providers": providers, "logins": logins}
     }))
     .unwrap();
     response.push(b'\n');
@@ -238,7 +260,7 @@ pub(super) fn printed_source<'a>(stdout: &'a str, provider: &str) -> Option<&'a 
         .map(|(_, source)| source)
 }
 
-const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 
 #[test]
 fn sync_prints_org_integration_as_the_organizations_github_app_installation() {
@@ -248,7 +270,7 @@ fn sync_prints_org_integration_as_the_organizations_github_app_installation() {
         {
             "provider": "github",
             "state": "delivered",
-            "authorizationId": CONNECTION_AUTHORIZATION_ID,
+            "installationId": INSTALLATION_ID,
             "generation": 1,
             "expiresAt": "2026-11-12T02:00:00Z",
             "checkedAt": "2026-11-12T01:00:00Z",
@@ -284,10 +306,7 @@ fn sync_prints_org_integration_as_the_organizations_github_app_installation() {
     let github = &document["credentials"]["providers"][1];
     assert_eq!(github["provider"], "github", "{document}");
     assert_eq!(github["source"], "org_integration", "{document}");
-    assert_eq!(
-        github["authorizationId"], CONNECTION_AUTHORIZATION_ID,
-        "{document}"
-    );
+    assert_eq!(github["installationId"], INSTALLATION_ID, "{document}");
 }
 
 #[test]
@@ -397,6 +416,8 @@ fn sync_json_prints_the_readiness_as_a_document() {
         entry["runnerState"] = runner_state.into();
         entry["nextAction"] = next_action.into();
     }
+    expected["logins"][0]["runnerState"] = "unverified".into();
+    expected["logins"][0]["nextAction"] = "none".into();
     assert_eq!(document["credentials"], expected);
 }
 
@@ -405,7 +426,7 @@ fn sync_reports_each_providers_runner_state_and_fails_a_login_refused_at_its_las
     let used = |last_use: &str| {
         READY_CODEX.replace(
             r#""installedAt""#,
-            &format!(r#""selected":true,"lastUse":"{last_use}","installedAt""#),
+            &format!(r#""lastUse":"{last_use}","lastUseAt":"2026-11-12T00:58:00Z","installedAt""#),
         )
     };
     for (codex, code, runner_state, next_action) in [
@@ -425,8 +446,8 @@ fn sync_reports_each_providers_runner_state_and_fails_a_login_refused_at_its_las
         assert_eq!(output.status.code(), Some(code), "{codex}");
         let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let providers = document["credentials"]["providers"].as_array().unwrap();
-        assert_eq!(providers[0]["runnerState"], runner_state, "{codex}");
-        assert_eq!(providers[0]["nextAction"], next_action, "{codex}");
+        assert_eq!(document["credentials"]["logins"][0]["runnerState"], runner_state, "{codex}");
+        assert_eq!(document["credentials"]["logins"][0]["nextAction"], next_action, "{codex}");
         assert!(
             providers[1..]
                 .iter()
@@ -438,7 +459,7 @@ fn sync_reports_each_providers_runner_state_and_fails_a_login_refused_at_its_las
         let (output, _) = sync_against(SYNC, synced_response(&codex), &[]);
         assert_eq!(output.status.code(), Some(code), "{codex}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        let codex_line = stdout.lines().next().unwrap();
+        let codex_line = stdout.lines().find(|line| line.starts_with("codex agl_")).unwrap();
         assert!(codex_line.contains(&format!("runner state {runner_state}")), "{stdout}");
         // A next action is printed only when there is one to take.
         assert_eq!(
@@ -461,31 +482,27 @@ fn sync_prints_a_logins_last_use_with_its_time_where_the_runner_states_one() {
     let (output, _) = sync_against(SYNC, synced_response(&timed), &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let codex = &document["credentials"]["providers"][0];
+    let codex = &document["credentials"]["logins"][0];
     assert_eq!(codex["lastUse"], "accepted", "{document}");
     assert_eq!(codex["lastUseAt"], LAST_USE_AT, "{document}");
 
     let (output, _) = sync_against(SYNC, synced_response(&timed), &[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let line = stdout.lines().next().unwrap();
-    assert!(line.starts_with("codex credential:"), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("codex agl_"))
+        .unwrap();
     assert!(line.contains("accepted"), "{line}");
     assert!(line.contains(LAST_USE_AT), "{line}");
 
-    // A serving process that predates the time states the last use alone:
-    // it is printed without a time.
+    // Pair the observation with its time in the closed control answer.
     let untimed = READY_CODEX.replace(
         r#""installedAt""#,
         r#""selected":true,"lastUse":"accepted","installedAt""#,
     );
     let (output, _) = sync_against(SYNC, synced_response(&untimed), &[]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let line = stdout.lines().next().unwrap();
-    assert!(line.starts_with("codex credential:"), "{stdout}");
-    assert!(line.contains("accepted"), "{line}");
-    assert!(!line.contains("2026-"), "{line}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
 #[test]
@@ -501,7 +518,7 @@ fn sync_names_each_login_whose_check_gave_no_answer_without_changing_its_exit_st
     };
     let refused = READY_CODEX.replace(
         r#""installedAt""#,
-        r#""selected":true,"lastUse":"refused","installedAt""#,
+        r#""lastUse":"refused","lastUseAt":"2026-11-12T00:58:00Z","installedAt""#,
     );
     // The exit status is what the readiness alone gives.
     for (codex, code) in [(READY_CODEX.to_owned(), 0), (refused, 1)] {
@@ -513,19 +530,15 @@ fn sync_names_each_login_whose_check_gave_no_answer_without_changing_its_exit_st
         assert_provider_lines(
             &stdout,
             &[
-                (
-                    "codex",
-                    "delivered",
-                    if code == 0 { "unverified" } else { "refused" },
-                ),
+                ("codex", "delivered", "unverified"),
                 ("github", "not_delivered", "not_delivered"),
                 ("gitlab", "not_delivered", "not_delivered"),
                 ("linear", "not_delivered", "not_delivered"),
             ],
         );
         let lines = stdout.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 5, "{stdout}");
-        let check = lines[4];
+        assert_eq!(lines.len(), 6, "{stdout}");
+        let check = lines[5];
         assert!(check.starts_with("codex "), "{stdout}");
         assert!(check.contains("program_unavailable"), "{stdout}");
 
@@ -788,10 +801,14 @@ fn cloud_with_agent_logins(request: &[u8]) -> Vec<u8> {
     };
     if request.starts_with(b"POST /v1/runner/credentials/status ") {
         private_json_answer(&serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "credentials": [
                 authorized("codex", AGENT_LOGIN_ID)
             ]
+        }))
+    } else if request.starts_with(b"POST /v1/runner/credentials/login ") {
+        private_json_answer(&serde_json::json!({
+            "schemaVersion": 1, "credentialId": AGENT_LOGIN_ID, "generation": 1,
         }))
     } else if request.starts_with(b"POST /v1/runner/credentials/delivery ") {
         delivered("codex", AGENT_LOGIN_ID, CODEX_MATERIAL)
@@ -1096,7 +1113,7 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
     );
     let synced: serde_json::Value = serde_json::from_slice(&sync.stdout).unwrap();
     assert_eq!(synced["credentials"]["providers"][0]["state"], "delivered");
-    assert_eq!(synced["credentials"]["providers"][0]["generation"], 1);
+    assert_eq!(synced["credentials"]["logins"][0]["generation"], 1);
     assert!(
         synced["credentials"]["providers"]
             .as_array()
@@ -1117,7 +1134,7 @@ fn installed_agent_logins_reach_their_files_and_no_output() {
         |path: &std::path::Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
     let directory = fixture.state_directory().join(".runner-agent-login");
     assert_eq!(mode(&directory), 0o700);
-    let codex_home = directory.join("codex");
+    let codex_home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
     assert_eq!(mode(&codex_home), 0o700);
     assert_eq!(
         fs::read_to_string(codex_home.join("auth.json")).unwrap(),
@@ -1227,7 +1244,9 @@ fn a_runner_that_uses_only_its_host_asks_cloud_for_no_login() {
     assert!(
         !fixture
             .state_directory()
-            .join(".runner-agent-login/codex/auth.json")
+            .join(".runner-agent-login/codex-logins")
+            .join(AGENT_LOGIN_ID)
+            .join("auth.json")
             .exists()
     );
     assert_eq!(

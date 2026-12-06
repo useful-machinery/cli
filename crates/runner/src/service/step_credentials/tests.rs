@@ -129,7 +129,10 @@ fn fixture_request() -> StepCredentialRequest {
                 &["CODEX_HOME"],
             ),
         ],
-        secrets: vec![("DEPLOY_KEY".to_owned(), IntegrationAs::Org)],
+        secrets: vec![
+            ("DEPLOY_KEY".to_owned(), IntegrationAs::Org),
+            ("ROLLOUT_KEY".to_owned(), IntegrationAs::Org),
+        ],
         retrying_credential_wait: true,
     }
 }
@@ -169,6 +172,10 @@ fn fixture_answer() -> StepCredentialAnswer {
             ),
         ]
         .into(),
+        secret_outcomes: BTreeMap::from([(
+            "ROLLOUT_KEY".to_owned(),
+            StepCredentialOutcome::unmet(CredentialWaitReason::Missing),
+        )]),
         leases: vec![StepCredentialLease {
             id: "opaque-lease".into(),
             variable: "CLAUDE_CONFIG_DIR".into(),

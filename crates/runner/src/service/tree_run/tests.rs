@@ -58,9 +58,9 @@ use useful_runner_protocol::{
     ContinuationOffer, ExecutionSpecInvalidReason, MAXIMUM_ORDINARY_FRAME_BYTES,
     RunControlApplication, RunControlOutcome, RunControlSkip, RunnerEnvelope, RunnerFrame,
     RunnerUnableReason, SourceDisplayRepositoryV1RunnerProjection, TreeExit, TreeExport,
-    TriggerDelivery, TriggerDeliveryAction, TriggerDeliveryApplication, TriggerDeliveryOutcome,
-    TriggerIssueObservation, ValidationFacts, WorkflowTreeV1RunnerProjection, decode_cloud_frame,
-    encode_runner_frame,
+    TreeProgressCredentialSubject, TriggerDelivery, TriggerDeliveryAction,
+    TriggerDeliveryApplication, TriggerDeliveryOutcome, TriggerIssueObservation, ValidationFacts,
+    WorkflowTreeV1RunnerProjection, decode_cloud_frame, encode_runner_frame,
 };
 
 const RUN_URL: &str = "https://usefulmachinery.com/acme/runs/run_01k0z6r1w8f4jy2m7q9v3x5abp";
@@ -1041,14 +1041,26 @@ async fn a_run_admitted_in_host_resumes_with_no_login_that_appeared_while_it_wai
     keep_agent_logins_in(&mut fixture.manager, directory.clone());
 
     answer_after(&mut fixture, || {
-        for private in [directory.path().to_owned(), directory.codex_home()] {
+        for private in [
+            directory.path().to_owned(),
+            directory.codex_logins(),
+            directory
+                .codex_home(crate::service::FAKE_AGENT_LOGIN_ID)
+                .unwrap(),
+        ] {
             fs::DirBuilder::new().mode(0o700).create(private).unwrap();
         }
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(crate::agent_login::codex::auth_path(&directory))
+            .open(
+                crate::agent_login::codex::auth_path(
+                    &directory,
+                    crate::service::FAKE_AGENT_LOGIN_ID,
+                )
+                .unwrap(),
+            )
             .unwrap()
             .write_all(b"{\"tokens\":{}}")
             .unwrap();
@@ -1164,7 +1176,7 @@ async fn a_tree_resolves_each_steps_github_side_and_picks_up_the_reconnected_mem
     use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
     use crate::control_protocol::AgentLoginProvider;
     use crate::service::test_support::{
-        FAKE_CONNECTION_AUTHORIZATION_ID, FakeGrantToken, fake_grant_token, with_watchdog,
+        FAKE_INSTALLATION_ID, FakeGrantToken, fake_grant_token, with_watchdog,
     };
     use useful_execution::IntegrationAs;
 
@@ -1199,7 +1211,7 @@ async fn a_tree_resolves_each_steps_github_side_and_picks_up_the_reconnected_mem
     issued.cloud.answer_grant_token_at(
         github,
         IntegrationAs::Org,
-        FakeGrantToken::IssueFrom(FAKE_CONNECTION_AUTHORIZATION_ID, 9),
+        FakeGrantToken::IssueFrom(FAKE_INSTALLATION_ID, 9),
     );
     let cloud = Arc::downgrade(&issued.cloud);
     let member_attempts = AtomicUsize::new(0);
@@ -1701,7 +1713,10 @@ fn cloud_credential_wait_fixture(
 
 async fn wait_for_missing_credential(fixture: &mut Fixture, provider: &str, repairers: &[&str]) {
     let expected = useful_runner_protocol::TreeProgressWaitCredential::new(
-        provider, "missing", repairers, None,
+        TreeProgressCredentialSubject::Provider(provider),
+        "missing",
+        repairers,
+        None,
     )
     .unwrap();
     wait_for_reports(&mut fixture.manager, |reports| {
@@ -1726,10 +1741,10 @@ async fn a_cloud_run_whose_tree_calls_for_a_provider_it_holds_starts_with_what_c
 
     let (mut fixture, issued) = cloud_credential_fixture(FORWARDING_TREE_FILES);
 
-    let authorization = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+    let installation = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
     issued.cloud.answer_grant_token(
         AgentLoginProvider::Github,
-        crate::service::test_support::FakeGrantToken::IssueFrom(authorization, 3),
+        crate::service::test_support::FakeGrantToken::IssueFrom(installation, 3),
     );
     execute(&mut fixture).await;
 
@@ -3929,7 +3944,7 @@ struct ReplacedBesideAWait {
     activity: Arc<super::RunActivity>,
     cloud: Arc<crate::service::test_support::FakeAgentLoginCloud>,
     installed: PathBuf,
-    setup: Arc<crate::agent_login::setup::AgentLoginSetup>,
+    _setup: Arc<crate::agent_login::setup::AgentLoginSetup>,
     state: tempfile::TempDir,
 }
 
@@ -3950,6 +3965,7 @@ async fn replaced_beside_a_wait_arranged(
         &Arc<crate::service::control::LiveStatus>,
     ),
 ) -> ReplacedBesideAWait {
+    use crate::agent_login::cloud::{AssignmentLogin, AssignmentLoginAnswer};
     use crate::agent_login::directory::LoginDirectory;
     use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
     use crate::service::control::{AdmissionAgentLogins, LiveStatus};
@@ -3963,9 +3979,18 @@ async fn replaced_beside_a_wait_arranged(
     let home = state.path().join("service-home");
     fs::create_dir(&home).unwrap();
     let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
-    let installed = crate::agent_login::codex::auth_path(&directory);
+    let installed =
+        crate::agent_login::codex::auth_path(&directory, crate::service::FAKE_AGENT_LOGIN_ID)
+            .unwrap();
     keep_agent_logins_in(&mut fixture.manager, directory);
     let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+    cloud.answer_assignment_login(
+        &fixture.offer.assignment_id,
+        AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(
+            crate::service::FAKE_AGENT_LOGIN_ID,
+            1,
+        )),
+    );
     let (recorder, _capture) = crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
     let setup = Arc::new(AgentLoginSetup::new(
         fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder),
@@ -3992,9 +4017,41 @@ async fn replaced_beside_a_wait_arranged(
         activity,
         cloud,
         installed,
-        setup,
+        _setup: setup,
         state,
     }
+}
+
+/// The Codex home offered to the waiting assignment's next simulated step.
+fn codex_home_for_step(log: &Path) -> Option<PathBuf> {
+    use super::super::step_credentials::SOCKET_ENVIRONMENT;
+    use useful_execution::{
+        IntegrationAs, IntegrationProvider, StepCredentialRequest, StepCredentialRequirement,
+    };
+
+    let socket_prefix = format!("{SOCKET_ENVIRONMENT}=");
+    let socket = logged_lines(log, "create.env")
+        .iter()
+        .find_map(|line| line.strip_prefix(&socket_prefix).map(PathBuf::from))
+        .expect("the tree runtime's step credential socket");
+    let environment = crate::service::test_support::resolve_fixture_step(
+        &socket,
+        StepCredentialRequest {
+            workflow_path: "workflow.yaml".to_owned(),
+            step: "merge".to_owned(),
+            requirements: vec![StepCredentialRequirement {
+                provider: IntegrationProvider::Codex,
+                side: IntegrationAs::Any,
+                declared: false,
+                names: vec!["CODEX_HOME".to_owned()],
+            }],
+            secrets: Vec::new(),
+            retrying_credential_wait: false,
+        },
+    );
+    environment
+        .get(std::ffi::OsStr::new("CODEX_HOME"))
+        .map(PathBuf::from)
 }
 
 // A command in flight leaves an unheld login available for the next admission to replace.
@@ -4030,9 +4087,11 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login(
 
     // The waiting run holds the login: nothing is removed or reported.
     let mut beside = replaced_beside_a_wait().await;
-    beside
-        .setup
-        .hold_login_for_test(AgentLoginProvider::Codex, 1);
+    let command = beside.activity.start_command();
+    assert_eq!(
+        codex_home_for_step(&beside.fixture.log).as_deref(),
+        beside.installed.parent()
+    );
     let second = in_host(&beside.fixture.offer);
     let reported = beside.cloud.status_requests();
     assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
@@ -4041,6 +4100,7 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login(
         fake_agent_login_material(1)
     );
     assert_eq!(beside.cloud.status_requests(), reported);
+    drop(command);
 
     // The login is removed and reported once, and the waiting run's tokens and
     // refresh are its own.
@@ -4093,6 +4153,10 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login(
         .unwrap();
     assert_eq!(beside.cloud.grant_requests().len(), asked + 1);
 
+    {
+        let _command = beside.activity.start_command();
+        assert_eq!(codex_home_for_step(&first_log), None);
+    }
     send_control(
         &mut beside.fixture,
         CONTROL_ID,
@@ -4103,11 +4167,6 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login(
         }),
     );
     finished_assignment_reports(&mut beside.fixture.manager, &first.assignment_id).await;
-    assert!(
-        logged_lines(&first_log, "create.env")
-            .iter()
-            .any(|line| line.starts_with("CODEX_HOME="))
-    );
     let resumed = logged_lines(&first_log, "resume.env");
     assert!(resumed.iter().all(|line| !line.starts_with("CODEX_HOME=")));
     assert!(resumed.contains(&format!("GH_TOKEN_FILE={}", token_file.display())));
@@ -11893,7 +11952,7 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
         start_offered(&mut fixture.manager, &fixture.offer).spawn();
         if waits {
             let expected = useful_runner_protocol::TreeProgressWaitCredential::new(
-                "claude_code",
+                TreeProgressCredentialSubject::Provider("claude_code"),
                 "exhausted",
                 &["member", "org"],
                 Some("2100-01-01T00:00:00Z"),

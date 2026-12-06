@@ -59,7 +59,6 @@
     "steps": [
       ["workflow", "doctor", ".useful/engineering", "--runner", "scranton-1"],
       ["account", "credential", "connect", "--workflow", ".useful/engineering", "--runner", "scranton-1"],
-      ["account", "credential", "authorize", "--all", "--runner", "scranton-1"],
       ["runner", "sync"],
       ["workflow", "doctor", ".useful/engineering", "--runner", "scranton-1"]
     ]

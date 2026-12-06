@@ -25,7 +25,7 @@ const GITHUB: &[&str] = &["GH_TOKEN", "GH_TOKEN_FILE"];
 const MERGIFY: &[&str] = &["MERGIFY_TOKEN", "MERGIFY_TOKEN_FILE"];
 const EXAMPLE: &[&str] = &["EXAMPLE_ACCESS_TOKEN", "EXAMPLE_ACCESS_TOKEN_FILE"];
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-const AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 const GITHUB_TOKEN: &str = "synthetic-workflow-github-token";
 const EXAMPLE_TOKEN: &str = "synthetic-workflow-example-token";
 const UNSET: &str = "<unset>";
@@ -35,6 +35,7 @@ const OAUTH_PROVIDERS: &str = "/v1/runner/credentials/oauth-providers";
 const TOKEN_PROVIDERS: &str = "/v1/runner/credentials/token-providers";
 const CREDENTIAL_PROVIDERS: &str = "/v1/runner/credentials/providers";
 const CREDENTIAL_SOURCES: &str = "/v1/runner/credential-sources";
+const ASSIGNMENT_LOGIN: &str = "/v1/runner/credentials/login";
 const LOGIN_STATUS: &str = "/v1/runner/credentials/status";
 const SECRET: &str = "/v1/runner/credentials/secret";
 const LOGIN_DELIVERY: &str = "/v1/runner/credentials/delivery";
@@ -448,7 +449,14 @@ async fn declared_integrations_offer_their_token_and_file_names() {
         })
         .await
         .unwrap();
-        let mut expected = vec![login.join("codex").to_str().unwrap().to_owned()];
+        let mut expected = vec![
+            login
+                .join("codex-logins")
+                .join(AGENT_LOGIN_ID)
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ];
         let directory = assignment_directory(&session, offer);
         let asked = requests.matching(ACCESS_TOKEN);
         for (provider, _, token, issuer) in grants {
@@ -1048,6 +1056,13 @@ fn codex_material(generation: u64) -> Value {
 
 fn native_logins(request: Request, offer: LoginOffer) -> Option<RunnerHttpReply> {
     match request.route.as_str() {
+        ASSIGNMENT_LOGIN => Some(match offer {
+            LoginOffer::Authorized(generation) => source_response(
+                "200 OK",
+                json!({"schemaVersion": 1, "credentialId": AGENT_LOGIN_ID, "generation": generation}),
+            ),
+            _ => source_response("409 Conflict", json!({"schemaVersion": 1, "reason": "not_connected"})),
+        }.into()),
         LOGIN_STATUS => {
             let credential = match offer {
                 LoginOffer::Unsupported => json!({
@@ -1063,7 +1078,7 @@ fn native_logins(request: Request, offer: LoginOffer) -> Option<RunnerHttpReply>
             Some(
                 source_response(
                     "200 OK",
-                    json!({"schemaVersion": 1, "credentials": [credential]}),
+                    json!({"schemaVersion": 2, "credentials": [credential]}),
                 )
                 .into(),
             )
@@ -1128,7 +1143,7 @@ fn distinct_offer(template: &Value, index: u64) -> Value {
 }
 
 #[tokio::test]
-async fn the_login_overlay_rereads_each_admission_and_holds_its_offer() {
+async fn each_step_requires_cloud_to_confirm_its_installed_login() {
     let workflow = Workflow::with_script(
         &[],
         &[],
@@ -1154,26 +1169,34 @@ async fn the_login_overlay_rereads_each_admission_and_holds_its_offer() {
     wait_for_startup_login_pass(log.path()).await;
     *offered_login.lock().unwrap() = LoginOffer::Authorized(1);
 
-    let codex = login_directory(&session).join("codex");
+    let codex = login_directory(&session)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID);
     for (effect_number, current, next) in [
         (10, Some(1), LoginOffer::Authorized(3)),
-        (20, Some(3), LoginOffer::Revoked),
-        (30, None, LoginOffer::Revoked),
+        (20, Some(3), LoginOffer::Authorized(3)),
+        (30, Some(3), LoginOffer::Revoked),
+        (40, None, LoginOffer::Revoked),
     ] {
         let offer = distinct_offer(&workflow.fixture.offer, effect_number);
         session
             .prepare_numbered(&offer, time::Duration::minutes(15), effect_number + 1)
             .await;
         session.expect(&offer, "assignment_accepted").await;
+        assert_eq!(codex.join("auth.json").is_file(), current.is_some());
         let prior = requests.login_request_count();
+        let lookups = requests.matching(ASSIGNMENT_LOGIN).len();
         *offered_login.lock().unwrap() = next;
         session.authorize_start(&offer, effect_number + 2).await;
         session.finish(&offer, "succeeded").await;
         session.wait_for_idle().await;
         assert_eq!(requests.login_request_count(), prior);
+        assert_eq!(requests.matching(ASSIGNMENT_LOGIN).len(), lookups + 1);
 
         let copied = workflow.output.with_extension("codex");
-        if let Some(current) = current {
+        if let Some(current) = current.filter(
+            |current| matches!(next, LoginOffer::Authorized(generation) if generation == *current),
+        ) {
             assert_eq!(workflow.values(), [codex.to_str().unwrap().to_owned()]);
             let material: Value = serde_json::from_slice(&fs::read(&copied).unwrap()).unwrap();
             assert_eq!(
@@ -1230,7 +1253,14 @@ async fn narrowed_steps_hide_logins_and_forwarded_logins_follow_the_offer_mode()
         let directory = login_directory(&session);
         if mode.is_none() {
             let delivered = requests.matching(LOGIN_DELIVERY);
-            assert!(directory.join("codex/auth.json").is_file(), "{delivered:?}");
+            assert!(
+                directory
+                    .join("codex-logins")
+                    .join(AGENT_LOGIN_ID)
+                    .join("auth.json")
+                    .is_file(),
+                "{delivered:?}"
+            );
         }
         session.authorize_start(offer, 2).await;
         session.finish(offer, "succeeded").await;
@@ -1247,7 +1277,12 @@ async fn narrowed_steps_hide_logins_and_forwarded_logins_follow_the_offer_mode()
                 workflow.values(),
                 [
                     "service-claude".to_owned(),
-                    directory.join("codex").to_str().unwrap().to_owned()
+                    directory
+                        .join("codex-logins")
+                        .join(AGENT_LOGIN_ID)
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
                 ]
             );
         }
@@ -1367,7 +1402,7 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
                         }
                         "github" => issued(
                             "github",
-                            AUTHORIZATION_ID,
+                            INSTALLATION_ID,
                             GITHUB_TOKEN,
                             2,
                             time::Duration::hours(1),
@@ -1456,7 +1491,7 @@ async fn credential_picks_are_reported_after_acceptance_even_if_cloud_refuses() 
             })
         };
         let mut github = pick("github", "org_integration");
-        github["authorizationId"] = AUTHORIZATION_ID.into();
+        github["installationId"] = INSTALLATION_ID.into();
         let mut gitlab = pick("gitlab.com", "credential");
         gitlab["credentialId"] = GRANT_ID.into();
         assert_eq!(

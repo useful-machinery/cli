@@ -37,6 +37,22 @@ pub(super) fn held(
         .collect())
 }
 
+/// The member's unrevoked native logins on the selected runner.
+pub(super) fn held_on_runner(
+    api: &MemberGrantApi,
+    provider: &str,
+    runner: &str,
+) -> Result<Vec<MemberGrant>, MemberGrantFailure> {
+    let mut grants = held(
+        api,
+        provider,
+        MemberGrantKind::ProviderCredentialKindNative,
+        None,
+    )?;
+    grants.retain(|grant| grant.runner_id.as_deref() == Some(runner));
+    Ok(grants)
+}
+
 /// Whether `grant` is held for the provider `provider` names. An OAuth grant belongs to exactly
 /// one row. A native grant is narrowed by organization only when `organization_id` is given.
 pub(super) fn holds(grant: &MemberGrant, provider: &str, organization_id: Option<&str>) -> bool {
@@ -55,16 +71,12 @@ pub(super) fn holds(grant: &MemberGrant, provider: &str, organization_id: Option
 }
 
 /// Whether the grant needs reconnecting. An exhausted login remains held while it waits for
-/// its limit to reset. A refusal on any runner the grant reaches can still require reconnecting.
+/// its limit to reset. A refusal on the bound runner can still require reconnecting.
 pub(super) fn needs_reconnecting(grant: &MemberGrant) -> bool {
     (grant.state == MemberGrantState::CredentialStateNeedsAttention
         && grant.reason != Some(CredentialReason::CredentialReasonExhausted))
-        || projection::grant_runners(grant).values().any(|runner| {
-            matches!(
-                runner.status(grant).runner_state,
-                RunnerCredentialState::Refused
-            )
-        })
+        || projection::grant_status(grant, projection::grant_binding(grant).as_ref()).runner_state
+            == RunnerCredentialState::Refused
 }
 
 /// Refuses `useful account credential connect PROVIDER` when the member already holds grants
@@ -80,10 +92,14 @@ pub(super) fn refuse_held(provider: &str, held: &[MemberGrant]) -> Result<(), Co
         .map(|grant| grant.id.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let (diagnostic, remedy) = if held.len() == 1 {
+    let what_stays = match first.kind {
+        MemberGrantKind::ProviderCredentialKindNative => "its ID and runner",
+        MemberGrantKind::ProviderCredentialKindOAuth => "its ID",
+    };
+    let (diagnostic, when) = if held.len() == 1 {
         (
             format!("you already hold a {provider} credential: {}", first.id),
-            "Sign in to it again, which keeps its ID and the runners it is authorized for:",
+            "to it again",
         )
     } else {
         (
@@ -91,7 +107,7 @@ pub(super) fn refuse_held(provider: &str, held: &[MemberGrant]) -> Result<(), Co
                 "you already hold {} {provider} credentials: {ids}",
                 held.len()
             ),
-            "Sign in to one of them again, which keeps its ID and the runners it is authorized for:",
+            "to one of them again",
         )
     };
     let commands = held
@@ -99,7 +115,7 @@ pub(super) fn refuse_held(provider: &str, held: &[MemberGrant]) -> Result<(), Co
         .map(|grant| format!("\n  useful account credential reconnect {}", grant.id))
         .collect::<String>();
     Err(CommandFailure::with_exit_code(
-        anyhow!("{diagnostic}\n\n{remedy}{commands}"),
+        anyhow!("{diagnostic}\n\nSign in {when}, which keeps {what_stays}:{commands}"),
         ExitCode::UsageError,
     ))
 }

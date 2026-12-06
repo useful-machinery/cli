@@ -1,12 +1,11 @@
-//! `useful org credential show`: one connection with the runners' authorizations in force for
-//! it, a Linear or Slack authorization session, a GitHub setup session, or the organization's OAuth
+//! `useful org credential show`: one connection, a Linear or Slack authorization session,
+//! a GitHub setup session, or the organization's OAuth
 //! or token credential.
 use anyhow::Context as _;
 use clap::Args;
 use useful_api::HostCredentialCloudProvider;
 use useful_human_auth::Deployment;
 
-use super::authorization::{self, InForce};
 use super::list::{Options, Provider, Record};
 use super::target::{self, Integration, Resolved, Target};
 use super::token::{OrgTokens, Stored, member_session};
@@ -137,26 +136,7 @@ impl Command {
                             Ok(resolved) => resolved,
                             Err(exit) => return Ok(exit),
                         };
-                    let authorizations = if resolved.provider() == Provider::Slack {
-                        None
-                    } else {
-                        match authorization::of_connection(
-                            deployment,
-                            &options,
-                            organization,
-                            resolved.id(),
-                        )? {
-                            Ok(authorizations) => authorizations,
-                            Err(exit) => return Ok(exit),
-                        }
-                    };
-                    show(
-                        deployment,
-                        &options,
-                        organization,
-                        resolved,
-                        authorizations.as_ref(),
-                    )
+                    show(deployment, &options, organization, resolved)
                 }
             },
         )
@@ -168,24 +148,15 @@ fn show(
     options: &Options,
     organization: &str,
     resolved: Resolved,
-    authorizations: Option<&InForce>,
 ) -> anyhow::Result<ExitCode> {
     if let Resolved::Listed(Record::Github(installation)) = resolved {
-        return github::show_installation(
-            deployment,
-            options,
-            organization,
-            installation,
-            authorizations,
-        );
+        return github::show_installation(deployment, options, organization, installation);
     }
     let id = resolved.id();
     match resolved.provider() {
-        Provider::Github => {
-            github::show_binding(deployment, options, organization, id, authorizations)
-        }
-        Provider::Gitlab => gitlab::show(deployment, options, organization, id, authorizations),
+        Provider::Github => github::show_binding(deployment, options, organization, id),
+        Provider::Gitlab => gitlab::show(deployment, options, organization, id),
         Provider::Slack => slack::show(deployment, options, organization, resolved),
-        Provider::Linear => linear::show(deployment, options, organization, id, authorizations),
+        Provider::Linear => linear::show(deployment, options, organization, id),
     }
 }

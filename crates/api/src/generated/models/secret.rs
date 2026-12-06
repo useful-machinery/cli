@@ -53,9 +53,6 @@ pub struct Secret {
     /// When the current version expires, omitted when no expiry was set.
     #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
-    /// The runners the token is authorized for, in force.
-    #[serde(rename = "authorizations")]
-    pub authorizations: Vec<models::SecretAuthorization>,
 }
 
 impl Secret {
@@ -71,7 +68,6 @@ impl Secret {
         connected_by: String,
         connected_at: String,
         created_at: String,
-        authorizations: Vec<models::SecretAuthorization>,
     ) -> Secret {
         Secret {
             id,
@@ -87,7 +83,6 @@ impl Secret {
             connected_at,
             created_at,
             expires_at: None,
-            authorizations,
         }
     }
 }

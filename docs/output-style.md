@@ -170,8 +170,8 @@ Banned from human prose:
   `PaginationArgs<MAX>` states the selected `--limit` bound. A command-local
   option that happens to reuse a long spelling for a different concept is a
   different identity and need not have equal help. In `org credential`,
-  `--runs` on `authorize` applies to an installation, while `connect` and
-  `reconnect` set an OAuth credential's audience with different defaults.
+  `connect` and `reconnect` use `--runs` to set the audience of a GitHub App
+  installation or an OAuth credential, with defaults specific to the credential and command.
 - Value placeholders are semantic nouns (`<WHEN>`, `<PATH>`); enumerations
   appear only in `[possible values:]`; sentinel values like `-` are explained
   in the description; static defaults appear only in `[default:]`, dynamic
@@ -204,8 +204,8 @@ separate entity family.
   `invitations`, or `members`.
 - **Verb lexicon:** the final token of every leaf below a command group is one
   of this closed set: `accept`, `add`, `answer`, `approve`, `archive`,
-  `authorize`, `cancel`, `connect` (joins a service to its owner by the
-  provider's sign-in or by a token), `create`, `credentials`, `deauthorize`, `decline`, `declare`,
+  `cancel`, `connect` (joins a service to its owner by the
+  provider's sign-in or by a token), `create`, `credentials`, `decline`, `declare`,
   `delete`, `deliver`, `disable`, `disconnect` (ends what `connect` joined), `discover`, `doctor`,
   `download`, `drain`, `enable`, `end`, `event`,
   `hand-back`, `interrupt`, `issue`, `leave`, `link`, `list`, `login`,
@@ -253,17 +253,11 @@ separate entity family.
   `delete`, `decline`, `disconnect`, `end`, `leave`, `remove`, or `revoke`,
   except `project webhook secret revoke`, which ends only the overlap of a
   secret a rotation already replaced and takes no `--yes`. Of other leaves only
-  `authorize` and `deauthorize` of `account credential` and `org credential`,
   `org credential declare`, `project update` and `runner prune` have `--yes`.
-  `project update` uses it to confirm `--clear-repository`. The authorization
-  commands and `account credential disconnect` check `--yes` themselves and describe
-  the effects. Before looking up a credential, a missing-`--yes` refusal describes
-  each credential type the command accepts. When authorizing an integration,
-  `org credential authorize` resolves the integration first and describes what
-  the authorization covers. Before acting, the command describes the effects for
-  the selected credential. `account credential authorize` and `deauthorize` with
-  `--runner` and without `--yes` ask a `[y/N]` question when standard input and
-  standard error are terminals and `--json` is absent. `org credential declare`
+  `project update` uses it to confirm `--clear-repository`. Before looking up a
+  credential, `account credential disconnect` describes the effects for each
+  credential type when refusing a missing `--yes`. Before acting, it describes
+  the effects for the selected credential. `org credential declare`
   resolves the runner and states who can use its credential. It asks the same
   question on a terminal without `--json` and requires `--yes` elsewhere.
   This set covers permanent deletion, departure, delegation or invitation

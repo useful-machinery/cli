@@ -667,10 +667,10 @@ pub(crate) fn write_held_with(
 
 /// The block saying why Cloud rejected a run, nothing when it did not: its reason, under it
 /// each validation fact its runner diagnostic holds, in the order code, location, path and
-/// step, then each provider it names in its order with the
-/// commands that connect it and authorize a runner for it. It prints no other diagnostic member and escapes every value: a
-/// fact is untrusted runner text. `RUNNER` stays a placeholder, since the run's read names
-/// no runner for a rejected run.
+/// step, then each provider it names in its order with the command that connects it. It
+/// prints no other diagnostic member and escapes every value because the facts come from
+/// the runner. Codex and Claude Code commands use the placeholder `RUNNER` because a
+/// rejected run names no runner.
 pub(crate) fn write_rejection(out: &mut impl Write, run: &Run) -> io::Result<()> {
     let Some(rejection) = run.rejection.as_deref() else {
         return Ok(());
@@ -691,12 +691,16 @@ pub(crate) fn write_rejection(out: &mut impl Write, run: &Run) -> io::Result<()>
             }
         }
         for provider in diagnostic.providers.iter().flatten() {
+            let runner_argument = if matches!(provider.as_str(), "claude_code" | "codex") {
+                " --runner RUNNER"
+            } else {
+                ""
+            };
             let provider = visible_text(provider);
             writeln!(out, "  missing provider: {provider}")?;
-            writeln!(out, "    useful account credential connect {provider}")?;
             writeln!(
                 out,
-                "    useful account credential authorize {provider} --runner RUNNER --yes"
+                "    useful account credential connect {provider}{runner_argument}"
             )?;
         }
     }
@@ -726,46 +730,64 @@ pub(crate) fn write_credential_wait(
         writeln!(out, "    reported by runner: {runner}")?;
     }
 
-    let provider = visible_text(facts.provider.as_str());
-    let runner = runner.as_deref().unwrap_or("RUNNER");
-    let sign_in = facts.provider.as_str() == "claude_code";
-    for repairer in &facts.repairers {
-        match (repairer, facts.reason) {
-            (Member, Missing) if sign_in => writeln!(
-                out,
-                "    useful account credential connect {provider} --runner {runner}"
-            )?,
-            (Member, Missing) => {
-                writeln!(out, "    useful account credential connect {provider}")?;
-                writeln!(
+    if let Some(secret) = facts.secret.as_deref() {
+        let secret = visible_text(secret);
+        let verb = if facts.reason == Missing {
+            "connect"
+        } else {
+            "reconnect"
+        };
+        for repairer in &facts.repairers {
+            match repairer {
+                Member => writeln!(
                     out,
-                    "    useful account credential authorize {provider} --runner {runner} --yes"
-                )?;
+                    "    useful account credential {verb} --secret {secret}"
+                )?,
+                Org => writeln!(
+                    out,
+                    "    An organization owner can run `useful org credential {verb} --secret {secret}`."
+                )?,
+                Host => {}
             }
-            // The organization connects GitLab as `gitlab`, and nothing it connects is a
-            // coding agent's login, so no command is printed for one.
-            (Org, Missing) => match facts.provider.as_str() {
-                "claude_code" | "codex" => {}
-                "gitlab.com" => writeln!(
+        }
+    } else if let Some(provider) = facts.provider {
+        let provider_name = provider.as_str();
+        let provider = visible_text(provider_name);
+        let runner = runner.as_deref().unwrap_or("RUNNER");
+        for repairer in &facts.repairers {
+            match (repairer, facts.reason) {
+                (Member, Missing) if matches!(provider_name, "claude_code" | "codex") => writeln!(
                     out,
-                    "    An organization owner can run `useful org credential connect gitlab`."
+                    "    useful account credential connect {provider} --runner {runner}"
                 )?,
-                _ => writeln!(
+                (Member, Missing) => {
+                    writeln!(out, "    useful account credential connect {provider}")?
+                }
+                // The organization connects GitLab as `gitlab`, and nothing it connects is a
+                // coding agent's login, so no command is printed for one.
+                (Org, Missing) => match provider_name {
+                    "claude_code" | "codex" => {}
+                    "gitlab.com" => writeln!(
+                        out,
+                        "    An organization owner can run `useful org credential connect gitlab`."
+                    )?,
+                    _ => writeln!(
+                        out,
+                        "    An organization owner can run `useful org credential connect {provider}`."
+                    )?,
+                },
+                (Host, _) => writeln!(out, "    Sign in to {provider} on the runner's host.")?,
+                (Member | Org, Exhausted) => {}
+                (Member, _) if provider_name == "claude_code" => writeln!(
                     out,
-                    "    An organization owner can run `useful org credential connect {provider}`."
+                    "    useful account credential reconnect {provider} --runner {runner}"
                 )?,
-            },
-            (Host, _) => writeln!(out, "    Sign in to {provider} on the runner's host.")?,
-            (Member | Org, Exhausted) => {}
-            (Member, _) if sign_in => writeln!(
-                out,
-                "    useful account credential reconnect {provider} --runner {runner}"
-            )?,
-            (Member, _) => writeln!(out, "    useful account credential reconnect {provider}")?,
-            (Org, _) => writeln!(
-                out,
-                "    An organization owner can run `useful org credential reconnect CREDENTIAL`."
-            )?,
+                (Member, _) => writeln!(out, "    useful account credential reconnect {provider}")?,
+                (Org, _) => writeln!(
+                    out,
+                    "    An organization owner can run `useful org credential reconnect CREDENTIAL`."
+                )?,
+            }
         }
     }
     let run = visible_text(run);

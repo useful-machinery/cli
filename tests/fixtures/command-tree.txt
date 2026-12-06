@@ -1,8 +1,6 @@
 account
 account credential
-account credential authorize
 account credential connect
-account credential deauthorize
 account credential disconnect
 account credential list
 account credential reconnect
@@ -43,9 +41,7 @@ org audit
 org audit list
 org create
 org credential
-org credential authorize
 org credential connect
-org credential deauthorize
 org credential declare
 org credential disconnect
 org credential list

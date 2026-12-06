@@ -57,11 +57,11 @@ fn show_refuses_invalid_status_answers() {
 }
 
 #[test]
-fn show_refuses_status_above_131072_bytes() {
+fn show_refuses_status_above_262144_bytes() {
     let path = "valid/status-idle-response.json";
     let at_limit = ask(
         "show",
-        padded_fixture(path, 131_072),
+        padded_fixture(path, 262_144),
         &[],
         "valid/status-request.json",
     );
@@ -73,7 +73,7 @@ fn show_refuses_status_above_131072_bytes() {
     assert_refused(
         ask(
             "show",
-            padded_fixture(path, 131_073),
+            padded_fixture(path, 262_145),
             &[],
             "valid/status-request.json",
         ),
@@ -146,9 +146,9 @@ fn sync_refuses_invalid_credential_answers() {
         "invalid/credential-org-integration-on-codex.json",
         "invalid/credentials-unanswered-check-unknown-cause.json",
         "invalid/credentials-with-installed-path.json",
-        "invalid/brokered-credential-authorization-not-delivered.json",
-        "invalid/brokered-credential-authorization-on-gitlab.json",
-        "invalid/brokered-credential-authorization-on-linear.json",
+        "invalid/brokered-credential-installation-not-delivered.json",
+        "invalid/brokered-credential-installation-on-gitlab.json",
+        "invalid/brokered-credential-installation-on-linear.json",
         "invalid/brokered-credential-delivered.json",
         "invalid/brokered-credential-end-without-check.json",
         "invalid/brokered-credential-org-integration-on-linear.json",
@@ -270,9 +270,16 @@ fn sync_reports_readiness_actions_and_only_fails_for_agent_logins() {
             .unwrap_or_else(|error| panic!("{provider}/{state}: {error}: {output:?}"));
         entry["runnerState"] = "not_delivered".into();
         entry["nextAction"] = action.into();
-        assert_eq!(
-            document["credentials"]["providers"],
-            serde_json::json!([entry])
-        );
+        let credentials = &document["credentials"];
+        if provider == "codex" {
+            let mut login = entry.clone();
+            login.as_object_mut().unwrap().remove("checkedAt");
+            login.as_object_mut().unwrap().remove("provider");
+            assert_eq!(credentials["logins"], serde_json::json!([login]));
+            entry.as_object_mut().unwrap().remove("credentialId");
+        } else {
+            assert_eq!(credentials["logins"], serde_json::json!([]));
+        }
+        assert_eq!(credentials["providers"], serde_json::json!([entry]));
     }
 }

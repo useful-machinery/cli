@@ -12,7 +12,7 @@ use serde_json::Value;
 use useful_api::{
     CommonOrganizationFailure, GitHubApi, GitHubFailure, GitHubInstallationState, GitLabApi,
     GitLabFailure, HttpClient, HttpTransportPolicy, LinearApi, LinearConnection, LinearFailure,
-    MemberGrantFailure, ProjectApi, ProjectFailure, UnreachableCategory, linear_connection,
+    ProjectApi, ProjectFailure, UnreachableCategory, linear_connection,
 };
 use useful_human_auth::Deployment;
 use useful_runner::{CredentialKind, ReadinessCode};
@@ -449,67 +449,6 @@ impl FamilyFailure for GitHubFailure {
             Self::SourceConnectionConflict | Self::AuthorityUnproven | Self::Protocol { .. } => {
                 Ending::InvalidResponse
             }
-        })
-    }
-}
-
-impl FamilyFailure for MemberGrantFailure {
-    fn unauthenticated() -> Self {
-        Self::Unauthenticated
-    }
-
-    fn unreachable(category: UnreachableCategory) -> Self {
-        Self::Unreachable { category }
-    }
-
-    fn invalid_response() -> Self {
-        Self::InvalidResponse {
-            credential_rejected: false,
-        }
-    }
-
-    fn credential_rejected(&self) -> bool {
-        Self::credential_rejected(self)
-    }
-
-    /// The connection authorization read. Only an active human owner may list
-    /// authorizations. Pass over a refused read, a concealed organization and a server
-    /// failure.
-    fn ending(&self) -> Option<Ending> {
-        Some(match self {
-            Self::Forbidden
-            | Self::OrganizationNotFound
-            | Self::ProviderUnavailable
-            | Self::Unreachable {
-                category: UnreachableCategory::Server,
-            } => return None,
-            Self::Unauthenticated => Ending::Unauthenticated,
-            Self::InvalidInput => Ending::InvalidInput,
-            Self::Unreachable { category } => Ending::Unreachable(*category),
-            Self::RateLimited { retry_after } => Ending::RateLimited {
-                retry_after: *retry_after,
-            },
-            // A list answers no conflict, grant, token or authorization refusal.
-            Self::IdempotencyConflict
-            | Self::GrantNotFound
-            | Self::MaterialInvalid
-            | Self::LimitReached
-            | Self::RunnerNotFound
-            | Self::RunnerPoolNotFound
-            | Self::RunnerPoolUnavailable
-            | Self::RunnerHoldsLogin
-            | Self::AlreadyAuthorized
-            | Self::AuthorizationNotFound
-            | Self::IntegrationTokenInvalid
-            | Self::IntegrationTokenExists
-            | Self::IntegrationTokenNotFound
-            | Self::IntegrationTokenRunnerNotFound
-            | Self::IntegrationTokenAlreadyAuthorized
-            | Self::IntegrationTokenAuthorizationNotFound
-            | Self::ConnectionAuthorizationRefused(_)
-            | Self::ProviderRowRefused(_)
-            | Self::RunnerSignInRefused(_)
-            | Self::InvalidResponse { .. } => Ending::InvalidResponse,
         })
     }
 }

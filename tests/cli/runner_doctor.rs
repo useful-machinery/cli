@@ -206,8 +206,14 @@ fn unknown_check_is_a_usage_error_when_the_diagnostic_cannot_be_written() {
     assert_eq!(output.status.code(), Some(2));
 }
 
-fn recorded_readiness(directory: &Path, config: &str, providers: &[Value], code: &str) -> Value {
-    record_runner_readiness(directory, providers);
+fn recorded_readiness(
+    directory: &Path,
+    config: &str,
+    providers: &[Value],
+    logins: &[Value],
+    code: &str,
+) -> Value {
+    record_runner_readiness(directory, providers, logins);
     let check = single_check(
         &doctor(&["--check", READINESS, "--config", config], &[]),
         READINESS,
@@ -233,7 +239,7 @@ fn readiness_passes_when_codex_is_not_authorized_revoked_or_legacy_selected() {
             json!({"provider": "gitlab", "state": "not_delivered"}),
             json!({"provider": "linear", "state": "not_delivered"}),
         ];
-        let details = recorded_readiness(runner.path(), &config, &providers, "ok");
+        let details = recorded_readiness(runner.path(), &config, &providers, &[], "ok");
         for provider in ["codex", "github", "gitlab", "linear"] {
             assert_eq!(
                 details[format!("{provider}_runner_state")],
@@ -259,25 +265,28 @@ fn readiness_reports_the_last_use_of_a_delivered_login() {
         (Some("accepted"), "ready", "ok"),
         (None, "unverified", "ok"),
     ] {
-        let mut codex = json!({
-            "provider": "codex",
+        let id = super::runner_agent_login::AGENT_LOGIN_ID;
+        let codex = json!({"provider": "codex", "state": "delivered", "source": "credential"});
+        let mut login = json!({
             "state": "delivered",
-            "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "credentialId": id,
             "generation": 1,
             "installedAt": INSTALL_TIME,
-            "installedPath": runner.path().join("synthetic-install"),
-            "source": "credential",
         });
         if let Some(last_use) = last_use {
-            codex["lastUse"] = json!(last_use);
-            codex["lastUseAt"] = json!("2026-11-12T00:45:00Z");
+            login["lastUse"] = json!(last_use);
+            login["lastUseAt"] = json!("2026-11-12T00:45:00Z");
         }
-        let details = recorded_readiness(runner.path(), &config, &[codex], code);
-        assert_eq!(details["codex_runner_state"], state, "{details}");
+        let details = recorded_readiness(runner.path(), &config, &[codex], &[login], code);
+        assert_eq!(details[format!("{id}_runner_state")], state, "{details}");
         assert_eq!(details["codex_source"], "credential", "{details}");
         if state == "refused" {
-            assert_eq!(details["provider"], "codex", "{details}");
-            assert_eq!(details["codex_next_action"], "reconnect", "{details}");
+            assert_eq!(details["credential_id"], id, "{details}");
+            assert_eq!(
+                details[format!("{id}_next_action")],
+                "reconnect",
+                "{details}"
+            );
 
             let human = run_with_env(
                 &[
@@ -288,7 +297,7 @@ fn readiness_reports_the_last_use_of_a_delivered_login() {
             assert_eq!(human.status.code(), Some(1), "{human:?}");
             let report = String::from_utf8(human.stdout).unwrap();
             assert!(
-                report.contains("useful account credential reconnect CREDENTIAL"),
+                report.contains(&format!("useful account credential reconnect {id}")),
                 "{report}"
             );
         }
@@ -306,7 +315,7 @@ fn readiness_reports_oauth_failures_without_failing_the_check() {
         json!({"provider": "linear", "state": "install_failed"}),
     ];
 
-    let details = recorded_readiness(runner.path(), &config, &providers, "ok");
+    let details = recorded_readiness(runner.path(), &config, &providers, &[], "ok");
     for (provider, recorded, projected) in [
         ("github", "cloud_unavailable", "not_delivered"),
         ("gitlab", "needs_attention", "refused"),
@@ -321,7 +330,7 @@ fn readiness_reports_oauth_failures_without_failing_the_check() {
     }
 
     providers[0]["state"] = json!("cloud_unavailable");
-    let details = recorded_readiness(runner.path(), &config, &providers, "cloud_unavailable");
+    let details = recorded_readiness(runner.path(), &config, &providers, &[], "cloud_unavailable");
     assert_eq!(details["provider"], "codex", "{details}");
 }
 
@@ -346,7 +355,7 @@ fn readiness_reports_recorded_sources_and_the_end_of_an_assignment() {
         }),
     ];
 
-    let details = recorded_readiness(runner.path(), &config, &providers, "ok");
+    let details = recorded_readiness(runner.path(), &config, &providers, &[], "ok");
     assert_eq!(details["codex_source"], "host", "{details}");
     assert_eq!(details["github_source"], "org_integration", "{details}");
     assert_eq!(details["github_runner_state"], "unverified", "{details}");

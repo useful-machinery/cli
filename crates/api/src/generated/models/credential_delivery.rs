@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CredentialDelivery : The generation Cloud last delivered to the authorization's runner; omitted until the first delivery.
+/// CredentialDelivery : The generation Cloud last delivered to the bound runner; omitted until the first delivery.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialDelivery {
     /// The generation delivered.
@@ -27,7 +27,7 @@ pub struct CredentialDelivery {
 }
 
 impl CredentialDelivery {
-    /// The generation Cloud last delivered to the authorization's runner; omitted until the first delivery.
+    /// The generation Cloud last delivered to the bound runner; omitted until the first delivery.
     pub fn new(generation: i64, delivered_at: String) -> CredentialDelivery {
         CredentialDelivery {
             generation,

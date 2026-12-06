@@ -544,9 +544,17 @@ impl EnteredWait {
     }
 
     pub fn credential_provider(&self) -> Option<IntegrationProvider> {
-        self.credential
-            .as_deref()
-            .map(|credential| credential.provider)
+        match &self.credential.as_deref()?.subject {
+            CredentialWaitSubject::Provider(provider) => Some(*provider),
+            CredentialWaitSubject::Secret(_) => None,
+        }
+    }
+
+    pub fn credential_secret(&self) -> Option<&str> {
+        match &self.credential.as_deref()?.subject {
+            CredentialWaitSubject::Provider(_) => None,
+            CredentialWaitSubject::Secret(key) => Some(key),
+        }
     }
 
     /// The interruption's reason when the attempt kept the wait it continued from instead
@@ -1637,7 +1645,7 @@ pub(crate) enum Occurrence<Provisional, Cause, Output, Deadline> {
     CredentialWaitEntered {
         step: String,
         action: ActionId,
-        provider: IntegrationProvider,
+        subject: CredentialWaitSubject,
         reason: CredentialWaitReason,
         resets_at: Option<u64>,
         no_member: bool,
@@ -2425,7 +2433,7 @@ where
         Occurrence::CredentialWaitEntered {
             step,
             action,
-            provider,
+            subject,
             reason,
             resets_at,
             no_member,
@@ -2452,7 +2460,7 @@ where
                 credential_wait(
                     &step,
                     EnteredCredentialWait {
-                        provider,
+                        subject,
                         failure: CredentialFailure { reason, resets_at },
                         origin: CredentialWaitOrigin::Unstarted,
                         no_member,
@@ -2565,10 +2573,16 @@ fn attempt_is_open<Cause, Output, Deadline>(state: &RuntimeState<Cause, Output, 
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EnteredCredentialWait {
-    pub(crate) provider: IntegrationProvider,
+    pub(crate) subject: CredentialWaitSubject,
     pub(crate) failure: CredentialFailure,
     pub(crate) origin: CredentialWaitOrigin,
     pub(crate) no_member: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CredentialWaitSubject {
+    Provider(IntegrationProvider),
+    Secret(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3518,7 +3532,7 @@ where
             detail.clone(),
             failure_kind,
             EnteredCredentialWait {
-                provider,
+                subject: CredentialWaitSubject::Provider(provider),
                 failure: credential_failure,
                 origin: CredentialWaitOrigin::Failed(cause.failed_step_credential().cloned()),
                 no_member: false,

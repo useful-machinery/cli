@@ -19,7 +19,7 @@ pub(super) const ABOUT: &str =
     "Connect an integration or OAuth provider, or store a token credential for the organization";
 /// The help of `--from-file`, which `connect` and `reconnect` share.
 pub(super) const FROM_FILE_HELP: &str = "Read the organization's token of a token service or a secret value from an owned mode-0600 file, or - for standard input";
-const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nAn OAuth provider opens its consent where this machine has a browser and waits unless\n  --no-wait is given. Use --runs to choose its audience.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. When setup completes, --runs sets the installation's audience.\n  Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nAn OAuth provider opens its consent where this machine has a browser and waits unless\n  --no-wait is given. Use --runs to choose its audience.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
@@ -129,11 +129,12 @@ impl Command {
         if self.from_file.is_some() {
             return Err(from_file_refused(provider));
         }
-        if self.runs.is_some() {
+        if self.runs.is_some() && provider != Provider::Github {
             return Err(oauth::refuse_option("--runs", provider.as_str()));
         }
         let Self {
             installation,
+            runs,
             instance,
             gitlab,
             linear,
@@ -169,6 +170,7 @@ impl Command {
                         options,
                         organization,
                         installation.as_deref(),
+                        runs,
                         (no_wait, wait.timeout),
                     )
                 })

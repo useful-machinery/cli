@@ -23,6 +23,7 @@
 //! begins. In `host` it asks Cloud only to
 //! report removals and records each removed coding agent login as `foreign_login`.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,10 +35,10 @@ use useful_execution::{ClaudeCodeCloudProvider, HarnessLoginOutcome};
 
 use super::check::{CHECK_ALLOWANCE, LoginCheck, LoginCheckOutcome};
 use super::cloud::{
-    AgentLoginCloud, AssignmentSignInAnswer, CloudFailure, CredentialPicksFailure,
-    CredentialPicksRequest, Delivery, DeliveryFailure, DeliveryRefusal, DeliveryRequest,
-    HostDeclaration, HostDeclarationCheck, HostDeclarationReport, HttpAgentLoginCloud,
-    InstalledLogin, LoginStatus, ProviderLogin, ProviderReport, StatusRequest,
+    AgentLoginCloud, AssignmentLoginAnswer, AssignmentSignInAnswer, CloudFailure,
+    CredentialPicksFailure, CredentialPicksRequest, Delivery, DeliveryFailure, DeliveryRefusal,
+    DeliveryRequest, HostDeclaration, HostDeclarationCheck, HostDeclarationReport,
+    HttpAgentLoginCloud, InstalledLogin, LoginStatus, ProviderLogin, StatusRequest,
     TokenFailureReportFailure, TokenFailureRequest,
 };
 use super::codex;
@@ -74,22 +75,22 @@ pub(crate) const CREDENTIAL_SOURCES_EVENT: &str = "runner.credential_sources";
 const TOKEN_FAILURE_REPORT_EVENT: &str = "runner.credential_token_failure";
 
 /// The longest one pass's requests take: at most a status request, a declaration
-/// report, a sign-in exchange, one delivery per installable provider and a closing status request, each
+/// report, a sign-in exchange, one delivery per Codex credential and a closing status request, each
 /// bounded by the request timeout. A pass whose closing answer ends a login
 /// it installed reports once more, a request this bound does not count.
 const PASS_BOUND: Duration = Duration::from_secs(
-    runner_http::REQUEST_TIMEOUT.as_secs() * (4 + AgentLoginProvider::INSTALLABLE.len() as u64),
+    runner_http::REQUEST_TIMEOUT.as_secs() * (5 + crate::control_protocol::MAXIMUM_LOGINS as u64),
 );
 const SIGN_IN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SIGN_IN_EXCHANGE_EVENT: &str = "runner.sign_in_exchange";
 
 /// How long `sync_credentials` waits for its setup: a pass already
-/// running, the setup's pass, a check per installable provider and declaration, and the
+/// running, the setup's pass, a check per Codex credential and declaration, and the
 /// second pass that records what they found.
 pub(crate) const SYNC_BOUND: Duration = Duration::from_secs(
     PASS_BOUND.as_secs() * 3
         + CHECK_ALLOWANCE.as_secs()
-            * (AgentLoginProvider::INSTALLABLE.len() + ClaudeCodeCloudProvider::ALL.len()) as u64,
+            * (crate::control_protocol::MAXIMUM_LOGINS + ClaudeCodeCloudProvider::ALL.len()) as u64,
 );
 
 /// Where a pass failed apart from any one provider's setup, as its record's
@@ -102,8 +103,10 @@ enum PassStage {
     Write,
     /// Starting the pass's thread.
     Spawn,
-    /// Removing a legacy Claude Code token.
+    /// Removing legacy credential files.
     Cleanup,
+    /// The readiness document has no room for another active credential.
+    Capacity,
 }
 
 impl PassStage {
@@ -112,6 +115,7 @@ impl PassStage {
             Self::Load => "agent_login_readiness_load_failed",
             Self::Write => "agent_login_readiness_write_failed",
             Self::Spawn => "agent_login_setup_spawn_failed",
+            Self::Capacity => "credential_capacity",
             Self::Cleanup => "agent_login_legacy_cleanup_failed",
         }
     }
@@ -234,6 +238,7 @@ pub(crate) struct SetupDependencies {
     readiness_path: PathBuf,
     directory: LoginDirectory,
     sign_ins: Option<SignIns>,
+    codex_view: Option<useful_execution::StepViewRoot>,
     os: OperatingSystem,
     recorder: Arc<Recorder>,
     /// The credential mode the runner goes by, which a periodic or `sync`
@@ -278,6 +283,7 @@ impl SetupDependencies {
             readiness_path: readiness::readiness_path(runner_state_path),
             directory: LoginDirectory::beside(runner_state_path),
             sign_ins: None,
+            codex_view: None,
             os: OperatingSystem::current(),
             recorder,
             credential_mode: Arc::default(),
@@ -285,6 +291,8 @@ impl SetupDependencies {
     }
 
     pub(crate) fn with_sign_ins(mut self, program: Option<SignInProgram>) -> io::Result<Self> {
+        self.migrate_codex()?;
+        self.codex_view = Some(self.directory.codex_view_root()?);
         self.sign_ins = Some(SignIns::open(
             tokio::runtime::Handle::current(),
             &self.directory,
@@ -294,8 +302,45 @@ impl SetupDependencies {
         Ok(self)
     }
 
-    pub(crate) fn sign_in_view_root(&self) -> Option<useful_execution::StepViewRoot> {
-        self.sign_ins.as_ref().map(SignIns::step_view_root)
+    pub(crate) fn step_view_roots(&self) -> Vec<useful_execution::StepViewRoot> {
+        self.codex_view
+            .iter()
+            .cloned()
+            .chain(self.sign_ins.as_ref().map(SignIns::step_view_root))
+            .collect()
+    }
+
+    fn migrate_codex(&self) -> io::Result<()> {
+        let directory = &self.directory;
+        let legacy = directory.legacy_codex_home();
+        if !directory::real_directory(directory.path()) {
+            return Ok(());
+        }
+        match legacy.symlink_metadata() {
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        if let Some(mut entry) = ReadinessDocument::legacy_codex(&self.readiness_path)?
+            && let Some(recorded) = entry.installation().cloned()
+            && let Some(installation) = codex::migrate(directory, recorded)?
+        {
+            entry.login = Some(RecordedLogin::Installed(installation));
+            entry.checked_at = None;
+            entry.source = None;
+            let document = ReadinessDocument {
+                updated_at: useful_support::utc_now(),
+                codex: None,
+                logins: vec![entry],
+                unknown: Vec::new(),
+                declarations: Vec::new(),
+                sign_ins: Vec::new(),
+            };
+            document
+                .write(&self.readiness_path)
+                .map_err(|error| io::Error::from(error.kind()))?;
+        }
+        directory.remove_tree(&legacy)
     }
 
     /// The same setup, going by the mode `cell` holds rather than by a cell
@@ -415,12 +460,22 @@ impl AgentLoginSetup {
         if let Some(last_use) = last_use {
             self.uses.note(NotedUse {
                 provider: hold.provider,
-                agent_login_id: hold.agent_login_id,
+                agent_login_id: hold.agent_login_id.clone(),
                 generation: hold.generation,
                 last_use,
             });
         }
-        self.holds.released(&holds, hold.provider);
+        self.holds.released_login(&holds, &hold.agent_login_id);
+    }
+
+    pub(super) fn assignment_login(
+        &self,
+        boot_id: &str,
+        assignment_id: &str,
+    ) -> Result<AssignmentLoginAnswer, CloudFailure> {
+        self.dependencies
+            .cloud
+            .assignment_login(boot_id, assignment_id)
     }
 
     pub(super) fn assignment_sign_in(
@@ -729,7 +784,7 @@ impl AgentLoginSetup {
                     SetupCaller::Sync => true,
                     SetupCaller::Schedule => {
                         earlier
-                            .and_then(|earlier| earlier.login(login.provider))
+                            .and_then(|earlier| earlier.login_by_id(&installation.agent_login_id))
                             .and_then(LoginReadiness::installation)
                             != Some(installation)
                     }
@@ -740,7 +795,7 @@ impl AgentLoginSetup {
             if !self.gate.none_working() {
                 break;
             }
-            if self.holds.held(login.provider) {
+            if self.holds.lock().holds_login(&installation.agent_login_id) {
                 continue;
             }
             match self
@@ -757,10 +812,14 @@ impl AgentLoginSetup {
                     });
                     noted = true;
                 }
-                LoginCheckOutcome::NoAnswer(cause) => unanswered.push(UnansweredCheck {
-                    provider: login.provider,
-                    cause,
-                }),
+                LoginCheckOutcome::NoAnswer(cause) => {
+                    if unanswered.is_empty() {
+                        unanswered.push(UnansweredCheck {
+                            provider: login.provider,
+                            cause,
+                        });
+                    }
+                }
             }
         }
         (noted, unanswered)
@@ -948,10 +1007,9 @@ impl AgentLoginSetup {
             previous.as_ref().ok().and_then(Option::as_ref),
             &mut document,
         );
-        // An admission that made no pass still offers and reports each
-        // coding agent's source as it now stands under the assignment's
-        // mode, so the document records the same.
-        self.record_sources(&mut document, mode);
+        if document.codex.is_some() {
+            self.record_summary(&mut document, mode, now);
+        }
         let recorded = previous.is_ok() && self.write(&document);
         (recorded.then_some(document), tokens)
     }
@@ -1115,6 +1173,7 @@ impl AgentLoginSetup {
             Ok(Some(previous)) => previous.clone(),
             Ok(None) | Err(_) => ReadinessDocument {
                 updated_at: now,
+                codex: None,
                 logins: Vec::new(),
                 unknown: Vec::new(),
                 declarations: Vec::new(),
@@ -1145,10 +1204,11 @@ impl AgentLoginSetup {
                 .ok()
                 .flatten()
                 .is_some_and(|document| {
-                    AgentLoginProvider::INSTALLABLE
-                        .into_iter()
-                        .filter_map(|provider| document.login(provider))
-                        .any(authorized_or_installed)
+                    document.logins.iter().any(authorized_or_installed)
+                        || document
+                            .codex
+                            .as_ref()
+                            .is_some_and(|entry| entry.state == AgentLoginState::ForeignLogin)
                 }),
         };
         named.then(|| self.pass_under(removal_unreported, mode))
@@ -1182,15 +1242,12 @@ impl AgentLoginSetup {
             return (SetupOutcome::Busy(None), None);
         }
         let _deferred = self.holds.deferred_pass();
-        // What no assignment the runner holds owns is no assignment's.
-        // Every writer of these files holds the `pass` lock, which the
-        // caller holds, so no write is in flight and none needs the
-        // assignment manager's lock.
         self.remove_leftover_temporary_files();
         if let Err(error) = self
             .dependencies
             .directory
             .remove_legacy_claude_code_token()
+            .and_then(|()| self.dependencies.migrate_codex())
         {
             self.record_failure(PassStage::Cleanup, error.kind());
             return (SetupOutcome::Failed, None);
@@ -1220,139 +1277,104 @@ impl AgentLoginSetup {
             mode,
             Some(previous.map_or(&[], |document| document.sign_ins.as_slice())),
         );
-        let recorded =
-            |provider: AgentLoginProvider| previous.and_then(|document| document.login(provider));
-        // The uses noted so far, which this pass folds into the entry of
-        // the install each was noted for.
-        let noted = self.uses.noted();
-        let with_last_use = |mut login: LoginReadiness| {
-            login.last_use = last_use(&login, recorded(login.provider), &noted);
-            login
-        };
-        // The entries the pass carries unread: while the runner holds no
-        // assignment, each OAuth entry left without an end is one no
-        // assignment holds, so it is marked ended now; while it holds one,
-        // none is. An admission's own pass made while no other is held
-        // marks the earlier assignment's, which the admission then
-        // replaces.
         let holds_none = !self.grant_files.holds_any();
-        let carried = previous.map_or_else(Vec::new, |document| {
-            let mut carried = document.clone();
-            if holds_none {
-                carried.end_grants(now);
-            }
-            carried.unknown
+        let mut document = previous.cloned().unwrap_or_else(|| ReadinessDocument {
+            updated_at: now,
+            codex: None,
+            logins: Vec::new(),
+            unknown: Vec::new(),
+            declarations: Vec::new(),
+            sign_ins: Vec::new(),
         });
-        let cloud = self.dependencies.cloud.as_ref();
-        let declarations = match mode {
-            Some(CredentialMode::Host) => Vec::new(),
-            None | Some(CredentialMode::Cloud) => self.refresh_declarations(
-                previous.map_or(&[], |document| document.declarations.as_slice()),
-            ),
-        };
-        // The providers settled so far, in order, then what was last
-        // recorded for the rest, each with its source as the directory
-        // stands when the document is written.
-        let document = |settled: &[LoginReadiness]| {
-            let mut document = ReadinessDocument {
-                updated_at: now,
-                logins: settled
-                    .iter()
-                    .cloned()
-                    .chain(
-                        AgentLoginProvider::INSTALLABLE
-                            .into_iter()
-                            .filter(|provider| {
-                                settled.iter().all(|login| login.provider != *provider)
-                            })
-                            .filter_map(|provider| recorded(provider).cloned().map(with_last_use)),
-                    )
-                    .collect(),
-                unknown: carried.clone(),
-                declarations: declarations.clone(),
-                sign_ins: sign_ins.clone(),
-            };
-            self.record_sources(&mut document, mode);
-            document
-        };
-        match mode {
-            Some(CredentialMode::Host) => {
-                return self.host_pass(removal_unreported, previous, &document, now);
-            }
-            None | Some(CredentialMode::Cloud) => {}
+        document.updated_at = now;
+        document.sign_ins = sign_ins;
+        if holds_none {
+            document.end_grants(now);
         }
-        let answer = cloud.status(&self.status_request(previous));
-        if answer.is_ok() {
+        let host = mode == Some(CredentialMode::Host);
+        document.declarations = if host {
+            Vec::new()
+        } else {
+            self.refresh_declarations(&document.declarations)
+        };
+        let cloud = self.dependencies.cloud.as_ref();
+        let report_before = self.status_request(previous);
+        let answer = if host {
+            Ok(Vec::new())
+        } else {
+            cloud.status(&report_before)
+        };
+        if !host && answer.is_ok() {
             *removal_unreported = false;
         }
-        let mut settled = Vec::with_capacity(AgentLoginProvider::INSTALLABLE.len());
-        let mut failures = Vec::new();
+
+        let mut ids: BTreeSet<String> = document
+            .logins
+            .iter()
+            .filter_map(LoginReadiness::id)
+            .map(str::to_owned)
+            .collect();
+        let named: std::collections::BTreeMap<_, _> = answer
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter(|entry| AgentLoginProvider::INSTALLABLE.contains(&entry.provider))
+            .map(|entry| (entry.agent_login_id.as_str(), entry))
+            .collect();
+        if answer.is_ok() {
+            ids.extend(named.keys().copied().map(str::to_owned));
+            ids.extend(self.dependencies.directory.codex_home_ids());
+        }
+        // End removals before installing additions, so replacing the complete set
+        // does not need room for two full readiness lists.
+        let active = |login: &&ProviderLogin| {
+            matches!(
+                login.status,
+                LoginStatus::Authorized { .. } | LoginStatus::UnsupportedTarget
+            )
+        };
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_by_key(|id| named.get(id.as_str()).is_some_and(active));
+        let noted = self.uses.noted();
         let mut busy = sign_ins_busy;
-        for provider in AgentLoginProvider::INSTALLABLE {
-            let entry = recorded(provider);
-            // Unable to ask, the runner keeps what it last knew of a provider
-            // Cloud did not authorize and the runner holds nothing of, or
-            // that it has never recorded.
-            if answer.is_err() && !entry.is_some_and(authorized_or_installed) {
-                settled.extend(entry.cloned());
-                continue;
-            }
-            let mut installed = entry.and_then(LoginReadiness::installation);
-            let named = answer
-                .as_ref()
-                .ok()
-                .and_then(|answer| answer.iter().find(|login| login.provider == provider));
-            // What the pass recorded for the provider on the way, if anything.
-            let mut ended = None;
-            let outcome = match &answer {
-                Err(failure) => Some(Settled::failed(
-                    AgentLoginState::CloudUnavailable,
-                    entry.and_then(|entry| entry.login.clone()),
-                    StepFailure {
-                        stage: FailureStage::Status,
-                        cause: failure.cause(),
-                    },
-                )),
-                Ok(_) => {
-                    match installed.filter(|installation| self.superseded(installation, named)) {
-                        None => self.settle(provider, installed, named, now),
-                        // Cloud names another agent login, or this build
-                        // keeps the provider's login elsewhere: the install
-                        // the record names ends, and is recorded as ended,
-                        // before anything else is asked for.
-                        Some(installation) => match self.end(
-                            provider,
-                            Some(installation),
-                            AgentLoginState::NotAuthorized,
-                            Some(RecordedLogin::Named(installation.agent_login_id.clone())),
-                        ) {
-                            Some(Settled {
-                                state,
-                                login,
-                                failure: None,
-                                change,
-                            }) => {
-                                let entry = LoginReadiness {
-                                    provider,
-                                    state,
-                                    checked_at: Some(now),
-                                    login,
-                                    last_use: None,
-                                    source: None,
-                                };
-                                let mut recorded = settled.clone();
-                                recorded.push(entry.clone());
-                                if !self.write_provider(provider, &document(&recorded), change) {
-                                    return (SetupOutcome::Failed, None);
-                                }
-                                installed = None;
-                                ended = Some(entry);
-                                self.settle(provider, None, named, now)
-                            }
-                            failed => failed,
-                        },
-                    }
+        let mut failures = Vec::new();
+        let mut report_after = false;
+        for id in ids {
+            let entry = previous.and_then(|document| document.login_by_id(&id));
+            let installed = entry.and_then(LoginReadiness::installation);
+            let named = named.get(id.as_str()).copied();
+            if named.as_ref().is_some_and(active)
+                && document.login_by_id(&id).is_none()
+                && document.logins.len() == crate::control_protocol::MAXIMUM_LOGINS
+            {
+                if let Some(index) = document
+                    .logins
+                    .iter()
+                    .position(|entry| !authorized_or_installed(entry))
+                {
+                    document.logins.remove(index);
+                } else if busy {
+                    continue;
+                } else {
+                    self.record_failure(PassStage::Capacity, io::ErrorKind::InvalidData);
+                    return (SetupOutcome::Failed, None);
                 }
+            }
+            let outcome = match &answer {
+                Err(failure) if entry.is_some_and(authorized_or_installed) => {
+                    Some(Settled::failed(
+                        AgentLoginState::CloudUnavailable,
+                        entry.and_then(|entry| entry.login.clone()),
+                        StepFailure {
+                            stage: FailureStage::Status,
+                            cause: failure.cause(),
+                        },
+                    ))
+                }
+                Err(_) => continue,
+                Ok(_) if host => self.end(&id, installed, AgentLoginState::ForeignLogin, None),
+                Ok(_) => self.settle(&id, installed, named, now),
             };
             let Some(Settled {
                 state,
@@ -1361,48 +1383,59 @@ impl AgentLoginSetup {
                 change,
             }) = outcome
             else {
-                settled.extend(ended);
                 busy = true;
                 continue;
             };
-            let login = with_last_use(LoginReadiness {
-                provider,
-                state,
-                checked_at: Some(now),
-                login,
-                last_use: None,
-                source: None,
+            if self.gate.threads.ended() {
+                return (SetupOutcome::Busy(None), None);
+            }
+            failures.extend(failure.map(|failure| (AgentLoginProvider::Codex, failure)));
+            let entry_after = login.map(|login| {
+                let mut ready = LoginReadiness {
+                    provider: AgentLoginProvider::Codex,
+                    state,
+                    checked_at: None,
+                    login: Some(login),
+                    last_use: None,
+                    source: None,
+                };
+                ready.last_use = last_use(&ready, entry, &noted);
+                ready
             });
-            let changed = login.installation() != installed;
-            settled.push(login);
-            failures.extend(failure.map(|failure| (provider, failure)));
-            // An install or removal is recorded before the pass goes on, so
-            // the record vouches for the file whatever stops the pass next.
-            if (changed || change.is_some())
-                && !self.write_provider(provider, &document(&settled), change)
-            {
+            let installation_after = entry_after.as_ref().and_then(LoginReadiness::installation);
+            let changed = installation_after != installed;
+            if installed.is_some() && installation_after.is_none() {
+                report_after = true;
+            }
+            document
+                .logins
+                .retain(|entry| entry.id() != Some(id.as_str()));
+            if document.logins.len() < crate::control_protocol::MAXIMUM_LOGINS {
+                document.logins.extend(entry_after);
+            }
+            if (changed || change.is_some()) && !self.write(&document) {
                 return (SetupOutcome::Failed, None);
             }
+            if let Some(mut change) = change {
+                change.login_changed(&id);
+            }
         }
-        let mut document = document(&settled);
+        document.logins.sort_by(|a, b| a.id().cmp(&b.id()));
+        if answer.is_ok() || document.logins.iter().any(authorized_or_installed) {
+            self.record_summary(&mut document, mode, now);
+        }
         if !self.write(&document) {
             return (SetupOutcome::Failed, None);
         }
-        // What was noted is recorded, or was noted for an install that is
-        // no longer the one recorded.
         self.uses.forget(&noted);
-        // The status request carried what the previous pass recorded, so a
-        // pass that changed it tells Cloud in the same pass, rather than the
-        // next; not once an assignment has started, nor when Cloud did not
-        // answer, which leaves nothing new to report. A failure changes
-        // nothing recorded: it is named only beside each changed provider's
-        // state in the pass's record, unless the provider's setup already
-        // failed a step, which `record_changes` names first.
         let report = self.status_request(Some(&document));
-        if self.gate.none_working() && answer.is_ok() && report != self.status_request(previous) {
+        *removal_unreported |= host && report_after;
+        if self.gate.none_working()
+            && (*removal_unreported || (!host && answer.is_ok() && report != report_before))
+        {
             match cloud.status(&report) {
                 Err(failure) => failures.extend(status_failures(failure.cause())),
-                // End logins the closing answer no longer authorizes.
+                Ok(_) if host => *removal_unreported = false,
                 Ok(closing) => {
                     let Ok((ended, deferred)) = self.end_unauthorized(
                         previous,
@@ -1421,99 +1454,6 @@ impl AgentLoginSetup {
                         failures.extend(status_failures(failure.cause()));
                     }
                 }
-            }
-        }
-        let record = PassRecord {
-            previous: previous.cloned(),
-            document: document.clone(),
-            failures,
-        };
-        let outcome = if busy {
-            SetupOutcome::Busy(Some(document))
-        } else {
-            SetupOutcome::Recorded(document)
-        };
-        (outcome, Some(record))
-    }
-
-    /// The pass while the runner goes by `host`, over the readiness
-    /// `previous` recorded, writing each document through `document`, at
-    /// `now`: it asks Cloud for no status and
-    /// no delivery, ends each installable provider's login through `end`
-    /// while unheld, removing what is at its location in the runner's
-    /// directory whether or not the record names it, and records the
-    /// provider `foreign_login` with no agent login, or `install_failed`
-    /// with the install it could not remove; a removal is recorded before
-    /// the pass goes on. Where the document no longer names
-    /// an install `previous` named, the removal is owed to Cloud and
-    /// the pass reports it in one status request built from
-    /// the document it wrote, whose answer it acts on in no way. A report
-    /// Cloud does not answer stays owed in `removal_unreported`, and the
-    /// next `host` pass makes it again, whether or not it removed anything.
-    fn host_pass(
-        &self,
-        removal_unreported: &mut bool,
-        previous: Option<&ReadinessDocument>,
-        document: &dyn Fn(&[LoginReadiness]) -> ReadinessDocument,
-        now: OffsetDateTime,
-    ) -> (SetupOutcome, Option<PassRecord>) {
-        let installed =
-            |provider| previous.and_then(|previous| previous.login(provider)?.installation());
-        let mut settled = Vec::with_capacity(AgentLoginProvider::INSTALLABLE.len());
-        let mut failures = Vec::new();
-        let mut busy = false;
-        for provider in AgentLoginProvider::INSTALLABLE {
-            let installed = installed(provider);
-            let Some(Settled {
-                state,
-                login,
-                failure,
-                change,
-            }) = self.end(provider, installed, AgentLoginState::ForeignLogin, None)
-            else {
-                busy = true;
-                continue;
-            };
-            let entry = LoginReadiness {
-                provider,
-                state,
-                checked_at: Some(now),
-                login,
-                last_use: None,
-                source: None,
-            };
-            let changed = entry.installation() != installed;
-            settled.push(entry);
-            failures.extend(failure.map(|failure| (provider, failure)));
-            if (changed || change.is_some())
-                && !self.write_provider(provider, &document(&settled), change)
-            {
-                return (SetupOutcome::Failed, None);
-            }
-        }
-        let document = document(&settled);
-        if !self.write(&document) {
-            return (SetupOutcome::Failed, None);
-        }
-        // What was noted was noted for an install no longer recorded.
-        self.uses.forget(&self.uses.noted());
-        let removed = AgentLoginProvider::INSTALLABLE.into_iter().any(|provider| {
-            installed(provider).is_some_and(|installation| {
-                document
-                    .login(provider)
-                    .and_then(LoginReadiness::installation)
-                    != Some(installation)
-            })
-        });
-        *removal_unreported |= removed;
-        if self.gate.none_working() && *removal_unreported {
-            match self
-                .dependencies
-                .cloud
-                .status(&self.status_request(Some(&document)))
-            {
-                Ok(_answer) => *removal_unreported = false,
-                Err(failure) => failures.extend(status_failures(failure.cause())),
             }
         }
         let record = PassRecord {
@@ -1559,9 +1499,12 @@ impl AgentLoginSetup {
                 linear,
             ],
         );
-        let codex_home = logins.codex_home();
-        if directory::real_directory(&codex_home) {
-            remove_leftover_temporary_files(&codex_home, &codex::TEMPORARY_PREFIXES);
+        for id in dependencies.directory.codex_home_ids() {
+            if let Some(home) = dependencies.directory.codex_home(&id)
+                && directory::real_directory(&home)
+            {
+                remove_leftover_temporary_files(&home, &codex::TEMPORARY_PREFIXES);
+            }
         }
         if !directory::real_directory(&logins.assignments()) {
             return;
@@ -1608,27 +1551,30 @@ impl AgentLoginSetup {
             let Some(installation) = entry.installation().cloned() else {
                 continue;
             };
+            let id = installation.agent_login_id.as_str();
             let earlier = previous
-                .and_then(|previous| previous.login(provider))
+                .and_then(|previous| previous.login_by_id(id))
                 .and_then(LoginReadiness::installation);
             if earlier == Some(&installation) {
                 continue;
             }
-            let named = closing.iter().find(|login| login.provider == provider);
+            let named = closing.iter().find(|login| login.agent_login_id == id);
             let state = match named.map(|named| named.status) {
-                None => AgentLoginState::NotAuthorized,
+                None | Some(LoginStatus::Unauthorized) => AgentLoginState::NotAuthorized,
                 Some(LoginStatus::Revoked) => AgentLoginState::Revoked,
-                Some(LoginStatus::Unauthorized) => AgentLoginState::NotAuthorized,
-                Some(_) if self.superseded(&installation, named) => AgentLoginState::NotAuthorized,
                 Some(_) => continue,
             };
-            let login = named.map(|named| RecordedLogin::Named(named.agent_login_id.clone()));
             let Some(Settled {
                 state,
                 login,
                 failure,
                 change,
-            }) = self.end(provider, Some(&installation), state, login)
+            }) = self.end(
+                id,
+                Some(&installation),
+                state,
+                Some(RecordedLogin::Named(id.to_owned())),
+            )
             else {
                 deferred = true;
                 continue;
@@ -1637,32 +1583,57 @@ impl AgentLoginSetup {
             entry.login = login;
             entry.last_use = None;
             failures.extend(failure.map(|failure| (provider, failure)));
-            self.record_sources(document, mode);
-            if !self.write_provider(provider, document, change) {
+            self.record_summary(document, mode, document.updated_at);
+            if !self.write(document) {
                 return Err(());
+            }
+            if let Some(mut change) = change {
+                change.login_changed(id);
             }
             ended = true;
         }
         Ok((ended, deferred))
     }
 
-    /// Records on each coding agent's entry in `document` its source, as
-    /// `credential_source` settles it under `mode`, the credential mode of
-    /// the pass or admission it serves, from the service's environment and
-    /// what the runner's directory holds now, whatever Cloud answered: each pass and each admission writes it.
-    /// In `cloud`, `credential_source` asks of a service environment that
-    /// provides nothing, so no source is `host`.
-    fn record_sources(&self, document: &mut ReadinessDocument, mode: Option<CredentialMode>) {
-        let dependencies = &self.dependencies;
-        for login in &mut document.logins {
-            login.source = credential_source(
-                login.provider,
-                mode,
-                &dependencies.environment,
-                Some(&dependencies.directory),
-                None,
-            );
-        }
+    fn record_summary(
+        &self,
+        document: &mut ReadinessDocument,
+        mode: Option<CredentialMode>,
+        now: OffsetDateTime,
+    ) {
+        let provider = AgentLoginProvider::Codex;
+        let held = document.logins.iter().any(|entry| {
+            entry.installation().is_some_and(|install| {
+                codex::held_home(&self.dependencies.directory, install).is_some()
+            })
+        });
+        let source = if held && mode != Some(CredentialMode::Host) {
+            Some(crate::control_protocol::CredentialSource::Credential)
+        } else {
+            credential_source(provider, mode, &self.dependencies.environment, None)
+        };
+        let state = if mode == Some(CredentialMode::Host) {
+            AgentLoginState::ForeignLogin
+        } else if document
+            .logins
+            .iter()
+            .any(|entry| entry.state == AgentLoginState::Ready)
+        {
+            AgentLoginState::Ready
+        } else {
+            document
+                .logins
+                .first()
+                .map_or(AgentLoginState::NotAuthorized, |entry| entry.state)
+        };
+        document.codex = Some(LoginReadiness {
+            provider,
+            state,
+            checked_at: Some(now),
+            login: None,
+            last_use: None,
+            source,
+        });
     }
 
     /// Replaces the readiness document with `document`; on failure records
@@ -1677,52 +1648,23 @@ impl AgentLoginSetup {
         }
     }
 
-    /// Records a mutation before another step can read its file. A failed
-    /// write leaves the provider unavailable to new steps until it is recorded.
-    fn write_provider(
-        &self,
-        provider: AgentLoginProvider,
-        document: &ReadinessDocument,
-        change: Option<MutexGuard<'_, LoginHoldState>>,
-    ) -> bool {
-        let recorded = self.write(document);
-        if let Some(mut held) = change {
-            held.recorded(provider, recorded);
-        }
-        recorded
-    }
-
-    /// Whether the install the record names has ended now that Cloud names
-    /// `named` for its provider: Cloud names another agent login, or this
-    /// build keeps the provider's login at another location.
-    fn superseded(&self, installation: &Installation, named: Option<&ProviderLogin>) -> bool {
-        named.is_some_and(|named| {
-            named.agent_login_id != installation.agent_login_id
-                || self.location(named.provider).as_ref() != Some(&installation.installed_path)
-        })
-    }
-
-    /// What the runner tells Cloud it can install, has installed and last
-    /// recorded for each installable provider, with the last use of a
-    /// `ready` install and when it was noted.
     fn status_request(&self, previous: Option<&ReadinessDocument>) -> StatusRequest {
         StatusRequest {
             os: self.dependencies.os,
-            providers: AgentLoginProvider::INSTALLABLE
+            providers: AgentLoginProvider::INSTALLABLE.to_vec(),
+            installed: previous
                 .into_iter()
-                .map(|provider| {
-                    let entry = previous.and_then(|document| document.login(provider));
-                    ProviderReport::new(
-                        provider,
-                        entry
-                            .and_then(LoginReadiness::installation)
-                            .map(|installation| InstalledLogin {
-                                agent_login_id: installation.agent_login_id.clone(),
-                                generation: installation.generation,
-                            }),
-                        entry.map(|entry| entry.state),
-                        entry.and_then(|entry| entry.last_use),
-                    )
+                .flat_map(|document| &document.logins)
+                .filter_map(|entry| {
+                    let installation = entry.installation()?;
+                    Some(InstalledLogin {
+                        agent_login_id: installation.agent_login_id.clone(),
+                        generation: installation.generation,
+                        state: entry.state,
+                        last_use: entry
+                            .last_use
+                            .filter(|_| entry.state == AgentLoginState::Ready),
+                    })
                 })
                 .collect(),
         }
@@ -1735,15 +1677,16 @@ impl AgentLoginSetup {
     /// needed.
     fn settle(
         &self,
-        provider: AgentLoginProvider,
+        id: &str,
         installed: Option<&Installation>,
         answer: Option<&ProviderLogin>,
         now: OffsetDateTime,
     ) -> Option<Settled<'_>> {
         let Some(answer) = answer else {
             // Cloud no longer names the provider: nothing is authorized.
-            return self.end(provider, installed, AgentLoginState::NotAuthorized, None);
+            return self.end(id, installed, AgentLoginState::NotAuthorized, None);
         };
+        let provider = answer.provider;
         let named = || RecordedLogin::Named(answer.agent_login_id.clone());
         let kept = || {
             installed
@@ -1752,15 +1695,10 @@ impl AgentLoginSetup {
         };
         let generation = match answer.status {
             LoginStatus::Revoked => {
-                return self.end(provider, installed, AgentLoginState::Revoked, Some(named()));
+                return self.end(id, installed, AgentLoginState::Revoked, Some(named()));
             }
             LoginStatus::Unauthorized => {
-                return self.end(
-                    provider,
-                    installed,
-                    AgentLoginState::NotAuthorized,
-                    Some(named()),
-                );
+                return self.end(id, installed, AgentLoginState::NotAuthorized, Some(named()));
             }
             LoginStatus::UnsupportedTarget => {
                 return Some(Settled::new(
@@ -1789,14 +1727,13 @@ impl AgentLoginSetup {
         if let Some(installation) = installed
             && installation.agent_login_id == answer.agent_login_id
             && installation.generation == generation
-            && self.location(provider).as_ref() == Some(&installation.installed_path)
-            && directory::holds_file(&installation.installed_path)
+            && codex::held_home(&self.dependencies.directory, installation).is_some()
         {
             return Some(Settled::new(AgentLoginState::Ready, Some(kept())));
         }
         // Cloud records a delivery. Ask only if this login can be installed,
         // and check again after the request before changing its files.
-        drop(self.holds.change(provider)?);
+        drop(self.holds.change_login(id)?);
         let request = DeliveryRequest {
             os: self.dependencies.os,
             provider,
@@ -1806,14 +1743,11 @@ impl AgentLoginSetup {
         match self.dependencies.cloud.delivery(&request) {
             Ok(delivery) => self.install(installed, &delivery, now, kept()),
             Err(DeliveryFailure::Refused(DeliveryRefusal::Revoked)) => {
-                self.end(provider, installed, AgentLoginState::Revoked, Some(named()))
+                self.end(id, installed, AgentLoginState::Revoked, Some(named()))
             }
-            Err(DeliveryFailure::Refused(DeliveryRefusal::Unauthorized)) => self.end(
-                provider,
-                installed,
-                AgentLoginState::NotAuthorized,
-                Some(named()),
-            ),
+            Err(DeliveryFailure::Refused(DeliveryRefusal::Unauthorized)) => {
+                self.end(id, installed, AgentLoginState::NotAuthorized, Some(named()))
+            }
             Err(DeliveryFailure::Refused(DeliveryRefusal::StaleGeneration)) => {
                 Some(Settled::new(AgentLoginState::StaleGeneration, Some(kept())))
             }
@@ -1846,7 +1780,7 @@ impl AgentLoginSetup {
             return Some(Settled::new(AgentLoginState::UnsupportedTarget, Some(kept)));
         }
         let directory = &self.dependencies.directory;
-        let change = self.holds.change(delivery.provider)?;
+        let change = self.holds.change_login(&delivery.agent_login_id)?;
         let settled = match codex::install_codex(directory, installed, delivery, now) {
             Ok(installation) => Settled::new(
                 AgentLoginState::Ready,
@@ -1865,65 +1799,32 @@ impl AgentLoginSetup {
         })
     }
 
-    /// Ends the provider's login on this runner: removes what is at the
-    /// provider's location in the runner's directory, recorded or not (an
-    /// install the runner did not get to record is still its own, and left
-    /// there it would be offered to every later assignment), and the
-    /// recorded install's file when it is elsewhere in that directory, and
-    /// records `state`. For Codex that location is the runner's whole Codex
-    /// home, what Codex wrote there included; an install creates it again.
-    /// A recorded install outside the directory, an older build's, is
-    /// forgotten, never removed. What could not be removed is recorded as
-    /// `install_failed`, so a later pass removes what is left. Each removal
-    /// runs under the holds lock.
     fn end(
         &self,
-        provider: AgentLoginProvider,
+        id: &str,
         installed: Option<&Installation>,
         state: AgentLoginState,
         login: Option<RecordedLogin>,
     ) -> Option<Settled<'_>> {
         let directory = &self.dependencies.directory;
-        let home = (provider == AgentLoginProvider::Codex).then(|| directory.codex_home());
-        let recorded = installed
-            .map(|installation| installation.installed_path.clone())
-            .filter(|path| directory.contains(path))
-            // The home's removal takes a file recorded in it.
-            .filter(|path| home.as_ref().is_none_or(|home| !path.starts_with(home)));
-        let mut present: Vec<PathBuf> = recorded
-            .into_iter()
-            .chain(home.clone().or_else(|| self.location(provider)))
-            // Nothing is at a path that does not exist or lies under
-            // something that is not a directory.
-            .filter(|path| {
-                !path.symlink_metadata().is_err_and(|error| {
-                    matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    )
-                })
-            })
-            .collect();
-        present.dedup();
-        if present.is_empty() && installed.is_none() {
+        let home = directory.codex_home(id)?;
+        if installed.is_none() && home.symlink_metadata().is_err() {
             return Some(Settled::new(state, login));
         }
-        let change = self.holds.change(provider)?;
-        let removed = present.iter().try_for_each(|path| {
-            if home.as_ref() == Some(path) {
-                // The login itself goes first, so a home whose removal
-                // cannot finish holds no login to offer the next
-                // assignment. Its own failure is not the answer: what
-                // is left fails the home's removal, which reports it.
-                let _ = directory.remove_tree(&codex::auth_path(directory));
-            }
-            directory.remove_tree(path)
-        });
-        let settled = match removed {
+        let change = self.holds.change_login(id)?;
+        // Remove the credential before any files Codex has written below its home.
+        // A failure cleaning those files must leave the credential unavailable.
+        if let Some(auth) = codex::auth_path(directory, id) {
+            let _ = directory.remove_tree(&auth);
+        }
+        let settled = match directory.remove_tree(&home) {
             Ok(()) => Settled::new(state, login),
             Err(error) => Settled::failed(
                 AgentLoginState::InstallFailed,
-                installed.cloned().map(RecordedLogin::Installed).or(login),
+                installed
+                    .cloned()
+                    .map(RecordedLogin::Installed)
+                    .or_else(|| Some(RecordedLogin::Named(id.to_owned()))),
                 StepFailure {
                     stage: FailureStage::Remove,
                     cause: FailureCause::Io(error.kind()),
@@ -1934,19 +1835,6 @@ impl AgentLoginSetup {
             change: Some(change),
             ..settled
         })
-    }
-
-    /// Where this build keeps the provider's login; `None` for a brokered
-    /// provider, whose login it never keeps.
-    fn location(&self, provider: AgentLoginProvider) -> Option<PathBuf> {
-        let directory = &self.dependencies.directory;
-        match provider {
-            AgentLoginProvider::Codex => Some(codex::auth_path(directory)),
-            AgentLoginProvider::ClaudeCode
-            | AgentLoginProvider::Github
-            | AgentLoginProvider::Gitlab
-            | AgentLoginProvider::Linear => None,
-        }
     }
 
     /// Writes one record naming each provider whose state, agent login or
@@ -1966,15 +1854,23 @@ impl AgentLoginSetup {
         };
         let previous = previous.as_ref();
         let mut attributes = Vec::new();
-        for login in &document.logins {
+        for login in document
+            .logins
+            .iter()
+            .chain(document.codex.iter().filter(|_| document.logins.is_empty()))
+        {
             let generation = login
                 .installation()
                 .map(|installation| installation.generation);
             let unchanged = previous
-                .and_then(|previous| previous.login(login.provider))
+                .and_then(|previous| {
+                    login
+                        .id()
+                        .map_or(previous.codex.as_ref(), |id| previous.login_by_id(id))
+                })
                 .is_some_and(|before| {
                     before.state == login.state
-                        && agent_login_id(before) == agent_login_id(login)
+                        && before.id() == login.id()
                         && before
                             .installation()
                             .map(|installation| installation.generation)
@@ -2099,7 +1995,7 @@ struct NotedUses(Mutex<Vec<NotedUse>>);
 impl NotedUses {
     fn note(&self, noted: NotedUse) {
         let mut uses = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        uses.retain(|kept| kept.provider != noted.provider);
+        uses.retain(|kept| kept.agent_login_id != noted.agent_login_id);
         uses.push(noted);
     }
 
@@ -2214,13 +2110,6 @@ impl ProviderKeys {
             }
         })
     }
-}
-
-fn agent_login_id(login: &LoginReadiness) -> Option<&str> {
-    login.login.as_ref().map(|recorded| match recorded {
-        RecordedLogin::Installed(installation) => installation.agent_login_id.as_str(),
-        RecordedLogin::Named(agent_login_id) => agent_login_id.as_str(),
-    })
 }
 
 #[cfg(test)]

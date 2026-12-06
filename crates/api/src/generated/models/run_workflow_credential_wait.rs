@@ -17,9 +17,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunWorkflowCredentialWait {
-    /// The integration provider whose credential the run waits for.
-    #[serde(rename = "provider")]
-    pub provider: String,
+    /// The integration provider whose credential the run waits for, or null for a secret wait.
+    #[serde(rename = "provider", deserialize_with = "Option::deserialize")]
+    pub provider: Option<String>,
+    /// The required secret's key, or null for a provider wait.
+    #[serde(rename = "secret", deserialize_with = "Option::deserialize")]
+    pub secret: Option<String>,
     #[serde(rename = "reason")]
     pub reason: Reason,
     /// The sides that could repair the credential, in the runner's order.
@@ -38,7 +41,8 @@ pub struct RunWorkflowCredentialWait {
 
 impl RunWorkflowCredentialWait {
     pub fn new(
-        provider: String,
+        provider: Option<String>,
+        secret: Option<String>,
         reason: Reason,
         repairers: Vec<models::RunWorkflowCredentialRepairer>,
         resets_at: Option<String>,
@@ -47,6 +51,7 @@ impl RunWorkflowCredentialWait {
     ) -> RunWorkflowCredentialWait {
         RunWorkflowCredentialWait {
             provider,
+            secret,
             reason,
             repairers,
             resets_at,

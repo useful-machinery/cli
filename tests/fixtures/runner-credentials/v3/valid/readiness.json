@@ -6,31 +6,34 @@
     {
       "provider": "codex",
       "state": "delivered",
-      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
-      "generation": 3,
-      "checkedAt": "2026-11-12T01:00:00Z",
-      "installedAt": "2026-11-12T00:55:00Z",
-      "installedPath": "/var/lib/um-runner/.runner-agent-login/codex/auth.json",
-      "selected": true,
-      "lastUse": "refused",
-      "lastUseAt": "2026-11-12T00:58:00Z"
-    },
-    {
-      "provider": "claude_code",
-      "state": "delivered",
-      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abd",
-      "generation": 1,
-      "checkedAt": "2026-11-12T01:00:00Z",
-      "installedAt": "2026-11-12T00:56:00Z",
-      "installedPath": "/var/lib/um-runner/.runner-agent-login/claude-code.token"
+      "checkedAt": "2026-11-12T01:00:00Z"
     },
     {
       "provider": "gemini",
       "state": "awaiting_consent",
       "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abe"
     },
-    { "provider": "github", "state": "not_delivered" },
-    { "provider": "gitlab", "state": "not_delivered" },
-    { "provider": "linear", "state": "not_delivered" }
+    {
+      "provider": "github",
+      "state": "not_delivered"
+    },
+    {
+      "provider": "gitlab",
+      "state": "not_delivered"
+    },
+    {
+      "provider": "linear",
+      "state": "not_delivered"
+    }
+  ],
+  "logins": [
+    {
+      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "generation": 3,
+      "installedAt": "2026-11-12T00:55:00Z",
+      "lastUse": "refused",
+      "lastUseAt": "2026-11-12T00:58:00Z",
+      "state": "delivered"
+    }
   ]
 }

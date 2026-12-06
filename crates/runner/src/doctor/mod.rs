@@ -682,11 +682,35 @@ mod tests {
 
         /// Records `codex`'s and `github`'s entries, each other OAuth
         /// provider's `not_delivered`.
-        fn record_entries(&self, codex: serde_json::Value, github: serde_json::Value) {
+        fn record_entries(&self, mut codex: serde_json::Value, github: serde_json::Value) {
             use std::os::unix::fs::OpenOptionsExt as _;
 
+            let fields = codex.as_object_mut().unwrap();
+            let logins: Vec<_> = fields
+                .remove("credentialId")
+                .map(|id| {
+                    let mut login =
+                        serde_json::json!({"credentialId": id, "state": fields["state"]});
+                    for key in [
+                        "generation",
+                        "installedAt",
+                        "lastUse",
+                        "lastUseAt",
+                        "resetsAt",
+                    ] {
+                        if let Some(value) = fields.remove(key) {
+                            login[key] = value;
+                        }
+                    }
+                    login
+                })
+                .into_iter()
+                .collect();
+            fields.remove("installedPath");
             let document = serde_json::json!({
-                "schemaVersion": 2,
+                "schemaVersion": 3,
+                "signIns": [],
+                "logins": logins,
                 "updatedAt": "2026-11-12T01:00:00Z",
                 "providers": [
                     codex,
@@ -724,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_logins_check_passes_when_every_authorized_provider_is_ready() {
+    fn agent_logins_check_passes_when_every_cloud_login_is_ready() {
         let host = AgentLoginHost::new();
         host.record_codex("delivered");
 
@@ -752,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_logins_check_passes_when_cloud_authorized_no_provider() {
+    fn agent_logins_check_passes_when_cloud_holds_no_login_for_the_runner() {
         for state in ["not_authorized", "revoked"] {
             let host = AgentLoginHost::new();
             host.record_codex(state);
@@ -818,8 +842,14 @@ mod tests {
             host.record_ready_codex(record);
             let outcome = host.run();
             let detail = |key: &str| outcome.details.get(key).map(String::as_str);
-            assert_eq!(detail("codex_runner_state"), Some(runner_state));
-            assert_eq!(detail("codex_next_action"), Some(next_action));
+            assert_eq!(
+                detail("agl_01k0z6r1w8f4jy2m7q9v3x5abc_runner_state"),
+                Some(runner_state)
+            );
+            assert_eq!(
+                detail("agl_01k0z6r1w8f4jy2m7q9v3x5abc_next_action"),
+                Some(next_action)
+            );
             for brokered in ["github", "gitlab", "linear"] {
                 assert_eq!(
                     detail(&format!("{brokered}_runner_state")),
@@ -899,7 +929,7 @@ mod tests {
             serde_json::json!({
                 "provider": "github",
                 "state": "delivered",
-                "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+                "installationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "generation": 1,
                 "expiresAt": "2026-11-12T02:00:00Z",
                 "checkedAt": "2026-11-12T01:00:00Z",

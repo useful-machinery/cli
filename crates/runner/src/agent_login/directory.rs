@@ -1,6 +1,6 @@
 //! The runner's own agent-login directory, `.runner-agent-login/` in the
-//! directory of `runnerStatePath`, mode `0700`: the runner's Codex home
-//! `codex/` and, in
+//! directory of `runnerStatePath`, mode `0700`: the members' homes under
+//! `codex-logins/` and, in
 //! `assignments/<assignment id>/`, mode `0700`, the grant tokens of each
 //! assignment the runner holds, `github.token`, `gitlab.token` and
 //! `linear.token`, and, for any other provider Cloud lists,
@@ -28,7 +28,8 @@ use crate::enrollment::{
 
 /// The directory's name in the directory of `runnerStatePath`.
 pub(crate) const DIRECTORY: &str = ".runner-agent-login";
-const CODEX_HOME: &str = "codex";
+const LEGACY_CODEX_HOME: &str = "codex";
+const CODEX_LOGINS: &str = "codex-logins";
 const LEGACY_CLAUDE_CODE_TOKEN: &str = "claude-code.token";
 pub(super) const LEGACY_CLAUDE_CODE_TEMPORARY_PREFIX: &str = ".useful-claude-code.token.tmp";
 const GITHUB_TOKEN: &str = "github.token";
@@ -86,10 +87,45 @@ impl LoginDirectory {
         write_file(path, bytes, temporary_prefix)
     }
 
-    /// The Codex home the runner keeps a `codex` agent login in and offers
-    /// as `CODEX_HOME`.
-    pub(crate) fn codex_home(&self) -> PathBuf {
-        self.0.join(CODEX_HOME)
+    pub(crate) fn legacy_codex_home(&self) -> PathBuf {
+        self.0.join(LEGACY_CODEX_HOME)
+    }
+
+    pub(crate) fn codex_logins(&self) -> PathBuf {
+        self.0.join(CODEX_LOGINS)
+    }
+
+    pub(crate) fn codex_home(&self, id: &str) -> Option<PathBuf> {
+        useful_support::valid_typed_id(id, "agl_").then(|| self.codex_logins().join(id))
+    }
+
+    pub(super) fn codex_home_ids(&self) -> impl Iterator<Item = String> {
+        let entries = if real_directory(self.path()) && real_directory(&self.codex_logins()) {
+            fs::read_dir(self.codex_logins()).ok()
+        } else {
+            None
+        };
+        entries.into_iter().flatten().filter_map(|entry| {
+            let id = entry.ok()?.file_name().into_string().ok()?;
+            useful_support::valid_typed_id(&id, "agl_").then_some(id)
+        })
+    }
+
+    pub(super) fn prepare_codex_logins(&self) -> io::Result<()> {
+        ensure_private_directory(self.path())?;
+        ensure_private_directory(&self.codex_logins())
+    }
+
+    pub(super) fn codex_view_root(&self) -> io::Result<useful_execution::StepViewRoot> {
+        use rustix::fs::{OFlags, open};
+        self.prepare_codex_logins()?;
+        let path = std::path::absolute(self.codex_logins())?;
+        let fd = open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        useful_execution::StepViewRoot::from_directory(path, &fs::File::from(fd))
     }
 
     /// Removes the Claude Code token a previous runner release may have left.

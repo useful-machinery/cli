@@ -68,6 +68,7 @@ struct ReleaseAcknowledgement {}
 struct CredentialAnswer {
     environment: Vec<(OsString, OsString)>,
     outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
+    secret_outcomes: BTreeMap<String, StepCredentialOutcome>,
     leases: Vec<StepCredentialLease>,
     identities: BTreeMap<IntegrationProvider, StepCredentialIdentity>,
     private_directories: Vec<OsString>,
@@ -111,6 +112,7 @@ impl StepCredentialResolver for SocketResolver {
         Ok(StepCredentialAnswer {
             environment: answer.environment.into_iter().collect(),
             outcomes: answer.outcomes,
+            secret_outcomes: answer.secret_outcomes,
             leases: answer.leases,
             identities: answer.identities,
             private_directories: answer
@@ -294,6 +296,7 @@ fn serve_connection(
             CredentialReply::Resolved(CredentialAnswer {
                 environment: answer.environment.into_iter().collect(),
                 outcomes: answer.outcomes,
+                secret_outcomes: answer.secret_outcomes,
                 leases: answer.leases,
                 identities: answer.identities,
                 private_directories: answer

@@ -20,19 +20,19 @@ use useful_execution::{
 
 use super::blocked::AdmittedMode;
 use super::cloud::{
-    AssignmentSignIn, AssignmentSignInAnswer, CredentialPick, CredentialPickKind,
-    CredentialPickReason, CredentialPickSource, CredentialReason, GrantTokenFailure,
-    GrantTokenRefusal, GrantTokenRejection, IssuedTokenSide, Issuer, MAXIMUM_CREDENTIAL_PICKS,
-    SecretFailure, SecretRefusal, TokenFailureOutcome,
+    AssignmentLogin, AssignmentLoginAnswer, AssignmentSignIn, AssignmentSignInAnswer,
+    CredentialPick, CredentialPickKind, CredentialPickReason, CredentialPickSource,
+    CredentialReason, GrantTokenFailure, GrantTokenRefusal, GrantTokenRejection, IssuedTokenSide,
+    Issuer, MAXIMUM_CREDENTIAL_PICKS, SecretFailure, SecretRefusal, TokenFailureOutcome,
 };
 use super::directory::LoginDirectory;
 use super::grant_token::{
     AssignmentGrantTokens, StepTokenMaterial, StepTokens, hold_ended, key_service,
 };
 use super::hold::LoginHold;
-use super::readiness::{HostDeclarationReadiness, LoginReadiness, UseOutcome};
-use super::setup::{AgentLoginSetup, latest_login_use};
-use super::{AddedLogin, ServiceEnvironment, agent_logins, recorded_readiness};
+use super::readiness::{HostDeclarationReadiness, ReadinessDocument, UseOutcome};
+use super::setup::latest_login_use;
+use super::{AddedLogin, recorded_readiness};
 use crate::control_protocol::AgentLoginProvider;
 
 const MAXIMUM_PICK_CHANGES: usize = 16;
@@ -173,7 +173,7 @@ struct NativeLogin {
     unmet: Option<StepCredentialOutcome>,
 }
 
-struct SignInLease {
+struct NativeLease {
     credential: StepCredentialLease,
     path: PathBuf,
 }
@@ -203,18 +203,6 @@ impl NativeLogin {
                 id: id.clone(),
                 generation: *generation,
             })
-    }
-
-    /// The runner's login for `requirement`'s coding agent, where its side and names
-    /// let the step receive one.
-    fn for_requirement<'a>(
-        logins: &'a [Self],
-        requirement: &StepCredentialRequirement,
-    ) -> Option<&'a Self> {
-        let (agent, variable) = native_agent(requirement.provider)?;
-        wants_native(requirement, variable)
-            .then(|| logins.iter().find(|login| login.login.provider == agent))
-            .flatten()
     }
 }
 
@@ -279,113 +267,101 @@ impl StepResolver {
         Ok(epoch)
     }
 
-    fn native_logins(&self, setup: &AgentLoginSetup) -> Vec<NativeLogin> {
-        let service = ServiceEnvironment::of(&self.process);
-        self.directory.as_ref().map_or_else(Vec::new, |directory| {
-            // Read pending uses first: a pass forgets a use only after writing it.
-            let noted = setup.noted_uses();
-            let document = recorded_readiness(directory);
-            let now = setup.now();
-            agent_logins(service.under(self.mode.credential_mode()), directory)
-                .into_iter()
-                .map(|login| {
-                    let recorded = document.as_ref().and_then(|doc| doc.login(login.provider));
-                    let installed = recorded
-                        .and_then(LoginReadiness::installation)
-                        .map(|install| (install.agent_login_id.clone(), install.generation));
-                    let unmet = recorded
-                        .and_then(|recorded| latest_login_use(recorded, &noted))
-                        .and_then(|last_use| match last_use.outcome {
-                            UseOutcome::Refused => {
-                                Some(StepCredentialOutcome::unmet(CredentialWaitReason::Refused))
-                            }
-                            UseOutcome::Exhausted
-                                if last_use.resets_at.is_none_or(|reset| reset > now) =>
-                            {
-                                Some(StepCredentialOutcome::Unmet {
-                                    reason: CredentialWaitReason::Exhausted,
-                                    resets_at: last_use.resets_at.and_then(|reset| {
-                                        u64::try_from(reset.unix_timestamp()).ok()
-                                    }),
-                                    no_member: false,
-                                })
-                            }
-                            UseOutcome::Accepted | UseOutcome::Exhausted => None,
-                        });
-                    NativeLogin {
-                        login,
-                        installed,
-                        unmet,
-                    }
-                })
-                .collect()
-        })
+    fn wants_codex_login(&self, requirement: &StepCredentialRequirement) -> bool {
+        self.mode != AdmittedMode::Host
+            && requirement.provider == IntegrationProvider::Codex
+            && wants_native(requirement, CODEX_LOGIN_VARIABLE)
     }
 
-    fn lease_native_logins(
+    fn lease_codex_login(
         &self,
         tokens: &StepTokens,
-        request: &StepCredentialRequest,
+        login: AssignmentLogin,
         epoch: u64,
-    ) -> io::Result<(Vec<NativeLogin>, Vec<StepCredentialLease>)> {
-        let requests_native = |agent| {
-            request.requirements.iter().any(|requirement| {
-                native_agent(requirement.provider).is_some_and(|(native, variable)| {
-                    native == agent && wants_native(requirement, variable)
-                })
-            })
+        retrying: bool,
+    ) -> io::Result<Option<(NativeLogin, Option<NativeLease>)>> {
+        let Some(directory) = &self.directory else {
+            return Ok(None);
         };
-        if !requests_native(AgentLoginProvider::Codex) {
-            return Ok((Vec::new(), Vec::new()));
-        }
+        let id = login.agent_login_id;
         let setup = tokens.setup.upgrade().ok_or_else(hold_ended)?;
-        // Read the installed files and generation while holding the same lock as replacement.
-        let mut holds = setup
-            .holds
-            .for_resolution(requests_native)
-            .ok_or_else(hold_ended)?;
+        let mut holds = setup.holds.for_login(&id).ok_or_else(hold_ended)?;
         tokens.ensure_active()?;
         if self.active_command_epoch()? != epoch {
             return Err(hold_ended());
         }
-        let logins = self.native_logins(&setup);
-        let mut pending = Vec::new();
-        for native in &logins {
-            let login = &native.login;
-            let Some((agent_login_id, generation)) = native.installed.as_ref().filter(|_| {
-                requests_native(login.provider)
-                    && native
-                        .unmet_outcome(request.retrying_credential_wait)
-                        .is_none()
-            }) else {
-                continue;
+        let noted = setup.noted_uses();
+        let document = ReadinessDocument::load(&super::readiness::readiness_path(directory.path()))
+            .ok()
+            .flatten();
+        let Some(entry) = document
+            .as_ref()
+            .and_then(|document| document.login_by_id(&id))
+        else {
+            return Ok(None);
+        };
+        let Some(installation) = entry
+            .installation()
+            .filter(|install| install.generation == login.generation)
+        else {
+            return Ok(None);
+        };
+        let Some(path) = super::codex::held_home(directory, installation) else {
+            return Ok(None);
+        };
+        let now = setup.now();
+        let unmet = latest_login_use(entry, &noted).and_then(|last_use| match last_use.outcome {
+            UseOutcome::Refused => {
+                Some(StepCredentialOutcome::unmet(CredentialWaitReason::Refused))
+            }
+            UseOutcome::Exhausted if last_use.resets_at.is_none_or(|reset| reset > now) => {
+                Some(StepCredentialOutcome::Unmet {
+                    reason: CredentialWaitReason::Exhausted,
+                    resets_at: last_use
+                        .resets_at
+                        .and_then(|reset| u64::try_from(reset.unix_timestamp()).ok()),
+                    no_member: false,
+                })
+            }
+            UseOutcome::Accepted | UseOutcome::Exhausted => None,
+        });
+        let provider = AgentLoginProvider::Codex;
+        let lease = if unmet.is_none() || retrying {
+            let lease = StepCredentialLease {
+                id: useful_support::generate_idempotency_key().map_err(io::Error::other)?,
+                variable: CODEX_LOGIN_VARIABLE.to_owned(),
             };
-            let id = useful_support::generate_idempotency_key().map_err(io::Error::other)?;
-            pending.push((
-                StepCredentialLease {
-                    id,
-                    variable: login.variable.to_owned(),
-                },
+            let held = holds.take_login(
+                &lease.id,
                 LoginHold {
                     assignment_id: tokens.assignment_id.clone(),
                     command_epoch: epoch,
-                    provider: login.provider,
-                    agent_login_id: agent_login_id.clone(),
-                    generation: *generation,
+                    provider,
+                    agent_login_id: id.clone(),
+                    generation: login.generation,
                 },
-            ));
-        }
-        if self.active_command_epoch()? != epoch {
-            return Err(hold_ended());
-        }
-        let leases = pending
-            .into_iter()
-            .map(|(lease, hold)| {
-                holds.entries.insert(lease.id.clone(), hold);
-                lease
+            );
+            if !held {
+                return Ok(None);
+            }
+            Some(NativeLease {
+                credential: lease,
+                path: path.clone(),
             })
-            .collect();
-        Ok((logins, leases))
+        } else {
+            None
+        };
+        Ok(Some((
+            NativeLogin {
+                login: AddedLogin {
+                    provider,
+                    added: (CODEX_LOGIN_VARIABLE.into(), path.into_os_string()),
+                },
+                installed: Some((id, login.generation)),
+                unmet,
+            },
+            lease,
+        )))
     }
 
     fn wants_sign_in(&self, requirement: &StepCredentialRequirement) -> bool {
@@ -400,7 +376,7 @@ impl StepResolver {
         sign_in: AssignmentSignIn,
         epoch: u64,
         retrying: bool,
-    ) -> io::Result<Option<(NativeLogin, Option<SignInLease>)>> {
+    ) -> io::Result<Option<(NativeLogin, Option<NativeLease>)>> {
         let setup = tokens.setup.upgrade().ok_or_else(hold_ended)?;
         let lease = StepCredentialLease {
             id: useful_support::generate_idempotency_key().map_err(io::Error::other)?,
@@ -422,14 +398,13 @@ impl StepResolver {
         Ok(setup
             .hold_sign_in(&lease.id, hold, retrying)
             .map(|selection| {
-                let lease = selection.unmet.is_none().then(|| SignInLease {
+                let lease = selection.unmet.is_none().then(|| NativeLease {
                     credential: lease,
                     path: selection.path.clone(),
                 });
                 let login = NativeLogin {
                     login: AddedLogin {
                         provider,
-                        variable: CLAUDE_CODE_LOGIN_VARIABLE,
                         added: (
                             CLAUDE_CODE_LOGIN_VARIABLE.into(),
                             selection.path.into_os_string(),
@@ -606,8 +581,8 @@ impl StepResolver {
                     Issuer::Grant(id) => CredentialPickSource::Credential {
                         credential_id: Some(id.clone()),
                     },
-                    Issuer::ConnectionAuthorization(id) => CredentialPickSource::OrgIntegration {
-                        authorization_id: id.clone(),
+                    Issuer::Installation(id) => CredentialPickSource::OrgIntegration {
+                        installation_id: id.clone(),
                     },
                     Issuer::IntegrationToken(id) => {
                         if key_service(provider).is_some() {
@@ -662,8 +637,13 @@ impl StepResolver {
         // An undeclared coding agent can only receive a Cloud sign-in.
         requirement.declared
             || (matches!(self.mode, AdmittedMode::Cloud(_))
-                && native_agent(requirement.provider)
-                    .is_none_or(|(_, variable)| wants_native(requirement, variable)))
+                && match requirement.provider {
+                    IntegrationProvider::Codex => wants_native(requirement, CODEX_LOGIN_VARIABLE),
+                    IntegrationProvider::ClaudeCode => {
+                        wants_native(requirement, CLAUDE_CODE_LOGIN_VARIABLE)
+                    }
+                    _ => true,
+                })
     }
 
     fn probe_candidate(
@@ -674,35 +654,36 @@ impl StepResolver {
         let tokens = self.tokens.upgrade().ok_or_else(hold_ended)?;
         tokens.ensure_active()?;
         let epoch = self.active_command_epoch()?;
-        let mut leased_sign_in = None;
-        let logins = if self.wants_sign_in(requirement) {
-            let Ok(sign_in) = tokens.ask_sign_in()? else {
-                return Ok(false);
-            };
-            if let AssignmentSignInAnswer::SignedIn(sign_in) = sign_in
-                && let Some((login, lease)) = self.lease_sign_in(&tokens, sign_in, epoch, false)?
-            {
-                if let Some(lease) = lease {
-                    self.release(lease.credential, None)?;
+        let leased = if self.wants_sign_in(requirement) {
+            match tokens.ask_sign_in()? {
+                Ok(AssignmentSignInAnswer::SignedIn(sign_in)) => {
+                    self.lease_sign_in(&tokens, sign_in, epoch, false)?
                 }
-                leased_sign_in = Some(login);
+                Ok(_) => None,
+                Err(_) => return Ok(false),
             }
-            Vec::new()
-        } else if requirement.provider == IntegrationProvider::Codex
-            && wants_native(requirement, CODEX_LOGIN_VARIABLE)
-        {
-            let setup = tokens.setup.upgrade().ok_or_else(hold_ended)?;
-            let _holds = setup
-                .holds
-                .for_resolution(|held| held == AgentLoginProvider::Codex)
-                .ok_or_else(hold_ended)?;
-            self.native_logins(&setup)
+        } else if self.wants_codex_login(requirement) {
+            match tokens.ask_login()? {
+                Ok(AssignmentLoginAnswer::Connected(login)) => {
+                    self.lease_codex_login(&tokens, login, epoch, false)?
+                }
+                Ok(_) => None,
+                Err(_) if requirement.declared => return Ok(false),
+                Err(_) => None,
+            }
         } else {
-            Vec::new()
+            None
         };
-        let native_login = leased_sign_in
+        let native_login = if let Some((login, lease)) = leased {
+            if let Some(lease) = lease {
+                self.release(lease.credential, None)?;
+            }
+            Some(login)
+        } else {
+            None
+        };
+        let native_login = native_login
             .as_ref()
-            .or_else(|| NativeLogin::for_requirement(&logins, requirement))
             .filter(|login| login.unmet_outcome(false).is_none());
         let declarations = self.declarations_for(requirement);
         let (pick, _, identity) = self.resolve_provider(
@@ -761,16 +742,6 @@ fn credential_is_repaired(
     }
 }
 
-fn native_agent(provider: IntegrationProvider) -> Option<(AgentLoginProvider, &'static str)> {
-    match provider {
-        IntegrationProvider::Codex => Some((AgentLoginProvider::Codex, CODEX_LOGIN_VARIABLE)),
-        IntegrationProvider::ClaudeCode => {
-            Some((AgentLoginProvider::ClaudeCode, CLAUDE_CODE_LOGIN_VARIABLE))
-        }
-        _ => None,
-    }
-}
-
 fn offers_name(requirement: &StepCredentialRequirement, name: &OsStr) -> bool {
     requirement
         .names
@@ -794,20 +765,39 @@ fn step_token_provider(requirement: &StepCredentialRequirement) -> Option<&'stat
 }
 
 fn secret_pick_failure(failure: SecretFailure) -> Option<GrantTokenFailure> {
-    let refusal = match failure {
-        SecretFailure::Refused(SecretRefusal::Unauthorized) => GrantTokenRefusal::Unauthorized,
-        SecretFailure::Refused(SecretRefusal::NoMember) => GrantTokenRefusal::NoMember,
-        SecretFailure::Refused(SecretRefusal::Revoked) => GrantTokenRefusal::Revoked,
-        SecretFailure::Refused(SecretRefusal::NeedsAttention) => GrantTokenRefusal::NeedsAttention,
-        SecretFailure::Refused(SecretRefusal::AssignmentNotCurrent) => {
-            GrantTokenRefusal::AssignmentNotCurrent
-        }
+    let SecretFailure::Refused { reason, .. } = failure else {
+        return None;
+    };
+    let refusal = match reason {
+        SecretRefusal::Unauthorized => GrantTokenRefusal::Unauthorized,
+        SecretRefusal::NoMember => GrantTokenRefusal::NoMember,
+        SecretRefusal::Revoked => GrantTokenRefusal::Revoked,
+        SecretRefusal::NeedsAttention => GrantTokenRefusal::NeedsAttention,
+        SecretRefusal::AssignmentNotCurrent => GrantTokenRefusal::AssignmentNotCurrent,
         // `unavailable` says Cloud cannot open its store, not that it refused the secret.
-        SecretFailure::Refused(SecretRefusal::Unavailable)
-        | SecretFailure::NoRoute
-        | SecretFailure::Cloud(_) => return None,
+        SecretRefusal::Unavailable => return None,
     };
     Some(GrantTokenFailure::Refused(refusal))
+}
+
+fn unmet_secret(failure: SecretFailure) -> Option<StepCredentialOutcome> {
+    let SecretFailure::Refused { reason, no_member } = failure else {
+        return None;
+    };
+    let reason = match reason {
+        SecretRefusal::Unauthorized | SecretRefusal::Revoked => CredentialWaitReason::Missing,
+        SecretRefusal::NeedsAttention => CredentialWaitReason::Expired,
+        SecretRefusal::NoMember
+        | SecretRefusal::AssignmentNotCurrent
+        | SecretRefusal::Unavailable => {
+            return None;
+        }
+    };
+    Some(StepCredentialOutcome::Unmet {
+        reason,
+        resets_at: None,
+        no_member,
+    })
 }
 
 /// The outcome of a requirement nothing met, using what Cloud answered the token or key request.
@@ -819,8 +809,8 @@ fn unfulfilled_credential(
 ) -> StepCredentialOutcome {
     let no_member = no_member || failure.is_some_and(GrantTokenFailure::no_member);
     let member_only = requirement.side == IntegrationAs::Member;
-    // The runner's login serves a run with no member too, so its wait stands. A wait names
-    // a side that can repair it, which for a member's requirement is the member alone.
+    // If Cloud selected a native login for the actor, that login's last use
+    // still determines its wait when an API key request also fails.
     if let Some(StepCredentialOutcome::Unmet {
         reason, resets_at, ..
     }) = native_unmet
@@ -938,41 +928,46 @@ impl StepCredentialResolver for StepResolver {
             .ok_or_else(super::grant_token::hold_ended)?;
         tokens.ensure_active()?;
         let epoch = self.active_command_epoch()?;
-        let (logins, leases) = self.lease_native_logins(&tokens, &request, epoch)?;
-        let mut answer = StepCredentialAnswer {
-            leases,
-            ..StepCredentialAnswer::default()
-        };
+        let mut answer = StepCredentialAnswer::default();
         // The provider whose pick put each of its names in the step's environment.
         let mut supplied_by = BTreeMap::new();
         let resolved = (|| {
             for requirement in &request.requirements {
                 let provider = requirement.provider;
-                let mut leased_sign_in = None;
                 let mut no_member = false;
-                if self.wants_sign_in(requirement) {
-                    match tokens.resolve_sign_in((&request.workflow_path, &request.step))? {
+                let step = (request.workflow_path.as_str(), request.step.as_str());
+                let retrying = request.retrying_credential_wait;
+                let leased = if self.wants_sign_in(requirement) {
+                    match tokens.resolve_sign_in(step)? {
                         AssignmentSignInAnswer::SignedIn(sign_in) => {
-                            if let Some((login, lease)) = self.lease_sign_in(
-                                &tokens,
-                                sign_in,
-                                epoch,
-                                request.retrying_credential_wait,
-                            )? {
-                                if let Some(lease) = lease {
-                                    answer.leases.push(lease.credential);
-                                    answer.private_directories.push(lease.path);
-                                }
-                                leased_sign_in = Some(login);
-                            }
+                            self.lease_sign_in(&tokens, sign_in, epoch, retrying)?
                         }
-                        AssignmentSignInAnswer::NoMember => no_member = true,
-                        AssignmentSignInAnswer::NotSignedIn => {}
+                        refusal => {
+                            no_member = matches!(refusal, AssignmentSignInAnswer::NoMember);
+                            None
+                        }
                     }
-                }
-                let native_login = leased_sign_in
-                    .as_ref()
-                    .or_else(|| NativeLogin::for_requirement(&logins, requirement));
+                } else if self.wants_codex_login(requirement) {
+                    match tokens.resolve_login(step, requirement.declared)? {
+                        AssignmentLoginAnswer::Connected(login) => {
+                            self.lease_codex_login(&tokens, login, epoch, retrying)?
+                        }
+                        refusal => {
+                            no_member = refusal == AssignmentLoginAnswer::NoMember;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let leased = leased.map(|(login, lease)| {
+                    if let Some(lease) = lease {
+                        answer.leases.push(lease.credential);
+                        answer.private_directories.push(lease.path);
+                    }
+                    login
+                });
+                let native_login = leased.as_ref();
                 // A refused or exhausted login gives way to the next credential the side
                 // allows, unless a retry asks for it.
                 let native_unmet = native_login
@@ -1073,6 +1068,18 @@ impl StepCredentialResolver for StepResolver {
                         replaced_integration: None,
                     })
                 };
+                // The step reads the key or its file partner, so either one fills it.
+                let filled = [key, &file_key]
+                    .iter()
+                    .any(|name| answer.environment.contains_key(OsStr::new(name)));
+                let outcome = if filled {
+                    Some(StepCredentialOutcome::Met)
+                } else {
+                    secret.failure.and_then(unmet_secret)
+                };
+                if let Some(outcome) = outcome {
+                    answer.secret_outcomes.insert(key.clone(), outcome);
+                }
                 if record_pick(
                     &mut history,
                     *side,
@@ -1084,6 +1091,14 @@ impl StepCredentialResolver for StepResolver {
                     tokens.picks.changed.notify_one();
                 }
             }
+            answer.private_directories.retain(|path| {
+                answer.leases.iter().any(|lease| {
+                    answer
+                        .environment
+                        .get(OsStr::new(&lease.variable))
+                        .is_some_and(|value| value == path.as_os_str())
+                })
+            });
             tokens.ensure_active()?;
             if self.active_command_epoch()? != epoch {
                 return Err(hold_ended());

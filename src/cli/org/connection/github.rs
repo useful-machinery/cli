@@ -5,13 +5,12 @@ mod output;
 mod setup;
 
 pub(in crate::cli) use output::{authority, installation_state, write_list_failure};
-pub(super) use setup::{Guidance, guide, show as show_setup_session};
+pub(super) use setup::{Guidance, show as show_setup_session};
 
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 
-use super::authorization::InForce;
 use super::linear::Options;
 use crate::cli::{CommandResult, CommonArgs, JsonOutputKind, PrincipalAuthenticationArgs};
 use crate::exit_code::ExitCode;
@@ -21,6 +20,7 @@ use useful_api::{
 };
 use useful_human_auth::Deployment;
 
+use super::Runs;
 use super::list::Record;
 use super::target::Resolved;
 
@@ -42,9 +42,10 @@ pub(super) fn connect(
     options: Options,
     organization: &str,
     installation: Option<&str>,
+    runs: Option<Runs>,
     (no_wait, timeout): (bool, Option<Duration>),
 ) -> CommandResult {
-    setup::guide(
+    setup::guide_with_runs(
         deployment,
         options,
         Guidance {
@@ -55,8 +56,8 @@ pub(super) fn connect(
             no_wait,
             timeout,
         },
+        runs,
     )
-    .map(|guided| guided.status)
 }
 
 /// Renews the binding `resolved` names through the guided setup for its own installation, which
@@ -67,6 +68,7 @@ pub(super) fn reconnect(
     options: Options,
     organization: &str,
     resolved: Resolved,
+    runs: Option<Runs>,
     (no_wait, timeout): (bool, Option<Duration>),
 ) -> CommandResult {
     let (installation, listed) = match resolved {
@@ -97,7 +99,7 @@ pub(super) fn reconnect(
             options.json,
         )?);
     }
-    setup::guide(
+    setup::guide_with_runs(
         deployment,
         options,
         Guidance {
@@ -108,8 +110,8 @@ pub(super) fn reconnect(
             no_wait,
             timeout,
         },
+        runs,
     )
-    .map(|guided| guided.status)
 }
 
 /// Disconnects the binding `id`, repeating the request once after an ambiguous transport
@@ -165,16 +167,9 @@ pub(super) fn show_binding(
     options: &super::list::Options,
     organization: &str,
     id: &str,
-    authorizations: Option<&InForce>,
 ) -> anyhow::Result<ExitCode> {
     match find_binding(deployment, options, organization, id)? {
-        Ok(installation) => show_installation(
-            deployment,
-            options,
-            organization,
-            installation,
-            authorizations,
-        ),
+        Ok(installation) => show_installation(deployment, options, organization, installation),
         Err(failure) => write_list_failure(
             deployment.fingerprint().api_url(),
             organization,
@@ -229,7 +224,6 @@ pub(super) fn show_installation(
     options: &super::list::Options,
     organization: &str,
     installation: GitHubInstallation,
-    authorizations: Option<&InForce>,
 ) -> anyhow::Result<ExitCode> {
     let api_url = deployment.fingerprint().api_url();
     let repositories = if matches!(installation.state, GitHubInstallationState::Active) {
@@ -259,7 +253,6 @@ pub(super) fn show_installation(
         organization,
         &installation,
         repositories.as_deref(),
-        authorizations,
         options.json,
     )
 }

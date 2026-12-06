@@ -38,10 +38,6 @@ pub(super) const GRANT_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-not-found";
 pub(super) const GRANT_RUNNER_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-runner-not-found";
-pub(super) const GRANT_ALREADY_AUTHORIZED: &str =
-    "https://api.usefulmachinery.com/problems/credential-already-authorized";
-pub(super) const GRANT_AUTHORIZATION_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/credential-authorization-not-found";
 pub(super) const GRANT_SESSION_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-session-not-found";
 pub(super) const GRANT_SESSION_CONFLICT: &str =

@@ -602,13 +602,12 @@ fn write_refusal_naming(
     Ok(report.class.exit_code())
 }
 
-/// Names acting as the GitHub App, when `alternative` is that, as a command an owner of the
-/// organization runs.
+/// Shows the organization owner's command to enable the GitHub App for member runs.
 fn write_alternative(output: &mut impl Write, alternative: Option<&str>) -> io::Result<()> {
     match alternative {
         Some(command) => writeln!(
             output,
-            "\nTo let your runs of a project act as the GitHub App instead, have an owner of its organization run:\n  {command}"
+            "\nAn organization owner can enable the GitHub App for member runs.\n  {command}"
         ),
         None => Ok(()),
     }

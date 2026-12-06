@@ -31,54 +31,6 @@ pub enum AcceptInvitationError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`authorize_organization_provider_credential_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeOrganizationProviderCredentialRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`authorize_organization_secret_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeOrganizationSecretRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`authorize_organization_token_credential_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeOrganizationTokenCredentialRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`cancel_organization_deletion`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -88,21 +40,6 @@ pub enum CancelOrganizationDeletionError {
     Status403(models::Problem),
     Status404(models::Problem),
     Status409(models::Problem),
-    Status500(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`create_integration_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum CreateIntegrationAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -242,18 +179,6 @@ pub enum LeaveOrganizationError {
     Status403(models::Problem),
     Status404(models::Problem),
     Status409(models::Problem),
-    Status500(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`list_integration_authorizations`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ListIntegrationAuthorizationsError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
 }
@@ -424,19 +349,6 @@ pub enum RequestOrganizationDeletionError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_integration_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeIntegrationAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`revoke_invitation`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -464,20 +376,6 @@ pub enum RevokeOrganizationProviderCredentialError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_organization_provider_credential_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeOrganizationProviderCredentialAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`revoke_organization_secret`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -492,38 +390,10 @@ pub enum RevokeOrganizationSecretError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_organization_secret_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeOrganizationSecretAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`revoke_organization_token_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RevokeOrganizationTokenCredentialError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`revoke_organization_token_credential_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeOrganizationTokenCredentialAuthorizationError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -663,228 +533,6 @@ pub fn accept_invitation(
     }
 }
 
-/// Authorizes one runner registration of the organization to use one of the organization's OAuth credentials, and answers 201 with the authorization. An OAuth credential is used on no runner until an owner authorizes that runner. Only an owner may authorize: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A credential that is unknown, revoked, a member's or another organization's is `credential-not-found`; a runner that is unknown, deleted or of another organization is `credential-runner-not-found`; a credential already authorized for the runner is `credential-already-authorized`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing credentialId and runnerId. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`; 409 `credential-already-authorized`; 503 `provider-unavailable`.
-pub fn authorize_organization_provider_credential_runner(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    credential_id: &str,
-    idempotency_key: &str,
-    authorize_organization_provider_credential_runner_request: models::AuthorizeOrganizationProviderCredentialRunnerRequest,
-) -> Result<
-    models::ProviderCredentialAuthorization,
-    Error<AuthorizeOrganizationProviderCredentialRunnerError>,
-> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_credential_id = credential_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_organization_provider_credential_runner_request =
-        authorize_organization_provider_credential_runner_request;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/provider-credentials/{credentialId}/authorizations",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder =
-        req_builder.json(&p_body_authorize_organization_provider_credential_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeOrganizationProviderCredentialRunnerError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Authorizes one runner registration of the organization to use one of the organization's secrets, and answers 201 with the authorization. A token is used on no runner until an owner authorizes that runner. Only an owner may authorize: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A token that is unknown, revoked, a member's or another organization's is `credential-not-found`; a runner that is unknown, deleted or of another organization is `credential-runner-not-found`; a token already authorized for the runner is `credential-already-authorized`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing secretId and runnerId. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`; 409 `credential-already-authorized`; 503 `provider-unavailable`.
-pub fn authorize_organization_secret_runner(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    secret_id: &str,
-    idempotency_key: &str,
-    authorize_secret_runner_request: models::AuthorizeSecretRunnerRequest,
-) -> Result<models::SecretAuthorization, Error<AuthorizeOrganizationSecretRunnerError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_secret_id = secret_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_secret_runner_request = authorize_secret_runner_request;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/secrets/{secretId}/authorizations",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        secretId = crate::generated::apis::urlencode(p_path_secret_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_authorize_secret_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::SecretAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::SecretAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeOrganizationSecretRunnerError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Authorizes one runner registration or pool of the organization to use one of the organization's token credentials, and answers 201 with the authorization. A pool authorization covers the runners in the pool at the time of use. Only an owner may authorize: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A token that is unknown, revoked, a member's or another organization's is `credential-not-found`; an unknown, deleted or foreign runner is `credential-runner-not-found`, and an unknown, deleted or foreign pool is `credential-runner-pool-not-found`. A token already authorized for the target is `credential-already-authorized`. A token whose provider the deployment no longer serves as a token service is refused `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing credentialId and the selected target. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`, `credential-runner-pool-not-found`; 409 `credential-already-authorized`; 503 `provider-unavailable`.
-pub fn authorize_organization_token_credential_runner(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    credential_id: &str,
-    idempotency_key: &str,
-    authorize_token_credential_runner_request: models::AuthorizeTokenCredentialRunnerRequest,
-) -> Result<
-    models::TokenCredentialAuthorization,
-    Error<AuthorizeOrganizationTokenCredentialRunnerError>,
-> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_credential_id = credential_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_token_credential_runner_request =
-        authorize_token_credential_runner_request;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/token-credentials/{credentialId}/authorizations",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_authorize_token_credential_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::TokenCredentialAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::TokenCredentialAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeOrganizationTokenCredentialRunnerError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
 /// Cancellation requires a current active human owner using the same linked identity, a different verified bearer fingerprint, and an issuer `iat` strictly later than the scheduling bearer's issuer `iat`, all before the deletion deadline.  Problem types: 403 `reauthentication-required`; 409 `lifecycle-transition-unavailable`.
 pub fn cancel_organization_deletion(
     configuration: &configuration::Configuration,
@@ -941,74 +589,6 @@ pub fn cancel_organization_deletion(
     } else {
         let content = resp.text()?;
         let entity: Option<CancelOrganizationDeletionError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Authorizes one runner or pool of the organization to use one of the organization's integrations at one provider, and answers 201 with the authorization. A pool authorization covers every runner currently in the pool, including runners that join after authorization. `runs` is `app` for app runs only, or `all` for runs by any actor. The default is `app`. Other values are 400. For a covered run, Cloud issues the runner an installation token for the active repositories pinned by the run's revision, or the source repository when none are pinned.  The answer's `scope` is what the provider grants the integration, read from the provider for this answer. It describes the integration's whole reach at the provider. If the provider cannot be read, the authorization is still made and returned with `scope` set to `unavailable`.  Only an active human who is an owner of the organization may authorize: another active member is answered 403 with nothing changed, and a caller who is not an active member is answered as any other read of the organization answers them, each before anything else about the request is judged. Then, in this order: a provider that is not eligible, today any but `github`, is `integration-authorization-provider-ineligible`; a runner that is unknown, deleted or another organization's is `integration-authorization-runner-not-found`; a pool that is unknown, deleted or another organization's is `integration-authorization-runner-pool-not-found`; an `integrationId` that names no integration of the organization at the provider is `integration-authorization-integration-not-found`; an integration that is not `active` is `integration-authorization-integration-inactive`; an `active` integration whose authority was never verified (`authorityVerifiedAt` null) is `integration-authorization-integration-unverified`; and where an authorization is already in force for the runner or pool and integration at this provider, whatever its `runs`, the request is `integration-authorization-already-authorized`. A body must name the provider and integration ID and exactly one of `runnerId` and `runnerPoolId`, or the response is 400. Every refusal changes nothing.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing the runner or pool ID, provider, integrationId and the resolved `runs`. An omitted `runs` and an explicit `app` have the same fingerprint. Exact replay returns the original created response with the authorization as it now is, its `scope` read again for the replay. Reusing the key for another request conflicts.  Problem types: 404 `integration-authorization-integration-not-found`, `integration-authorization-runner-not-found`, `integration-authorization-runner-pool-not-found`; 409 `integration-authorization-already-authorized`, `integration-authorization-integration-inactive`, `integration-authorization-integration-unverified`, `integration-authorization-provider-ineligible`.
-pub fn create_integration_authorization(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    idempotency_key: &str,
-    create_integration_authorization_request: models::CreateIntegrationAuthorizationRequest,
-) -> Result<models::IntegrationAuthorization, Error<CreateIntegrationAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_create_integration_authorization_request = create_integration_authorization_request;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/integration-authorizations",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_create_integration_authorization_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::IntegrationAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::IntegrationAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<CreateIntegrationAuthorizationError> =
-            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -1597,96 +1177,6 @@ pub fn leave_organization(
     }
 }
 
-/// Returns one page of the organization's integration authorizations in force, oldest first by creation time and opaque authorization ID, each with its ID, the organization's ID, its provider, the runner or pool it names, the integration's ID and account, the member who made the authorization and when, and its `scope`. Filter by `runnerId`, `runnerPoolId`, `provider` or `integrationId` for exact matches. A malformed filter value or a request naming the retired `projectId` filter is 400. The organization's audit history holds authorizations that have ended. The opaque cursor is for this operation only.  Each authorization's `scope` is what the provider grants its integration, read from the provider for this answer, once for each integration the page names. It describes the integration's whole reach at the provider. If the provider cannot be read, the page still returns with that `scope` set to `unavailable`.  Only an active human who is an owner of the organization is served: another active member is answered 403, and a caller who is not an active member is answered as any other read of the organization answers them.
-pub fn list_integration_authorizations(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    limit: Option<i32>,
-    cursor: Option<&str>,
-    runner_id: Option<&str>,
-    runner_pool_id: Option<&str>,
-    provider: Option<&str>,
-    integration_id: Option<&str>,
-) -> Result<models::IntegrationAuthorizationList, Error<ListIntegrationAuthorizationsError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_query_limit = limit;
-    let p_query_cursor = cursor;
-    let p_query_runner_id = runner_id;
-    let p_query_runner_pool_id = runner_pool_id;
-    let p_query_provider = provider;
-    let p_query_integration_id = integration_id;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/integration-authorizations",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
-    );
-    let mut req_builder = configuration.client.request(reqwest::Method::GET, &uri_str);
-
-    if let Some(ref param_value) = p_query_limit {
-        req_builder = req_builder.query(&[("limit", &param_value.to_string())]);
-    }
-    if let Some(ref param_value) = p_query_cursor {
-        req_builder = req_builder.query(&[("cursor", &param_value.to_string())]);
-    }
-    if let Some(ref param_value) = p_query_runner_id {
-        req_builder = req_builder.query(&[("runnerId", &param_value.to_string())]);
-    }
-    if let Some(ref param_value) = p_query_runner_pool_id {
-        req_builder = req_builder.query(&[("runnerPoolId", &param_value.to_string())]);
-    }
-    if let Some(ref param_value) = p_query_provider {
-        req_builder = req_builder.query(&[("provider", &param_value.to_string())]);
-    }
-    if let Some(ref param_value) = p_query_integration_id {
-        req_builder = req_builder.query(&[("integrationId", &param_value.to_string())]);
-    }
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::IntegrationAuthorizationList`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::IntegrationAuthorizationList`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<ListIntegrationAuthorizationsError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
 /// Returns the active organization's immutable audit history oldest first in the order its records were written, then by audit-record ID; a record written after an earlier page was read appears on a later page even when its occurredAt is earlier, so following cursors never skips one. The exact authenticator must belong to an active principal with an effective owner membership. Unknown actions and malformed records remain in page order as metadata-only details_unavailable items; warnings identify only the affected record and a closed reason. A record whose action, subject kind, subject ID prefix or any change field lies outside the requested `vocabulary` is listed the same way, with reason unknown_action, so a client is never sent a value it cannot decode; the stored records are the same whichever vocabulary is asked for. The cursor is opaque, scoped to this collection and independent of `vocabulary`. Missing, inactive, and inaccessible organizations share the common not-found representation.
 pub fn list_organization_audit_records(
     configuration: &configuration::Configuration,
@@ -2110,7 +1600,7 @@ pub fn list_organization_provider_credentials(
     }
 }
 
-/// Returns one page of the organization's unrevoked secrets to any active member of it, oldest first by creation time and opaque secret ID, each with its ID, key, side `org`, the organization's ID, version, the member who stored the current version and when, its creation time and its authorizations in force, each with its runner's ID and name and that runner's organization. No answer carries a token, and no member's own token is listed. A caller who is not an active member is answered as any other read of the organization answers them. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
+/// Returns one page of the organization's unrevoked secrets to any active member of it, oldest first by creation time and opaque secret ID, each with its ID, key, side `org`, the organization's ID, version, the member who stored the current version and when, its creation time. No answer carries a token, and no member's own token is listed. A caller who is not an active member is answered as any other read of the organization answers them. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
 pub fn list_organization_secrets(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2179,7 +1669,7 @@ pub fn list_organization_secrets(
     }
 }
 
-/// Returns one page of the organization's unrevoked token credentials to any active member of it, oldest first by creation time and opaque token ID, each with its ID, provider, side `org`, the organization's ID, version, the member who stored the current version and when, its creation time and its authorizations in force, each with its runner's ID and name and that runner's organization. No answer carries a token, and no member's own token is listed. A caller who is not an active member is answered as any other read of the organization answers them. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
+/// Returns one page of the organization's unrevoked token credentials to any active member of it, oldest first by creation time and opaque token ID, each with its ID, provider, side `org`, the organization's ID, version, the member who stored the current version and when, its creation time. No answer carries a token, and no member's own token is listed. A caller who is not an active member is answered as any other read of the organization answers them. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
 pub fn list_organization_token_credentials(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2550,55 +2040,6 @@ pub fn request_organization_deletion(
     }
 }
 
-/// Ends one of the organization's integration authorizations and answers 204; one already ended, whatever ended it, answers 204 too. The request accepts no body. Ending one asks no run to stop. The same runner or pool and integration may then be authorized again at the provider. An authorization that is unknown or another organization's is `integration-authorization-not-found`.  Only an active human who is an owner of the organization may end one: another active member is answered 403 with nothing changed, and a caller who is not an active member is answered as any other read of the organization answers them.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `integration-authorization-not-found`.
-pub fn revoke_integration_authorization(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeIntegrationAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/integration-authorizations/{authorizationId}",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeIntegrationAuthorizationError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
 /// An active owner, human or service, revokes one outstanding invitation of the organization. The request has no body.  Problem types: 409 `invitation-unavailable`.
 pub fn revoke_invitation(
     configuration: &configuration::Configuration,
@@ -2647,7 +2088,7 @@ pub fn revoke_invitation(
     }
 }
 
-/// An active owner revokes the organization's OAuth credential and receives 204. An already revoked credential also answers 204. Revoking erases the material in custody, ends all authorizations and revokes at the provider where supported, best effort. Another active member is answered 403; a caller who is not an active member is answered 404. The request accepts no body.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and the credential. Exact replay returns 204. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// An active owner revokes the organization's OAuth credential and receives 204. An already revoked credential also answers 204. Revoking erases the material in custody and attempts revocation at the provider where supported. Another active member is answered 403; a caller who is not an active member is answered 404. The request accepts no body.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and the credential. Exact replay returns 204. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_organization_provider_credential(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2696,59 +2137,7 @@ pub fn revoke_organization_provider_credential(
     }
 }
 
-/// Ends one authorization in force of one of the organization's OAuth credentials and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one serves every provider, whether or not the deployment's table still holds it, and asks no run to stop. Only an owner may end one: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. An authorization that is unknown or not on one of the organization's OAuth credentials is `credential-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing credentialId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_organization_provider_credential_authorization(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    credential_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeOrganizationProviderCredentialAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_credential_id = credential_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/provider-credentials/{credentialId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeOrganizationProviderCredentialAuthorizationError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Revokes one of the organization's secrets and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, every authorization of it ends and it is no longer listed; a token stored under the same key afterwards is a new record at version 1. Revoking a secret in Cloud does not end it at its service. Only an owner may revoke: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A token that is unknown, a member's or another organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing secretId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Revokes one of the organization's secrets and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, its issue ends and it is no longer listed. A token stored under the same key afterwards is a new record at version 1. Revoking a secret in Cloud does not end it at its service. Only an owner may revoke: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A token that is unknown, a member's or another organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing secretId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_organization_secret(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2796,59 +2185,7 @@ pub fn revoke_organization_secret(
     }
 }
 
-/// Ends one authorization in force of one of the organization's secrets and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one asks no run to stop. Only an owner may end one: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. An authorization that is unknown or not on one of the organization's tokens is `credential-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing secretId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_organization_secret_authorization(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    secret_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeOrganizationSecretAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_secret_id = secret_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/secrets/{secretId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        secretId = crate::generated::apis::urlencode(p_path_secret_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeOrganizationSecretAuthorizationError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Revokes one of the organization's token credentials and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, every authorization of it ends and it is no longer listed; a token stored for the same provider afterwards is a new record at version 1. Revoking serves every provider, whether or not the deployment's table still holds it, and does not end the token at its service. Only an owner may revoke: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A token that is unknown, a member's or another organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Revokes one of the organization's token credentials and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, its issue ends and it is no longer listed. A token stored for the same provider afterwards is a new record at version 1. Revoking serves every provider, whether or not the deployment's table still holds it, and does not end the token at its service. Only an owner may revoke: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. A token that is unknown, a member's or another organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_organization_token_credential(
     configuration: &configuration::Configuration,
     organization_ref: &str,
@@ -2888,58 +2225,6 @@ pub fn revoke_organization_token_credential(
     } else {
         let content = resp.text()?;
         let entity: Option<RevokeOrganizationTokenCredentialError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Ends one authorization in force of one of the organization's token credentials and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one serves every provider, whether or not the deployment's table still holds it, and asks no run to stop. Only an owner may end one: another active member is answered 403 and a caller who is not an active member as any other read of the organization answers them. An authorization that is unknown or not on one of the organization's tokens is `credential-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity, the organization and a semantic fingerprint containing credentialId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_organization_token_credential_authorization(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    credential_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeOrganizationTokenCredentialAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_credential_id = credential_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/token-credentials/{credentialId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeOrganizationTokenCredentialAuthorizationError> =
             serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,

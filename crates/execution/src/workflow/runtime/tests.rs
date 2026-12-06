@@ -8909,7 +8909,7 @@ fn a_credential_wait_does_not_stop_a_running_sibling() {
         Occurrence::CredentialWaitEntered {
             step: "waiting".to_owned(),
             action: waiting,
-            provider: IntegrationProvider::ClaudeCode,
+            subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
             reason: CredentialWaitReason::Exhausted,
             resets_at: Some(4_102_444_800),
             no_member: false,
@@ -8939,7 +8939,7 @@ fn a_credential_wait_does_not_stop_a_running_sibling() {
     assert!(matches!(
         wait.credential.as_deref(),
         Some(EnteredCredentialWait {
-            provider: IntegrationProvider::ClaudeCode,
+            subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
             failure: CredentialFailure {
                 reason: CredentialWaitReason::Exhausted,
                 resets_at: Some(4_102_444_800)

@@ -36,7 +36,7 @@ fn is_command(root: &clap::Command, path: &str, visible: bool) -> bool {
 fn the_migration_guide_names_only_gone_paths_and_visible_replacements() {
     let earlier = guide_rows("Earlier commands and their replacements");
     let hidden = guide_rows("Hidden earlier spellings");
-    assert_eq!((earlier.len(), hidden.len()), (190, 19));
+    assert_eq!((earlier.len(), hidden.len()), (188, 19));
 
     let paths: BTreeSet<String> = customer_command_paths().into_iter().collect();
     let root = Cli::command();

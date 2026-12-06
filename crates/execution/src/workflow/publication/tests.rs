@@ -2964,7 +2964,9 @@ fn a_credential_wait_names_a_failed_step_only_in_result_metadata() {
     use crate::workflow::agent::{CredentialFailure, CredentialFailureReason};
     use crate::workflow::document::{IntegrationProvider, WaitKind, WaitRunner};
     use crate::workflow::evidence::NonExecutionDetail;
-    use crate::workflow::runtime::{CredentialWaitOrigin, EnteredCredentialWait, EnteredWait};
+    use crate::workflow::runtime::{
+        CredentialWaitOrigin, CredentialWaitSubject, EnteredCredentialWait, EnteredWait,
+    };
 
     let fixture = PublicationFixture::new();
     let mut run = run_fixture(&fixture);
@@ -2980,7 +2982,7 @@ fn a_credential_wait_names_a_failed_step_only_in_result_metadata() {
             rule: None,
             interrupted: None,
             credential: Some(Box::new(EnteredCredentialWait {
-                provider: IntegrationProvider::ClaudeCode,
+                subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
                 failure: CredentialFailure {
                     reason: CredentialFailureReason::Refused,
                     resets_at: None,

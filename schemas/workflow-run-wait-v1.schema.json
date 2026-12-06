@@ -69,11 +69,13 @@
     "CredentialFacts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["provider", "reason", "repairers"],
+      "required": ["reason", "repairers"],
+      "oneOf": [{ "required": ["provider"] }, { "required": ["secret"] }],
       "properties": {
         "provider": {
           "enum": ["github", "gitlab.com", "linear", "claude_code", "codex", "mergify", "buildkite", "cloudflare"]
         },
+        "secret": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$" },
         "reason": {
           "enum": ["missing", "expired", "refused", "exhausted", "scope_missing", "unverified_authority"]
         },

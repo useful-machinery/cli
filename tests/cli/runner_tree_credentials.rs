@@ -34,6 +34,7 @@ const ROOT: &str = "workflow.yaml";
 const BEFORE: &str = "before.yaml";
 const AFTER: &str = "after.yaml";
 
+const LOGIN: &str = "/v1/runner/credentials/login";
 const STATUS: &str = "/v1/runner/credentials/status";
 const DELIVERY: &str = "/v1/runner/credentials/delivery";
 const ACCESS_TOKEN: &str = "/v1/runner/credentials/access-token";
@@ -47,7 +48,7 @@ const SIGN_IN: &str = "/v1/runner/credentials/sign-in";
 const RUN_ACTOR: &str = "/v1/runner/credentials/run-actor";
 
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-const AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 const MEMBER_AGENT_KEY: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abd";
 const ORG_AGENT_KEY: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abe";
 const BEDROCK_ID: &str = "hcd_01k0z6r1w8f4jy2m7q9v3x5abc";
@@ -82,6 +83,8 @@ struct Cloud(Arc<Mutex<CloudState>>);
 struct CloudState {
     requests: BTreeMap<String, Vec<Value>>,
     codex: Option<Codex>,
+    codex_login_answers: BTreeMap<String, Result<&'static str, &'static str>>,
+    extra_codex: BTreeMap<&'static str, u64>,
     sign_ins: Option<SignInCloud>,
     step_sign_ins: BTreeMap<String, StepSignIn>,
     run_actors: BTreeMap<String, bool>,
@@ -220,6 +223,7 @@ impl Cloud {
                 | PROVIDERS
                 | HOST_DECLARATIONS
                 | SOURCES
+                | LOGIN
                 | SIGN_IN
                 | RUN_ACTOR
         ) {
@@ -234,23 +238,40 @@ impl Cloud {
             .or_default()
             .push(body.clone());
         Some(match route {
+            LOGIN => match state
+                .codex_login_answers
+                .get(body["assignmentId"].as_str().unwrap())
+            {
+                Some(Ok(id)) => {
+                    ok(&json!({"schemaVersion": 1, "credentialId": id, "generation": 1}))
+                }
+                Some(Err(reason)) => credential_refusal(reason),
+                None => match state.codex {
+                    Some(Codex::Authorized(generation)) => ok(&json!({
+                        "schemaVersion": 1, "credentialId": AGENT_LOGIN_ID, "generation": generation
+                    })),
+                    _ => credential_refusal("not_connected"),
+                },
+            },
             STATUS => {
                 let credentials: Vec<_> = state.codex.iter()
                     .map(|codex| match *codex {
                         Codex::Authorized(generation) => authorized("codex", AGENT_LOGIN_ID, generation),
                         Codex::Revoked => json!({"provider": "codex", "credentialId": AGENT_LOGIN_ID, "state": "revoked"}),
                     })
+                    .chain(state.extra_codex.iter().map(|(&id, &generation)| authorized("codex", id, generation)))
                     .collect();
-                ok(&json!({"schemaVersion": 1, "credentials": credentials}))
+                ok(&json!({"schemaVersion": 2, "credentials": credentials}))
             }
             DELIVERY => {
                 let provider = body["provider"].as_str().unwrap();
-                let (id, generation, material) = match (provider, &state.codex) {
-                    ("codex", Some(Codex::Authorized(generation))) => {
-                        (AGENT_LOGIN_ID, *generation, codex_material(*generation))
-                    }
+                let id = body["credentialId"].as_str().unwrap();
+                let generation = match (provider, id, &state.codex) {
+                    ("codex", AGENT_LOGIN_ID, Some(Codex::Authorized(generation))) => *generation,
+                    ("codex", id, _) => state.extra_codex[id],
                     _ => panic!("unexpected native delivery: {body}"),
                 };
+                let material = codex_material(generation);
                 assert_eq!(body["generation"], generation);
                 ok(&json!({
                     "schemaVersion": 1,
@@ -262,17 +283,16 @@ impl Cloud {
                 }))
             }
             OAUTH_PROVIDERS => ok(&json!({"schemaVersion": 1, "providers": state.oauth_providers})),
-            // A coding agent's key is asked for by its key service over the secret route.
             SECRET => {
                 assert_eq!(body["schemaVersion"], 1, "{body}");
-                assert!(body.get("key").is_none(), "{body}");
                 let side = body["side"].as_str().unwrap();
                 assert!(matches!(side, "any" | "member" | "org"), "{body}");
-                match body["provider"].as_str().unwrap() {
-                    provider @ ("anthropic" | "openai") => {
+                match (body["key"].as_str(), body["provider"].as_str()) {
+                    (Some("DEPLOY_KEY"), None) => credential_refusal("unauthorized"),
+                    (None, Some(provider @ ("anthropic" | "openai"))) => {
                         coding_agent_key_answer(&state, provider, side)
                     }
-                    other => panic!("unexpected key service {other}: {body}"),
+                    _ => panic!("unexpected secret request: {body}"),
                 }
             }
             PROVIDERS => ok(&json!({"schemaVersion": 1, "providers": state.providers})),
@@ -302,7 +322,7 @@ impl Cloud {
                             generation,
                             refresh_after_seconds,
                         }),
-                    ) if issuer != AUTHORIZATION_ID || side != "member" => issued(
+                    ) if issuer != INSTALLATION_ID || side != "member" => issued(
                         "github",
                         issuer,
                         &github_token(generation),
@@ -482,6 +502,14 @@ fn grant() -> GithubReply {
 
 fn codex_material(generation: u64) -> String {
     json!({"auth_mode": "chatgpt", "tokens": {"access_token": format!("tree-codex-token-{generation}")}}).to_string()
+}
+
+fn credential_refusal(reason: &str) -> RunnerHttpReply {
+    source_response(
+        "409 Conflict",
+        json!({"schemaVersion": 1, "reason": reason}),
+    )
+    .into()
 }
 
 fn ok(body: &Value) -> RunnerHttpReply {
@@ -696,7 +724,9 @@ async fn assert_synced(session: &AssignmentSession) -> Value {
 fn auth_path(session: &AssignmentSession) -> PathBuf {
     session
         .state_directory()
-        .join(".runner-agent-login/codex/auth.json")
+        .join(".runner-agent-login/codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json")
 }
 
 fn make_gate(path: &Path) {
@@ -922,7 +952,7 @@ async fn cloud_waits_rather_than_use_service_values_and_unset_uses_them_as_fallb
 async fn cloud_uses_an_organization_github_token_and_reports_its_source() {
     let records = approval_tree(GITHUB_NAMES, false).await;
     let cloud = Cloud::with_github(GithubReply::Issued {
-        issuer: AUTHORIZATION_ID,
+        issuer: INSTALLATION_ID,
         generation: 1,
         refresh_after_seconds: 600,
     });
@@ -971,7 +1001,7 @@ async fn cloud_uses_an_organization_github_token_and_reports_its_source() {
             "picks": [{
                 "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 0, "step": null, "source": "org_integration",
-                "authorizationId": AUTHORIZATION_ID, "reason": null,
+                "installationId": INSTALLATION_ID, "reason": null,
             }],
         })
     );
@@ -1285,6 +1315,59 @@ const CLAUDE_VARIABLES: &[&str] = &[
     "AWS_BEARER_TOKEN_BEDROCK",
     "ANTHROPIC_FOUNDRY_API_KEY",
 ];
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_step_view_hides_another_actors_codex_home() {
+    const BEN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
+    let cloud = Cloud::default();
+    {
+        let mut state = cloud.0.lock().unwrap();
+        state.codex = Some(Codex::Authorized(1));
+        state.extra_codex.insert(BEN, 1);
+    }
+    let witnesses = Witnesses::new();
+    let mut workflow = observer(
+        "TREE_CREDENTIAL_BEFORE",
+        &["TREE_CREDENTIAL_AFTER", "CODEX_HOME"],
+        false,
+    );
+    workflow["name"] = "observeCodexIsolation".into();
+    workflow["requires"] = json!({"integrations": {"codex": {"as": "member"}}});
+    workflow["steps"]["observe"]["command"]["argv"][2] = json!(
+        r#"
+        set -eu
+        IFS= read -r ada < "$TREE_CREDENTIAL_AFTER"
+        test -f "$CODEX_HOME/auth.json"
+        test ! -e "$ada/auth.json"
+        printf '%s' "$CODEX_HOME" > "$TREE_CREDENTIAL_BEFORE"
+    "#
+    );
+    let recorded = records(&[(ROOT, workflow)]).await;
+    let mode = Some("cloud");
+    let mut session = connect(&recorded, &cloud, &witnesses, mode, &[]).await;
+    let root = session
+        .state_directory()
+        .join(".runner-agent-login/codex-logins");
+    let ada = root.join(AGENT_LOGIN_ID);
+    let ben = root.join(BEN);
+    fs::write(witnesses.path("after"), format!("{}\n", ada.display())).unwrap();
+    let offer = offer_in_mode(recorded.numbered_offer_without_source(ROOT, 100), mode);
+    cloud.0.lock().unwrap().codex_login_answers.insert(
+        offer["payload"]["assignmentId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        Ok(BEN),
+    );
+    session.start_numbered(&offer, 101).await;
+    session.finish_tree(&offer, "succeeded").await;
+    assert!(ada.join("auth.json").is_file());
+    assert_eq!(
+        fs::read_to_string(witnesses.path("before")).unwrap(),
+        ben.to_str().unwrap()
+    );
+}
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -2366,7 +2449,7 @@ async fn coding_agent_credentials_forwarded_openai_key_waits_for_the_declared_or
 async fn step_github_member_changes_to(member: GithubReply) {
     let org_generation = 9;
     let cloud = Cloud::with_github(GithubReply::Issued {
-        issuer: AUTHORIZATION_ID,
+        issuer: INSTALLATION_ID,
         generation: org_generation,
         refresh_after_seconds: 600,
     });
@@ -2521,7 +2604,7 @@ async fn an_unanswered_step_keeps_its_held_token() {
     let expected_pick = json!({
         "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
         "ordinal": 0, "step": null, "source": "org_integration", "reason": null,
-        "authorizationId": AUTHORIZATION_ID,
+        "installationId": INSTALLATION_ID,
     });
     let report = wait_for_picks(&cloud, &offer, 1).await;
     assert_eq!(report["picks"], json!([expected_pick]));
@@ -2534,7 +2617,7 @@ async fn an_unanswered_step_keeps_its_held_token() {
 }
 
 #[tokio::test]
-async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery() {
+async fn codex_steps_resolve_the_members_login_or_the_service_home_without_redelivery() {
     let mut root = approval_root(&[], true);
     root["requires"]["integrations"] = json!({"codex": {}});
     let any = observer("TREE_CREDENTIAL_BEFORE", &[], false);
@@ -2560,11 +2643,13 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
             .offer_and_prepare(&offer, time::Duration::minutes(15))
             .await;
         session.expect(&offer, "assignment_accepted").await;
+        cloud.codex(1);
+        assert_synced(&session).await;
         let auth = auth_path(&session);
         let runner_home = auth.parent().unwrap();
-        fs::create_dir_all(runner_home).unwrap();
-        fs::write(&auth, codex_material(1)).unwrap();
         let status_requests = cloud.requests(STATUS);
+        let deliveries = cloud.requests(DELIVERY);
+        assert_eq!(deliveries.len(), 1);
 
         session.authorize_start(&offer, 2).await;
         let wait = wait_for_approval(&mut session, &offer).await;
@@ -2584,7 +2669,7 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
             );
             assert!(!witnesses.path("after").exists());
             assert_eq!(fs::read_to_string(auth).unwrap(), codex_material(1));
-            assert!(cloud.requests(DELIVERY).is_empty());
+            assert_eq!(cloud.requests(DELIVERY), deliveries);
             continue;
         }
         wait_for_credential_step(&witnesses).await;
@@ -2592,7 +2677,7 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
         assert_eq!(after["CODEX_HOME"], "/host/codex");
         assert_eq!(fs::read_to_string(auth).unwrap(), codex_material(1));
         assert_eq!(cloud.requests(STATUS), status_requests);
-        assert!(cloud.requests(DELIVERY).is_empty());
+        assert_eq!(cloud.requests(DELIVERY), deliveries);
         // Only the org side asks for the organization's key; the sign-in serves `any`.
         assert!(cloud.requests(ACCESS_TOKEN).is_empty());
         let tokens = cloud.requests(SECRET);
@@ -2615,7 +2700,7 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
                 },
                 {
                     "workflowPath": BEFORE, "kind": "integration", "integration": "codex", "replacedIntegration": null, "requirement": "any",
-                    "ordinal": 0, "step": null, "source": "credential", "reason": null,
+                    "ordinal": 0, "step": null, "source": "credential", "credentialId": AGENT_LOGIN_ID, "reason": null,
                 }
             ])
         );
@@ -2626,7 +2711,7 @@ async fn codex_steps_resolve_the_runner_or_service_home_without_cloud_delivery()
 
 fn installation(generation: u64, refresh_after_seconds: u64) -> GithubReply {
     GithubReply::Issued {
-        issuer: AUTHORIZATION_ID,
+        issuer: INSTALLATION_ID,
         generation,
         refresh_after_seconds,
     }
@@ -2689,7 +2774,7 @@ async fn the_installation_file_refreshes_and_revokes_independently_after_promoti
             {
                 "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
                 "ordinal": 0, "step": null, "source": "org_integration",
-                "authorizationId": AUTHORIZATION_ID, "reason": null,
+                "installationId": INSTALLATION_ID, "reason": null,
             },
             {
                 "workflowPath": BEFORE, "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
@@ -2873,6 +2958,35 @@ async fn cloud_waits_before_the_step_for_a_revoked_required_github() {
         "{wait}"
     );
     assert_eq!(cloud.requests(ACCESS_TOKEN)[0]["provider"], "github");
+}
+
+#[tokio::test]
+async fn cloud_waits_before_the_step_for_a_missing_required_secret() {
+    // SC-SECRET-9
+    let records = observed_tree(&[], |root| {
+        root["requires"]["secrets"] = json!({"DEPLOY_KEY": {"as": "org"}});
+    })
+    .await;
+    let cloud = Cloud::default();
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    let frame = session
+        .until("the assignment's credential wait or completion", |frame| {
+            frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+                && (frame["type"] == "execution_finished"
+                    || (frame["type"] == "tree_progress"
+                        && frame["payload"]["wait"]["kind"] == "credential"))
+        })
+        .await;
+    assert_eq!(frame["type"], "tree_progress", "{frame}");
+    assert_eq!(
+        frame["payload"]["wait"]["credential"],
+        json!({"secret": "DEPLOY_KEY", "reason": "missing", "repairers": ["org"]}),
+        "{frame}"
+    );
+    assert!(!witnesses.path("before").exists(), "{frame}");
 }
 
 #[tokio::test]
@@ -3163,7 +3277,7 @@ async fn ending_one_held_run_removes_only_its_step_token_file() {
     })
     .await;
     let organization = |generation| GithubReply::Issued {
-        issuer: AUTHORIZATION_ID,
+        issuer: INSTALLATION_ID,
         generation,
         refresh_after_seconds: 600,
     };

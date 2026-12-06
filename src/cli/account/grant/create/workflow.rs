@@ -41,8 +41,7 @@ pub(super) enum State {
     /// Passed over as held.
     Held,
     /// Passed over without a sign-in, since the host of the runner `--runner` names supplies it:
-    /// the runner last reported its host's own sign-in on an authorization of a grant of the
-    /// member's.
+    /// the runner last reported its host's own sign-in on the member's login bound to it.
     Host,
     /// Passed over because an API key or a declaration serves it on the named runner.
     Served,
@@ -133,7 +132,7 @@ fn write_human_plan_to(
         if let Some(command) = entry.alternative() {
             writeln!(
                 output,
-                "  or act as the GitHub App, run by an owner: {command}"
+                "  an organization owner can enable the GitHub App for member runs with {command}"
             )?;
         }
     }

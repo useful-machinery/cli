@@ -374,6 +374,10 @@ fn connect_github_waits_for_the_proof_and_completes_the_installation_it_can() {
             documents[1]["installation"]["providerInstallationId"],
             "717"
         );
+        assert_eq!(
+            documents[1]["installation"]["credential"]["audience"],
+            "all_runs"
+        );
         // The authorization URL is opened where this machine has a browser, and only there.
         if opens_browser {
             assert_eq!(opener.opened(1), [format!("1 {}", authorization_url())]);
@@ -797,6 +801,92 @@ pub(super) fn installation_list(installation: serde_json::Value) -> Vec<u8> {
     json_http_response("200 OK", serde_json::json!({"items": [installation]}))
 }
 
+fn assert_audience_update(requests: &[String], audience: &str) {
+    let lines = request_lines(requests);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|request| request.starts_with("PATCH "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lines.last_chunk::<2>().unwrap(),
+        &[
+            complete_setup(),
+            format!(
+                "PATCH /api/v1/organizations/{ORGANIZATION}/github/installations/{INSTALLATION} HTTP/1.1"
+            ),
+        ]
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(request_body(requests.last().unwrap())).unwrap(),
+        serde_json::json!({"audience": audience})
+    );
+}
+
+#[test]
+fn connect_github_sets_audience_after_setup() {
+    let mut bound = installation_body("active");
+    bound["credential"]["audience"] = "app_runs".into();
+    let (server, _directory, credential_path) = prepared_github(vec![
+        held_installation(false),
+        setup_begun(),
+        read(setup_read(
+            "pending",
+            verified(&[("713", true)], requests_on(&[])),
+        )),
+        json_http_response("200 OK", bound),
+        json_http_response("200 OK", installation_body("active")),
+    ]);
+    let output = run_with_env(
+        &org_connection(&["connect", "github", "--runs", "all", "--json"]),
+        &headless(&server.api_url, &credential_path),
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let documents = documents(&output);
+    assert_eq!(documents.len(), 2, "{documents:?}");
+    assert_eq!(documents[1]["outcome"], "completed");
+    assert_eq!(documents[1]["installation"]["id"], INSTALLATION);
+    assert_eq!(
+        documents[1]["installation"]["credential"]["audience"],
+        "all_runs"
+    );
+    assert_audience_update(&server.finish(), "all_runs");
+}
+
+#[test]
+fn reconnect_github_sets_audience_after_setup() {
+    let mut updated = installation_body("active");
+    updated["credential"]["audience"] = "app_runs".into();
+    let (server, _directory, credential_path) = prepared_github(vec![
+        held_installation(true),
+        held_installation(true),
+        setup_begun(),
+        read(setup_read(
+            "pending",
+            verified(&[("713", true)], requests_on(&[])),
+        )),
+        bound("713"),
+        json_http_response("200 OK", updated),
+    ]);
+    let output = run_with_env(
+        &org_connection(&["reconnect", "github", "--runs", "app", "--json"]),
+        &headless(&server.api_url, &credential_path),
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let documents = documents(&output);
+    assert_eq!(documents.len(), 2, "{documents:?}");
+    assert_eq!(documents[1]["outcome"], "completed");
+    assert_eq!(
+        documents[1]["installation"]["credential"]["audience"],
+        "app_runs"
+    );
+    assert_audience_update(&server.finish(), "app_runs");
+}
+
 #[test]
 fn reconnect_of_a_disconnected_binding_completes_a_session_for_its_own_installation() {
     let setup_url =
@@ -974,7 +1064,6 @@ fn installation_and_repository_lists_expose_current_provider_state() {
                 "future": "installation-list-sentinel"
             }),
         ),
-        super::connection::no_authorizations(),
         json_http_response(
             "200 OK",
             serde_json::json!({
@@ -1074,11 +1163,7 @@ fn installation_and_repository_lists_expose_current_provider_state() {
             "GET /api/v1/organizations/acme-research/github/installations HTTP/1.1\r\n"
         )
     );
-    // The installations' authorizations in force are read after them.
-    assert!(requests[1].starts_with(
-        "GET /api/v1/organizations/acme-research/integration-authorizations?limit=200 HTTP/1.1\r\n"
-    ));
-    assert!(requests[2].starts_with(&format!(
+    assert!(requests[1].starts_with(&format!(
         "GET /api/v1/organizations/acme-research/github/installations/{INSTALLATION}/repositories HTTP/1.1\r\n"
     )));
 }
@@ -1490,7 +1575,6 @@ fn show_of_an_active_binding_reads_it_from_the_list_and_then_its_repositories() 
     let mut other = installation_body("revoked");
     other["id"] = serde_json::Value::String("ghi_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned());
     let (server, _directory, credential_path) = prepared_github(vec![
-        super::connection::no_authorizations(),
         json_http_response(
             "200 OK",
             serde_json::json!({"items": [other, installation_body("active")]}),
@@ -1520,28 +1604,25 @@ fn show_of_an_active_binding_reads_it_from_the_list_and_then_its_repositories() 
     assert_eq!(document["installation"]["state"], "active");
     assert_eq!(document["items"][0]["fullName"], "acme/widgets");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("omitted"));
-    assert_eq!(document["authorizations"], serde_json::json!([]));
+    assert!(document.get("authorizations").is_none(), "{document}");
     let requests = server.finish();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2);
     assert!(
-        requests[1].starts_with(
+        requests[0].starts_with(
             "GET /api/v1/organizations/acme-research/github/installations HTTP/1.1\r\n"
         )
     );
-    assert!(requests[2].starts_with(&format!(
+    assert!(requests[1].starts_with(&format!(
         "GET /api/v1/organizations/acme-research/github/installations/{INSTALLATION}/repositories HTTP/1.1\r\n"
     )));
 }
 
 #[test]
 fn show_of_a_disconnected_binding_reads_no_repositories() {
-    let (server, _directory, credential_path) = prepared_github(vec![
-        super::connection::no_authorizations(),
-        json_http_response(
-            "200 OK",
-            serde_json::json!({"items": [installation_body("disconnected")]}),
-        ),
-    ]);
+    let (server, _directory, credential_path) = prepared_github(vec![json_http_response(
+        "200 OK",
+        serde_json::json!({"items": [installation_body("disconnected")]}),
+    )]);
 
     let output = show_installation(&server, &credential_path);
 
@@ -1550,22 +1631,22 @@ fn show_of_a_disconnected_binding_reads_no_repositories() {
     assert_eq!(document["outcome"], "shown");
     assert_eq!(document["installation"]["state"], "disconnected");
     assert!(document.get("items").is_none(), "{document}");
-    assert_eq!(server.finish().len(), 2);
+    assert_eq!(server.finish().len(), 1);
 }
 
 #[test]
 fn show_of_a_binding_the_list_does_not_hold_is_not_found() {
-    let (server, _directory, credential_path) = prepared_github(vec![
-        super::connection::no_authorizations(),
-        json_http_response("200 OK", serde_json::json!({"items": []})),
-    ]);
+    let (server, _directory, credential_path) = prepared_github(vec![json_http_response(
+        "200 OK",
+        serde_json::json!({"items": []}),
+    )]);
 
     let output = show_installation(&server, &credential_path);
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["outcome"], "not_found");
-    assert_eq!(server.finish().len(), 2);
+    assert_eq!(server.finish().len(), 1);
 }
 
 #[test]
@@ -1625,13 +1706,8 @@ fn installations_show_when_their_authority_was_verified() {
             serde_json::json!({"installation": unverified_installation_body(), "items": []}),
         )
     };
-    let (server, _directory, credential_path) = prepared_github(vec![
-        list(),
-        super::connection::no_authorizations(),
-        super::connection::no_authorizations(),
-        list(),
-        repositories(),
-    ]);
+    let (server, _directory, credential_path) =
+        prepared_github(vec![list(), list(), repositories()]);
     let environment = deployment_environment(&server.api_url, &credential_path);
     let list_args = [
         "org",
@@ -1685,7 +1761,7 @@ fn installations_show_when_their_authority_was_verified() {
                 && line.contains("unverified_authority")),
         "{shown}"
     );
-    assert_eq!(server.finish().len(), 5);
+    assert_eq!(server.finish().len(), 3);
 }
 
 fn show_setup_args(json: bool) -> Vec<&'static str> {

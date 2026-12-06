@@ -31,7 +31,6 @@ pub(in crate::cli) enum Source {
 pub(in crate::cli) enum Provision {
     Usable(Source),
     NeedsAttention(Source),
-    Unauthorized(Key),
 }
 
 /// Reads the member's keys, the organization's keys and, when needed, its host declarations.
@@ -78,8 +77,8 @@ fn organization_records<T>(
 }
 
 impl RunnerSupply {
-    /// The best answer for this kind. Prefer something usable, then something that can be
-    /// repaired, then a key to authorize. Within each state, preserve the runner's order.
+    /// Prefer a usable credential over one that needs attention. Within each state,
+    /// consider the member's keys, the organization's keys and its host declarations in order.
     pub(in crate::cli) fn on_runner(
         &self,
         kind: CredentialKind,
@@ -91,7 +90,7 @@ impl RunnerSupply {
             .iter()
             .chain(&self.organization_keys)
             .filter(|token| token.name.as_str() == service)
-            .filter_map(|token| key_provision(token, service, runner));
+            .filter_map(|token| key_provision(token, service));
         let declarations = self
             .declarations
             .iter()
@@ -103,34 +102,19 @@ impl RunnerSupply {
             .min_by_key(|provision| match provision {
                 Provision::Usable(_) => 0,
                 Provision::NeedsAttention(_) => 1,
-                Provision::Unauthorized(_) => 2,
             })
     }
 }
 
-fn key_provision(
-    token: &IntegrationToken,
-    service: &'static str,
-    runner: &str,
-) -> Option<Provision> {
-    let key = Key {
+fn key_provision(token: &IntegrationToken, service: &'static str) -> Option<Provision> {
+    let source = Source::Key(Key {
         owner: token.owner,
         service,
-    };
-    let authorized = token.authorizations.iter().any(|authorization| {
-        authorization.runner_id.as_deref() == Some(runner)
-            || authorization
-                .runners
-                .as_deref()
-                .is_some_and(|runners| runners.iter().any(|member| member.runner_id == runner))
     });
-    match (token.state, authorized) {
-        (CredentialState::CredentialStateRevoked, _) => None,
-        (_, false) => Some(Provision::Unauthorized(key)),
-        (CredentialState::CredentialStateActive, true) => Some(Provision::Usable(Source::Key(key))),
-        (CredentialState::CredentialStateNeedsAttention, true) => {
-            Some(Provision::NeedsAttention(Source::Key(key)))
-        }
+    match token.state {
+        CredentialState::CredentialStateRevoked => None,
+        CredentialState::CredentialStateActive => Some(Provision::Usable(source)),
+        CredentialState::CredentialStateNeedsAttention => Some(Provision::NeedsAttention(source)),
     }
 }
 

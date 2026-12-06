@@ -636,7 +636,10 @@ fn write_claim(out: &mut impl Write, report: &Report, run: &Value) -> io::Result
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CredentialWait {
-    provider: IntegrationProvider,
+    #[serde(deserialize_with = "Option::deserialize")]
+    provider: Option<IntegrationProvider>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    secret: Option<String>,
     reason: CredentialWaitReason,
     repairers: Vec<CredentialRepairer>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -700,6 +703,7 @@ fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
     if wait["kind"] == "credential"
         && let Ok(CredentialWait {
             provider,
+            secret,
             reason,
             repairers,
             resets_at,
@@ -723,6 +727,7 @@ fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
             out,
             &CredentialFacts {
                 provider,
+                secret,
                 reason,
                 repairers,
                 resets_at,

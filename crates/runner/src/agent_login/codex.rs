@@ -2,18 +2,17 @@
 //! runner's own and offering that home to assignments outside host mode as
 //! `CODEX_HOME`. The service's own Codex home is never written.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
-use useful_execution::CODEX_LOGIN_VARIABLE;
 use zeroize::Zeroizing;
 
 use super::cloud::{Delivery, GrantAccessToken};
 use super::directory::{self, LoginDirectory};
 use super::readiness::Installation;
 use super::{FailureStage, InstallRefusal, ServiceEnvironment, login_file_present};
+use crate::enrollment::read_private_document;
 
 const AUTH_FILE: &str = "auth.json";
 const CONFIG_FILE: &str = "config.toml";
@@ -25,11 +24,22 @@ const AUTH_TEMPORARY_PREFIX: &str = ".useful-auth.json.tmp";
 const CONFIG_TEMPORARY_PREFIX: &str = ".useful-config.toml.tmp";
 /// The prefixes of the temporary files the runner writes its Codex home
 /// through.
-pub(crate) const TEMPORARY_PREFIXES: [&str; 2] = [AUTH_TEMPORARY_PREFIX, CONFIG_TEMPORARY_PREFIX];
+const GENERATION_FILE: &str = ".useful-generation";
+const GENERATION_TEMPORARY_PREFIX: &str = ".useful-generation.tmp";
+pub(crate) const TEMPORARY_PREFIXES: [&str; 3] = [
+    AUTH_TEMPORARY_PREFIX,
+    CONFIG_TEMPORARY_PREFIX,
+    GENERATION_TEMPORARY_PREFIX,
+];
+const LEGACY_MATERIAL_LIMIT: u64 = 32 * 1024;
 
 /// Where the runner keeps a Codex login: `auth.json` in its Codex home.
-pub(crate) fn auth_path(directory: &LoginDirectory) -> PathBuf {
-    directory.codex_home().join(AUTH_FILE)
+pub(crate) fn auth_path(directory: &LoginDirectory, id: &str) -> Option<PathBuf> {
+    Some(directory.codex_home(id)?.join(AUTH_FILE))
+}
+
+pub(super) fn legacy_auth_path(directory: &LoginDirectory) -> PathBuf {
+    directory.legacy_codex_home().join(AUTH_FILE)
 }
 
 /// Whether the service already has a Codex login of its own, which the
@@ -58,7 +68,12 @@ pub(crate) fn install_codex(
     delivery: &Delivery,
     now: OffsetDateTime,
 ) -> Result<Installation, InstallRefusal> {
-    let target = auth_path(directory);
+    let home = directory
+        .codex_home(&delivery.agent_login_id)
+        .ok_or_else(|| {
+            InstallRefusal::failed(FailureStage::Directory, &io::ErrorKind::InvalidInput.into())
+        })?;
+    let target = home.join(AUTH_FILE);
     if let Some(installation) = recorded
         && installation.installed_path == target
         && installation.agent_login_id == delivery.agent_login_id
@@ -66,21 +81,112 @@ pub(crate) fn install_codex(
     {
         return Err(InstallRefusal::StaleGeneration);
     }
-    let home = directory.codex_home();
-    directory::ensure_private_directory(directory.path())
-        .and_then(|()| directory::ensure_private_directory(&home))
-        .map_err(|error| InstallRefusal::failed(FailureStage::Directory, &error))?;
-    directory::write_file(&home.join(CONFIG_FILE), CONFIG, CONFIG_TEMPORARY_PREFIX)
-        .and_then(|()| {
-            directory::write_file(&target, delivery.material.as_bytes(), AUTH_TEMPORARY_PREFIX)
-        })
-        .map_err(|error| InstallRefusal::failed(FailureStage::Write, &error))?;
+    write_login(
+        directory,
+        &home,
+        delivery.material.as_bytes(),
+        delivery.generation,
+    )?;
     Ok(Installation {
         agent_login_id: delivery.agent_login_id.clone(),
         generation: delivery.generation,
         installed_at: now,
         installed_path: target,
     })
+}
+
+fn write_login(
+    directory: &LoginDirectory,
+    home: &Path,
+    material: &[u8],
+    generation: u64,
+) -> Result<(), InstallRefusal> {
+    directory
+        .prepare_codex_logins()
+        .and_then(|()| directory::ensure_private_directory(home))
+        .map_err(|error| InstallRefusal::failed(FailureStage::Directory, &error))?;
+    let marker = home.join(GENERATION_FILE);
+    // Invalidate the marker before replacing auth.json. If the runner stops in between,
+    // the old readiness record cannot vouch for the newly written material.
+    directory::remove_file(&marker)
+        .and_then(|()| {
+            directory::write_file(&home.join(CONFIG_FILE), CONFIG, CONFIG_TEMPORARY_PREFIX)
+        })
+        .and_then(|()| {
+            directory::write_file(&home.join(AUTH_FILE), material, AUTH_TEMPORARY_PREFIX)
+        })
+        .and_then(|()| {
+            directory::write_file(
+                &marker,
+                generation.to_string().as_bytes(),
+                GENERATION_TEMPORARY_PREFIX,
+            )
+        })
+        .map_err(|error| InstallRefusal::failed(FailureStage::Write, &error))
+}
+
+/// Copies the refreshed credential while the old record still vouches for it.
+/// Setup removes the original only after persisting the new readiness record.
+pub(super) fn migrate(
+    directory: &LoginDirectory,
+    mut installation: Installation,
+) -> io::Result<Option<Installation>> {
+    let legacy = legacy_auth_path(directory);
+    if installation.installed_path != legacy
+        || !directory::real_directory(directory.path())
+        || !directory::real_directory(&directory.legacy_codex_home())
+    {
+        return Ok(None);
+    }
+    let bytes = match read_private_document(&legacy, LEGACY_MATERIAL_LIMIT).map_err(io::Error::from)
+    {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let bytes = Zeroizing::new(bytes);
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
+        || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+    {
+        return Ok(None);
+    }
+    let home = directory
+        .codex_home(&installation.agent_login_id)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    write_login(directory, &home, &bytes, installation.generation).map_err(
+        |refusal| match refusal.failure().map(|failure| failure.cause) {
+            Some(super::FailureCause::Io(kind)) => io::Error::from(kind),
+            _ => io::ErrorKind::InvalidData.into(),
+        },
+    )?;
+    installation.installed_path = home.join(AUTH_FILE);
+    Ok(Some(installation))
+}
+
+pub(super) fn held_home(
+    directory: &LoginDirectory,
+    installation: &Installation,
+) -> Option<PathBuf> {
+    let home = directory.codex_home(&installation.agent_login_id)?;
+    let auth = home.join(AUTH_FILE);
+    if installation.installed_path != auth
+        || !directory::real_directory(directory.path())
+        || !directory::real_directory(&directory.codex_logins())
+        || !directory::real_directory(&home)
+        || !directory::holds_file(&auth)
+    {
+        return None;
+    }
+    let generation = read_private_document(&home.join(GENERATION_FILE), 20).ok()??;
+    (generation == installation.generation.to_string().as_bytes()).then_some(home)
 }
 
 /// Installs the key login in a home owned by the assignment holding the key.
@@ -93,25 +199,6 @@ pub(super) fn install_key_home(home: &Path, token: &GrantAccessToken) -> io::Res
     directory::ensure_private_directory(home)?;
     directory::write_file(&home.join(CONFIG_FILE), CONFIG, CONFIG_TEMPORARY_PREFIX)?;
     directory::write_file(&home.join(AUTH_FILE), &auth, AUTH_TEMPORARY_PREFIX)
-}
-
-/// `CODEX_HOME` naming the runner's Codex home, when the runner keeps a
-/// Codex login there and the service has no Codex login of its own. For an
-/// assignment admitted in `cloud` or with no mode, the supplied service
-/// environment provides nothing (`ServiceEnvironment::under`).
-pub(crate) fn offered_home(
-    service: &ServiceEnvironment,
-    directory: &LoginDirectory,
-) -> Option<(OsString, OsString)> {
-    if foreign_login(service) {
-        return None;
-    }
-    directory::holds_file(&auth_path(directory)).then(|| {
-        (
-            OsString::from(CODEX_LOGIN_VARIABLE),
-            directory.codex_home().into_os_string(),
-        )
-    })
 }
 
 #[cfg(test)]

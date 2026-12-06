@@ -15,8 +15,8 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// OrganizationProviderCredentialAudience : The organization runs that may use the OAuth credential.
-/// The organization runs that may use the OAuth credential.
+/// OrganizationProviderCredentialAudience : The organization runs that may use the credential.
+/// The organization runs that may use the credential.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum OrganizationProviderCredentialAudience {
     #[serde(rename = "app_runs")]

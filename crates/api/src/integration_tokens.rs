@@ -9,7 +9,6 @@
 use reqwest::StatusCode;
 use zeroize::Zeroize as _;
 
-use super::connection_authorizations::{CredentialAuthorizationTarget, valid_target};
 use super::generated::{apis, models};
 use super::member_grants::{
     MemberGrantApi, MemberGrantFailure, MemberGrantProvider, ORGANIZATION_PROBLEMS,
@@ -17,8 +16,6 @@ use super::member_grants::{
     valid_provider_id,
 };
 use super::resource::{ProblemRow, classify_problem_error, confirmed_delete, serialize_body};
-
-pub type IntegrationTokenAuthorization = models::TokenCredentialAuthorization;
 
 /// Which stored credential a record is: a token service's token or a secret. Each has its own
 /// routes, and one never answers for the other.
@@ -79,7 +76,6 @@ pub struct IntegrationToken {
     pub connected_at: String,
     pub created_at: String,
     pub expires_at: Option<String>,
-    pub authorizations: Vec<IntegrationTokenAuthorization>,
 }
 
 impl IntegrationToken {
@@ -105,7 +101,6 @@ impl From<models::TokenCredential> for IntegrationToken {
             connected_at: record.connected_at,
             created_at: record.created_at,
             expires_at: None,
-            authorizations: record.authorizations,
         }
     }
 }
@@ -126,27 +121,7 @@ impl From<models::Secret> for IntegrationToken {
             connected_at: record.connected_at,
             created_at: record.created_at,
             expires_at: record.expires_at,
-            authorizations: record
-                .authorizations
-                .into_iter()
-                .map(secret_authorization)
-                .collect(),
         }
-    }
-}
-
-fn secret_authorization(
-    authorization: models::SecretAuthorization,
-) -> IntegrationTokenAuthorization {
-    IntegrationTokenAuthorization {
-        id: authorization.id,
-        runner_id: Some(authorization.runner_id),
-        runner_name: Some(authorization.runner_name),
-        runner_pool_id: None,
-        runner_pool_name: None,
-        runners: None,
-        organization_id: authorization.organization_id,
-        created_at: authorization.created_at,
     }
 }
 
@@ -168,17 +143,8 @@ pub enum IntegrationTokenOwner<'a> {
 const TOKEN_INVALID: &str = "https://api.usefulmachinery.com/problems/credential-material-invalid";
 const TOKEN_EXISTS: &str = "https://api.usefulmachinery.com/problems/credential-exists";
 const TOKEN_NOT_FOUND: &str = "https://api.usefulmachinery.com/problems/credential-not-found";
-const TOKEN_RUNNER_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/credential-runner-not-found";
-const TOKEN_POOL_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/credential-runner-pool-not-found";
-const TOKEN_ALREADY_AUTHORIZED: &str =
-    "https://api.usefulmachinery.com/problems/credential-already-authorized";
-const TOKEN_AUTHORIZATION_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/credential-authorization-not-found";
-
 /// The problems only the integration-token routes answer.
-static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 7] = [
+static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 3] = [
     (
         StatusCode::BAD_REQUEST,
         TOKEN_INVALID,
@@ -193,26 +159,6 @@ static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 7] = [
         StatusCode::NOT_FOUND,
         TOKEN_NOT_FOUND,
         MemberGrantFailure::IntegrationTokenNotFound,
-    ),
-    (
-        StatusCode::NOT_FOUND,
-        TOKEN_RUNNER_NOT_FOUND,
-        MemberGrantFailure::IntegrationTokenRunnerNotFound,
-    ),
-    (
-        StatusCode::NOT_FOUND,
-        TOKEN_POOL_NOT_FOUND,
-        MemberGrantFailure::RunnerPoolNotFound,
-    ),
-    (
-        StatusCode::CONFLICT,
-        TOKEN_ALREADY_AUTHORIZED,
-        MemberGrantFailure::IntegrationTokenAlreadyAuthorized,
-    ),
-    (
-        StatusCode::NOT_FOUND,
-        TOKEN_AUTHORIZATION_NOT_FOUND,
-        MemberGrantFailure::IntegrationTokenAuthorizationNotFound,
     ),
 ];
 
@@ -447,64 +393,6 @@ impl MemberGrantApi {
         Ok(record)
     }
 
-    /// Authorizes one runner or pool for one of the owner's tokens.
-    pub fn authorize_integration_token(
-        &self,
-        owner: IntegrationTokenOwner<'_>,
-        kind: IntegrationTokenKind,
-        token_id: &str,
-        target: CredentialAuthorizationTarget<'_>,
-        key: &str,
-    ) -> Result<IntegrationTokenAuthorization, MemberGrantFailure> {
-        let (runner_id, runner_pool_id) = target.ids();
-        let body = serialize_body(&models::AuthorizeTokenCredentialRunnerRequest {
-            runner_id: runner_id.map(str::to_owned),
-            runner_pool_id: runner_pool_id.map(str::to_owned),
-        })?;
-        let authorization: IntegrationTokenAuthorization = self.post(
-            &self.integration_token_route(owner, kind, &[token_id, "authorizations"]),
-            key,
-            &body,
-            &[StatusCode::CREATED],
-            owner.problems(),
-        )?;
-        let organization = match owner {
-            IntegrationTokenOwner::Member => true,
-            IntegrationTokenOwner::Organization(_) => {
-                owner.names(Some(&authorization.organization_id))
-            }
-        };
-        if authorization.runner_id.as_deref() != runner_id
-            || authorization.runner_pool_id.as_deref() != runner_pool_id
-            || !organization
-            || !valid_authorization(&authorization)
-        {
-            return Err(invalid());
-        }
-        Ok(authorization)
-    }
-
-    /// Ends one authorization of one of the owner's tokens.
-    pub fn deauthorize_integration_token(
-        &self,
-        owner: IntegrationTokenOwner<'_>,
-        kind: IntegrationTokenKind,
-        token_id: &str,
-        authorization_id: &str,
-        key: &str,
-    ) -> Result<(), MemberGrantFailure> {
-        confirmed_delete(
-            &self.configuration,
-            &self.integration_token_route(
-                owner,
-                kind,
-                &[token_id, "authorizations", authorization_id],
-            ),
-            key,
-            owner.problems(),
-        )
-    }
-
     /// Revokes one of the owner's tokens.
     pub fn revoke_integration_token(
         &self,
@@ -574,7 +462,7 @@ fn secret_page(page: models::SecretList) -> IntegrationTokenList {
 }
 
 /// A record of `owner`: its ID, a token service's name or a secret's key, its owner and
-/// organization, a version from 1, who stored it and when, and its authorizations.
+/// organization, a version from 1, who stored it and when, and when it was created.
 fn valid_token(token: &IntegrationToken, owner: IntegrationTokenOwner<'_>) -> bool {
     useful_support::valid_typed_id(&token.id, "itk_")
         && match &token.name {
@@ -587,20 +475,6 @@ fn valid_token(token: &IntegrationToken, owner: IntegrationTokenOwner<'_>) -> bo
         && useful_support::valid_typed_id(&token.connected_by, "prn_")
         && !token.connected_at.is_empty()
         && !token.created_at.is_empty()
-        && token.authorizations.iter().all(valid_authorization)
-}
-
-fn valid_authorization(authorization: &IntegrationTokenAuthorization) -> bool {
-    useful_support::valid_typed_id(&authorization.id, "ita_")
-        && valid_target(
-            authorization.runner_id.as_deref(),
-            authorization.runner_name.as_deref(),
-            authorization.runner_pool_id.as_deref(),
-            authorization.runner_pool_name.as_deref(),
-            authorization.runners.as_deref(),
-        )
-        && useful_support::valid_typed_id(&authorization.organization_id, "org_")
-        && !authorization.created_at.is_empty()
 }
 
 #[cfg(test)]
@@ -620,8 +494,6 @@ mod tests {
     const ORG_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5abc";
     const OTHER_ORG_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5xyz";
     const TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
-    const AUTHORIZATION_ID: &str = "ita_01k0z6r1w8f4jy2m7q9v3x5abc";
-    const RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
 
     fn response(status: &str, content_type: Option<&str>, key: bool, body: &[u8]) -> Vec<u8> {
         let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
@@ -682,14 +554,7 @@ mod tests {
             "version": 1,
             "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
             "connectedAt": "2026-11-18T09:00:00Z",
-            "createdAt": "2026-11-18T09:00:00Z",
-            "authorizations": [{
-                "id": AUTHORIZATION_ID,
-                "runnerId": RUNNER_ID,
-                "runnerName": "build-host-1",
-                "organizationId": ORG_ID,
-                "createdAt": "2026-11-18T09:05:00Z"
-            }]
+            "createdAt": "2026-11-18T09:00:00Z"
         });
         if let IntegrationTokenOwner::Organization(_) = owner {
             record["owner"] = "organization".into();
@@ -1012,79 +877,13 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_token_authorization_requires_exactly_one_target() {
-        let owner = IntegrationTokenOwner::Member;
-        let token = record(owner, &serde_json::json!({}));
-        let mut both = token["authorizations"][0].clone();
-        both["runnerPoolId"] = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-        both["runnerPoolName"] = "builders".into();
-        both["runners"] = serde_json::json!([]);
-        let mut pool = both.clone();
-        pool.as_object_mut().unwrap().remove("runnerId");
-        pool.as_object_mut().unwrap().remove("runnerName");
-        let mut neither = token["authorizations"][0].clone();
-        neither.as_object_mut().unwrap().remove("runnerId");
-        neither.as_object_mut().unwrap().remove("runnerName");
-        for (authorization, valid) in [(both, false), (neither, false), (pool, true)] {
-            let mut token = token.clone();
-            token["authorizations"][0] = authorization;
-            let page = serde_json::json!({"items": [token]});
-            let (got, _) = exchange(json("200 OK", false, &page), |api| {
-                api.integration_tokens(owner, IntegrationTokenKind::Service, None, None)
-            });
-            if valid {
-                assert!(got.is_ok(), "{got:?}");
-            } else {
-                assert_eq!(
-                    got,
-                    Err(MemberGrantFailure::InvalidResponse {
-                        credential_rejected: false
-                    })
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn authorize_deauthorize_and_revoke_send_the_contracts_routes_each_under_its_key() {
+    fn revoke_sends_the_owners_route_and_key() {
         let no_content = || response("204 No Content", None, true, &[]);
         for (owner, kind) in OWNERS
             .into_iter()
             .flat_map(|owner| KINDS.map(|kind| (owner, kind)))
         {
             let tokens = route(owner, kind);
-            let authorization = record(owner, &serde_json::json!({}))["authorizations"][0].clone();
-            let (got, request) = exchange(json("201 Created", true, &authorization), |api| {
-                api.authorize_integration_token(
-                    owner,
-                    kind,
-                    TOKEN_ID,
-                    CredentialAuthorizationTarget::Runner(RUNNER_ID),
-                    KEY,
-                )
-            });
-            assert_eq!(got, Ok(serde_json::from_value(authorization).unwrap()));
-            assert!(
-                request.starts_with(&format!(
-                    "POST {tokens}/{TOKEN_ID}/authorizations HTTP/1.1\r\n"
-                )),
-                "{request}"
-            );
-            assert_eq!(header(&request, "idempotency-key"), Some(KEY));
-            assert_eq!(body(&request), serde_json::json!({"runnerId": RUNNER_ID}));
-
-            let (got, request) = exchange(no_content(), |api| {
-                api.deauthorize_integration_token(owner, kind, TOKEN_ID, AUTHORIZATION_ID, KEY)
-            });
-            assert_eq!(got, Ok(()));
-            assert!(
-                request.starts_with(&format!(
-                    "DELETE {tokens}/{TOKEN_ID}/authorizations/{AUTHORIZATION_ID} HTTP/1.1\r\n"
-                )),
-                "{request}"
-            );
-            assert_eq!(header(&request, "idempotency-key"), Some(KEY));
-
             let (got, request) = exchange(no_content(), |api| {
                 api.revoke_integration_token(owner, kind, TOKEN_ID, KEY)
             });
@@ -1095,26 +894,6 @@ mod tests {
             );
             assert_eq!(header(&request, "idempotency-key"), Some(KEY));
         }
-
-        // An authorization for another runner than the one asked for is not the answer.
-        let other = record(IntegrationTokenOwner::Member, &serde_json::json!({}))["authorizations"]
-            [0]
-        .clone();
-        let (got, _) = exchange(json("201 Created", true, &other), |api| {
-            api.authorize_integration_token(
-                IntegrationTokenOwner::Member,
-                IntegrationTokenKind::Service,
-                TOKEN_ID,
-                CredentialAuthorizationTarget::Runner("rnr_01k0z6r1w8f4jy2m7q9v3x5xyz"),
-                KEY,
-            )
-        });
-        assert_eq!(
-            got,
-            Err(MemberGrantFailure::InvalidResponse {
-                credential_rejected: false
-            })
-        );
     }
 
     #[test]
@@ -1135,29 +914,9 @@ mod tests {
                 ),
                 (409, "credential-exists", F::IntegrationTokenExists),
                 (404, "credential-not-found", F::IntegrationTokenNotFound),
-                (
-                    404,
-                    "credential-runner-not-found",
-                    F::IntegrationTokenRunnerNotFound,
-                ),
-                (
-                    409,
-                    "credential-already-authorized",
-                    F::IntegrationTokenAlreadyAuthorized,
-                ),
-                (
-                    404,
-                    "credential-authorization-not-found",
-                    F::IntegrationTokenAuthorizationNotFound,
-                ),
                 (503, "provider-unavailable", F::ProviderUnavailable),
                 (403, "forbidden", F::Forbidden),
                 (409, "idempotency-conflict", F::IdempotencyConflict),
-                (
-                    404,
-                    "credential-runner-pool-not-found",
-                    F::RunnerPoolNotFound,
-                ),
                 // Provider-only refusals are outside the token credential routes' contract.
                 (409, "credential-kind-mismatch", invalid.clone()),
                 (404, "credential-exists", invalid.clone()),

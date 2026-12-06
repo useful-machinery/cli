@@ -2884,12 +2884,15 @@ async fn prepare_step_view_roots(
             .finish(Outcome::Failure);
         return Err(ServiceError::StepIsolationProbe(error));
     }
-    let root = agent_login_setup.and_then(SetupDependencies::sign_in_view_root);
+    let roots = agent_login_setup.map_or_else(Vec::new, SetupDependencies::step_view_roots);
     recorder.record(
         "runner.step_isolation",
-        [KeyValue::new("um.step_isolation.enabled", root.is_some())],
+        [KeyValue::new(
+            "um.step_isolation.enabled",
+            !roots.is_empty(),
+        )],
     );
-    Ok(root.into_iter().collect())
+    Ok(roots)
 }
 
 fn record_untested_harnesses(recorder: &Recorder, config: &Config) {
@@ -6801,7 +6804,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(first_hello["payload"]["credentialRoutes"], 5);
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 6);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -6854,7 +6857,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(second_hello["payload"]["credentialRoutes"], 5);
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 6);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();
@@ -8549,7 +8552,9 @@ mod tests {
             fn auth_path(&self) -> PathBuf {
                 self.state
                     .path()
-                    .join(".runner-agent-login/codex/auth.json")
+                    .join(".runner-agent-login/codex-logins")
+                    .join(crate::service::FAKE_AGENT_LOGIN_ID)
+                    .join("auth.json")
             }
 
             fn installed_material(&self) -> Option<Vec<u8>> {

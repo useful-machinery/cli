@@ -8,12 +8,11 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use super::admission::{AdmittedWorkflow, CancellationOperation};
-use super::document::IntegrationProvider;
 use super::evidence::NodeFailureSource;
 use super::runtime::{
-    self, ActionId, CancellationRequest, ConditionOutput, Occurrence, OutputSet, RecoveryDecision,
-    RecoveryDecisionKind, RecoveryRoundNumber, Reduction, RequestedAction, RuntimeState,
-    TransitionEvent, WorkflowState,
+    self, ActionId, CancellationRequest, ConditionOutput, CredentialWaitSubject, Occurrence,
+    OutputSet, RecoveryDecision, RecoveryDecisionKind, RecoveryRoundNumber, Reduction,
+    RequestedAction, RuntimeState, TransitionEvent, WorkflowState,
 };
 use super::wait::CredentialWaitReason;
 
@@ -222,14 +221,23 @@ where
         Occurrence::CredentialWaitEntered {
             step,
             action,
-            provider,
+            subject,
             reason,
             resets_at,
             no_member,
         } => {
             digest.write_tag(12);
             write_step_action(&mut digest, step, *action);
-            digest.write_bytes(provider.as_str().as_bytes());
+            match subject {
+                CredentialWaitSubject::Provider(provider) => {
+                    digest.write_tag(0);
+                    digest.write_bytes(provider.as_str().as_bytes());
+                }
+                CredentialWaitSubject::Secret(key) => {
+                    digest.write_tag(1);
+                    digest.write_bytes(key.as_bytes());
+                }
+            }
             digest.write_debug(reason);
             digest.write_tag(u8::from(resets_at.is_some()));
             if let Some(resets_at) = resets_at {
@@ -430,7 +438,7 @@ where
     pub(crate) fn credential_wait_entered(
         step: String,
         action: ActionId,
-        provider: IntegrationProvider,
+        subject: CredentialWaitSubject,
         reason: CredentialWaitReason,
         resets_at: Option<u64>,
         no_member: bool,
@@ -438,7 +446,7 @@ where
         Self::new(Occurrence::CredentialWaitEntered {
             step,
             action,
-            provider,
+            subject,
             reason,
             resets_at,
             no_member,
@@ -566,14 +574,14 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
             Occurrence::CredentialWaitEntered {
                 step,
                 action,
-                provider,
+                subject,
                 reason,
                 resets_at,
                 no_member,
             } => Occurrence::CredentialWaitEntered {
                 step,
                 action,
-                provider,
+                subject,
                 reason,
                 resets_at,
                 no_member,

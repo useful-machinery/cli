@@ -145,7 +145,7 @@ fn serves_the_invalid_request_corpus_and_rejects_the_retired_sync_operation() {
 }
 
 fn fake_credentials_status() -> Vec<u8> {
-    source_response("200 OK", json!({"schemaVersion": 1, "credentials": []}))
+    source_response("200 OK", json!({"schemaVersion": 2, "credentials": []}))
 }
 
 fn valid_request_routes(request: &[u8]) -> RunnerHttpReply {

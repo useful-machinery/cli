@@ -15,17 +15,39 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// AuthorizeSecretRunnerRequest : The runner an owner authorizes to use one secret.
+/// CredentialRunnerRemoval : The last binding of a native credential to a runner that ended, with any stop requested of its run and the status of removing the login.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AuthorizeSecretRunnerRequest {
-    /// A runner registration of an organization the token may be authorized in.
+pub struct CredentialRunnerRemoval {
+    /// The runner registration the credential was bound to.
     #[serde(rename = "runnerId")]
     pub runner_id: String,
+    /// When the binding ended, by its own end or the credential's revocation.
+    #[serde(rename = "endedAt")]
+    pub ended_at: String,
+    #[serde(rename = "delivery", skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Box<models::CredentialDelivery>>,
+    #[serde(rename = "report", skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<models::CredentialReport>>,
+    #[serde(rename = "removal")]
+    pub removal: Box<models::CredentialRemoval>,
+    #[serde(rename = "stop", skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Box<models::CredentialStop>>,
 }
 
-impl AuthorizeSecretRunnerRequest {
-    /// The runner an owner authorizes to use one secret.
-    pub fn new(runner_id: String) -> AuthorizeSecretRunnerRequest {
-        AuthorizeSecretRunnerRequest { runner_id }
+impl CredentialRunnerRemoval {
+    /// The last binding of a native credential to a runner that ended, with any stop requested of its run and the status of removing the login.
+    pub fn new(
+        runner_id: String,
+        ended_at: String,
+        removal: models::CredentialRemoval,
+    ) -> CredentialRunnerRemoval {
+        CredentialRunnerRemoval {
+            runner_id,
+            ended_at,
+            delivery: None,
+            report: None,
+            removal: Box::new(removal),
+            stop: None,
+        }
     }
 }

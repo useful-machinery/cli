@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use futures_util::FutureExt as _;
 
 use super::*;
-use crate::agent_login::ProviderSource;
 use crate::agent_login::blocked::AdmittedMode;
 use crate::agent_login::check::LoginCheckOutcome;
 use crate::agent_login::cloud::{
@@ -118,7 +117,7 @@ impl Fixture {
     }
 
     fn auth_path(&self) -> PathBuf {
-        codex::auth_path(&self.directory())
+        codex::auth_path(&self.directory(), FAKE_AGENT_LOGIN_ID).unwrap()
     }
 
     /// The names under the service's own `HOME` and `CODEX_HOME`, which the
@@ -346,10 +345,7 @@ async fn setup_defers_a_held_codex_login_and_resolution_waits_for_its_replacemen
         let setup = Arc::clone(&fixture.setup);
         let path = fixture.readiness_path();
         move || {
-            let _hold = setup
-                .holds
-                .for_resolution(|provider| provider == codex)
-                .unwrap();
+            let _hold = setup.holds.for_login(FAKE_AGENT_LOGIN_ID).unwrap();
             let document = ReadinessDocument::load(&path).unwrap().unwrap();
             installed_generation(&document, codex)
         }
@@ -409,56 +405,70 @@ fn write_private(path: &Path, bytes: &[u8]) {
 }
 
 #[tokio::test]
-async fn setup_preserves_a_refreshed_codex_login_when_upgrading_readiness() {
+async fn setup_preserves_refreshed_legacy_material_across_a_retried_move() {
     let fixture = Fixture::new(fake_codex_authorized(3));
-    fixture.pass().await;
-    assert_eq!(fixture.cloud.deliveries(), 1);
-
-    let auth_path = fixture.auth_path();
-    let refreshed = b"{\"refreshed\":true}\n";
-    fs::write(&auth_path, refreshed).unwrap();
-    let path = readiness_path(&fixture.root.path().join("state/runner-state.json"));
-    let legacy = serde_json::json!({
-        "schemaVersion": 1,
+    let directory = fixture.directory();
+    let legacy = codex::legacy_auth_path(&directory);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let refreshed = br#"{"refreshed":true}"#;
+    write_private(&legacy, refreshed);
+    let path = fixture.readiness_path();
+    let record = serde_json::json!({
+        "schemaVersion": 3,
         "updatedAt": "2026-11-12T01:00:00Z",
+        "signIns": [],
         "providers": [{
             "provider": "codex",
-            "state": "ready",
-            "agentLoginId": FAKE_AGENT_LOGIN_ID,
+            "state": "delivered",
+            "credentialId": FAKE_AGENT_LOGIN_ID,
             "generation": 3,
-            "checkedAt": "2026-11-12T01:00:00Z",
             "installedAt": "2026-11-12T00:55:00Z",
-            "installedPath": auth_path,
+            "installedPath": legacy,
             "lastUse": "refused",
             "lastUseAt": "2026-11-12T00:58:00Z",
+        }, {
+            // The earlier release names what issued an organization's token this way.
+            "provider": "github",
+            "state": "delivered",
+            "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "generation": 1,
+            "expiresAt": "2026-11-12T02:00:00Z",
+            "checkedAt": "2026-11-12T01:00:00Z",
+            "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abc",
+            "source": "org_integration",
         }],
     });
-    write_private(&path, &serde_json::to_vec(&legacy).unwrap());
+    write_private(&path, &serde_json::to_vec(&record).unwrap());
+
+    // An interruption after the durable copy can retry using the old record.
+    let earlier = ReadinessDocument::legacy_codex(&path).unwrap().unwrap();
+    codex::migrate(&directory, earlier.installation().unwrap().clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(ReadinessDocument::load(&path), Err(ReadinessError::Invalid));
 
     let document = fixture.pass().await;
+    assert!(!legacy.exists());
+    assert_eq!(fixture.cloud.deliveries(), 0);
+    assert_eq!(fs::read(fixture.auth_path()).unwrap(), refreshed);
+    let preserved = document.login_by_id(FAKE_AGENT_LOGIN_ID).unwrap();
+    assert_eq!(preserved.installation().unwrap().generation, 3);
+    assert_eq!(preserved.last_use.unwrap().outcome, UseOutcome::Refused);
+}
 
-    assert_eq!(fixture.cloud.deliveries(), 1);
-    assert_eq!(fs::read(&auth_path).unwrap(), refreshed);
+#[tokio::test]
+async fn an_unidentified_legacy_home_does_not_supply_the_login() {
+    let fixture = Fixture::new(fake_codex_authorized(1));
+    let legacy = codex::legacy_auth_path(&fixture.directory());
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    write_private(&legacy, br#"{"unmatched":true}"#);
+    fixture.pass().await;
+    assert!(!legacy.exists());
     assert_eq!(
-        state_of(&document, AgentLoginProvider::Codex),
-        AgentLoginState::Ready
+        fs::read(fixture.auth_path()).unwrap(),
+        fake_agent_login_material(1)
     );
-    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(written["schemaVersion"], 3);
-    let codex = &written["providers"][0];
-    assert_eq!(codex["provider"], "codex");
-    assert_eq!(codex["state"], "delivered");
-    assert_eq!(codex["credentialId"], FAKE_AGENT_LOGIN_ID);
-    for field in [
-        "generation",
-        "installedPath",
-        "installedAt",
-        "lastUse",
-        "lastUseAt",
-    ] {
-        assert_eq!(codex[field], legacy["providers"][0][field], "{field}");
-    }
-    assert!(codex.get("agentLoginId").is_none());
+    assert_eq!(fixture.cloud.deliveries(), 1);
 }
 
 #[tokio::test]
@@ -506,7 +516,7 @@ async fn a_codex_login_stays_installed_when_the_service_restarts_with_codex_home
         panic!("setup did not record readiness");
     };
 
-    let codex = document.login(AgentLoginProvider::Codex).unwrap();
+    let codex = document.codex.as_ref().unwrap();
     assert_eq!(
         (codex.state, codex.source),
         (AgentLoginState::Ready, Some(CredentialSource::Credential))
@@ -527,7 +537,13 @@ async fn a_codex_login_stays_installed_when_the_service_restarts_with_codex_home
             Some(CredentialSource::Host)
         )
     );
-    assert!(!fixture.directory().codex_home().exists());
+    assert!(
+        !fixture
+            .directory()
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
+            .exists()
+    );
     assert_eq!(fixture.cloud.deliveries(), 1);
     assert_eq!(fixture.service_entries(), 0);
 }
@@ -593,7 +609,13 @@ async fn a_runner_that_learns_host_removes_the_codex_login_it_installed_and_repo
     fixture.cloud.answer(fake_codex_authorized(2));
     let document = fixture.pass().await;
 
-    assert!(!fixture.directory().codex_home().exists());
+    assert!(
+        !fixture
+            .directory()
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
+            .exists()
+    );
     assert_eq!(fixture.host_entries(&document), standing_back(None));
     let codex = document.login(AgentLoginProvider::Codex).unwrap();
     assert_eq!(codex.checked_at, Some(now()));
@@ -602,8 +624,7 @@ async fn a_runner_that_learns_host_removes_the_codex_login_it_installed_and_repo
     let reports = fixture.cloud.reports();
     assert_eq!(fixture.cloud.status_requests(), statuses + 1);
     let report = codex_report(reports.last().unwrap());
-    assert_eq!(report.installed, None);
-    assert_eq!(report.state, Some(AgentLoginState::ForeignLogin));
+    assert_eq!(report, None);
     assert_eq!(fixture.cloud.deliveries(), deliveries);
     assert!(!fixture.auth_path().exists());
 
@@ -663,7 +684,7 @@ async fn a_host_pass_records_host_as_the_source_only_where_the_service_has_a_log
 async fn a_host_pass_removes_a_login_no_record_names_and_asks_cloud_nothing() {
     // The runner kept both logins and stopped before it recorded them.
     let fixture = Fixture::new(fake_codex_authorized(1));
-    fs::create_dir_all(fixture.directory().codex_home()).unwrap();
+    fs::create_dir_all(fixture.directory().codex_home(FAKE_AGENT_LOGIN_ID).unwrap()).unwrap();
     write_private(&fixture.auth_path(), b"{\"kept\":true}");
     write_private(
         &fixture.directory().path().join("claude-code.token"),
@@ -673,7 +694,13 @@ async fn a_host_pass_removes_a_login_no_record_names_and_asks_cloud_nothing() {
 
     let document = fixture.pass().await;
 
-    assert!(!fixture.directory().codex_home().exists());
+    assert!(
+        !fixture
+            .directory()
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
+            .exists()
+    );
     assert!(
         !fixture
             .directory()
@@ -714,11 +741,7 @@ async fn a_removal_report_cloud_does_not_answer_is_made_again_by_the_next_host_p
     assert_eq!(fixture.cloud.status_requests(), statuses + 3);
     let reports = fixture.cloud.reports();
     for report in &reports[reports.len() - 3..] {
-        assert_eq!(codex_report(report).installed, None);
-        assert_eq!(
-            codex_report(report).state,
-            Some(AgentLoginState::ForeignLogin)
-        );
+        assert_eq!(codex_report(report), None);
     }
 
     // Cloud answered it: the pass after makes no request.
@@ -750,7 +773,7 @@ async fn a_host_pass_keeps_a_held_login_until_release() {
     assert_eq!(fixture.host_entries(&document), standing_back(None));
     assert_eq!(fixture.cloud.status_requests(), statuses + 1);
     let reports = fixture.cloud.reports();
-    assert_eq!(codex_report(reports.last().unwrap()).installed, None);
+    assert_eq!(codex_report(reports.last().unwrap()), None);
 }
 
 #[tokio::test]
@@ -794,7 +817,7 @@ impl Fixture {
             OsString::from("HOME"),
             OsString::from(self.root.path().join("home")),
         )]);
-        crate::agent_login::offer(&process, Some(&self.directory()), AdmittedMode::Unnamed)
+        crate::agent_login::offer(&process, AdmittedMode::Unnamed)
             .environment
             .variable(std::ffi::OsStr::new(useful_execution::CODEX_LOGIN_VARIABLE))
             .map(std::ffi::OsStr::to_os_string)
@@ -811,10 +834,7 @@ async fn a_service_login_in_its_default_codex_home_is_used_only_in_host_mode_whe
         state_of(&document, AgentLoginProvider::Codex),
         AgentLoginState::Ready
     );
-    assert_eq!(
-        fixture.offered_codex_home(),
-        Some(fixture.directory().codex_home().into_os_string())
-    );
+    assert_eq!(fixture.offered_codex_home(), None);
 
     // The service is signed in to Codex in its default home.
     let own = fixture.root.path().join("home/.codex/auth.json");
@@ -823,7 +843,7 @@ async fn a_service_login_in_its_default_codex_home_is_used_only_in_host_mode_whe
     let deliveries = fixture.cloud.deliveries();
 
     let document = fixture.pass().await;
-    let codex = document.login(AgentLoginProvider::Codex).unwrap();
+    let codex = document.codex.as_ref().unwrap();
     assert_eq!(
         (codex.state, codex.source),
         (AgentLoginState::Ready, Some(CredentialSource::Credential))
@@ -840,7 +860,13 @@ async fn a_service_login_in_its_default_codex_home_is_used_only_in_host_mode_whe
     }
 
     assert_eq!(fixture.cloud.deliveries(), deliveries);
-    assert!(!fixture.directory().codex_home().exists());
+    assert!(
+        !fixture
+            .directory()
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
+            .exists()
+    );
     assert_eq!(fixture.offered_codex_home(), None);
     assert_eq!(fs::read(&own).unwrap(), b"{\"operator\":true}");
 }
@@ -864,8 +890,8 @@ impl Fixture {
         AgentLoginProvider::INSTALLABLE
             .into_iter()
             .map(|provider| {
-                let entry = document.login(provider).expect("provider readiness");
-                assert_eq!(recorded.login(provider), Some(entry), "{provider:?}");
+                let entry = document.codex.as_ref().expect("provider readiness");
+                assert_eq!(recorded.codex.as_ref(), Some(entry), "{provider:?}");
                 (entry.state, entry.source)
             })
             .collect()
@@ -931,7 +957,7 @@ async fn a_host_login_record_is_replaced_under_cloud_or_no_mode() {
 
         fixture.mode.learn(mode);
         let document = fixture.pass().await;
-        let codex = document.login(AgentLoginProvider::Codex).unwrap();
+        let codex = document.codex.as_ref().unwrap();
         assert_eq!(
             (codex.state, codex.source),
             (AgentLoginState::Ready, Some(CredentialSource::Credential)),
@@ -956,15 +982,17 @@ async fn a_host_login_record_is_replaced_under_cloud_or_no_mode() {
             ),
             "{mode:?}"
         );
-        assert!(!fixture.directory().codex_home().exists(), "{mode:?}");
-        let reports = fixture.cloud.reports();
-        let report = codex_report(reports.last().unwrap());
-        assert_eq!(report.installed, None, "{mode:?}");
-        assert_eq!(
-            report.state,
-            Some(AgentLoginState::ForeignLogin),
+        assert!(
+            !fixture
+                .directory()
+                .codex_home(FAKE_AGENT_LOGIN_ID)
+                .unwrap()
+                .exists(),
             "{mode:?}"
         );
+        let reports = fixture.cloud.reports();
+        let report = codex_report(reports.last().unwrap());
+        assert_eq!(report, None, "{mode:?}");
         assert_eq!(fixture.service_entries(), 0, "{mode:?}");
     }
 }
@@ -996,21 +1024,6 @@ async fn a_pass_that_installs_a_login_the_service_lacks_records_the_grant_as_its
         fixture.sources(&document),
         [(AgentLoginState::Ready, Some(CredentialSource::Credential)),]
     );
-    // The offer settles the same sources from the same directory.
-    let process = useful_execution::EnvironmentSnapshot::new([(
-        OsString::from("HOME"),
-        OsString::from(fixture.root.path().join("home")),
-    )]);
-    let offered =
-        crate::agent_login::offer(&process, Some(&fixture.directory()), AdmittedMode::Unnamed);
-    assert_eq!(
-        offered.sources,
-        [ProviderSource {
-            provider: AgentLoginProvider::Codex,
-            source: CredentialSource::Credential,
-        }]
-    );
-
     // Once the owner revokes it the runner keeps nothing: no source.
     fixture.cloud.answer(Ok(vec![ProviderLogin {
         status: LoginStatus::Revoked,
@@ -1062,9 +1075,9 @@ async fn a_cloud_admission_asks_cloud_whatever_the_record_names_and_installs_wha
                 // login, and then reported the install.
                 let reports = fixture.cloud.reports();
                 assert_eq!(fixture.cloud.status_requests(), 2, "{state:?}");
-                assert_eq!(codex_report(&reports[0]).installed, None, "{state:?}");
+                assert_eq!(codex_report(&reports[0]), None, "{state:?}");
                 assert_eq!(
-                    codex_report(&reports[1]).state,
+                    codex_report(&reports[1]).map(|report| report.state),
                     Some(AgentLoginState::Ready),
                     "{state:?}"
                 );
@@ -1074,11 +1087,7 @@ async fn a_cloud_admission_asks_cloud_whatever_the_record_names_and_installs_wha
                     AgentLoginState::Ready,
                     "{state:?}"
                 );
-                assert_eq!(
-                    offered,
-                    Some(fixture.directory().codex_home().into_os_string()),
-                    "{state:?}"
-                );
+                assert_eq!(offered, None, "{state:?}");
             } else {
                 assert!(admitted.agent_logins.is_none(), "{state:?}");
                 assert_eq!(fixture.cloud.status_requests(), 0, "{state:?}");
@@ -1107,7 +1116,7 @@ async fn a_login_without_a_record_is_removed_when_the_login_ends() {
         // The runner kept both logins and stopped before it recorded them.
         let fixture = Fixture::new(answer);
         let directory = fixture.directory();
-        fs::create_dir_all(directory.codex_home()).unwrap();
+        fs::create_dir_all(directory.codex_home(FAKE_AGENT_LOGIN_ID).unwrap()).unwrap();
         write_private(
             &directory.path().join("claude-code.token"),
             b"sk-ant-oat01-kept-and-unrecorded",
@@ -1201,7 +1210,10 @@ async fn a_failed_install_records_its_stage_and_cause() {
 impl Fixture {
     /// Records `logins` as the readiness of an earlier pass.
     fn record(&self, logins: Vec<LoginReadiness>) {
+        let (logins, summaries): (Vec<_>, Vec<_>) =
+            logins.into_iter().partition(|login| login.id().is_some());
         ReadinessDocument {
+            codex: summaries.into_iter().next(),
             sign_ins: Vec::new(),
             updated_at: now() - time::Duration::minutes(5),
             logins,
@@ -1219,7 +1231,7 @@ fn earlier(provider: AgentLoginProvider, state: AgentLoginState, named: bool) ->
     LoginReadiness {
         provider,
         state,
-        checked_at: Some(now() - time::Duration::minutes(5)),
+        checked_at: (!named).then(|| now() - time::Duration::minutes(5)),
         login: named.then(|| RecordedLogin::Named(FAKE_AGENT_LOGIN_ID.to_owned())),
         last_use: None,
         source: None,
@@ -1241,11 +1253,11 @@ async fn a_failed_status_request_keeps_a_provider_cloud_did_not_authorize() {
                     .map(|provider| earlier(provider, state, state == AgentLoginState::Revoked))
             })
             .collect();
-        fixture.record(logins.clone());
-
+        fixture.record(logins);
+        let earlier = fixture.recorded().unwrap();
         let document = fixture.pass().await;
-        assert_eq!(document.logins, logins, "{state:?}");
-        assert_eq!(fixture.recorded().unwrap().logins, logins, "{state:?}");
+        assert_eq!(document.logins, earlier.logins, "{state:?}");
+        assert_eq!(document.codex, earlier.codex, "{state:?}");
         assert_eq!(fixture.cloud.status_requests(), 1);
     }
 
@@ -1446,7 +1458,7 @@ async fn a_pass_over_a_record_it_cannot_load_proceeds_as_if_nothing_were_recorde
         // The runner holds both logins; its record of them cannot be loaded.
         let fixture = Fixture::new(revoked());
         let directory = fixture.directory();
-        fs::create_dir_all(directory.codex_home()).unwrap();
+        fs::create_dir_all(directory.codex_home(FAKE_AGENT_LOGIN_ID).unwrap()).unwrap();
         write_private(&fixture.auth_path(), b"{\"kept\":true}");
         write_private(
             &fixture.directory().path().join("claude-code.token"),
@@ -1501,6 +1513,7 @@ async fn a_pass_keeps_the_entry_of_a_provider_this_build_does_not_know() {
         &fixture.readiness_path(),
         &serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 3,
+            "logins": [],
             "signIns": [],
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [gemini],
@@ -1777,57 +1790,8 @@ async fn cloud_naming_another_agent_login_ends_the_earlier_install_before_it_ask
             let login = document.login(provider).unwrap();
             assert_eq!(login.state, state, "{failure:?}");
             assert_eq!(login.installation(), None, "{failure:?}");
-            assert_eq!(agent_login_id(login), Some(OTHER_AGENT_LOGIN_ID));
+            assert_eq!(login.id(), Some(OTHER_AGENT_LOGIN_ID));
         }
-    }
-}
-
-#[tokio::test]
-async fn an_install_recorded_elsewhere_is_ended_before_the_login_is_installed_again() {
-    let fixture = Fixture::new(fake_codex_authorized(1));
-    fixture.pass().await;
-    // An install recorded at another file in the runner's directory is
-    // removed; one recorded outside it, as an older build's, is forgotten
-    // and left.
-    for (earlier, removed) in [
-        (fixture.directory().path().join("earlier-auth.json"), true),
-        (fixture.root.path().join("home/auth.json"), false),
-    ] {
-        write_private(&earlier, b"{\"earlier\":true}");
-        let mut document = fixture.recorded().unwrap();
-        for login in &mut document.logins {
-            if let Some(RecordedLogin::Installed(installation)) = &mut login.login {
-                installation.installed_path.clone_from(&earlier);
-            }
-        }
-        document.write(&fixture.readiness_path()).unwrap();
-        let cloud = fixture.observing(vec![(AgentLoginProvider::Codex, earlier.clone())], None);
-
-        let document = fixture.pass_asking(Arc::clone(&cloud)).await;
-
-        assert_eq!(
-            *cloud.seen.lock().unwrap(),
-            [AtDelivery {
-                provider: AgentLoginProvider::Codex,
-                held: !removed,
-                installed: None,
-            }],
-            "{earlier:?}"
-        );
-        assert_eq!(earlier.exists(), !removed);
-        assert_eq!(
-            state_of(&document, AgentLoginProvider::Codex),
-            AgentLoginState::Ready
-        );
-        let installation = document
-            .login(AgentLoginProvider::Codex)
-            .and_then(LoginReadiness::installation)
-            .expect("the Codex installation");
-        assert_eq!(installation.installed_path, fixture.auth_path());
-        assert_eq!(
-            fs::read(fixture.auth_path()).unwrap(),
-            fake_agent_login_material(1)
-        );
     }
 }
 
@@ -1836,13 +1800,17 @@ async fn a_pass_first_removes_the_temporary_files_its_killed_writes_left() {
     let fixture = Fixture::new(fake_codex_authorized(1));
     let directory = fixture.directory();
     let state = fixture.root.path().join("state");
-    fs::create_dir_all(directory.codex_home()).unwrap();
+    fs::create_dir_all(directory.codex_home(FAKE_AGENT_LOGIN_ID).unwrap()).unwrap();
     // What a write killed between creating its temporary file and the
     // rename leaves, as `<prefix>.<pid>.<sequence>`.
     let leftovers = [
-        directory.codex_home().join(".useful-auth.json.tmp.4242.0"),
         directory
-            .codex_home()
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
+            .join(".useful-auth.json.tmp.4242.0"),
+        directory
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
             .join(".useful-config.toml.tmp.4242.1"),
         directory
             .path()
@@ -1864,7 +1832,10 @@ async fn a_pass_first_removes_the_temporary_files_its_killed_writes_left() {
         state.join(".runner-state.tmp.4242.5"),
         state.join(".runner-agent-logins.json.tmp.notes"),
         directory.path().join("notes"),
-        directory.codex_home().join(".useful-auth.json.tmp"),
+        directory
+            .codex_home(FAKE_AGENT_LOGIN_ID)
+            .unwrap()
+            .join(".useful-auth.json.tmp"),
     ];
     for other in &kept {
         write_private(other, b"other");
@@ -1905,22 +1876,47 @@ fn assert_reported(
     state: Option<AgentLoginState>,
     generation: Option<u64>,
 ) {
-    let installed = generation.map(|generation| InstalledLogin {
-        agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
-        generation,
-    });
+    assert_eq!(report.providers, AgentLoginProvider::INSTALLABLE);
     assert_eq!(
-        report.providers,
-        AgentLoginProvider::INSTALLABLE
-            .into_iter()
-            .map(|provider| ProviderReport {
-                provider,
-                installed: installed.clone(),
+        report.installed,
+        generation
+            .zip(state)
+            .map(|(generation, state)| InstalledLogin {
+                agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
+                generation,
                 state,
                 last_use: None,
             })
+            .into_iter()
             .collect::<Vec<_>>()
     );
+}
+
+#[tokio::test]
+async fn revoking_one_member_login_removes_only_its_home() {
+    let ada = authorized(AgentLoginProvider::Codex, 1);
+    let ben = ProviderLogin {
+        agent_login_id: "agl_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned(),
+        ..ada.clone()
+    };
+    let fixture = Fixture::new(Ok(vec![ada.clone(), ben.clone()]));
+    fixture.pass().await;
+    let homes = fixture.directory().path().join("codex-logins");
+    let ada_home = homes.join(&ada.agent_login_id);
+    let ben_home = homes.join(&ben.agent_login_id);
+    assert!(ada_home.join("auth.json").is_file());
+    assert!(ben_home.join("auth.json").is_file());
+
+    fixture.cloud.answer(Ok(vec![
+        ada,
+        ProviderLogin {
+            status: LoginStatus::Revoked,
+            ..ben
+        },
+    ]));
+    fixture.pass().await;
+    assert!(ada_home.join("auth.json").is_file());
+    assert!(!ben_home.exists());
 }
 
 // SC-RUNNERCRED-1
@@ -2026,13 +2022,11 @@ async fn a_file_where_the_runners_directory_belongs_holds_no_login_to_end() {
     }
 }
 
-/// What `report` says of the runner's Codex login.
-fn codex_report(report: &StatusRequest) -> &ProviderReport {
+fn codex_report(report: &StatusRequest) -> Option<&InstalledLogin> {
     report
-        .providers
+        .installed
         .iter()
-        .find(|provider| provider.provider == AgentLoginProvider::Codex)
-        .expect("the Codex report")
+        .find(|entry| entry.agent_login_id == FAKE_AGENT_LOGIN_ID)
 }
 
 #[tokio::test]
@@ -2047,7 +2041,11 @@ async fn a_login_the_closing_answer_no_longer_authorizes_is_removed_before_the_p
             AgentLoginState::Revoked,
             Some(FAKE_AGENT_LOGIN_ID),
         ),
-        (Ok(Vec::new()), AgentLoginState::NotAuthorized, None),
+        (
+            Ok(Vec::new()),
+            AgentLoginState::NotAuthorized,
+            Some(FAKE_AGENT_LOGIN_ID),
+        ),
         (
             Ok(vec![codex(LoginStatus::Unauthorized)]),
             AgentLoginState::NotAuthorized,
@@ -2059,7 +2057,7 @@ async fn a_login_the_closing_answer_no_longer_authorizes_is_removed_before_the_p
                 ..authorized(AgentLoginProvider::Codex, 3)
             }]),
             AgentLoginState::NotAuthorized,
-            Some(OTHER_AGENT_LOGIN_ID),
+            Some(FAKE_AGENT_LOGIN_ID),
         ),
     ] {
         // Cloud authorizes generation 3 when the pass asks, and has ended
@@ -2076,7 +2074,7 @@ async fn a_login_the_closing_answer_no_longer_authorizes_is_removed_before_the_p
         let login = document.login(AgentLoginProvider::Codex).unwrap();
         assert_eq!(login.state, state, "{closing:?}");
         assert_eq!(login.installation(), None, "{closing:?}");
-        assert_eq!(agent_login_id(login), named, "{closing:?}");
+        assert_eq!(login.id(), named, "{closing:?}");
         assert_eq!(fixture.recorded().as_ref(), Some(&document));
         // The closing answer asked for no delivery, and the removal was
         // reported in a third request whose answer is not acted on.
@@ -2084,22 +2082,10 @@ async fn a_login_the_closing_answer_no_longer_authorizes_is_removed_before_the_p
         let reports = cloud.reports();
         assert_eq!(reports.len(), 3, "{reports:?}");
         assert_eq!(
-            codex_report(&reports[1]).installed,
-            Some(InstalledLogin {
-                agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
-                generation: 3,
-            })
+            codex_report(&reports[1]).map(|entry| entry.generation),
+            Some(3)
         );
-        assert_eq!(
-            *codex_report(&reports[2]),
-            ProviderReport {
-                provider: AgentLoginProvider::Codex,
-                installed: None,
-                state: Some(state),
-                last_use: None,
-            },
-            "{closing:?}"
-        );
+        assert_eq!(codex_report(&reports[2]), None, "{closing:?}");
         assert_eq!(
             fixture.only_record()["um.agent_login.codex.state"],
             state.as_str()
@@ -2162,7 +2148,7 @@ async fn a_closing_request_that_fails_changes_nothing() {
 
 impl Fixture {
     fn codex_home(&self) -> PathBuf {
-        self.directory().codex_home()
+        self.directory().codex_home(FAKE_AGENT_LOGIN_ID).unwrap()
     }
 
     /// Writes into the runner's Codex home, beside `auth.json`, a file and a
@@ -2241,7 +2227,13 @@ async fn ending_a_codex_login_removes_everything_in_the_runners_codex_home() {
             installed: None,
         }]
     );
-    assert_eq!(fixture.codex_entries(), ["auth.json", "config.toml"]);
+    assert!(!fixture.codex_home().exists());
+    let other = fixture
+        .directory()
+        .codex_home(OTHER_AGENT_LOGIN_ID)
+        .unwrap();
+    assert!(other.join("auth.json").is_file());
+    assert!(!other.join("sessions").exists());
     let installation = document
         .login(AgentLoginProvider::Codex)
         .and_then(LoginReadiness::installation)
@@ -2268,7 +2260,13 @@ async fn a_newer_generation_replaces_auth_json_alone() {
     );
     assert_eq!(
         fixture.codex_entries(),
-        ["auth.json", "config.toml", "sessions", "state_5.sqlite"]
+        [
+            ".useful-generation",
+            "auth.json",
+            "config.toml",
+            "sessions",
+            "state_5.sqlite"
+        ]
     );
     assert!(
         fixture
@@ -2458,7 +2456,7 @@ impl Fixture {
     fn stated_codex_uses(&self, since: usize) -> Vec<Option<LastUse>> {
         self.cloud.reports()[since..]
             .iter()
-            .map(|report| codex_report(report).last_use)
+            .map(|report| codex_report(report).and_then(|report| report.last_use))
             .collect()
     }
 }
@@ -2674,8 +2672,7 @@ async fn a_use_is_stated_to_cloud_only_beside_a_ready_install() {
         fixture.cloud.reports()[asked..]
             .iter()
             .flat_map(|report| &report.providers)
-            .all(|report| report.provider != AgentLoginProvider::ClaudeCode
-                || report.last_use.is_none())
+            .all(|report| *report != AgentLoginProvider::ClaudeCode)
     );
 }
 
@@ -2738,14 +2735,10 @@ async fn a_sync_checks_each_ready_login_and_records_an_accepted_check_as_its_las
     // the first recorded and then reported the last use.
     assert_eq!(fixture.stated_codex_uses(asked).last(), Some(&accepted));
     let reported = document.reported().unwrap();
-    let entry = reported
-        .providers
-        .iter()
-        .find(|entry| entry.provider == AgentLoginProvider::Codex)
-        .unwrap();
+    let entry = &reported.logins[0];
     assert_eq!(entry.last_use, Some(UseOutcome::Accepted));
     assert!(entry.last_use_at.is_some());
-    assert_eq!(entry.failure_code(), None);
+    assert_eq!(entry.failure_code_at(now()), None);
 }
 
 #[tokio::test]
@@ -2766,12 +2759,8 @@ async fn a_refused_check_is_recorded_and_the_login_fails_readiness_as_refused() 
     assert!(fixture.auth_path().exists());
     assert_eq!(fixture.recorded().as_ref(), Some(document));
     let reported = document.reported().unwrap();
-    let entry = reported
-        .providers
-        .iter()
-        .find(|entry| entry.provider == AgentLoginProvider::Codex)
-        .unwrap();
-    assert_eq!(entry.failure_code(), Some("refused"));
+    let entry = &reported.logins[0];
+    assert_eq!(entry.failure_code_at(now()), Some("refused"));
 }
 
 #[tokio::test]

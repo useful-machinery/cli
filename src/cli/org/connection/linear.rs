@@ -1,6 +1,5 @@
 //! Linear through `useful org credential`: the authorization sessions `create linear` and
 //! `reconnect` start and observe, and the reads and removals of a Linear connection.
-use super::authorization::InForce;
 use super::consent::{self, emit};
 use std::io::{self, Write};
 use std::time::Duration;
@@ -194,7 +193,6 @@ pub(super) fn show<F: JsonOutputKind>(
     options: &CommonArgs<F, PrincipalAuthenticationArgs>,
     organization: &str,
     connection: &str,
-    authorizations: Option<&InForce>,
 ) -> anyhow::Result<ExitCode> {
     match with_api(d, options, |api| api.connection(organization, connection))? {
         Ok(read) => connection_output(
@@ -202,7 +200,7 @@ pub(super) fn show<F: JsonOutputKind>(
             organization,
             connection,
             Some(&read),
-            ("shown", authorizations),
+            "shown",
             options.json,
         ),
         Err(failure) => failure_output(
@@ -251,7 +249,7 @@ pub(super) fn remove<F: JsonOutputKind + Send + 'static>(
             Action::Delete => api.delete(org, id, key).map(|()| None),
         },
         move |d, org, id, read, json| {
-            connection_output(d, org, id, read.as_ref(), (action.outcome(), None), json)
+            connection_output(d, org, id, read.as_ref(), action.outcome(), json)
         },
     )
 }
@@ -518,17 +516,11 @@ fn connection_output(
     org: &str,
     id: &str,
     connection: Option<&LinearConnection>,
-    // The outcome, and the runners' authorizations in force for the connection where `show`
-    // read them.
-    (outcome, authorizations): (&str, Option<&InForce>),
+    outcome: &str,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
     if json {
-        let mut document = serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,"outcome":outcome,"integrationId":id,"integration":connection.map(connection_view)});
-        if let Some(authorizations) = authorizations {
-            document["authorizations"] =
-                serde_json::to_value(authorizations).context("serialize the authorizations")?;
-        }
+        let document = serde_json::json!({"schemaVersion":1,"deployment":d.fingerprint().api_url(),"organizationRef":org,"outcome":outcome,"integrationId":id,"integration":connection.map(connection_view)});
         emit(&document)?;
     } else {
         let mut out = io::stdout().lock();
@@ -560,9 +552,6 @@ fn connection_output(
             }
         }
         writeln!(out, "deployment: {}", d.fingerprint().api_url())?;
-        if let Some(authorizations) = authorizations {
-            authorizations.write_human(&mut out, "")?;
-        }
     }
     Ok(ExitCode::Success)
 }

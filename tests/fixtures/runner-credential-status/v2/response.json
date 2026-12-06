@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 2,
+  "credentials": [
+    {
+      "provider": "codex",
+      "state": "authorized",
+      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "generation": 3,
+      "recordSchemaVersion": 1
+    },
+    {
+      "provider": "codex",
+      "state": "revoked",
+      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abd"
+    }
+  ]
+}

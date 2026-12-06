@@ -41,7 +41,8 @@ fn assert_refused(reply: &Value, provider: &str) {
 }
 
 fn assert_login_use(reply: &Value, provider: &str, last_use: Option<&str>, state: &str) {
-    let entry = readiness(reply, provider);
+    assert_eq!(provider, "codex");
+    let entry = &reply["credentials"]["logins"][0];
     assert_eq!(entry["state"], "delivered", "{reply}");
     assert_eq!(
         entry.get("lastUse"),
@@ -209,11 +210,17 @@ exec {} "$@""#,
             "generation": 1, "recordSchemaVersion": 1, "material": encoded
         }));
         let status = private_json_answer(&json!({
-            "schemaVersion": 1, "credentials": [authorized("codex", AGENT_LOGIN_ID, 1)]
+            "schemaVersion": 2, "credentials": [authorized("codex", AGENT_LOGIN_ID, 1)]
         }));
         let mut session = fixture
             .connect_answering_and_configuring(
                 move |route, _| match route {
+                    b"/v1/runner/credentials/login" => Some(
+                        private_json_answer(&json!({
+                            "schemaVersion": 1, "credentialId": AGENT_LOGIN_ID, "generation": 1
+                        }))
+                        .into(),
+                    ),
                     b"/v1/runner/credentials/status" => Some(status.clone().into()),
                     b"/v1/runner/credentials/delivery" => Some(delivery.clone().into()),
                     _ => None,
@@ -226,7 +233,10 @@ exec {} "$@""#,
                 },
             )
             .await;
-        let home = session.state_directory().join(".runner-agent-login/codex");
+        let home = session
+            .state_directory()
+            .join(".runner-agent-login/codex-logins")
+            .join(AGENT_LOGIN_ID);
         let material: Value = serde_json::from_str(CODEX_MATERIAL).unwrap();
         let token = material["tokens"]["access_token"].as_str().unwrap();
         let forbidden = [token, encoded.as_str(), home.to_str().unwrap()];
@@ -308,7 +318,9 @@ exec {} "$@""#,
                 assert_login_use(&reply, "codex", Some("accepted"), "ready");
             } else {
                 assert_login_use(&reply, "codex", Some("refused"), "refused");
-                let refused_at = entry["lastUseAt"].as_str().unwrap();
+                let refused_at = reply["credentials"]["logins"][0]["lastUseAt"]
+                    .as_str()
+                    .unwrap();
                 if let Some(previous) = &last_refusal {
                     assert_eq!(refused_at, previous);
                 }
@@ -323,7 +335,7 @@ exec {} "$@""#,
         for value in forbidden {
             assert!(!log.contains(value), "runner log exposed the login");
         }
-        // The private installation record names its file path but stores no login material.
+        // The private installation record identifies the login without storing its material.
         let retained = session.state_directory().join(".runner-agent-logins.json");
         let retained = fs::read_to_string(retained).unwrap();
         for value in [token, &encoded] {

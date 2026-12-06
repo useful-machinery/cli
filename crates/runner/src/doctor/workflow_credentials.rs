@@ -352,7 +352,7 @@ impl CredentialRequirement {
         );
         let key_action = || {
             self.kind.key_service().map_or_else(String::new, |service| {
-                format!(" A workflow that declares {} under requires.integrations can also use an API key: connect one with useful account credential connect {service} and authorize it with useful account credential authorize {service} --runner RUNNER --yes.", self.kind.as_str())
+                format!(" A workflow that declares {} under requires.integrations can also use an API key. Connect one with useful account credential connect {service}.", self.kind.as_str())
             })
         };
         let remedy = match self.kind {
@@ -379,7 +379,7 @@ impl CredentialRequirement {
             }
             CredentialKind::Codex => {
                 return format!(
-                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect codex and useful account credential authorize CREDENTIAL --runner RUNNER --yes.{} Name the runner with --runner RUNNER to check it.",
+                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect codex --runner RUNNER.{} Name the runner with --runner RUNNER to check it.",
                     key_action(),
                 );
             }
@@ -388,10 +388,8 @@ impl CredentialRequirement {
             ReadinessCode::NotChecked => format!(
                 "Sign in with useful account login to have this check read the organization's {title} integrations from Cloud, or list them with {list}."
             ),
-            // A runner uses the GitHub App installation only through an integration
-            // authorization.
             ReadinessCode::RunnerUnverified if self.kind == CredentialKind::Github => format!(
-                "Cloud holds a ready {title} integration. A runner uses it only for runs covered by an integration authorization. Authorize the runner with useful org credential authorize github --runner RUNNER{org_option} --yes."
+                "The organization's GitHub App installation serves runs its audience admits. An organization owner can include member runs with useful org credential reconnect github --runs all{org_option}."
             ),
             ReadinessCode::RunnerUnverified => format!(
                 "Cloud holds a ready {title} integration and issues its credential to a runner only for a run."
@@ -1902,16 +1900,18 @@ slack:
             }
             .next_action(Some("acme"), None);
             let connection = match kind {
-                CredentialKind::ClaudeCode => "claude_code --runner RUNNER",
+                CredentialKind::ClaudeCode => "claude_code",
                 _ => "codex",
             };
             assert!(
-                next_action.contains(&format!("useful account credential connect {connection}")),
+                next_action.contains(&format!(
+                    "useful account credential connect {connection} --runner RUNNER"
+                )),
                 "{next_action}"
             );
-            assert_eq!(
-                next_action.contains("useful account credential authorize CREDENTIAL"),
-                kind == CredentialKind::Codex,
+            // A login is connected on its runner and never authorized for one.
+            assert!(
+                !next_action.contains("useful account credential authorize CREDENTIAL"),
                 "{next_action}"
             );
             assert!(!next_action.contains("useful grant"), "{next_action}");
@@ -1932,6 +1932,10 @@ slack:
             .next_action(Some("acme"), None);
             let command = format!("useful account credential connect {service}");
             assert!(next_action.contains(&command), "{next_action}");
+            assert!(
+                !next_action.contains("credential authorize"),
+                "{next_action}"
+            );
         }
     }
 
@@ -1996,9 +2000,7 @@ slack:
         }
         let next_action = github(ReadinessCode::RunnerUnverified).next_action(Some("acme"), None);
         assert!(
-            next_action.contains(
-                "useful org credential authorize github --runner RUNNER --org acme --yes"
-            ),
+            next_action.contains("useful org credential reconnect github --runs all --org acme"),
             "{next_action}"
         );
         // A ready GitLab or Linear connection names no authorization.

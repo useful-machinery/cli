@@ -202,11 +202,11 @@ writers, even in receiving children. Bind `workspace.point` as the save key.
 
 Declare GitHub, GitLab.com or Linear in `requires.integrations`, or pass its variables
 through `environmentPassthrough` where allowed. The Cloud member side uses the run actor's
-OAuth credential when authorized for the runner. GitHub's org side uses the repository's
-App installation when authorized for the run. See the full language reference for
-authorization and refresh timing. The variable is fixed when the step starts. Long steps
-reread the token file, which the runner updates on refresh and removes if authorization
-ends or requires reconnection. For GitHub with Git:
+connected OAuth credential. GitHub's org side uses the repository's App installation
+when its audience admits the run. See the full language reference for credential
+selection and refresh timing. The variable is fixed when the step starts. Long steps
+reread the token file, which the runner updates on refresh and removes if Cloud
+refuses the refresh. For GitHub with Git:
 
 ```sh
 git -c credential.helper= \

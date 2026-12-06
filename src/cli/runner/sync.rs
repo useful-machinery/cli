@@ -8,8 +8,9 @@ use time::OffsetDateTime;
 
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_runner::{
-    AgentLoginProvider, AgentLoginReadiness, ControlError, CredentialMode, CredentialSource,
-    DeclarationReadiness, Operation, ProviderReadiness, RequestFailure, Response, SignInReadiness,
+    AgentLoginProvider, AgentLoginReadiness, CodexLoginReadiness, ControlError, CredentialMode,
+    CredentialSource, DeclarationReadiness, Operation, ProviderReadiness, RequestFailure, Response,
+    SignInReadiness,
 };
 use useful_support::{CredentialStatus, NextAction, utc_now};
 
@@ -51,6 +52,7 @@ struct SyncOutput<'a, Check: Serialize> {
 struct ReadinessView<'a> {
     updated_at: &'a str,
     providers: Vec<ProviderView<'a>>,
+    logins: Vec<CodexLoginView<'a>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     declarations: &'a [DeclarationReadiness],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -61,6 +63,14 @@ struct ReadinessView<'a> {
 struct ProviderView<'a> {
     #[serde(flatten)]
     readiness: &'a ProviderReadiness,
+    #[serde(flatten)]
+    status: CredentialStatus,
+}
+
+#[derive(Serialize)]
+struct CodexLoginView<'a> {
+    #[serde(flatten)]
+    readiness: &'a CodexLoginReadiness,
     #[serde(flatten)]
     status: CredentialStatus,
 }
@@ -78,6 +88,14 @@ impl<'a> ReadinessView<'a> {
                 })
                 .collect(),
             declarations: &readiness.declarations,
+            logins: readiness
+                .logins
+                .iter()
+                .map(|entry| CodexLoginView {
+                    readiness: entry,
+                    status: entry.as_provider_readiness().credential_status_at(now),
+                })
+                .collect(),
             sign_ins: &readiness.sign_ins,
         }
     }
@@ -144,6 +162,10 @@ impl Command {
                 .iter()
                 .any(|entry| entry.fails_readiness(now))
                 || readiness
+                    .logins
+                    .iter()
+                    .any(|entry| entry.failure_code_at(now).is_some())
+                || readiness
                     .declarations
                     .iter()
                     .any(DeclarationReadiness::fails_readiness)
@@ -186,22 +208,30 @@ fn control_failure(error: ControlError) -> CommandFailure {
     }
 }
 
-/// Writes one line per provider: its readiness state, for an OAuth
-/// provider's entry of an ended assignment the run and the check time it is
-/// as of, the run left out where the entry names none, for a login the
-/// runner installed or a token it was issued the generation, its
-/// runner state with the next action and the step it names, for a login with
-/// one, its last use, when, and the usage-limit reset time when reported,
-/// and, where the entry records one, where the provider's
-/// credential comes from in [`source_words`].
+/// Writes each provider or member login's readiness, source, and next action.
+/// The line includes the generation, last use, and reset time when recorded.
+/// An ended assignment's OAuth entry states the check time and any recorded run.
 pub(super) fn write_readiness(
     output: &mut impl Write,
     readiness: &AgentLoginReadiness,
     mode: Option<CredentialMode>,
     now: OffsetDateTime,
 ) -> io::Result<()> {
-    for entry in &readiness.providers {
-        let label = format!("{} credential:", super::show::enum_json(entry.provider)?);
+    let logins: Vec<_> = readiness
+        .logins
+        .iter()
+        .map(CodexLoginReadiness::as_provider_readiness)
+        .collect();
+    for (entry, id) in readiness.providers.iter().map(|entry| (entry, None)).chain(
+        logins
+            .iter()
+            .map(|entry| (entry, entry.credential_id.as_deref())),
+    ) {
+        let provider = super::show::enum_json(entry.provider)?;
+        let label = match id {
+            Some(id) => format!("{provider} {id}:"),
+            None => format!("{provider} credential:"),
+        };
         let state = super::show::enum_json(entry.state)?;
         let as_of = as_of(entry);
         let generation = entry
@@ -420,10 +450,9 @@ pub(super) fn runner_step(status: CredentialStatus, login: Option<Login<'_>>) ->
                 .to_owned(),
         ),
         NextAction::None
-        | NextAction::ResolveRunnerConflict
         | NextAction::WaitForRunner
         | NextAction::WaitForReset
-        | NextAction::AuthorizeRunner
-        | NextAction::Connect => None,
+        | NextAction::Connect
+        | NextAction::Disconnect => None,
     }
 }

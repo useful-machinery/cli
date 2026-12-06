@@ -550,6 +550,7 @@ fn an_admission_asks_for_tokens_even_where_the_host_provides_a_name() {
     let mut earlier = ReadinessDocument {
         sign_ins: Vec::new(),
         updated_at: now(),
+        codex: None,
         logins: Vec::new(),
         unknown: Vec::new(),
         declarations: Vec::new(),
@@ -1288,6 +1289,7 @@ fn an_idle_pass_marks_ended_each_entry_an_interrupted_runner_left_and_asks_cloud
     let mut interrupted = ReadinessDocument {
         sign_ins: Vec::new(),
         updated_at: now(),
+        codex: None,
         logins: Vec::new(),
         unknown: Vec::new(),
         declarations: Vec::new(),
@@ -2230,7 +2232,10 @@ async fn refreshing_a_secret_replaces_it_retries_transient_refusals_and_removes_
         fixture.cloud.answer_secret(
             "DEPLOY_KEY",
             IntegrationAs::Org,
-            Err(SecretFailure::Refused(refusal)),
+            Err(SecretFailure::Refused {
+                reason: refusal,
+                no_member: false,
+            }),
         );
         advance.release();
         let (_, next) = with_watchdog(sleeps.recv()).await.unwrap().unwrap();
@@ -2243,7 +2248,10 @@ async fn refreshing_a_secret_replaces_it_retries_transient_refusals_and_removes_
     fixture.cloud.answer_secret(
         "DEPLOY_KEY",
         IntegrationAs::Org,
-        Err(SecretFailure::Refused(SecretRefusal::Revoked)),
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Revoked,
+            no_member: false,
+        }),
     );
     advance.release();
     let _ = with_watchdog(sleeps.recv()).await.unwrap().unwrap();
@@ -3186,22 +3194,20 @@ async fn an_answer_from_another_grant_replaces_the_file_whatever_its_generation(
     }
 }
 
-/// A connection authorization Cloud issues `github`'s tokens under: the
-/// organization's GitHub App installation an owner authorized for the run.
-pub(in crate::agent_login) const CONNECTION_AUTHORIZATION_ID: &str =
-    "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+/// The GitHub App installation Cloud issues `github`'s tokens under.
+pub(in crate::agent_login) const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 
-/// `github`'s token issued under the fake connection authorization.
-fn under_authorization(generation: u64) -> FakeGrantToken {
-    FakeGrantToken::IssueFrom(CONNECTION_AUTHORIZATION_ID, generation)
+/// `github`'s token issued under the fake installation.
+fn under_installation(generation: u64) -> FakeGrantToken {
+    FakeGrantToken::IssueFrom(INSTALLATION_ID, generation)
 }
 
 #[test]
-fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorded_and_reported() {
+fn githubs_token_issued_under_an_installation_is_kept_offered_recorded_and_reported() {
     let fixture = Fixture::new();
     fixture
         .cloud
-        .answer_grant_token(AgentLoginProvider::Github, under_authorization(3));
+        .answer_grant_token(AgentLoginProvider::Github, under_installation(3));
 
     let admitted = fixture.admit(ASSIGNMENT);
 
@@ -3217,9 +3223,9 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
         Some(std::ffi::OsStr::new(&token))
     );
     assert_eq!(variable(&offered, "GH_TOKEN_FILE"), Some(path.as_os_str()));
-    // The entry names the authorization, and the source is the
+    // The entry names the installation, and the source is the
     // organization's installation.
-    let authorization = Issuer::ConnectionAuthorization(CONNECTION_AUTHORIZATION_ID.to_owned());
+    let installation = Issuer::Installation(INSTALLATION_ID.to_owned());
     assert_eq!(
         fixture
             .recorded()
@@ -3227,7 +3233,7 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
             .cloned(),
         Some(GrantReadiness {
             issued: Some(IssuedGrant {
-                issuer: authorization,
+                issuer: installation,
                 generation: 3,
                 expires_at: expiry(),
             }),
@@ -3237,11 +3243,11 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
     );
     let reported = admitted.grants.clone().unwrap().reported().unwrap();
     assert_eq!(
-        reported.providers[0].authorization_id.as_deref(),
-        Some(CONNECTION_AUTHORIZATION_ID)
+        reported.providers[0].installation_id.as_deref(),
+        Some(INSTALLATION_ID)
     );
     assert_eq!(reported.providers[0].credential_id, None);
-    // The report names the authorization and no grant.
+    // The report names the installation and no grant.
     let offer = crate::agent_login::offer_with_grant_tokens(
         &EnvironmentSnapshot::new(Vec::<(OsString, OsString)>::new()),
         Some(&LoginDirectory::beside(&fixture.state_path())),
@@ -3262,7 +3268,7 @@ fn githubs_token_issued_under_a_connection_authorization_is_kept_offered_recorde
         [CredentialPick::whole_run(
             "github",
             CredentialPickSource::OrgIntegration {
-                authorization_id: CONNECTION_AUTHORIZATION_ID.to_owned(),
+                installation_id: INSTALLATION_ID.to_owned(),
             },
         )]
     );
@@ -3291,7 +3297,7 @@ fn an_installation_token_outranks_a_service_github_token() {
     let fixture = Fixture::serving(&[("GH_TOKEN", "service-github-token")]);
     fixture
         .cloud
-        .answer_grant_token(AgentLoginProvider::Github, under_authorization(1));
+        .answer_grant_token(AgentLoginProvider::Github, under_installation(1));
 
     let _admitted = fixture.admit(ASSIGNMENT);
 
@@ -3305,7 +3311,7 @@ fn an_installation_token_outranks_a_service_github_token() {
         Some(GrantReadiness {
             source: Some(CredentialSource::OrgIntegration),
             issued: Some(IssuedGrant {
-                issuer: Issuer::ConnectionAuthorization(CONNECTION_AUTHORIZATION_ID.to_owned()),
+                issuer: Issuer::Installation(INSTALLATION_ID.to_owned()),
                 generation: 1,
                 expires_at: expiry(),
             }),
@@ -3315,13 +3321,13 @@ fn an_installation_token_outranks_a_service_github_token() {
 }
 
 #[tokio::test]
-async fn a_switch_between_a_grant_and_an_authorization_replaces_the_file_and_keeps_the_source() {
+async fn a_switch_between_a_grant_and_an_installation_replaces_the_file_and_keeps_the_source() {
     let github = GrantProvider::try_from(AgentLoginProvider::Github).unwrap();
-    let authorization = Issuer::ConnectionAuthorization(CONNECTION_AUTHORIZATION_ID.to_owned());
+    let installation = Issuer::Installation(INSTALLATION_ID.to_owned());
     let grant = Issuer::Grant(FAKE_GRANT_ID.to_owned());
     for (admitted, source, switched, issuer) in [
         (
-            under_authorization as fn(u64) -> FakeGrantToken,
+            under_installation as fn(u64) -> FakeGrantToken,
             CredentialSource::OrgIntegration,
             FakeGrantToken::Issue(1),
             grant,
@@ -3329,8 +3335,8 @@ async fn a_switch_between_a_grant_and_an_authorization_replaces_the_file_and_kee
         (
             FakeGrantToken::Issue,
             CredentialSource::Credential,
-            under_authorization(1),
-            authorization,
+            under_installation(1),
+            installation,
         ),
     ] {
         // The generation held is a later one, or the one the switch answers

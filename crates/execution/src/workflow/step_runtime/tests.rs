@@ -8027,7 +8027,7 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
                 CredentialWaitContext::default(),
             ))
             .unwrap();
-            assert_eq!((facts.provider, facts.reason), (provider, reason));
+            assert_eq!((facts.provider, facts.reason), (Some(provider), reason));
             assert_eq!(facts.resets_at.as_deref(), expected_reset);
             assert!(not_reached_step(&result, "task"));
             assert!(!marker.exists());
@@ -8141,6 +8141,7 @@ async fn an_unmet_requirement_without_a_member_lists_the_remaining_repairers() {
                 None,
                 CredentialWaitContext {
                     requirement: Some(requirement.clone()),
+                    secret_side: None,
                     has_step_credential_resolver: true,
                     cloud_credential_mode,
                     no_member: false,
@@ -8150,6 +8151,148 @@ async fn an_unmet_requirement_without_a_member_lists_the_remaining_repairers() {
             assert_eq!(facts.repairers, repairers);
         }
         assert!(not_reached_step(&result, "task"));
+    })
+    .await;
+}
+
+const SECRET_CREDENTIAL_WORKFLOW: &str = r#"schemaVersion: 1
+requires:
+  integrations:
+    github: {}
+  secrets:
+    DEPLOY_KEY: {as: any}
+steps:
+  task:
+    kind: cmd
+    command:
+      argv: ["/bin/sh", "-c", ": > marker"]
+finalizers:
+  notify:
+    kind: cmd
+    command:
+      argv: ["/bin/sh", "-c", 'test -z "${DEPLOY_KEY+x}" && : > finalized']
+"#;
+
+#[tokio::test]
+async fn an_unmet_secret_holds_the_step_and_releases_the_runner() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::wait::{
+        CredentialWaitContext, CredentialWaitReason, WaitRecord, wait_payload,
+    };
+
+    with_watchdog(async {
+        let provider = IntegrationProvider::Github;
+        for (no_member, repairers) in [
+            (false, serde_json::json!(["member", "org"])),
+            (true, serde_json::json!(["org"])),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let mut answer = credential_answer(provider, StepCredentialOutcome::Met, &[]);
+            answer.secret_outcomes.insert(
+                "DEPLOY_KEY".to_owned(),
+                StepCredentialOutcome::Unmet {
+                    reason: CredentialWaitReason::Missing,
+                    resets_at: None,
+                    no_member,
+                },
+            );
+            let (admitted, mut requests, _) = admit_credential_fixture(
+                temporary.path(),
+                SECRET_CREDENTIAL_WORKFLOW,
+                provider,
+                [answer],
+                false,
+            );
+            let marker = admitted.execution().root().join("marker");
+            let required_secrets = admitted.execution().secret_requirement().clone();
+            let result = execute_with_children(admitted, ChildRuns::Disabled).await;
+            let WorkflowState::Waiting { wait } = &result.state.workflow else {
+                panic!("the run did not wait: {:?}", result.state.workflow);
+            };
+            assert_eq!(
+                (wait.step(), wait.kind_name(), wait.then()),
+                ("task", "credential", "task")
+            );
+            for cloud_credential_mode in [false, true] {
+                let payload = wait_payload(
+                    wait,
+                    &BTreeMap::new(),
+                    None,
+                    None,
+                    None,
+                    CredentialWaitContext {
+                        secret_side: wait
+                            .credential_secret()
+                            .and_then(|key| required_secrets.get(key).copied()),
+                        has_step_credential_resolver: true,
+                        cloud_credential_mode,
+                        ..CredentialWaitContext::default()
+                    },
+                );
+                let record = WaitRecord::entered(
+                    wait,
+                    None,
+                    payload,
+                    time::OffsetDateTime::UNIX_EPOCH,
+                    &ResolvedInputs::default(),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                assert_eq!(
+                    record.payload["credential"],
+                    serde_json::json!({"secret": "DEPLOY_KEY", "reason": "missing", "repairers": repairers}),
+                );
+                assert!(!record.payload.contains_key("_credentialRequirement"));
+                assert!(record.credential_releases_runner());
+            }
+            assert!(not_reached_step(&result, "task"));
+            assert!(!marker.exists());
+            assert_eq!(
+                requests.try_recv().unwrap().secrets,
+                [("DEPLOY_KEY".to_owned(), required_secrets["DEPLOY_KEY"])]
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finalizer_starts_without_an_unmet_secret() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider;
+    use crate::workflow::wait::CredentialWaitReason;
+
+    with_watchdog(async {
+        let provider = IntegrationProvider::Github;
+        let temporary = tempfile::tempdir().unwrap();
+        let mut finalizer = credential_answer(provider, StepCredentialOutcome::Met, &[]);
+        finalizer.secret_outcomes.insert(
+            "DEPLOY_KEY".to_owned(),
+            StepCredentialOutcome::unmet(CredentialWaitReason::Missing),
+        );
+        let (admitted, mut requests, _) = admit_credential_fixture(
+            temporary.path(),
+            SECRET_CREDENTIAL_WORKFLOW,
+            provider,
+            [
+                credential_answer(
+                    provider,
+                    StepCredentialOutcome::Met,
+                    &[("DEPLOY_KEY", "present")],
+                ),
+                finalizer,
+            ],
+            false,
+        );
+        let marker = admitted.execution().root().join("finalized");
+        let result = execute_with_children(admitted, ChildRuns::Disabled).await;
+        assert_eq!(result.state.workflow, WorkflowState::Succeeded);
+        assert!(marker.exists());
+        assert_eq!(requests.try_recv().unwrap().step, "task");
+        assert_eq!(requests.try_recv().unwrap().step, "notify");
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }

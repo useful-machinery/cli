@@ -56,7 +56,6 @@ pub(super) fn connect(
         flow.json,
         output::Family::Events,
         runner,
-        None,
         || match flow.organization {
             Some(org) => runner_choice::in_organization(deployment, policy, org),
             None => runner_choice::in_active_organizations(deployment, policy),

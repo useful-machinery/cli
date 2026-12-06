@@ -2,8 +2,8 @@
 //! organization in effect, resolved as `cli::context` resolves it. The organization `--org` or
 //! `USEFUL_ORG` named, or the organization in effect whose coding agent grants `useful workflow
 //! doctor` keeps, is read through the member grant API, and otherwise the checkout and the member's
-//! only active membership name it through `cli::context`, with the member's human session. The
-//! runner choice of `authorize` and `deauthorize` reads the member's active organizations here too.
+//! only active membership name it through `cli::context`, with the member's human session. Runner
+//! selection also reads the member's active organizations here.
 
 use useful_api::{CommonOrganizationFailure, MemberGrantApi, MemberGrantFailure};
 use useful_human_auth::Deployment;

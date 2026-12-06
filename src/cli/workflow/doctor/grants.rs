@@ -8,12 +8,11 @@ use serde::Serialize;
 
 use useful_api::{CredentialState, MemberGrant, MemberGrantKind, RunnerSignIn};
 use useful_runner::CredentialKind;
-use useful_support::{NextAction, RunnerCredentialState};
+use useful_support::RunnerCredentialState;
 
 use super::super::super::account::grant;
 use super::super::super::account::grant::projection::{
-    Access, MemberStatus, Provider, grant_authorization_status, grant_runners, grant_subject,
-    project_sign_in,
+    MemberStatus, Provider, grant_binding, project_sign_in,
 };
 
 /// The member's credentials as read for one invocation and the runner `--runner` named.
@@ -119,9 +118,8 @@ impl Held<'_> {
 
     /// What the runner `--runner` names makes of the requirement of `kind`, or `None` when no
     /// runner is named. Claude Code uses the member's sign-in on the runner. Codex can use a
-    /// login the host supplies. A grant is usable there when its runner state is `ready`,
-    /// `unverified` or `pending`. Of several grants, prefer a usable one, then one authorized
-    /// for the runner.
+    /// login the host supplies or the member's login on that runner. A grant is usable there
+    /// when its runner state is `ready`, `unverified` or `pending`.
     pub(super) fn on_runner(&self, kind: CredentialKind) -> Option<OnRunner> {
         let runner = self.runner?;
         let provider = Provider::of_kind(kind);
@@ -149,25 +147,15 @@ impl Held<'_> {
         }
         let nearest = self
             .of_provider(provider)
-            .map(|grant| {
-                let runners = grant_runners(grant);
-                let authorized = runners.get(runner);
-                let status = authorized.map_or_else(
-                    || grant_authorization_status(grant, None),
-                    |entry| entry.status(grant),
-                );
-                (
-                    grant,
-                    authorized.is_some(),
-                    status,
-                    authorized.and_then(|entry| entry.resets_at()),
-                )
+            .filter(|grant| {
+                kind != CredentialKind::Codex || grant.runner_id.as_deref() == Some(runner)
             })
-            .min_by_key(|(_, authorized, status, _)| (!usable(status.runner_state), !authorized));
-        let Some((grant, _, status, resets_at)) = nearest else {
+            .map(|grant| MemberStatus::for_grant(grant, grant_binding(grant).as_ref()))
+            .min_by_key(|status| !usable(status.runner_state()));
+        let Some(status) = nearest else {
             return Some(self.not_connected_on_runner(provider));
         };
-        let (code, failing) = match status.runner_state {
+        let (code, failing) = match status.runner_state() {
             RunnerCredentialState::Ready
             | RunnerCredentialState::Unverified
             | RunnerCredentialState::Pending => {
@@ -176,21 +164,9 @@ impl Held<'_> {
             RunnerCredentialState::Refused | RunnerCredentialState::Exhausted => {
                 ("credential_needs_attention", Failing::NeedsAttention)
             }
-            RunnerCredentialState::NotDelivered => {
-                let code = match status.next_action {
-                    NextAction::None | NextAction::AuthorizeRunner | NextAction::Connect => {
-                        "credential_not_authorized"
-                    }
-                    _ => "credential_not_ready",
-                };
-                (code, Failing::Missing)
-            }
+            RunnerCredentialState::NotDelivered => ("credential_not_ready", Failing::Missing),
         };
-        Some(OnRunner::Shortfall(Shortfall::new(
-            code,
-            failing,
-            &MemberStatus::with_reset(status, grant_subject(grant), resets_at),
-        )))
+        Some(OnRunner::Shortfall(Shortfall::new(code, failing, &status)))
     }
 }
 
@@ -263,7 +239,7 @@ struct SignInView<'a> {
 }
 
 /// A grant as the doctor shows it: the fields of `useful account credential list`'s view that say
-/// which grant it is and whose account, and its status on each runner reported.
+/// which credential it is, whose account it holds and its status on the named runner.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GrantView<'a> {
@@ -274,50 +250,31 @@ struct GrantView<'a> {
     organization_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     identity_id: Option<&'a str>,
-    authorizations: Vec<RunnerView<'a>>,
-    // The grant's own runner state and next action when no authorization is reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_id: Option<&'a str>,
     #[serde(flatten)]
     status: Option<MemberStatus>,
 }
 
-/// A grant's status on one runner it is authorized for.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RunnerView<'a> {
-    runner_id: &'a str,
-    access: Access,
-    #[serde(flatten)]
-    status: MemberStatus,
-}
-
 impl<'a> GrantView<'a> {
-    /// The grant's authorizations in force, only that of `runner` when one is named, and the
-    /// grant's own status when none is reported.
     fn new(grant: &'a MemberGrant, runner: Option<&str>) -> Self {
-        let subject = grant_subject(grant);
-        let authorizations: Vec<_> = grant_runners(grant)
-            .into_iter()
-            .filter(|(id, _)| runner.is_none_or(|wanted| *id == wanted))
-            .map(|(runner_id, entry)| RunnerView {
-                runner_id,
-                access: entry.access,
-                status: MemberStatus::with_reset(entry.status(grant), subject, entry.resets_at()),
-            })
-            .collect();
         let identity_id = match grant.kind {
             MemberGrantKind::ProviderCredentialKindOAuth => grant.identity_id.as_deref(),
             MemberGrantKind::ProviderCredentialKindNative => None,
         };
+        let status_applies = grant
+            .runner_id
+            .as_deref()
+            .is_none_or(|bound| runner.is_none_or(|runner| runner == bound));
         Self {
             id: &grant.id,
             state: grant.state.as_str(),
             generation: grant.generation,
             organization_id: grant.organization_id.as_deref(),
             identity_id,
-            status: (authorizations.is_empty()
-                && (runner.is_some() || grant.authorizations.is_empty()))
-            .then(|| MemberStatus::new(grant_authorization_status(grant, None), subject)),
-            authorizations,
+            runner_id: grant.runner_id.as_deref(),
+            status: status_applies
+                .then(|| MemberStatus::for_grant(grant, grant_binding(grant).as_ref())),
         }
     }
 }
@@ -353,16 +310,10 @@ impl GrantView<'_> {
         if let Some(id) = self.organization_id {
             write!(output, " · organization {id}")?;
         }
-        writeln!(output)?;
-        for authorization in &self.authorizations {
-            writeln!(
-                output,
-                "      runner {} ({})",
-                authorization.runner_id,
-                authorization.access.as_str()
-            )?;
-            authorization.status.write_human(output, "        ")?;
+        if let Some(id) = self.runner_id {
+            write!(output, " · runner {id}")?;
         }
+        writeln!(output)?;
         if let Some(status) = &self.status {
             status.write_human(output, "      ")?;
         }

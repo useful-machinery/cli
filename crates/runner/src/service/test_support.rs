@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
@@ -30,13 +31,14 @@ use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, WatchdogExpired, host_sca
 use crate::agent_login::ServiceEnvironment;
 use crate::agent_login::check::{LoginCheck, LoginCheckOutcome};
 use crate::agent_login::cloud::{
-    AgentLoginCloud, AssignmentSignIn, AssignmentSignInAnswer, CloudFailure,
-    CredentialPicksFailure, CredentialPicksRequest, Delivery, DeliveryFailure, DeliveryRefusal,
-    DeliveryRequest, GrantAccessToken, GrantProvider, GrantProvidersFailure, GrantProvidersRequest,
-    GrantTokenFailure, GrantTokenRefusal, GrantTokenRequest, HostDeclaration,
-    HostDeclarationReport, IssuedSecret, IssuedToken, IssuedTokenSide, Issuer, ListedProvider,
-    LoginMaterial, LoginStatus, ProviderLogin, SecretFailure, SecretRefusal, SecretRequest,
-    StatusRequest, TokenFailureReportFailure, TokenFailureRequest,
+    AgentLoginCloud, AssignmentLogin, AssignmentLoginAnswer, AssignmentSignIn,
+    AssignmentSignInAnswer, CloudFailure, CredentialPicksFailure, CredentialPicksRequest, Delivery,
+    DeliveryFailure, DeliveryRefusal, DeliveryRequest, GrantAccessToken, GrantProvider,
+    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
+    GrantTokenRequest, HostDeclaration, HostDeclarationReport, IssuedSecret, IssuedToken,
+    IssuedTokenSide, Issuer, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin,
+    SecretFailure, SecretRefusal, SecretRequest, StatusRequest, TokenFailureReportFailure,
+    TokenFailureRequest,
 };
 use crate::agent_login::readiness::Installation;
 use crate::agent_login::setup::SetupDependencies;
@@ -52,6 +54,26 @@ use crate::service::{
 use crate::telemetry::Recorder;
 
 pub(crate) type FixtureSocket = WebSocketStream<TcpStream>;
+
+/// Asks the tree runtime's socket for the environment of one simulated step.
+pub(super) fn resolve_fixture_step(
+    socket: &Path,
+    request: useful_execution::StepCredentialRequest,
+) -> useful_execution::StepCredentialEnvironment {
+    use std::ffi::OsString;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket).unwrap();
+    super::workflow_git::bound_helper_io(&stream).unwrap();
+    writeln!(stream, "{}", json!({ "resolve": request })).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    let mut reply: Value = serde_json::from_str(&line).unwrap();
+    let environment: Vec<(OsString, OsString)> =
+        serde_json::from_value(reply["environment"].take()).unwrap();
+    environment.into_iter().collect()
+}
 
 const INTERNAL_WORKER_EXECUTABLE_VARIABLE: &str = "USEFUL_TEST_INTERNAL_WORKER_EXECUTABLE";
 
@@ -1192,10 +1214,9 @@ pub(crate) const FAKE_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 /// The integration token the fake Cloud issues a key service's keys
 /// from when a test asks it to.
 pub(crate) const FAKE_INTEGRATION_TOKEN_ID: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abc";
-/// The connection authorization the fake Cloud issues `github`'s tokens
-/// under when a test asks it to: the organization's GitHub App
-/// installation an owner authorized for the run.
-pub(crate) const FAKE_CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+/// The organization's GitHub App installation the fake Cloud issues
+/// `github`'s tokens under when a test asks it to.
+pub(crate) const FAKE_INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 /// Text in every grant token the fake Cloud issues, which no output but the
 /// token file may hold.
 pub(crate) const FAKE_GRANT_TOKEN_SENTINEL: &str = "grant-token-sentinel";
@@ -1247,7 +1268,7 @@ pub(crate) enum FakeGrantToken {
     /// Issues `fake_grant_token` from `FAKE_INTEGRATION_TOKEN_ID` at this
     /// version, as Cloud issues a key service's key.
     IssueIntegrationToken(u64),
-    /// Issues `fake_grant_token` under this grant, connection authorization
+    /// Issues `fake_grant_token` under this grant, installation
     /// or integration token ID at this generation, as Cloud issues the token
     /// of an issuer other than the one a runner holds; an ID the provider
     /// does not take is answered as an invalid answer.
@@ -1304,6 +1325,7 @@ pub(crate) struct FakeAgentLoginCloud {
     declaration_answer: Mutex<Result<Vec<HostDeclaration>, CloudFailure>>,
     declaration_reports: Mutex<Vec<HostDeclarationReport>>,
     assignment_sign_in: Mutex<Result<AssignmentSignInAnswer, CloudFailure>>,
+    assignment_logins: Mutex<BTreeMap<String, AssignmentLoginAnswer>>,
     assignment_has_member: Mutex<Result<bool, CloudFailure>>,
     assignment_has_member_requests: AtomicU64,
 }
@@ -1336,9 +1358,21 @@ impl FakeAgentLoginCloud {
             declaration_answer: Mutex::new(Ok(Vec::new())),
             declaration_reports: Mutex::default(),
             assignment_sign_in: Mutex::new(Ok(AssignmentSignInAnswer::NotSignedIn)),
+            assignment_logins: Mutex::default(),
             assignment_has_member: Mutex::new(Err(CloudFailure::Status(404))),
             assignment_has_member_requests: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn answer_assignment_login(
+        &self,
+        assignment_id: &str,
+        answer: AssignmentLoginAnswer,
+    ) {
+        self.assignment_logins
+            .lock()
+            .unwrap()
+            .insert(assignment_id.to_owned(), answer);
     }
 
     pub(crate) fn secret_value(key: &str, version: u64) -> String {
@@ -1668,6 +1702,38 @@ impl FakeAgentLoginCloud {
 }
 
 impl AgentLoginCloud for FakeAgentLoginCloud {
+    fn assignment_login(
+        &self,
+        _boot_id: &str,
+        assignment_id: &str,
+    ) -> Result<AssignmentLoginAnswer, CloudFailure> {
+        if let Some(answer) = self
+            .assignment_logins
+            .lock()
+            .unwrap()
+            .get(assignment_id)
+            .cloned()
+        {
+            return Ok(answer);
+        }
+        let answer = self.answer.lock().unwrap();
+        Ok(answer
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flatten()
+            .find_map(|login| match login.status {
+                LoginStatus::Authorized { generation, .. } => {
+                    Some(AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(
+                        &login.agent_login_id,
+                        generation,
+                    )))
+                }
+                _ => None,
+            })
+            .unwrap_or(AssignmentLoginAnswer::NotConnected))
+    }
+
     fn assignment_sign_in(
         &self,
         _boot_id: &str,
@@ -1769,7 +1835,7 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
                 IssuedTokenSide::Org
             }
             Issuer::Grant(_) | Issuer::IntegrationToken(_) => IssuedTokenSide::Member,
-            Issuer::ConnectionAuthorization(_) => IssuedTokenSide::Org,
+            Issuer::Installation(_) => IssuedTokenSide::Org,
         };
         if matches!(
             (request.side, side),
@@ -1817,7 +1883,10 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .iter()
             .find(|(key, side, _)| key == &request.key && *side == request.side)
             .map_or(
-                Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+                Err(SecretFailure::Refused {
+                    reason: SecretRefusal::Unauthorized,
+                    no_member: false,
+                }),
                 |(_, _, answer)| *answer,
             )?;
         if !side.matches_request(request.side) {

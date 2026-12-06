@@ -10,7 +10,7 @@
       "ordinal": 0,
       "step": null,
       "source": "org_integration",
-      "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "installationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
       "reason": null,
       "kind": "integration",
       "replacedIntegration": null
@@ -22,7 +22,7 @@
       "ordinal": 0,
       "step": null,
       "source": "org_integration",
-      "authorizationId": "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "installationId": "ghi_01k0z6r1w8f4jy2m7q9v3x5abc",
       "reason": null,
       "kind": "integration",
       "replacedIntegration": null

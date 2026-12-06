@@ -7,7 +7,6 @@ mod artifacts;
     reason = "artifact unit tests use Rust test assertions and fixture extraction"
 )]
 mod artifacts_tests;
-mod connection_authorizations;
 mod current_principal;
 mod delegations;
 mod github;
@@ -84,13 +83,6 @@ pub use artifacts::{
     ArtifactSource,
 };
 pub use artifacts::{ArtifactCapabilities, DownloadedMember};
-pub use connection_authorizations::{
-    AuthorizedPoolRunner, ConnectionAuthorization, ConnectionAuthorizationFilter,
-    ConnectionAuthorizationList, ConnectionAuthorizationRefusal, ConnectionAuthorizationRequest,
-    ConnectionAuthorizationRuns, ConnectionAuthorizationScope, ConnectionAuthorizationState,
-    CredentialAuthorizationTarget, GitHubInstallationPermission, GitHubInstallationScope,
-    GitHubRepositorySelection,
-};
 pub use current_principal::{
     AuthenticatedPrincipal, CurrentPrincipalError, CurrentPrincipalOutcome, UnreachableCategory,
     classify_reqwest_error, get_current_principal,
@@ -160,9 +152,8 @@ pub use identities::{
     remove_identity,
 };
 pub use integration_tokens::{
-    IntegrationToken, IntegrationTokenAuthorization, IntegrationTokenKind, IntegrationTokenList,
-    IntegrationTokenName, IntegrationTokenOwner, ServedIntegrations, ServedTokenService,
-    valid_secret_key,
+    IntegrationToken, IntegrationTokenKind, IntegrationTokenList, IntegrationTokenName,
+    IntegrationTokenOwner, ServedIntegrations, ServedTokenService, valid_secret_key,
 };
 pub use lifecycle::{
     CancelDeletionOutcome, CommonLifecycleFailure, DeletionSchedule, LifecycleApiError,
@@ -175,10 +166,9 @@ pub use linear::{
     LinearSessionStatus, LinearTeamList, LinearTeamStateList,
 };
 pub use member_grants::{
-    ActiveMembership, GrantEndedAuthorization, GrantReport, MEMBER_GRANT_PAGE, MemberGrant,
-    MemberGrantApi, MemberGrantApiError, MemberGrantAuthorization, MemberGrantFailure,
-    MemberGrantKind, MemberGrantList, MemberGrantProvider, MemberGrantState, ServedGrantProvider,
-    valid_provider_id,
+    ActiveMembership, GrantReport, GrantRunnerRemoval, MEMBER_GRANT_PAGE, MemberGrant,
+    MemberGrantApi, MemberGrantApiError, MemberGrantFailure, MemberGrantKind, MemberGrantList,
+    MemberGrantProvider, MemberGrantState, ServedGrantProvider, valid_provider_id,
 };
 pub use organizations::{
     AcceptInvitationOutcome, AcceptedInvitationMembership, AuditActor, AuditProjectionWarning,

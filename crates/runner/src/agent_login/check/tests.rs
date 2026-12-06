@@ -33,16 +33,17 @@ fn process() -> EnvironmentSnapshot {
 fn codex_checks_use_the_runners_home_and_apply_the_mode_to_other_names() {
     let state = tempfile::tempdir().unwrap();
     let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
-    fs::create_dir_all(directory.codex_home()).unwrap();
-    fs::write(codex::auth_path(&directory), b"{}").unwrap();
+    let home = directory
+        .codex_home(crate::service::FAKE_AGENT_LOGIN_ID)
+        .unwrap();
     let mut variables = process().variables().clone();
     variables.insert(CODEX_LOGIN_VARIABLE.into(), "/service/codex".into());
     let process = EnvironmentSnapshot::new(variables);
     for mode in [None, Some(CredentialMode::Cloud)] {
-        let environment = checked_environment(&process, mode, &directory);
+        let environment = checked_environment(&process, mode, &home);
         assert_eq!(
             environment.variable(OsStr::new(CODEX_LOGIN_VARIABLE)),
-            Some(directory.codex_home().as_os_str())
+            Some(home.as_os_str())
         );
         assert_eq!(
             environment.variable(OsStr::new("GH_TOKEN")),

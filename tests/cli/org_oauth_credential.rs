@@ -67,7 +67,6 @@ fn oauth(audience: &str) -> Value {
         "connectedBy": PRINCIPAL_ID,
         "subject": "jira-user",
         "scopes": ["read"],
-        "authorizations": [],
         "material": SENTINEL
     })
 }
@@ -259,13 +258,24 @@ fn connect_refuses_unknown_providers_and_options_for_other_credential_kinds() {
     );
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("--runs"), "{}", stderr(&output));
-    for args in [
-        ["connect", "github", "--runs", "app"],
-        ["connect", "jira", "--api-key-file", "key"],
-    ] {
-        let output = org(&server, &credential, &args);
-        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    for provider in ["gitlab", "linear", "slack"] {
+        let output = org(
+            &server,
+            &credential,
+            &["connect", provider, "--runs", "app"],
+        );
+        let diagnostic = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{provider}: {diagnostic}");
+        assert!(diagnostic.contains("--runs"), "{provider}: {diagnostic}");
     }
+    let output = org(
+        &server,
+        &credential,
+        &["connect", "jira", "--api-key-file", "key"],
+    );
+    let diagnostic = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{diagnostic}");
+    assert!(diagnostic.contains("--api-key-file"), "{diagnostic}");
     assert_eq!(request_lines(&server.finish()), [READ_SERVED, READ_SERVED]);
 }
 
@@ -282,8 +292,7 @@ fn connect_routes_a_served_token_service_to_token_storage() {
         "version": 1,
         "connectedBy": PRINCIPAL_ID,
         "connectedAt": "2026-11-18T09:00:00Z",
-        "createdAt": "2026-11-18T09:00:00Z",
-        "authorizations": []
+        "createdAt": "2026-11-18T09:00:00Z"
     });
     let stored = http_response_with_headers(
         "201 Created",
@@ -310,33 +319,12 @@ fn connect_routes_a_served_token_service_to_token_storage() {
     );
 }
 
-const AUTHORIZATION_ID: &str = "pga_01k0z6r1w8f4jy2m7q9v3x5abc";
 const REVOKE_OAUTH: &str = "DELETE /api/v1/organizations/acme/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-const AUTHORIZE_OAUTH: &str = "POST /api/v1/organizations/acme/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
-const DEAUTHORIZE_OAUTH: &str = "DELETE /api/v1/organizations/acme/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/pga_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 
-fn authorization() -> Value {
-    json!({
-        "id": AUTHORIZATION_ID,
-        "runnerId": grant::RUNNER_ID,
-        "organizationId": ORGANIZATION_ID,
-        "createdAt": "2026-11-13T08:03:00Z"
-    })
-}
-
-fn oauth_with_runner() -> Value {
+fn oauth_connected_by_another_member() -> Value {
     let mut item = oauth("app_runs");
     item["connectedBy"] = org_integration::OTHER_PRINCIPAL_ID.into();
-    item["authorizations"] = json!([authorization()]);
     item
-}
-
-fn runner() -> Vec<u8> {
-    grant::registrations(&[grant::registration(
-        (grant::RUNNER_ID, ORGANIZATION_ID, "build-1"),
-        "online",
-        "enabled",
-    )])
 }
 
 #[test]
@@ -344,21 +332,21 @@ fn list_renders_the_oauth_credential_after_tokens_and_in_its_own_json_key() {
     use org_integration::{
         LIST_ACME_GITLAB, LIST_ACME_HOST_CREDENTIALS, LIST_ACME_INSTALLATIONS, LIST_ACME_LINEAR,
         LIST_ACME_SECRETS, LIST_ACME_SLACK, LIST_ACME_TOKENS, OTHER_PRINCIPAL_NAME,
-        READ_ACME_DIRECTORY, acme_example_token, directory, no_authorizations,
+        READ_ACME_DIRECTORY, acme_example_token, directory, empty_list,
     };
 
     let answers = || {
         vec![
-            no_authorizations(),
-            no_authorizations(),
-            no_authorizations(),
-            no_authorizations(),
+            empty_list(),
+            empty_list(),
+            empty_list(),
+            empty_list(),
             served(),
             list(&[acme_example_token()]),
             list(&[]),
-            list(&[oauth_with_runner()]),
+            list(&[oauth_connected_by_another_member()]),
             directory(),
-            no_authorizations(),
+            empty_list(),
         ]
     };
     let (server, _directory, credential) = prepared([answers(), answers()].concat());
@@ -377,7 +365,7 @@ fn list_renders_the_oauth_credential_after_tokens_and_in_its_own_json_key() {
         "stored",
         "app_runs",
         OTHER_PRINCIPAL_NAME,
-        grant::RUNNER_ID,
+        "runner state: ready",
     ] {
         assert!(oauth.contains(expected), "{expected}: {shown}");
     }
@@ -389,7 +377,9 @@ fn list_renders_the_oauth_credential_after_tokens_and_in_its_own_json_key() {
     let oauth = &document["oauthCredentials"][0];
     assert_eq!(oauth["id"], OAUTH_GRANT_ID);
     assert_eq!(oauth["connectedByName"], OTHER_PRINCIPAL_NAME);
-    assert_eq!(oauth["authorizations"][0]["runnerId"], grant::RUNNER_ID);
+    assert_eq!(oauth["runnerState"], "ready");
+    assert_eq!(oauth["nextAction"], "none");
+    assert!(oauth.get("authorizations").is_none(), "{oauth}");
 
     let expected = [
         LIST_ACME_INSTALLATIONS,
@@ -413,7 +403,7 @@ fn list_renders_the_oauth_credential_after_tokens_and_in_its_own_json_key() {
 fn show_renders_the_organizations_credential_and_explains_stored_custody() {
     use org_integration::{OTHER_PRINCIPAL_NAME, READ_ACME_DIRECTORY, directory};
 
-    let stored = oauth_with_runner();
+    let stored = oauth_connected_by_another_member();
     let mut brokered = stored.clone();
     brokered["custody"] = "brokered".into();
     let (server, _directory, credential) = prepared(vec![
@@ -434,11 +424,12 @@ fn show_renders_the_organizations_credential_and_explains_stored_custody() {
         "connected by",
         OTHER_PRINCIPAL_NAME,
         "subject: jira-user",
-        grant::RUNNER_ID,
+        "runner state: ready",
         "durable token",
     ] {
         assert!(shown.contains(expected), "{expected}: {shown}");
     }
+    assert!(!shown.contains(grant::RUNNER_ID), "{shown}");
 
     let shown = org(&server, &credential, &["show", "jira"]);
     assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
@@ -457,128 +448,6 @@ fn show_renders_the_organizations_credential_and_explains_stored_custody() {
         request_lines(&server.finish()),
         [expected, expected].concat()
     );
-}
-
-#[test]
-fn authorize_states_each_audience_and_requires_confirmation_before_writing() {
-    for (audience, reach) in [
-        ("app_runs", "the organization's app runs"),
-        ("all_runs", "holds no credential of their own"),
-    ] {
-        let (server, _directory, credential) =
-            prepared(vec![served(), list(&[oauth(audience)]), runner()]);
-        let output = org(
-            &server,
-            &credential,
-            &["authorize", "jira", "--runner", "build-1"],
-        );
-        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-        let text = stderr(&output);
-        assert!(text.contains(reach), "{reach}: {text}");
-        assert!(text.contains("--yes"), "{text}");
-        assert_eq!(
-            request_lines(&server.finish()),
-            [
-                READ_SERVED,
-                LIST_OAUTH,
-                org_integration::LIST_RUNNERS_OF_ACME
-            ]
-        );
-    }
-
-    let accepted = http_response_with_headers(
-        "201 Created",
-        Some("application/json"),
-        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
-        &serde_json::to_vec(&authorization()).unwrap(),
-    );
-    let (server, _directory, credential) = prepared(vec![
-        served(),
-        list(&[oauth("all_runs")]),
-        runner(),
-        accepted,
-        served(),
-        list(&[oauth("all_runs")]),
-        runner(),
-        problem("409 Conflict", 409, "credential-already-authorized"),
-    ]);
-    let args = &[
-        "authorize",
-        "jira",
-        "--runner",
-        "build-1",
-        "--yes",
-        "--json",
-    ];
-    let output = org(&server, &credential, args);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(grant::json_output(&output)["outcome"], "authorized");
-    let output = org(&server, &credential, args);
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert_eq!(grant::json_output(&output)["outcome"], "already_authorized");
-    let output = org(
-        &server,
-        &credential,
-        &[
-            "authorize",
-            "jira",
-            "--runner",
-            "build-1",
-            "--project",
-            "example",
-            "--yes",
-        ],
-    );
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("--project"), "{}", stderr(&output));
-    let expected = [
-        READ_SERVED,
-        LIST_OAUTH,
-        org_integration::LIST_RUNNERS_OF_ACME,
-        AUTHORIZE_OAUTH,
-    ];
-    let requests = server.finish();
-    assert_eq!(request_lines(&requests), [expected, expected].concat());
-    assert_eq!(
-        request_body(&requests[3]),
-        json!({"runnerId": grant::RUNNER_ID})
-    );
-    assert!(!header_value(&requests[3], "idempotency-key").is_empty());
-}
-
-#[test]
-fn deauthorize_uses_the_named_runners_authorization_in_force() {
-    let (server, _directory, credential) = prepared(vec![
-        served(),
-        list(&[oauth_with_runner()]),
-        runner(),
-        grant::deleted(),
-    ]);
-    let output = org(
-        &server,
-        &credential,
-        &[
-            "deauthorize",
-            "jira",
-            "--runner",
-            "build-1",
-            "--yes",
-            "--json",
-        ],
-    );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(grant::json_output(&output)["outcome"], "deauthorized");
-    let requests = server.finish();
-    assert_eq!(
-        request_lines(&requests),
-        [
-            READ_SERVED,
-            LIST_OAUTH,
-            grant::LIST_ACME_RUNNERS,
-            DEAUTHORIZE_OAUTH
-        ]
-    );
-    assert!(!header_value(&requests[3], "idempotency-key").is_empty());
 }
 
 #[test]
@@ -617,93 +486,21 @@ fn a_name_held_by_neither_kind_is_not_found_and_names_connect() {
 }
 
 #[test]
-fn each_owner_write_reports_a_403_as_forbidden() {
-    let forbidden = || problem("403 Forbidden", 403, "forbidden");
+fn disconnect_reports_a_403_as_forbidden() {
     let (server, _directory, credential) = prepared(vec![
         served(),
         list(&[oauth("app_runs")]),
-        runner(),
-        forbidden(),
-        served(),
-        list(&[oauth_with_runner()]),
-        runner(),
-        forbidden(),
-        served(),
-        list(&[oauth("app_runs")]),
-        forbidden(),
+        problem("403 Forbidden", 403, "forbidden"),
     ]);
-    for args in [
-        &[
-            "authorize",
-            "jira",
-            "--runner",
-            "build-1",
-            "--yes",
-            "--json",
-        ][..],
-        &[
-            "deauthorize",
-            "jira",
-            "--runner",
-            "build-1",
-            "--yes",
-            "--json",
-        ],
+    let output = org(
+        &server,
+        &credential,
         &["disconnect", "jira", "--yes", "--json"],
-    ] {
-        let output = org(&server, &credential, args);
-        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-        assert_eq!(grant::json_output(&output)["outcome"], "forbidden");
-    }
-    assert_eq!(
-        request_lines(&server.finish()),
-        [
-            READ_SERVED,
-            LIST_OAUTH,
-            org_integration::LIST_RUNNERS_OF_ACME,
-            AUTHORIZE_OAUTH,
-            READ_SERVED,
-            LIST_OAUTH,
-            grant::LIST_ACME_RUNNERS,
-            DEAUTHORIZE_OAUTH,
-            READ_SERVED,
-            LIST_OAUTH,
-            REVOKE_OAUTH,
-        ]
     );
-}
-
-#[test]
-fn a_pool_is_refused_for_an_oauth_credential_naming_the_runner_option() {
-    let pools = || json_http_response("200 OK", super::runner_administration::pool_list_body());
-    let (server, _directory, credential) = prepared(vec![
-        pools(),
-        served(),
-        list(&[oauth_with_runner()]),
-        pools(),
-        served(),
-        list(&[oauth_with_runner()]),
-    ]);
-    for leaf in ["authorize", "deauthorize"] {
-        let output = org(
-            &server,
-            &credential,
-            &[leaf, "jira", "--pool", "builders", "--yes"],
-        );
-        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-        assert!(output.stdout.is_empty(), "{}", stdout(&output));
-        assert!(stderr(&output).contains("--runner"), "{}", stderr(&output));
-    }
-    let pools = "GET /api/v1/organizations/acme/runner-pools?limit=200 HTTP/1.1";
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(grant::json_output(&output)["outcome"], "forbidden");
     assert_eq!(
         request_lines(&server.finish()),
-        [
-            pools,
-            READ_SERVED,
-            LIST_OAUTH,
-            pools,
-            READ_SERVED,
-            LIST_OAUTH
-        ]
+        [READ_SERVED, LIST_OAUTH, REVOKE_OAUTH]
     );
 }

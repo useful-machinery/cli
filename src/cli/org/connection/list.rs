@@ -1,6 +1,5 @@
 //! `useful org credential list`: the organization's connections to every provider in one
-//! list, each with the runners' authorizations in force for it, then the organization's
-//! tokens, secrets and OAuth credentials, then the host credential declarations.
+//! list, followed by its tokens, secrets, OAuth credentials and host credential declarations.
 use std::io::{self, Write};
 
 use anyhow::Context;
@@ -8,12 +7,12 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::Value;
 use useful_api::{
-    GitHubFailure, GitHubInstallation, GitLabFailure, HostCredential, LinearConnection,
-    LinearFailure, ResourceFailure, SlackConnection, SlackFailure, UnreachableCategory,
+    CredentialAudience, GitHubFailure, GitHubInstallation, GitLabFailure, HostCredential,
+    LinearConnection, LinearFailure, ResourceFailure, SlackConnection, SlackFailure,
+    UnreachableCategory,
 };
 use useful_human_auth::Deployment;
 
-use super::authorization::{self, InForce};
 use super::token::OrgTokens;
 use super::{github, gitlab, host_credential, linear, slack};
 use crate::cli::account::grant::output as grant_output;
@@ -70,16 +69,6 @@ impl Provider {
             Self::Slack => "slack",
         }
     }
-
-    /// The provider id a connection authorization names: GitLab's is `gitlab.com`.
-    pub(in crate::cli) const fn wire(self) -> &'static str {
-        match self {
-            Self::Github => "github",
-            Self::Gitlab => "gitlab.com",
-            Self::Linear => "linear",
-            Self::Slack => "slack",
-        }
-    }
 }
 
 /// One connection as the list prints it, with the record its provider's route returned.
@@ -91,14 +80,14 @@ struct Item {
     name: Option<String>,
     #[serde(rename = "integration")]
     connection: Value,
-    // When a GitHub installation's authority was verified, or that it was not, which the report
-    // prints on its row; `connection` carries `authorityVerifiedAt`.
+    // The GitHub installation fields the human report prints on its row.
     #[serde(skip)]
-    authority: Option<String>,
-    // The runners' authorizations in force for the connection, where the organization's were
-    // read and answered.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    authorizations: Option<InForce>,
+    github: Option<GitHubListFields>,
+}
+
+struct GitHubListFields {
+    authority: String,
+    audience: CredentialAudience,
 }
 
 /// A provider whose list was not read, and why.
@@ -250,26 +239,9 @@ fn list(
         return refusal.write(deployment, organization, options);
     }
     let api_url = deployment.fingerprint().api_url();
-    // Authorizations, tokens and host credential declarations are read with a member's session.
+    // Stored credentials and host credential declarations are read with a member's session.
     let session = options.authentication.kind() == PrincipalAuthenticationKind::HumanSession;
     let policy = options.http.transport_policy();
-    let mut authorizable = items
-        .iter_mut()
-        .filter(|item| item.provider != Provider::Slack.as_str())
-        .peekable();
-    if session && authorizable.peek().is_some() {
-        match authorization::in_force(deployment, policy, organization, None)? {
-            Ok(Some(authorizations)) => {
-                for item in authorizable {
-                    item.authorizations = Some(InForce::of(&authorizations, &item.id));
-                }
-            }
-            Ok(None) => {}
-            Err(failure) => {
-                return grant_output::report(api_url, &failure).write(api_url, options.json);
-            }
-        }
-    }
     let (credentials, host_credentials) = if session && only.is_none() {
         let tokens = OrgTokens {
             deployment,
@@ -364,17 +336,6 @@ impl Record {
         }
     }
 
-    /// The account the connection acts as: the GitHub account's login, the GitLab bot user's
-    /// username or the Linear workspace's name, where the record names one.
-    pub(in crate::cli) fn account(&self) -> Option<&str> {
-        match self {
-            Self::Github(installation) => Some(&installation.provider_account_login),
-            Self::Gitlab(connection) => connection["providerUser"]["username"].as_str(),
-            Self::Linear(connection) => connection.workspace_name.as_deref(),
-            Self::Slack(connection) => Some(&connection.workspace_name),
-        }
-    }
-
     /// The connection's ID, provider, state and name as a list row prints them.
     pub(in crate::cli) fn row(&self) -> String {
         row(
@@ -400,11 +361,13 @@ impl Record {
             state: self.state().to_owned(),
             name: self.name().map(str::to_owned),
             connection,
-            authority: match self {
-                Self::Github(installation) => Some(github::authority(installation)),
+            github: match self {
+                Self::Github(installation) => Some(GitHubListFields {
+                    authority: github::authority(installation),
+                    audience: installation.credential.audience,
+                }),
                 Self::Gitlab(_) | Self::Linear(_) | Self::Slack(_) => None,
             },
-            authorizations: None,
         })
     }
 }
@@ -488,12 +451,13 @@ fn write_list(listed: &Listed<'_>, json: bool) -> anyhow::Result<()> {
     writeln!(output, "✓ Integrations listed.")?;
     for item in listed.items {
         let row = row(&item.id, item.provider, &item.state, item.name.as_deref());
-        match &item.authority {
-            Some(authority) => writeln!(output, "{row}  authority {authority}")?,
+        match &item.github {
+            Some(fields) => writeln!(
+                output,
+                "{row}  authority {}  audience {}",
+                fields.authority, fields.audience
+            )?,
             None => writeln!(output, "{row}")?,
-        }
-        if let Some(authorizations) = &item.authorizations {
-            authorizations.write_human(&mut output, "  ")?;
         }
     }
     for provider in listed.unlisted {

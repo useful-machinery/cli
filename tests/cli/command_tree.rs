@@ -151,15 +151,8 @@ fn usage_requires(help: &str, flag: &str) -> bool {
 
 #[test]
 fn installed_command_tree_follows_the_command_grammar() {
-    const OTHER_CONFIRMATIONS: [&str; 7] = [
-        "account credential authorize",
-        "account credential deauthorize",
-        "org credential authorize",
-        "org credential deauthorize",
-        "org credential declare",
-        "project update",
-        "runner prune",
-    ];
+    const OTHER_CONFIRMATIONS: [&str; 3] =
+        ["org credential declare", "project update", "runner prune"];
     const UNPAGINATED_LISTS: [&str; 6] = [
         "account credential list",
         "account notification list",
@@ -350,6 +343,46 @@ impl SignedOutCheckout {
 }
 
 #[test]
+fn retired_org_credential_authorization_commands_are_unrecognized() {
+    assert_retired_credential_authorization_commands("org", "github");
+}
+
+#[test]
+fn retired_account_credential_authorization_commands_are_unrecognized() {
+    assert_retired_credential_authorization_commands("account", "linear");
+}
+
+fn assert_retired_credential_authorization_commands(owner: &str, provider: &str) {
+    let checkout = SignedOutCheckout::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+
+    for verb in ["authorize", "deauthorize"] {
+        let args = [
+            owner,
+            "credential",
+            verb,
+            provider,
+            "--runner",
+            "build-1",
+            "--yes",
+        ];
+        let output = checkout.run(&args, &origin);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("unrecognized subcommand '{verb}'")),
+            "{stderr}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "{args:?} opened a network connection"
+        );
+    }
+}
+
+#[test]
 fn earlier_and_conflicting_command_lines_are_usage_errors() {
     let checkout = SignedOutCheckout::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -494,13 +527,6 @@ fn documented_scenario_arguments_reach_their_installed_leaf() {
                     row.cloud_change
                 );
                 args.extend([&flag, row.value]);
-            }
-            if path == "account credential authorize" {
-                // The documented interactive form requires confirmation on a pipe.
-                let refused = invoke(&args);
-                assert_eq!(refused.status.code(), Some(2));
-                assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));
-                args.push("--yes");
             }
             let output = invoke(&args);
             let expected = match path.as_str() {

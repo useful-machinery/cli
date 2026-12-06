@@ -15,10 +15,10 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CredentialRemoval : Whether the runner of an ended authorization has confirmed removing the copy of the login it kept. A confirmation says nothing of copies a step may have made, nor of the session at the provider.
+/// CredentialRemoval : Whether the runner of an ended binding has confirmed removing the copy of the login it kept. A confirmation says nothing of copies a step may have made, nor of the session at the provider.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialRemoval {
-    /// `not_delivered` when Cloud never delivered the login under the authorization; `pending` until the runner, asking after the end, names the provider without the login installed; then `confirmed`.
+    /// `not_delivered` when Cloud never delivered the login under the binding; `pending` until the runner, asking after the end, names the provider without the login installed; then `confirmed`.
     #[serde(rename = "state")]
     pub state: State,
     /// The time of the runner's request that confirmed the removal, present exactly with `confirmed`.
@@ -27,7 +27,7 @@ pub struct CredentialRemoval {
 }
 
 impl CredentialRemoval {
-    /// Whether the runner of an ended authorization has confirmed removing the copy of the login it kept. A confirmation says nothing of copies a step may have made, nor of the session at the provider.
+    /// Whether the runner of an ended binding has confirmed removing the copy of the login it kept. A confirmation says nothing of copies a step may have made, nor of the session at the provider.
     pub fn new(state: State) -> CredentialRemoval {
         CredentialRemoval {
             state,
@@ -35,7 +35,7 @@ impl CredentialRemoval {
         }
     }
 }
-/// `not_delivered` when Cloud never delivered the login under the authorization; `pending` until the runner, asking after the end, names the provider without the login installed; then `confirmed`.
+/// `not_delivered` when Cloud never delivered the login under the binding; `pending` until the runner, asking after the end, names the provider without the login installed; then `confirmed`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum State {
     #[serde(rename = "not_delivered")]

@@ -277,8 +277,6 @@ fn connection_and_candidate_verbs_use_exact_resources_and_explicit_bodies() {
             "200 OK",
             serde_json::json!({"items":[active_connection()],"nextCursor":null}),
         ),
-        super::connection::no_authorizations(),
-        super::connection::no_authorizations(),
         json_http_response("200 OK", active_connection()),
         json_http_response("200 OK", disconnected_connection()),
     ]);
@@ -355,9 +353,9 @@ fn connection_and_candidate_verbs_use_exact_resources_and_explicit_bodies() {
         Some("test-key.activate"),
     );
     request(&requests[5], "GET", "?limit=100", None, None);
-    request(&requests[8], "GET", &suffix, None, None);
+    request(&requests[6], "GET", &suffix, None, None);
     request(
-        &requests[9],
+        &requests[7],
         "POST",
         &format!("{suffix}/disconnect"),
         Some(serde_json::json!({"expectedVersion":4})),
@@ -970,10 +968,7 @@ fn active_connection_rendering_uses_only_nonsecret_metadata() {
     let mut active = active_connection();
     // A malformed upstream extension cannot turn an unknown field into CLI output.
     active["token"]["material"] = SECRET.into();
-    let (server, _dir, credential) = prepared(vec![
-        super::connection::no_authorizations(),
-        json_http_response("200 OK", active),
-    ]);
+    let (server, _dir, credential) = prepared(vec![json_http_response("200 OK", active)]);
     let output = run_with_env(
         &[
             "org",
@@ -997,7 +992,7 @@ fn active_connection_rendering_uses_only_nonsecret_metadata() {
         assert!(text.contains(value));
     }
     assert!(!text.contains(SECRET));
-    assert_eq!(server.finish().len(), 2);
+    assert_eq!(server.finish().len(), 1);
 }
 
 #[test]

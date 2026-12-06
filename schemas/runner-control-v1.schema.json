@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://docs.usefulmachinery.com/schemas/runner-control-v1.schema.json",
   "title": "Useful Machinery Runner Local Control Protocol V1",
-  "description": "One request or response JSON object. The wire protocol appends exactly one LF and limits requests to 4096 bytes, the overview, assignment, kept and pruned answers to 1048576 bytes and every other response to 131072 bytes, including that LF. Every request is closed, and only three carry more than schemaVersion and operation: the assignment request its assignmentId and, optionally, run and step, and the kept and prune requests exactly all, a boolean. Every answer but the overview and the assignment is closed; those two are open at every level.",
+  "description": "One request or response JSON object. The wire protocol appends exactly one LF and limits requests to 4096 bytes, the overview, assignment, kept and pruned answers to 1048576 bytes and every other response to 262144 bytes, including that LF. Every request is closed, and only three carry more than schemaVersion and operation: the assignment request its assignmentId and, optionally, run and step, and the kept and prune requests exactly all, a boolean. Every answer but the overview and the assignment is closed; those two are open at every level.",
   "oneOf": [
     { "$ref": "#/$defs/statusRequest" },
     { "$ref": "#/$defs/drainRequest" },
@@ -23,6 +23,41 @@
     { "$ref": "#/$defs/errorResponse" }
   ],
   "$defs": {
+    "codexLogins": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["credentialId", "state"],
+        "properties": {
+          "credentialId": { "type": "string", "pattern": "^agl_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
+          "generation": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+          "state": {
+            "enum": [
+              "delivered", "not_authorized", "revoked", "foreign_login", "unsupported_target",
+              "stale_generation", "cloud_unavailable", "install_failed"
+            ]
+          },
+          "installedAt": { "type": "string", "format": "date-time" },
+          "lastUse": { "enum": ["accepted", "refused", "exhausted"] },
+          "lastUseAt": { "type": "string", "format": "date-time" },
+          "resetsAt": { "type": "string", "format": "date-time" }
+        },
+        "dependentRequired": {
+          "generation": ["installedAt"],
+          "installedAt": ["generation"],
+          "lastUse": ["lastUseAt", "generation"],
+          "lastUseAt": ["lastUse"],
+          "resetsAt": ["lastUse"]
+        },
+        "dependentSchemas": {
+          "resetsAt": { "properties": { "lastUse": { "const": "exhausted" } } }
+        },
+        "if": { "properties": { "state": { "const": "delivered" } } },
+        "then": { "required": ["generation"] }
+      }
+    },
     "statusRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -221,13 +256,65 @@
         "resetsAt": { "properties": { "lastUse": { "const": "exhausted" } } }
       }
     },
+    "declarationReadiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "cloudProvider",
+        "state"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^hcd_[0-7][0-9a-hjkmnp-tv-z]{25}$"
+        },
+        "cloudProvider": {
+          "enum": [
+            "bedrock",
+            "vertex",
+            "foundry"
+          ]
+        },
+        "state": {
+          "enum": [
+            "found",
+            "not_found"
+          ]
+        },
+        "lastUse": {
+          "enum": [
+            "accepted",
+            "refused"
+          ]
+        },
+        "lastUseAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "dependentRequired": {
+        "lastUse": [
+          "lastUseAt"
+        ],
+        "lastUseAt": [
+          "lastUse"
+        ]
+      }
+    },
     "credentialReadiness": {
       "description": "Each provider's readiness as the runner last recorded it in runner-credentials-v3, without the path of an install.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["updatedAt", "providers"],
+      "required": ["updatedAt", "providers", "logins"],
       "properties": {
         "updatedAt": { "type": "string", "format": "date-time" },
+        "declarations": {
+          "type": "array",
+          "maxItems": 3,
+          "items": { "$ref": "#/$defs/declarationReadiness" }
+        },
+        "logins": { "$ref": "#/$defs/codexLogins" },
         "signIns": {
           "type": "array",
           "maxItems": 256,
@@ -250,48 +337,14 @@
         "provider": { "enum": ["claude_code", "codex"] },
         "state": {
           "enum": [
-            "delivered",
-            "not_authorized",
-            "revoked",
-            "foreign_login",
-            "unsupported_target",
-            "stale_generation",
-            "cloud_unavailable",
-            "install_failed"
+            "delivered", "not_authorized", "revoked", "foreign_login", "unsupported_target",
+            "stale_generation", "cloud_unavailable", "install_failed"
           ]
         },
-        "credentialId": { "type": "string", "pattern": "^agl_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
-        "generation": { "type": "integer", "minimum": 1 },
         "checkedAt": { "type": "string", "format": "date-time" },
-        "installedAt": { "type": "string", "format": "date-time" },
-        "selected": {
-          "description": "Whether the provider was selected, which a serving process of an earlier release reports; nothing reads it, and a current serving process reports it on no entry.",
-          "type": "boolean"
-        },
-        "lastUse": {
-          "description": "How the provider answered the last use of the login installed, as the readiness document records it.",
-          "enum": ["accepted", "refused", "exhausted"]
-        },
-        "lastUseAt": {
-          "description": "When that last use was, as the readiness document records it; absent where a serving process that predates it answers.",
-          "type": "string",
-          "format": "date-time"
-        },
-        "resetsAt": { "type": "string", "format": "date-time" },
-        "source": {
-          "description": "Where the coding agent's login comes from, as the readiness document records it; absent where it records none, and where a serving process that predates it answers.",
-          "enum": ["host", "credential"]
-        }
-      },
-      "dependentRequired": {
-        "generation": ["credentialId", "installedAt"],
-        "installedAt": ["generation"],
-        "lastUse": ["generation"],
-        "lastUseAt": ["lastUse"],
-        "resetsAt": ["lastUse"]
-      },
-      "if": { "required": ["resetsAt"] },
-      "then": { "properties": { "lastUse": { "const": "exhausted" } } }
+        "selected": { "type": "boolean" },
+        "source": { "enum": ["host", "credential"] }
+      }
     },
     "brokeredAgentLogin": {
       "description": "An OAuth provider's entry as the readiness document records it.",
@@ -317,10 +370,10 @@
           "type": "string",
           "pattern": "^pgr_[0-7][0-9a-hjkmnp-tv-z]{25}$"
         },
-        "authorizationId": {
-          "description": "The integration authorization a delivered github token was issued under, in place of a credential ID, as the readiness document records it; absent where a serving process that predates it answers.",
+        "installationId": {
+          "description": "The organization's GitHub App installation a delivered github token was issued under, in place of a credential ID, as the readiness document records it; absent where a serving process that predates it answers.",
           "type": "string",
-          "pattern": "^cna_[0-7][0-9a-hjkmnp-tv-z]{25}$"
+          "pattern": "^ghi_[0-7][0-9a-hjkmnp-tv-z]{25}$"
         },
         "generation": { "type": "integer", "minimum": 1 },
         "expiresAt": { "type": "string", "format": "date-time" },
@@ -340,7 +393,7 @@
           "format": "date-time"
         },
         "source": {
-          "description": "Where the provider's credential came from for that assignment, as the readiness document records it: host, credential, or on github's entry alone org_integration, the organization's GitHub App installation under an integration authorization; absent where it records none, and where a serving process that predates it answers.",
+          "description": "Where the provider's credential came from for that assignment, as the readiness document records it: host, credential, or on github's entry alone org_integration, the organization's GitHub App installation; absent where it records none, and where a serving process that predates it answers.",
           "enum": ["host", "credential", "org_integration"]
         }
       },
@@ -354,12 +407,12 @@
           "if": { "properties": { "state": { "const": "delivered" } } },
           "then": {
             "required": ["generation", "expiresAt"],
-            "oneOf": [{ "required": ["credentialId"] }, { "required": ["authorizationId"] }]
+            "oneOf": [{ "required": ["credentialId"] }, { "required": ["installationId"] }]
           },
           "else": {
             "properties": {
               "credentialId": false,
-              "authorizationId": false,
+              "installationId": false,
               "generation": false,
               "expiresAt": false
             }
@@ -369,7 +422,7 @@
           "if": { "properties": { "provider": { "const": "github" } } },
           "else": {
             "properties": {
-              "authorizationId": false,
+              "installationId": false,
               "source": { "enum": ["host", "credential"] }
             }
           }
@@ -457,9 +510,10 @@
         "credentials": {
           "description": "Each provider's readiness with the members status gives; an entry a reader cannot read as its own is kept as its provider and state.",
           "type": "object",
-          "required": ["updatedAt", "providers"],
+          "required": ["updatedAt", "providers", "logins"],
           "properties": {
             "updatedAt": { "type": "string", "format": "date-time" },
+            "logins": { "$ref": "#/$defs/codexLogins" },
             "providers": {
               "type": "array",
               "items": {

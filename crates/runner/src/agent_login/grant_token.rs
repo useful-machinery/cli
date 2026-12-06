@@ -43,11 +43,11 @@ use useful_execution::{
 };
 
 use super::cloud::{
-    AgentLoginCloud, AssignmentSignInAnswer, CloudFailure, CredentialPicksRequest,
-    CredentialReason, GrantAccessToken, GrantProvider, GrantProvidersFailure,
-    GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal, GrantTokenRequest, IssuedSecret,
-    IssuedToken, IssuedTokenSide, Issuer, ListedProvider, SecretFailure, SecretRefusal,
-    SecretRequest, TokenFailureOutcome, TokenFailureRequest,
+    AgentLoginCloud, AssignmentLoginAnswer, AssignmentSignInAnswer, CloudFailure,
+    CredentialPicksRequest, CredentialReason, GrantAccessToken, GrantProvider,
+    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
+    GrantTokenRequest, IssuedSecret, IssuedToken, IssuedTokenSide, Issuer, ListedProvider,
+    SecretFailure, SecretRefusal, SecretRequest, TokenFailureOutcome, TokenFailureRequest,
 };
 use super::codex;
 use super::directory::{self, LoginDirectory};
@@ -456,7 +456,7 @@ pub(super) struct HeldToken {
     offering: Offering,
     asked_at: IntegrationAs,
     pub(super) side: IssuedTokenSide,
-    /// The grant or `github`'s connection authorization, as issued, which the run's credential picks name.
+    /// The grant or `github`'s installation, as issued, which the run's credential picks name.
     pub(super) issuer: Issuer,
     file: PathBuf,
     pub(super) generation: u64,
@@ -924,6 +924,28 @@ impl StepTokens {
         self.wait_for_answer(step, || self.resolve_once(provider, side, wait_for_cloud))
     }
 
+    pub(super) fn ask_login(&self) -> io::Result<Result<AssignmentLoginAnswer, CloudFailure>> {
+        self.ensure_active()?;
+        let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
+        let answer = setup.assignment_login(&self.boot_id, &self.assignment_id);
+        self.ensure_active()?;
+        Ok(answer)
+    }
+
+    pub(super) fn resolve_login(
+        &self,
+        step: (&str, &str),
+        declared: bool,
+    ) -> io::Result<AssignmentLoginAnswer> {
+        if declared {
+            self.wait_for_answer(step, || Ok(self.ask_login()?.ok()))
+        } else {
+            Ok(self
+                .ask_login()?
+                .unwrap_or(AssignmentLoginAnswer::NotConnected))
+        }
+    }
+
     pub(super) fn ask_sign_in(&self) -> io::Result<Result<AssignmentSignInAnswer, CloudFailure>> {
         self.ensure_active()?;
         let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
@@ -1305,7 +1327,7 @@ struct GrantDue {
     side: IssuedTokenSide,
     /// The file the admission kept the token in.
     file: PathBuf,
-    /// The grant or connection authorization the token
+    /// The grant or installation the token
     /// the runner last kept was issued under.
     issuer: Issuer,
     /// The generation of the token the runner last kept.
@@ -1508,7 +1530,7 @@ pub(crate) struct RefreshStep {
     side: IssuedTokenSide,
     /// The file the admission kept the token in.
     file: PathBuf,
-    /// The grant or connection authorization the token
+    /// The grant or installation the token
     /// the runner last kept was issued under.
     issuer: Issuer,
     /// The generation of the token the runner last kept.
@@ -1528,7 +1550,7 @@ pub(crate) struct RefreshStep {
 /// and, for one of the runner's three, its readiness entry: the three's
 /// from the readiness document, and any other provider's as the refresh
 /// task carries it for the assignment. A token issued under another
-/// grant or connection authorization, or one of
+/// grant or installation, or one of
 /// another kind, is a change, whatever its generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Recorded {
@@ -1802,9 +1824,11 @@ impl StepTokens {
                 if matches!(
                     failure,
                     SecretFailure::Cloud(_)
-                        | SecretFailure::Refused(
-                            SecretRefusal::AssignmentNotCurrent | SecretRefusal::Unavailable
-                        )
+                        | SecretFailure::Refused {
+                            reason: SecretRefusal::AssignmentNotCurrent
+                                | SecretRefusal::Unavailable,
+                            ..
+                        }
                 ) {
                     Some(retry(&mut slot, Some(failure)))
                 } else {
@@ -1821,9 +1845,10 @@ impl StepTokens {
     pub(super) fn record_secret_failure(&self, failure: SecretFailure) {
         let cause = match failure {
             SecretFailure::Cloud(failure) => failure.cause(),
-            SecretFailure::Refused(
-                SecretRefusal::AssignmentNotCurrent | SecretRefusal::Unavailable,
-            ) => FailureCause::HttpStatus(ASSIGNMENT_NOT_CURRENT_STATUS),
+            SecretFailure::Refused {
+                reason: SecretRefusal::AssignmentNotCurrent | SecretRefusal::Unavailable,
+                ..
+            } => FailureCause::HttpStatus(ASSIGNMENT_NOT_CURRENT_STATUS),
             _ => return,
         };
         self.files.record_failure(
@@ -2175,7 +2200,7 @@ impl Asking<'_> {
             match outcome.provider.agent_login_provider() {
                 Some(provider) => {
                     let mut entry = self.entry(provider, outcome);
-                    entry.source = credential_source(provider, mode, service, None, Some(tokens));
+                    entry.source = credential_source(provider, mode, service, Some(tokens));
                     let recorded = previous.and_then(|document| document.grant(provider));
                     self.record(Phase::Admission, &Recorded::of(recorded), outcome);
                     document.record_grant(entry);
@@ -2191,7 +2216,7 @@ impl Asking<'_> {
 
     /// Asks Cloud again for the token `step` names, for the assignment whose files
     /// these are: keeps a token of a newer generation, or one issued under another
-    /// grant or connection authorization whatever its generation,
+    /// grant or installation whatever its generation,
     /// in place of the held one, at the same path in one step; answers the expiry an
     /// answer for the held token names, which the task holds for the file from then
     /// on; leaves the file as it is when Cloud did not answer usefully, unless the

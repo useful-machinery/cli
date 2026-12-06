@@ -15,12 +15,12 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ImportProviderCredentialRequest : A member's import of a Codex sign-in as a native credential for one organization.
+/// ImportProviderCredentialRequest : A member's import of a Codex sign-in as a native credential bound to one runner.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportProviderCredentialRequest {
-    /// The organization the credential is for, by opaque ID or slug.
-    #[serde(rename = "organization")]
-    pub organization: String,
+    /// The opaque ID of the runner the credential is bound to.
+    #[serde(rename = "runnerId")]
+    pub runner_id: String,
     /// The coding agent the login signs in.
     #[serde(rename = "provider")]
     pub provider: Provider,
@@ -33,15 +33,15 @@ pub struct ImportProviderCredentialRequest {
 }
 
 impl ImportProviderCredentialRequest {
-    /// A member's import of a Codex sign-in as a native credential for one organization.
+    /// A member's import of a Codex sign-in as a native credential bound to one runner.
     pub fn new(
-        organization: String,
+        runner_id: String,
         provider: Provider,
         record_schema_version: i32,
         material: String,
     ) -> ImportProviderCredentialRequest {
         ImportProviderCredentialRequest {
-            organization,
+            runner_id,
             provider,
             record_schema_version,
             material,

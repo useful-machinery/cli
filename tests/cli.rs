@@ -3352,12 +3352,18 @@ fn runner_doctor_does_not_load_human_configuration() {
     assert!(output.stderr.is_empty());
 }
 
-fn record_runner_readiness(directory: &Path, providers: &[serde_json::Value]) {
+fn record_runner_readiness(
+    directory: &Path,
+    providers: &[serde_json::Value],
+    logins: &[serde_json::Value],
+) {
     let path = directory.join(".runner-agent-logins.json");
     fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 2,
+            "schemaVersion": 3,
+            "signIns": [],
+            "logins": logins,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": providers,
         }))
@@ -3371,6 +3377,7 @@ fn record_codex_readiness(directory: &Path, state: &str) {
     record_runner_readiness(
         directory,
         &[serde_json::json!({"provider": "codex", "state": state})],
+        &[],
     );
 }
 

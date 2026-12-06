@@ -68,9 +68,9 @@ fn installs_the_exact_delivered_bytes_privately_in_the_runners_codex_home() {
     let installation = installed(&directory, None, 1, material);
 
     let root = state.path().join(".runner-agent-login");
-    let home = root.join("codex");
+    let home = root.join("codex-logins").join(AGENT_LOGIN_ID);
     assert_eq!(directory.path(), root);
-    assert_eq!(directory.codex_home(), home);
+    assert_eq!(directory.codex_home(AGENT_LOGIN_ID).unwrap(), home);
     assert_eq!(
         installation,
         Installation {
@@ -80,7 +80,10 @@ fn installs_the_exact_delivered_bytes_privately_in_the_runners_codex_home() {
             installed_path: home.join(AUTH_FILE),
         }
     );
-    assert_eq!(auth_path(&directory), home.join(AUTH_FILE));
+    assert_eq!(
+        auth_path(&directory, AGENT_LOGIN_ID).unwrap(),
+        home.join(AUTH_FILE)
+    );
     assert_eq!(fs::read(home.join(AUTH_FILE)).unwrap(), material);
     assert_eq!(mode(&home.join(AUTH_FILE)), 0o600);
     assert_eq!(
@@ -89,14 +92,14 @@ fn installs_the_exact_delivered_bytes_privately_in_the_runners_codex_home() {
     );
     assert_eq!(mode(&root), 0o700);
     assert_eq!(mode(&home), 0o700);
-    assert_eq!(entries(&home), [AUTH_FILE, CONFIG_FILE]);
+    assert_eq!(entries(&home), [GENERATION_FILE, AUTH_FILE, CONFIG_FILE]);
     assert_eq!(entries(state.path()), [".runner-agent-login"]);
 }
 
 #[test]
 fn refuses_an_older_generation_than_it_installed() {
     let (_state, directory) = state();
-    let target = auth_path(&directory);
+    let target = auth_path(&directory, AGENT_LOGIN_ID).unwrap();
     let second = installed(&directory, None, 2, b"{\"generation\":2}");
 
     let third = installed(&directory, Some(&second), 3, b"{\"generation\":3}");
@@ -122,8 +125,7 @@ fn refuses_an_older_generation_than_it_installed() {
         b"{\"generation\":3,\"refreshed\":true}"
     );
 
-    // Another agent login replaces the one the runner installed whatever
-    // its generation.
+    // Another member's login is installed in its own home.
     let other = install_codex(
         &directory,
         Some(&third),
@@ -131,14 +133,24 @@ fn refuses_an_older_generation_than_it_installed() {
         now(),
     );
     assert!(other.is_ok());
-    assert_eq!(fs::read(&target).unwrap(), b"{\"other\":1}");
-    assert_eq!(entries(&directory.codex_home()), [AUTH_FILE, CONFIG_FILE]);
+    assert_eq!(
+        fs::read(other.unwrap().installed_path).unwrap(),
+        b"{\"other\":1}"
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"{\"generation\":3,\"refreshed\":true}"
+    );
+    assert_eq!(
+        entries(&directory.codex_home(AGENT_LOGIN_ID).unwrap()),
+        [GENERATION_FILE, AUTH_FILE, CONFIG_FILE]
+    );
 }
 
 #[test]
 fn what_is_in_the_runners_directory_is_its_own_to_replace() {
     let (_state, directory) = state();
-    let home = directory.codex_home();
+    let home = directory.codex_home(AGENT_LOGIN_ID).unwrap();
     fs::create_dir_all(&home).unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o750)).unwrap();
@@ -171,11 +183,11 @@ fn what_is_in_the_runners_directory_is_its_own_to_replace() {
     let outside = linked_state.path().join("outside.json");
     fs::write(&outside, b"{\"outside\":true}").unwrap();
     installed(&directory, None, 1, b"{}");
-    fs::remove_file(auth_path(&directory)).unwrap();
-    symlink(&outside, auth_path(&directory)).unwrap();
+    fs::remove_file(auth_path(&directory, AGENT_LOGIN_ID).unwrap()).unwrap();
+    symlink(&outside, auth_path(&directory, AGENT_LOGIN_ID).unwrap()).unwrap();
     installed(&directory, None, 1, b"{\"generation\":1}");
     assert!(
-        fs::symlink_metadata(auth_path(&directory))
+        fs::symlink_metadata(auth_path(&directory, AGENT_LOGIN_ID).unwrap())
             .unwrap()
             .is_file()
     );
@@ -207,44 +219,19 @@ fn a_directory_that_is_not_the_runners_own_is_an_install_failure() {
 }
 
 #[test]
-fn an_installed_codex_home_is_offered_over_the_services_home_outside_host_mode() {
+fn a_home_is_held_only_when_its_credential_generation_matches() {
     let (_state, directory) = state();
-    let service = ServiceEnvironment::default();
-    assert_eq!(offered_home(&service, &directory), None);
-
-    installed(&directory, None, 1, b"{}");
-    let runner_home = (
-        OsString::from(CODEX_LOGIN_VARIABLE),
-        directory.codex_home().into_os_string(),
-    );
+    let current = installed(&directory, None, 1, b"{}");
+    let next = installed(&directory, Some(&current), 2, b"{}");
+    assert!(held_home(&directory, &current).is_none());
     assert_eq!(
-        offered_home(&service, &directory),
-        Some(runner_home.clone())
+        held_home(&directory, &next),
+        directory.codex_home(AGENT_LOGIN_ID)
     );
-
-    let own_home = ServiceEnvironment::from_variables([(CODEX_LOGIN_VARIABLE, "/srv/codex")]);
-    assert!(foreign_login(&own_home));
-    assert_eq!(
-        offered_home(own_home.under(None), &directory),
-        Some(runner_home)
-    );
-    assert_eq!(
-        offered_home(
-            own_home.under(Some(crate::control_protocol::CredentialMode::Host)),
-            &directory
-        ),
-        None
-    );
-
-    fs::remove_file(auth_path(&directory)).unwrap();
-    fs::create_dir(auth_path(&directory)).unwrap();
-    assert_eq!(offered_home(&service, &directory), None);
 }
 
-/// The service environment of a service whose `HOME` is `home`.
 fn service_at(home: &Path) -> ServiceEnvironment {
-    let home = home.as_os_str().to_owned();
-    ServiceEnvironment::from_variables([("HOME", home)])
+    ServiceEnvironment::from_variables([("HOME", home.as_os_str().to_owned())])
 }
 
 #[test]
@@ -255,14 +242,12 @@ fn a_codex_login_in_the_default_home_under_the_services_home_is_its_own() {
     fs::create_dir(&home).unwrap();
     let service = service_at(&home);
     assert!(!foreign_login(&service));
-    assert!(offered_home(&service, &directory).is_some());
 
     let own = home.join(".codex");
     fs::create_dir(&own).unwrap();
     assert!(!foreign_login(&service));
     fs::write(own.join(AUTH_FILE), b"{\"operator\":true}").unwrap();
     assert!(foreign_login(&service));
-    assert_eq!(offered_home(&service, &directory), None);
     // It is only looked at: a link counts as present, whatever it names.
     fs::remove_file(own.join(AUTH_FILE)).unwrap();
     symlink(state.path().join("absent"), own.join(AUTH_FILE)).unwrap();

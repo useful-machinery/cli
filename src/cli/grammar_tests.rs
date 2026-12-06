@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, Command, CommandFactory};
 
 use super::Cli;
 
-const LEAVES: &str = "accept add answer approve authorize archive cancel connect create credentials deauthorize decline declare delete deliver disable disconnect discover doctor download drain enable end event hand-back interrupt issue leave link list login logout pause propose prune publish reconnect reference release remind remove replay restore resume retry revoke rotate schema seal serve show signup sync test unarchive unpause update upgrade upload validate version view watch";
+const LEAVES: &str = "accept add answer approve archive cancel connect create credentials decline declare delete deliver disable disconnect discover doctor download drain enable end event hand-back interrupt issue leave link list login logout pause propose prune publish reconnect reference release remind remove replay restore resume retry revoke rotate schema seal serve show signup sync test unarchive unpause update upgrade upload validate version view watch";
 const GROUPS: &str = "account artifact audit credential definition delegation delivery event identity input input-set integration invitation join-key key linear member notification org pool project provider publication record repository run runner secret service team evaluation webhook workflow";
 const COMMON: [&str; 3] = ["json", "api-key-file", "allow-insecure-http"];
 // These leaves have no limit/cursor contract; see cli/docs/output-style.md.
@@ -107,7 +107,6 @@ fn semantic_class(path: &str, long: &str) -> Option<String> {
         }
         "project" => return None,
         "runs" => match path {
-            "org credential authorize" => "runs:installation",
             "org credential connect" => "runs:oauth-connect",
             "org credential reconnect" => "runs:oauth-reconnect",
             _ => return None,
@@ -573,67 +572,6 @@ fn destructive_leaves_require_confirmation_but_runner_modes_do_not() {
             "{mode}"
         );
     }
-    // `authorize` and `deauthorize` check a missing `--yes` as they run, asking on a terminal
-    // in its place.
-    for leaf in ["authorize", "deauthorize"] {
-        let input = [
-            "useful",
-            "account",
-            "credential",
-            leaf,
-            "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "--runner",
-            "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-        ];
-        assert!(super::parse(input).is_ok(), "{leaf}");
-    }
-}
-
-// `authorize` takes `CREDENTIAL` or `--all`, never both, and either leaf names its runner with
-// `--runner`, by ID or by name, or names none, to be told the runners it can name.
-#[test]
-fn authorize_and_deauthorize_take_runner_as_an_option_and_refuse_a_malformed_target() {
-    const GRANT: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
-    const RUNNER: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
-    for args in [
-        &["authorize", GRANT][..],
-        &["authorize", "codex"],
-        &["authorize", "--all"],
-        &["deauthorize", GRANT],
-        &["authorize", GRANT, "--runner", RUNNER, "--yes"],
-        &["authorize", "--all", "--runner", RUNNER],
-        &["authorize", "--all", "--runner", "build-1"],
-        &["deauthorize", GRANT, "--runner", "build-1"],
-    ] {
-        let input = ["useful", "account", "credential"]
-            .into_iter()
-            .chain(args.iter().copied());
-        assert!(super::parse(input).is_ok(), "{args:?}");
-    }
-    for (args, kind) in [
-        // The runner is no positional.
-        (
-            &["authorize", GRANT, RUNNER, "--yes"][..],
-            clap::error::ErrorKind::UnknownArgument,
-        ),
-        (
-            &["authorize", GRANT, "--all", "--runner", RUNNER],
-            clap::error::ErrorKind::ArgumentConflict,
-        ),
-        (
-            &["authorize", "--runner", RUNNER, "--yes"],
-            clap::error::ErrorKind::MissingRequiredArgument,
-        ),
-        (
-            &["deauthorize", "--runner", RUNNER, "--yes"],
-            clap::error::ErrorKind::MissingRequiredArgument,
-        ),
-    ] {
-        let input = ["useful", "account", "credential"]
-            .into_iter()
-            .chain(args.iter().copied());
-        assert_eq!(super::parse(input).unwrap_err().kind(), kind, "{args:?}");
-    }
 }
 
 #[test]
@@ -648,9 +586,7 @@ fn connection_commands_live_under_org_credential_and_org_integration() {
         (
             "credential",
             &[
-                "authorize",
                 "connect",
-                "deauthorize",
                 "declare",
                 "disconnect",
                 "list",

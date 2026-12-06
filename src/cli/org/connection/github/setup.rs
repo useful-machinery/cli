@@ -1,11 +1,9 @@
 //! GitHub setup on `useful org credential`, verified through GitHub's user authorization: where
 //! a setup session stands, as `show ghs_SESSION` prints it, and the guided setup `connect github`
 //! and `reconnect` of a GitHub binding run, which begins a session, waits for its verification
-//! and completes it, saying why where it does not. `authorize github --project` runs the same
-//! setup for the installation it authorizes.
+//! and completes it, reporting the outcome.
 
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use useful_api::{
@@ -14,13 +12,13 @@ use useful_api::{
 };
 use useful_human_auth::Deployment;
 
-use super::super::linear::Options;
+use super::super::{Runs, linear::Options};
 use super::{output, with_api};
 use crate::cli::account::grant::browser;
 use crate::cli::{
-    CommandFailure, CommandResult, DeferredObservationTimeoutStart, OperationControl,
-    SystemObservationClock, ceremony_poll_interval, complete_operation,
-    execute_mutation_with_signals_and_deferred_timeout, retry_delay, wait_for_poll,
+    CommandResult, DeferredObservationTimeoutStart, OperationControl, SystemObservationClock,
+    ceremony_poll_interval, complete_operation, execute_mutation_with_signals_and_deferred_timeout,
+    retry_delay, wait_for_poll,
 };
 use crate::exit_code::{ExitCode, OutcomeClass};
 
@@ -150,6 +148,7 @@ pub(super) fn pending_request_accounts(session: &GitHubSetupSession) -> Vec<&str
 /// unproven authority, a read of the session after the refusal.
 enum Completion {
     Answered(Result<GitHubInstallation, GitHubFailure>),
+    AudienceUpdated(Result<GitHubInstallation, GitHubFailure>),
     Unproven(Result<GitHubSetupSession, GitHubFailure>),
 }
 
@@ -254,6 +253,14 @@ impl Client<'_> {
                 self.options.authentication.kind(),
                 self.options.json,
             ),
+            Completion::AudienceUpdated(updated) => output::write_installation(
+                self.api_url(),
+                self.organization,
+                updated,
+                output::InstallationAction::AudienceUpdated,
+                self.options.authentication.kind(),
+                self.options.json,
+            ),
             Completion::Unproven(Ok(session)) => self.report_refusal(
                 session,
                 SetupRefusal::Blocked(SetupObstacle::of(session, true)),
@@ -313,28 +320,17 @@ struct Recovery {
     session: Option<String>,
 }
 
-/// How a guided setup ended: its status, and the binding it completed where it ended
-/// `completed`, on which `authorize` resumes.
-pub(in crate::cli::org::connection) struct Guided {
-    pub(in crate::cli::org::connection) status: ExitCode,
-    pub(in crate::cli::org::connection) completed: Option<GitHubInstallation>,
-}
-
-/// Runs the guided setup: reads the organization's installations, where `guidance` does not hold
-/// them, begins a setup session and prints both, opens the authorization URL where this machine
-/// has a browser, and unless `no_wait` reads the session until its verification lets it complete
-/// an installation or ends it, as `connect linear` polls its session. Begin carries no
-/// idempotency key, so it is never replayed. The binding a completion answered is returned
-/// beside the status only where the setup exits 0, having reported it.
-pub(in crate::cli::org::connection) fn guide(
+/// Runs the setup and, when requested, saves the run audience on the binding it completes.
+pub(super) fn guide_with_runs(
     deployment: &Deployment,
     options: Options,
     guidance: Guidance<'_>,
-) -> Result<Guided, CommandFailure> {
+    runs: Option<Runs>,
+) -> CommandResult {
     let organization = guidance.organization.to_owned();
     let again = match guidance.binding {
-        Some(binding) => output::reconnect_command(&organization, binding),
-        None => output::connect_command(&organization, guidance.installation),
+        Some(binding) => output::reconnect_command(&organization, binding, runs),
+        None => output::connect_command(&organization, guidance.installation, runs),
     };
     let stop = Stop {
         api_url: deployment.fingerprint().api_url().to_owned(),
@@ -343,7 +339,6 @@ pub(in crate::cli::org::connection) fn guide(
         json: options.json,
     };
     let signal_stop = stop.clone();
-    let completed = Arc::new(OnceLock::new());
     let timeout = (!guidance.no_wait).then(|| guidance.timeout.unwrap_or(GUIDED_TIMEOUT));
     let run = Run {
         deployment: deployment.clone(),
@@ -352,11 +347,11 @@ pub(in crate::cli::org::connection) fn guide(
         binding: guidance.binding.map(str::to_owned),
         listed: guidance.listed,
         no_wait: guidance.no_wait,
+        runs,
         again,
         options,
-        completed: Arc::clone(&completed),
     };
-    let status = execute_mutation_with_signals_and_deferred_timeout(
+    execute_mutation_with_signals_and_deferred_timeout(
         "GitHub setup",
         Recovery { session: None },
         timeout,
@@ -368,13 +363,7 @@ pub(in crate::cli::org::connection) fn guide(
             signal_stop.stopped(signal, &snapshot.recovery)
         },
         move |snapshot| stop.stopped(ExitCode::GeneralFailure, &snapshot.recovery),
-    )?;
-    Ok(Guided {
-        status,
-        completed: (status == ExitCode::Success)
-            .then(|| completed.get().cloned())
-            .flatten(),
-    })
+    )
 }
 
 /// What reports a guided setup that `--timeout` or a signal stopped.
@@ -413,11 +402,10 @@ struct Run {
     binding: Option<String>,
     listed: Option<Vec<GitHubInstallation>>,
     no_wait: bool,
+    runs: Option<Runs>,
     /// The command that runs this setup again.
     again: String,
     options: Options,
-    /// The binding Cloud answered the completion with, which [`guide`] returns.
-    completed: Arc<OnceLock<GitHubInstallation>>,
 }
 
 /// What the guided setup does with a read of its session.
@@ -449,7 +437,7 @@ impl Run {
     }
 
     fn steps<'a>(&self, choices: Vec<&'a str>) -> output::Steps<'a> {
-        output::Steps::new(self.again.clone(), choices)
+        output::Steps::new(self.again.clone(), choices, self.runs)
     }
 
     fn run(
@@ -505,9 +493,11 @@ impl Run {
         let then = self
             .no_wait
             .then(|| match (&self.installation, &self.binding) {
-                (None, None) => {
-                    output::connect_command(&self.organization, Some("<INSTALLATION_ID>"))
-                }
+                (None, None) => output::connect_command(
+                    &self.organization,
+                    Some("<INSTALLATION_ID>"),
+                    self.runs,
+                ),
                 _ => self.again.clone(),
             });
         // The URLs are printed first, so a browser that does not open loses nothing, and the
@@ -585,12 +575,22 @@ impl Run {
                 Move::Complete(installation) => {
                     let completion =
                         client.complete(&session.id, installation, self.binding.as_deref())?;
-                    if let Completion::Answered(Ok(binding)) = &completion {
-                        // Set once: the run completes one session once.
-                        let _set = self.completed.set(binding.clone());
-                    }
                     let steps = self.steps(Vec::new());
-                    return end(control, || client.report_completion(&completion, &steps));
+                    return end(control, || {
+                        let completion = match (self.runs, completion) {
+                            (Some(runs), Completion::Answered(Ok(binding))) => {
+                                Completion::AudienceUpdated(client.call(|api| {
+                                    api.update_installation(
+                                        &self.organization,
+                                        &binding.id,
+                                        runs.into(),
+                                    )
+                                })?)
+                            }
+                            (_, completion) => completion,
+                        };
+                        client.report_completion(&completion, &steps)
+                    });
                 }
             }
         }

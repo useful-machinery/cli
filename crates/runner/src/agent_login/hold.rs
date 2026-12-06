@@ -24,22 +24,26 @@ pub(super) struct LoginHoldState {
     sign_in_entries: BTreeMap<String, LoginHold>,
     deferred_sign_ins: BTreeSet<String>,
     sign_in_uses: BTreeMap<String, (u64, LastUse)>,
-    deferred: BTreeSet<AgentLoginProvider>,
-    unrecorded: BTreeSet<AgentLoginProvider>,
+    deferred: BTreeSet<String>,
     closed: bool,
 }
 
 impl LoginHoldState {
-    fn held(&self, provider: AgentLoginProvider) -> bool {
-        self.entries.values().any(|hold| hold.provider == provider)
+    pub(super) fn holds_login(&self, id: &str) -> bool {
+        self.entries.values().any(|hold| hold.agent_login_id == id)
     }
 
-    pub(super) fn recorded(&mut self, provider: AgentLoginProvider, recorded: bool) {
-        if recorded {
-            self.unrecorded.remove(&provider);
-        } else {
-            self.unrecorded.insert(provider);
+    pub(super) fn login_changed(&mut self, id: &str) {
+        self.deferred.remove(id);
+    }
+
+    pub(super) fn take_login(&mut self, lease_id: &str, hold: LoginHold) -> bool {
+        let id = &hold.agent_login_id;
+        if self.closed || (self.deferred.contains(id) && !self.holds_login(id)) {
+            return false;
         }
+        self.entries.insert(lease_id.to_owned(), hold);
+        true
     }
 
     pub(super) fn holds_sign_in(&self, id: &str) -> bool {
@@ -84,22 +88,15 @@ impl LoginHolds {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn held(&self, provider: AgentLoginProvider) -> bool {
-        self.lock().held(provider)
-    }
-
     /// Keeps the registry locked through a change and its readiness write.
-    /// If a step has the login, remember to retry on its final release.
-    pub(super) fn change(
-        &self,
-        provider: AgentLoginProvider,
-    ) -> Option<MutexGuard<'_, LoginHoldState>> {
+    /// If a step has this credential, remember to retry on its final release.
+    pub(super) fn change_login(&self, id: &str) -> Option<MutexGuard<'_, LoginHoldState>> {
         let mut state = self.lock();
         if state.closed {
             return None;
         }
-        if state.held(provider) {
-            state.deferred.insert(provider);
+        if state.holds_login(id) {
+            state.deferred.insert(id.to_owned());
             return None;
         }
         Some(state)
@@ -163,34 +160,26 @@ impl LoginHolds {
         let ready = state
             .deferred
             .iter()
-            .copied()
-            .filter(|&provider| !state.held(provider))
+            .filter(|id| !state.holds_login(id))
+            .cloned()
             .collect();
         DeferredPass { holds: self, ready }
     }
 
     /// Once the last step releases a deferred login, a later step waits
     /// until the pass has settled that login before reading its generation.
-    pub(super) fn for_resolution(
-        &self,
-        requests: impl Fn(AgentLoginProvider) -> bool,
-    ) -> Option<MutexGuard<'_, LoginHoldState>> {
+    pub(super) fn for_login(&self, id: &str) -> Option<MutexGuard<'_, LoginHoldState>> {
         let state = self
             .recorded
             .wait_while(self.lock(), |state| {
-                !state.closed
-                    && state
-                        .deferred
-                        .iter()
-                        .copied()
-                        .any(|provider| requests(provider) && !state.held(provider))
+                !state.closed && state.deferred.contains(id) && !state.holds_login(id)
             })
             .unwrap_or_else(PoisonError::into_inner);
-        (!state.closed && !state.unrecorded.iter().copied().any(requests)).then_some(state)
+        (!state.closed).then_some(state)
     }
 
-    pub(super) fn released(&self, state: &LoginHoldState, provider: AgentLoginProvider) {
-        if state.deferred.contains(&provider) && !state.held(provider) {
+    pub(super) fn released_login(&self, state: &LoginHoldState, id: &str) {
+        if state.deferred.contains(id) && !state.holds_login(id) {
             self.request_pass();
         }
     }
@@ -206,12 +195,12 @@ impl LoginHolds {
         state.entries.retain(|_, hold| {
             let keep = keep(hold);
             if !keep {
-                released.insert(hold.provider);
+                released.insert(hold.agent_login_id.clone());
             }
             keep
         });
-        for provider in released {
-            self.released(&state, provider);
+        for id in released {
+            self.released_login(&state, &id);
         }
         let mut sign_ins = BTreeSet::new();
         state.sign_in_entries.retain(|_, hold| {
@@ -237,14 +226,14 @@ impl LoginHolds {
 
 pub(super) struct DeferredPass<'a> {
     holds: &'a LoginHolds,
-    ready: Vec<AgentLoginProvider>,
+    ready: Vec<String>,
 }
 
 impl Drop for DeferredPass<'_> {
     fn drop(&mut self) {
         let mut state = self.holds.lock();
-        for provider in &self.ready {
-            state.deferred.remove(provider);
+        for id in &self.ready {
+            state.deferred.remove(id);
         }
         self.holds.recorded.notify_all();
     }

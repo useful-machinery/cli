@@ -15,22 +15,16 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// IntegrationAuthorizationList : A page of the organization's integration authorizations in force, oldest first.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct IntegrationAuthorizationList {
-    #[serde(rename = "items")]
-    pub items: Vec<models::IntegrationAuthorization>,
-    /// An opaque continuation cursor, omitted on the final page.
-    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
+pub struct UpdateGitHubInstallationRequest {
+    #[serde(rename = "audience")]
+    pub audience: models::OrganizationProviderCredentialAudience,
 }
 
-impl IntegrationAuthorizationList {
-    /// A page of the organization's integration authorizations in force, oldest first.
-    pub fn new(items: Vec<models::IntegrationAuthorization>) -> IntegrationAuthorizationList {
-        IntegrationAuthorizationList {
-            items,
-            next_cursor: None,
-        }
+impl UpdateGitHubInstallationRequest {
+    pub fn new(
+        audience: models::OrganizationProviderCredentialAudience,
+    ) -> UpdateGitHubInstallationRequest {
+        UpdateGitHubInstallationRequest { audience }
     }
 }

@@ -13,10 +13,9 @@ use crate::agent_login::cloud::{
     CloudFailure, GrantProvider, GrantTokenFailure, GrantTokenRefusal, HostDeclaration,
     SecretFailure, SecretRefusal, TokenFailureRefusal, TokenFailureReportFailure,
 };
-use crate::agent_login::codex;
 use crate::agent_login::directory;
 use crate::agent_login::grant_token::CloudWaits;
-use crate::agent_login::grant_token::tests::{ASSIGNMENT, CONNECTION_AUTHORIZATION_ID, Fixture};
+use crate::agent_login::grant_token::tests::{ASSIGNMENT, Fixture, INSTALLATION_ID};
 use crate::agent_login::offer_with_grant_tokens;
 use crate::agent_login::readiness::readiness_path;
 use crate::agent_login::sign_in::FAKE_SIGN_IN_ID;
@@ -99,7 +98,7 @@ fn installation(fixture: &Fixture, generation: u64) {
     fixture.cloud.answer_grant_token_at(
         GITHUB,
         IntegrationAs::Org,
-        FakeGrantToken::IssueFrom(CONNECTION_AUTHORIZATION_ID, generation),
+        FakeGrantToken::IssueFrom(INSTALLATION_ID, generation),
     );
 }
 
@@ -195,7 +194,7 @@ fn a_file_reached_under_another_requirement_records_no_change() {
     };
     let installation = StepCredentialPick {
         source: CredentialPickSource::OrgIntegration {
-            authorization_id: CONNECTION_AUTHORIZATION_ID.to_owned(),
+            installation_id: INSTALLATION_ID.to_owned(),
         },
         side: Some(IssuedTokenSide::Org),
         replaced_integration: None,
@@ -312,7 +311,7 @@ fn any_reuses_the_installation_until_the_member_recovers_then_reuses_the_member(
                 step: "second".to_owned(),
                 from: Some(StepCredentialPick {
                     source: CredentialPickSource::OrgIntegration {
-                        authorization_id: CONNECTION_AUTHORIZATION_ID.to_owned()
+                        installation_id: INSTALLATION_ID.to_owned()
                     },
                     side: Some(IssuedTokenSide::Org),
                     replaced_integration: None,
@@ -1957,7 +1956,7 @@ fn sc_agentcred_4_an_app_run_uses_the_organizations_declared_bedrock_credential(
                 );
                 assert_eq!(pick["source"], "declared_host");
                 assert_eq!(pick["credentialId"], BEDROCK_ID);
-                assert!(pick.get("authorizationId").is_none());
+                assert!(pick.get("installationId").is_none());
                 let history = tokens
                     .picks
                     .history(WORKFLOW, CredentialKey::Integration(CLAUDE_CODE));
@@ -2178,22 +2177,28 @@ fn a_secret_replaces_the_provider_pair_only_when_cloud_issues_it() {
     fixture.cloud.answer_secret(
         "GH_TOKEN",
         IntegrationAs::Any,
-        Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: false,
+        }),
     );
-    let refused = resolver
-        .resolve(require_both("refused"))
-        .unwrap()
-        .environment;
-    let provider_file = token_file(&refused, 1);
+    let refused = resolver.resolve(require_both("refused")).unwrap();
+    let provider_file = token_file(&refused.environment, 1);
+    assert_eq!(
+        refused.secret_outcomes.get("GH_TOKEN"),
+        Some(&StepCredentialOutcome::Met)
+    );
     fixture.cloud.answer_secret(
         "GH_TOKEN",
         IntegrationAs::Any,
         Ok((IssuedTokenSide::Member, 2)),
     );
-    let issued = resolver
-        .resolve(require_both("issued"))
-        .unwrap()
-        .environment;
+    let issued = resolver.resolve(require_both("issued")).unwrap();
+    assert_eq!(
+        issued.secret_outcomes.get("GH_TOKEN"),
+        Some(&StepCredentialOutcome::Met)
+    );
+    let issued = issued.environment;
     assert_eq!(
         issued[OsStr::new("GH_TOKEN")],
         OsStr::new(&FakeAgentLoginCloud::secret_value("GH_TOKEN", 2))
@@ -2232,7 +2237,10 @@ fn a_refused_secret_reports_the_later_choice_when_it_becomes_available() {
     fixture.cloud.answer_secret(
         "DEPLOY_KEY",
         IntegrationAs::Any,
-        Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: false,
+        }),
     );
     resolver
         .resolve(secret_request("first", &["DEPLOY_KEY"]))
@@ -2285,7 +2293,10 @@ fn a_secret_lost_while_clouds_store_is_unavailable_is_recorded_as_cloud_unavaila
     fixture.cloud.answer_secret(
         "DEPLOY_KEY",
         IntegrationAs::Any,
-        Err(SecretFailure::Refused(SecretRefusal::Unavailable)),
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unavailable,
+            no_member: false,
+        }),
     );
     let second = resolver
         .resolve(secret_request("second", &["DEPLOY_KEY"]))
@@ -2310,7 +2321,10 @@ fn a_refused_secret_uses_the_host_only_with_no_mode_and_no_private_names() {
         fixture.cloud.answer_secret(
             key,
             IntegrationAs::Any,
-            Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+            Err(SecretFailure::Refused {
+                reason: SecretRefusal::Unauthorized,
+                no_member: false,
+            }),
         );
     }
     let process = EnvironmentSnapshot::new([
@@ -2323,10 +2337,9 @@ fn a_refused_secret_uses_the_host_only_with_no_mode_and_no_private_names() {
         let offer =
             offer_with_grant_tokens(&process, None, Some(&admitted.tokens), Vec::new(), mode);
         let resolver = offer.commands.step_resolver().unwrap();
-        let env = resolver
+        let answer = resolver
             .resolve(secret_request("refused", &["DEPLOY_KEY", "GITHUB_TOKEN"]))
-            .unwrap()
-            .environment;
+            .unwrap();
         let expected = if mode.is_none() {
             [
                 ("DEPLOY_KEY".into(), "host-key".into()),
@@ -2336,7 +2349,15 @@ fn a_refused_secret_uses_the_host_only_with_no_mode_and_no_private_names() {
         } else {
             StepCredentialEnvironment::new()
         };
-        assert_eq!(env, expected);
+        assert_eq!(answer.environment, expected);
+        assert_eq!(
+            answer.secret_outcomes.get("DEPLOY_KEY"),
+            Some(&if mode.is_none() {
+                StepCredentialOutcome::Met
+            } else {
+                StepCredentialOutcome::unmet(CredentialWaitReason::Missing)
+            })
+        );
         let tokens = admitted.tokens.step_tokens().unwrap().upgrade().unwrap();
         let picks = serde_json::to_value(tokens.picks.snapshot()).unwrap();
         assert_eq!(picks[0]["integration"], "DEPLOY_KEY");
@@ -2346,6 +2367,122 @@ fn a_refused_secret_uses_the_host_only_with_no_mode_and_no_private_names() {
         );
         assert_eq!(picks[1]["integration"], "GITHUB_TOKEN");
         assert_eq!(picks[1]["source"], "none");
+    }
+}
+
+#[test]
+fn a_host_file_partner_alone_meets_a_refused_secret() {
+    let fixture = Fixture::new();
+    fixture.cloud.answer_secret(
+        "DEPLOY_KEY",
+        IntegrationAs::Any,
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: false,
+        }),
+    );
+    let process = EnvironmentSnapshot::new([("DEPLOY_KEY_FILE", "/host/key")]);
+    let admitted = fixture.admit_in(None, ASSIGNMENT);
+    let offer = offer_with_grant_tokens(&process, None, Some(&admitted.tokens), Vec::new(), None);
+    let resolver = offer.commands.step_resolver().unwrap();
+    let answer = resolver
+        .resolve(secret_request("refused", &["DEPLOY_KEY"]))
+        .unwrap();
+    assert_eq!(
+        answer.environment,
+        [("DEPLOY_KEY_FILE".into(), "/host/key".into())].into()
+    );
+    // The step reads the host's file, so it does not hold for a Cloud secret.
+    assert_eq!(
+        answer.secret_outcomes.get("DEPLOY_KEY"),
+        Some(&StepCredentialOutcome::Met)
+    );
+}
+
+#[test]
+fn only_missing_revoked_or_expired_required_secrets_can_hold_a_step() {
+    let fixture = Fixture::new();
+    let mode = Some(CredentialMode::Cloud);
+    let admitted = fixture.admit_in(mode, ASSIGNMENT);
+    let process = EnvironmentSnapshot::new([("DEPLOY_KEY", "host-key")]);
+    let offer = offer_with_grant_tokens(&process, None, Some(&admitted.tokens), Vec::new(), mode);
+    let resolver = offer.commands.step_resolver().unwrap();
+
+    for (side, failure, expected) in [
+        (
+            IntegrationAs::Any,
+            SecretFailure::Refused {
+                reason: SecretRefusal::Unauthorized,
+                no_member: false,
+            },
+            Some(StepCredentialOutcome::unmet(CredentialWaitReason::Missing)),
+        ),
+        (
+            IntegrationAs::Any,
+            SecretFailure::Refused {
+                reason: SecretRefusal::Revoked,
+                no_member: false,
+            },
+            Some(StepCredentialOutcome::unmet(CredentialWaitReason::Missing)),
+        ),
+        (
+            IntegrationAs::Any,
+            SecretFailure::Refused {
+                reason: SecretRefusal::NeedsAttention,
+                no_member: false,
+            },
+            Some(StepCredentialOutcome::unmet(CredentialWaitReason::Expired)),
+        ),
+        (
+            IntegrationAs::Any,
+            SecretFailure::Refused {
+                reason: SecretRefusal::Unauthorized,
+                no_member: true,
+            },
+            Some(StepCredentialOutcome::Unmet {
+                reason: CredentialWaitReason::Missing,
+                resets_at: None,
+                no_member: true,
+            }),
+        ),
+        (
+            IntegrationAs::Any,
+            SecretFailure::Refused {
+                reason: SecretRefusal::Unavailable,
+                no_member: false,
+            },
+            None,
+        ),
+        (
+            IntegrationAs::Any,
+            SecretFailure::Refused {
+                reason: SecretRefusal::AssignmentNotCurrent,
+                no_member: false,
+            },
+            None,
+        ),
+        (IntegrationAs::Any, SecretFailure::NoRoute, None),
+        (
+            IntegrationAs::Member,
+            SecretFailure::Refused {
+                reason: SecretRefusal::NoMember,
+                no_member: false,
+            },
+            None,
+        ),
+    ] {
+        fixture
+            .cloud
+            .answer_secret("DEPLOY_KEY", side, Err(failure));
+        let mut request = secret_request("refused", &["DEPLOY_KEY"]);
+        request.secrets[0].1 = side;
+        let answer = resolver.resolve(request).unwrap();
+        assert_eq!(
+            answer.secret_outcomes.get("DEPLOY_KEY").copied(),
+            expected,
+            "{failure:?}"
+        );
+        assert!(!answer.environment.contains_key(OsStr::new("DEPLOY_KEY")));
     }
 }
 
@@ -2378,7 +2515,10 @@ fn a_required_secret_takes_the_variable_of_a_coding_agents_key() {
     fixture.cloud.answer_secret(
         "ANTHROPIC_API_KEY",
         IntegrationAs::Any,
-        Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: false,
+        }),
     );
     let key_only = resolver.resolve(require_both("key")).unwrap();
     assert_eq!(
@@ -2474,7 +2614,10 @@ fn a_cloud_runner_forwards_a_retired_services_name_and_delivers_it_as_a_required
     fixture.cloud.answer_secret(
         "MERGIFY_TOKEN",
         IntegrationAs::Any,
-        Err(SecretFailure::Refused(SecretRefusal::Unauthorized)),
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: false,
+        }),
     );
     let refused = resolver
         .resolve(secret_request("refused", &["MERGIFY_TOKEN"]))
@@ -2504,65 +2647,116 @@ fn a_cloud_runner_forwards_a_retired_services_name_and_delivers_it_as_a_required
 }
 
 #[test]
-fn codex_uses_the_runner_login_for_any_and_the_mode_fallback_for_org() {
-    let fixture = Fixture::new();
-    fixture.list(&[]);
-    let openai = GrantProvider::token_service("openai").unwrap();
-    fixture
-        .cloud
-        .answer_grant_token_at(openai.clone(), IntegrationAs::Org, UNAUTHORIZED);
-    let process = EnvironmentSnapshot::new([("CODEX_HOME", "/service/codex")]);
-    let directory = LoginDirectory::beside(&fixture.state_path());
+fn codex_uses_the_assignment_login_and_the_mode_fallback_for_other_sides() {
+    use crate::agent_login::cloud::{
+        AssignmentLogin, AssignmentLoginAnswer, LoginStatus, ProviderLogin,
+    };
+    use crate::service::FAKE_AGENT_LOGIN_ID;
 
-    for (mode, org_home) in [
+    const BEN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
+    const BEN_ASSIGNMENT: &str = "asn_00000000000000000000000002";
+    const APP_ASSIGNMENT: &str = "asn_00000000000000000000000003";
+    const UNCONNECTED: &str = "asn_00000000000000000000000004";
+    for (mode, host_home) in [
         (None, Some(OsStr::new("/service/codex"))),
         (Some(CredentialMode::Cloud), None),
     ] {
-        let admitted = fixture.admit_in(mode, ASSIGNMENT);
-        directory::ensure_private_directory(directory.path()).unwrap();
-        directory::ensure_private_directory(&directory.codex_home()).unwrap();
-        directory::write_file(&codex::auth_path(&directory), b"{}", ".test-auth").unwrap();
-        let offer = offer_with_grant_tokens(
-            &process,
-            Some(&directory),
-            Some(&admitted.tokens),
-            Vec::new(),
-            mode,
-        );
-        let resolver = offer.commands.step_resolver().unwrap();
-        let before = fixture.cloud.grant_requests().len();
-
-        let any = resolver
-            .resolve(request(
-                "any",
-                IntegrationProvider::Codex,
-                IntegrationAs::Any,
-            ))
-            .unwrap();
-        assert_eq!(
-            any.environment[OsStr::new("CODEX_HOME")],
-            directory.codex_home().as_os_str()
-        );
-        assert_eq!(fixture.cloud.grant_requests().len(), before);
-        let org = resolver
-            .resolve(request(
-                "org",
-                IntegrationProvider::Codex,
-                IntegrationAs::Org,
-            ))
-            .unwrap();
-        assert_eq!(
-            org.environment
-                .get(OsStr::new("CODEX_HOME"))
-                .map(OsString::as_os_str),
-            org_home
-        );
-        let requests = fixture.cloud.grant_requests();
-        let [org_request] = &requests[before..] else {
-            panic!("expected an organization key request");
-        };
-        assert_eq!(org_request.provider, openai);
-        assert_eq!(org_request.side, IntegrationAs::Org);
+        let fixture = Fixture::new();
+        fixture.list(&[]);
+        fixture.cloud.answer(Ok([FAKE_AGENT_LOGIN_ID, BEN]
+            .into_iter()
+            .map(|id| ProviderLogin {
+                provider: AgentLoginProvider::Codex,
+                agent_login_id: id.to_owned(),
+                status: LoginStatus::Authorized {
+                    generation: 1,
+                    record_schema_version: 1,
+                },
+            })
+            .collect()));
+        let openai = GrantProvider::token_service("openai").unwrap();
+        for side in [IntegrationAs::Member, IntegrationAs::Org] {
+            fixture
+                .cloud
+                .answer_grant_token_at(openai.clone(), side, UNAUTHORIZED);
+        }
+        let process = EnvironmentSnapshot::new([("CODEX_HOME", "/service/codex")]);
+        let directory = LoginDirectory::beside(&fixture.state_path());
+        for (assignment, resolution, expected) in [
+            (
+                ASSIGNMENT,
+                AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(FAKE_AGENT_LOGIN_ID, 1)),
+                Some(FAKE_AGENT_LOGIN_ID),
+            ),
+            (
+                BEN_ASSIGNMENT,
+                AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(BEN, 1)),
+                Some(BEN),
+            ),
+            (APP_ASSIGNMENT, AssignmentLoginAnswer::NoMember, None),
+            (UNCONNECTED, AssignmentLoginAnswer::NotConnected, None),
+        ] {
+            fixture
+                .cloud
+                .answer_assignment_login(assignment, resolution);
+            // A cloud-mode setup installs both logins before the step. It is independent
+            // of the mode used by the step under test.
+            let warming = fixture.admit_in(Some(CredentialMode::Cloud), assignment);
+            drop(warming);
+            let admitted = fixture.admit_in(mode, assignment);
+            let offer = offer_with_grant_tokens(
+                &process,
+                Some(&directory),
+                Some(&admitted.tokens),
+                Vec::new(),
+                mode,
+            );
+            assert_ne!(
+                offer.environment.variable(OsStr::new("CODEX_HOME")),
+                Some(directory.legacy_codex_home().as_os_str())
+            );
+            let resolver = offer.commands.step_resolver().unwrap();
+            let before = fixture.cloud.grant_requests().len();
+            let any = resolver
+                .resolve(request(
+                    "any",
+                    IntegrationProvider::Codex,
+                    IntegrationAs::Any,
+                ))
+                .unwrap();
+            let home = expected.and_then(|id| directory.codex_home(id));
+            assert_eq!(
+                any.environment
+                    .get(OsStr::new("CODEX_HOME"))
+                    .map(OsString::as_os_str),
+                home.as_deref()
+                    .map(std::path::Path::as_os_str)
+                    .or(host_home)
+            );
+            assert_eq!(
+                any.private_directories,
+                home.into_iter().collect::<Vec<_>>()
+            );
+            let requested = fixture.cloud.grant_requests().len();
+            assert_eq!(requested == before, expected.is_some());
+            for lease in any.leases {
+                resolver.release(lease, None).unwrap();
+            }
+            let org = resolver
+                .resolve(request(
+                    "org",
+                    IntegrationProvider::Codex,
+                    IntegrationAs::Org,
+                ))
+                .unwrap();
+            assert_eq!(
+                org.environment
+                    .get(OsStr::new("CODEX_HOME"))
+                    .map(OsString::as_os_str),
+                host_home
+            );
+            assert!(org.private_directories.is_empty());
+        }
     }
 }
 

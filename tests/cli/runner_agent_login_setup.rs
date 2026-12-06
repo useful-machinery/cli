@@ -27,6 +27,7 @@ use super::runner_enrollment::{
 use super::runner_status::ServeStatusFixture;
 use super::workflow_run::fixture_path_with_host_tools;
 
+const LOGIN: &str = "/v1/runner/credentials/login";
 const STATUS: &str = "/v1/runner/credentials/status";
 const DELIVERY: &str = "/v1/runner/credentials/delivery";
 const HOST_DECLARATIONS: &str = "/v1/runner/credentials/host-declarations";
@@ -141,7 +142,7 @@ impl Cloud {
         let head = std::str::from_utf8(head).unwrap();
         let route = head.split_whitespace().nth(1).unwrap();
         let mut routes = self.0.lock().unwrap();
-        if !matches!(route, STATUS | DELIVERY)
+        if !matches!(route, STATUS | DELIVERY | LOGIN)
             && (route != HOST_DECLARATIONS || routes.declarations.is_none())
         {
             return http_response("404 Not Found", None, b"").into();
@@ -170,6 +171,14 @@ impl Cloud {
                 return RunnerHttpReply::Deferred(reply);
             }
             routes.status.clone().into()
+        } else if route == LOGIN {
+            http_response_with_headers(
+                "409 Conflict",
+                Some("application/json"),
+                &[("Cache-Control", "private, no-store")],
+                br#"{"schemaVersion":1,"reason":"not_connected"}"#,
+            )
+            .into()
         } else if route == HOST_DECLARATIONS {
             routes.declarations.clone().unwrap().into()
         } else {
@@ -201,7 +210,7 @@ impl Cloud {
 }
 
 fn status_answer(credentials: Vec<Value>) -> Value {
-    json!({"schemaVersion": 1, "credentials": credentials})
+    json!({"schemaVersion": 2, "credentials": credentials})
 }
 
 pub(super) fn authorized(provider: &str, id: &str, generation: u64) -> Value {
@@ -264,6 +273,7 @@ fn remove_empty_login_directory(directory: &Path) {
     if directory.is_dir() {
         // On hosts with step isolation, serve creates the cover before any sign-in.
         fs::remove_dir(directory.join("sign-ins")).unwrap();
+        fs::remove_dir(directory.join("codex-logins")).unwrap();
         fs::remove_dir(directory).unwrap();
     }
 }
@@ -356,7 +366,7 @@ fn doctor_accepts_exactly_the_valid_readiness_fixtures_and_requires_private_perm
 }
 
 #[test]
-fn serving_rewrites_legacy_readiness_and_preserves_an_unknown_provider() {
+fn serving_replaces_legacy_readiness_and_preserves_an_unknown_provider_in_current_readiness() {
     let cloud = Cloud::new(vec![codex(4)]);
     cloud.delivery("codex", AGENT_LOGIN_ID, 4, CODEX_MATERIAL);
     let runner = cloud.serve(None);
@@ -365,19 +375,16 @@ fn serving_rewrites_legacy_readiness_and_preserves_an_unknown_provider() {
     fs::copy(&legacy, &path).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
     let check = doctor_readiness(&runner.fixture.config);
-    assert_ne!(check["code"], "readiness_unknown");
-    assert_eq!(check["details"]["codex"], "delivered");
-    assert_eq!(check["details"]["github_source"], "org_integration");
+    assert_eq!(check["code"], "readiness_unknown");
+    assert!(check["details"].get("github_source").is_none());
 
     sync(&runner, 0);
     let mut written = written_readiness(&path);
+    assert_eq!(written["logins"][0]["credentialId"], AGENT_LOGIN_ID);
+    let github = provider(&written["providers"], "github");
     assert_eq!(
-        provider(&written["providers"], "codex")["credentialId"],
-        AGENT_LOGIN_ID
-    );
-    assert_eq!(
-        provider(&written["providers"], "github")["authorizationId"],
-        "cna_01k0z6r1w8f4jy2m7q9v3x5abc"
+        github,
+        &json!({"provider": "github", "state": "not_delivered"})
     );
     let future = json!({
         "provider": "future_agent",
@@ -429,10 +436,7 @@ fn serving_replaces_an_invalid_readiness_document() {
 
     assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "delivered");
     let replaced = written_readiness(&path);
-    assert_eq!(
-        provider(&replaced["providers"], "codex")["credentialId"],
-        AGENT_LOGIN_ID
-    );
+    assert_eq!(replaced["logins"][0]["credentialId"], AGENT_LOGIN_ID);
 }
 
 fn connection_url(listener: &tokio::net::TcpListener) -> String {
@@ -566,7 +570,10 @@ async fn setup_waits_for_welcome_and_a_held_status_does_not_delay_the_session() 
     socket.acknowledge(&hello).await.unwrap();
     held.wait().await;
     wait_for_connected(&runner.fixture.config);
-    let auth = login_directory(&runner).join("codex/auth.json");
+    let auth = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json");
     assert!(!auth.exists());
     held.release();
 
@@ -591,7 +598,10 @@ async fn setup_waits_for_welcome_and_a_held_status_does_not_delay_the_session() 
 fn a_status_transport_failure_keeps_the_runner_serving() {
     let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(None);
-    let auth = login_directory(&runner).join("codex/auth.json");
+    let auth = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json");
     cloud.take_requests();
     // Closing the TCP connection before any HTTP reply fails the request in transport.
     cloud.status_reply(Vec::new());
@@ -621,7 +631,9 @@ async fn a_revocation_is_applied_beside_a_running_command_given_no_login() {
         .await;
     let auth = session
         .state_directory()
-        .join(".runner-agent-login/codex/auth.json");
+        .join(".runner-agent-login/codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json");
     let config = session.config_path().to_owned();
     // Settle startup setup and establish the installed login before offering work.
     let installed = tokio::task::spawn_blocking({
@@ -825,11 +837,12 @@ fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bear
     assert_eq!(
         requests[0].body,
         json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "os": os,
             "providers": [
                 {"provider": "codex", "recordSchemaVersions": [1]}
-            ]
+            ],
+            "installed": []
         })
     );
     let delivery = requests
@@ -850,12 +863,7 @@ fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bear
         .join(".runner-agent-logins.json");
     let mut recorded: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
     let used_at = "2026-11-12T02:20:00Z";
-    let entry = recorded["providers"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|entry| entry["provider"] == "codex")
-        .unwrap();
+    let entry = &mut recorded["logins"][0];
     // Seed the ordinary retained last-use record without invoking an external provider.
     entry["lastUse"] = json!("accepted");
     entry["lastUseAt"] = json!(used_at);
@@ -864,10 +872,9 @@ fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bear
     assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "delivered");
     let ready = cloud.take_requests();
     assert_eq!(
-        provider(&ready[0].body["providers"], "codex"),
+        &ready[0].body["installed"][0],
         &json!({
-            "provider": "codex", "recordSchemaVersions": [1], "state": "delivered",
-            "installed": {"credentialId": AGENT_LOGIN_ID, "generation": 1},
+            "state": "delivered", "credentialId": AGENT_LOGIN_ID, "generation": 1,
             "lastUse": "accepted", "lastUseAt": used_at
         })
     );
@@ -884,12 +891,10 @@ fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bear
     cloud.status(vec![codex(1)]);
     sync(&runner, 0);
     let recovered = cloud.take_requests();
-    let unavailable = provider(&recovered[0].body["providers"], "codex");
+    let unavailable = &recovered[0].body["installed"][0];
     assert_eq!(unavailable["state"], "cloud_unavailable");
-    assert_eq!(
-        unavailable["installed"],
-        json!({"credentialId": AGENT_LOGIN_ID, "generation": 1})
-    );
+    assert_eq!(unavailable["credentialId"], AGENT_LOGIN_ID);
+    assert_eq!(unavailable["generation"], 1);
     assert!(unavailable.get("lastUse").is_none());
     assert!(unavailable.get("lastUseAt").is_none());
     for request in requests
@@ -912,7 +917,10 @@ fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bear
 fn broken_cloud_answers_keep_the_held_login_and_fail_sync() {
     let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(None);
-    let auth = login_directory(&runner).join("codex/auth.json");
+    let auth = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json");
 
     let legal = status_answer(vec![codex(1)]);
     let wrong_shape = json!({"schemaVersion": 1, "logins": [codex(1)]});
@@ -998,7 +1006,10 @@ fn revocation_and_refusal_remove_a_held_login() {
     for (cloud_state, state) in [("revoked", "revoked"), ("unauthorized", "not_authorized")] {
         let cloud = Cloud::new(vec![codex(1)]);
         let runner = cloud.serve(None);
-        let auth = login_directory(&runner).join("codex/auth.json");
+        let auth = login_directory(&runner)
+            .join("codex-logins")
+            .join(AGENT_LOGIN_ID)
+            .join("auth.json");
         assert!(auth.is_file());
 
         cloud.status(vec![ended(cloud_state)]);
@@ -1009,7 +1020,10 @@ fn revocation_and_refusal_remove_a_held_login() {
     // Cloud can also withdraw authorization between status and delivery.
     let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(None);
-    let auth = login_directory(&runner).join("codex/auth.json");
+    let auth = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json");
     cloud.status(vec![codex(2)]);
     let refusal = json!({"schemaVersion": 1, "reason": "unauthorized"});
     cloud.delivery_reply(
@@ -1033,7 +1047,7 @@ fn a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home(
     let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(None);
     let directory = login_directory(&runner);
-    let codex_home = directory.join("codex");
+    let codex_home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
     let auth = codex_home.join("auth.json");
     let session = codex_home.join("sessions/rollout.jsonl");
     let database = codex_home.join("state_5.sqlite");
@@ -1045,7 +1059,7 @@ fn a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home(
     cloud.delivery("codex", AGENT_LOGIN_ID, 2, NEW_CODEX_MATERIAL);
     cloud.status(vec![codex(2)]);
     let refreshed = sync(&runner, 0);
-    assert_eq!(readiness(&refreshed, "codex")["generation"], 2);
+    assert_eq!(refreshed["credentials"]["logins"][0]["generation"], 2);
     let delivery = cloud
         .take_requests()
         .into_iter()
@@ -1060,8 +1074,16 @@ fn a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home(
     cloud.delivery("codex", OTHER_LOGIN_ID, 1, CODEX_MATERIAL);
     cloud.status(vec![authorized("codex", OTHER_LOGIN_ID, 1)]);
     let other = sync(&runner, 0);
-    assert_eq!(readiness(&other, "codex")["credentialId"], OTHER_LOGIN_ID);
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
+    assert_eq!(
+        other["credentials"]["logins"][0]["credentialId"],
+        OTHER_LOGIN_ID
+    );
+    assert!(!auth.exists());
+    let other_auth = login_directory(&runner)
+        .join("codex-logins")
+        .join(OTHER_LOGIN_ID)
+        .join("auth.json");
+    assert_eq!(fs::read_to_string(other_auth).unwrap(), CODEX_MATERIAL);
     assert!(!session.exists());
     assert!(!database.exists());
 }
@@ -1072,7 +1094,7 @@ fn temporary_files_are_swept_and_revocation_unlinks_without_following_symlinks()
     let runner = cloud.serve(None);
     let state = runner.fixture.state_directory();
     let directory = login_directory(&runner);
-    let codex_home = directory.join("codex");
+    let codex_home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
     let leftovers = [
         state.join(".runner-agent-logins.json.tmp.4242.0"),
         codex_home.join(".useful-auth.json.tmp.4242.1"),
@@ -1151,7 +1173,7 @@ fn codex_installation_stays_inside_the_runner_login_directory() {
     let cloud = Cloud::new(Vec::new());
     let runner = cloud.serve(None);
     let directory = login_directory(&runner);
-    let home = directory.join("codex");
+    let home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
     for path in [&directory, &home] {
         fs::create_dir_all(path).unwrap();
         fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
@@ -1187,7 +1209,9 @@ fn a_file_in_place_of_the_runner_login_directory_is_left_when_nothing_is_authori
 fn a_failed_codex_removal_reports_its_cause_and_the_next_pass_finishes_it() {
     let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(None);
-    let home = login_directory(&runner).join("codex");
+    let home = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID);
     let sessions = home.join("sessions");
     fs::create_dir(&sessions).unwrap();
     fs::write(sessions.join("rollout.jsonl"), "session").unwrap();
@@ -1251,7 +1275,13 @@ fn cloud_delivery_leaves_service_logins_untouched_without_a_mode() {
             "{case}"
         );
         assert_eq!(
-            fs::read_to_string(login_directory(&runner).join("codex/auth.json")).unwrap(),
+            fs::read_to_string(
+                login_directory(&runner)
+                    .join("codex-logins")
+                    .join(AGENT_LOGIN_ID)
+                    .join("auth.json")
+            )
+            .unwrap(),
             CODEX_MATERIAL,
             "{case}"
         );
@@ -1270,7 +1300,9 @@ fn cloud_delivery_leaves_service_logins_untouched_without_a_mode() {
 fn restart_with_service_codex_home_keeps_the_managed_login() {
     let cloud = Cloud::new(vec![codex(1)]);
     let mut runner = cloud.serve(None);
-    let login = login_directory(&runner).join("codex");
+    let login = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID);
     let auth = login.join("auth.json");
     assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
     assert_eq!(
@@ -1318,7 +1350,10 @@ fn restart_with_service_codex_home_keeps_the_managed_login() {
 fn a_host_welcome_reports_removal_once_then_a_cloud_welcome_installs_again() {
     let cloud = Cloud::new(vec![codex(1)]);
     let runner = cloud.serve(Some("cloud"));
-    let auth = login_directory(&runner).join("codex/auth.json");
+    let auth = login_directory(&runner)
+        .join("codex-logins")
+        .join(AGENT_LOGIN_ID)
+        .join("auth.json");
     assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
     cloud.take_requests();
 
@@ -1330,9 +1365,7 @@ fn a_host_welcome_reports_removal_once_then_a_cloud_welcome_installs_again() {
     let requests = cloud.take_requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0].route, STATUS);
-    let reported = provider(&requests[0].body["providers"], "codex");
-    assert_eq!(reported["state"], "foreign_login");
-    assert!(reported.get("installed").is_none());
+    assert_eq!(requests[0].body["installed"], json!([]));
 
     sync(&runner, 0);
     assert!(cloud.take_requests().is_empty());

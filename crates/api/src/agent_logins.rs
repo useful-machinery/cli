@@ -1,11 +1,11 @@
 //! The agent-login models a native grant carries unchanged: its runner's exchange with Cloud
-//! and its ended authorizations, with the checks `MemberGrantApi` makes of them. Responses
+//! and its runner removals, with the checks `MemberGrantApi` makes of them. Responses
 //! decode leniently into the generated models, which name no material.
 use super::generated::models;
 
 pub type AgentLoginReportState = models::credential_report::State;
 // Reached through a native grant's fields; a caller reads their states by `as_str`.
-type AgentLoginEndedAuthorization = models::CredentialEndedAuthorization;
+type AgentLoginRunnerRemoval = models::CredentialRunnerRemoval;
 type AgentLoginRemoval = models::CredentialRemoval;
 type AgentLoginRemovalState = models::credential_removal::State;
 type AgentLoginReport = models::CredentialReport;
@@ -34,17 +34,11 @@ impl AgentLoginReportLastUse {
     }
 }
 
-/// An ended authorization of an agent login, the native grant it is, whose removal and
-/// stop are well formed.
-pub(crate) fn valid_ended_authorization(value: &AgentLoginEndedAuthorization) -> bool {
-    valid_authorization_record(
-        "aga_",
-        &value.id,
-        &value.runner_id,
-        &value.created_at,
-        value.delivery.as_deref(),
-        value.report.as_deref(),
-    ) && !value.ended_at.is_empty()
+/// A runner's last ended binding with its removal and optional stop.
+pub(crate) fn valid_runner_removal(value: &AgentLoginRunnerRemoval) -> bool {
+    useful_support::valid_typed_id(&value.runner_id, "rnr_")
+        && valid_runner_exchange(value.delivery.as_deref(), value.report.as_deref())
+        && !value.ended_at.is_empty()
         && valid_removal(&value.removal)
         && value.stop.as_deref().is_none_or(valid_stop)
 }
@@ -57,21 +51,12 @@ fn valid_stop(value: &AgentLoginStop) -> bool {
         && !value.requested_at.is_empty()
 }
 
-/// An authorization whose ID has `prefix`, which names its runner and creation time and whose
-/// exchange with the runner, delivery and report, is well formed.
-pub(crate) fn valid_authorization_record(
-    prefix: &str,
-    id: &str,
-    runner_id: &str,
-    created_at: &str,
+/// Whether the delivery and report of a runner are well formed.
+pub(crate) fn valid_runner_exchange(
     delivery: Option<&models::CredentialDelivery>,
     report: Option<&AgentLoginReport>,
 ) -> bool {
-    useful_support::valid_typed_id(id, prefix)
-        && useful_support::valid_typed_id(runner_id, "rnr_")
-        && !created_at.is_empty()
-        && delivery
-            .is_none_or(|delivery| delivery.generation >= 1 && !delivery.delivered_at.is_empty())
+    delivery.is_none_or(|delivery| delivery.generation >= 1 && !delivery.delivered_at.is_empty())
         && report.is_none_or(|report| {
             report.generation.is_none_or(|generation| generation >= 1)
                 && !report.reported_at.is_empty()
@@ -107,14 +92,12 @@ mod tests {
     use super::*;
 
     fn well_formed(ended: &serde_json::Value) -> bool {
-        valid_ended_authorization(&serde_json::from_value(ended.clone()).unwrap())
+        valid_runner_removal(&serde_json::from_value(ended.clone()).unwrap())
     }
 
     fn ended(runner_id: &str, ended_at: &str, removal: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
-            "id": "aga_01k0z6r1w8f4jy2m7q9v3x5abc",
             "runnerId": runner_id,
-            "createdAt": "2026-11-01T09:05:00Z",
             "endedAt": ended_at,
             "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"},
             "report": {"state": "delivered", "generation": 1, "lastUse": "refused", "reportedAt": "2026-11-01T09:07:00Z"},
@@ -123,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ended_authorization_is_checked_and_a_removal_time_comes_only_with_confirmed() {
+    fn a_runner_removal_is_checked_and_a_removal_time_comes_only_with_confirmed() {
         const RUNNER: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
         const ENDED_AT: &str = "2026-11-02T09:00:00Z";
         let confirmed =
@@ -162,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ended_authorizations_stop_names_a_run_and_a_cancellation_request() {
+    fn a_runner_removals_stop_names_a_run_and_a_cancellation_request() {
         const RUN: &str = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
         const REQUEST: &str = "cmd_01k0z6r1w8f4jy2m7q9v3x5abc";
         const REQUESTED_AT: &str = "2026-11-02T09:00:01Z";

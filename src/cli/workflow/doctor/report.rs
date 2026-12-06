@@ -22,7 +22,6 @@ use useful_runner::{
     read_workflow_credentials,
 };
 
-use super::authorizations::{Authorization, InForce};
 use super::grants::{Failing, Held, OnRunner, ProviderView, Shortfall};
 use super::slack::{self, Bindings, ReadFailure, SlackFinding};
 
@@ -142,7 +141,7 @@ impl<'a> Requirement<'a> {
             code: code.as_str(),
             met_by: None,
             next_action: format!(
-                "Store your secret with useful account credential connect --secret {key} and authorize a runner with useful account credential authorize --secret {key} --runner RUNNER --yes, or store the organization's secret with useful org credential connect --secret {key}{org_option} and useful org credential authorize --secret {key} --runner RUNNER{org_option} --yes."
+                "Store your secret with useful account credential connect --secret {key}, or store the organization's secret with useful org credential connect --secret {key}{org_option}."
             ),
         }
     }
@@ -161,9 +160,6 @@ pub(super) struct Report<'a> {
     pub(super) organization: Option<&'a str>,
     /// The project in effect, for the next actions.
     pub(super) project: Option<&'a str>,
-    /// The GitHub integration authorization read for the selected runner:
-    /// `None` when the read did not run or Cloud did not serve it.
-    pub(super) authorization: Option<Authorization<'a>>,
     /// The member's grants, when they were read.
     pub(super) grants: Option<Held<'a>>,
     /// API keys and declarations read for an unserved coding agent, when needed.
@@ -190,7 +186,6 @@ impl<'a> Report<'a> {
             slack,
             organization: None,
             project: None,
-            authorization: None,
             grants: None,
             supply: None,
             deployment: None,
@@ -207,16 +202,6 @@ impl<'a> Report<'a> {
                     .iter()
                     .map(|(key, origins)| Requirement::Secret(key, origins)),
             )
-    }
-
-    /// The connection authorization read beside the requirement, which only `github`
-    /// has.
-    fn authorization(&self, requirement: Requirement<'_>) -> Option<&Authorization<'a>> {
-        self.authorization.as_ref().filter(|_| {
-            requirement
-                .provider()
-                .is_some_and(|r| r.kind == CredentialKind::Github)
-        })
     }
 
     fn credential(&self, requirement: Requirement<'_>) -> Option<ProviderView<'_>> {
@@ -309,12 +294,12 @@ impl<'a> Report<'a> {
                     }) => (
                         MetBy::Credential,
                         "credential_usable",
-                        format!("Your {service} API key is authorized"),
+                        format!("Your {service} API key is usable"),
                     ),
                     Source::Key(key) => (
                         MetBy::Organization,
                         "organization_key_usable",
-                        format!("The organization's {} API key is authorized", key.service),
+                        format!("The organization's {} API key is usable", key.service),
                     ),
                     Source::Declaration(provider) => (
                         MetBy::Organization,
@@ -332,7 +317,7 @@ impl<'a> Report<'a> {
                         "credential_needs_attention",
                         format!(
                             "Reconnect the API key with `{}`.",
-                            self.key_command(key, "reconnect", "")
+                            self.key_reconnect_command(key)
                         ),
                     ),
                     Source::Declaration(provider) => {
@@ -356,15 +341,10 @@ impl<'a> Report<'a> {
                 };
                 shortfall.state = Failing::NeedsAttention;
             }
-            Some(Provision::Unauthorized(key)) if shortfall.code == "credential_not_connected" => {
-                shortfall.code = "credential_not_authorized";
-                let command = self.key_command(key, "authorize", &format!(" --runner {runner}"));
-                shortfall.next_action = format!("Authorize the API key with `{command} --yes`.");
-            }
             _ if shortfall.code == "credential_not_connected" => {
                 if let Some(service) = kind.key_service() {
                     shortfall.next_action.push_str(&format!(
-                        ". A workflow that declares `{}` under `requires.integrations` can also use an API key: connect one with `useful account credential connect {service}` and authorize it with `useful account credential authorize {service} --runner {runner} --yes`.",
+                        ". A workflow that declares `{}` under `requires.integrations` can also use an API key. Connect one with `useful account credential connect {service}`.",
                         kind.as_str()
                     ));
                 }
@@ -379,17 +359,17 @@ impl<'a> Report<'a> {
         }
     }
 
-    fn key_command(&self, key: Key, action: &str, options: &str) -> String {
+    fn key_reconnect_command(&self, key: Key) -> String {
         let service = key.service;
         match key.owner {
             CredentialOwner::CredentialOwnerMember => {
-                format!("useful account credential {action} {service}{options}")
+                format!("useful account credential reconnect {service}")
             }
             CredentialOwner::CredentialOwnerOrganization => {
                 let organization = self
                     .organization
                     .map_or_else(String::new, |named| format!(" --org {named}"));
-                format!("useful org credential {action} {service}{options}{organization}")
+                format!("useful org credential reconnect {service}{organization}")
             }
         }
     }
@@ -577,9 +557,6 @@ fn write_requirement(
     {
         writeln!(output, "  cloud: {cloud}")?;
     }
-    if let Some(authorization) = report.authorization(requirement) {
-        authorization.write_human(output)?;
-    }
     for origin in requirement.origins() {
         writeln!(
             output,
@@ -726,12 +703,6 @@ struct JsonRequirement<'a> {
     cloud: Option<&'static str>,
     next_action: String,
     origins: Vec<JsonDeclaration<'a>>,
-    /// On `github`, the integration authorizations in force when Cloud served the read.
-    #[serde(
-        rename = "integrationAuthorizations",
-        skip_serializing_if = "Option::is_none"
-    )]
-    connection_authorizations: Option<&'a [InForce]>,
     /// What the member holds of the kind's provider, when the credentials were read.
     #[serde(skip_serializing_if = "Option::is_none")]
     credential: Option<ProviderView<'a>>,
@@ -755,9 +726,6 @@ impl<'a> JsonRequirement<'a> {
                 .iter()
                 .map(JsonDeclaration::from_declaration)
                 .collect(),
-            connection_authorizations: report
-                .authorization(requirement)
-                .map(Authorization::in_force),
             credential: report.credential(requirement),
         }
     }

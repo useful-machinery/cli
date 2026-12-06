@@ -33,6 +33,8 @@ use super::{
 pub(super) const ABOUT: &str = "Connect a service through the provider's own sign-in or with a token credential, or store a secret";
 
 // The help of the options `create` and `reconnect` share.
+pub(super) const CONNECT_CODEX: &str = "useful account credential connect codex --runner RUNNER";
+
 pub(super) const LOGIN_HELP: &str = "Run Codex's sign-in, as when no other source is named";
 pub(super) const DEVICE_HELP: &str =
     "Sign in to Codex with a device code, which any browser can complete";
@@ -99,7 +101,7 @@ pub(super) struct Command {
     )]
     source_root: Option<PathBuf>,
 
-    // Where Claude Code signs in or where credentials already serve the workflow's agents.
+    // The runner the login belongs to, or where credentials already serve the workflow.
     #[arg(
         long,
         value_name = "RUNNER",
@@ -450,7 +452,7 @@ struct Selection {
     order: Vec<Ordered>,
     /// The OAuth providers consented to, by name.
     consents: Vec<(String, Option<String>)>,
-    natives: Option<Natives>,
+    connect_codex: bool,
     /// The coding agents passed over without a sign-in because the deployment does not serve
     /// them.
     unavailable: Vec<ProviderArg>,
@@ -465,23 +467,6 @@ struct Selection {
     holds_claude: bool,
 }
 
-/// The coding agents a [`Selection`] takes, in [`order`].
-enum Natives {
-    /// Signed in to for the one organization their grants are for.
-    For(Organization, Vec<ProviderArg>),
-    /// Passed over, since no organization was resolved: the refusal that says why and names
-    /// how to name one.
-    Unresolved(String, Vec<ProviderArg>),
-}
-
-impl Natives {
-    fn providers(&self) -> &[ProviderArg] {
-        match self {
-            Self::For(_, providers) | Self::Unresolved(_, providers) => providers,
-        }
-    }
-}
-
 /// A provider every grant of which the member holds needs reconnecting, and those grants' IDs,
 /// which the summary names with `useful account credential reconnect`.
 struct Reconnect {
@@ -493,7 +478,7 @@ impl Selection {
     const NONE: Self = Self {
         order: Vec::new(),
         consents: Vec::new(),
-        natives: None,
+        connect_codex: false,
         unavailable: Vec::new(),
         reconnects: Vec::new(),
         host: Vec::new(),
@@ -530,20 +515,16 @@ impl Selection {
             return Some(
                 self.runner
                     .as_deref()
-                    .map_or(Step::RunnerRequired, Step::RunnerSignIn),
+                    .map_or(Step::RunnerRequired(provider), Step::RunnerSignIn),
             );
         }
+        let Some(runner) = self.runner.as_deref() else {
+            return Some(Step::RunnerRequired(provider));
+        };
         if self.unavailable.contains(&provider) {
             return Some(Step::Unavailable(provider));
         }
-        let natives = self.natives.as_ref()?;
-        natives
-            .providers()
-            .contains(&provider)
-            .then(|| match natives {
-                Natives::For(organization, _) => Step::Native(provider, organization),
-                Natives::Unresolved(refusal, _) => Step::PassedOver(provider, refusal),
-            })
+        self.connect_codex.then_some(Step::Native(runner))
     }
 
     /// What the plan says the run does about `provider`.
@@ -562,7 +543,7 @@ impl Selection {
         match step {
             None => workflow::State::Held,
             Some(Step::Kept(..)) => workflow::State::Reconnect,
-            Some(Step::RunnerRequired) => workflow::State::RunnerRequired,
+            Some(Step::RunnerRequired(_)) => workflow::State::RunnerRequired,
             Some(_) => workflow::State::SignIn,
         }
     }
@@ -572,13 +553,11 @@ impl Selection {
 #[derive(Clone, Copy)]
 enum Step<'a> {
     Consent(ConsentProvider<'a>),
-    Native(ProviderArg, &'a Organization),
-    /// A coding agent passed over for want of an organization, with the refusal that says so.
-    PassedOver(ProviderArg, &'a str),
+    Native(&'a str),
     /// A coding agent passed over because the deployment does not serve it.
     Unavailable(ProviderArg),
-    /// Claude Code needs a runner to sign in.
-    RunnerRequired,
+    /// A coding agent needs a runner to sign in.
+    RunnerRequired(ProviderArg),
     /// Claude Code signs in on this runner.
     RunnerSignIn(&'a str),
     /// A provider whose grants, these, need reconnecting, passed over.
@@ -589,9 +568,9 @@ impl<'a> Step<'a> {
     const fn provider(self) -> &'a str {
         match self {
             Self::Consent(consent) => consent.name,
-            Self::RunnerRequired | Self::RunnerSignIn(_) => "claude_code",
-            Self::Native(provider, _)
-            | Self::PassedOver(provider, _)
+            Self::RunnerSignIn(_) => "claude_code",
+            Self::Native(_) => "codex",
+            Self::RunnerRequired(provider)
             | Self::Unavailable(provider)
             | Self::Kept(provider, _) => provider.grant().as_str(),
         }
@@ -606,8 +585,6 @@ enum Outcome {
     Started,
     /// The deployment does not serve the provider, which is passed over.
     Unavailable,
-    /// A coding agent passed over because no organization was resolved for its grant.
-    OrganizationRequired,
     RunnerRequired,
     /// A provider passed over because its grants need reconnecting.
     NeedsAttention,
@@ -625,9 +602,9 @@ pub(super) struct Imported {
 /// Where an import stores a coding agent's login.
 #[derive(Clone, Copy)]
 pub(super) enum Store<'a> {
-    /// As a new grant of the provider for the organization.
-    New(ProviderArg, &'a Organization),
-    /// As the next generation of the member's grant, in its own organization.
+    /// As a new grant bound to one runner.
+    New(&'a str),
+    /// As the next generation of the member's grant.
     Next(&'a MemberGrant),
 }
 
@@ -637,7 +614,11 @@ impl Store<'_> {
     /// grant, so one `reconnect` started names `reconnect`.
     fn codex_import(self) -> String {
         match self {
-            Self::New(..) => "useful account credential connect codex --from-file PATH".to_owned(),
+            Self::New(runner) => {
+                format!(
+                    "useful account credential connect codex --runner {runner} --from-file PATH"
+                )
+            }
             Self::Next(grant) => {
                 format!(
                     "useful account credential reconnect {} --from-file PATH",
@@ -665,7 +646,6 @@ impl Outcome {
             Self::Created => "created",
             Self::Started => "started",
             Self::Unavailable => "provider_unavailable",
-            Self::OrganizationRequired => output::ORGANIZATION_REQUIRED,
             Self::RunnerRequired => output::RUNNER_REQUIRED,
             Self::NeedsAttention => output::NEEDS_ATTENTION,
             Self::Failed => "failed",
@@ -730,10 +710,9 @@ fn summary_code(outcomes: impl Iterator<Item = Outcome> + Clone) -> ExitCode {
     for outcome in outcomes {
         match outcome {
             Outcome::Failed => return ExitCode::GeneralFailure,
-            Outcome::Unavailable
-            | Outcome::OrganizationRequired
-            | Outcome::RunnerRequired
-            | Outcome::NeedsAttention => passed_over = true,
+            Outcome::Unavailable | Outcome::RunnerRequired | Outcome::NeedsAttention => {
+                passed_over = true
+            }
             _ => made = true,
         }
     }
@@ -745,16 +724,16 @@ fn summary_code(outcomes: impl Iterator<Item = Outcome> + Clone) -> ExitCode {
 }
 
 /// Whether the host of the runner `runner_id` supplies the coding agent `provider` itself: an
-/// unrevoked grant of it among `grants` has an authorization in force for that runner on which the
+/// unrevoked grant of it among `grants` is bound to that runner and the
 /// runner last reported `foreign_login`, its host's own sign-in, which it uses in place of the
 /// grant. Cloud serves a runner's report there alone, so nothing else is read for it.
 fn supplied_on(grants: &[MemberGrant], provider: ProviderArg, runner_id: &str) -> bool {
     grants
         .iter()
         .filter(|grant| replacement::holds(grant, provider.grant().as_str(), None))
+        .filter(|grant| grant.runner_id.as_deref() == Some(runner_id))
         .any(|grant| {
-            projection::grant_runners(grant)
-                .get(runner_id)
+            projection::grant_binding(grant)
                 .and_then(|runner| runner.report)
                 .is_some_and(|report| {
                     report.state == AgentLoginReportState::CredentialReportStateForeignLogin
@@ -791,9 +770,11 @@ impl Command {
             }
             return self.run_workflows(deployment, &flow);
         };
-        if !matches!(provider, ProviderName::BuiltIn(ProviderArg::ClaudeCode))
+        let claude = matches!(provider, ProviderName::BuiltIn(ProviderArg::ClaudeCode));
+        let codex = matches!(provider, ProviderName::BuiltIn(ProviderArg::Codex));
+        if !claude
             && let Some(option) = first_given([
-                (self.runner.is_some(), "--runner"),
+                (self.runner.is_some() && !codex, "--runner"),
                 (self.console, "--console"),
                 (self.sso, "--sso"),
             ])
@@ -804,7 +785,13 @@ impl Command {
                     ProviderName::BuiltIn(provider) => provider.grant().as_str(),
                     ProviderName::Other(name) => name,
                 },
-                "These options apply to Claude Code sign-ins.",
+                "Use --runner for Codex and Claude Code, and --console or --sso for Claude Code.",
+            ));
+        }
+        if codex && self.runner.is_none() {
+            return Err(CommandFailure::with_exit_code(
+                anyhow!("codex requires --runner\n\n  {CONNECT_CODEX}"),
+                ExitCode::UsageError,
             ));
         }
         let provider = match provider {
@@ -821,11 +808,11 @@ impl Command {
                 let named = self.org.named_in_process()?;
                 let flow = self.flow(named.as_ref());
                 let signs_in = !matches!(login, Login::Read(_));
-                let organization = match flow.settle(deployment, provider, signs_in)? {
-                    Ok(organization) => organization,
+                let runner = match flow.settle(deployment, provider, signs_in)? {
+                    Ok(runner) => runner,
                     Err(refused) => return Ok(refused),
                 };
-                flow.import(deployment, login, Store::New(provider, &organization))
+                flow.import(deployment, login, Store::New(&runner))
                     .map(|imported| imported.ended.code)
             }
         }
@@ -885,7 +872,7 @@ impl Command {
                 option,
                 &format!(
                     "A {name} credential is made by the coding agent's own sign-in, which has no \
-                     consent to wait for:\n  useful account credential connect {name}"
+                     consent to wait for:\n  {CONNECT_CODEX}"
                 ),
             ));
         }
@@ -1102,7 +1089,7 @@ impl Command {
                 CommandFailure::with_exit_code(
                     anyhow!(
                         "you already hold the secret {name}: {}\n\nStore a new value as its next \
-                         version, which keeps its ID and the runners it is authorized for:\n  \
+                         version, which keeps its ID:\n  \
                          useful account credential reconnect --secret {name}",
                         held.id
                     ),
@@ -1154,7 +1141,7 @@ impl Command {
                 CommandFailure::with_exit_code(
                     anyhow!(
                         "you already hold a {name} token credential: {}\n\nStore a new token as its next \
-                         version, which keeps its ID and the runners it is authorized for:\n  \
+                         version, which keeps its ID:\n  \
                          useful account credential reconnect {name}",
                         held.id
                     ),
@@ -1202,7 +1189,6 @@ impl Command {
                 self.options.json,
                 output::Family::Events,
                 runner,
-                None,
                 || {
                     runner_choice::in_active_organizations(
                         deployment,
@@ -1224,7 +1210,7 @@ impl Command {
             return flow.run_workflows(deployment, derived, output::Scope::Workflows);
         }
         let scope = output::Scope::Every;
-        match flow.select(deployment, Wanted::Every, scope, false)? {
+        match flow.select(deployment, Wanted::Every, false)? {
             Ok(selection) => flow.run_selection(deployment, selection, scope),
             Err(refused) => Ok(refused),
         }
@@ -1275,7 +1261,7 @@ impl Flow<'_> {
                 providers: &wanted,
                 declared: &declared,
             };
-            match self.select(deployment, wanted, scope, true)? {
+            match self.select(deployment, wanted, true)? {
                 Ok(selection) => selection,
                 Err(code) => return Ok(code),
             }
@@ -1301,33 +1287,13 @@ impl Flow<'_> {
         self.run_selection(deployment, selection, scope)
     }
 
-    /// Selects, among `wanted` and in [`order`], the providers the member lacks: those it holds no
-    /// grant of that is `active` or `needs_attention`, for a native provider in the organization
-    /// a new grant would be for. The member's grants of both kinds are read once. With every
-    /// provider wanted, the providers the deployment serves are read next, every time, and each
-    /// other OAuth provider among them is wanted after the built-in ones; with only some of the
-    /// five wanted, they are read for GitHub or when a coding agent might be signed in to or
-    /// reconnected. A coding agent the deployment does not serve is passed over. A deployment
-    /// that predates that read is taken to serve each built-in provider and no other OAuth provider.
-    /// For a workflow that wants GitHub, the organization in effect replaces the deployment row
-    /// when it serves its own. The organization is resolved once, for that choice or when a served
-    /// coding agent needs it because [`Flow::organization`] names it or the agent is unheld.
-    /// When neither the checkout nor an only active membership names one, each native provider held
-    /// in no organization is selected to be passed over with the refusal, which names the command
-    /// of `scope` with an organization, and the consents are selected as ever. With `reconnect`, a
-    /// provider held, a coding agent in that organization when one was resolved and in any
-    /// otherwise, every grant of which so held needs reconnecting is selected to be passed over, a
-    /// coding agent the deployment serves only, with the IDs of those grants. With
-    /// [`Flow::runner`], a coding agent wanted that the runner's host supplies ([`supplied_on`]) is
-    /// set apart before all of this, as if not wanted: no organization or served provider is read
-    /// for it. Once the organization is resolved, a usable API key or declaration on that runner
-    /// can serve a coding agent the member lacks and the workflows declare ([`Wanted::declares`]).
-    /// The inner error is the exit status of a reported failure.
+    /// Selects missing credentials for the requested providers. Coding-agent logins are
+    /// checked on the selected runner. An organization lookup selects a GitHub row or checks
+    /// API keys and host declarations where the workflow admits them.
     fn select(
         &self,
         deployment: &Deployment,
         wanted: Wanted<'_>,
-        scope: output::Scope,
         reconnect: bool,
     ) -> Result<Result<Selection, ExitCode>, CommandFailure> {
         let natives: Vec<_> = order(&[])
@@ -1335,7 +1301,7 @@ impl Flow<'_> {
             .filter(|provider| wanted.wants(provider))
             .filter_map(Ordered::built_in)
             .filter(|provider| provider.native())
-            .filter(|provider| *provider != ProviderArg::ClaudeCode || self.runner.is_some())
+            .filter(|_| self.runner.is_some())
             .collect();
         let api_url = deployment.fingerprint().api_url();
         let refused = |failure: MemberGrantFailure| {
@@ -1384,12 +1350,16 @@ impl Flow<'_> {
                 .filter(|grant| replacement::holds(grant, name, organization_id))
                 .collect::<Vec<_>>()
         };
-        let held_of = |provider: ProviderArg, organization_id: Option<&str>| {
-            if provider == claude {
-                Vec::new()
-            } else {
-                held_by_name(provider.grant().as_str(), organization_id)
-            }
+        let held_of = |provider: ProviderArg, organization_id: Option<&str>| match provider {
+            ProviderArg::ClaudeCode => Vec::new(),
+            ProviderArg::Codex => held_by_name(provider.grant().as_str(), None)
+                .into_iter()
+                .filter(|grant| {
+                    self.runner
+                        .is_some_and(|runner| grant.runner_id.as_deref() == Some(runner))
+                })
+                .collect(),
+            _ => held_by_name(provider.grant().as_str(), organization_id),
         };
         let held = |provider: ProviderArg, organization_id: Option<&str>| {
             !held_of(provider, organization_id).is_empty()
@@ -1402,14 +1372,6 @@ impl Flow<'_> {
                         .iter()
                         .all(|grant| replacement::needs_reconnecting(grant))
             }
-        };
-        let unheld: Vec<_> = natives
-            .iter()
-            .copied()
-            .filter(|provider| !held(*provider, None))
-            .collect();
-        let signs_in = |natives: &[ProviderArg], unheld: &[ProviderArg]| {
-            !natives.is_empty() && (self.organization.is_some() || !unheld.is_empty())
         };
         let served = match served {
             Some(served) => served,
@@ -1439,14 +1401,22 @@ impl Flow<'_> {
                 })
         };
         let (natives, unserved): (Vec<_>, Vec<_>) = natives.iter().copied().partition(serves);
-        let unheld: Vec<_> = unheld.into_iter().filter(serves).collect();
         let served = served.as_deref().unwrap_or_default();
-        let needs_native_organization = signs_in(&natives, &unheld);
+        let lacked: Vec<_> = natives
+            .iter()
+            .copied()
+            .filter(|provider| !held(*provider, None))
+            .collect();
+        let keyed: Vec<_> = lacked
+            .iter()
+            .copied()
+            .filter(|provider| wanted.declares(*provider))
+            .collect();
         let may_replace_github = workflow_github && serves_organization_github(served);
-        let organization = if needs_native_organization || may_replace_github {
+        let organization = if !keyed.is_empty() || may_replace_github {
             match self.resolve_organization(deployment)? {
-                Ok(organization) => Some(organization),
-                Err(MemberGrantFailure::OrganizationNotFound) if !needs_native_organization => None,
+                Ok(Ok(organization)) => Some(organization),
+                Ok(Err(_)) | Err(MemberGrantFailure::OrganizationNotFound) => None,
                 Err(failure) => return refused(failure),
             }
         } else {
@@ -1457,7 +1427,7 @@ impl Flow<'_> {
             .filter(|provider| wanted.wants(provider))
             .collect();
         if may_replace_github
-            && let Some(Ok(organization)) = &organization
+            && let Some(organization) = &organization
             && let Some(row) =
                 served_oauth(served, ConsentProvider::GITHUB.name, Some(&organization.id))
             && let Some(entry) = ordered
@@ -1466,67 +1436,33 @@ impl Flow<'_> {
         {
             *entry = Ordered::Served(row);
         }
-        let mut resolved = None;
         let mut runner_served = Vec::new();
-        let selected_natives = match organization.filter(|_| needs_native_organization) {
-            Some(Ok(organization)) => {
-                resolved = Some(organization.id.clone());
-                let mut lacked = natives
-                    .iter()
-                    .copied()
-                    .filter(|provider| !held(*provider, Some(&organization.id)))
-                    .collect::<Vec<_>>();
-                let keyed: Vec<_> = lacked
-                    .iter()
-                    .copied()
-                    .filter(|provider| wanted.declares(*provider))
-                    .collect();
-                if let Some(runner) = self.runner
-                    && !keyed.is_empty()
-                {
-                    let http = HttpOptions {
-                        allow_insecure_http: self.allow_insecure_http,
-                    };
-                    let reference = organization.slug.as_deref().unwrap_or(&organization.id);
-                    let include_declarations = keyed.contains(&ProviderArg::ClaudeCode);
-                    let supply = match runner_supply::read(
-                        deployment,
-                        http.transport_policy(),
-                        reference,
-                        include_declarations,
-                    )? {
-                        Ok(supply) => supply,
-                        Err(failure) => return refused(failure),
-                    };
-                    lacked.retain(|provider| {
-                        let provision = provider
-                            .coding_agent()
-                            .filter(|_| keyed.contains(provider))
-                            .and_then(|kind| supply.on_runner(kind, runner));
-                        if matches!(provision, Some(runner_supply::Provision::Usable(_))) {
-                            runner_served.push(*provider);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                lacked.retain(|provider| *provider != claude);
-                (!lacked.is_empty()).then_some(Natives::For(organization, lacked))
+        if let (Some(organization), Some(runner)) = (&organization, self.runner)
+            && !keyed.is_empty()
+        {
+            let policy = HttpOptions {
+                allow_insecure_http: self.allow_insecure_http,
             }
-            Some(Err(organizations)) => Some(Natives::Unresolved(
-                context::unresolved_message(&organizations, Some(scope.organization())),
-                unheld
-                    .into_iter()
-                    .filter(|provider| *provider != claude)
-                    .collect(),
-            )),
-            None => None,
-        };
-        let organization_id = resolved.as_deref();
+            .transport_policy();
+            let reference = organization.slug.as_deref().unwrap_or(&organization.id);
+            let include_declarations = keyed.contains(&claude);
+            let supply =
+                match runner_supply::read(deployment, policy, reference, include_declarations)? {
+                    Ok(supply) => supply,
+                    Err(failure) => return refused(failure),
+                };
+            runner_served.extend(keyed.into_iter().filter(|provider| {
+                let provision = provider
+                    .coding_agent()
+                    .and_then(|kind| supply.on_runner(kind, runner));
+                matches!(provision, Some(runner_supply::Provision::Usable(_)))
+            }));
+        }
+        let connect_codex =
+            lacked.contains(&ProviderArg::Codex) && !runner_served.contains(&ProviderArg::Codex);
         let unavailable = unserved
             .into_iter()
-            .filter(|provider| !held(*provider, organization_id))
+            .filter(|provider| !held(*provider, None))
             .collect();
         let consents = ordered
             .iter()
@@ -1545,7 +1481,7 @@ impl Flow<'_> {
                 let provider = entry.built_in()?;
                 let organization_id = match entry.consent() {
                     Some(consent) => consent.organization_id,
-                    None if natives.contains(&provider) => organization_id,
+                    None if natives.contains(&provider) => None,
                     None => return None,
                 };
                 reconnects(provider, organization_id).then(|| Reconnect {
@@ -1568,7 +1504,7 @@ impl Flow<'_> {
         Ok(Ok(Selection {
             order: ordered,
             consents,
-            natives: selected_natives,
+            connect_codex,
             unavailable,
             reconnects: selected,
             host,
@@ -1600,7 +1536,7 @@ impl Flow<'_> {
             .filter_map(|provider| selection.step(provider))
         {
             let name = step.provider();
-            if !matches!(step, Step::Kept(..) | Step::RunnerRequired) {
+            if !matches!(step, Step::Kept(..) | Step::RunnerRequired(_)) {
                 let after = outcomes
                     .iter()
                     .any(|(_, outcome)| !matches!(outcome, Outcome::NeedsAttention));
@@ -1610,17 +1546,7 @@ impl Flow<'_> {
                 Step::Consent(consent) => {
                     Outcome::of(&self.consent(deployment, consent)?, !self.no_wait)
                 }
-                Step::Native(provider, organization) => {
-                    self.sign_in_native(deployment, provider, organization)?
-                }
-                Step::PassedOver(_, refusal) => {
-                    output::write_organization_required(
-                        deployment.fingerprint().api_url(),
-                        refusal,
-                        self.json,
-                    )?;
-                    Outcome::OrganizationRequired
-                }
+                Step::Native(runner) => self.sign_in_native(deployment, runner)?,
                 Step::Unavailable(_) => {
                     let api_url = deployment.fingerprint().api_url();
                     output::write_import_refusal(
@@ -1630,7 +1556,7 @@ impl Flow<'_> {
                     )?;
                     Outcome::Unavailable
                 }
-                Step::RunnerRequired => Outcome::RunnerRequired,
+                Step::RunnerRequired(_) => Outcome::RunnerRequired,
                 Step::RunnerSignIn(runner) => match sign_in::run(
                     deployment,
                     self,
@@ -1668,18 +1594,13 @@ impl Flow<'_> {
         Ok(code)
     }
 
-    /// Attempts to connect a coding agent in a selection for `organization`.
+    /// Attempts to connect Codex on the runner selected for a workflow.
     fn sign_in_native(
         &self,
         deployment: &Deployment,
-        provider: ProviderArg,
-        organization: &Organization,
+        runner: &str,
     ) -> Result<Outcome, CommandFailure> {
-        let imported = self.import(
-            deployment,
-            self.codex_sign_in(),
-            Store::New(provider, organization),
-        )?;
+        let imported = self.import(deployment, self.codex_sign_in(), Store::New(runner))?;
         Ok(match imported.stopped {
             Some(stop) => Outcome::Stopped(stop.exit_code()),
             None => Outcome::of(&imported.ended, true),
@@ -1804,18 +1725,18 @@ impl Flow<'_> {
         let stored = self.with_api(deployment, |api| {
             replayed(|| match store {
                 Store::Next(grant) => api.replace(&grant.id, &material, &key),
-                Store::New(provider, organization) => {
-                    api.import(&organization.id, provider.grant(), &material, &key)
-                }
+                Store::New(runner) => api.import(
+                    runner,
+                    MemberGrantProvider::GrantProviderCodex,
+                    &material,
+                    &key,
+                ),
             })
         })?;
-        let (slug, replaced) = match store {
-            Store::New(_, organization) => (organization.slug.as_deref(), false),
-            Store::Next(_) => (None, true),
-        };
+        let replaced = matches!(store, Store::Next(_));
         match stored {
             Ok(grant) => Ok(ended(output::write_imported(
-                api_url, &grant, slug, replaced, json,
+                api_url, &grant, replaced, json,
             )?)),
             Err(failure) => Ok(Imported {
                 ended: Ended {
@@ -1832,20 +1753,14 @@ impl Flow<'_> {
         }
     }
 
-    /// Establishes the session, resolves the organization in effect and reads the grants of the
-    /// provider held there, returning the exit status of a reported refusal instead; when no
-    /// source names an organization it refuses with exit 2, naming `--org` and the member's
-    /// organizations. Before a sign-in, `signs_in`, the providers the deployment serves are read
-    /// first, and one it does not serve is refused as unavailable before anything else is asked
-    /// or run; a deployment that predates that read is taken to serve it. A grant held there is
-    /// refused, naming `useful account credential reconnect` for each: `create` never replaces
-    /// one.
+    /// Resolves the runner and refuses a held login there before starting Codex.
+    /// A deployment that does not serve Codex is refused before the sign-in.
     fn settle(
         &self,
         deployment: &Deployment,
         provider: ProviderArg,
         signs_in: bool,
-    ) -> Result<Result<Organization, ExitCode>, CommandFailure> {
+    ) -> Result<Result<String, ExitCode>, CommandFailure> {
         let provider = provider.grant();
         let name = provider.as_str();
         let api_url = deployment.fingerprint().api_url();
@@ -1859,18 +1774,32 @@ impl Flow<'_> {
         {
             return refused(failure);
         }
-        let organization = match self.resolve_organization(deployment)? {
-            Ok(Ok(organization)) => organization,
-            Ok(Err(organizations)) => return Err(context::unresolved(&organizations)),
-            Err(failure) => return refused(failure),
+        let runner = self.runner.context("choose --runner RUNNER")?;
+        let policy = HttpOptions {
+            allow_insecure_http: self.allow_insecure_http,
+        }
+        .transport_policy();
+        let runner = match runner_choice::resolve(
+            deployment,
+            self.json,
+            output::Family::Events,
+            runner,
+            || match self.organization {
+                Some(org) => runner_choice::in_organization(deployment, policy, org),
+                None => runner_choice::in_active_organizations(deployment, policy),
+            },
+            |id| format!("useful account credential connect codex --runner {id}"),
+        )? {
+            Ok(runner) => runner.id,
+            Err(code) => return Ok(Err(code)),
         };
         let held = self.with_api(deployment, |api| {
-            replacement::held(api, name, provider.kind(), Some(&organization.id))
+            replacement::held_on_runner(api, name, &runner)
         })?;
         match held {
             Ok(held) => {
                 replacement::refuse_held(name, &held)?;
-                Ok(Ok(organization))
+                Ok(Ok(runner))
             }
             Err(failure) => refused(failure),
         }

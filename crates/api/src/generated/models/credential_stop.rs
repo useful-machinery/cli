@@ -15,10 +15,10 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// CredentialStop : The stop requested when the authorization ended, omitted where none was. The run reads `cancelling` with this request like any member's graceful cancellation.
+/// CredentialStop : The stop requested when the binding ended, omitted where none was. The run reads `cancelling` with this request like any member's graceful cancellation.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialStop {
-    /// The run the authorization's runner held, asked to stop.
+    /// The run the bound runner held, asked to stop.
     #[serde(rename = "runId")]
     pub run_id: String,
     /// The graceful cancellation request made of the run, as its cancellation receipt names it.
@@ -30,7 +30,7 @@ pub struct CredentialStop {
 }
 
 impl CredentialStop {
-    /// The stop requested when the authorization ended, omitted where none was. The run reads `cancelling` with this request like any member's graceful cancellation.
+    /// The stop requested when the binding ended, omitted where none was. The run reads `cancelling` with this request like any member's graceful cancellation.
     pub fn new(
         run_id: String,
         cancellation_request_id: String,

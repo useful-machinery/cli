@@ -283,9 +283,6 @@ fn discovery_and_project_management_feed_an_inputless_cloud_run() {
             "200 OK",
             serde_json::json!({"items": [installation.clone()]}),
         ),
-        // The installation's authorizations in force, which the list reads after
-        // it.
-        super::connection::no_authorizations(),
         json_http_response(
             "200 OK",
             serde_json::json!({
@@ -571,15 +568,7 @@ fn discovery_and_project_management_feed_an_inputless_cloud_run() {
         RUN_ID
     );
 
-    let mut requests = server.finish();
-    // The list reads the installation's authorizations after it.
-    let authorizations = requests.remove(2);
-    assert!(
-        authorizations.starts_with(&format!(
-            "GET /api/v1/organizations/{ORGANIZATION}/integration-authorizations?limit=200 "
-        )),
-        "{authorizations}"
-    );
+    let requests = server.finish();
     assert_eq!(requests.len(), 18);
     assert!(requests[0].starts_with("GET /api/v1/me/memberships HTTP/1.1\r\n"));
     assert!(requests[1].starts_with(&format!(
@@ -1529,7 +1518,6 @@ fn update_finds_the_connection(after_reconnect: bool) {
         responses.extend([
             json_http_response("200 OK", project_body("paper", true, None)),
             installation_list(installation_body("disconnected")),
-            super::connection::no_authorizations(),
             installation_list(installation_body("disconnected")),
             setup_session_response(session, &setup_url),
             json_http_response(
@@ -1582,15 +1570,12 @@ fn update_finds_the_connection(after_reconnect: bool) {
     if after_reconnect {
         let organization = "/api/v1/organizations/acme-research";
         let show = format!("GET {organization}/projects/{PROJECT_ID} HTTP/1.1");
-        let authorizations =
-            format!("GET {organization}/integration-authorizations?limit=200 HTTP/1.1");
         let sessions = format!("POST {organization}/github/setup-sessions");
         assert_eq!(
             request_lines(&requests[..before_update]),
             [
                 show.as_str(),
                 LIST_BINDINGS,
-                &authorizations,
                 LIST_BINDINGS,
                 &format!("{sessions} HTTP/1.1"),
                 &format!("GET {organization}/github/setup-sessions/{session} HTTP/1.1"),

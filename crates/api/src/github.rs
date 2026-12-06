@@ -172,6 +172,29 @@ impl GitHubApi {
             .map_err(|_| GitHubFailure::protocol(false))
     }
 
+    pub fn update_installation(
+        &self,
+        organization: &str,
+        binding: &str,
+        audience: models::OrganizationProviderCredentialAudience,
+    ) -> Result<GitHubInstallation, GitHubFailure> {
+        let updated = integrations_api::update_git_hub_installation(
+            &self.configuration,
+            organization,
+            binding,
+            models::UpdateGitHubInstallationRequest::new(audience),
+        )
+        .map_err(|error| classify_git_hub_error(error, Conflicts::SourceConnection))?;
+        let updated =
+            GitHubInstallation::try_from(updated).map_err(|_| GitHubFailure::protocol(false))?;
+        if updated.id != binding
+            || updated.credential.audience != models::CredentialAudience::from(audience)
+        {
+            return Err(GitHubFailure::protocol(false));
+        }
+        Ok(updated)
+    }
+
     pub fn begin_setup(&self, organization: &str) -> Result<GitHubSetupSession, GitHubFailure> {
         let session = integrations_api::begin_git_hub_setup(&self.configuration, organization)
             .map_err(|error| classify_git_hub_error(error, Conflicts::None))?;

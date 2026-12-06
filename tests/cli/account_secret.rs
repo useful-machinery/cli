@@ -3,30 +3,23 @@
 use super::*;
 
 use super::account_integration::{
-    AUTHORIZE_GITHUB, HIDDEN, KNOWN_TOKEN, LIST_RUNNER_SIGN_INS, NEW_AUTHORIZATION_ID,
-    REVOKE_GITHUB, TOKEN_ID, asked, lines, on_a_terminal, one_document, reports, run,
-    run_with_input, sent,
+    HIDDEN, KNOWN_TOKEN, LIST_RUNNER_SIGN_INS, REVOKE_GITHUB, TOKEN_ID, asked, lines,
+    on_a_terminal, one_document, reports, run, run_with_input, sent,
 };
 
 use super::grant::{
-    ALPHA, BRAVO, CHARLIE, ENDED_RUNNER_ID, LIST_ACME_RUNNERS, LIST_EVERY_KIND, LIST_FIRST_PAGE,
-    LIST_MEMBERSHIPS, NEW_RUNNER_ID, OAUTH_GRANT_ID, ORGANIZATION_ID, READ_IDENTITIES, READ_SERVED,
-    RUNNER_ID, SENTINEL, TOKEN, ada, assert_stated_by_the_refusal, authorized, deleted, holding,
-    identities, json_output, memberships, named_runners, oauth_grant, oauth_grant_unauthorized,
-    offered, on_terminal, page, predating_served, prepared, private_file, problem, registration,
-    registrations, request_body, statement, stderr,
+    LIST_EVERY_KIND, LIST_FIRST_PAGE, OAUTH_GRANT_ID, READ_IDENTITIES, READ_SERVED, SENTINEL,
+    TOKEN, ada, assert_stated_by_the_refusal, deleted, holding, identities, json_output,
+    oauth_grant, on_terminal, page, predating_served, prepared, private_file, problem, statement,
+    stderr,
 };
 
 /// The token the member gives in these cases, which no output may carry.
 const PRINCIPAL_ID: &str = "prn_01k0z6r1w8f4jy2m7q9v3x5abc";
-const RUNNER_NAME: &str = "build-1";
 const LIST_MEMBER_TOKENS: &str = "GET /api/v1/me/secrets?limit=200 HTTP/1.1";
 const STORE_MEMBER_TOKEN: &str = "POST /api/v1/me/secrets HTTP/1.1";
 const REVOKE_MEMBER_TOKEN: &str =
     "DELETE /api/v1/me/secrets/itk_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-const AUTHORIZE_MEMBER_TOKEN: &str =
-    "POST /api/v1/me/secrets/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations HTTP/1.1";
-const DEAUTHORIZE_MEMBER_TOKEN: &str = "DELETE /api/v1/me/secrets/itk_01k0z6r1w8f4jy2m7q9v3x5abc/authorizations/ita_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
 
 fn serving() -> Vec<u8> {
     json_http_response(
@@ -56,22 +49,8 @@ fn member_secret(version: i64) -> serde_json::Value {
         "connectedBy": PRINCIPAL_ID,
         "connectedAt": "2026-11-18T09:00:00Z",
         "createdAt": "2026-11-17T09:00:00Z",
-        "authorizations": [],
         "value": SENTINEL
     })
-}
-
-/// The member's `DEPLOY_KEY` secret, authorized for one runner of acme.
-fn authorized_secret() -> serde_json::Value {
-    let mut token = member_secret(1);
-    token["authorizations"] = serde_json::json!([{
-        "id": "ita_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "runnerId": RUNNER_ID,
-        "runnerName": RUNNER_NAME,
-        "organizationId": ORGANIZATION_ID,
-        "createdAt": "2026-11-18T09:05:00Z"
-    }]);
-    token
 }
 
 fn tokens(items: &[serde_json::Value]) -> Vec<u8> {
@@ -90,23 +69,6 @@ fn stored_token(status: &str, version: i64) -> Vec<u8> {
 
 fn holding_token(held: serde_json::Value) -> Vec<Vec<u8>> {
     vec![tokens(&[held])]
-}
-
-/// The authorization Cloud makes of a token for `runner_id`, which echoes the request's key.
-fn token_authorized(runner_id: &str) -> Vec<u8> {
-    http_response_with_headers(
-        "201 Created",
-        Some("application/json"),
-        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
-        &serde_json::to_vec(&serde_json::json!({
-            "id": NEW_AUTHORIZATION_ID,
-            "runnerId": runner_id,
-            "runnerName": "bravo",
-            "organizationId": ORGANIZATION_ID,
-            "createdAt": "2026-11-18T10:00:00Z"
-        }))
-        .unwrap(),
-    )
 }
 
 /// Runs `useful account credential args` without `--yes`, which is refused with exit 2 before
@@ -307,7 +269,10 @@ fn connect_refuses_invalid_secret_input_and_sign_in_options() {
     let summary = one_document(&output);
     assert_eq!(
         summary["providers"],
-        serde_json::json!([{"provider": "claude_code", "outcome": "runner_required"}])
+        serde_json::json!([
+            {"provider": "claude_code", "outcome": "runner_required"},
+            {"provider": "codex", "outcome": "runner_required"}
+        ])
     );
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!text.contains("DEPLOY_KEY"), "{text}");
@@ -445,43 +410,6 @@ fn each_refusal_of_a_token_route_is_reported_with_its_outcome_and_remedy() {
         "{}",
         stderr(&human)
     );
-
-    // `authorize` meets a runner outside the member's organizations, a token authorized for
-    // the runner meanwhile, and a token revoked meanwhile.
-    for (answer, outcome) in [
-        (
-            problem("404 Not Found", 404, "credential-runner-not-found"),
-            "runner_not_found",
-        ),
-        (
-            problem("409 Conflict", 409, "credential-already-authorized"),
-            "already_authorized",
-        ),
-        (
-            problem("404 Not Found", 404, "credential-not-found"),
-            "credential_not_found",
-        ),
-    ] {
-        let mut answers = holding_token(member_secret(1));
-        answers.push(answer);
-        let (server, _credentials, credential) = prepared(answers);
-        let output = run(
-            &server,
-            &credential,
-            &[
-                "authorize",
-                "--secret",
-                "DEPLOY_KEY",
-                "--runner",
-                NEW_RUNNER_ID,
-                "--yes",
-                "--json",
-            ],
-        );
-        server.finish();
-        assert_eq!(output.status.code(), Some(1), "{outcome}");
-        assert_eq!(json_output(&output)["outcome"], outcome);
-    }
 }
 
 #[test]
@@ -490,7 +418,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
         vec![
             page(&[oauth_grant(OAUTH_GRANT_ID, "github", "active")], None),
             serving(),
-            tokens(&[authorized_secret()]),
+            tokens(&[member_secret(1)]),
             page(&[], None),
             identities(ada()),
         ]
@@ -521,11 +449,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
     assert_eq!(token["version"], 1, "{token}");
     assert_eq!(token["connectedBy"], PRINCIPAL_ID, "{token}");
     assert_eq!(token["connectedAt"], "2026-11-18T09:00:00Z", "{token}");
-    assert_eq!(token["authorizations"][0]["runnerId"], RUNNER_ID, "{token}");
-    assert_eq!(
-        token["authorizations"][0]["runnerName"], RUNNER_NAME,
-        "{token}"
-    );
+    assert!(token.get("authorizations").is_none(), "{token}");
 
     // The report prints the same, the token after the grant.
     assert_eq!(human.status.code(), Some(0));
@@ -538,10 +462,7 @@ fn list_prints_the_members_tokens_after_the_grants_and_nothing_of_an_organizatio
     let grant = at(&format!("credential: {OAUTH_GRANT_ID}"));
     let token = at(&format!("credential: {TOKEN_ID}"));
     assert!(grant < token, "{text}");
-    assert!(
-        at(&format!("runner: {RUNNER_NAME} ({RUNNER_ID})")) > token,
-        "{text}"
-    );
+    assert!(!text.contains("runners:"), "{text}");
 }
 
 #[test]
@@ -600,8 +521,8 @@ fn list_reads_secrets_independently_of_the_provider_directory() {
 fn show_resolves_a_secret_by_key_or_id() {
     let (server, _directory, credential) = prepared(
         [
-            holding_token(authorized_secret()),
-            holding_token(authorized_secret()),
+            holding_token(member_secret(1)),
+            holding_token(member_secret(1)),
         ]
         .concat(),
     );
@@ -621,7 +542,7 @@ fn show_resolves_a_secret_by_key_or_id() {
     assert_eq!(document["credential"]["owner"], "member", "{document}");
 
     // A token records no use, so `--uses` is refused for it once it is found.
-    let (server, _directory, credential) = prepared(holding_token(authorized_secret()));
+    let (server, _directory, credential) = prepared(holding_token(member_secret(1)));
     let uses = run(
         &server,
         &credential,
@@ -682,264 +603,6 @@ fn disconnect_distinguishes_a_secret_key_from_a_provider() {
             .iter()
             .all(|line| !grant_statement.contains(line)),
         "{token_statement:?} {grant_statement:?}"
-    );
-}
-
-#[test]
-fn authorize_and_deauthorize_act_on_the_members_secret_by_key_or_id() {
-    let mut answers = holding_token(authorized_secret());
-    answers.push(token_authorized(NEW_RUNNER_ID));
-    answers.extend(holding_token(authorized_secret()));
-    answers.push(deleted());
-    // The token lists no authorization for the new runner.
-    answers.extend(holding_token(authorized_secret()));
-    let (server, _directory, credential) = prepared(answers);
-    let authorized_run = run(
-        &server,
-        &credential,
-        &[
-            "authorize",
-            "--secret",
-            "DEPLOY_KEY",
-            "--runner",
-            NEW_RUNNER_ID,
-            "--yes",
-            "--json",
-        ],
-    );
-    let deauthorized = run(
-        &server,
-        &credential,
-        &[
-            "deauthorize",
-            TOKEN_ID,
-            "--runner",
-            RUNNER_ID,
-            "--yes",
-            "--json",
-        ],
-    );
-    let not_found = run(
-        &server,
-        &credential,
-        &[
-            "deauthorize",
-            "--secret",
-            "DEPLOY_KEY",
-            "--runner",
-            NEW_RUNNER_ID,
-            "--yes",
-            "--json",
-        ],
-    );
-    // Without --yes and with --runner each is refused before anything is sent, stating the
-    // token's lines.
-    let authorize_refusal = refused_without_yes(
-        &server,
-        &credential,
-        &[
-            "authorize",
-            "--secret",
-            "DEPLOY_KEY",
-            "--runner",
-            NEW_RUNNER_ID,
-        ],
-    );
-    let deauthorize_refusal = refused_without_yes(
-        &server,
-        &credential,
-        &[
-            "deauthorize",
-            "--secret",
-            "DEPLOY_KEY",
-            "--runner",
-            RUNNER_ID,
-        ],
-    );
-    let requests = server.finish();
-
-    let reads = [LIST_MEMBER_TOKENS];
-    assert_eq!(
-        lines(&asked(&requests)),
-        [
-            &reads[..],
-            &[AUTHORIZE_MEMBER_TOKEN],
-            &reads,
-            &[DEAUTHORIZE_MEMBER_TOKEN],
-            &reads
-        ]
-        .concat()
-    );
-    assert_eq!(
-        request_body(&requests[1]),
-        serde_json::json!({"runnerId": NEW_RUNNER_ID})
-    );
-    for request in [&requests[1], &requests[3]] {
-        assert!(!header_value(request, "idempotency-key").is_empty());
-    }
-
-    assert_eq!(
-        authorized_run.status.code(),
-        Some(0),
-        "{}",
-        stderr(&authorized_run)
-    );
-    let document = json_output(&authorized_run);
-    assert_eq!(document["outcome"], "authorized", "{document}");
-    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
-    assert!(document.get("grantId").is_none(), "{document}");
-    assert!(document.get("integrationTokenId").is_none(), "{document}");
-    let authorization = &document["authorization"];
-    assert_eq!(authorization["id"], NEW_AUTHORIZATION_ID, "{document}");
-    assert_eq!(authorization["runnerId"], NEW_RUNNER_ID, "{document}");
-    assert_eq!(authorization["runnerName"], "bravo", "{document}");
-    assert_eq!(
-        authorization["organizationId"], ORGANIZATION_ID,
-        "{document}"
-    );
-    assert_stated_by_the_refusal(&statement(&authorized_run, TOKEN_ID), &authorize_refusal);
-
-    assert_eq!(
-        deauthorized.status.code(),
-        Some(0),
-        "{}",
-        stderr(&deauthorized)
-    );
-    let document = json_output(&deauthorized);
-    assert_eq!(document["outcome"], "deauthorized", "{document}");
-    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
-    assert_eq!(
-        document["authorizationId"], "ita_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "{document}"
-    );
-    assert_eq!(document["runnerId"], RUNNER_ID, "{document}");
-    assert_stated_by_the_refusal(&statement(&deauthorized, TOKEN_ID), &deauthorize_refusal);
-
-    assert_eq!(not_found.status.code(), Some(1));
-    assert_eq!(
-        json_output(&not_found)["outcome"],
-        "authorization_not_found"
-    );
-}
-
-#[test]
-fn authorize_without_a_runner_names_the_runners_the_members_token_is_not_authorized_for() {
-    let mut answers = holding_token(authorized_secret());
-    answers.extend([
-        memberships(&[(ORGANIZATION_ID, "acme")]),
-        // The token is authorized for charlie already, so alpha and bravo are named.
-        registrations(&[
-            registration(ALPHA, "unreachable", "enabled"),
-            registration(BRAVO, "online", "enabled"),
-            registration(CHARLIE, "online", "enabled"),
-        ]),
-    ]);
-    let (server, _directory, credential) = prepared([answers.clone(), answers].concat());
-    let human = run(
-        &server,
-        &credential,
-        &["authorize", "--secret", "DEPLOY_KEY"],
-    );
-    let json = run(
-        &server,
-        &credential,
-        &["authorize", "--secret", "DEPLOY_KEY", "--json"],
-    );
-    let expected = [LIST_MEMBER_TOKENS, LIST_MEMBERSHIPS, LIST_ACME_RUNNERS];
-    assert_eq!(sent(server), [expected, expected].concat());
-
-    // Bravo, online and enabled, is named first, and the command line names the token by its
-    // service.
-    assert_eq!(human.status.code(), Some(2), "{}", stderr(&human));
-    assert!(human.stdout.is_empty());
-    assert_eq!(named_runners(&human, &[ALPHA, BRAVO]), ["bravo", "alpha"]);
-    let text = stderr(&human);
-    assert!(!text.contains("charlie"), "{text}");
-    assert!(
-        text.contains(&format!(
-            "useful account credential authorize {TOKEN_ID} --runner {NEW_RUNNER_ID} --yes"
-        )),
-        "{text}"
-    );
-
-    assert_eq!(json.status.code(), Some(2));
-    let document = json_output(&json);
-    assert_eq!(document["outcome"], "runner_required", "{document}");
-    assert_eq!(document["credentialId"], TOKEN_ID, "{document}");
-    assert!(document.get("grantId").is_none(), "{document}");
-    assert!(document.get("integrationTokenId").is_none(), "{document}");
-    assert_eq!(
-        offered(&document)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>(),
-        [NEW_RUNNER_ID, ENDED_RUNNER_ID]
-    );
-}
-
-/// The outcome of each entry of `entries` of an `authorize --all` document, by `id`.
-fn outcomes_by(entries: &serde_json::Value, id: &str) -> Vec<(String, String)> {
-    entries
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            (
-                entry[id].as_str().unwrap().to_owned(),
-                entry["outcome"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn authorize_all_includes_the_members_tokens() {
-    let (server, _directory, credential) = prepared(vec![
-        page(&[oauth_grant_unauthorized(OAUTH_GRANT_ID)], None),
-        // The deployment serves no token service, so only the member's secrets are read.
-        serving(),
-        tokens(&[member_secret(1)]),
-        authorized(OAUTH_GRANT_ID, NEW_RUNNER_ID),
-        token_authorized(NEW_RUNNER_ID),
-    ]);
-    let every = run(
-        &server,
-        &credential,
-        &[
-            "authorize",
-            "--all",
-            "--runner",
-            NEW_RUNNER_ID,
-            "--yes",
-            "--json",
-        ],
-    );
-    assert_eq!(
-        sent(server),
-        [
-            LIST_EVERY_KIND,
-            READ_SERVED,
-            LIST_MEMBER_TOKENS,
-            AUTHORIZE_GITHUB,
-            AUTHORIZE_MEMBER_TOKEN,
-        ]
-    );
-    assert_eq!(every.status.code(), Some(0), "{}", stderr(&every));
-    let document = json_output(&every);
-    assert_eq!(document["outcome"], "authorized", "{document}");
-    assert_eq!(
-        outcomes_by(&document["providerCredentials"], "credentialId"),
-        [(OAUTH_GRANT_ID.to_owned(), "authorized".to_owned())]
-    );
-    assert_eq!(
-        outcomes_by(&document["secrets"], "credentialId"),
-        [(TOKEN_ID.to_owned(), "authorized".to_owned())]
-    );
-    assert_eq!(document["secrets"][0]["key"], "DEPLOY_KEY", "{document}");
-    assert_eq!(document["tokenCredentials"], serde_json::json!([]));
-    assert!(
-        document["secrets"][0].get("organizationId").is_none(),
-        "{document}"
     );
 }
 

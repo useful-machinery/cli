@@ -144,7 +144,6 @@ impl<'a> HostCredentials<'a> {
             self.json,
             Family::Document,
             runner,
-            None,
             || runner_choice::in_organization(self.deployment, self.policy, self.organization),
             |id| self.command_line(action, provider, id),
         )

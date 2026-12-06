@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use anyhow::Context;
 use serde::Serialize;
 
-use super::super::authorization::InForce;
+use super::super::Runs;
 use super::setup::{self, SetupObstacle, SetupRefusal, SetupStanding};
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
@@ -15,6 +15,7 @@ use useful_api::{
 #[derive(Clone, Copy)]
 pub(super) enum InstallationAction {
     SetupCompleted,
+    AudienceUpdated,
     Disconnected,
 }
 
@@ -23,6 +24,7 @@ enum FailureAction {
     BeginSetup,
     ShowSetup,
     CompleteSetup,
+    UpdateAudience,
     ListInstallations,
     DisconnectInstallation,
     ListRepositories,
@@ -50,16 +52,34 @@ pub(super) fn write_begin_failure(
 
 /// The command that runs the guided setup in `organization` again, naming `installation` where
 /// one is named.
-pub(super) fn connect_command(organization: &str, installation: Option<&str>) -> String {
+pub(super) fn connect_command(
+    organization: &str,
+    installation: Option<&str>,
+    runs: Option<Runs>,
+) -> String {
     let installation = installation.map_or_else(String::new, |installation| {
         format!(" --installation {installation}")
     });
-    format!("useful org credential connect github{installation} --org {organization}")
+    format!(
+        "useful org credential connect github{installation} --org {organization}{}",
+        runs_argument(runs)
+    )
 }
 
 /// The command that renews the binding `binding` of `organization`.
-pub(super) fn reconnect_command(organization: &str, binding: &str) -> String {
-    format!("useful org credential reconnect {binding} --org {organization}")
+pub(super) fn reconnect_command(organization: &str, binding: &str, runs: Option<Runs>) -> String {
+    format!(
+        "useful org credential reconnect {binding} --org {organization}{}",
+        runs_argument(runs)
+    )
+}
+
+const fn runs_argument(runs: Option<Runs>) -> &'static str {
+    match runs {
+        Some(Runs::App) => " --runs app",
+        Some(Runs::All) => " --runs all",
+        None => "",
+    }
 }
 
 /// The command that shows the setup session `session` of `organization`.
@@ -216,11 +236,12 @@ pub(super) fn write_setup_show(
                     organization,
                     session,
                     &Steps::new(
-                        connect_command(organization, None),
+                        connect_command(organization, None, None),
                         setup::installations(session)
                             .iter()
                             .map(|installation| installation.provider_installation_id.as_str())
                             .collect(),
+                        None,
                     ),
                 )?;
             }
@@ -243,12 +264,17 @@ pub(super) struct Steps<'a> {
     again: String,
     /// The GitHub installation IDs a completion chooses among.
     choices: Vec<&'a str>,
+    runs: Option<Runs>,
 }
 
 impl<'a> Steps<'a> {
     /// The steps whose command `again` runs the setup again, the choice among `choices`.
-    pub(super) const fn new(again: String, choices: Vec<&'a str>) -> Self {
-        Self { again, choices }
+    pub(super) const fn new(again: String, choices: Vec<&'a str>, runs: Option<Runs>) -> Self {
+        Self {
+            again,
+            choices,
+            runs,
+        }
     }
 }
 
@@ -260,7 +286,11 @@ fn write_setup_next_step(
     session: &GitHubSetupSession,
     steps: &Steps<'_>,
 ) -> io::Result<()> {
-    let Steps { again, choices } = steps;
+    let Steps {
+        again,
+        choices,
+        runs,
+    } = steps;
     let login = session
         .verification
         .github_login
@@ -280,7 +310,7 @@ fn write_setup_next_step(
                 writeln!(
                     output,
                     "  {}",
-                    connect_command(organization, Some(installation))
+                    connect_command(organization, Some(installation), *runs)
                 )?;
             }
             Ok(())
@@ -437,7 +467,7 @@ fn write_installation_row(
 ) -> io::Result<()> {
     writeln!(
         output,
-        "  Installation: {}  State: {}  Account: {} ({}, {})  Provider installation: {}  Authority: {}",
+        "  Installation: {}  State: {}  Account: {} ({}, {})  Provider installation: {}  Authority: {}  Audience: {}",
         installation.id,
         installation_state(installation.state),
         installation.provider_account_login,
@@ -445,6 +475,7 @@ fn write_installation_row(
         installation.provider_account_id,
         installation.provider_installation_id,
         authority(installation),
+        installation.credential.audience,
     )
 }
 
@@ -505,7 +536,9 @@ pub(super) fn write_installation(
     match result {
         Ok(installation) => {
             let (outcome, heading) = match action {
-                InstallationAction::SetupCompleted => ("completed", "✓ GitHub setup completed."),
+                InstallationAction::SetupCompleted | InstallationAction::AudienceUpdated => {
+                    ("completed", "✓ GitHub setup completed.")
+                }
                 InstallationAction::Disconnected => {
                     ("disconnected", "✓ GitHub installation disconnected.")
                 }
@@ -533,6 +566,7 @@ pub(super) fn write_installation(
             failure,
             match action {
                 InstallationAction::SetupCompleted => FailureAction::CompleteSetup,
+                InstallationAction::AudienceUpdated => FailureAction::UpdateAudience,
                 InstallationAction::Disconnected => FailureAction::DisconnectInstallation,
             },
             authentication,
@@ -582,7 +616,6 @@ pub(super) fn write_installation_shown(
     organization: &str,
     installation: &GitHubInstallation,
     repositories: Option<&[GitHubRepository]>,
-    authorizations: Option<&InForce>,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
     if json {
@@ -593,7 +626,6 @@ pub(super) fn write_installation_shown(
             outcome: "shown",
             installation,
             items: repositories,
-            authorizations,
         })?;
         return Ok(ExitCode::Success);
     }
@@ -615,9 +647,6 @@ pub(super) fn write_installation_shown(
             "\nIts repositories cannot be read while the installation is {}.",
             installation_state(installation.state)
         )?,
-    }
-    if let Some(authorizations) = authorizations {
-        authorizations.write_human(&mut output, "")?;
     }
     Ok(ExitCode::Success)
 }
@@ -813,7 +842,7 @@ impl FailureAction {
             Self::CompleteSetup => {
                 "Check the organization and the decimal installation ID, then try again."
             }
-            Self::DisconnectInstallation | Self::ListRepositories => {
+            Self::UpdateAudience | Self::DisconnectInstallation | Self::ListRepositories => {
                 "Check the organization and installation binding ID, then try again."
             }
         }
@@ -823,6 +852,9 @@ impl FailureAction {
         match self {
             Self::CompleteSetup => {
                 "error: GitHub setup conflicts with the current source integration\n\nCheck that the GitHub installation belongs to this organization and is not suspended on GitHub. List the organization's integrations:\n  useful org credential list\nTo start over, install the GitHub App again:\n  useful org credential connect github"
+            }
+            Self::UpdateAudience => {
+                "error: GitHub installation is unavailable for an audience change\n\nList the organization's integrations and check the installation's state:\n  useful org credential list --provider github"
             }
             Self::DisconnectInstallation => {
                 "error: GitHub installation is unavailable for disconnection\n\nList the organization's integrations:\n  useful org credential list\nReconnect a disconnected binding with useful org credential reconnect CREDENTIAL; a revoked installation requires useful org credential connect github."
@@ -952,8 +984,4 @@ struct ShownResult<'a> {
     installation: &'a GitHubInstallation,
     #[serde(skip_serializing_if = "Option::is_none")]
     items: Option<&'a [GitHubRepository]>,
-    // The runners' authorizations in force for the installation, where they were
-    // read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    authorizations: Option<&'a InForce>,
 }

@@ -96,7 +96,7 @@ impl Command {
                             .then(|| api.get(&grant.id).ok()),
                     )
                 }
-                // A token's runners are issued it no more; nothing is read after.
+                // No run is issued the token again; nothing is read after.
                 Subject::Token(token) => {
                     replayed(|| {
                         api.revoke_integration_token(

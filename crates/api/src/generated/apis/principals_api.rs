@@ -17,54 +17,6 @@ use crate::generated::{apis::ResponseContent, models};
 use reqwest;
 use serde::{Deserialize, Serialize, de::Error as _};
 
-/// struct for typed errors of method [`authorize_provider_credential_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeProviderCredentialRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`authorize_secret_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeSecretRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`authorize_token_credential_runner`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum AuthorizeTokenCredentialRunnerError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`cancel_current_principal_deletion`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -470,20 +422,6 @@ pub enum RevokeProviderCredentialError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_provider_credential_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeProviderCredentialAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`revoke_secret`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -498,38 +436,10 @@ pub enum RevokeSecretError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`revoke_secret_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeSecretAuthorizationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`revoke_token_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RevokeTokenCredentialError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`revoke_token_credential_authorization`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RevokeTokenCredentialAuthorizationError {
     Status400(models::Problem),
     Status401(models::Problem),
     Status403(models::Problem),
@@ -625,212 +535,6 @@ pub enum UpdateCurrentPrincipalError {
     Status415(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
-}
-
-/// Authorizes one runner registration or pool to use one of the active human's own credentials and answers the authorization. Only the credential's owner may authorize it; a credential that is unknown, revoked or another member's is `credential-not-found`.  For an OAuth credential (`pgr_`) the runner is any runner of an organization the owner is an active member of, and the authorization's ID begins `pga_`. A runner that is unknown, deleted or in another organization is `credential-runner-not-found`, and a credential already authorized for the runner is `credential-already-authorized`. The owner may also authorize any active pool in an organization they are an active member of, including a member's personal pool. Any other pool is `credential-runner-pool-not-found`. A duplicate pool authorization is `credential-already-authorized`. The pool covers its current registrations.  A native credential's authorization ID begins `aga_`. Its owner may authorize one runner of the credential's organization at a time. Any other runner is `credential-runner-not-found`. A native credential that already has an authorization in force is `credential-already-authorized`. A pool target is `credential-runner-pool-unavailable`. A runner that is already authorized for another login of the coding agent is `credential-runner-conflict`. A provider the deployment lists no operating system for is refused with `provider-unavailable`.  A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and the chosen target ID. Exact replay of a supported request returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`, `credential-runner-pool-not-found`; 409 `credential-runner-conflict`, `credential-already-authorized`, `credential-runner-pool-unavailable`; 503 `provider-unavailable`.
-pub fn authorize_provider_credential_runner(
-    configuration: &configuration::Configuration,
-    credential_id: &str,
-    idempotency_key: &str,
-    authorize_provider_credential_runner_request: models::AuthorizeProviderCredentialRunnerRequest,
-) -> Result<models::ProviderCredentialAuthorization, Error<AuthorizeProviderCredentialRunnerError>>
-{
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_credential_id = credential_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_provider_credential_runner_request =
-        authorize_provider_credential_runner_request;
-
-    let uri_str = format!(
-        "{}/v2/me/provider-credentials/{credentialId}/authorizations",
-        configuration.base_path,
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_authorize_provider_credential_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredentialAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredentialAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeProviderCredentialRunnerError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Authorizes one runner registration of an organization the active human is an active member of to use one of their own integration tokens, and answers 201 with the authorization. A token is used on no runner until its owner authorizes that runner. A token that is unknown, revoked, another member's or an organization's is `credential-not-found`; a runner that is unknown, deleted or outside those organizations is `credential-runner-not-found`; a token already authorized for the runner is `credential-already-authorized`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing secretId and runnerId. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`; 409 `credential-already-authorized`; 503 `provider-unavailable`.
-pub fn authorize_secret_runner(
-    configuration: &configuration::Configuration,
-    secret_id: &str,
-    idempotency_key: &str,
-    authorize_secret_runner_request: models::AuthorizeSecretRunnerRequest,
-) -> Result<models::SecretAuthorization, Error<AuthorizeSecretRunnerError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_secret_id = secret_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_secret_runner_request = authorize_secret_runner_request;
-
-    let uri_str = format!(
-        "{}/v1/me/secrets/{secretId}/authorizations",
-        configuration.base_path,
-        secretId = crate::generated::apis::urlencode(p_path_secret_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_authorize_secret_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::SecretAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::SecretAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeSecretRunnerError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Authorizes one runner registration or pool of an organization the active human is an active member of to use one of their own integration tokens, and answers 201 with the authorization. A pool authorization covers the runners in the pool at the time of use. A token that is unknown, revoked, another member's or an organization's is `credential-not-found`. An unknown, deleted or ineligible runner is `credential-runner-not-found`, and an unknown, deleted or ineligible pool is `credential-runner-pool-not-found`. A token already authorized for the target is `credential-already-authorized`. A token whose provider the deployment no longer serves as a token service is refused `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and the selected target. Exact replay returns the original created response. Reusing the key for another request conflicts.  Problem types: 404 `credential-not-found`, `credential-runner-not-found`, `credential-runner-pool-not-found`; 409 `credential-already-authorized`; 503 `provider-unavailable`.
-pub fn authorize_token_credential_runner(
-    configuration: &configuration::Configuration,
-    credential_id: &str,
-    idempotency_key: &str,
-    authorize_token_credential_runner_request: models::AuthorizeTokenCredentialRunnerRequest,
-) -> Result<models::TokenCredentialAuthorization, Error<AuthorizeTokenCredentialRunnerError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_credential_id = credential_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_authorize_token_credential_runner_request =
-        authorize_token_credential_runner_request;
-
-    let uri_str = format!(
-        "{}/v1/me/token-credentials/{credentialId}/authorizations",
-        configuration.base_path,
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_authorize_token_credential_runner_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::TokenCredentialAuthorization`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::TokenCredentialAuthorization`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<AuthorizeTokenCredentialRunnerError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
 }
 
 /// Cancellation requires the same linked human identity, a different verified bearer fingerprint, and an issuer `iat` strictly later than the scheduling bearer's issuer `iat`, all before the deletion deadline.  Problem types: 403 `reauthentication-required`; 409 `lifecycle-transition-unavailable`.
@@ -1612,7 +1316,7 @@ pub fn get_runner_sign_in_session(
     }
 }
 
-/// Stores a Codex sign-in as a native credential for one organization the active human is an active member of, sealed in Cloud custody and answers the credential at generation 1. The body names the organization by ID or slug, the provider, the record schema version and the text of a Codex `auth.json` as base64 of at most 32 KiB decoded. Only `codex` is accepted as the provider. Material in any other form, or of an unsupported record schema version, is refused `credential-material-invalid`, and no answer repeats it. An organization that is unknown or that the caller is not an active member of is not found. A member holds at most 16 unrevoked native credentials in one organization. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material. An OAuth credential is made by a consent, at `POST /v2/me/provider-credentials`, not here.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing organization, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `quantity-limit-reached`; 503 `provider-unavailable`.
+/// Stores a Codex sign-in as a native credential bound to a runner in an organization the active human is an active member of. It seals the login in Cloud custody and answers the credential at generation 1. The body names the runner by ID, the provider, the record schema version and the text of a Codex `auth.json` as base64 of at most 32 KiB decoded. Only `codex` is accepted as the provider. Material in any other form or of an unsupported version is `credential-material-invalid`. An unknown or deleted runner or one outside the member's organizations is `credential-runner-not-found`. A runner outside the member's personal pool whose latest hello did not declare step isolation is refused with `credential-runner-unavailable` and reason `runner-steps-not-isolated`. A member holds at most one native credential per runner; another import is `credential-runner-conflict`. A member holds at most 16 unrevoked native credentials in one organization. A provider the deployment lists no operating system for, or a deployment without native credential support, is `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing runnerId, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 404 `credential-runner-not-found`; 409 `credential-runner-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`; 503 `provider-unavailable`.
 pub fn import_provider_credential(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
@@ -2249,7 +1953,7 @@ pub fn list_provider_credential_uses(
     }
 }
 
-/// Returns one page of the active human's own credentials of the requested `kind`: `oauth` credentials (a provider of the deployment's provider table), `native` credentials (Claude Code and Codex), or `all`, which lists the OAuth credentials first and then the native credentials. Each kind is listed oldest first by creation time and opaque credential ID. Each credential states its kind, provider, state, generation, creation time and authorizations in force, and what its kind adds: an OAuth credential its identity, scopes, last successful use and the provider-reported expiry of its access and refresh material; a native credential its organization, label, record schema and key versions, import time, each authorization's delivery and report, and its ended authorizations. Another member's credentials are never listed, and no response carries credential material.  A request without `kind` is answered as `oauth`; that form is deprecated, and a client names the kind it reads. The cursor is opaque and may be used only with this operation and the `kind` that issued it; a cursor issued for another kind is refused.  A deployment may serve only one kind. `all` then lists the kind it serves, and a cursor positioned in the other kind continues from the next credential the deployment serves. A request for `oauth` or `native` where the deployment does not serve that kind, or for `all` where it serves neither, is refused as unavailable.  An OAuth credential whose provider is outside the requested `vocabulary` is left out, and a page is as full as under any vocabulary. The cursor is independent of `vocabulary`: one issued under one vocabulary continues under another.  Problem types: 503 `provider-unavailable`.
+/// Returns one page of the active human's own credentials of the requested `kind`: `oauth` credentials (a provider of the deployment's provider table), `native` credentials (Claude Code and Codex), or `all`, which lists the OAuth credentials first and then the native credentials. Each kind is listed oldest first by creation time and opaque credential ID. Each credential states its kind, provider, state, generation and creation time. An OAuth credential adds its identity, scopes, last successful use and provider-reported expiries. A native credential adds its organization, label, record schema and key versions, import time, bound runner with its delivery and report, and runner removals. Another member's credentials are never listed, and no response carries credential material.  A request without `kind` is answered as `oauth`; that form is deprecated, and a client names the kind it reads. The cursor is opaque and may be used only with this operation and the `kind` that issued it; a cursor issued for another kind is refused.  A deployment may serve only one kind. `all` then lists the kind it serves, and a cursor positioned in the other kind continues from the next credential the deployment serves. A request for `oauth` or `native` where the deployment does not serve that kind, or for `all` where it serves neither, is refused as unavailable.  An OAuth credential whose provider is outside the requested `vocabulary` is left out, and a page is as full as under any vocabulary. The cursor is independent of `vocabulary`: one issued under one vocabulary continues under another.  Problem types: 503 `provider-unavailable`.
 pub fn list_provider_credentials(
     configuration: &configuration::Configuration,
     kind: Option<&str>,
@@ -2441,7 +2145,7 @@ pub fn list_runner_sign_ins(
     }
 }
 
-/// Returns one page of the active human's own unrevoked integration tokens, oldest first by creation time and opaque secret ID, each with its ID, key, side, version, the member who stored the current version and when, its creation time and its authorizations in force, each with its runner's ID and name and that runner's organization. No answer carries a token, and another member's tokens are never listed. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
+/// Returns one page of the active human's own unrevoked integration tokens, oldest first by creation time and opaque secret ID, each with its ID, key, side, version, the member who stored the current version and when, and its creation time. No answer carries a token, and another member's tokens are never listed. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
 pub fn list_secrets(
     configuration: &configuration::Configuration,
     limit: Option<i32>,
@@ -2504,7 +2208,7 @@ pub fn list_secrets(
     }
 }
 
-/// Returns one page of the active human's own unrevoked integration tokens, oldest first by creation time and opaque token ID, each with its ID, provider, side, version, the member who stored the current version and when, its creation time and its authorizations in force, each with its runner's ID and name and that runner's organization. No answer carries a token, and another member's tokens are never listed. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
+/// Returns one page of the active human's own unrevoked integration tokens, oldest first by creation time and opaque token ID, each with its ID, provider, side, version, the member who stored the current version and when, and its creation time. No answer carries a token, and another member's tokens are never listed. The cursor is opaque and may be used only with this operation. A deployment configured without the integration credential key answers `provider-unavailable`.  Problem types: 503 `provider-unavailable`.
 pub fn list_token_credentials(
     configuration: &configuration::Configuration,
     limit: Option<i32>,
@@ -2613,7 +2317,7 @@ pub fn remove_current_principal_identity(
     }
 }
 
-/// Stores new material for one of the active human's own active native credentials as its next generation and answers the credential: the earlier generation's material is erased, and the credential keeps its ID, organization, provider and authorizations. The body is the record schema version and the material as base64 of at most 32 KiB, in the form of the credential's provider; material in any other form is refused `credential-material-invalid`, and no answer repeats it. An ID that names an OAuth credential (`pgr_`) is refused `credential-kind-mismatch`, since an OAuth credential takes its next generation by consent. A native credential that is unknown, revoked or another member's, or whose owner is no longer an active member of its organization, is `credential-not-found`. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 404 `credential-not-found`; 409 `credential-kind-mismatch`; 503 `provider-unavailable`.
+/// Stores new material for one of the active human's own active native credentials as its next generation and answers the credential: the earlier generation's material is erased, and the credential keeps its ID, organization, provider and runner binding. The body is the record schema version and the material as base64 of at most 32 KiB, in the form of the credential's provider; material in any other form is refused `credential-material-invalid`, and no answer repeats it. An ID that names an OAuth credential (`pgr_`) is refused `credential-kind-mismatch`, since an OAuth credential takes its next generation by consent. A native credential that is unknown, revoked or another member's, or whose owner is no longer an active member of its organization, is `credential-not-found`. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 404 `credential-not-found`; 409 `credential-kind-mismatch`; 503 `provider-unavailable`.
 pub fn replace_provider_credential_material(
     configuration: &configuration::Configuration,
     credential_id: &str,
@@ -2787,7 +2491,7 @@ pub fn revoke_current_service_credential(
     }
 }
 
-/// Revokes one of the active human's own credentials of either kind, chosen by its ID, and answers 204; an already revoked credential answers 204 too. The request accepts no body. A credential that is unknown or belongs to another member is not found. No response carries credential material.  An OAuth credential (`pgr_`) is erased in custody, with every authorization of it ended, and then revoked at the provider where the provider offers revocation, best effort; the answer is 204 whatever the provider answers. A native credential (`agl_`) has its material erased and every authorization of it ended, and a graceful stop of the runs each authorized runner holds is requested. It serves every provider, whether or not the deployment lists an operating system for it, and does not end the session at the provider. A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another credential conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Revokes one of the active human's own credentials of either kind, chosen by its ID, and answers 204; an already revoked credential answers 204 too. The request accepts no body. A credential that is unknown or belongs to another member is not found. No response carries credential material.  Cloud erases an OAuth credential (`pgr_`) from custody and attempts revocation at the provider where supported. The response is 204 whatever the provider answers. For a native credential (`agl_`), Cloud erases the material, ends the runner binding and requests any owed graceful run stops. It serves every provider, whether or not the deployment lists an operating system for it, and does not end the session at the provider. A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another credential conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_provider_credential(
     configuration: &configuration::Configuration,
     credential_id: &str,
@@ -2832,56 +2536,7 @@ pub fn revoke_provider_credential(
     }
 }
 
-/// Ends one authorization in force of one of the active human's own credentials of either kind and answers 204; an authorization already ended answers 204 too. The request accepts no body. An authorization that is unknown, not on one of the caller's credentials, or of the other kind than its credential (an `aga_` ID under a `pgr_` credential, or a `pga_` ID under an `agl_` credential) is `credential-authorization-not-found`.  Ending a native credential's pool authorization ends the holds of its runners that have no authorization of their own and requests a graceful stop of the runs those runners hold. Ending a runner's own authorization while its pool still covers it keeps the login there and requests no stop. Ending its last authorization frees the runner for another login and requests a graceful stop of the runs it holds. Ending an OAuth credential's runner or pool authorization requests no stop. A token already issued expires on its own lifetime. The next issue requires a remaining authorization covering the runner.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_provider_credential_authorization(
-    configuration: &configuration::Configuration,
-    credential_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeProviderCredentialAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_credential_id = credential_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v2/me/provider-credentials/{credentialId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeProviderCredentialAuthorizationError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Revokes one of the active human's own secrets and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, every authorization of it ends and it is no longer listed; a token stored under the same key afterwards is a new record at version 1. Revoking a secret in Cloud does not end it at its service. A token that is unknown, another member's or an organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing secretId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Revokes one of the active human's own secrets and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, its issue ends and it is no longer listed. A token stored under the same key afterwards is a new record at version 1. Revoking a secret in Cloud does not end it at its service. A token that is unknown, another member's or an organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing secretId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_secret(
     configuration: &configuration::Configuration,
     secret_id: &str,
@@ -2926,55 +2581,7 @@ pub fn revoke_secret(
     }
 }
 
-/// Ends one authorization in force of one of the active human's own secrets and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one asks no run to stop. An authorization that is unknown or not on one of the caller's tokens is `credential-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing secretId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_secret_authorization(
-    configuration: &configuration::Configuration,
-    secret_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeSecretAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_secret_id = secret_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/me/secrets/{secretId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        secretId = crate::generated::apis::urlencode(p_path_secret_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeSecretAuthorizationError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Revokes one of the active human's own token credentials and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, every authorization of it ends and it is no longer listed; a token stored for the same provider afterwards is a new record at version 1. Revoking serves every provider, whether or not the deployment's table still holds it. Revoking a token in Cloud does not end it at its service. A token that is unknown, another member's or an organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Revokes one of the active human's own token credentials and answers 204; a token already revoked answers 204 too. The request accepts no body. The token is erased, its issue ends and it is no longer listed. A token stored for the same provider afterwards is a new record at version 1. Revoking serves every provider, whether or not the deployment's table still holds it. Revoking a token in Cloud does not end it at its service. A token that is unknown, another member's or an organization's is `credential-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another token conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_token_credential(
     configuration: &configuration::Configuration,
     credential_id: &str,
@@ -3011,55 +2618,6 @@ pub fn revoke_token_credential(
     } else {
         let content = resp.text()?;
         let entity: Option<RevokeTokenCredentialError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
-/// Ends one authorization in force of one of the active human's own token credentials and answers 204; an authorization already ended answers 204 too. The request accepts no body. Ending one serves every provider, whether or not the deployment's table still holds it, and asks no run to stop. An authorization that is unknown or not on one of the caller's tokens is `credential-authorization-not-found`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId and authorizationId. Exact replay returns the original 204 response. Reusing the key for another authorization conflicts.  Problem types: 404 `credential-authorization-not-found`; 503 `provider-unavailable`.
-pub fn revoke_token_credential_authorization(
-    configuration: &configuration::Configuration,
-    credential_id: &str,
-    authorization_id: &str,
-    idempotency_key: &str,
-) -> Result<(), Error<RevokeTokenCredentialAuthorizationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_credential_id = credential_id;
-    let p_path_authorization_id = authorization_id;
-    let p_header_idempotency_key = idempotency_key;
-
-    let uri_str = format!(
-        "{}/v1/me/token-credentials/{credentialId}/authorizations/{authorizationId}",
-        configuration.base_path,
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id),
-        authorizationId = crate::generated::apis::urlencode(p_path_authorization_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::DELETE, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-
-    if !status.is_client_error() && !status.is_server_error() {
-        Ok(())
-    } else {
-        let content = resp.text()?;
-        let entity: Option<RevokeTokenCredentialAuthorizationError> =
-            serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,
             content,
@@ -3193,7 +2751,7 @@ pub fn signup_human(
     }
 }
 
-/// Stores the active human's secret by key in Cloud custody and answers 201 with its record at version 1. The body names the `key`, the write-only `value` and, optionally, `replace`. The value is 1 to 4096 printable ASCII characters without a space; any other is refused `credential-material-invalid`, and no answer repeats it. Cloud does not present the token to its service.  Where the member already holds an unrevoked secret under that key, a request without `replace` true is refused `credential-exists` with nothing changed, and one with it stores the new token as the next version and answers 200: the record keeps its ID and its authorizations, the earlier version's token is erased, and `connectedBy` and `connectedAt` become the caller and that moment. `replace` true where the member holds none stores version 1.  A deployment without the integration credential key refuses the request with `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing the secret key, replace and a keyed digest of the token. Exact replay returns the original status with the token's record as it now is. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `credential-exists`; 503 `provider-unavailable`.
+/// Stores the active human's secret by key in Cloud custody and answers 201 with its record at version 1. The body names the `key`, the write-only `value` and, optionally, `replace`. The value is 1 to 4096 printable ASCII characters without a space; any other is refused `credential-material-invalid`, and no answer repeats it. Cloud does not present the token to its service.  Where the member already holds an unrevoked secret under that key, a request without `replace` true is refused `credential-exists` with nothing changed, and one with it stores the new token as the next version and answers 200: the record keeps its ID, the earlier version's token is erased, and `connectedBy` and `connectedAt` become the caller and that moment. `replace` true where the member holds none stores version 1.  A deployment without the integration credential key refuses the request with `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing the secret key, replace and a keyed digest of the token. Exact replay returns the original status with the token's record as it now is. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `credential-exists`; 503 `provider-unavailable`.
 pub fn store_secret(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
@@ -3254,7 +2812,7 @@ pub fn store_secret(
     }
 }
 
-/// Stores the active human's token for one token service of the deployment's provider table, held sealed in Cloud custody, and answers 201 with the token's record at version 1. The body names the provider, the token and, optionally, `replace`. A token is 1 to 4096 printable ASCII characters without a space; any other is refused `credential-material-invalid`, and no answer repeats it. Cloud does not present the token to its service.  Where the member already holds an unrevoked token of the provider, a request without `replace` true is refused `credential-exists` with nothing changed, and one with it stores the new token as the next version and answers 200: the record keeps its ID and its authorizations, the earlier version's token is erased, and `connectedBy` and `connectedAt` become the caller and that moment. `replace` true where the member holds none stores version 1.  A provider that is not a token service of the deployment's table, an OAuth provider's included, and every request to a deployment without the integration credential key, is refused `provider-unavailable` and changes nothing.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing provider, replace and a keyed digest of the token. Exact replay returns the original status with the token's record as it now is. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `credential-exists`; 503 `provider-unavailable`.
+/// Stores the active human's token for one token service of the deployment's provider table, held sealed in Cloud custody, and answers 201 with the token's record at version 1. The body names the provider, the token and, optionally, `replace`. A token is 1 to 4096 printable ASCII characters without a space; any other is refused `credential-material-invalid`, and no answer repeats it. Cloud does not present the token to its service.  Where the member already holds an unrevoked token of the provider, a request without `replace` true is refused `credential-exists` with nothing changed, and one with it stores the new token as the next version and answers 200: the record keeps its ID, the earlier version's token is erased, and `connectedBy` and `connectedAt` become the caller and that moment. `replace` true where the member holds none stores version 1.  A provider that is not a token service of the deployment's table, an OAuth provider's included, and every request to a deployment without the integration credential key, is refused `provider-unavailable` and changes nothing.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing provider, replace and a keyed digest of the token. Exact replay returns the original status with the token's record as it now is. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `credential-exists`; 503 `provider-unavailable`.
 pub fn store_token_credential(
     configuration: &configuration::Configuration,
     idempotency_key: &str,

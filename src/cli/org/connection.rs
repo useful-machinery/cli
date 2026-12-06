@@ -1,10 +1,6 @@
-//! `useful org credential`: the organization's connections to GitHub, GitLab, Linear and Slack, its
-//! tokens of token services, stored secrets, host credential declarations, and the runners
-//! authorized for connections, tokens or secrets. Each provider keeps its own
-//! client, failures and output in its module here; a token is acted on through
-//! `integration_token` and a connection authorization in `authorization`.
-mod authorization;
-mod authorize;
+//! Organization integrations, OAuth credentials, token credentials, stored secrets and host
+//! credential declarations under `useful org credential`. Each provider owns its API calls and
+//! reports. Stored tokens and secrets use the shared `integration_token` module.
 pub(super) mod consent;
 mod create;
 mod github;
@@ -59,12 +55,8 @@ pub(super) struct Command {
 
 #[derive(Debug, Subcommand)]
 enum ConnectionCommand {
-    #[command(about = authorize::ABOUT)]
-    Authorize(authorize::Command),
     #[command(about = create::ABOUT)]
     Connect(create::Command),
-    #[command(about = authorize::deauthorize::ABOUT)]
-    Deauthorize(authorize::deauthorize::Command),
     #[command(about = host_credential::ABOUT)]
     Declare(host_credential::Command),
     #[command(about = remove::ABOUT)]
@@ -84,10 +76,8 @@ impl Command {
             &[super::NAME, CREDENTIAL],
             "configure Useful Machinery integration access",
             |command, deployment| match command {
-                ConnectionCommand::Authorize(command) => command.execute(deployment),
                 ConnectionCommand::Connect(command) => command.execute(deployment),
                 ConnectionCommand::Declare(command) => command.execute(deployment),
-                ConnectionCommand::Deauthorize(command) => command.execute(deployment),
                 ConnectionCommand::List(command) => command.execute(deployment),
                 ConnectionCommand::Reconnect(command) => command.execute(deployment),
                 ConnectionCommand::Disconnect(command) => command.execute(deployment),

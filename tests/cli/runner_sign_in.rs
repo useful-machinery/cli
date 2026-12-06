@@ -189,6 +189,7 @@ fn sync_lists_each_sign_ins_last_use_and_fails_only_for_a_pending_reset_or_refus
             "schemaVersion": 1, "outcome": "synced", "credentials": {
                 "updatedAt": used_at,
                 "providers": [],
+                "logins": [],
                 "signIns": [
                     sign_in,
                     {"id": other, "generation": 1, "state": "signed_in", "lastUse": "accepted", "lastUseAt": used_at}

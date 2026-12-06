@@ -252,8 +252,8 @@ impl Store<'_> {
     }
 
     /// Reads the token and stores it once, again under the same key when the answer was lost:
-    /// with `replace` as the next version of the token the owner holds, which keeps its ID and
-    /// its authorizations. A failure is reported with `report`'s remedy and status; a token
+    /// with `replace` as the next version of the token the owner holds, which keeps its ID.
+    /// A failure is reported with `report`'s remedy and status; a token
     /// that cannot be read or is not 1 to [`MAX_TOKEN`] printable ASCII characters without a
     /// space is exit 2 with nothing sent.
     pub(in crate::cli) fn store(

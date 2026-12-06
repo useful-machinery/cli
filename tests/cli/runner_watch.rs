@@ -381,17 +381,24 @@ pub(super) mod terminal {
         let screen = watch_overview_and_quit(fixture("valid/overview-cloud-wait-response.json"));
         assert!(screen.row(0).contains("0.83.0"), "{screen:?}");
         assert!(screen.row(3).contains("codex ✓ unverified"), "{screen:?}");
+        assert_facts(
+            &row_with(&screen, "agl_01k0z6r1w8f4jy2m7q9v3x5abc").1,
+            &["codex", "unverified"],
+        );
         assert!(
             screen
                 .rows()
                 .any(|row| row.contains("Cloud") && row.contains("fetch-dependencies")),
             "{screen:?}"
         );
-        assert!(screen.row(5).contains("ASSIGNMENTS"), "{screen:?}");
-        let selected = screen.cell(6, 1).unwrap();
+        let first_assignment = row_with(&screen, "ASSIGNMENTS").0 + 1;
+        let selected = screen.cell(first_assignment, 1).unwrap();
         assert_eq!(selected.contents(), "▸", "{screen:?}");
         assert!(selected.inverse(), "{screen:?}");
-        assert!(screen.cell(6, 7).unwrap().inverse(), "{screen:?}");
+        assert!(
+            screen.cell(first_assignment, 7).unwrap().inverse(),
+            "{screen:?}"
+        );
     }
 
     fn overview_document() -> Value {
@@ -791,7 +798,6 @@ pub(super) mod terminal {
                 .unwrap();
         let mut claude = answer["credentials"]["providers"][0].clone();
         claude["provider"] = "claude_code".into();
-        claude["credentialId"] = "agl_01k0z6r1w8f4jy2m7q9v3x5abd".into();
         answer["credentials"]["providers"]
             .as_array_mut()
             .unwrap()
@@ -821,6 +827,7 @@ pub(super) mod terminal {
         });
         let facts = [
             "codex unverified",
+            "codex agl_01k0z6r1w8f4jy2m7q9v3x5abc unverified",
             "github not_delivered",
             "gitlab not_delivered",
             "linear not_delivered",

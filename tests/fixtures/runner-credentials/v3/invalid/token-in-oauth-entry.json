@@ -13,5 +13,6 @@
       "selected": true,
       "accessToken": "synthetic-grant-access-token"
     }
-  ]
+  ],
+  "logins": []
 }

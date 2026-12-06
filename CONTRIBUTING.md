@@ -41,11 +41,10 @@ leaf.
 
 Require `--yes` for leaves ending in `delete`, `decline`, `disconnect`, `end`, `leave`,
 `remove`, or `revoke`, except `project webhook secret revoke`, which takes none. Of other
-leaves only `authorize` and `deauthorize` of `account credential` and `org credential`,
-`project update` for `--clear-repository` alone, and `runner prune` take it.
-`runner prune` previews without `--yes`.
-The credential authorization commands above, `project update` and
-`account credential disconnect` check it themselves.
+leaves only `org credential declare`, `project update` for `--clear-repository` alone, and
+`runner prune` take it. `runner prune` previews without `--yes`.
+`org credential declare`, `project update` and `account credential disconnect` check it
+themselves.
 Reversible modes such as `runner disable` and `runner drain` do not take `--yes`.
 
 Every `list` leaf paginates unless the API-limited exception is recorded in

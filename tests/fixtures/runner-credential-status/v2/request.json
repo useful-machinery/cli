@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 2,
+  "os": "linux",
+  "providers": [
+    { "provider": "codex", "recordSchemaVersions": [1] },
+    { "provider": "future_agent", "recordSchemaVersions": [7] }
+  ],
+  "installed": [
+    {
+      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "generation": 2,
+      "state": "delivered"
+    },
+    {
+      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abd",
+      "generation": 1,
+      "state": "delivered"
+    }
+  ]
+}

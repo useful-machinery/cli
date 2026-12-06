@@ -882,6 +882,13 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
         item["changes"] = serde_json::json!([{"field": "state", "after": state}]);
         page["items"].as_array_mut().unwrap().push(item);
     }
+    let mut audience = page["items"][3].clone();
+    audience["id"] = "aud_01k0z6r1w8f4jy2m7q9v3x5abm".into();
+    audience["action"] = "github_installation.audience_changed".into();
+    audience["changes"] = serde_json::json!([
+        {"field": "audience", "before": "app_runs", "after": "all_runs"}
+    ]);
+    page["items"].as_array_mut().unwrap().push(audience);
     let page = serde_json::to_vec(&page).unwrap();
     let server = ScriptedHttpServer::respond(response("200 OK", Some(JSON_MEDIA_TYPE), &[], &page));
     let outcome =
@@ -966,14 +973,22 @@ fn audit_listing_asks_for_the_vocabulary_this_release_decodes() {
         encoded["items"][7]["subject"],
         serde_json::json!({"kind": "slack_authorization_session", "id": "sas_01k0z6r1w8f4jy2m7q9v3x5abc"})
     );
+    assert_eq!(
+        encoded["items"][8]["action"],
+        "github_installation.audience_changed"
+    );
+    assert_eq!(
+        encoded["items"][8]["changes"],
+        serde_json::json!([{"field": "audience", "before": "app_runs", "after": "all_runs"}])
+    );
     server.finish_one();
 
     for (limit, cursor, query) in [
-        (None, None, "?vocabulary=16"),
+        (None, None, "?vocabulary=17"),
         (
             Some(100),
             Some("opaque cursor"),
-            "?limit=100&cursor=opaque+cursor&vocabulary=16",
+            "?limit=100&cursor=opaque+cursor&vocabulary=17",
         ),
     ] {
         let page = serde_json::to_vec(&serde_json::json!({"items": []})).unwrap();

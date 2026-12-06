@@ -14,6 +14,7 @@ pub(super) const IN_FLIGHT_LABEL: &str = "waiting for the runner";
 /// A free text is not ellipsized below this width before a less needed fact is left out.
 const MINIMUM_FREE_TEXT_WIDTH: usize = 8;
 const LOGIN_ROWS: usize = 2;
+const MEMBER_LOGIN_ROWS: usize = 2;
 const NOTICE_ROWS: usize = 3;
 const STEP_SEPARATOR: &str = " › ";
 /// The widest a run's title, a workflow's name and a wait's texts are drawn.
@@ -403,41 +404,77 @@ fn connection_line(overview: &RunnerWatchOverview, width: usize, color: bool) ->
     )
 }
 
-/// One entry per provider, the ones that are not ready first, whole entries only on at most
-/// two rows, the rest counted.
+/// Provider summaries fit on two rows. Each member login gets its own row, with any overflow
+/// counted on the last login row.
 fn login_lines(logins: &[RunnerWatchLogin], width: usize, color: bool) -> Vec<Line<'static>> {
     const LABEL: &str = "credentials  ";
     let available = width.saturating_sub(display_width(LABEL)).max(1);
     let mut entries = logins.iter().collect::<Vec<_>>();
     entries.sort_by_key(|login| login.ready);
-    let mut entries = entries
+    let (summaries, members): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|login| login.credential_id.is_none());
+    let mut summaries = summaries
         .into_iter()
         .map(|login| {
-            let provider = visible_text(&login.provider);
-            let state = visible_text(&login.state);
-            let (mark, tone) = if login.ready {
-                ("✓", Tone::Success)
-            } else {
-                ("✗", Tone::Failure)
-            };
-            let mut entry = format!("{provider} {mark} {state}");
-            if let Some(reason) = &login.reason {
-                entry.push(' ');
-                entry.push_str(&visible_text(reason));
-            }
-            (ellipsize(&entry, available), tone)
+            let (text, tone) = login_entry(login);
+            (ellipsize(&text, available), tone)
         })
         .collect::<Vec<_>>();
-    if entries.is_empty() {
-        entries.push(("none reported".to_owned(), Tone::Muted));
+    if logins.is_empty() {
+        summaries.push(("none reported".to_owned(), Tone::Muted));
     }
-    whole_entry_lines(
-        Span::styled(LABEL, tone_style(color, Tone::Muted)),
-        entries,
-        LOGIN_ROWS,
-        width,
-        color,
-    )
+    let mut lines = if summaries.is_empty() {
+        Vec::new()
+    } else {
+        whole_entry_lines(
+            Span::styled(LABEL, tone_style(color, Tone::Muted)),
+            summaries,
+            LOGIN_ROWS,
+            width,
+            color,
+        )
+    };
+    let overflow = members.len().saturating_sub(MEMBER_LOGIN_ROWS);
+    for (index, login) in members.into_iter().take(MEMBER_LOGIN_ROWS).enumerate() {
+        let mut spans = vec![if lines.is_empty() {
+            Span::styled(LABEL, tone_style(color, Tone::Muted))
+        } else {
+            Span::raw(" ".repeat(display_width(LABEL)))
+        }];
+        let (entry, tone) = login_entry(login);
+        let more = if index + 1 == MEMBER_LOGIN_ROWS && overflow != 0 {
+            format!("  +{overflow} more")
+        } else {
+            String::new()
+        };
+        let width = available.saturating_sub(display_width(&more));
+        spans.push(Span::styled(
+            ellipsize(&entry, width),
+            tone_style(color, tone),
+        ));
+        if !more.is_empty() {
+            spans.push(Span::styled(more, tone_style(color, Tone::Muted)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn login_entry(login: &RunnerWatchLogin) -> (String, Tone) {
+    let (mark, tone) = if login.ready {
+        ("✓", Tone::Success)
+    } else {
+        ("✗", Tone::Failure)
+    };
+    let label = visible_text(&login.label());
+    let state = visible_text(&login.state);
+    let mut entry = format!("{label} {mark} {state}");
+    if let Some(reason) = &login.reason {
+        entry.push(' ');
+        entry.push_str(&visible_text(reason));
+    }
+    (entry, tone)
 }
 
 /// The operation notice: what is in flight and for how long, or the outcome's facts, whole

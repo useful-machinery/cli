@@ -219,6 +219,10 @@ pub enum OrganizationAuditAction {
     GithubInstallationRevoked,
     #[serde(rename = "github_installation.authority_verified")]
     GithubInstallationAuthorityVerified,
+    #[serde(rename = "github_installation.audience_changed")]
+    GithubInstallationAudienceChanged,
+    #[serde(rename = "github_installation.credential_issued")]
+    GithubInstallationCredentialIssued,
     #[serde(rename = "gitlab_connection.create")]
     GitlabConnectionCreate,
     #[serde(rename = "gitlab_connection.disconnect")]
@@ -505,6 +509,12 @@ impl std::fmt::Display for OrganizationAuditAction {
             Self::GithubInstallationRevoked => write!(f, "github_installation.revoked"),
             Self::GithubInstallationAuthorityVerified => {
                 write!(f, "github_installation.authority_verified")
+            }
+            Self::GithubInstallationAudienceChanged => {
+                write!(f, "github_installation.audience_changed")
+            }
+            Self::GithubInstallationCredentialIssued => {
+                write!(f, "github_installation.credential_issued")
             }
             Self::GitlabConnectionCreate => write!(f, "gitlab_connection.create"),
             Self::GitlabConnectionDisconnect => write!(f, "gitlab_connection.disconnect"),

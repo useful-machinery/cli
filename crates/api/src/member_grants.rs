@@ -10,10 +10,7 @@ use std::fmt;
 use reqwest::StatusCode;
 use zeroize::Zeroize as _;
 
-use super::agent_logins::{valid_authorization_record, valid_ended_authorization};
-use super::connection_authorizations::{
-    ConnectionAuthorizationRefusal, CredentialAuthorizationTarget,
-};
+use super::agent_logins::{valid_runner_exchange, valid_runner_removal};
 use super::generated::{apis, models};
 use super::http_client::zeroize_generated_bearer_access_token;
 use super::organization_provider_rows::ProviderRowRefusal;
@@ -28,13 +25,12 @@ use super::{HttpTransportPolicy, UnreachableCategory, problem};
 
 pub type MemberGrant = models::ProviderCredential;
 pub type MemberGrantList = models::ProviderCredentialList;
-pub type MemberGrantAuthorization = models::ProviderCredentialAuthorization;
 pub type MemberGrantKind = models::provider_credential::Kind;
 pub type MemberGrantState = models::CredentialState;
-// A native grant's exchange with a runner and its ended authorizations are the agent-login
+// A native grant's exchange with a runner and its removals are the agent-login
 // models the grant carries unchanged.
 pub type GrantReport = models::CredentialReport;
-pub type GrantEndedAuthorization = models::CredentialEndedAuthorization;
+pub type GrantRunnerRemoval = models::CredentialRunnerRemoval;
 
 impl MemberGrantKind {
     /// The kind's wire name.
@@ -110,10 +106,6 @@ impl MemberGrantState {
 
 const MATERIAL_INVALID: &str =
     "https://api.usefulmachinery.com/problems/credential-material-invalid";
-const RUNNER_POOL_NOT_FOUND: &str =
-    "https://api.usefulmachinery.com/problems/credential-runner-pool-not-found";
-const RUNNER_POOL_UNAVAILABLE: &str =
-    "https://api.usefulmachinery.com/problems/credential-runner-pool-unavailable";
 const RUNNER_CONFLICT: &str = "https://api.usefulmachinery.com/problems/credential-runner-conflict";
 const KIND_MISMATCH: &str = "https://api.usefulmachinery.com/problems/credential-kind-mismatch";
 
@@ -129,22 +121,14 @@ pub enum MemberGrantFailure {
     MaterialInvalid,
     LimitReached,
     RunnerNotFound,
-    RunnerPoolNotFound,
-    RunnerPoolUnavailable,
     RunnerHoldsLogin,
-    AlreadyAuthorized,
-    AuthorizationNotFound,
+    RunnerStepsNotIsolated,
     // The refusals only the integration-token routes answer, which a grant's name
     // would misreport.
     IntegrationTokenInvalid,
     IntegrationTokenExists,
     IntegrationTokenNotFound,
     IntegrationTokenRunnerNotFound,
-    IntegrationTokenAlreadyAuthorized,
-    IntegrationTokenAuthorizationNotFound,
-    // The refusals only the connection authorization routes answer, one value for the seven so a
-    // caller that reads none of them names one.
-    ConnectionAuthorizationRefused(ConnectionAuthorizationRefusal),
     ProviderRowRefused(ProviderRowRefusal),
     RunnerSignInRefused(RunnerSignInRefusal),
     RateLimited { retry_after: Option<u64> },
@@ -229,7 +213,7 @@ pub(crate) static SHARED_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
 ];
 
 /// The problems only the operations on the grants resource answer.
-static GRANT_PROBLEMS: [ProblemRow<MemberGrantFailure>; 10] = [
+static GRANT_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
     (
         StatusCode::NOT_FOUND,
         problem::GRANT_NOT_FOUND,
@@ -251,29 +235,9 @@ static GRANT_PROBLEMS: [ProblemRow<MemberGrantFailure>; 10] = [
         MemberGrantFailure::RunnerNotFound,
     ),
     (
-        StatusCode::NOT_FOUND,
-        RUNNER_POOL_NOT_FOUND,
-        MemberGrantFailure::RunnerPoolNotFound,
-    ),
-    (
-        StatusCode::CONFLICT,
-        RUNNER_POOL_UNAVAILABLE,
-        MemberGrantFailure::RunnerPoolUnavailable,
-    ),
-    (
         StatusCode::CONFLICT,
         RUNNER_CONFLICT,
         MemberGrantFailure::RunnerHoldsLogin,
-    ),
-    (
-        StatusCode::CONFLICT,
-        problem::GRANT_ALREADY_AUTHORIZED,
-        MemberGrantFailure::AlreadyAuthorized,
-    ),
-    (
-        StatusCode::NOT_FOUND,
-        problem::GRANT_AUTHORIZATION_NOT_FOUND,
-        MemberGrantFailure::AuthorizationNotFound,
     ),
     // A native grant's operation, its next generation, on an OAuth grant: the request names a
     // grant of the wrong kind.
@@ -289,8 +253,14 @@ fn problems() -> impl Iterator<Item = &'static ProblemRow<MemberGrantFailure>> {
     SHARED_PROBLEMS.iter().chain(&GRANT_PROBLEMS)
 }
 
-/// The problem only the operations that name an organization, its lookup, an import, the
-/// organization's integration tokens and its connection authorizations, answer.
+const IMPORT_PROBLEMS: [ProblemRow<MemberGrantFailure>; 1] = [(
+    StatusCode::CONFLICT,
+    "https://api.usefulmachinery.com/problems/credential-runner-unavailable",
+    MemberGrantFailure::RunnerStepsNotIsolated,
+)];
+
+/// The problem only the operations that name an organization, its lookup, an import and
+/// the organization's integration tokens, answer.
 pub(crate) static ORGANIZATION_PROBLEMS: [ProblemRow<MemberGrantFailure>; 1] = [(
     StatusCode::NOT_FOUND,
     problem::NOT_FOUND,
@@ -536,50 +506,6 @@ impl MemberGrantApi {
         Ok((memberships, page.next_cursor))
     }
 
-    /// Authorizes one runner or pool for the grant.
-    pub fn authorize(
-        &self,
-        grant_id: &str,
-        target: CredentialAuthorizationTarget<'_>,
-        key: &str,
-    ) -> Result<MemberGrantAuthorization, MemberGrantFailure> {
-        let (runner, pool) = target.ids();
-        let body = serialize_body(&models::AuthorizeProviderCredentialRunnerRequest {
-            runner_id: runner.map(str::to_owned),
-            runner_pool_id: pool.map(str::to_owned),
-        })?;
-        let authorization: MemberGrantAuthorization = self.post(
-            &self.endpoint(&[grant_id, "authorizations"]),
-            key,
-            &body,
-            &[StatusCode::CREATED],
-            problems(),
-        )?;
-        let prefix = authorization_prefix(grant_id).ok_or_else(invalid)?;
-        if authorization.runner_id.as_deref() != runner
-            || authorization.runner_pool_id.as_deref() != pool
-            || !valid_authorization(&authorization, prefix)
-        {
-            return Err(invalid());
-        }
-        Ok(authorization)
-    }
-
-    /// Ends one authorization of the grant.
-    pub fn deauthorize(
-        &self,
-        grant_id: &str,
-        authorization_id: &str,
-        key: &str,
-    ) -> Result<(), MemberGrantFailure> {
-        confirmed_delete(
-            &self.configuration,
-            &self.endpoint(&[grant_id, "authorizations", authorization_id]),
-            key,
-            problems(),
-        )
-    }
-
     /// Revokes the grant.
     pub fn revoke(&self, grant_id: &str, key: &str) -> Result<(), MemberGrantFailure> {
         confirmed_delete(
@@ -590,11 +516,10 @@ impl MemberGrantApi {
         )
     }
 
-    /// Imports a Codex sign-in as a native grant at generation 1 for the organization
-    /// `organization` names by ID or slug.
+    /// Imports a Codex sign-in at generation 1 for the selected runner.
     pub fn import(
         &self,
-        organization: &str,
+        runner: &str,
         provider: MemberGrantProvider,
         material: &[u8],
         key: &str,
@@ -608,7 +533,7 @@ impl MemberGrantApi {
         };
         let material = encode_material(material);
         let mut model = models::ImportProviderCredentialRequest::new(
-            organization.to_owned(),
+            runner.to_owned(),
             wire,
             RECORD_SCHEMA_VERSION,
             material.to_string(),
@@ -621,19 +546,19 @@ impl MemberGrantApi {
             key,
             &body?,
             &[StatusCode::CREATED],
-            problems().chain(&ORGANIZATION_PROBLEMS),
+            problems().chain(&IMPORT_PROBLEMS),
         )?;
-        // A slug is not checked: the grant names its organization by ID.
-        let named = !useful_support::valid_typed_id(organization, "org_")
-            || grant.organization_id.as_deref() == Some(organization);
-        if grant.provider != provider.as_str() || !named || !valid_grant(&grant) {
+        if grant.provider != provider.as_str()
+            || grant.runner_id.as_deref() != Some(runner)
+            || !valid_grant(&grant)
+        {
             return Err(invalid());
         }
         Ok(grant)
     }
 
     /// Stores new material as the native grant's next generation: the grant keeps its ID,
-    /// organization, provider and authorizations.
+    /// organization, provider and runner binding.
     pub fn replace(
         &self,
         grant_id: &str,
@@ -694,18 +619,6 @@ impl MemberGrantApi {
 impl Drop for MemberGrantApi {
     fn drop(&mut self) {
         zeroize_generated_bearer_access_token(&mut self.configuration);
-    }
-}
-
-/// The prefix of an authorization of the grant `grant_id` names: `pga_` under an OAuth grant,
-/// `aga_` under a native one.
-fn authorization_prefix(grant_id: &str) -> Option<&'static str> {
-    if useful_support::valid_typed_id(grant_id, "pgr_") {
-        Some("pga_")
-    } else if useful_support::valid_typed_id(grant_id, "agl_") {
-        Some("aga_")
-    } else {
-        None
     }
 }
 
@@ -814,45 +727,42 @@ fn valid_grant(value: &MemberGrant) -> bool {
                 .as_deref()
                 .is_some_and(|id| useful_support::valid_typed_id(id, "idn_"))
                 && value.resets_at.is_none()
+                && value.runner_id.is_none()
+                && value.delivery.is_none()
+                && value.report.is_none()
+                && value.removals.is_none()
         }
         MemberGrantKind::ProviderCredentialKindNative => {
             value
                 .organization_id
                 .as_deref()
                 .is_some_and(|id| useful_support::valid_typed_id(id, "org_"))
+                && valid_native_binding(value)
                 && (value.state != MemberGrantState::CredentialStateNeedsAttention || exhausted)
                 && value
                     .resets_at
                     .as_deref()
                     .is_none_or(|time| exhausted && !time.is_empty())
                 && value
-                    .ended_authorizations
-                    .iter()
-                    .flatten()
-                    .all(valid_ended_authorization)
+                    .removals
+                    .as_deref()
+                    .is_some_and(|removals| removals.iter().all(valid_runner_removal))
         }
     };
-    let authorization_kind = match value.kind {
-        MemberGrantKind::ProviderCredentialKindOAuth => "pga_",
-        MemberGrantKind::ProviderCredentialKindNative => "aga_",
-    };
-    let provider = match value.kind {
-        MemberGrantKind::ProviderCredentialKindOAuth => oauth_provider(&value.provider),
-        MemberGrantKind::ProviderCredentialKindNative => {
+    let (id_prefix, provider) = match value.kind {
+        MemberGrantKind::ProviderCredentialKindOAuth => ("pgr_", oauth_provider(&value.provider)),
+        MemberGrantKind::ProviderCredentialKindNative => (
+            "agl_",
             MemberGrantProvider::from_wire(&value.provider).is_some_and(|provider| {
                 provider.kind() == MemberGrantKind::ProviderCredentialKindNative
-            })
-        }
+            }),
+        ),
     };
-    authorization_prefix(&value.id) == Some(authorization_kind)
+    useful_support::valid_typed_id(&value.id, id_prefix)
         && provider
         && value.generation >= 1
         && !value.created_at.is_empty()
         && kind_members
-        && value
-            .authorizations
-            .iter()
-            .all(|authorization| valid_authorization(authorization, authorization_kind))
         && [
             &value.last_used_at,
             &value.access_expires_at,
@@ -864,48 +774,13 @@ fn valid_grant(value: &MemberGrant) -> bool {
         .all(|time| time.as_deref().is_none_or(|time| !time.is_empty()))
 }
 
-fn valid_authorization(value: &MemberGrantAuthorization, prefix: &str) -> bool {
-    if !useful_support::valid_typed_id(&value.organization_id, "org_") {
-        return false;
-    }
-    match (&value.runner_id, &value.runner_pool_id, &value.runners) {
-        (Some(runner), None, None) => valid_authorization_record(
-            prefix,
-            &value.id,
-            runner,
-            &value.created_at,
-            value.delivery.as_deref(),
-            value.report.as_deref(),
-        ),
-        (None, Some(pool), Some(runners)) => {
-            useful_support::valid_typed_id(&value.id, prefix)
-                && useful_support::valid_typed_id(pool, "rpl_")
-                && !value.created_at.is_empty()
-                && value.delivery.is_none()
-                && value.report.is_none()
-                && runners
-                    .iter()
-                    .all(|runner| match (prefix, runner.conflict) {
-                        ("pga_", None) => {
-                            useful_support::valid_typed_id(&runner.runner_id, "rnr_")
-                                && runner.delivery.is_none()
-                                && runner.report.is_none()
-                        }
-                        ("aga_", Some(conflict)) => {
-                            (!conflict || (runner.delivery.is_none() && runner.report.is_none()))
-                                && valid_authorization_record(
-                                    prefix,
-                                    &value.id,
-                                    &runner.runner_id,
-                                    &value.created_at,
-                                    runner.delivery.as_deref(),
-                                    runner.report.as_deref(),
-                                )
-                        }
-                        _ => false,
-                    })
+fn valid_native_binding(value: &MemberGrant) -> bool {
+    match value.runner_id.as_deref() {
+        Some(runner) => {
+            useful_support::valid_typed_id(runner, "rnr_")
+                && valid_runner_exchange(value.delivery.as_deref(), value.report.as_deref())
         }
-        _ => false,
+        None => value.delivery.is_none() && value.report.is_none(),
     }
 }
 
@@ -965,34 +840,10 @@ mod tests {
                 F::RunnerNotFound,
             ),
             (
-                404,
-                "credential-runner-pool-not-found",
-                &grant[..],
-                F::RunnerPoolNotFound,
-            ),
-            (
-                409,
-                "credential-runner-pool-unavailable",
-                &grant[..],
-                F::RunnerPoolUnavailable,
-            ),
-            (
                 409,
                 "credential-runner-conflict",
                 &grant[..],
                 F::RunnerHoldsLogin,
-            ),
-            (
-                409,
-                "credential-already-authorized",
-                &grant[..],
-                F::AlreadyAuthorized,
-            ),
-            (
-                404,
-                "credential-authorization-not-found",
-                &grant[..],
-                F::AuthorizationNotFound,
             ),
             (
                 409,
@@ -1024,6 +875,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn import_maps_a_runner_without_step_isolation_to_its_own_refusal() {
+        let body = br#"{"type":"https://api.usefulmachinery.com/problems/credential-runner-unavailable","title":"Runner unavailable","status":409,"reason":"runner-steps-not-isolated"}"#;
+        assert_eq!(
+            classify_problem(
+                StatusCode::CONFLICT,
+                body,
+                None,
+                problems().chain(&IMPORT_PROBLEMS),
+            ),
+            MemberGrantFailure::RunnerStepsNotIsolated,
+        );
+    }
+
     fn grant(members: serde_json::Value) -> MemberGrant {
         let mut grant = serde_json::json!({
             "id": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
@@ -1035,7 +900,6 @@ mod tests {
             "audience": "owner_runs",
             "generation": 1,
             "createdAt": "2026-11-01T09:00:00Z",
-            "authorizations": [],
             "identityId": "idn_01k0z6r1w8f4jy2m7q9v3x5abc"
         });
         for (name, value) in members.as_object().unwrap() {
@@ -1052,7 +916,8 @@ mod tests {
             "custody": "stored",
             "audience": "all_runs",
             "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "identityId": null
+            "identityId": null,
+            "removals": []
         });
         for (name, value) in members.as_object().unwrap() {
             base[name] = value.clone();
@@ -1061,10 +926,8 @@ mod tests {
     }
 
     fn ended(removal: serde_json::Value, run_id: &str) -> serde_json::Value {
-        serde_json::json!({"endedAuthorizations": [{
-            "id": "aga_01k0z6r1w8f4jy2m7q9v3x5abc",
+        serde_json::json!({"removals": [{
             "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "createdAt": "2026-11-01T09:05:00Z",
             "endedAt": "2026-11-02T09:00:00Z",
             "removal": removal,
             "stop": {
@@ -1087,15 +950,6 @@ mod tests {
             (grant(serde_json::json!({"kind": "native"})), false),
             (grant(serde_json::json!({"identityId": null})), false),
             (grant(serde_json::json!({"generation": 0})), false),
-            (
-                grant(serde_json::json!({"authorizations": [{
-                    "id": "aga_01k0z6r1w8f4jy2m7q9v3x5abc",
-                    "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-                    "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
-                    "createdAt": "2026-11-01T09:05:00Z"
-                }]})),
-                false,
-            ),
             (native(serde_json::json!({})), true),
             (native(serde_json::json!({"organizationId": null})), false),
             (
@@ -1182,15 +1036,15 @@ mod tests {
                 "kind": kind,
                 "provider": provider,
                 "state": "active",
-            "owner": "member",
-            "custody": "brokered",
-            "audience": "owner_runs",
+                "owner": "member",
+                "custody": "brokered",
+                "audience": "owner_runs",
                 "generation": 1,
                 "createdAt": "2026-11-01T09:00:00Z",
-                "authorizations": [],
                 "identityId": "idn_01k0z6r1w8f4jy2m7q9v3x5abc"
             });
             if kind == "native" {
+                grant["removals"] = serde_json::json!([]);
                 grant["custody"] = "stored".into();
                 grant["audience"] = "all_runs".into();
                 grant["identityId"] = serde_json::Value::Null;
@@ -1220,166 +1074,21 @@ mod tests {
     }
 
     #[test]
-    fn authorizing_a_pool_checks_the_only_target_in_the_answer() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let grant = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-        let pool = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc";
-        let runner = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
-        for (mut answer, valid) in [
-            (
-                serde_json::json!({"runnerPoolId": pool, "runners": []}),
-                true,
-            ),
-            (
-                serde_json::json!({"runnerPoolId": "rpl_01k0z6r1w8f4jy2m7q9v3x5abd", "runners": []}),
-                false,
-            ),
-            (serde_json::json!({"runnerId": runner}), false),
-            (
-                serde_json::json!({"runnerId": runner, "runnerPoolId": pool, "runners": []}),
-                false,
-            ),
-        ] {
-            answer["id"] = "pga_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-            answer["organizationId"] = "org_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-            answer["createdAt"] = "2026-11-06T09:00:00Z".into();
-            let body = answer.to_string();
-            let server = useful_test_support::ScriptedHttpServer::respond(format!(
-                "HTTP/1.1 201 Created\r\nIdempotency-Key: pool-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-            ).into_bytes());
-            let api = MemberGrantApi::new(
-                &server.api_url,
-                "test-token",
-                HttpTransportPolicy::AllowInsecureHttp,
-            )
-            .unwrap();
-            let result = api.authorize(
-                grant,
-                CredentialAuthorizationTarget::Pool(pool),
-                "pool-test",
-            );
-            server.finish_one();
-            if valid {
-                assert_eq!(result.unwrap().runner_pool_id.as_deref(), Some(pool));
-            } else {
-                assert_eq!(result.unwrap_err(), invalid());
-            }
-        }
-    }
-
-    #[test]
-    fn a_grant_authorization_names_exactly_one_runner_or_pool() {
-        let runner = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
-        let pool = "rpl_01k0z6r1w8f4jy2m7q9v3x5abc";
-        for (target, valid) in [
-            (
-                serde_json::json!({"runnerPoolId": pool, "runners": [{"runnerId": runner}]}),
-                true,
-            ),
-            (
-                serde_json::json!({"runnerPoolId": pool, "runners": []}),
-                true,
-            ),
-            (
-                serde_json::json!({"runnerId": runner, "runnerPoolId": pool, "runners": []}),
-                false,
-            ),
-            (serde_json::json!({}), false),
-            (
-                serde_json::json!({"runnerId": runner, "runners": []}),
-                false,
-            ),
-            (serde_json::json!({"runnerPoolId": pool}), false),
-            (
-                serde_json::json!({"runnerPoolId": pool, "runners": [{"runnerId": pool}]}),
-                false,
-            ),
-        ] {
-            let mut auth = target;
-            auth["id"] = "pga_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-            auth["organizationId"] = "org_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-            auth["createdAt"] = "2026-11-01T09:05:00Z".into();
-            let grant = grant(serde_json::json!({"authorizations": [auth]}));
-            assert_eq!(valid_grant(&grant), valid, "{grant:?}");
-        }
-    }
-
-    #[test]
-    fn pool_runner_state_is_specific_to_native_grants() {
-        let runner = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
-        let delivery = serde_json::json!({"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"});
-        let report = serde_json::json!({"state": "delivered", "generation": 1, "reportedAt": "2026-11-01T09:07:00Z"});
-        for (mut state, native_ok) in [
-            (
-                serde_json::json!({"conflict": false, "delivery": delivery}),
-                true,
-            ),
-            (
-                serde_json::json!({"conflict": false, "report": report}),
-                true,
-            ),
-            (serde_json::json!({"conflict": true}), true),
-            (
-                serde_json::json!({"conflict": true, "delivery": delivery}),
-                false,
-            ),
-            (
-                serde_json::json!({"conflict": true, "report": report}),
-                false,
-            ),
-            (serde_json::json!({"delivery": delivery}), false),
-            (serde_json::json!({"report": report}), false),
-            (
-                serde_json::json!({"conflict": false, "delivery": {"generation": 0, "deliveredAt": "2026-11-01T09:06:00Z"}}),
-                false,
-            ),
-        ] {
-            state["runnerId"] = runner.into();
-            let mut auth = serde_json::json!({
-                "id": "aga_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "runnerPoolId": "rpl_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "createdAt": "2026-11-01T09:05:00Z",
-                "runners": [state],
-            });
-            assert_eq!(
-                valid_grant(&native(
-                    serde_json::json!({"provider": "claude_code", "authorizations": [auth]})
-                )),
-                native_ok,
-                "{auth}"
-            );
-            auth["runnerId"] = runner.into();
-            assert!(!valid_grant(&native(
-                serde_json::json!({"provider": "claude_code", "authorizations": [auth]})
-            )));
-            auth.as_object_mut().unwrap().remove("runnerId");
-            auth["id"] = "pga_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-            assert!(!valid_grant(&grant(
-                serde_json::json!({"authorizations": [auth]})
-            )));
-        }
-    }
-
-    #[test]
-    fn a_native_grants_authorizations_are_checked_as_an_agent_logins_are() {
-        let authorization = serde_json::json!({
-            "id": "aga_01k0z6r1w8f4jy2m7q9v3x5abc",
+    fn a_native_grant_checks_the_bound_runners_exchange_and_removals() {
+        let binding = serde_json::json!({
             "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "createdAt": "2026-11-01T09:05:00Z",
             "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"},
             "report": {"state": "delivered", "generation": 1, "lastUse": "accepted", "lastUseAt": "2026-11-01T09:06:30Z", "reportedAt": "2026-11-01T09:07:00Z"}
         });
-        let mut ended = ended(
+        let mut removal = ended(
             serde_json::json!({"state": "pending"}),
             "run_01k0z6r1w8f4jy2m7q9v3x5abc",
-        )["endedAuthorizations"][0]
+        )["removals"][0]
             .clone();
-        ended["delivery"] = authorization["delivery"].clone();
-        ended["report"] = authorization["report"].clone();
-        let malformed: [(&str, serde_json::Value); 7] = [
-            ("/createdAt", serde_json::json!("")),
+        removal["delivery"] = binding["delivery"].clone();
+        removal["report"] = binding["report"].clone();
+        let malformed = [
+            ("/runnerId", serde_json::json!("builder")),
             ("/delivery/generation", serde_json::json!(0)),
             ("/delivery/deliveredAt", serde_json::json!("")),
             ("/report/generation", serde_json::json!(0)),
@@ -1387,31 +1096,28 @@ mod tests {
             ("/report/lastUseAt", serde_json::json!("")),
             ("/report/lastUse", serde_json::Value::Null),
         ];
+        assert!(valid_grant(&native(binding.clone())));
         assert!(valid_grant(&native(
-            serde_json::json!({"authorizations": [authorization.clone()]})
-        )));
-        assert!(valid_grant(&native(
-            serde_json::json!({"endedAuthorizations": [ended.clone()]})
+            serde_json::json!({"removals": [removal.clone()]}),
         )));
         for (pointer, value) in &malformed {
-            let mut current = authorization.clone();
+            let mut current = binding.clone();
             *current.pointer_mut(pointer).unwrap() = value.clone();
-            assert!(
-                !valid_grant(&native(serde_json::json!({"authorizations": [current]}))),
-                "authorization {pointer}"
-            );
+            assert!(!valid_grant(&native(current)), "binding {pointer}");
         }
+        let mut unbound = binding.clone();
+        unbound.as_object_mut().unwrap().remove("runnerId");
+        assert!(!valid_grant(&native(unbound)));
+        assert!(!valid_grant(&native(serde_json::json!({"removals": null}))));
         for (pointer, value) in malformed
             .iter()
             .chain([&("/stop/requestedAt", serde_json::json!(""))])
         {
-            let mut former = ended.clone();
+            let mut former = removal.clone();
             *former.pointer_mut(pointer).unwrap() = value.clone();
             assert!(
-                !valid_grant(&native(
-                    serde_json::json!({"endedAuthorizations": [former]})
-                )),
-                "ended authorization {pointer}"
+                !valid_grant(&native(serde_json::json!({"removals": [former]}))),
+                "removal {pointer}"
             );
         }
     }

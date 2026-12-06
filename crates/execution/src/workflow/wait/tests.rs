@@ -120,7 +120,7 @@ fn an_exhausted_credential_wait_summary_names_the_reset_and_next_action() {
     let instant = OffsetDateTime::parse(reset, &Rfc3339).unwrap();
     let mut wait = entered(WaitKind::Credential, "build", "build", None);
     wait.credential = Some(Box::new(EnteredCredentialWait {
-        provider: IntegrationProvider::ClaudeCode,
+        subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
         failure: CredentialFailure {
             reason: CredentialWaitReason::Exhausted,
             resets_at: Some(u64::try_from(instant.unix_timestamp()).unwrap()),
@@ -137,6 +137,7 @@ fn an_exhausted_credential_wait_summary_names_the_reset_and_next_action() {
         None,
         CredentialWaitContext {
             requirement: Some(declared_credential(IntegrationProvider::ClaudeCode)),
+            secret_side: None,
             has_step_credential_resolver: true,
             cloud_credential_mode: true,
             no_member: false,
@@ -350,7 +351,8 @@ fn a_credential_wait_records_closed_facts_and_accepts_controls() {
     assert_eq!(
         wait.credential(),
         Some(CredentialFacts {
-            provider: IntegrationProvider::ClaudeCode,
+            provider: Some(IntegrationProvider::ClaudeCode),
+            secret: None,
             reason: CredentialWaitReason::Exhausted,
             repairers: vec![CredentialRepairer::Member, CredentialRepairer::Org],
             resets_at: Some("2026-11-07T23:00:00Z".to_owned()),
@@ -394,6 +396,29 @@ fn a_credential_wait_records_closed_facts_and_accepts_controls() {
             evaluate(&control_rule, RUN, &wait, std::slice::from_ref(&control)),
             Ok(Some(&control))
         );
+    }
+}
+
+#[test]
+fn a_secret_credential_wait_names_its_key() {
+    let credential = json!({"secret": "DEPLOY_KEY", "reason": "missing", "repairers": ["org"]});
+    let payload = object(json!({"credential": credential}));
+    let facts = wait_credential(&payload).expect("a secret is a credential wait subject");
+    assert_eq!(serde_json::to_value(&facts).unwrap(), credential);
+    assert!(credential_wait_summary(&facts, None).contains("secret `DEPLOY_KEY` missing"));
+
+    for subject in [
+        json!({"provider": "github", "secret": "DEPLOY_KEY"}),
+        json!({}),
+        json!({"secret": "DEPLOY-KEY"}),
+        json!({"provider": "github", "secret": null}),
+        json!({"provider": null, "secret": "DEPLOY_KEY"}),
+    ] {
+        let mut facts = object(credential.clone());
+        facts.remove("secret");
+        facts.extend(object(subject));
+        let payload = object(json!({"credential": facts}));
+        assert!(wait_credential(&payload).is_none(), "{facts:?}");
     }
 }
 
@@ -624,7 +649,7 @@ fn a_failed_credential_wait_for_a_run_with_no_member_keeps_other_repairers() {
     ] {
         let mut wait = entered(WaitKind::Credential, "build", "build", None);
         wait.credential = Some(Box::new(EnteredCredentialWait {
-            provider,
+            subject: CredentialWaitSubject::Provider(provider),
             failure: CredentialFailure {
                 reason: CredentialWaitReason::Refused,
                 resets_at: None,
@@ -648,6 +673,7 @@ fn a_failed_credential_wait_for_a_run_with_no_member_keeps_other_repairers() {
                     side,
                     ..declared_credential(provider)
                 }),
+                secret_side: None,
                 has_step_credential_resolver: true,
                 cloud_credential_mode: true,
                 no_member: true,
@@ -678,7 +704,7 @@ fn credential_wait_for_requirement(
 ) -> WaitRecord {
     let mut wait = entered(WaitKind::Credential, "build", "build", None);
     wait.credential = Some(Box::new(EnteredCredentialWait {
-        provider: requirement.provider,
+        subject: CredentialWaitSubject::Provider(requirement.provider),
         failure: CredentialFailure {
             reason,
             resets_at: resets_at.map(|reset| u64::try_from(reset.unix_timestamp()).unwrap()),
@@ -694,6 +720,7 @@ fn credential_wait_for_requirement(
         None,
         CredentialWaitContext {
             requirement: Some(requirement),
+            secret_side: None,
             has_step_credential_resolver: true,
             cloud_credential_mode: true,
             no_member: false,
@@ -717,7 +744,8 @@ fn credential_wait(
     resets_at: Option<String>,
 ) -> WaitRecord {
     let facts = CredentialFacts {
-        provider,
+        provider: Some(provider),
+        secret: None,
         reason,
         repairers,
         resets_at,

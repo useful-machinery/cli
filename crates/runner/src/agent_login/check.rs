@@ -18,9 +18,9 @@ use useful_execution::{
 };
 
 use super::blocked::BlockedNames;
+use super::codex;
 use super::directory::LoginDirectory;
 use super::readiness::Installation;
-use super::{ServiceEnvironment, codex};
 use crate::control_protocol::{AgentLoginCheckCause, AgentLoginProvider, CredentialMode};
 
 /// How long a check waits for the program to end its turn.
@@ -95,10 +95,9 @@ impl<Clock: CoordinatorClock> ProgramLoginCheck<Clock> {
 fn checked_environment(
     process: &EnvironmentSnapshot,
     mode: Option<CredentialMode>,
-    directory: &LoginDirectory,
+    home: &Path,
 ) -> EnvironmentSnapshot {
-    let service = ServiceEnvironment::of(process);
-    let login = codex::offered_home(service.under(mode), directory);
+    let login = (CODEX_LOGIN_VARIABLE.into(), home.as_os_str().to_owned());
     let process = match mode {
         Some(CredentialMode::Cloud) => BlockedNames::fixed().remove_from(process),
         None | Some(CredentialMode::Host) => process.clone(),
@@ -109,7 +108,7 @@ fn checked_environment(
             .iter()
             .filter(|(name, _)| name.as_os_str() != OsStr::new(CODEX_LOGIN_VARIABLE))
             .map(|(name, value)| (name.clone(), value.clone()))
-            .chain(login),
+            .chain([login]),
     )
 }
 
@@ -151,7 +150,7 @@ impl<Clock: CoordinatorClock> LoginCheck for ProgramLoginCheck<Clock> {
     fn check(
         &self,
         provider: AgentLoginProvider,
-        _login: &Installation,
+        login: &Installation,
         mode: Option<CredentialMode>,
     ) -> LoginCheckOutcome {
         let Some(installation) = self
@@ -165,7 +164,10 @@ impl<Clock: CoordinatorClock> LoginCheck for ProgramLoginCheck<Clock> {
             return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::StartFailed);
         };
         // Use the runner's Codex home so Codex keeps any login refresh it makes.
-        let environment = checked_environment(&self.process, mode, &self.directory);
+        let Some(home) = codex::held_home(&self.directory, login) else {
+            return LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::StartFailed);
+        };
+        let environment = checked_environment(&self.process, mode, &home);
         outcome(runtime.block_on(check_codex_login(
             installation,
             environment,

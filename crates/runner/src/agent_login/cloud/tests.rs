@@ -9,7 +9,7 @@ use crate::runner_http::test_server::{self, RecordedRequest};
 
 const AGENT_LOGIN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-const CONNECTION_AUTHORIZATION_ID: &str = "cna_01k0z6r1w8f4jy2m7q9v3x5abc";
+const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 const MATERIAL: &str = r#"{"tokens":{"access_token":"sentinel-agent-login-material"}}"#;
 const RUN_ACTOR_BOOT: &str = "rbt_00000000000000000000000001";
 const RUN_ACTOR_ASSIGNMENT: &str = "asn_00000000000000000000000001";
@@ -138,13 +138,11 @@ fn header<'a>(request: &'a RecordedRequest, name: &str) -> Option<&'a str> {
 fn status_request() -> StatusRequest {
     StatusRequest {
         os: OperatingSystem::Linux,
-        providers: vec![ProviderReport {
-            provider: AgentLoginProvider::Codex,
-            installed: Some(InstalledLogin {
-                agent_login_id: AGENT_LOGIN.to_owned(),
-                generation: 2,
-            }),
-            state: Some(AgentLoginState::Ready),
+        providers: vec![AgentLoginProvider::Codex],
+        installed: vec![InstalledLogin {
+            agent_login_id: AGENT_LOGIN.to_owned(),
+            generation: 2,
+            state: AgentLoginState::Ready,
             last_use: None,
         }],
     }
@@ -187,7 +185,7 @@ fn delivery_answer() -> String {
 #[test]
 fn status_posts_the_runner_report_with_its_bearer_and_reads_each_provider() {
     let answer = format!(
-        r#"{{"schemaVersion":1,"credentials":[{{"provider":"codex","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}]}}"#
+        r#"{{"schemaVersion":2,"credentials":[{{"provider":"codex","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}]}}"#
     );
     let (endpoint, request, server) =
         test_server::respond_once("200 OK", &test_server::broker_headers("", &answer), &answer);
@@ -209,14 +207,13 @@ fn status_posts_the_runner_report_with_its_bearer_and_reads_each_provider() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
         serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "os": "linux",
             "providers": [{
                 "provider": "codex",
                 "recordSchemaVersions": [1],
-                "installed": {"credentialId": AGENT_LOGIN, "generation": 2},
-                "state": "delivered",
             }],
+            "installed": [{"credentialId": AGENT_LOGIN, "generation": 2, "state": "delivered"}],
         })
     );
     assert_eq!(
@@ -237,12 +234,11 @@ fn status_omits_what_the_runner_has_not_got_and_derives_the_https_base() {
     let (endpoint, request, server) = test_server::respond_once(
         "200 OK",
         &test_server::broker_headers("", "{}"),
-        r#"{"schemaVersion":1,"credentials":[]}"#,
+        r#"{"schemaVersion":2,"credentials":[]}"#,
     );
     let mut report = status_request();
     report.os = OperatingSystem::Macos;
-    report.providers[0].installed = None;
-    report.providers[0].state = None;
+    report.installed.clear();
 
     assert_eq!(client(&endpoint).status(&report), Ok(Vec::new()));
     let request = request.recv().unwrap();
@@ -250,9 +246,10 @@ fn status_omits_what_the_runner_has_not_got_and_derives_the_https_base() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&request.body).unwrap(),
         serde_json::json!({
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "os": "macos",
             "providers": [{"provider": "codex", "recordSchemaVersions": [1]}],
+            "installed": [],
         })
     );
 
@@ -270,12 +267,6 @@ fn status_omits_what_the_runner_has_not_got_and_derives_the_https_base() {
 
 #[test]
 fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
-    let installed = || {
-        Some(InstalledLogin {
-            agent_login_id: AGENT_LOGIN.to_owned(),
-            generation: 2,
-        })
-    };
     let at = OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap();
     let used = |outcome| {
         Some(LastUse {
@@ -290,9 +281,8 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
         resets_at: Some(at + time::Duration::hours(1)),
     });
     let at = Some("2026-11-12T02:20:00Z");
-    for (installed, state, last_use, stated, stated_at, stated_reset) in [
+    for (state, last_use, stated, stated_at, stated_reset) in [
         (
-            installed(),
             Some(AgentLoginState::Ready),
             used(UseOutcome::Refused),
             Some("refused"),
@@ -300,7 +290,6 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
             None,
         ),
         (
-            installed(),
             Some(AgentLoginState::Ready),
             used(UseOutcome::Accepted),
             Some("accepted"),
@@ -308,7 +297,6 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
             None,
         ),
         (
-            installed(),
             Some(AgentLoginState::Ready),
             exhausted,
             Some("exhausted"),
@@ -316,66 +304,46 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
             Some("2026-11-12T03:20:00Z"),
         ),
         (
-            installed(),
             Some(AgentLoginState::Ready),
             used(UseOutcome::Exhausted),
             Some("exhausted"),
             at,
             None,
         ),
+        (Some(AgentLoginState::Ready), None, None, None, None),
         (
-            installed(),
-            Some(AgentLoginState::Ready),
-            None,
-            None,
-            None,
-            None,
-        ),
-        (
-            installed(),
             Some(AgentLoginState::StaleGeneration),
             exhausted,
             None,
             None,
             None,
         ),
-        (
-            installed(),
-            None,
-            used(UseOutcome::Refused),
-            None,
-            None,
-            None,
-        ),
-        (
-            None,
-            Some(AgentLoginState::Ready),
-            used(UseOutcome::Refused),
-            None,
-            None,
-            None,
-        ),
+        (None, used(UseOutcome::Refused), None, None, None),
     ] {
         let (endpoint, request, server) = test_server::respond_once(
             "200 OK",
             &test_server::broker_headers("", "{}"),
-            r#"{"schemaVersion":1,"credentials":[]}"#,
+            r#"{"schemaVersion":2,"credentials":[]}"#,
         );
         let report = StatusRequest {
             os: OperatingSystem::Linux,
-            providers: vec![ProviderReport::new(
-                AgentLoginProvider::Codex,
-                installed.clone(),
-                state,
-                last_use,
-            )],
+            providers: vec![AgentLoginProvider::Codex],
+            installed: state
+                .into_iter()
+                .map(|state| InstalledLogin {
+                    agent_login_id: AGENT_LOGIN.to_owned(),
+                    generation: 2,
+                    state,
+                    last_use,
+                })
+                .collect(),
         };
 
         assert_eq!(client(&endpoint).status(&report), Ok(Vec::new()));
         let request = request.recv().unwrap();
         server.join().unwrap();
         let body = serde_json::from_str::<serde_json::Value>(&request.body).unwrap();
-        let entry = &body["providers"][0];
+        let entry = &body["installed"][0];
         assert_eq!(
             entry.get("lastUse").and_then(serde_json::Value::as_str),
             stated,
@@ -392,18 +360,13 @@ fn status_states_the_last_use_and_its_time_only_of_a_ready_install() {
             "{entry}"
         );
         assert_eq!(entry.get("state").is_some(), state.is_some(), "{entry}");
-        assert_eq!(
-            entry.get("installed").is_some(),
-            installed.is_some(),
-            "{entry}"
-        );
     }
 }
 
 #[test]
 fn status_ignores_unknown_and_legacy_providers_and_reads_each_refusal_state() {
     let answer = format!(
-        r#"{{"schemaVersion":1,"credentials":[{{"provider":"future_agent","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":1,"recordSchemaVersion":1}},{{"provider":"claude_code","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":2,"recordSchemaVersion":1}},{{"provider":"codex","state":"revoked","credentialId":"{AGENT_LOGIN}"}}]}}"#
+        r#"{{"schemaVersion":2,"credentials":[{{"provider":"future_agent","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":1,"recordSchemaVersion":1}},{{"provider":"claude_code","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":2,"recordSchemaVersion":1}},{{"provider":"codex","state":"revoked","credentialId":"{AGENT_LOGIN}"}}]}}"#
     );
     assert_eq!(
         answer_status("200 OK", &test_server::broker_headers("", &answer), &answer),
@@ -418,7 +381,7 @@ fn status_ignores_unknown_and_legacy_providers_and_reads_each_refusal_state() {
         ("unsupported_target", LoginStatus::UnsupportedTarget),
     ] {
         let answer = format!(
-            r#"{{"schemaVersion":1,"credentials":[{{"provider":"codex","state":"{state}","credentialId":"{AGENT_LOGIN}"}}]}}"#
+            r#"{{"schemaVersion":2,"credentials":[{{"provider":"codex","state":"{state}","credentialId":"{AGENT_LOGIN}"}}]}}"#
         );
         let logins =
             answer_status("200 OK", &test_server::broker_headers("", &answer), &answer).unwrap();
@@ -431,7 +394,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
     let entry = format!(
         r#"{{"provider":"codex","state":"authorized","credentialId":"{AGENT_LOGIN}","generation":3,"recordSchemaVersion":1}}"#
     );
-    let valid = format!(r#"{{"schemaVersion":1,"credentials":[{entry}]}}"#);
+    let valid = format!(r#"{{"schemaVersion":2,"credentials":[{entry}]}}"#);
     let cases = [
         (
             "Content-Type: application/json\r\n".to_owned(),
@@ -439,7 +402,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
         ),
         (
             test_server::broker_headers("", "{}"),
-            format!(r#"{{"schemaVersion":1,"credentials":[{entry}],"next":null}}"#),
+            format!(r#"{{"schemaVersion":2,"credentials":[{entry}],"next":null}}"#),
         ),
         (
             test_server::broker_headers("", "{}"),
@@ -450,7 +413,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
         ),
         (
             test_server::broker_headers("", "{}"),
-            format!(r#"{{"schemaVersion":2,"credentials":[{entry}]}}"#),
+            format!(r#"{{"schemaVersion":1,"credentials":[{entry}]}}"#),
         ),
         (
             test_server::broker_headers("", "{}"),
@@ -458,7 +421,7 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
         ),
         (
             test_server::broker_headers("", "{}"),
-            format!(r#"{{"schemaVersion":1,"credentials":[{entry},{entry}]}}"#),
+            format!(r#"{{"schemaVersion":2,"credentials":[{entry},{entry}]}}"#),
         ),
     ];
     for (headers, body) in cases {
@@ -467,6 +430,76 @@ fn status_refuses_an_answer_that_is_not_private_or_not_the_closed_shape() {
             Err(CloudFailure::InvalidResponse),
             "{body}"
         );
+    }
+}
+
+#[test]
+fn status_decodes_two_credentials_of_the_same_provider() {
+    let body =
+        include_str!("../../../../../tests/fixtures/runner-credential-status/v2/response.json");
+    let headers = test_server::broker_headers("", body);
+    let entries = answer_status("200 OK", &headers, body).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].agent_login_id, AGENT_LOGIN);
+    assert_eq!(entries[1].status, LoginStatus::Revoked);
+}
+
+#[test]
+fn an_assignment_login_decodes_its_answer_and_every_refusal() {
+    let request =
+        include_str!("../../../../../tests/fixtures/runner-credential-login/v1/request.json");
+    let request: serde_json::Value = serde_json::from_str(request).unwrap();
+    let ask = |status, body| {
+        let (endpoint, recorded, server) =
+            test_server::respond_once(status, &test_server::broker_headers("", body), body);
+        let answer = client(&endpoint).assignment_login(
+            request["bootId"].as_str().unwrap(),
+            request["assignmentId"].as_str().unwrap(),
+        );
+        server.join().unwrap();
+        let sent = recorded.recv().unwrap();
+        assert!(sent.head.starts_with("POST /v1/runner/credentials/login "));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent.body).unwrap(),
+            request
+        );
+        answer
+    };
+    macro_rules! fixture {
+        ($file:literal) => {
+            include_str!(concat!(
+                "../../../../../tests/fixtures/runner-credential-login/v1/",
+                $file,
+                ".json"
+            ))
+        };
+    }
+    assert_eq!(
+        ask("200 OK", fixture!("response")),
+        Ok(AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(
+            AGENT_LOGIN,
+            3
+        )))
+    );
+    for (body, expected) in [
+        (
+            fixture!("refusal-no_member"),
+            Ok(AssignmentLoginAnswer::NoMember),
+        ),
+        (
+            fixture!("refusal-not_connected"),
+            Ok(AssignmentLoginAnswer::NotConnected),
+        ),
+        (
+            fixture!("refusal-unauthorized"),
+            Ok(AssignmentLoginAnswer::NotConnected),
+        ),
+        (
+            fixture!("refusal-assignment_not_current"),
+            Err(CloudFailure::Status(409)),
+        ),
+    ] {
+        assert_eq!(ask("409 Conflict", body), expected);
     }
 }
 
@@ -642,7 +675,10 @@ fn a_secret_refusal_names_the_reason_or_refuses_an_invalid_answer() {
     let pinned = secret_fixture("refusal.json");
     assert_eq!(
         answer_secret("409 Conflict", &pinned, IntegrationAs::Any).unwrap_err(),
-        SecretFailure::Refused(SecretRefusal::NeedsAttention),
+        SecretFailure::Refused {
+            reason: SecretRefusal::NeedsAttention,
+            no_member: false
+        },
     );
     assert_eq!(
         answer_secret(
@@ -651,7 +687,10 @@ fn a_secret_refusal_names_the_reason_or_refuses_an_invalid_answer() {
             IntegrationAs::Member,
         )
         .unwrap_err(),
-        SecretFailure::Refused(SecretRefusal::NoMember),
+        SecretFailure::Refused {
+            reason: SecretRefusal::NoMember,
+            no_member: false
+        },
     );
     assert_eq!(
         answer_secret(
@@ -660,7 +699,10 @@ fn a_secret_refusal_names_the_reason_or_refuses_an_invalid_answer() {
             IntegrationAs::Any,
         )
         .unwrap_err(),
-        SecretFailure::Refused(SecretRefusal::Unauthorized),
+        SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: true
+        },
     );
     for (reason, refusal) in [
         ("unauthorized", SecretRefusal::Unauthorized),
@@ -678,7 +720,10 @@ fn a_secret_refusal_names_the_reason_or_refuses_an_invalid_answer() {
                 IntegrationAs::Any
             )
             .unwrap_err(),
-            SecretFailure::Refused(refusal),
+            SecretFailure::Refused {
+                reason: refusal,
+                no_member: false
+            },
         );
     }
     for body in [
@@ -1539,7 +1584,7 @@ fn a_grant_token_answer_requires_a_concrete_side_matching_its_issuer() {
     for (id, side) in [
         (GRANT_ID, "any"),
         (GRANT_ID, "org"),
-        (CONNECTION_AUTHORIZATION_ID, "member"),
+        (INSTALLATION_ID, "member"),
     ] {
         answer["issuerId"] = id.into();
         answer["side"] = side.into();
@@ -1578,7 +1623,7 @@ fn only_a_configured_oauth_provider_can_answer_with_an_organization_grant() {
     );
 
     request.side = IntegrationAs::Any;
-    let connection = issued.replace(issuer_id, CONNECTION_AUTHORIZATION_ID);
+    let connection = issued.replace(issuer_id, INSTALLATION_ID);
     assert_eq!(
         answer_token_request(&request, &connection).unwrap_err(),
         invalid
@@ -1598,19 +1643,18 @@ fn only_a_configured_oauth_provider_can_answer_with_an_organization_grant() {
 }
 
 #[test]
-fn a_github_answer_is_read_as_issued_under_the_connection_authorization_or_grant_it_names() {
+fn a_github_answer_is_read_as_issued_under_the_installation_or_grant_it_names() {
     let github = GrantTokenRequest {
         provider: GrantProvider::try_from(AgentLoginProvider::Github).unwrap(),
         ..grant_token_request()
     };
 
-    let org = issued_for("github", CONNECTION_AUTHORIZATION_ID)
-        .replace(r#""side": "member""#, r#""side": "org""#);
-    let token = answer_token_request(&github, &org).unwrap();
+    let org = |id| issued_for("github", id).replace(r#""side": "member""#, r#""side": "org""#);
+    let token = answer_token_request(&github, &org(INSTALLATION_ID)).unwrap();
 
     assert_eq!(
         token.issuer,
-        Issuer::ConnectionAuthorization(CONNECTION_AUTHORIZATION_ID.to_owned())
+        Issuer::Installation(INSTALLATION_ID.to_owned())
     );
     assert_eq!(token.side, IssuedTokenSide::Org);
     assert_eq!(token.generation, 4);
@@ -1624,18 +1668,27 @@ fn a_github_answer_is_read_as_issued_under_the_connection_authorization_or_grant
             .issuer,
         Issuer::Grant(GRANT_ID.to_owned())
     );
-    // An ID of neither kind is not `github`'s.
-    for id in ["itk_01k0z6r1w8f4jy2m7q9v3x5abc", AGENT_LOGIN, "cna_short"] {
+    let invalid = GrantTokenFailure::Cloud(CloudFailure::InvalidResponse);
+    assert_eq!(
+        answer_token_request(&github, &issued_for("github", INSTALLATION_ID)).unwrap_err(),
+        invalid
+    );
+    for id in [
+        "itk_01k0z6r1w8f4jy2m7q9v3x5abc",
+        AGENT_LOGIN,
+        "ghi_short",
+        "cna_01k0z6r1w8f4jy2m7q9v3x5abc",
+    ] {
         assert_eq!(
-            answer_token_request(&github, &issued_for("github", id)).unwrap_err(),
-            GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
+            answer_token_request(&github, &org(id)).unwrap_err(),
+            invalid,
             "{id}"
         );
     }
 }
 
 #[test]
-fn a_connection_authorizations_answer_is_invalid_for_any_provider_but_github() {
+fn an_installations_answer_is_invalid_for_any_provider_but_github() {
     for (provider, id) in [
         (
             GrantProvider::try_from(AgentLoginProvider::Gitlab).unwrap(),
@@ -1652,8 +1705,7 @@ fn a_connection_authorizations_answer_is_invalid_for_any_provider_but_github() {
             ..grant_token_request()
         };
         assert_eq!(
-            answer_token_request(&request, &issued_for(id, CONNECTION_AUTHORIZATION_ID))
-                .unwrap_err(),
+            answer_token_request(&request, &issued_for(id, INSTALLATION_ID)).unwrap_err(),
             GrantTokenFailure::Cloud(CloudFailure::InvalidResponse),
             "{id}"
         );
@@ -1684,7 +1736,7 @@ fn credential_picks_request() -> CredentialPicksRequest {
         ordinal: 0,
         step: None,
         source: CredentialPickSource::OrgIntegration {
-            authorization_id: CONNECTION_AUTHORIZATION_ID.to_owned(),
+            installation_id: INSTALLATION_ID.to_owned(),
         },
         reason: None,
     };

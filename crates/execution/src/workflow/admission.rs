@@ -1379,12 +1379,14 @@ pub struct StepCredentialLease {
     pub variable: String,
 }
 
-/// The environment and the resolution of each required provider. An optional
-/// passthrough provider also has an outcome when a credential is offered.
+/// The environment and the resolution of each required provider and secret. An
+/// optional passthrough provider also has an outcome when a credential is offered.
 #[derive(Default, Eq, PartialEq)]
 pub struct StepCredentialAnswer {
     pub environment: StepCredentialEnvironment,
     pub outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
+    /// Secret outcomes are Met or Unmet. A key can have no outcome.
+    pub secret_outcomes: BTreeMap<String, StepCredentialOutcome>,
     pub leases: Vec<StepCredentialLease>,
     pub identities: BTreeMap<IntegrationProvider, StepCredentialIdentity>,
     pub private_directories: Vec<PathBuf>,
@@ -1395,6 +1397,7 @@ impl fmt::Debug for StepCredentialAnswer {
         formatter
             .debug_struct("StepCredentialAnswer")
             .field("outcomes", &self.outcomes)
+            .field("secret_outcomes", &self.secret_outcomes)
             .finish_non_exhaustive()
     }
 }
@@ -1452,6 +1455,12 @@ impl fmt::Debug for SharedStepCredentialResolver {
 pub(crate) struct ResolvedStepEnvironment {
     pub(crate) environment: EnvironmentSnapshot,
     pub(crate) leases: StepCredentialLeases,
+}
+
+#[derive(Default)]
+pub(crate) struct ResolvedCredentialOutcomes {
+    pub(crate) providers: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
+    pub(crate) secrets: BTreeMap<String, StepCredentialOutcome>,
 }
 
 #[derive(Default)]
@@ -2134,10 +2143,7 @@ impl AdmittedWorkflow {
         &self,
         node: &str,
         retrying_credential_wait: bool,
-    ) -> (
-        ResolvedStepEnvironment,
-        BTreeMap<IntegrationProvider, StepCredentialOutcome>,
-    ) {
+    ) -> (ResolvedStepEnvironment, ResolvedCredentialOutcomes) {
         self.environment_for_step(
             node,
             self.workflow.definition.node_passthrough(node),
@@ -2171,11 +2177,12 @@ impl AdmittedWorkflow {
         ResolvedStepEnvironment,
         BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     ) {
-        self.environment_for_step(
+        let (environment, outcomes) = self.environment_for_step(
             step,
             self.workflow.definition.workspace_rebuild_passthrough(step),
             false,
-        )
+        );
+        (environment, outcomes.providers)
     }
 
     pub(super) fn workspace_checkpoint_environment(
@@ -2185,13 +2192,14 @@ impl AdmittedWorkflow {
         ResolvedStepEnvironment,
         BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     ) {
-        self.environment_for_step(
+        let (environment, outcomes) = self.environment_for_step(
             creator,
             self.workflow
                 .definition
                 .workspace_checkpoint_passthrough(creator),
             false,
-        )
+        );
+        (environment, outcomes.providers)
     }
 
     fn step_credential_requirement(
@@ -2228,10 +2236,7 @@ impl AdmittedWorkflow {
         step: &str,
         passthrough: &BTreeSet<String>,
         retrying_credential_wait: bool,
-    ) -> (
-        ResolvedStepEnvironment,
-        BTreeMap<IntegrationProvider, StepCredentialOutcome>,
-    ) {
+    ) -> (ResolvedStepEnvironment, ResolvedCredentialOutcomes) {
         let root = self.workflow.definition.environment_passthrough();
         let mut environment = if passthrough == root {
             self.execution.environment.clone()
@@ -2248,7 +2253,7 @@ impl AdmittedWorkflow {
             leases: StepCredentialLeases::default(),
         };
         let Some(resolver) = &self.execution.step_credentials else {
-            return (unchanged(), BTreeMap::new());
+            return (unchanged(), ResolvedCredentialOutcomes::default());
         };
         let requirements: Vec<_> = IntegrationProvider::ALL
             .into_iter()
@@ -2256,7 +2261,7 @@ impl AdmittedWorkflow {
             .collect();
         let secrets = self.execution.secret_requirement();
         if requirements.is_empty() && secrets.is_empty() {
-            return (unchanged(), BTreeMap::new());
+            return (unchanged(), ResolvedCredentialOutcomes::default());
         }
 
         let request = StepCredentialRequest {
@@ -2301,7 +2306,7 @@ impl AdmittedWorkflow {
         }));
         // A declared provider the resolver did not answer is unanswered; an optional
         // passthrough provider has an outcome only when the resolver gave one.
-        let outcomes = request
+        let provider_outcomes = request
             .requirements
             .iter()
             .filter_map(|requirement| {
@@ -2315,6 +2320,17 @@ impl AdmittedWorkflow {
                             .then_some(StepCredentialOutcome::Unanswered)
                     });
                 outcome.map(|outcome| (requirement.provider, outcome))
+            })
+            .collect();
+        let secret_outcomes = answer
+            .secret_outcomes
+            .into_iter()
+            .filter(|(key, outcome)| {
+                secrets.contains_key(key)
+                    && matches!(
+                        outcome,
+                        StepCredentialOutcome::Met | StepCredentialOutcome::Unmet { .. }
+                    )
             })
             .collect();
         environment.step_credential_request = Some(Arc::new(request));
@@ -2332,7 +2348,10 @@ impl AdmittedWorkflow {
                     identities: answer.identities,
                 },
             },
-            outcomes,
+            ResolvedCredentialOutcomes {
+                providers: provider_outcomes,
+                secrets: secret_outcomes,
+            },
         )
     }
 

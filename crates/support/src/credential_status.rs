@@ -20,7 +20,7 @@ pub enum RunnerCredentialState {
     Refused,
     /// In place and at its provider's usage limit.
     Exhausted,
-    /// No delivery, for example because installation failed or no authorization is in force.
+    /// No delivery, for example because installation failed or the login has no runner.
     NotDelivered,
 }
 
@@ -79,17 +79,15 @@ pub enum NextAction {
     CheckTarget,
     /// The runner's credential mode leaves the coding agent's login to the service.
     ResolveServiceLogin,
-    /// End the other login's authorization on the runner.
-    ResolveRunnerConflict,
-    /// Authorize a runner for an agent login that has none in force.
-    AuthorizeRunner,
     /// Connect a provider the member has nothing unrevoked for.
     Connect,
+    /// Remove a stored login whose runner binding has ended.
+    Disconnect,
 }
 
 impl NextAction {
     /// Every next action, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::None,
         Self::Reconnect,
         Self::WaitForRunner,
@@ -97,9 +95,8 @@ impl NextAction {
         Self::SyncRunner,
         Self::CheckTarget,
         Self::ResolveServiceLogin,
-        Self::ResolveRunnerConflict,
-        Self::AuthorizeRunner,
         Self::Connect,
+        Self::Disconnect,
     ];
 
     /// The next action's name on the wire.
@@ -111,10 +108,9 @@ impl NextAction {
             Self::WaitForReset => "wait_for_reset",
             Self::SyncRunner => "sync_runner",
             Self::CheckTarget => "check_target",
-            Self::ResolveRunnerConflict => "resolve_runner_conflict",
             Self::ResolveServiceLogin => "resolve_service_login",
-            Self::AuthorizeRunner => "authorize_runner",
             Self::Connect => "connect",
+            Self::Disconnect => "disconnect",
         }
     }
 }

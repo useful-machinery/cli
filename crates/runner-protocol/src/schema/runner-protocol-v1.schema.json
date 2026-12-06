@@ -1159,7 +1159,7 @@
                 "holdsWaitingRuns": {"const": 1},
                 "isolatesSteps": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 5},
+                "credentialRoutes": {"const": 6},
                 "heldAssignments": {
                   "type": "array",
                   "maxItems": 1024,
@@ -1422,14 +1422,19 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "provider": {"$ref": "#/$defs/diagnosticProviderId"},
-        "reason": {"enum": ["missing", "expired", "refused", "exhausted", "scope_missing", "unverified_authority"]},
-        "repairers": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": {"enum": ["member", "org", "host"]}},
+        "secret": {"$ref": "#/$defs/TreeProgressWaitSecretKey"},
+        "reason": {"$ref": "#/$defs/TreeProgressWaitCredentialReason"},
+        "repairers": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/$defs/TreeProgressWaitCredentialRepairer"}},
         "resetsAt": {"$ref": "#/$defs/utcTimestamp"}
       },
-      "required": ["provider", "reason", "repairers"],
+      "required": ["reason", "repairers"],
+      "oneOf": [{"required": ["provider"]}, {"required": ["secret"]}],
       "if": {"properties": {"reason": {"const": "exhausted"}}, "required": ["reason"]},
       "else": {"not": {"required": ["resetsAt"]}}
     },
+    "TreeProgressWaitSecretKey": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"},
+    "TreeProgressWaitCredentialReason": {"enum": ["missing", "expired", "refused", "exhausted", "scope_missing", "unverified_authority"]},
+    "TreeProgressWaitCredentialRepairer": {"enum": ["member", "org", "host"]},
     "TreeProgressStepRunElement": {
       "description": "One level of child workflow on the path to the run a step observation belongs to: the parent step, the one-based fan-out element when that step fans out, and the child run's one-based ordinal.",
       "type": "object", "additionalProperties": false,

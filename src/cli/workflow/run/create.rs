@@ -2957,6 +2957,9 @@ fn local_wait_record(
         requirement: wait
             .credential_provider()
             .and_then(|provider| admitted.node_credential_requirement(wait.step(), provider)),
+        secret_side: wait
+            .credential_secret()
+            .and_then(|key| execution_context.secret_requirement().get(key).copied()),
         has_step_credential_resolver: execution_context.has_step_credential_resolver(),
         cloud_credential_mode: super::mirror::offered_names_only(),
         no_member,

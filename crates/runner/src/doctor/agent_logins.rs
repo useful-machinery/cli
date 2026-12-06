@@ -135,7 +135,7 @@ impl DoctorCheck for AgentLoginsCheck {
 }
 
 /// The check's outcome for the readiness the runner recorded: it fails for
-/// the first agent login Cloud authorized that is not ready to use, never for
+/// the first agent login Cloud holds for the runner that is not ready to use, never for
 /// one in `foreign_login`, where the service's own login is in use, and never
 /// for an OAuth provider's entry, which records one assignment's outcome.
 fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Outcome {
@@ -167,8 +167,24 @@ fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Ou
         if let Some(source) = entry.source {
             details.insert(format!("{provider}_source"), source.as_str().to_owned());
         }
-        if let Some(resets_at) = &entry.resets_at {
-            details.insert(format!("{provider}_resets_at"), resets_at.clone());
+    }
+    for login in &readiness.logins {
+        let id = &login.credential_id;
+        details.insert(id.clone(), login.state.as_str().to_owned());
+        let status = login.as_provider_readiness().credential_status_at(now);
+        details.insert(
+            format!("{id}_runner_state"),
+            status.runner_state.as_str().to_owned(),
+        );
+        details.insert(
+            format!("{id}_next_action"),
+            status.next_action.as_str().to_owned(),
+        );
+        if let Some(generation) = login.generation {
+            details.insert(format!("{id}_generation"), generation.to_string());
+        }
+        if let Some(at) = &login.resets_at {
+            details.insert(format!("{id}_resets_at"), at.clone());
         }
     }
     for sign_in in &readiness.sign_ins {
@@ -193,31 +209,44 @@ fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Ou
             }
         }
     }
+    if let Some((login, code)) = readiness
+        .logins
+        .iter()
+        .find_map(|entry| Some((entry, entry.failure_code_at(now)?)))
+    {
+        let id = &login.credential_id;
+        details.insert("credential_id".to_owned(), id.clone());
+        let message = match code {
+            "refused" => format!("Codex credential {id} was refused at its last use."),
+            "exhausted" => match &login.resets_at {
+                Some(at) => {
+                    format!("Codex credential {id} reached a usage limit that resets at {at}.")
+                }
+                None => format!(
+                    "Codex credential {id} reached a usage limit with no reported reset time."
+                ),
+            },
+            _ => format!("Codex credential {id} needs attention ({code})."),
+        };
+        return Outcome {
+            status: Status::Fail,
+            code,
+            message,
+            details,
+        };
+    }
     if let Some((entry, code)) = readiness
         .providers
         .iter()
         .find_map(|entry| Some((entry, entry.failure_code_at(now)?)))
     {
         details.insert("provider".to_owned(), entry.provider.as_str().to_owned());
+        // A provider's entry records no use: each login and sign-in records its own.
         let provider = entry.provider.as_str();
-        let message = match code {
-            "refused" => format!(
-                "The {provider} login Cloud authorized for the runner was refused at its last use."
-            ),
-            "exhausted" => match &entry.resets_at {
-                Some(at) => format!(
-                    "The {provider} login Cloud authorized for the runner reached a usage limit that resets at {at}."
-                ),
-                None => format!(
-                    "The {provider} login Cloud authorized for the runner reached a usage limit with no reported reset time."
-                ),
-            },
-            _ => format!("The {provider} login Cloud authorized for the runner is not ready."),
-        };
         return Outcome {
             status: Status::Fail,
             code,
-            message,
+            message: format!("The {provider} login Cloud holds for the runner is not ready."),
             details,
         };
     }
@@ -244,11 +273,11 @@ fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Ou
             .any(|entry| !entry.provider.is_brokered() && entry.state == state)
     };
     let message = if any_login(AgentLoginState::Ready) || !readiness.sign_ins.is_empty() {
-        "Every login Cloud authorized for the runner is ready."
+        "Every login Cloud holds for the runner is ready."
     } else if any_login(AgentLoginState::ForeignLogin) {
-        "The runner's service uses its own login, and no login Cloud authorized for the runner fails."
+        "The runner's service uses its own login, and every login Cloud holds for the runner passes its check."
     } else {
-        "Cloud has authorized no login for the runner."
+        "Cloud holds no login for the runner."
     };
     Outcome {
         status: Status::Pass,
@@ -262,8 +291,8 @@ fn readiness_outcome(readiness: &AgentLoginReadiness, now: OffsetDateTime) -> Ou
 mod tests {
     use super::{OffsetDateTime, readiness_outcome};
     use crate::control_protocol::{
-        AgentLoginProvider, AgentLoginReadiness, AgentLoginState, AgentLoginUse, EarlierSelection,
-        ProviderReadiness,
+        AgentLoginProvider, AgentLoginReadiness, AgentLoginState, AgentLoginUse,
+        CodexLoginReadiness, EarlierSelection, ProviderReadiness, SignInReadiness, SignInState,
     };
     use crate::doctor::Status;
 
@@ -275,7 +304,7 @@ mod tests {
             generation: None,
             checked_at: Some("2026-11-12T01:00:00Z".to_owned()),
             installed_at: None,
-            authorization_id: None,
+            installation_id: None,
             expires_at: None,
             earlier_selection: EarlierSelection,
             last_use: None,
@@ -290,6 +319,7 @@ mod tests {
     #[test]
     fn the_check_passes_with_an_oauth_entry_cloud_did_not_answer() {
         let readiness = AgentLoginReadiness {
+            logins: Vec::new(),
             sign_ins: Vec::new(),
             declarations: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
@@ -347,23 +377,49 @@ mod tests {
     fn an_exhausted_login_reports_its_reset_and_passes_when_the_time_arrives() {
         let at = "2026-11-12T02:00:00Z";
         let reset = crate::enrollment::parse_rfc3339(at).unwrap();
+        let login = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
+        let sign_in = "rsi_01k0z6r1w8f4jy2m7q9v3x5abc";
         let readiness = AgentLoginReadiness {
-            sign_ins: Vec::new(),
-            updated_at: "2026-11-12T01:00:00Z".to_owned(),
-            providers: vec![ProviderReadiness {
+            logins: vec![CodexLoginReadiness {
+                credential_id: login.to_owned(),
+                state: AgentLoginState::Ready,
+                generation: Some(2),
+                installed_at: Some("2026-11-12T00:00:00Z".to_owned()),
                 last_use: Some(AgentLoginUse::Exhausted),
+                last_use_at: Some("2026-11-12T01:00:00Z".to_owned()),
                 resets_at: Some(at.to_owned()),
-                ..entry(AgentLoginProvider::ClaudeCode, AgentLoginState::Ready)
             }],
+            sign_ins: vec![SignInReadiness {
+                id: sign_in.to_owned(),
+                generation: 1,
+                state: SignInState::SignedIn,
+                login_expires_at: None,
+                last_use: None,
+                last_use_at: None,
+                resets_at: None,
+            }],
+            updated_at: "2026-11-12T01:00:00Z".to_owned(),
+            providers: vec![entry(AgentLoginProvider::Codex, AgentLoginState::Ready)],
             declarations: Vec::new(),
         };
 
         let pending = readiness_outcome(&readiness, reset - time::Duration::seconds(1));
         assert_eq!(pending.status, Status::Fail);
         assert_eq!(pending.code, "exhausted");
-        assert_eq!(pending.details["claude_code_runner_state"], "exhausted");
-        assert_eq!(pending.details["claude_code_next_action"], "wait_for_reset");
-        assert_eq!(pending.details["claude_code_resets_at"], at);
+        assert_eq!(pending.details["credential_id"], login);
+        assert_eq!(
+            pending.details[&format!("{login}_runner_state")],
+            "exhausted"
+        );
+        assert_eq!(
+            pending.details[&format!("{login}_next_action")],
+            "wait_for_reset"
+        );
+        assert_eq!(pending.details[&format!("{login}_resets_at")], at);
+        // The person reading the line learns when to come back.
+        assert!(pending.message.contains(at), "{pending:?}");
+        // A failing login hides no sign-in the runner holds.
+        assert_eq!(pending.details[sign_in], "signed_in", "{pending:?}");
         assert_eq!(readiness_outcome(&readiness, reset).status, Status::Pass);
     }
 
@@ -372,6 +428,7 @@ mod tests {
         let run_id = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
         let ended_at = "2026-11-12T02:00:00Z";
         let readiness = AgentLoginReadiness {
+            logins: Vec::new(),
             sign_ins: Vec::new(),
             declarations: Vec::new(),
             updated_at: ended_at.to_owned(),

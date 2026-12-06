@@ -10,7 +10,6 @@ use anyhow::Context;
 use serde::{Serialize, Serializer};
 
 use super::super::ApiFailureReport;
-use crate::cli::account::grant::authorization::TokenAuthorizationView;
 use crate::exit_code::ExitCode;
 use useful_api::{
     CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
@@ -73,8 +72,8 @@ const fn title(kind: IntegrationTokenKind) -> &'static str {
 }
 
 /// A record as a command prints it: its ID, a token's service or a secret's key, owner, state
-/// and, for a token, any next action, organization, version, who connected it and when, a
-/// secret's expiry, and the runners it is authorized for.
+/// and, for a token, any next action, organization, version, who connected it and when, and a
+/// secret's expiry.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenView<'a> {
@@ -101,7 +100,6 @@ struct TokenView<'a> {
     created_at: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<&'a str>,
-    authorizations: Vec<TokenAuthorizationView<'a>>,
 }
 
 impl<'a> TokenView<'a> {
@@ -142,11 +140,6 @@ impl<'a> TokenView<'a> {
             connected_at: &token.connected_at,
             created_at: &token.created_at,
             expires_at: token.expires_at.as_deref(),
-            authorizations: token
-                .authorizations
-                .iter()
-                .map(TokenAuthorizationView::new)
-                .collect(),
         }
     }
 
@@ -218,12 +211,6 @@ impl<'a> TokenView<'a> {
             (true, None) => writeln!(output, "connected by: {by}")?,
         }
         writeln!(output, "connected at: {}", self.connected_at)?;
-        if self.authorizations.is_empty() {
-            writeln!(output, "runners: none")?;
-        }
-        for authorization in &self.authorizations {
-            authorization.write_target(output, "")?;
-        }
         Ok(())
     }
 }
@@ -392,12 +379,12 @@ pub(super) fn write_connected(
         match view.kind() {
             IntegrationTokenKind::Service => writeln!(
                 stdout,
-                "\nA runner authorized for this token credential takes the new version at its next request, \
+                "\nA run whose workflow declares this token credential takes the new version on any runner at its next request, \
                  within five minutes on a running assignment."
             )?,
             IntegrationTokenKind::Secret => writeln!(
                 stdout,
-                "\nA runner authorized for this secret can receive the new version at its next request."
+                "\nA run whose workflow declares this secret can receive the new version on any runner at its next request."
             )?,
         }
     }

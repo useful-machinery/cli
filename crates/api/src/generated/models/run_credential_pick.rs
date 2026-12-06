@@ -47,7 +47,7 @@ pub struct RunCredentialPick {
     /// The member whose credential was picked, when recorded.
     #[serde(rename = "principalId", deserialize_with = "Option::deserialize")]
     pub principal_id: Option<String>,
-    /// The member who made the installation authorization, stored the issued token or secret version, or declared the host credential, when recorded.
+    /// The member who connected the installation, stored the issued token or secret version, or declared the host credential, when recorded.
     #[serde(rename = "connectedBy", deserialize_with = "Option::deserialize")]
     pub connected_by: Option<String>,
     /// The newest version of the token or secret issued to the assignment when the pick was recorded.

@@ -1768,6 +1768,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    use crate::agent_login::directory::LoginDirectory;
     use crate::agent_login::readiness::READINESS_FILE;
     use crate::control_protocol::{
         AgentLoginCheckCause, AgentLoginProvider, AgentLoginState, AssignmentAnswer,
@@ -1790,8 +1791,8 @@ mod tests {
     };
     use crate::service::test_support::tree_fixture::tree_offer;
     use crate::service::test_support::{
-        ConfigFixture, FAKE_AGENT_LOGIN_SENTINEL, FakeAgentLoginCloud, fake_agent_login_setup,
-        fake_codex_authorized, fixture_run_view, step_execution_transition,
+        ConfigFixture, FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FakeAgentLoginCloud,
+        fake_agent_login_setup, fake_codex_authorized, fixture_run_view, step_execution_transition,
     };
     use crate::service::tree_run::RunActivity;
     use crate::service::workspace::RetentionReason;
@@ -1971,6 +1972,12 @@ mod tests {
         assert!(readiness.sign_ins.is_empty());
         assert_eq!(cloud.status_requests(), 2);
         assert_eq!(cloud.deliveries(), 1);
+        let login = readiness
+            .logins
+            .iter()
+            .find(|entry| entry.credential_id == FAKE_AGENT_LOGIN_ID)
+            .expect("the delivered Codex login");
+        assert_eq!(login.generation, Some(2));
         let states = readiness
             .providers
             .iter()
@@ -1979,7 +1986,7 @@ mod tests {
         assert_eq!(
             states,
             [
-                (AgentLoginProvider::Codex, AgentLoginState::Ready, Some(2)),
+                (AgentLoginProvider::Codex, AgentLoginState::Ready, None),
                 (
                     AgentLoginProvider::Github,
                     AgentLoginState::NotDelivered,
@@ -1997,9 +2004,10 @@ mod tests {
                 ),
             ]
         );
+        let directory = LoginDirectory::beside(&root.path().join("state/runner-state.json"));
         assert!(
-            root.path()
-                .join("state/.runner-agent-login/codex/auth.json")
+            crate::agent_login::codex::auth_path(&directory, &login.credential_id)
+                .unwrap()
                 .is_file()
         );
 
@@ -2067,10 +2075,10 @@ mod tests {
         let codex = status
             .agent_logins
             .expect("status shows what the sync recorded")
-            .providers
+            .logins
             .into_iter()
-            .find(|entry| entry.provider == AgentLoginProvider::Codex)
-            .expect("the Codex entry");
+            .find(|entry| entry.credential_id == FAKE_AGENT_LOGIN_ID)
+            .expect("the held Codex login");
         assert_eq!(
             (codex.state, codex.generation),
             (AgentLoginState::Ready, Some(1))
@@ -2161,10 +2169,10 @@ mod tests {
             (clouds[1].status_requests(), clouds[1].deliveries()),
             (0, 0)
         );
+        let directory = LoginDirectory::beside(&roots[1].path().join("state/runner-state.json"));
         assert!(
-            !roots[1]
-                .path()
-                .join("state/.runner-agent-login/codex/auth.json")
+            !crate::agent_login::codex::auth_path(&directory, FAKE_AGENT_LOGIN_ID)
+                .unwrap()
                 .exists()
         );
     }

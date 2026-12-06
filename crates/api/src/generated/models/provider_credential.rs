@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ProviderCredential : A member's credential or an organization's OAuth credential; it never carries the credential's material. The members after `authorizations` are those its kind adds.
+/// ProviderCredential : A member's credential or an organization's OAuth credential; it never carries the credential's material. Additional fields depend on the credential kind.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderCredential {
     /// The credential's opaque, stable identifier, `pgr_` for an OAuth credential and `agl_` for a native credential.
@@ -32,7 +32,7 @@ pub struct ProviderCredential {
     /// Present exactly when `state` is `needs_attention`.
     #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
     pub reason: Option<models::CredentialReason>,
-    /// For an exhausted native credential, the latest reported reset time when every runner still reporting exhaustion states a reset.
+    /// For an exhausted native credential, the bound runner's reset time, when reported.
     #[serde(rename = "resetsAt", skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
     #[serde(rename = "owner")]
@@ -47,9 +47,6 @@ pub struct ProviderCredential {
     /// The RFC 3339 time at which the credential was created.
     #[serde(rename = "createdAt")]
     pub created_at: String,
-    /// The credential's runner and pool authorizations in force, oldest first.
-    #[serde(rename = "authorizations")]
-    pub authorizations: Vec<models::ProviderCredentialAuthorization>,
     /// For a member's OAuth credential, the linked identity the credential is bound to.
     #[serde(rename = "identityId", skip_serializing_if = "Option::is_none")]
     pub identity_id: Option<String>,
@@ -74,6 +71,15 @@ pub struct ProviderCredential {
     /// For an OAuth credential, the provider-reported expiry of the current refresh material, when reported.
     #[serde(rename = "refreshExpiresAt", skip_serializing_if = "Option::is_none")]
     pub refresh_expires_at: Option<String>,
+    /// The runner a native credential is bound to, present while its binding is in force.
+    #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// The bound runner's last delivery, present with `runnerId` once Cloud has delivered the credential.
+    #[serde(rename = "delivery", skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Box<models::CredentialDelivery>>,
+    /// The bound runner's last report, present with `runnerId` once the runner has reported.
+    #[serde(rename = "report", skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<models::CredentialReport>>,
     /// The organization a native credential is bound to or that owns the provider of an OAuth credential.
     #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
@@ -95,16 +101,13 @@ pub struct ProviderCredential {
     /// For a native credential, when it was revoked or erased, omitted while it is active.
     #[serde(rename = "revokedAt", skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
-    /// For a native credential, for each runner whose authorization of it has ended, the authorization that ended last, whether or not that runner is authorized again, in the order they ended. The server always sends it for a native credential, empty when there is none.
-    #[serde(
-        rename = "endedAuthorizations",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub ended_authorizations: Option<Vec<models::CredentialEndedAuthorization>>,
+    /// For a native credential, each runner's last ended binding, in the order they ended. The server always sends it for a native credential, empty when there is none.
+    #[serde(rename = "removals", skip_serializing_if = "Option::is_none")]
+    pub removals: Option<Vec<models::CredentialRunnerRemoval>>,
 }
 
 impl ProviderCredential {
-    /// A member's credential or an organization's OAuth credential; it never carries the credential's material. The members after `authorizations` are those its kind adds.
+    /// A member's credential or an organization's OAuth credential; it never carries the credential's material. Additional fields depend on the credential kind.
     pub fn new(
         id: String,
         kind: Kind,
@@ -115,7 +118,6 @@ impl ProviderCredential {
         audience: models::CredentialAudience,
         generation: i64,
         created_at: String,
-        authorizations: Vec<models::ProviderCredentialAuthorization>,
     ) -> ProviderCredential {
         ProviderCredential {
             id,
@@ -129,7 +131,6 @@ impl ProviderCredential {
             audience,
             generation,
             created_at,
-            authorizations,
             identity_id: None,
             connected_by: None,
             connected_at: None,
@@ -138,13 +139,16 @@ impl ProviderCredential {
             last_used_at: None,
             access_expires_at: None,
             refresh_expires_at: None,
+            runner_id: None,
+            delivery: None,
+            report: None,
             organization_id: None,
             label: None,
             record_schema_version: None,
             key_version: None,
             imported_at: None,
             revoked_at: None,
-            ended_authorizations: None,
+            removals: None,
         }
     }
 }

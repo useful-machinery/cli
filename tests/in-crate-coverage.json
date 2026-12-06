@@ -19,14 +19,6 @@
       "uncovered": "The retained error source and stage visible only through Debug stay in process."
     },
     {
-      "path": "crates/api/src/connection_authorizations",
-      "area": "other",
-      "status": "settled",
-      "coveredBy": [
-        "tests/cli/org_integration.rs"
-      ]
-    },
-    {
       "path": "crates/api/src/current_principal",
       "area": "other",
       "status": "settled",
