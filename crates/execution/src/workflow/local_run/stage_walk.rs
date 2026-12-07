@@ -365,6 +365,16 @@ impl StageWorkspacePoints {
     }
 }
 
+/// The last write to the starting workspace in the adopted child's current attempt.
+/// A recorded write can have no workspace point.
+pub fn last_adopted_workspace_point(
+    directory: &Path,
+) -> Result<Option<Option<String>>, LocalRunDirectoryError> {
+    let mut points = StageWorkspacePoints::default();
+    points.record_run(directory, StageWorkspaceWrites::Starting)?;
+    Ok(points.last)
+}
+
 fn last_finalizer_workspace_point(
     workflow: &ResolvedWorkflow,
     prior: &LocalAttemptV1,

@@ -3,7 +3,7 @@ mod stage_walk;
 pub(super) use stage_walk::current_stage_workspace;
 pub use stage_walk::{
     CheckpointRunAdmission, InheritedWorkspace, StageWorkspaceCreator, WorkspaceOrigin,
-    dispatched_child_run,
+    dispatched_child_run, last_adopted_workspace_point,
 };
 use stage_walk::{StageReplayEntry, StageWalk, stage_history};
 mod workspace_replay;

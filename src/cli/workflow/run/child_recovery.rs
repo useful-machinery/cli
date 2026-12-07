@@ -24,8 +24,9 @@ use useful_execution::{
     PendingLocalContinuation, ReplayControlSource, ResolutionFailure, ResolvedWorkflow, RunState,
     StageWorkspaceCreator, TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild, WaitKind,
     WaitRecord, WorkflowRunPresentationResult, acquire_local_continuation, attempt_controls,
-    completed_inputs_match, dispatched_child_run, latest_attempt_failed, resolve_workflow_file,
-    resolve_workflow_file_with_agent_profiles, wait_child,
+    completed_inputs_match, dispatched_child_run, last_adopted_workspace_point,
+    latest_attempt_failed, resolve_workflow_file, resolve_workflow_file_with_agent_profiles,
+    wait_child,
 };
 
 use super::create::{
@@ -760,7 +761,7 @@ pub(super) async fn prepare_replay(
     }))
 }
 
-/// Follow the continued child at the boundary, using the latest run that inherits a write.
+/// Follow the continued or adopted child at the boundary to find its last carried write.
 fn continued_workspace_point(
     recoveries: &ChildRecoveries,
 ) -> Result<Option<Option<String>>, Unprepared> {
@@ -772,6 +773,9 @@ fn continued_workspace_point(
     };
     match &recoveries.primary {
         Some(ChildRecovery::Continue { continuation, .. }) => continuation_point(continuation),
+        Some(ChildRecovery::Adopt { directory, .. }) => {
+            last_adopted_workspace_point(directory).map_err(Unprepared::Diagnosed)
+        }
         Some(ChildRecovery::Nested {
             continuation,
             recoveries,
@@ -933,6 +937,12 @@ async fn run_stage_workspace_rebuild(
 ) -> Result<LocalStageWorkspaceRebuild, Unprepared> {
     let step = creator.step.clone();
     let cancellation = cancellation.clone();
+    let admitted = match pending.tree_copy() {
+        Some((copy_root, _)) => {
+            super::create::bind_tree_copy(admitted, &copy_root).map_err(Unprepared::Operational)?
+        }
+        None => admitted,
+    };
     let (pending, rebuild) = blocking_operation(move || {
         let rebuild =
             pending.rebuild_stage_workspace(&admitted, &step, point.as_deref(), || {

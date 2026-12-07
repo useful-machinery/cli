@@ -157,12 +157,12 @@ pub use workflow::local_run::{
     await_child_start_gate, await_release_gate, await_run_lock_gate, await_settled_gate,
     bind_cloud_continuation_context, child_run_directories, child_runs, create_portable_record,
     deliver_run_event, dispatched_child_run, hold_test_runs, inspect_wait, is_run_id,
-    latest_attempt_failed, latest_child_run, list_runs, live_run_view, live_running_steps,
-    load_cloud_continuation_seed, locate_run, lock_holder, open_portable_record,
-    portable_record_files, positioned_element, read_durable_record, read_local_run_status,
-    read_run_file_bounded, read_run_file_tail, read_run_view, replayed_nested_wait,
-    restore_portable_record, retain_cloud_continuation_evidence, retained_tree_workspace,
-    validate_local_run_records, wait_child,
+    last_adopted_workspace_point, latest_attempt_failed, latest_child_run, list_runs,
+    live_run_view, live_running_steps, load_cloud_continuation_seed, locate_run, lock_holder,
+    open_portable_record, portable_record_files, positioned_element, read_durable_record,
+    read_local_run_status, read_run_file_bounded, read_run_file_tail, read_run_view,
+    replayed_nested_wait, restore_portable_record, retain_cloud_continuation_evidence,
+    retained_tree_workspace, validate_local_run_records, wait_child,
 };
 pub use workflow::login_check::{
     HarnessLoginCheck, HarnessLoginCheckCause, HarnessLoginCheckStage, check_claude_code_login,
