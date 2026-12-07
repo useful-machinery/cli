@@ -13,6 +13,7 @@
 //! `prepare_abandoned` uses the abandoned parent's child's record to carry a nested wait or
 //! admit continuation from the recorded work under the child's lock.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use useful_execution::{
@@ -136,8 +137,20 @@ fn rebuild_held_workspaces(
         let path = format!("{prefix}{step}/");
         // A root attempt can chain and keep a child it did not dispatch.
         if continuation.pending.workspace_rebuilds().is_empty() {
+            // The child-run loop binds its own admission when the attempt starts.
+            let admitted = continuation.admitted.clone();
+            let admitted = match continuation.pending.tree_copy() {
+                Some((copy_root, _)) => admitted.with_tree_copy(&copy_root).map_err(|source| {
+                    LocalRunDirectoryError::File {
+                        path: copy_root,
+                        operation: "bind workflow tree copy",
+                        source: io::Error::new(io::ErrorKind::InvalidInput, source),
+                    }
+                })?,
+                None => admitted,
+            };
             match continuation.pending.rebuild_missing_workspaces(
-                &continuation.admitted,
+                &admitted,
                 &continuation.from,
                 interrupted,
             )? {

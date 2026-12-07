@@ -1553,6 +1553,18 @@ fn a_carried_release_wait_reuses_the_nested_run_in_place_and_on_handover() {
 #[test]
 fn retry_rebuilds_the_missing_workspace_of_a_nested_child() {
     let bundle = nested_repair_tree(None, None);
+    let root = fs::read_to_string(bundle.source_root().join("workflow.yaml")).unwrap();
+    bundle.write_source("workflow.yaml", &format!("programs: [bin]\n{root}"));
+    bundle.write_program(
+        "bin/restore-own",
+        r#"#!/bin/sh
+set -eu
+printf '%s' "$USEFUL_WORKFLOW_ROOT" > "$COUNTER.rebuild-root"
+printf '%s' "$PATH" > "$COUNTER.rebuild-path"
+echo rebuild >> "$COUNTER"
+printf seeded > base.txt
+"#,
+    );
     bundle.write_source(
         "work.yaml",
         r#"schemaVersion: 1
@@ -1562,15 +1574,21 @@ steps:
     kind: cmd
     workspace:
       type: new
-      rebuild:
-        argv: [sh, -ec, 'echo rebuild >> "$COUNTER"; printf seeded > base.txt']
-        environmentPassthrough: [COUNTER]
+      rebuild: {argv: [restore-own], environmentPassthrough: [COUNTER]}
     command: {argv: [sh, -ec, 'echo seed >> "$COUNTER"; printf seeded > base.txt']}
   build:
     kind: cmd
     workspace: write
     dependsOn: [seed]
-    command: {argv: [sh, -ec, 'test "$PHASE" = continuation; test "$(cat base.txt)" = seeded']}
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          test "$PHASE" = continuation
+          test "$(cat base.txt)" = seeded
+          printf '%s' "$USEFUL_WORKFLOW_ROOT" > "$COUNTER.build-root"
+          printf '%s' "$PATH" > "$COUNTER.build-path"
 "#,
     );
     let home = Home::new();
@@ -1583,15 +1601,33 @@ steps:
 
     chained(&retry_nested_repair(&home, &run, &counter, &[]));
     assert_eq!(run_record(&run)["outcome"], "landed");
-    assert_eq!(
-        fs::read_to_string(counter).unwrap(),
-        "prepare\nseed\nrebuild\n"
-    );
     assert_eq!(attempt_count(&child), 2);
     assert_eq!(
         attempt_result(&child, 2)["continuation"]["workspaceRebuilds"],
         serde_json::json!([{"step": "seed", "outcome": "rebuilt"}])
     );
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap(),
+        "prepare\nseed\nrebuild\n"
+    );
+    let tree_copy = fs::canonicalize(child.join("workflow/tree")).unwrap();
+    let program_dir = tree_copy.join("bin");
+    for phase in ["rebuild", "build"] {
+        let root = fs::read_to_string(counter.with_extension(format!("{phase}-root"))).unwrap();
+        assert_eq!(fs::canonicalize(root).unwrap(), tree_copy, "{phase} root");
+
+        let path = fs::read_to_string(counter.with_extension(format!("{phase}-path"))).unwrap();
+        let entries: Vec<_> = std::env::split_paths(&path).collect();
+        let first = entries.first().unwrap();
+        assert_eq!(
+            fs::canonicalize(first).unwrap(),
+            program_dir,
+            "{phase} PATH"
+        );
+        if phase == "build" {
+            assert_eq!(entries.iter().filter(|entry| *entry == first).count(), 1);
+        }
+    }
 }
 
 #[test]
